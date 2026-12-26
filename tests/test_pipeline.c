@@ -59956,6 +59956,143 @@ TEST(pipeline_cpp_function_of_a_namespace_another_file_opens_spilled) {
     return check_cpp_namespace_function_labels(true, true);
 }
 
+/* #2388: C++ namespace aliases past 16 (and inner-block shadowing past 16)
+ * must resolve CALLS to the exact aliased target on both the sequential and
+ * parallel routes, never falling onto a same-named decoy function. */
+static int cpp_exact_call_edges(cbm_store_t *s, const char *project, const char *caller_name,
+                                const char *target_qn_suffix, int *total_out) {
+    cbm_node_t *srcs = NULL;
+    int sc = 0;
+    int matched = 0;
+    int total = 0;
+    cbm_store_find_nodes_by_name(s, project, caller_name, &srcs, &sc);
+    for (int i = 0; i < sc; i++) {
+        cbm_edge_t *edges = NULL;
+        int ec = 0;
+        if (cbm_store_find_edges_by_source_type(s, srcs[i].id, "CALLS", &edges, &ec) ==
+            CBM_STORE_OK) {
+            total += ec;
+            for (int j = 0; j < ec; j++) {
+                cbm_node_t tgt;
+                memset(&tgt, 0, sizeof(tgt));
+                if (cbm_store_find_node_by_id(s, edges[j].target_id, &tgt) == CBM_STORE_OK) {
+                    if (tgt.qualified_name) {
+                        size_t qlen = strlen(tgt.qualified_name);
+                        size_t slen = strlen(target_qn_suffix);
+                        if (qlen >= slen &&
+                            strcmp(tgt.qualified_name + qlen - slen, target_qn_suffix) == 0) {
+                            matched++;
+                        }
+                    }
+                    cbm_node_free_fields(&tgt);
+                }
+            }
+            cbm_store_free_edges(edges, ec);
+        }
+    }
+    if (srcs) {
+        cbm_store_free_nodes(srcs, sc);
+    }
+    if (total_out) {
+        *total_out = total;
+    }
+    return matched;
+}
+
+static int check_cpp_ns_alias_past_sixteen(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppnsa_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "src/targets.h",
+                    "namespace decoy { int work(); }\n"
+                    "namespace outer_ns { int work(); }\n"
+                    "namespace inner_ns { int work(); }\n"
+                    "namespace ns17 { int work(); }\n");
+    write_temp_file(tmp, "src/targets.cpp",
+                    "#include \"targets.h\"\n"
+                    "int decoy::work() { return 0; }\n"
+                    "int outer_ns::work() { return 1; }\n"
+                    "int inner_ns::work() { return 2; }\n"
+                    "int ns17::work() { return 17; }\n");
+    char app[4096];
+    size_t pos = 0;
+    int w = snprintf(app + pos, sizeof(app) - pos,
+                     "#include \"targets.h\"\n"
+                     "namespace shared = outer_ns;\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < sizeof(app));
+    pos += (size_t)w;
+    for (int i = 0; i < 17; i++) {
+        w = snprintf(app + pos, sizeof(app) - pos, "namespace pad%d = decoy;\n", i);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < sizeof(app));
+        pos += (size_t)w;
+    }
+    w = snprintf(app + pos, sizeof(app) - pos,
+                 "namespace a17 = ns17;\n"
+                 "int call_late() { return a17::work(); }\n"
+                 "int call_shadowed() {\n"
+                 "  {\n"
+                 "    namespace shared = inner_ns;\n"
+                 "    return shared::work();\n"
+                 "  }\n"
+                 "}\n"
+                 "int call_restored() {\n"
+                 "  {\n"
+                 "    namespace shared = inner_ns;\n"
+                 "    (void)0;\n"
+                 "  }\n"
+                 "  return shared::work();\n"
+                 "}\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < sizeof(app));
+    write_temp_file(tmp, "src/app.cpp", app);
+    py_write_padding(tmp, "nsapad", parallel);
+
+    char db[512];
+    snprintf(db, sizeof(db), "%s/cppnsa.db", tmp);
+    cbm_pipeline_worker_count_test_reset();
+    int rc = cppns_index(tmp, db, parallel);
+    int workers = cbm_pipeline_worker_count_test_last();
+
+    int late_total = -1, late_ns17 = -1, late_decoy = -1;
+    int shad_total = -1, shad_inner = -1, shad_outer = -1;
+    int rest_total = -1, rest_outer = -1, rest_inner = -1;
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
+    if (s) {
+        late_ns17 = cpp_exact_call_edges(s, "fdinc", "call_late", ".ns17.work", &late_total);
+        late_decoy = cpp_exact_call_edges(s, "fdinc", "call_late", ".decoy.work", NULL);
+        shad_inner =
+            cpp_exact_call_edges(s, "fdinc", "call_shadowed", ".inner_ns.work", &shad_total);
+        shad_outer = cpp_exact_call_edges(s, "fdinc", "call_shadowed", ".outer_ns.work", NULL);
+        rest_outer =
+            cpp_exact_call_edges(s, "fdinc", "call_restored", ".outer_ns.work", &rest_total);
+        rest_inner = cpp_exact_call_edges(s, "fdinc", "call_restored", ".inner_ns.work", NULL);
+        cbm_store_close(s);
+    }
+    th_rmtree(tmp);
+
+    ASSERT_EQ(rc, 0);
+    if (parallel) {
+        ASSERT_GT(workers, 1);
+    }
+    ASSERT_EQ(late_total, 1);
+    ASSERT_EQ(late_ns17, 1);
+    ASSERT_EQ(late_decoy, 0);
+    ASSERT_EQ(shad_total, 1);
+    ASSERT_EQ(shad_inner, 1);
+    ASSERT_EQ(shad_outer, 0);
+    ASSERT_EQ(rest_total, 1);
+    ASSERT_EQ(rest_outer, 1);
+    ASSERT_EQ(rest_inner, 0);
+    PASS();
+}
+
+TEST(pipeline_cpp_ns_alias_past_sixteen_seq) {
+    return check_cpp_ns_alias_past_sixteen(false);
+}
+
+TEST(pipeline_cpp_ns_alias_past_sixteen_par) {
+    return check_cpp_ns_alias_past_sixteen(true);
+}
+
 /* One edit of a project already indexed: write `text` to `path` (NULL deletes
  * it), update, and expect the node `tail` to carry `label`. */
 typedef struct {
@@ -61257,6 +61394,8 @@ SUITE(pipeline_e) {
     RUN_TEST(pipeline_cpp_method_of_the_files_own_class_named_like_a_namespace);
     RUN_TEST(pipeline_cpp_namespace_opened_in_a_source_file_leaves_its_callers);
     RUN_TEST(pipeline_cpp_namespace_includers_over_budget_decline_to_full);
+    RUN_TEST(pipeline_cpp_ns_alias_past_sixteen_seq);
+    RUN_TEST(pipeline_cpp_ns_alias_past_sixteen_par);
 }
 
 /* Focused semantic-manifest and publication contracts. Kept separate from the
