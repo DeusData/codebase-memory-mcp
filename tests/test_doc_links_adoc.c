@@ -279,11 +279,42 @@ TEST(adoc_links_incremental) {
     PASS();
 }
 
+TEST(adoc_javadoc_ambiguous_many_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_dladoc_jdoc_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char repo[512];
+    char db[512];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(db, sizeof(db), "%s/g.db", tmp);
+    th_write_file(TH_PATH(repo, "docs/antora.yml"),
+                  "name: guide\n"
+                  "asciidoc:\n"
+                  "  attributes:\n"
+                  "    javadoc-root: \"xref:attachment$api\"\n"
+                  "    Foo: '{javadoc-root}/org.x/org/x/Foo.html[Foo]'\n");
+    th_write_file(TH_PATH(repo, "docs/modules/ROOT/pages/writing.adoc"), "= Guide\n\nSee {Foo}.\n");
+    const char *src = "package org.x;\n\npublic class Foo {}\n";
+    th_write_file(TH_PATH(repo, "mod1/src/main/java/org/x/Foo.java"), src);
+    th_write_file(TH_PATH(repo, "mod2/src/main/java/org/x/Foo.java"), src);
+    th_write_file(TH_PATH(repo, "mod3/src/main/java/org/x/Foo.java"), src);
+    th_write_file(TH_PATH(repo, "mod4/src/main/java/org/x/Foo.java"), src);
+    ASSERT_EQ(dm_index(repo, db, NULL), 0);
+    ASSERT_EQ(dm_mentions_from(db, "Guide"), 0);
+    ASSERT_EQ(dm_count(db, "SELECT COUNT(*) FROM doc_link_unresolved WHERE "
+                           "rel_path='docs/modules/ROOT/pages/writing.adoc' "
+                           "AND reason='ambiguous'"),
+              1);
+    th_cleanup(tmp);
+    PASS();
+}
+
 SUITE(doc_links_adoc) {
     dm_ship_held_families();
     RUN_TEST(adoc_scan_structure);
     RUN_TEST(adoc_antora_scope_blob);
     RUN_TEST(adoc_links_pipeline);
     RUN_TEST(adoc_links_incremental);
+    RUN_TEST(adoc_javadoc_ambiguous_many_files);
     cbm_doclink_test_reset_ships();
 }

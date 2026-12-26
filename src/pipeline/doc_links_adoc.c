@@ -817,6 +817,7 @@ static void ra_javadoc(const ra_index_t *x, const cbm_gbuf_t *graph, const char 
                 files[nfiles++] = fp;
             } else if (!seen) {
                 nfiles++;
+                break;
             }
         }
     }
