@@ -14695,6 +14695,28 @@ static void extract_go_vars(CBMExtractCtx *ctx, TSNode node, CBMArena *a) {
     }
 }
 
+/* Python: the type text of a module's variable (CBMDefTypeFacts.value_type), or
+ * NULL when neither an annotation nor a call of a name gives one. */
+static const char *py_value_type_text(CBMArena *a, TSNode assignment, const char *source) {
+    TSNode type = ts_node_child_by_field_name(assignment, TS_FIELD("type"));
+    if (!ts_node_is_null(type)) {
+        return cbm_node_text(a, type, source);
+    }
+    TSNode value = ts_node_child_by_field_name(assignment, TS_FIELD("right"));
+    if (ts_node_is_null(value) || strcmp(ts_node_type(value), "call") != 0) {
+        return NULL;
+    }
+    TSNode callee = ts_node_child_by_field_name(value, TS_FIELD("function"));
+    TSNode head = callee;
+    while (!ts_node_is_null(head) && strcmp(ts_node_type(head), "attribute") == 0) {
+        head = ts_node_child_by_field_name(head, TS_FIELD("object"));
+    }
+    if (ts_node_is_null(head) || strcmp(ts_node_type(head), "identifier") != 0) {
+        return NULL;
+    }
+    return cbm_arena_sprintf(a, "%s()", cbm_node_text(a, callee, source));
+}
+
 static void extract_vars_mainstream(CBMExtractCtx *ctx, TSNode node, CBMArena *a,
                                     const char *kind) {
     (void)kind;
@@ -14706,7 +14728,16 @@ static void extract_vars_mainstream(CBMExtractCtx *ctx, TSNode node, CBMArena *a
         }
         const char *lt = ts_node_type(left);
         if (strcmp(lt, "identifier") == 0) {
+            int before = ctx->result->defs.count;
             push_var_def(ctx, cbm_node_text(a, left, ctx->source), node);
+            const char *type = ctx->result->defs.count == before + 1 && !ctx->var_parent_class
+                                   ? py_value_type_text(a, node, ctx->source)
+                                   : NULL;
+            CBMDefTypeFacts *facts =
+                type ? def_type_facts(a, &ctx->result->defs.items[before]) : NULL;
+            if (facts) {
+                facts->value_type = type;
+            }
         } else if (strcmp(lt, "pattern_list") == 0 || strcmp(lt, "tuple_pattern") == 0 ||
                    strcmp(lt, "list_pattern") == 0) {
             /* Tuple/list unpacking: `x, y = f()` — emit a Variable def for each
@@ -18094,6 +18125,49 @@ static void walk_defs(CBMExtractCtx *ctx, TSNode root, const CBMLangSpec *spec, 
     }
 }
 
+/* Counts in `count` the names of a '|'-joined list. */
+static void py_count_names(CBMArena *a, CBMHashTable *count, const char *names) {
+    for (const char *p = names; p && *p;) {
+        const char *bar = strchr(p, '|');
+        size_t len = bar ? (size_t)(bar - p) : strlen(p);
+        const char *name = cbm_arena_strndup(a, p, len);
+        if (name) {
+            cbm_ht_set(count, name, (void *)((uintptr_t)cbm_ht_get(count, name) + 1));
+        }
+        p = bar ? bar + 1 : p + len;
+    }
+}
+
+/* Python: a variable that anything else in the file binds too, in the module or
+ * through `global`, may hold another value than the call before it made. Its
+ * type is dropped; an annotation holds for every binding and stays. */
+static void py_drop_rebound_value_types(CBMExtractCtx *ctx, int first) {
+    const CBMDefArray *defs = &ctx->result->defs;
+    bool any = false;
+    for (int i = first; i < defs->count && !any; i++) {
+        const CBMDefTypeFacts *f = defs->items[i].type_facts;
+        any = f && f->value_type && strchr(f->value_type, '(');
+    }
+    CBMHashTable *count = any ? cbm_ht_create(64) : NULL;
+    if (count) {
+        tf_names_t bound = {.a = ctx->arena, .module = true};
+        py_bind_block(&bound, ctx->root, ctx->source, 0);
+        py_count_names(ctx->arena, count, bound.buf);
+        for (int i = 0; i < first; i++) {
+            const CBMDefTypeFacts *f = defs->items[i].type_facts;
+            py_count_names(ctx->arena, count, f ? f->global_names : NULL);
+        }
+    }
+    for (int i = first; any && i < defs->count; i++) {
+        CBMDefinition *d = &defs->items[i];
+        const char *type = d->type_facts ? d->type_facts->value_type : NULL;
+        if (type && strchr(type, '(') && (!count || (uintptr_t)cbm_ht_get(count, d->name) != 1)) {
+            def_type_facts(ctx->arena, d)->value_type = NULL;
+        }
+    }
+    cbm_ht_free(count);
+}
+
 void cbm_extract_definitions_without_module(CBMExtractCtx *ctx) {
     const CBMLangSpec *spec = cbm_lang_spec(ctx->language);
     if (!spec) {
@@ -18110,7 +18184,13 @@ void cbm_extract_definitions_without_module(CBMExtractCtx *ctx) {
     }
 
     // Extract module-level variables
-    extract_variables(ctx, ctx->root, spec);
+    if (ctx->language == CBM_LANG_PYTHON) {
+        int first = ctx->result->defs.count;
+        extract_variables(ctx, ctx->root, spec);
+        py_drop_rebound_value_types(ctx, first);
+    } else {
+        extract_variables(ctx, ctx->root, spec);
+    }
 
     // Rust methods live in separate impl_item nodes extracted after their
     // struct, so the per-class-body fence cannot see a field/method name

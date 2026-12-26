@@ -1364,6 +1364,75 @@ TEST(type_scope_python_return_types) {
     return ts_twins("py", py_scope_files, CBM_LANG_PYTHON, py_scope_check);
 }
 
+/* Python: the variable of a module (`cart = Cart()`) has its type in a file that
+ * imports it: under an alias, through its module, from a package that imports it
+ * again, with an annotation, and made by a function. */
+static const ts_file_t py_value_files[] = {
+    {"pkg/__init__.py", "from pkg.service import cart as shared\n"},
+    {"pkg/model.py", "class Cart:\n    def pay(self):\n        return 1\n\n\n"
+                     "class Order:\n    def pay(self):\n        return 2\n"},
+    {"pkg/service.py", "from pkg.model import Cart, Order\n\n\n"
+                       "def make() -> Order:\n    return Order()\n\n\n"
+                       "cart = Cart()\n"
+                       "declared: Order = build()\n"
+                       "made = make()\n"},
+    {"pkg/app.py", "import pkg\nfrom pkg import service, shared\n"
+                   "from pkg.service import cart as cart_service, declared, made\n\n\n"
+                   "def by_alias():\n    return cart_service.pay()\n\n\n"
+                   "def by_module():\n    return service.cart.pay()\n\n\n"
+                   "def by_package():\n    return shared.pay()\n\n\n"
+                   "def by_annotation():\n    return declared.pay()\n\n\n"
+                   "def by_function():\n    return made.pay()\n"},
+    {NULL, NULL}};
+
+static int py_value_check(cbm_store_t *s, const char *project, const char *label) {
+    int alias = ts_calls_to(s, project, "by_alias", "pkg.model.Cart.pay", TS_LSP);
+    int module = ts_calls_to(s, project, "by_module", "pkg.model.Cart.pay", TS_LSP);
+    int package = ts_calls_to(s, project, "by_package", "pkg.model.Cart.pay", TS_LSP);
+    int annotation = ts_calls_to(s, project, "by_annotation", "pkg.model.Order.pay", TS_LSP);
+    int function = ts_calls_to(s, project, "by_function", "pkg.model.Order.pay", TS_LSP);
+    printf("  python module variable (%s): alias=%d module=%d package=%d annotation=%d "
+           "function=%d\n",
+           label, alias, module, package, annotation, function);
+    return !(alias == 1 && module == 1 && package == 1 && annotation == 1 && function == 1);
+}
+
+TEST(type_scope_python_module_variables) {
+    return ts_twins("pyval", py_value_files, CBM_LANG_PYTHON, py_value_check);
+}
+
+/* A variable that another statement binds too, in the module or through
+ * `global`, may hold something else than its first value: no type. The call of a
+ * variable is no call of its class. */
+static const ts_file_t py_rebound_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/model.py", "class Cart:\n    def pay(self):\n        return 1\n\n\n"
+                     "class Order:\n    def pay(self):\n        return 2\n"},
+    {"pkg/service.py", "import os\nfrom pkg.model import Cart, Order\n\n"
+                       "twice = Cart()\n"
+                       "if os.name:\n    twice = Order()\n"
+                       "swapped = Cart()\n"
+                       "called = Cart()\n\n\n"
+                       "def swap():\n    global swapped\n    swapped = Order()\n"},
+    {"pkg/app.py", "from pkg.service import called, swapped, twice\n\n\n"
+                   "def by_twice():\n    return twice.pay()\n\n\n"
+                   "def by_swapped():\n    return swapped.pay()\n\n\n"
+                   "def by_call():\n    return called()\n"},
+    {NULL, NULL}};
+
+static int py_rebound_check(cbm_store_t *s, const char *project, const char *label) {
+    int twice = ts_calls_to(s, project, "by_twice", "pkg.model.Cart.pay", TS_LSP);
+    int swapped = ts_calls_to(s, project, "by_swapped", "pkg.model.Cart.pay", TS_LSP);
+    int called = ts_calls_to(s, project, "by_call", "pkg.model.Cart", NULL);
+    printf("  python rebound variable (%s): twice=%d swapped=%d called=%d\n", label, twice, swapped,
+           called);
+    return twice + swapped + called;
+}
+
+TEST(type_scope_python_rebound_module_variables) {
+    return ts_twins("pyreb", py_rebound_files, CBM_LANG_PYTHON, py_rebound_check);
+}
+
 /* Finding 3: `def cfg(self) -> Config` in a class with a nested `Config`
  * names Model.Config, never the module-level Config. */
 static const ts_file_t py_nested_files[] = {
@@ -3284,6 +3353,8 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_go_return_and_field_types);
     RUN_TEST(type_scope_go_type_parameter_is_no_import);
     RUN_TEST(type_scope_python_return_types);
+    RUN_TEST(type_scope_python_module_variables);
+    RUN_TEST(type_scope_python_rebound_module_variables);
     RUN_TEST(type_scope_python_nested_class_is_not_the_module_class);
     RUN_TEST(type_scope_python_class_body_bindings_shadow_the_module);
     RUN_TEST(type_scope_python_class_and_module_of_one_qn);

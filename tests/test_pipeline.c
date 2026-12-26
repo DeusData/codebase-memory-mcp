@@ -59498,7 +59498,8 @@ TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound_parallel) {
 
 /* Both routes resolve a Python file's CALLS with the reach of the
  * sequential route's import map. `from pkg import router` names an object
- * pkg/__init__.py makes (`router = ConnectionRouter()`, django.db's router);
+ * pkg/__init__.py makes, like django.db's router (`lazy(ConnectionRouter)`, as the
+ * cross-LSP knows the type of a plain `router = ConnectionRouter()`);
  * the import resolver names the package pkg, so `router.allow_migrate()`
  * finds pkg.utils.ConnectionRouter.allow_migrate under it (import_map_suffix)
  * and not other.ops.Operation.allow_migrate. The parallel route (52 filler
@@ -59519,7 +59520,8 @@ static int py_reach_route_target(bool parallel, const char *caller, const char *
         "pkg/__init__.py",   "pkg/utils.py",   "pkg/sub/__init__.py", "pkg/sub/thing.py",
         "other/__init__.py", "other/ops.py",   "other/thing.py",      "user.py"};
     const char *contents[PY_FILES + PY_FILLERS] = {
-        "from pkg.utils import ConnectionRouter\n\nrouter = ConnectionRouter()\n",
+        "from lib import lazy\nfrom pkg.utils import ConnectionRouter\n\n"
+        "router = lazy(ConnectionRouter)\n",
         "class ConnectionRouter:\n    def allow_migrate(self, db):\n        return True\n",
         "",
         "def run():\n    return 1\n",
