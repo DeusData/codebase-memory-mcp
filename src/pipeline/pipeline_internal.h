@@ -1157,6 +1157,15 @@ void cbm_pipeline_infra_route_props(char *props, int n, const char *key_path);
  * of that grammar behind both passes (pass_parallel.c). */
 const char *cbm_pipeline_mux_route_path(const CBMCall *call, CBMLanguage lang);
 
+/* The path a route registration names, and in *out_handler the handler it
+ * names: a first argument that opens with a slash (not comment text) or a Go
+ * ServeMux pattern, with the second argument as the handler; else a path
+ * keyword argument (`prefix="/api"`, `path=`, `route=`, ...) or the first
+ * argument, with the first identifier argument as the handler. NULL when the
+ * call names no path. The one reader behind both call passes (pass_parallel.c). */
+const char *cbm_pipeline_route_path_in_args(const CBMCall *call, const char **out_handler,
+                                            CBMLanguage lang);
+
 /* The method of a route registration's Route: the verb its callee names
  * (`router.GET`), else the method its Go ServeMux pattern names
  * (`mux.HandleFunc("POST /v1/x", h)`, #2537), else the callee's own answer
@@ -2891,8 +2900,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      comment behind a Kotlin import is no part of the name (pass_pkgmap.c,
  *      extract_imports.c). An index built before lacks these imports and the
  *      packages of the .proto and Groovy files, so it rebuilds once on upgrade.
+ *  91: sequential route: a call with an API path in its arguments gets the
+ *      Route and "via":"arg_url" HTTP_CALLS edge the parallel route gives it,
+ *      and a route registration's path is read as the parallel route reads it
+ *      (`include_router(r, prefix="/api")`; pass_calls.c, #2848). An index
+ *      built before on that route lacks them, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 90 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 91 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -3215,6 +3229,15 @@ bool extract_grpc_service_method(const char *callee, char *service, size_t srv_s
 bool cbm_pipeline_emit_rpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
                                 const CBMCall *call, const cbm_resolution_t *res,
                                 const cbm_gbuf_t *main_gbuf, cbm_svc_kind_t svc);
+
+/* The arg-URL step: the first argument of `call` that reads as an API path
+ * (`callApi('/api/orders')`, `send("POST", "/api/cart")`) gets a Route and an
+ * HTTP_CALLS edge from `source`, "via":"arg_url", typed with the verb the
+ * callee names. For a call no service pattern gave its HTTP_CALLS edge; an
+ * async call (`svc`, or its callee) and a client navigation in the JS family
+ * (`lang`) get none. Both call passes ask here (pass_parallel.c). */
+void cbm_pipeline_detect_url_in_args(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                     const CBMCall *call, cbm_svc_kind_t svc, CBMLanguage lang);
 
 /* Emit the GRPC_CALLS edge of an engine row that names a method of a Python gRPC
  * client (CBM_LSP_GRPC_STUB): of a call, or of the method handed to another call

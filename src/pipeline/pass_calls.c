@@ -653,20 +653,11 @@ cbm_svc_kind_t cbm_pipeline_external_import_service(cbm_external_import_index_t 
     return CBM_SVC_NONE;
 }
 
-/* The path a route registration's first argument names: the argument itself
- * when it opens with a slash, or in Go the path of a ServeMux pattern that
- * names a method or host first ("POST /v1/x", #2537; Handle / HandleFunc
- * only). NULL when it names no path. MUST match pass_parallel.c
- * find_route_path_in_args. */
+/* The path a route registration names, read as the parallel pass reads it
+ * (`prefix="/api"` too, #2848). NULL when it names no path. */
 static const char *route_reg_path(const CBMCall *call, CBMLanguage lang) {
-    const char *arg = call->first_string_arg;
-    if (!arg) {
-        return NULL;
-    }
-    if (arg[0] == '/') {
-        return arg;
-    }
-    return cbm_pipeline_mux_route_path(call, lang);
+    const char *handler = NULL;
+    return cbm_pipeline_route_path_in_args(call, &handler, lang);
 }
 
 /* Handle a route registration call: create Route node + HANDLES edge.
@@ -680,8 +671,10 @@ static bool handle_route_registration(cbm_pipeline_ctx_t *ctx, const CBMCall *ca
     char mux_method[CBM_SZ_16];
     const char *method = cbm_pipeline_route_reg_method(call, lang, mux_method, sizeof(mux_method));
     char mounted[CBM_SZ_256];
-    const char *path =
-        cbm_laravel_mount_route(route_mount, route_reg_path(call, lang), mounted, sizeof(mounted));
+    const char *handler_ref = NULL;
+    const char *path = cbm_laravel_mount_route(
+        route_mount, cbm_pipeline_route_path_in_args(call, &handler_ref, lang), mounted,
+        sizeof(mounted));
     char route_qn[CBM_ROUTE_QN_SIZE];
     char cpath[CBM_SZ_256];
     snprintf(route_qn, sizeof(route_qn), "__route__%s__%s", method ? method : "ANY",
@@ -691,8 +684,8 @@ static bool handle_route_registration(cbm_pipeline_ctx_t *ctx, const CBMCall *ca
     int64_t route_id =
         cbm_gbuf_upsert_node(ctx->gbuf, "Route", path, route_qn, "", 0, 0, route_props);
     const cbm_gbuf_node_t *handler = cbm_pipeline_resolve_route_handler(
-        ctx->registry, ctx->gbuf, ctx->project_name, source_node, call, call->second_arg_name,
-        module_qn, result, imp_keys, imp_vals, imp_count, lang);
+        ctx->registry, ctx->gbuf, ctx->project_name, source_node, call, handler_ref, module_qn,
+        result, imp_keys, imp_vals, imp_count, lang);
     return cbm_pipeline_emit_route_registration(ctx->gbuf, source_node->id, route_id,
                                                 call->callee_name, path, handler);
 }
@@ -920,6 +913,14 @@ static bool emit_classified_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
     if (svc == CBM_SVC_ROUTE_REG && route_reg_path(call, lang) != NULL) {
         return handle_route_registration(ctx, call, source, module_qn, result, imp_keys, imp_vals,
                                          imp_count, route_mount, lang);
+    }
+    /* A URL in the arguments of a call that gets no typed HTTP_CALLS edge below
+     * (a project fetch wrapper) is an HTTP call too (#2848). MUST match
+     * pass_parallel.c emit_service_edge. */
+    const char *arg = call->first_string_arg;
+    bool has_url = arg && arg[0] != '\0' && (arg[0] == '/' || strstr(arg, "://") != NULL);
+    if (svc != CBM_SVC_HTTP || !has_url) {
+        cbm_pipeline_detect_url_in_args(ctx->gbuf, source, call, svc, lang);
     }
     if (svc == CBM_SVC_HTTP || svc == CBM_SVC_ASYNC) {
         return emit_http_async_edge(ctx, call, source, target, res, svc, suppress_plain_calls);
@@ -1665,6 +1666,13 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                           imp_vals, imp_count, route_mount, lang, rust_external,
                                           evidence)) {
             return SKIP_ONE;
+        }
+        /* An unresolved route verb that registers nothing may still name a URL
+         * in an argument (`self.client.post(self.make_url("v2/users")?)` on an
+         * external Rust client, #2848). MUST match the unresolved route-verb
+         * branch of pass_parallel.c. */
+        if (cbm_service_pattern_route_method(call->callee_name) != NULL) {
+            cbm_pipeline_detect_url_in_args(ctx->gbuf, source_node, call, CBM_SVC_NONE, lang);
         }
         return calls_emit_import_service(ctx, call, source_node, rel, lang, imports, ext_imports,
                                          evidence);
