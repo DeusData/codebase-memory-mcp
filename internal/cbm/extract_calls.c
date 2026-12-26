@@ -5921,10 +5921,9 @@ static char *resolve_objectscript_instance_call(CBMArena *a, TSNode node, const 
 }
 
 /* True when a Python attribute-call receiver is EXEMPT from the weak-member
- * guard (#1276). Three exemptions, each because the receiver is in fact known:
+ * guard (#1276). Two exemptions, each because the receiver is in fact known:
  *   - `self.x()` / `cls.x()`  — a direct self/cls receiver keeps class-local
  *     semantics; the enclosing class is the right namespace for a weak match.
- *   - `super().x()`           — same, via the base class.
  *   - `helper.compute()`      — an identifier bound by one of THIS file's
  *     imports, including the root of an attribute chain (`pkg.sub.fn()`).
  *     module.function() is Python's canonical cross-file call shape and the
@@ -5932,7 +5931,9 @@ static char *resolve_objectscript_instance_call(CBMArena *a, TSNode node, const 
  * Everything else — a parameter, a local, an attribute of self — has no
  * statically-known type here, so the call must not bind by short name alone.
  * Note `self.client.send()` is NOT exempt: the receiver is `self.client`, an
- * attribute of unknown type, not `self` itself. */
+ * attribute of unknown type, not `self` itself. Nor is `super().x()`: the
+ * Python LSP answers it for every base class of the project, so what is left has
+ * a base outside the project, and a member found by name is another class's. */
 /* True when a Python attribute-call receiver is an attribute chain ROOTED at
  * self/cls but is not self/cls itself: `self.compiler.apply_converters()` has
  * receiver `self.compiler`, an object the class owns. The weak-member guard's
@@ -5957,16 +5958,6 @@ static bool python_receiver_rooted_at_self(CBMExtractCtx *ctx, TSNode receiver) 
 
 static bool python_receiver_is_exempt(CBMExtractCtx *ctx, TSNode receiver) {
     if (ts_node_is_null(receiver)) {
-        return false;
-    }
-
-    /* super().m() — the receiver is a call node whose function is `super`. */
-    if (strcmp(ts_node_type(receiver), "call") == 0) {
-        TSNode fn = ts_node_child_by_field_name(receiver, TS_FIELD("function"));
-        if (!ts_node_is_null(fn) && strcmp(ts_node_type(fn), "identifier") == 0) {
-            char *name = cbm_node_text(ctx->arena, fn, ctx->source);
-            return name && strcmp(name, "super") == 0;
-        }
         return false;
     }
 
@@ -6863,7 +6854,7 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
             }
             // Python receiver-aware guard (#1276; same intent as the Perl and
             // TS/JS flags). Flag an attribute call x.foo() whose receiver is not
-            // self/cls/super() and is not rooted in an imported name, so the
+            // self/cls and is not rooted in an imported name, so the
             // call-resolution pass can suppress weak short-name matches for it
             // (`accelerator.print()` must not bind MockAccelerator.print).
             // Imported receivers stay unflagged: module.function() is Python's

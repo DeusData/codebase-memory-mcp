@@ -1364,6 +1364,48 @@ TEST(type_scope_python_return_types) {
     return ts_twins("py", py_scope_files, CBM_LANG_PYTHON, py_scope_check);
 }
 
+/* Python: super().__init__() reaches the __init__ of a base class of another
+ * file: through a class without one, through a module, and through a package
+ * that re-exports the class. With a base of a library it has no edge: the
+ * __init__ of pkg/decoy.py is there by name only. */
+static const ts_file_t py_super_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/base.py", "class Error(Exception):\n    def __init__(self, text):\n"
+                    "        self.text = text\n\n    def show(self):\n        return self.text\n"},
+    {"pkg/middle.py", "from pkg.base import Error\n\n\nclass Middle(Error):\n    pass\n"},
+    {"pkg/kit/__init__.py", "from ..base import Error\n"},
+    {"pkg/decoy.py", "class Decoy:\n    def __init__(self, text):\n        self.text = text\n\n"
+                     "    def show(self):\n        return ''\n"},
+    {"pkg/far.py", "from pkg.middle import Middle\n\n\n"
+                   "class Far(Middle):\n    def __init__(self):\n"
+                   "        super().__init__('far')\n"},
+    {"pkg/dotted.py", "from pkg import base\n\n\n"
+                      "class Dotted(base.Error):\n    def __init__(self):\n"
+                      "        super().__init__('dotted')\n"},
+    {"pkg/again.py", "from pkg.kit import Error\n\n\n"
+                     "class Again(Error):\n    def __init__(self):\n"
+                     "        super().__init__('again')\n\n"
+                     "    def by_super(self):\n        return super().show()\n\n"
+                     "    def by_self(self):\n        return self.show()\n"},
+    {"pkg/outside.py", "from lib import Model\nfrom pkg.decoy import Decoy\n\n\n"
+                       "class Outside(Model):\n    def __init__(self):\n"
+                       "        super().__init__('outside')\n"},
+    {NULL, NULL}};
+
+static int py_super_check(cbm_store_t *s, const char *project, const char *label) {
+    int init = ts_calls_to(s, project, "__init__", "pkg.base.Error.__init__", "lsp_super_init");
+    int by_super = ts_calls_to(s, project, "by_super", "pkg.base.Error.show", "lsp_super");
+    int by_self = ts_calls_to(s, project, "by_self", "pkg.base.Error.show", TS_LSP);
+    int decoy = ts_calls_to(s, project, "__init__", "pkg.decoy.Decoy.__init__", NULL);
+    printf("  python super().__init__ (%s): init=%d super=%d self=%d decoy=%d\n", label, init,
+           by_super, by_self, decoy);
+    return !(init == 3 && by_super == 1 && by_self == 1 && decoy == 0);
+}
+
+TEST(type_scope_python_super_init) {
+    return ts_twins("pysup", py_super_files, CBM_LANG_PYTHON, py_super_check);
+}
+
 /* Finding 3: `def cfg(self) -> Config` in a class with a nested `Config`
  * names Model.Config, never the module-level Config. */
 static const ts_file_t py_nested_files[] = {
@@ -3284,6 +3326,7 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_go_return_and_field_types);
     RUN_TEST(type_scope_go_type_parameter_is_no_import);
     RUN_TEST(type_scope_python_return_types);
+    RUN_TEST(type_scope_python_super_init);
     RUN_TEST(type_scope_python_nested_class_is_not_the_module_class);
     RUN_TEST(type_scope_python_class_body_bindings_shadow_the_module);
     RUN_TEST(type_scope_python_class_and_module_of_one_qn);

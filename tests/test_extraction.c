@@ -14967,8 +14967,10 @@ TEST(extract_flag_exempt_method_call_not_flagged_is_method) {
 /* Python receiver-aware flag (#1276; same intent as the Perl and TS/JS flags).
  * Pins BOTH directions: an unknown receiver (a parameter, or an attribute of
  * self) IS flagged so the resolver can suppress a weak short-name match, while
- * self/cls/super() and import-bound receivers — Python's canonical cross-file
- * call shape — are NOT, so their true edges survive. */
+ * self/cls and import-bound receivers — Python's canonical cross-file call
+ * shape — are NOT, so their true edges survive. super() is flagged: the LSP
+ * answers it for a base class of the project, and a base of a library has no
+ * member here. */
 TEST(extract_python_member_call_flags_is_method) {
     CBMFileResult *r = extract("from pkg import helper\n"
                                "import tools as toolkit\n"
@@ -15007,7 +15009,7 @@ TEST(extract_python_member_call_flags_is_method) {
             ASSERT_FALSE(r->calls.items[i].is_method);
         } else if (strstr(cn, "render") != NULL) {
             super_call++;
-            ASSERT_FALSE(r->calls.items[i].is_method);
+            ASSERT_TRUE(r->calls.items[i].is_method);
         } else if (strcmp(cn, "helper.compute") == 0) {
             imported_module++;
             ASSERT_FALSE(r->calls.items[i].is_method);
