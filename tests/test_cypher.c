@@ -6245,6 +6245,50 @@ TEST(cypher_chain_with_unbound_alias_keeps_seed) {
     PASS();
 }
 
+TEST(cypher_exec_optional_where_unbound_target) {
+    cbm_store_t *s = setup_cypher_store();
+
+    static const char *const is_not_null_expected[] = {"HandleOrder", "HandleOrder",
+                                                       "ValidateOrder"};
+    ASSERT_EQ(assert_name_set(s,
+                              "OPTIONAL MATCH (f)-[:CALLS]->(g) WHERE g IS NOT NULL RETURN f.name",
+                              is_not_null_expected, 3),
+              0);
+
+    static const char *const eq_expected[] = {"HandleOrder"};
+    ASSERT_EQ(assert_name_set(
+                  s,
+                  "OPTIONAL MATCH (f)-[:CALLS]->(g) WHERE g.name = 'ValidateOrder' RETURN f.name",
+                  eq_expected, 1),
+              0);
+
+    static const char *const is_null_expected[] = {"LogError", "SubmitOrder", "main"};
+    ASSERT_EQ(assert_name_set(s, "OPTIONAL MATCH (f)-[:CALLS]->(g) WHERE g IS NULL RETURN f.name",
+                              is_null_expected, 3),
+              0);
+
+    ASSERT_EQ(
+        assert_name_set(
+            s, "OPTIONAL MATCH (f)-[:CALLS]->(g) WHERE g.name IN ['ValidateOrder'] RETURN f.name",
+            eq_expected, 1),
+        0);
+
+    cbm_cypher_result_t cr = {0};
+    ASSERT_EQ(cbm_cypher_execute(
+                  s,
+                  "MATCH (f:Function) WHERE f.name = 'LogError' "
+                  "OPTIONAL MATCH (f)-[:CALLS]->(g) "
+                  "RETURN CASE WHEN g IS NOT NULL THEN 'bound' ELSE 'unbound' END AS state",
+                  "test", 0, &cr),
+              0);
+    ASSERT_EQ(cr.row_count, 1);
+    ASSERT_STR_EQ(cr.rows[0][0], "unbound");
+    cbm_cypher_result_free(&cr);
+
+    cbm_store_close(s);
+    PASS();
+}
+
 /* A chain and the same expression written out with parentheses, in both
  * associations, must agree row for row. The operands include a property the
  * `main` node does not have: file_path reads as the empty string there, so
@@ -7151,6 +7195,7 @@ SUITE(cypher) {
     RUN_TEST(cypher_exec_where_not_in);
     RUN_TEST(cypher_exec_where_is_null);
     RUN_TEST(cypher_exec_where_is_not_null);
+    RUN_TEST(cypher_exec_optional_where_unbound_target);
     RUN_TEST(cypher_exec_return_star);
     RUN_TEST(cypher_return_star_dedups_repeated_pattern_var);
     RUN_TEST(cypher_return_star_after_with_names_aliases);
