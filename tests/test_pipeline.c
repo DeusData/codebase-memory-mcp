@@ -42034,6 +42034,32 @@ static void nextjs_run(const char *repo, const char *db_path, nextjs_run_t *run)
     run->read = nextjs_route_tuples(db_path, run->tuples, sizeof(run->tuples));
 }
 
+/* #1219: a moderate index keeps an App Router handler below app/api/assets,
+ * its source and its Route, though "assets" is a fast-mode skip name. */
+TEST(pipeline_nextjs_moderate_keeps_api_assets_route_issue1219) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_nextjs_assets_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "app/api/assets/[assetId]/route.ts",
+                    "export function GET() {\n  return 1;\n}\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/nextjs.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_MODERATE);
+    ASSERT_NOT_NULL(p);
+    (void)cbm_pipeline_set_project_name(p, "nextjs");
+    int rc = cbm_pipeline_run(p);
+    cbm_pipeline_free(p);
+    char tuples[1024] = "";
+    bool read = nextjs_route_tuples(db_path, tuples, sizeof(tuples));
+    th_rmtree(tmp);
+    ASSERT_EQ(rc, 0);
+    ASSERT_TRUE(read);
+    ASSERT_STR_EQ(tuples, "GET /api/assets/:assetId __route__GET__/api/assets/{} "
+                          "app/api/assets/[assetId]/route.ts "
+                          "nextjs.app.api.assets.[assetId].route.GET");
+    PASS();
+}
+
 /* #759: the HTTP verb Functions a Next.js route file exports HANDLE the Routes
  * its directories name, in the stored graph: a dynamic segment, a group, a
  * catch-all and the root, under src/app/ and app/. Each Route is there once,
@@ -60810,6 +60836,7 @@ SUITE(pipeline_b) {
     RUN_TEST(pipeline_semantic_version_3_index_is_rebuilt_in_full_c1);
     RUN_TEST(pipeline_semantic_version_5_index_is_rebuilt_in_full_c1);
     RUN_TEST(pipeline_nextjs_persisted_route_contract_issue759);
+    RUN_TEST(pipeline_nextjs_moderate_keeps_api_assets_route_issue1219);
     RUN_TEST(pipeline_nextjs_persisted_route_contract_parallel_issue759);
     RUN_TEST(pipeline_nextjs_incremental_lifecycle_issue759);
     RUN_TEST(pipeline_nextjs_semantic_upgrade_issue759);

@@ -453,6 +453,26 @@ bool cbm_discover_path_in_jvm_package(const char *rel_path) {
     return false;
 }
 
+/* True for a directory strictly below a Next.js API route tree (pages/api or
+ * app/api, at any depth of the repository): there it is a URL segment, so a
+ * fast-mode skip name such as "assets" or "docs" holds live route handlers
+ * (#1219). A name starting with '_' (a private folder, "__tests__") is none. */
+static bool dir_is_api_route_segment(const char *entry_name, const char *rel_path) {
+    static const char *const API_ROUTE_ROOTS[] = {"pages/api/", "app/api/", NULL};
+    if (!rel_path || entry_name[0] == '_') {
+        return false;
+    }
+    for (int i = 0; API_ROUTE_ROOTS[i]; i++) {
+        const char *at = strstr(rel_path, API_ROUTE_ROOTS[i]);
+        for (; at; at = strstr(at + SKIP_ONE, API_ROUTE_ROOTS[i])) {
+            if (at == rel_path || at[-SKIP_ONE] == '/') {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /* True when rel_path equals a suffix rule or ends with "/" + the rule. */
 bool cbm_discover_path_has_skip_suffix(const char *rel_path) {
     if (!rel_path) {
@@ -952,7 +972,10 @@ static dir_verdict_t directory_verdict(const char *entry_name, const char *rel_p
     bool config = !named && cbm_discover_config_only_dir(entry_name);
     /* Below a JVM source root every directory is a package: no built-in rule. */
     bool package = (named || config) && !safety && cbm_discover_path_in_jvm_package(rel_path);
-    bool builtin_skip = named && !package;
+    /* In an API route tree only the always-skip names hold. */
+    bool route = named && str_in_list(entry_name, FAST_SKIP_DIRS) &&
+                 dir_is_api_route_segment(entry_name, rel_path);
+    bool builtin_skip = named && !package && !route;
     config = config && !package;
     if (builtin_skip || config || cbm_discover_path_has_skip_suffix(rel_path)) {
         /* #500: a .cbmignore negation (e.g. "!obj/") whose rule is the last
