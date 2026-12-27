@@ -1022,6 +1022,28 @@ TSNode cbm_dart_mixin_name(CBMLanguage lang, TSNode node) {
     return cbm_find_child_by_kind(node, "identifier");
 }
 
+TSNode cbm_dart_type_alias_name(CBMLanguage lang, TSNode node) {
+    if (lang != CBM_LANG_DART || strcmp(ts_node_type(node), "type_alias") != 0) {
+        return (TSNode){0};
+    }
+    TSNode last_tid = {0};
+    uint32_t count = ts_node_child_count(node);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode child = ts_node_child(node, i);
+        const char *ck = ts_node_type(child);
+        if (!ts_node_is_named(child) && strcmp(ck, "=") == 0) {
+            return last_tid;
+        }
+        if (ts_node_is_named(child) && strcmp(ck, "formal_parameter_list") == 0) {
+            return last_tid;
+        }
+        if (ts_node_is_named(child) && strcmp(ck, "type_identifier") == 0) {
+            last_tid = child;
+        }
+    }
+    return (TSNode){0};
+}
+
 bool cbm_objectscript_is_instance_call(TSNode node) {
     const char *kind = ts_node_type(node);
     if (strcmp(kind, "method_call") == 0) {
