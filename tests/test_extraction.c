@@ -20642,6 +20642,52 @@ TEST(iris_export_xml_multi_class) {
     PASS();
 }
 
+static __attribute__((noinline)) unsigned char iris_dirty_stack_for_test(void) {
+    unsigned char pad[24576];
+    volatile unsigned char *p = pad;
+    for (size_t i = 0; i < sizeof(pad); i++)
+        p[i] = 'Z';
+    return p[sizeof(pad) - 1];
+}
+
+TEST(iris_export_xml_long_property_parameter_nul_terminated) {
+    char body[301];
+    memset(body, 'A', 300);
+    body[300] = '\0';
+
+    char xml[1024];
+    int xml_len = snprintf(xml, sizeof(xml),
+                           "<?xml version=\"1.0\"?>\n"
+                           "<Export generator=\"Cache\" version=\"25\">\n"
+                           "<Class name=\"Test.LongParam\">\n"
+                           "<Property name=\"P\">\n"
+                           "<Parameter name=\"BIG\">%s</Parameter>\n"
+                           "</Property>\n"
+                           "</Class>\n"
+                           "</Export>\n",
+                           body);
+    ASSERT(xml_len > 0 && xml_len < (int)sizeof(xml));
+
+    ASSERT(iris_dirty_stack_for_test() == 'Z');
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    int count = 0;
+    char **udl = cbm_iris_export_to_udl(&arena, xml, xml_len, &count);
+    ASSERT_NOT_NULL(udl);
+    ASSERT(count == 1);
+
+    char val255[256];
+    memset(val255, 'A', 255);
+    val255[255] = '\0';
+    char expected[280];
+    snprintf(expected, sizeof(expected), "Property P(BIG = %s);", val255);
+    ASSERT(strstr(udl[0], expected) != NULL);
+
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
 /* ── #518 / #519: prose that BM25 can index ────────────────────────
  *
  * A Section carried only its heading and a config Module only its path, so a
@@ -25188,6 +25234,7 @@ SUITE(extraction) {
     RUN_TEST(iris_export_xml_property_parameter_index);
     RUN_TEST(iris_export_xml_calls_extracted);
     RUN_TEST(iris_export_xml_multi_class);
+    RUN_TEST(iris_export_xml_long_property_parameter_nul_terminated);
 
     /* R box-module imports + member calls */
     RUN_TEST(extract_r_box_use_imports_issue218);
