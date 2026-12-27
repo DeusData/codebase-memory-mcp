@@ -3585,9 +3585,14 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
     const char *member = imported ? ts_import_export_name(ctx, tag_name) : tag_name;
     const CBMRegisteredFunc *f =
         module ? cbm_registry_lookup_symbol(ctx->registry, module, member) : NULL;
+    /* A re-export can already bind the exact function QN, even when the
+     * JSX tag and the declaration have different names. */
+    bool exact = !f && imported && module && !ts_is_namespace_import(ctx, tag_name);
+    if (exact)
+        f = cbm_registry_lookup_func(ctx->registry, module);
     if (!f) {
         ts_emit_unresolved_call_at(ctx, tag_name, "jsx_component_not_in_registry", tag);
-    } else if (member != tag_name) {
+    } else if (exact || member != tag_name) {
         ts_emit_resolved_call_reason_at(ctx, f->qualified_name, "lsp_import_alias", 0.95f, tag_name,
                                         tag);
     } else {

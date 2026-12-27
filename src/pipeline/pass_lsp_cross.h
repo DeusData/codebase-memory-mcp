@@ -203,7 +203,7 @@ void cbm_pxc_free_import_map(const char **keys, const char **vals, int count);
 
 /* ── JS/TS barrel registry ──
  *
- * A JS/TS named import whose IMPORTS edge lands on a barrel (a Folder through
+ * A JS/TS named or default import that lands on a barrel (a Folder through
  * its index file, or a module that only re-exports the name) binds the
  * definition the barrel's re-export chain reaches. The (barrel, name) ->
  * definition answers are computed once per pass, after every IMPORTS edge
@@ -218,8 +218,8 @@ typedef struct CBMTsBarrels CBMTsBarrels;
 
 CBMTsBarrels *cbm_pxc_ts_barrels_new(void);
 void cbm_pxc_ts_barrels_free(CBMTsBarrels *barrels);
-/* Record the member a JS/TS named import binds from `target`, the node its
- * IMPORTS edge reaches. Default, namespace and re-export records, and other
+/* Record the member a JS/TS named or default import binds from `target`, the node its
+ * IMPORTS edge reaches. Namespace and re-export records, and other
  * languages, are ignored. NULL barrels is a no-op. */
 void cbm_pxc_ts_barrels_request(CBMTsBarrels *barrels, const char *rel_path, const CBMImport *imp,
                                 const cbm_gbuf_node_t *target);

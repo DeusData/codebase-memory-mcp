@@ -2896,8 +2896,10 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      of `map` on it is one of the language and no longer listed as unresolved.
  *      An index built before lists those calls for its unchanged files, so it
  *      rebuilds once on upgrade.
+ *  92: JS/TS imports through re-export chains now reach named default
+ *      definitions. Rebuild once to repair calls in unchanged files.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 91 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 92 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

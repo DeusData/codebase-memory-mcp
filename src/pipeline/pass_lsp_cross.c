@@ -2902,7 +2902,7 @@ static char *pxc_import_value_qn(const cbm_gbuf_t *gbuf, CBMLanguage lang,
  * ES rules). Two different definitions have no answer.
  *
  * Shape (the one the shared cross-file registries use): while the IMPORTS
- * passes create the edges, they record each JS/TS named import's (target,
+ * passes create the edges, they record each JS/TS import's (target,
  * member) request and each file's scope. Once every IMPORTS edge exists, each
  * distinct request is answered once and the registry is published; the
  * import-map builders of both drivers only read it.
@@ -3284,7 +3284,7 @@ static void pxc_rx_from(pxc_rx_ctx_t *c, pxc_rx_export_t *e, const cbm_gbuf_node
 
 /* A line of a file's scope (doclink_ts.c) that the search reads: its imports (I,
  * with `imports`), its `export *` lines (A), the names it exports (F S L E, D
- * when it is exported under its own name), an export that could not be read (U)
+ * when exported), an export that could not be read (U)
  * and whether it is a module (M). */
 static bool pxc_ts_line_counts(const char *line, size_t len, bool imports) {
     if (len == 0 || !strchr(imports ? "IAFSLEDUM" : "AFSLEDUM", line[0])) {
@@ -3298,7 +3298,7 @@ static bool pxc_ts_line_counts(const char *line, size_t len, bool imports) {
         flags--;
     }
     size_t n = (size_t)(line + len - flags);
-    return memchr(flags, 'e', n) != NULL && memchr(flags, 'd', n) == NULL;
+    return memchr(flags, 'e', n) != NULL;
 }
 
 /* A record of a file's scope, its fields as doclink_ts.c lists them, "" for a
@@ -3564,9 +3564,6 @@ static void pxc_rx_read_export(pxc_rx_ctx_t *c, const pxc_rx_reading_t *r,
         c->files.items[r->file].unread = true;
         return;
     }
-    if (strcmp(text, "default") == 0 && rec->kind != 'F') {
-        return; /* what a file exports by default is not looked up */
-    }
     pxc_rx_export_t e = {.file = r->file, .question = -1, .value = PXC_RX_UNKNOWN};
     const char *local = rec->kind == 'L' ? rec->field[SKIP_ONE] : rec->field[0];
     const pxc_ts_rec_t *import =
@@ -3591,6 +3588,10 @@ static void pxc_rx_read_export(pxc_rx_ctx_t *c, const pxc_rx_reading_t *r,
         }
     } else if (rec->kind != 'S') {
         e.own = text;
+        /* A named default declaration binds only "default" outside its file. */
+        if (rec->kind == 'D' && strchr(rec->field[SKIP_ONE], 'd')) {
+            text = "default";
+        }
     }
     pxc_rx_export(c, e, text);
 }
@@ -3843,25 +3844,27 @@ void cbm_pxc_ts_barrels_free(CBMTsBarrels *b) {
     cbm_free(CBM_MEM_CLASS_RESOLVE, b);
 }
 
-/* A named import binds `member`; a default import binds the default export
- * and a namespace import the module object, so neither names a member a
- * barrel could re-export. A CommonJS `const { m } = require('./x')` row
- * (CBM_IMPORT_KIND_REQUIRE_MEMBER) is bound at the call by the require-member
- * step, which joins the module's QN with the member (#3406): it keeps its
- * module target. */
-static bool pxc_import_binds_member(const CBMImport *imp) {
-    return cbm_import_binds_local(imp) && imp->kind == CBM_IMPORT_KIND_DEFAULT &&
-           !imp->is_default && imp->member && imp->member[0] && strcmp(imp->member, "default") != 0;
+/* Default imports bind the public name "default" regardless of the local
+ * alias. Namespace and require-member imports keep their module target. */
+static const char *pxc_import_member(const CBMImport *imp) {
+    if (!imp || !cbm_import_binds_local(imp) || imp->kind != CBM_IMPORT_KIND_DEFAULT) {
+        return NULL;
+    }
+    if (imp->is_default) {
+        return "default";
+    }
+    return imp->member && imp->member[0] ? imp->member : NULL;
 }
 
 void cbm_pxc_ts_barrels_request(CBMTsBarrels *b, const char *rel_path, const CBMImport *imp,
                                 const cbm_gbuf_node_t *target) {
-    if (!b || !rel_path || !imp || !target || !pxc_label_is_container(target->label) ||
-        !pxc_import_binds_member(imp) || !pxc_is_js_family(cbm_language_for_filename(rel_path))) {
+    const char *member = pxc_import_member(imp);
+    if (!b || !rel_path || !target || !pxc_label_is_container(target->label) || !member ||
+        !pxc_is_js_family(cbm_language_for_filename(rel_path))) {
         return;
     }
     char key[CBM_SZ_512];
-    if (!pxc_rx_key(key, sizeof(key), target->id, imp->member) || cbm_ht_has(b->requests, key)) {
+    if (!pxc_rx_key(key, sizeof(key), target->id, member) || cbm_ht_has(b->requests, key)) {
         return;
     }
     pxc_barrel_req_t *r = (pxc_barrel_req_t *)cbm_arena_calloc(&b->arena, sizeof(*r));
@@ -4007,12 +4010,11 @@ static const cbm_gbuf_node_t *pxc_ts_barrel_def(const cbm_gbuf_t *gbuf, const CB
         imp = it;
     }
     char key[CBM_SZ_512];
-    if (!imp || !pxc_import_binds_member(imp) ||
-        !pxc_rx_key(key, sizeof(key), target->id, imp->member)) {
+    *member = pxc_import_member(imp);
+    if (!*member || !pxc_rx_key(key, sizeof(key), target->id, *member)) {
         return NULL;
     }
     const pxc_barrel_req_t *r = (const pxc_barrel_req_t *)cbm_ht_get(b->requests, key);
-    *member = imp->member;
     return r && r->def_id ? cbm_gbuf_find_by_id(gbuf, r->def_id) : NULL;
 }
 

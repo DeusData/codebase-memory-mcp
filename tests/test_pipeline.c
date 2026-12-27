@@ -12409,6 +12409,80 @@ TEST(pipeline_closure_repair_body_edit_converges_with_fresh_full) {
     PASS();
 }
 
+/* #3412: follow a renamed default across a star and an explicit default
+ * through a second barrel. Editing any link must preserve the same targets. */
+static int check_default_barrel(bool parallel) {
+    char tmp[] = "/tmp/cbm_default_barrel_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    const char *files[][2] = {
+        {"Screen.tsx",
+         "import { Badge } from './ui'; export function Screen(){ return <Badge />; }"},
+        {"ui/index.ts", "export * from './components'; export { default } from './Named';"
+                        "export { default as Pill } from './Pill';"},
+        {"ui/Pill/index.tsx", "const Pill = () => <span />; export default Pill;"},
+        {"ui/components.ts", "export { default as Badge } from './Pill';"},
+        {"ui/Named.tsx", "export default function Named(){ return <span />; }"},
+        {"Alias.tsx", "import Label from './ui'; export function Alias(){ return <Label />; }"},
+        {"Direct.tsx",
+         "import Pill from './ui/Pill'; export function Direct(){ return <Pill />; }"},
+        {"Original.tsx",
+         "import { Pill } from './ui'; export function Original(){ return <Pill />; }"},
+        {"decoy.tsx", "export function Pill(){ return <div />; }"},
+    };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        write_temp_file(tmp, files[i][0], files[i][1]);
+    }
+    /* Cross the parallel dispatch threshold and keep edits small. */
+    for (int i = 0; i < 60; i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "pad/file%d.ts", i);
+        write_temp_file(tmp, path, "export {};\n");
+    }
+    char db[512];
+    snprintf(db, sizeof(db), "%s/default.db", tmp);
+    for (int step = 0; step <= 3; step++) {
+        if (step > 0) {
+            char source[256];
+            snprintf(source, sizeof(source), "%s\n// edit\n", files[step - 1][1]);
+            write_temp_file(tmp, files[step - 1][0], source);
+        }
+        XlangEnvSave save = xlang_env_select(parallel);
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+        int rc = pipeline ? cbm_pipeline_run(pipeline) : -1;
+        xlang_env_restore(&save);
+        ASSERT_EQ(rc, 0);
+        const char *project = cbm_pipeline_project_name(pipeline);
+        cbm_store_t *s = cbm_store_open_path(db);
+        ASSERT_NOT_NULL(s);
+        int direct = idx_edges(s, project, "CALLS", "Direct.tsx", "Pill", "ui/Pill/index.tsx");
+        int original = idx_edges(s, project, "CALLS", "Original.tsx", "Pill", "ui/Pill/index.tsx");
+        int chain = idx_edges(s, project, "CALLS", "Screen.tsx", "Pill", "ui/Pill/index.tsx");
+        int alias = idx_edges(s, project, "CALLS", "Alias.tsx", "Named", "ui/Named.tsx");
+        int decoy = idx_edges(s, project, "CALLS", "Screen.tsx", "Pill", "decoy.tsx");
+        cbm_store_close(s);
+        cbm_pipeline_free(pipeline);
+        if (step > 0) {
+            ASSERT_EQ(cbm_pipeline_incremental_test_last_route(),
+                      CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        }
+        ASSERT_EQ(original, 1);
+        ASSERT_EQ(direct, 1);
+        ASSERT_EQ(chain, 1);
+        ASSERT_EQ(alias, 1);
+        ASSERT_EQ(decoy, 0);
+    }
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_default_barrel_sequential) {
+    return check_default_barrel(false);
+}
+
+TEST(pipeline_default_barrel_parallel) {
+    return check_default_barrel(true);
+}
+
 /* A barrel's `export *` moves to another module; no definition changes. The
  * importer's CALLS follow the barrel's re-export lines, so after the
  * incremental run they must equal a clean rebuild: run() calls b.ts's pick,
@@ -61351,6 +61425,8 @@ SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(pipeline_dbt_jinja_lineage);
     RUN_TEST(pipeline_parallel_manifest_is_byte_stable_above_threshold);
     RUN_TEST(pipeline_closure_repair_body_edit_converges_with_fresh_full);
+    RUN_TEST(pipeline_default_barrel_sequential);
+    RUN_TEST(pipeline_default_barrel_parallel);
     RUN_TEST(pipeline_incremental_barrel_reexport_switch_matches_full);
     RUN_TEST(pipeline_incremental_root_path_refreshed_across_directories);
     RUN_TEST(pipeline_closure_repair_removed_def_drops_dependent_edge);
