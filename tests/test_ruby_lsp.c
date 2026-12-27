@@ -1998,6 +1998,45 @@ static bool rubylsp_order_edges(bool reversed, bool *ctor, bool *label, bool *du
     return true;
 }
 
+TEST(rubylsp_cross_reopening_uses_unique_defining_root) {
+    CBMLSPDef defs[9];
+    cross_def(&defs[0], "p.patch.test.x.Widget", "Widget", "Class", "p.patch.test.x", NULL, NULL);
+    cross_def(&defs[1], "p.core.lib.a.Widget", "Widget", "Class", "p.core.lib.a", NULL, NULL);
+    cross_def(&defs[2], "p.core.lib.z.Widget", "Widget", "Class", "p.core.lib.z", NULL, "Base");
+    cross_def(&defs[3], "p.core.lib.z.Widget.direct", "direct", "Method", "p.core.lib.z",
+              "p.core.lib.z.Widget", NULL);
+    cross_def(&defs[4], "p.core.lib.z.Base", "Base", "Class", "p.core.lib.z", NULL, NULL);
+    cross_def(&defs[5], "p.core.lib.z.Base.inherited", "inherited", "Method", "p.core.lib.z",
+              "p.core.lib.z.Base", NULL);
+    cross_def(&defs[6], "p.patch.test.x.Widget.direct", "direct", "Method", "p.patch.test.x",
+              "p.patch.test.x.Widget", NULL);
+    cross_def(&defs[7], "p.core.lib.z.Widget.extra", "extra", "Method", "p.core.lib.z",
+              "p.core.lib.z.Widget", NULL);
+    cross_def(&defs[8], "p.other.lib.y.Widget", "Widget", "Class", "p.other.lib.y", NULL, "Base");
+
+    const char *src = "class Caller\n  def run\n    w = Widget.new\n    w.direct\n"
+                      "    w.inherited\n    w.extra\n  end\nend\n";
+    for (int count = 8; count <= 9; count++) {
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        CBMRubyCrossRegistry *sh = cbm_ruby_build_cross_registry(&arena, defs, count);
+        ASSERT(sh != NULL);
+        for (int patch = 0; patch <= 1; patch++) {
+            const char *mod = patch ? "p.patch.test.c" : "p.client.lib.c";
+            const char *caller = patch ? "p.patch.test.c.Caller.run" : "p.client.lib.c.Caller.run";
+            CBMResolvedCallArray out = {0};
+            cbm_run_ruby_lsp_cross_with_registry(&arena, src, (int)strlen(src), mod, sh, NULL, NULL,
+                                                 0, NULL, &out);
+            ASSERT(out_has(&out, caller, "p.core.lib.z.Widget.extra") == (count == 8));
+            ASSERT(out_has(&out, caller, "p.core.lib.z.Base.inherited") == (count == 8));
+            ASSERT(out_has(&out, caller, "p.patch.test.x.Widget.direct") == (patch != 0));
+            ASSERT(out_has(&out, caller, "p.core.lib.z.Widget.direct") == (!patch && count == 8));
+        }
+        cbm_arena_destroy(&arena);
+    }
+    PASS();
+}
+
 TEST(rubylsp_cross_same_named_classes_stay_in_their_package) {
     /* Two packages of one repository each declare their own Topic. A call
      * from inside a package reaches that package's Topic, never the other's;
@@ -2372,6 +2411,7 @@ void suite_ruby_lsp(void) {
     RUN_TEST(rubylsp_cross_compact_class_name);
     RUN_TEST(rubylsp_cross_registry_built_once_serves_many_files);
     RUN_TEST(rubylsp_cross_reopened_class_work_is_bounded);
+    RUN_TEST(rubylsp_cross_reopening_uses_unique_defining_root);
     RUN_TEST(rubylsp_cross_same_named_classes_stay_in_their_package);
     RUN_TEST(rubylsp_cross_ambiguous_nested_constant_does_not_fall_through);
     RUN_TEST(rubylsp_cross_registry_is_def_order_independent);
