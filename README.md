@@ -345,6 +345,7 @@ The install script placed beside the binary is **reported, not deleted**: uninst
 - **BM25 full-text search** via SQLite FTS5 with `cbm_camel_split` tokenizer (camelCase / snake_case aware)
 - **Structural search** (`search_graph`): regex name patterns, label filters, min/max degree, file scoping
 - **Code search** (`search_code`): graph-augmented grep over indexed files only
+- **Test callers** — `search_graph(exclude_test_callers=true)` ignores incoming links from nodes marked as tests, test suites or test helpers. The displayed incoming count and degree filters use that count. Test symbols remain searchable and outgoing counts stay unchanged. This option applies to structural searches with no BM25 `query`.
 
 ### Documentation connected to code
 

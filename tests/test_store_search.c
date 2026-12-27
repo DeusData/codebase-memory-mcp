@@ -739,6 +739,68 @@ static int search_result_index_by_name(const cbm_search_output_t *out, const cha
     return -1;
 }
 
+TEST(store_search_exclude_test_callers) {
+    int64_t ids[3];
+    cbm_store_t *s = setup_search_store(ids);
+    /* A test case and a helper call ProcessOrder alongside SubmitOrder.
+     * Caller roles come from the index, even in an ordinary source file. */
+    cbm_node_t source = {.project = "test",
+                         .label = "Function",
+                         .name = "Example",
+                         .qualified_name = "test.service.Example",
+                         .file_path = "service.go",
+                         .properties_json = "{\"is_test\":true}"};
+    cbm_edge_t call = {.project = "test",
+                       .source_id = cbm_store_upsert_node(s, &source),
+                       .target_id = ids[1],
+                       .type = "CALLS"};
+    ASSERT_TRUE(cbm_store_insert_edge(s, &call) > 0);
+    source.name = "Fixture";
+    source.qualified_name = "test.service.Fixture";
+    source.properties_json = "{\"test_role\":\"helper\"}";
+    call.source_id = cbm_store_upsert_node(s, &source);
+    ASSERT_TRUE(cbm_store_insert_edge(s, &call) > 0);
+
+    cbm_search_params_t p = {
+        .project = "test", .name_pattern = "^ProcessOrder$", .min_degree = -1, .max_degree = -1};
+    cbm_search_output_t out = {0};
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.count, 1);
+    ASSERT_EQ(out.results[0].in_degree, 3);
+    cbm_store_search_free(&out);
+
+    p.exclude_test_callers = true;
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.count, 1);
+    ASSERT_EQ(out.results[0].in_degree, 1);
+    cbm_store_search_free(&out);
+    p.max_degree = 0;
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, 0);
+    cbm_store_search_free(&out);
+
+    /* A mutable store must see a changed role on its next search. */
+    source.name = "SubmitOrder";
+    source.qualified_name = "test.main.SubmitOrder";
+    source.properties_json = "{\"test_role\":\"case\"}";
+    ASSERT_EQ(cbm_store_upsert_node(s, &source), ids[0]);
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, 1);
+    ASSERT_EQ(out.count, 1);
+    ASSERT_EQ(out.results[0].in_degree, 0);
+    cbm_store_search_free(&out);
+
+    /* Test nodes themselves stay visible, with their outgoing links. */
+    p.name_pattern = "^Fixture$";
+    p.max_degree = 1;
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.count, 1);
+    ASSERT_EQ(out.results[0].out_degree, 1);
+    cbm_store_search_free(&out);
+    cbm_store_close(s);
+    PASS();
+}
+
 TEST(store_search_degree_filter) {
     int64_t ids[3];
     cbm_store_t *s = setup_search_store(ids);
@@ -2589,6 +2651,7 @@ SUITE(store_search) {
     RUN_TEST(store_search_by_file_pattern);
     RUN_TEST(store_search_file_pattern_substring_issue200);
     RUN_TEST(store_search_pagination);
+    RUN_TEST(store_search_exclude_test_callers);
     RUN_TEST(store_search_degree_filter);
     RUN_TEST(store_search_degree_counts_inherits);
     RUN_TEST(store_search_degree_calls_plus_inherits_no_double_count);

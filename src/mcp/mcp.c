@@ -600,6 +600,8 @@ static const tool_def_t TOOLS[] = {
      "across /; without wildcards, matches a path substring. ASCII case-insensitive.\"},"
      "\"kind\":{\"type\":\"string\",\"description\":\"Resource kind, e.g. Deployment.\"},"
      "\"namespace\":{\"type\":\"string\",\"description\":\"Resource namespace.\"},"
+     "\"exclude_test_callers\":{\"type\":\"boolean\",\"description\":"
+     "\"Ignore links from tests in incoming counts and degree filters.\"},"
      "\"relationship\":{\"type\":\"string\"},\"min_degree\":{\"type\":\"integer\"},"
      "\"max_degree\":{\"type\":\"integer\"},\"exclude_entry_points\":{\"type\":\"boolean\"},"
      "\"include_connected\":{\"type\":\"boolean\"},\"semantic_query\":{"
@@ -5890,6 +5892,7 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
         .file_pattern = file_pattern,
         .relationship = relationship,
         .exclude_entry_points = exclude_entry_points,
+        .exclude_test_callers = cbm_mcp_get_bool_arg(args, "exclude_test_callers"),
         .include_connected = include_connected,
         .prefer_definitions = prefer_definitions,
         .limit = limit,
