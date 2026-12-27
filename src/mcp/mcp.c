@@ -18584,6 +18584,7 @@ typedef struct {
     uint64_t elapsed_ms;
     bool include_phase_timings;
     bool hint_path_filter; /* a search with a '/' file_pattern returned no matches */
+    bool hint_phrase;      /* a literal search for several words returned no matches */
 } search_metrics_t;
 
 #ifdef CBM_ENABLE_TEST_SEAMS
@@ -18683,6 +18684,11 @@ static int search_result_cmp(const void *a, const void *b) {
     "src/**/*.c), and {a,b} alternatives are not part of its glob; to scope by folder "  \
     "or alternatives use path_filter (regex on the repo-relative path, e.g. ^src/cli/ "  \
     "or \\.(c|h)$)"
+
+#define SEARCH_CODE_PHRASE_HINT                                                        \
+    "no results; every word of the pattern must be on one line, spelled as given and " \
+    "in this order; try fewer words, or search by meaning with search_graph "          \
+    "semantic_query (needs a moderate or full index)"
 
 /* A file_pattern containing '/' is matched against the whole repo-relative path, like
  * search_graph's file_pattern: '*' and '**' match any run of characters including '/', a
@@ -19344,6 +19350,8 @@ static char *assemble_search_output_toon(search_result_t *sr, int sr_count, grep
     }
     if (metrics->hint_path_filter) {
         cbm_tree_scalar_str(&sb, "hint", SEARCH_CODE_PATH_HINT);
+    } else if (metrics->hint_phrase) {
+        cbm_tree_scalar_str(&sb, "hint", SEARCH_CODE_PHRASE_HINT);
     }
     if (metrics->elapsed_ms >= SEARCH_SLOW_MS) {
         cbm_tree_scalar_str(&sb, "warning_slow",
@@ -19586,6 +19594,8 @@ static char *assemble_search_output(
     }
     if (metrics->hint_path_filter) {
         yyjson_mut_obj_add_str(doc, root_obj, "hint", SEARCH_CODE_PATH_HINT);
+    } else if (metrics->hint_phrase) {
+        yyjson_mut_obj_add_str(doc, root_obj, "hint", SEARCH_CODE_PHRASE_HINT);
     }
 
     char *json = yy_doc_to_str(doc);
@@ -21607,7 +21617,11 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
     /* If pattern contains whitespace and is not already a regex, convert to a
      * regex that matches all words in order: "foo bar baz" → "foo.*bar.*baz".
      * This avoids requiring the exact phrase as a contiguous substring. */
+    bool is_phrase = false; /* at least two words */
     if (!use_regex && strpbrk(pattern, " \t")) {
+        const char *first_word = pattern + strspn(pattern, " \t");
+        const char *gap = strpbrk(first_word, " \t");
+        is_phrase = gap && gap[strspn(gap, " \t")] != '\0';
         size_t plen = strlen(pattern);
         /* Worst case: every char is a space → ".*" between each char */
         char *regex_pat = malloc(plen * 3 + 1);
@@ -21940,6 +21954,7 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
     }
     bool warn_literal_pipe = pat_has_pipe && !use_regex;
     metrics.hint_path_filter = file_pattern && strpbrk(file_pattern, "/{") && gm_count == 0;
+    metrics.hint_phrase = is_phrase && gm_count == 0;
     /* Every render below re-checks each result's file against the root; one
      * containment for the request keeps that to one resolution per file. */
     root_containment_t request_containment;
