@@ -486,8 +486,7 @@ static int semantic_manifest_control_entry(semantic_manifest_builder_t *builder,
     if (info.is_symlink)
         return 0;
     if (info.is_directory) {
-        if (cbm_should_skip_dir(name, CBM_MODE_FULL) ||
-            cbm_pipeline_relpath_is_excluded(rel_path, excluded_dirs, excluded_count))
+        if (cbm_pipeline_walk_skips_dir(name, rel_path, excluded_dirs, excluded_count))
             return 0;
         return semantic_manifest_walk_controls(builder, project, abs_path, rel_path, depth + 1,
                                                excluded_dirs, excluded_count);
@@ -4156,7 +4155,11 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         decline = "alloc";
         goto done;
     }
-    plan_aliases = cbm_load_path_aliases_excluded(cbm_pipeline_repo_path(p), NULL, 0);
+    char **excluded_dirs = NULL;
+    int excluded_count = 0;
+    cbm_pipeline_get_excluded(p, &excluded_dirs, &excluded_count);
+    plan_aliases =
+        cbm_load_path_aliases_excluded(cbm_pipeline_repo_path(p), excluded_dirs, excluded_count);
     bool governed_seeded = false;
     for (int i = 0; i < fresh_count; i++) {
         const cbm_file_hash_t *old_row = cbm_ht_get(stored_by_path, fresh[i].rel_path);

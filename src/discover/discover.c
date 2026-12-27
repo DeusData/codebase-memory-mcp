@@ -497,6 +497,13 @@ bool cbm_discover_config_only_dir(const char *dirname) {
     return dirname && str_in_list(dirname, CONFIG_ONLY_DIRS);
 }
 
+bool cbm_discover_config_only_path(const char *rel_path, const cbm_gitignore_t *cbmignore) {
+    const char *slash = rel_path ? strrchr(rel_path, '/') : NULL;
+    return cbm_discover_config_only_dir(slash ? slash + SKIP_ONE : rel_path) &&
+           !cbm_discover_path_in_jvm_package(rel_path) &&
+           !(cbmignore && cbm_gitignore_match_result(cbmignore, rel_path, true) < 0);
+}
+
 bool cbm_discover_venv_candidate(const char *name) {
     return name && strcmp(name, VENV_DIR_NAME) == 0;
 }
@@ -658,19 +665,25 @@ static bool file_list_should_stop(file_list_t *fl) {
     return fl->failed || fl->limit_exceeded;
 }
 
-static void file_list_add_excluded(file_list_t *fl, const char *rel_path) {
-    if (!fl->collect_excluded || !rel_path || rel_path[0] == '\0') {
-        return;
-    }
+/* Room for one more excluded directory; false (and failed) without memory. */
+static bool file_list_reserve_excluded(file_list_t *fl) {
     if (fl->excluded_count >= fl->excluded_cap) {
         int new_cap = fl->excluded_cap ? fl->excluded_cap * PAIR_LEN : CBM_SZ_64;
         char **grown = realloc(fl->excluded, new_cap * sizeof(char *));
         if (!grown) {
             fl->failed = true;
-            return;
+            return false;
         }
         fl->excluded = grown;
         fl->excluded_cap = new_cap;
+    }
+    return true;
+}
+
+static void file_list_add_excluded(file_list_t *fl, const char *rel_path) {
+    if (!fl->collect_excluded || !rel_path || rel_path[0] == '\0' ||
+        !file_list_reserve_excluded(fl)) {
+        return;
     }
     char *copy = strdup(rel_path);
     if (!copy) {
@@ -2190,6 +2203,10 @@ static cbm_discover_status_t discover_impl(const char *repo_path, const cbm_disc
         fl.resource_policy->max_directories.value < 1U) {
         file_list_resource_violation(&fl, CBM_INDEX_RESOURCE_DIRECTORIES, 1,
                                      fl.resource_policy->max_directories.value);
+    }
+    if (fl.collect_excluded) {
+        /* An empty list is still a list: NULL would say that nothing was decided. */
+        (void)file_list_reserve_excluded(&fl);
     }
     walk_cache_dir_snapshot();
     walk_dir(repo_path, "", opts, gitignore, ancestors.chain, global_gi, cbmignore, &fl);
