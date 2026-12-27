@@ -1953,6 +1953,43 @@ TEST(kotlin_class) {
     PASS();
 }
 
+/* Issue #1557: the grammar parses `interface X` as a class_declaration, told
+ * apart only by its keyword token. Every spelling of an interface is one; an
+ * annotation, enum, data, sealed or abstract class and an object are not, nor
+ * is a class that only holds an interface. */
+TEST(kotlin_interface_label) {
+    CBMFileResult *r = extract("interface Repo {\n    fun find(id: String): String\n}\n"
+                               "interface Marker\n"
+                               "fun interface Mapper {\n    fun map(x: Int): Int\n}\n"
+                               "sealed interface Shape\n"
+                               "internal interface Source<out T> : Marker {\n    fun next(): T\n}\n"
+                               "annotation class Fancy\n"
+                               "enum class Color { RED, GREEN }\n"
+                               "data class Point(val x: Int) : Shape\n"
+                               "sealed class Tree\n"
+                               "abstract class Base\n"
+                               "object Single : Marker\n"
+                               "class Outer {\n    interface Inner {\n        fun go()\n    }\n}\n",
+                               CBM_LANG_KOTLIN, "t", "Kinds.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const char *const interfaces[] = {"Repo",  "Marker", "Mapper",
+                                             "Shape", "Source", "Inner"};
+    for (size_t i = 0; i < sizeof(interfaces) / sizeof(interfaces[0]); i++) {
+        ASSERT(has_def(r, "Interface", interfaces[i]));
+        ASSERT_FALSE(has_def(r, "Class", interfaces[i]));
+    }
+    static const char *const classes[] = {"Fancy", "Color",  "Point", "Tree",
+                                          "Base",  "Single", "Outer"};
+    for (size_t i = 0; i < sizeof(classes) / sizeof(classes[0]); i++) {
+        ASSERT(has_def(r, "Class", classes[i]));
+        ASSERT_FALSE(has_def(r, "Interface", classes[i]));
+    }
+    ASSERT(has_def(r, "Method", "find"));
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Scala --- */
 TEST(scala_function) {
     CBMFileResult *r =
@@ -25258,6 +25295,7 @@ SUITE(extraction) {
     RUN_TEST(swift_protocol);
     RUN_TEST(kotlin_function);
     RUN_TEST(kotlin_class);
+    RUN_TEST(kotlin_interface_label);
     RUN_TEST(scala_function);
     RUN_TEST(scala_class);
     RUN_TEST(extract_scala_named_infix_call_names_its_receiver);
