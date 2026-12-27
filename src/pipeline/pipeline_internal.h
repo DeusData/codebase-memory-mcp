@@ -2891,11 +2891,11 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      comment behind a Kotlin import is no part of the name (pass_pkgmap.c,
  *      extract_imports.c). An index built before lacks these imports and the
  *      packages of the .proto and Groovy files, so it rebuilds once on upgrade.
- *  91: Python: a type written through its module (`def f(x: models.User)`, also
- *      after `import shop.models [as m]`) names the class there, and a call on
- *      such a value reaches its method (py_lsp.c, pass_lsp_cross.c). An index
- *      built before lacks those calls for its unchanged files, so it rebuilds
- *      once on upgrade.
+ *  91: JavaScript: an untyped parameter that every call in the file gives an
+ *      array of strings, numbers or booleans has that type (ts_lsp.c), so a call
+ *      of `map` on it is one of the language and no longer listed as unresolved.
+ *      An index built before lists those calls for its unchanged files, so it
+ *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
 enum { CBM_SEMANTIC_INDEX_VERSION = 91 };
 
