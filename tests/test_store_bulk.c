@@ -418,6 +418,79 @@ TEST(unresolved_candidate_index_tracks_replacement_pruning_and_markers) {
     PASS();
 }
 
+TEST(unresolved_leaf_lookup_pages_from_candidate_index) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    const char *project = "leaf";
+    ASSERT_EQ(cbm_store_upsert_project(s, project, "/tmp/leaf"), CBM_STORE_OK);
+    const char *paths[] = {"a.js", "b.js", "test.js"};
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        ASSERT_EQ(cbm_store_upsert_file_hash(s, project, paths[i], "fixture", 0, 0), CBM_STORE_OK);
+    }
+    cbm_node_t node = {.project = project,
+                       .label = "Function",
+                       .name = "test",
+                       .qualified_name = "leaf.test",
+                       .file_path = "test.js",
+                       .properties_json = "{\"test_role\":\"helper\"}"};
+    ASSERT_GT(cbm_store_upsert_node(s, &node), 0);
+    cbm_coverage_row_t rows[] = {
+        {.rel_path = "a.js",
+         .kind = "unresolved_calls",
+         .detail = "[{\"caller\":\"leaf.a\",\"leaf\":\"target\","
+                   "\"reason\":\"unknown_receiver_type\",\"line\":3,\"start_byte\":10,"
+                   "\"end_byte\":16}]"},
+        {.rel_path = "b.js",
+         .kind = "unresolved_calls",
+         .detail = "[{\"caller\":\"leaf.b\",\"leaf\":\"target\","
+                   "\"reason\":\"method_not_in_registry\",\"line\":8,\"start_byte\":20,"
+                   "\"end_byte\":26}]"},
+        {.rel_path = "test.js",
+         .kind = "unresolved_calls",
+         .detail = "[{\"caller\":\"leaf.test\",\"leaf\":\"target\","
+                   "\"reason\":\"unknown_receiver_type\",\"line\":12}]"},
+    };
+    ASSERT_EQ(cbm_store_coverage_replace(s, project, rows, (int)(sizeof(rows) / sizeof(rows[0]))),
+              CBM_STORE_OK);
+    bool candidate_found = false;
+    ASSERT_EQ(cbm_store_coverage_has_unresolved_candidate(s, project, "target", &candidate_found),
+              CBM_STORE_OK);
+    ASSERT_FALSE(candidate_found);
+
+    cbm_unresolved_call_t *found = NULL;
+    int count = 0;
+    int total = 0;
+    ASSERT_EQ(cbm_store_unresolved_calls_by_leaf(s, project, "target", false, 0, 1, &found, &count,
+                                                 &total),
+              CBM_STORE_OK);
+    ASSERT_EQ(total, 2);
+    ASSERT_EQ(count, 1);
+    ASSERT_STR_EQ(found[0].caller_qn, "leaf.a");
+    cbm_store_unresolved_calls_free(found, count);
+
+    ASSERT_EQ(cbm_store_unresolved_calls_by_leaf(s, project, "target", true, 0, 10, &found, &count,
+                                                 &total),
+              CBM_STORE_OK);
+    ASSERT_EQ(total, 3);
+    ASSERT_EQ(count, 3);
+    cbm_store_unresolved_calls_free(found, count);
+    ASSERT_EQ(cbm_store_unresolved_calls_by_leaf(s, project, "absent", false, 0, 10, &found, &count,
+                                                 &total),
+              CBM_STORE_OK);
+    ASSERT_EQ(total, 0);
+    ASSERT_EQ(count, 0);
+    cbm_store_unresolved_calls_free(found, count);
+    /* Older indexes contain diagnostic rows without the bare-name keys. */
+    ASSERT_EQ(sqlite3_exec(cbm_store_get_db(s), "DELETE FROM index_unresolved_candidates", NULL,
+                           NULL, NULL),
+              SQLITE_OK);
+    ASSERT_EQ(cbm_store_unresolved_calls_by_leaf(s, project, "target", false, 0, 1, &found, &count,
+                                                 &total),
+              CBM_STORE_NOT_FOUND);
+    cbm_store_close(s);
+    PASS();
+}
+
 /* ── Suite ──────────────────────────────────────────────────────── */
 
 SUITE(store_bulk) {
@@ -426,6 +499,7 @@ SUITE(store_bulk) {
     RUN_TEST(coverage_meta_completeness_round_trip_and_failed_replace);
     RUN_TEST(unresolved_coverage_queries_use_file_and_candidate_indexes);
     RUN_TEST(unresolved_candidate_index_tracks_replacement_pruning_and_markers);
+    RUN_TEST(unresolved_leaf_lookup_pages_from_candidate_index);
     RUN_TEST(bulk_pragma_wal_invariant);
     RUN_TEST(bulk_pragma_end_wal_invariant);
 #ifndef _WIN32
