@@ -58760,6 +58760,106 @@ TEST(pipeline_php_receiver_check_work_grows_linearly) {
     PASS();
 }
 
+/* A static call on a class whose method the project does not declare (#1186):
+ * the class is absent, or its parent is a vendor class (every Eloquent model).
+ * `User::create()` then runs code outside the project and is no call of a
+ * policy's `create`. A project parent keeps the name guess: the engine may not
+ * have followed it. */
+static const char *const PHP_STATIC_FILES[][2] = {
+    {"app/Policies/AgencyPolicy.php",
+     "<?php\nnamespace App\\Policies;\n"
+     "class AgencyPolicy {\n    public static function create($u) { return true; }\n}\n"},
+    {"app/Policies/ClientPolicy.php",
+     "<?php\nnamespace App\\Policies;\n"
+     "class ClientPolicy {\n    public static function create($u) { return true; }\n}\n"},
+    {"app/Policies/OnlyPolicy.php",
+     "<?php\nnamespace App\\Policies;\n"
+     "class OnlyPolicy {\n    public static function forceMake($u) { return true; }\n}\n"},
+    {"app/Models/HasSlug.php", "<?php\nnamespace App\\Models;\n"
+                               "trait HasSlug {\n"
+                               "    public static function findBySlug($s) { return $s; }\n}\n"},
+    {"app/Models/User.php", "<?php\nnamespace App\\Models;\n"
+                            "use Illuminate\\Database\\Eloquent\\Model;\n"
+                            "use Illuminate\\Database\\Eloquent\\Factories\\HasFactory;\n"
+                            "class User extends Model {\n    use HasFactory, HasSlug;\n}\n"},
+    {"app/Models/Base.php", "<?php\nnamespace App\\Models;\nclass Base {\n}\n"},
+    {"app/Models/Invoice.php", "<?php\nnamespace App\\Models;\nclass Invoice extends Base {\n}\n"},
+    /* Another language's class of the name says nothing about the PHP one. */
+    {"web/user.ts", "export class User {}\nexport class Post {}\n"},
+    {"app/Http/Ctl.php", "<?php\nnamespace App\\Http;\n"
+                         "use App\\Models\\User;\nuse App\\Models\\Invoice;\n"
+                         "use App\\Policies\\AgencyPolicy;\n"
+                         "class Ctl {\n"
+                         "    public function vendorParent() { return User::create([]); }\n"
+                         "    public function vendorOnly() { return User::forceMake([]); }\n"
+                         "    public function absent() { return Post::create([]); }\n"
+                         "    public function projectParent() { return Invoice::create([]); }\n"
+                         "    public function declared() { return AgencyPolicy::create([]); }\n"
+                         "    public function fromTrait() { return User::findBySlug('a'); }\n"
+                         "}\n"},
+};
+
+static int php_static_guess_case(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_php_static_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return -1;
+    }
+    char path[512];
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(PHP_STATIC_FILES) / sizeof(PHP_STATIC_FILES[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", tmp, PHP_STATIC_FILES[i][0]);
+        ok = th_write_file(path, PHP_STATIC_FILES[i][1]) == 0;
+    }
+    for (int i = 0; ok && parallel && i < 55; i++) {
+        char source[128];
+        snprintf(path, sizeof(path), "%s/pad/pad%02d.php", tmp, i);
+        snprintf(source, sizeof(source), "<?php\nfunction pad%02d() { return %d; }\n", i, i);
+        ok = th_write_file(path, source) == 0;
+    }
+    int wrong = -1;
+    if (ok) {
+        XlangEnvSave save = xlang_env_select(parallel);
+        char db_path[512];
+        snprintf(db_path, sizeof(db_path), "%s/static.db", tmp);
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        bool ran = pipeline && cbm_pipeline_run(pipeline) == 0;
+        cbm_store_t *s = ran ? cbm_store_open_path(db_path) : NULL;
+        if (s) {
+            static const struct {
+                const char *caller;
+                const char *callee;
+                int want;
+            } calls[] = {{"vendorParent", "create", 0}, {"vendorOnly", "forceMake", 0},
+                         {"absent", "create", 0},       {"projectParent", "create", 1},
+                         {"declared", "create", 1},     {"fromTrait", "findBySlug", 1}};
+            wrong = 0;
+            for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+                int got = named_edge_count(s, cbm_pipeline_project_name(pipeline), "CALLS",
+                                           calls[i].caller, calls[i].callee);
+                if (got != calls[i].want) {
+                    printf("  [%s] %s -> %s: got %d, want %d\n", parallel ? "par" : "seq",
+                           calls[i].caller, calls[i].callee, got, calls[i].want);
+                    wrong++;
+                }
+            }
+            cbm_store_close(s);
+        }
+        cbm_pipeline_free(pipeline);
+        xlang_env_restore(&save);
+    }
+    th_rmtree(tmp);
+    return wrong;
+}
+
+TEST(pipeline_php_static_call_on_vendor_method_binds_no_namesake_issue1186) {
+    int seq = php_static_guess_case(false);
+    int par = php_static_guess_case(true);
+    ASSERT_EQ(seq, 0);
+    ASSERT_EQ(par, 0);
+    PASS();
+}
+
 /* The index answers PHP's unindexed-receiver check exactly as the scan does.
  * Seeded rows and calls over three callers (one pair of caller and leaf that
  * spells the same text around the key's separator as another pair), exact /
@@ -58776,8 +58876,8 @@ TEST(pipeline_lsp_index_php_receiver_check_agrees_with_the_scan) {
     static const char *const callees[] = {"V.A.m1", "V.B.m1", "V.A.m1",  "V.B.m1",  "W.A.m2",
                                           "m1",     ".m1",    "V.B.run", "V.B.g|m1"};
     static const char *const strategies[] = {"php_method_typed_unindexed",
-                                             "php_method_typed_unindexed",
-                                             "php_method_typed_unindexed", "php_method_typed"};
+                                             "php_method_typed_unindexed", "php_static_unindexed",
+                                             "php_method_typed"};
     static const char *const names[] = {"x.m1", "m2", "run", "y.run", "m1", "B::m1", "g|m1"};
     static const uint32_t spans[][2] = {{0, 0}, {0, 0}, {10, 20}, {30, 40}, {5, 5}, {9, 3}};
     cbm_registry_t *registry = cbm_registry_new();
@@ -58831,14 +58931,15 @@ TEST(pipeline_lsp_index_php_receiver_check_agrees_with_the_scan) {
         }
         cbm_pipeline_lsp_index_t idx;
         cbm_pipeline_lsp_index_build(&idx, &arr, NULL, NULL, false);
-        bool by_index = cbm_pipeline_lsp_index_php_receiver_unindexed(&idx, &arr, &call, registry);
-        bool by_scan = cbm_pipeline_php_receiver_type_unindexed(&arr, &call, registry);
+        bool by_index =
+            cbm_pipeline_lsp_index_php_receiver_unindexed(&idx, &arr, &call, registry, NULL);
+        bool by_scan = cbm_pipeline_php_receiver_type_unindexed(&arr, &call, registry, NULL);
         cbm_pipeline_lsp_index_free(&idx);
         if (by_index != by_scan) {
             mismatches++;
         }
         /* With no project type every answering row says "suppress". */
-        answered += cbm_pipeline_php_receiver_type_unindexed(&arr, &call, no_types);
+        answered += cbm_pipeline_php_receiver_type_unindexed(&arr, &call, no_types, NULL);
         suppressed += by_scan;
     }
     cbm_registry_free(registry);
@@ -60443,6 +60544,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_lsp_index_own_caller_disagreement_ends_the_lookup);
     RUN_TEST(pipeline_lsp_index_empty_leaf_row_keeps_the_index_complete);
     RUN_TEST(pipeline_php_receiver_check_work_grows_linearly);
+    RUN_TEST(pipeline_php_static_call_on_vendor_method_binds_no_namesake_issue1186);
     RUN_TEST(pipeline_lsp_index_php_receiver_check_agrees_with_the_scan);
     RUN_TEST(pipeline_cross_file_method_defines_method_sequential);
     RUN_TEST(pipeline_cross_file_method_defines_method_venue_parity);

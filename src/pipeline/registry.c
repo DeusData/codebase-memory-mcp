@@ -6995,6 +6995,56 @@ static const char *member_named(const cbm_registry_t *r, const char *owner, cons
     return value != call ? key : NULL;
 }
 
+/* The next PHP type named `name`; *at walks the name's definitions. A type
+ * without a graph node counts: nothing says it is another language's. */
+static const char *next_php_type(const cbm_registry_t *r, const cbm_gbuf_t *gb, const char *name,
+                                 int *at, const cbm_gbuf_node_t **node) {
+    const char **qns = NULL;
+    int count = 0;
+    cbm_registry_find_by_name(r, name, &qns, &count);
+    while (*at < count) {
+        const char *qn = qns[(*at)++];
+        if (!cbm_label_is_type_like(cbm_registry_label_of(r, qn))) {
+            continue;
+        }
+        *node = gb ? cbm_gbuf_find_by_qn(gb, qn) : NULL;
+        if (!*node || !(*node)->file_path ||
+            cbm_language_for_filename(path_basename((*node)->file_path)) == CBM_LANG_PHP) {
+            return qn;
+        }
+    }
+    return NULL;
+}
+
+bool cbm_registry_php_static_outside(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                     const char *class_name, const char *method) {
+    if (!r || !class_name || !class_name[0] || !method) {
+        return false;
+    }
+    const cbm_gbuf_node_t *node = NULL;
+    const char *qn = NULL;
+    int at = 0;
+    while ((qn = next_php_type(r, gb, class_name, &at, &node)) != NULL) {
+        /* The parent is the first of the bases; its name may be qualified. */
+        const char *bases = node && node->properties_json
+                                ? strstr(node->properties_json, "\"base_classes\":[")
+                                : NULL;
+        bases = bases ? strchr(bases, '[') : NULL;
+        char base[CBM_SZ_256];
+        if (member_named(r, qn, method, true) || !next_base_class(&bases, base, sizeof(base)) ||
+            !base[0]) {
+            return false;
+        }
+        const char *parent = strrchr(base, '\\');
+        const cbm_gbuf_node_t *parent_node = NULL;
+        int parent_at = 0;
+        if (next_php_type(r, gb, parent ? parent + SKIP_ONE : base, &parent_at, &parent_node)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 cbm_resolution_t cbm_registry_resolve_own_member(const cbm_registry_t *r, const cbm_gbuf_t *gb,
                                                  const char *name, bool call, const char *scope_qn,
                                                  const char *module_qn,

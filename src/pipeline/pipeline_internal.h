@@ -3296,7 +3296,8 @@ const CBMResolvedCall *cbm_pipeline_lsp_index_find(const cbm_pipeline_lsp_index_
 bool cbm_pipeline_lsp_index_php_receiver_unindexed(const cbm_pipeline_lsp_index_t *idx,
                                                    const CBMResolvedCallArray *arr,
                                                    const CBMCall *call,
-                                                   const cbm_registry_t *registry);
+                                                   const cbm_registry_t *registry,
+                                                   const cbm_gbuf_t *gbuf);
 /* Emit the GRPC_CALLS edge of a Go call on a generated gRPC client of another
  * module: there is no definition to bind, but the client's type names the
  * service. False when the call is none. Both call passes ask here. */
