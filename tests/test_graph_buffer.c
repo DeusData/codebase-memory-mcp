@@ -1236,8 +1236,12 @@ TEST(gbuf_dump_registered_handlers_make_dependent_files) {
     const char *targets[] = {"h.php"};
     char **files = NULL;
     int count = 0;
-    int rc = cbm_store_get_dependent_files(s, "test", targets, 1, &files, &count);
+    int rc = cbm_store_get_dependent_files(s, "test", targets, 1, true, &files, &count);
     bool right = rc == CBM_STORE_OK && count == 1 && strcmp(files[0], "routes.php") == 0;
+    cbm_store_free_dependent_files(files, count);
+    /* No edge leads into h.php: without the registrations nothing depends on it. */
+    int by_edge = cbm_store_get_dependent_files(s, "test", targets, 1, false, &files, &count);
+    right = right && by_edge == CBM_STORE_OK && count == 0;
     cbm_store_free_dependent_files(files, count);
     cbm_store_close(s);
     (void)cbm_unlink(path);
