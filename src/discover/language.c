@@ -129,6 +129,15 @@ static const ext_entry_t EXT_TABLE[] = {
 
     /* Fortran. Upper-case suffixes are the C-preprocessed spellings of the
      * same free-form sources (#ifdef blocks); lookup is case-sensitive. */
+    {".f", CBM_LANG_FORTRAN},
+    {".for", CBM_LANG_FORTRAN},
+    {".ftn", CBM_LANG_FORTRAN},
+    {".f77", CBM_LANG_FORTRAN},
+    {".fpp", CBM_LANG_FORTRAN},
+    {".F", CBM_LANG_FORTRAN},
+    {".FOR", CBM_LANG_FORTRAN},
+    {".F77", CBM_LANG_FORTRAN},
+    {".FPP", CBM_LANG_FORTRAN},
     {".f03", CBM_LANG_FORTRAN},
     {".f08", CBM_LANG_FORTRAN},
     {".f90", CBM_LANG_FORTRAN},

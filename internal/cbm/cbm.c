@@ -4221,7 +4221,86 @@ const char *cbm_c_mask_crlf_splices(CBMArena *a, const char *source, int source_
     return out ? out : source;
 }
 
-/* The bytes the grammar parses. PHP that leaves PHP mode (`?> markup <?php`)
+/* A copy of `source` to rewrite in place, NUL-terminated; NULL on failure. */
+static char *parse_view_copy(CBMArena *a, const char *source, int source_len) {
+    char *view = (char *)cbm_arena_alloc(a, (size_t)source_len + SKIP_ONE);
+    if (view) {
+        memcpy(view, source, (size_t)source_len);
+        view[source_len] = '\0';
+    }
+    return view;
+}
+
+enum { FORTRAN_CONTINUATION_COLUMN = 5 }; /* column 6, counted from 0 */
+
+/* Fixed-form Fortran keeps columns 1 to 5 for labels and comment marks. A line
+ * whose text starts there with a letter that is no comment mark, or that ends
+ * in the `&` of free form, says the file is free form, whatever its extension
+ * (CP2K names free-form files `.F`). */
+static bool fortran_is_fixed_form(const char *source, int source_len) {
+    bool marks = false;
+    for (int i = 0; i < source_len;) {
+        int end = i;
+        while (end < source_len && source[end] != '\n') {
+            end++;
+        }
+        int last = end;
+        while (last > i && isspace((unsigned char)source[last - 1])) {
+            last--;
+        }
+        int first = i;
+        while (first < last && source[first] == ' ') {
+            first++;
+        }
+        char c = i < last ? source[i] : ' ';
+        bool comment = c == 'C' || c == 'c' || c == '*' || (first < last && source[first] == '!');
+        if (first < last && !comment && c != '#') {
+            if (first - i < FORTRAN_CONTINUATION_COLUMN && isalpha((unsigned char)source[first])) {
+                return false;
+            }
+            if (source[last - 1] == '&' && last - i <= 72) {
+                return false;
+            }
+        }
+        marks = marks || c == 'C' || c == 'c' || c == '*' ||
+                (first - i == FORTRAN_CONTINUATION_COLUMN && first < last && source[first] != '!');
+        i = end + SKIP_ONE;
+    }
+    return marks;
+}
+
+/* The grammar reads free form. In a fixed-form file a comment line starts with
+ * C, c or * in column 1, and `C     CALL OLD(N)` became a call; each such mark
+ * becomes `!`, and any continuation mark in column 6 becomes `&`. */
+static const char *fortran_mask_fixed_form(CBMArena *a, const char *source, int source_len) {
+    if (!a || !source || !fortran_is_fixed_form(source, source_len)) {
+        return source;
+    }
+    char *view = parse_view_copy(a, source, source_len);
+    if (!view) {
+        return source;
+    }
+    for (int i = 0; i < source_len;) {
+        int end = i;
+        while (end < source_len && source[end] != '\n') {
+            end++;
+        }
+        if (source[i] == 'C' || source[i] == 'c' || source[i] == '*') {
+            view[i] = '!';
+        } else if (end - i > FORTRAN_CONTINUATION_COLUMN &&
+                   strncmp(source + i, "     ", FORTRAN_CONTINUATION_COLUMN) == 0) {
+            char mark = source[i + FORTRAN_CONTINUATION_COLUMN];
+            if (!isspace((unsigned char)mark) && mark != '0' && mark != '!') {
+                view[i + FORTRAN_CONTINUATION_COLUMN] = '&';
+            }
+        }
+        i = end + SKIP_ONE;
+    }
+    return view;
+}
+
+/* The bytes the grammar parses. Fixed-form Fortran is rewritten to the free
+ * form its grammar reads. PHP that leaves PHP mode (`?> markup <?php`)
  * is parsed with its markup blanked (#2000), and a C-family line splice before
  * a CRLF is rewritten (#1546); both rewrites keep the length and every line
  * break, so offsets and line numbers still refer to the file on disk. Every
@@ -4233,6 +4312,9 @@ static const char *extract_parse_bytes(CBMArena *a, CBMLanguage language, const 
     }
     if (c_splice_lang(language)) {
         return cbm_c_mask_crlf_splices(a, source, source_len);
+    }
+    if (language == CBM_LANG_FORTRAN) {
+        return fortran_mask_fixed_form(a, source, source_len);
     }
     return source;
 }

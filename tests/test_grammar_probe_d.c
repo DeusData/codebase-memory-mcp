@@ -1792,6 +1792,118 @@ TEST(probe_wolfram_no_type_nodes) {
  * SUITE wiring
  * ══════════════════════════════════════════════════════════════════ */
 
+/* ══════════════════════════════════════════════════════════════════
+ * Calls between named functions
+ * ══════════════════════════════════════════════════════════════════ */
+
+typedef struct {
+    const char *caller;
+    const char *callee; /* the end of the target's qualified name */
+    int want;
+} GpdCall;
+
+static bool gpd_ends_with(const char *text, const char *end) {
+    size_t n = text ? strlen(text) : 0;
+    size_t m = strlen(end);
+    return n >= m && strcmp(text + n - m, end) == 0;
+}
+
+static int gpd_count_calls(cbm_store_t *store, const char *project, const GpdCall *call) {
+    cbm_edge_t *edges = NULL;
+    int count = 0;
+    int found = 0;
+    if (cbm_store_find_edges_by_type(store, project, "CALLS", &edges, &count) != CBM_STORE_OK) {
+        return -1;
+    }
+    for (int i = 0; i < count; i++) {
+        cbm_node_t from = {0};
+        cbm_node_t to = {0};
+        if (cbm_store_find_node_by_id(store, edges[i].source_id, &from) == CBM_STORE_OK) {
+            if (cbm_store_find_node_by_id(store, edges[i].target_id, &to) == CBM_STORE_OK) {
+                found += from.name && strcmp(from.name, call->caller) == 0 &&
+                         gpd_ends_with(to.qualified_name, call->callee);
+                cbm_node_free_fields(&to);
+            }
+            cbm_node_free_fields(&from);
+        }
+    }
+    cbm_store_free_edges(edges, count);
+    return found;
+}
+
+/* 0 when every call is there as often as wanted; prints the ones that are not. */
+static int gpd_wrong_calls(const GpdFile *files, int nfiles, const GpdCall *calls, int ncalls) {
+    GpdProj lp;
+    cbm_store_t *store = gpd_index_files(&lp, files, nfiles);
+    int wrong = store ? 0 : 1;
+    for (int i = 0; store && i < ncalls; i++) {
+        int got = gpd_count_calls(store, lp.project, &calls[i]);
+        if (got != calls[i].want) {
+            printf("    %s: %s -> %s: %d, want %d\n", files[0].name, calls[i].caller,
+                   calls[i].callee, got, calls[i].want);
+            wrong++;
+        }
+    }
+    gpd_cleanup(&lp, store);
+    return wrong;
+}
+
+#define GPD_COUNT(array) ((int)(sizeof(array) / sizeof((array)[0])))
+#define GPD_ASSERT_CALLS(files, calls) \
+    ASSERT_EQ(gpd_wrong_calls(files, GPD_COUNT(files), calls, GPD_COUNT(calls)), 0)
+
+/* Fixed-form Fortran: a comment line starts in column 1 with C or *, and any mark in
+ * column 6 continues the line before. */
+TEST(probe_fortran_fixed_form) {
+    const GpdFile files[] = {
+        {"old.f",
+         "      SUBROUTINE REPORT(N)\n"
+         "C     THE OLD WAY WAS\n"
+         "C     CALL GHOST(N)\n"
+         "*     CALL GHOST(N)\n"
+         "      INTEGER N\n"
+         "      CALL HELPER(N,\n"
+         "     1            N)\n"
+         "      END\n"
+         "      SUBROUTINE HELPER(N, M)\n"
+         "      INTEGER N, M\n"
+         "      N = M\n"
+         "      END\n"
+         "      SUBROUTINE GHOST(N)\n"
+         "      INTEGER N\n"
+         "      END\n"},
+    };
+    const GpdCall calls[] = {
+        {"REPORT", ".HELPER", 1},
+        {"REPORT", ".GHOST", 0},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Free form in a `.F` file: a line that starts with `call` is a call, no comment. */
+TEST(probe_fortran_free_form_in_upper_f) {
+    const GpdFile files[] = {
+        {"new.F",
+         "module m\n"
+         "contains\n"
+         "subroutine report(n)\n"
+         "integer :: n\n"
+         "call helper(n, &\n"
+         "n)\n"
+         "end subroutine\n"
+         "subroutine helper(n, m)\n"
+         "integer :: n, m\n"
+         "end subroutine\n"
+         "end module\n"},
+    };
+    const GpdCall calls[] = {
+        {"report", ".helper", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
 SUITE(grammar_probe_d) {
     /* Agda (.agda) */
     RUN_TEST(probe_agda_function);
@@ -1917,4 +2029,7 @@ SUITE(grammar_probe_d) {
     RUN_TEST(probe_wolfram_set_definition);
     RUN_TEST(probe_wolfram_get_import);
     RUN_TEST(probe_wolfram_no_type_nodes);
+
+    RUN_TEST(probe_fortran_fixed_form);
+    RUN_TEST(probe_fortran_free_form_in_upper_f);
 }
