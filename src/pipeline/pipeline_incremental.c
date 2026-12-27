@@ -4800,6 +4800,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     for (int i = 0; i < deleted_count; i++) {
         purge_paths[ci + i] = deleted[i];
     }
+    cbm_log_info("delta.purge.start", "files", itoa_buf(ci), "deleted", itoa_buf(deleted_count));
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     if (cbm_delta_unlink_handlers(staging, project, purge_paths, purge_count, &handlers) != 0 ||
         cbm_delta_snapshot_inbound(staging, project, purge_paths, purge_count, &snapshot,
