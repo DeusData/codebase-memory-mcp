@@ -1292,10 +1292,6 @@ const CBMType *c_parse_type_node(CLSPContext *ctx, TSNode node) {
         }
 
         const char *qn = c_build_qn(ctx, text);
-        // Check registry
-        const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, qn);
-        if (rt)
-            return cbm_type_named(ctx->arena, qn);
         return cbm_type_named(ctx->arena, qn);
     }
 
