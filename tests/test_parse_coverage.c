@@ -3154,6 +3154,48 @@ TEST(vba_vendored_grammar_still_flags_broken_source) {
     PASS();
 }
 
+TEST(plpgsql_final_statements_preserve_function_issue3423) {
+    static const char *const statements[] = {
+        "PERFORM 1 FROM widgets;",
+        "PERFORM 1 FROM widgets WHERE key = k FOR UPDATE;",
+        "RAISE EXCEPTION 'no widget';",
+        "RAISE EXCEPTION 'couldn''t lock; try again';",
+    };
+    for (size_t i = 0; i < sizeof(statements) / sizeof(statements[0]); i++) {
+        char sql[256];
+        snprintf(sql, sizeof(sql),
+                 "CREATE FUNCTION check_widget(k TEXT) RETURNS VOID LANGUAGE plpgsql AS $$\n"
+                 "BEGIN\n"
+                 "  %s\n"
+                 "END;\n"
+                 "$$;\n"
+                 "%s",
+                 statements[i], i == 1 ? "CREATE TABLE after_function (id INTEGER);\n" : "");
+        CBMFileResult *r = do_extract(sql, CBM_LANG_SQL, "migration.sql");
+        ASSERT_NOT_NULL(r);
+        const CBMDefinition *fn = NULL;
+        for (int j = 0; j < r->defs.count; j++) {
+            const CBMDefinition *d = &r->defs.items[j];
+            if (d->name && strcmp(d->name, "check_widget") == 0) {
+                fn = d;
+                break;
+            }
+        }
+        ASSERT_NOT_NULL(fn);
+        ASSERT_STR_EQ(fn->label, "Function");
+        ASSERT_EQ(fn->start_line, 1);
+        ASSERT_EQ(fn->end_line, 5);
+        ASSERT_FALSE(r->parse_unusable);
+        ASSERT_TRUE(r->parse_incomplete);
+        ASSERT_STR_EQ(r->error_ranges, "3-3");
+        if (i == 1) {
+            ASSERT_TRUE(has_def(r, "after_function"));
+        }
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
 /* ── SQLite migrations (#2246) ───────────────────────────────────────────────
  * The vendored SQL grammar is a self-maintained fork of DerekStride/tree-sitter-sql
  * (tools/tree-sitter-sql + patches/sqlite-dialect.patch). Upstream rejected
@@ -3513,6 +3555,7 @@ SUITE(parse_coverage) {
     RUN_TEST(vba_vendored_grammar_parses_vb6_form_clean);
     RUN_TEST(vba_vendored_grammar_still_flags_broken_source);
 
+    RUN_TEST(plpgsql_final_statements_preserve_function_issue3423);
     RUN_TEST(sqlite_valid_migration_not_flagged);
     RUN_TEST(sqlite_malformed_still_flagged);
     RUN_TEST(sqlite_key_column_not_flagged_issue2246);
