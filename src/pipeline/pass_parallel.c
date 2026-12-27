@@ -4417,6 +4417,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
              * other resolver exactly. */
             cbm_fsharp_suppress_dotnet_member(lang == CBM_LANG_FSHARP, call->callee_name,
                                               res.strategy) ||
+            cbm_suppress_paren_index_call(lang, call->callee_is_locally_bound) ||
             cbm_suppress_weak_local_binding_call(suppress_weak_local_binding,
                                                  call->callee_is_locally_bound, res.strategy) ||
             cbm_js_binding_contradicts(rc->registry, lang, call, result, rc->main_gbuf, rel, &res,

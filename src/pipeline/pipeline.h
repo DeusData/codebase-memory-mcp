@@ -586,6 +586,10 @@ bool cbm_weak_member_unique_name_exempt(bool is_python, bool receiver_is_self_at
  * cannot diverge. Pure; unit-tested in test_registry.c. */
 bool cbm_suppress_weak_local_binding_call(bool enabled, bool callee_is_locally_bound,
                                           const char *strategy);
+
+/* An element read `level(i)` of a local, in a language that indexes with
+ * parentheses (cbm_lang_indexes_with_parens): never a call. */
+bool cbm_suppress_paren_index_call(CBMLanguage lang, bool callee_is_locally_bound);
 /* The languages whose CBMCall.callee_is_locally_bound the guard reads: Python
  * (a parameter) and JS/TS/TSX/ArkTS (a parameter, or a local that names no
  * definition). Dart sets the flag for its site hook only. Pure; unit-tested in
