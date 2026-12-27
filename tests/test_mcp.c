@@ -5639,6 +5639,78 @@ TEST(tool_search_graph_query_honors_file_pattern_issue552) {
     PASS();
 }
 
+/* #1401 - a query word outside ASCII is a search word like any other. The
+ * query tokenizer used to drop it, so a query in another script was answered
+ * with an unranked listing of every node, and a mixed query lost half its
+ * words. The docstrings hold the only non-ASCII text here. */
+TEST(tool_search_graph_query_keeps_non_ascii_words_issue1401) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(st);
+    const char *proj = "issue-1401";
+    cbm_mcp_server_set_project(srv, proj);
+    ASSERT_EQ(cbm_store_upsert_project(st, proj, "/tmp/issue-1401"), CBM_STORE_OK);
+
+    static const struct {
+        const char *name;
+        const char *qn;
+        const char *props;
+    } nodes[] = {
+        {"check_input", "issue-1401.a.check_input",
+         "{\"docstring\":\"Провалидировать аргументы по схеме инструмента.\"}"},
+        {"parse_contract", "issue-1401.a.parse_contract", "{\"docstring\":\"契約を解析する\"}"},
+        {"unrelated_helper", "issue-1401.a.unrelated_helper", "{}"},
+    };
+    enum { NODES = sizeof(nodes) / sizeof(nodes[0]) };
+    for (int i = 0; i < NODES; i++) {
+        cbm_node_t node = {.project = proj,
+                           .label = "Function",
+                           .name = nodes[i].name,
+                           .qualified_name = nodes[i].qn,
+                           .file_path = "a.py",
+                           .start_line = i + 1,
+                           .end_line = i + 1,
+                           .properties_json = nodes[i].props};
+        ASSERT_GT(cbm_store_upsert_node(st, &node), 0);
+    }
+    ASSERT_EQ(cbm_store_fts_rebuild(st, NULL, 0), CBM_STORE_OK);
+
+    static const struct {
+        const char *query;
+        const char *total;
+        bool hit[NODES];
+    } cases[] = {
+        {"провалидировать аргументы схеме", "total: 1\n", {true, false, false}},
+        {"parse аргументы", "total: 2\n", {true, true, false}}, /* both words count */
+        {"契約を解析する", "total: 1\n", {false, true, false}},
+        {"parse — contract", "total: 1\n", {false, true, false}}, /* a dash is no word */
+        {"договор", "total: 0\n", {false, false, false}},         /* no match is no rows */
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        char req[512];
+        snprintf(req, sizeof(req),
+                 "{\"jsonrpc\":\"2.0\",\"id\":1401,\"method\":\"tools/call\","
+                 "\"params\":{\"name\":\"search_graph\","
+                 "\"arguments\":{\"project\":\"issue-1401\",\"query\":\"%s\"}}}",
+                 cases[c].query);
+        char *resp = cbm_mcp_server_handle(srv, req);
+        ASSERT_NOT_NULL(resp);
+        char *inner = extract_text_content(resp);
+        ASSERT_NOT_NULL(inner);
+        ASSERT_NOT_NULL(strstr(inner, "search_mode: bm25"));
+        ASSERT_NOT_NULL(strstr(inner, cases[c].total));
+        for (int i = 0; i < NODES; i++) {
+            ASSERT_EQ(strstr(inner, nodes[i].name) != NULL, cases[c].hit[i]);
+        }
+        free(inner);
+        free(resp);
+    }
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 TEST(tool_search_graph_bm25_reports_candidate_saturation) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
     ASSERT_NOT_NULL(srv);
@@ -35390,6 +35462,7 @@ SUITE(mcp) {
     RUN_TEST(tool_output_regression_gate);
     RUN_TEST(tool_output_byte_budgets);
     RUN_TEST(tool_search_graph_query_honors_file_pattern_issue552);
+    RUN_TEST(tool_search_graph_query_keeps_non_ascii_words_issue1401);
     RUN_TEST(tool_search_graph_bm25_reports_candidate_saturation);
     RUN_TEST(tool_search_graph_bm25_applies_label_filter);
     RUN_TEST(tool_search_graph_bm25_label_filter_selects_candidate_window);
