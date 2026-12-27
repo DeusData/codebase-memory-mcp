@@ -602,6 +602,9 @@ static const tool_def_t TOOLS[] = {
      "\"namespace\":{\"type\":\"string\",\"description\":\"Resource namespace.\"},"
      "\"relationship\":{\"type\":\"string\"},\"min_degree\":{\"type\":\"integer\"},"
      "\"max_degree\":{\"type\":\"integer\"},\"exclude_entry_points\":{\"type\":\"boolean\"},"
+     "\"min_in_degree\":{\"type\":\"integer\",\"minimum\":0},"
+     "\"max_in_degree\":{\"type\":\"integer\",\"minimum\":0,\"description\":"
+     "\"Incoming links only. Zero includes symbols with outgoing links but no incoming ones.\"},"
      "\"include_connected\":{\"type\":\"boolean\"},\"semantic_query\":{"
      "\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Keywords; [] ignored; "
      "else omit query. Ranked by meaning and by name and docstring words, fused; names and "
@@ -5760,6 +5763,18 @@ static char *sg_budget_floor(bool json_format, int total, int offset,
     return json;
 }
 
+static bool sg_has_filters(const cbm_search_params_t *p) {
+    return p->label || p->name_pattern || p->qn_pattern || p->file_pattern || p->relationship ||
+           p->exclude_entry_points || p->min_degree != CBM_NOT_FOUND ||
+           p->max_degree != CBM_NOT_FOUND || p->has_in_degree_filter;
+}
+
+static void sg_set_in_degree(cbm_search_params_t *p, const char *args) {
+    p->min_in_degree = cbm_mcp_get_int_arg(args, "min_in_degree", CBM_NOT_FOUND);
+    p->max_in_degree = cbm_mcp_get_int_arg(args, "max_in_degree", CBM_NOT_FOUND);
+    p->has_in_degree_filter = p->min_in_degree >= 0 || p->max_in_degree >= 0;
+}
+
 static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     /* Inner phase split: every tool leaks the same ~4 MB per request, so the
      * retainer is in what the handlers share -- store resolution or the query
@@ -5899,6 +5914,7 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
         .kind = kind_arg,
         .namespace_name = ns_arg,
     };
+    sg_set_in_degree(&params, args);
     const char *fields[SG_MAX_EXTRA_FIELDS];
     yyjson_doc *fields_owner = NULL;
     bool core_fields_requested = false;
@@ -5955,9 +5971,7 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
 
     /* Semantic-only calls must not prepend an unrelated, unfiltered symbol
      * page. Combined calls retain both independently ranked result sets. */
-    bool has_filters = label || name_pattern || qn_pattern || file_pattern || relationship ||
-                       exclude_entry_points || min_degree != CBM_NOT_FOUND ||
-                       max_degree != CBM_NOT_FOUND;
+    bool has_filters = sg_has_filters(&params);
     bool semantic_only = sq_present && !has_filters;
     cbm_search_output_t out = {0};
     char search_error[CBM_SZ_512] = "";
@@ -6076,6 +6090,30 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
                        : cbm_mcp_text_result(payload ? payload : "out of memory", payload == NULL);
     free(payload);
     return result;
+}
+
+/* Check bounds before the BM25 shortcut or the integer accessors can
+ * silently ignore a malformed filter on a search for unreferenced code. */
+static char *search_graph_checked(cbm_mcp_server_t *srv, const char *args) {
+    yyjson_doc *doc = yyjson_read(args, strlen(args), 0);
+    if (!doc) {
+        return cbm_mcp_text_result("Could not read search_graph arguments", true);
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *lo = yyjson_obj_get(root, "min_in_degree");
+    yyjson_val *hi = yyjson_obj_get(root, "max_in_degree");
+    const char *query = yyjson_get_str(yyjson_obj_get(root, "query"));
+    const char *error = NULL;
+    if ((lo && (!yyjson_is_uint(lo) || yyjson_get_uint(lo) > INT_MAX)) ||
+        (hi && (!yyjson_is_uint(hi) || yyjson_get_uint(hi) > INT_MAX))) {
+        error = "min_in_degree and max_in_degree must be non-negative 32-bit signed integers";
+    } else if (lo && hi && yyjson_get_uint(lo) > yyjson_get_uint(hi)) {
+        error = "min_in_degree must not exceed max_in_degree";
+    } else if ((lo || hi) && query && query[0]) {
+        error = "Omit query to filter by incoming degree.";
+    }
+    yyjson_doc_free(doc);
+    return error ? cbm_mcp_text_result(error, true) : handle_search_graph(srv, args);
 }
 
 /* query_graph response cursors bind one fully materialized result, not merely
@@ -25646,7 +25684,7 @@ static char *dispatch_tool(cbm_mcp_server_t *srv, const char *tool_name, const c
         return handle_compare_graphs(srv, args_json);
     }
     if (strcmp(tool_name, "search_graph") == 0) {
-        return handle_search_graph(srv, args_json);
+        return search_graph_checked(srv, args_json);
     }
     if (strcmp(tool_name, "query_graph") == 0) {
         return handle_query_graph(srv, args_json);

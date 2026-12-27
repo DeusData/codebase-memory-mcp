@@ -768,6 +768,47 @@ TEST(store_search_degree_filter) {
     PASS();
 }
 
+TEST(store_search_in_degree_filter) {
+    int64_t ids[3];
+    cbm_store_t *s = setup_search_store(ids);
+    cbm_search_params_t p = {.project = "test",
+                             .min_degree = -1,
+                             .max_degree = -1,
+                             .has_in_degree_filter = true,
+                             .min_in_degree = -1,
+                             .max_in_degree = 0,
+                             .limit = 1};
+    cbm_search_output_t out = {0};
+    /* OrderService is isolated. SubmitOrder calls ProcessOrder. */
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, 2);
+    ASSERT_EQ(out.count, 1);
+    ASSERT_STR_EQ(out.results[0].node.name, "OrderService");
+    cbm_store_search_free(&out);
+
+    p.offset = 1;
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, 2);
+    ASSERT_EQ(out.count, 1);
+    ASSERT_STR_EQ(out.results[0].node.name, "SubmitOrder");
+    ASSERT_EQ(out.results[0].in_degree, 0);
+    ASSERT_EQ(out.results[0].out_degree, 1);
+    cbm_store_search_free(&out);
+
+    p.offset = 0;
+    p.min_degree = 1;
+    p.max_degree = 1;
+    p.min_in_degree = 1;
+    p.max_in_degree = 1;
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, 1);
+    ASSERT_EQ(out.count, 1);
+    ASSERT_STR_EQ(out.results[0].node.name, "ProcessOrder");
+    cbm_store_search_free(&out);
+    cbm_store_close(s);
+    PASS();
+}
+
 TEST(store_search_degree_counts_inherits) {
     cbm_store_t *s = cbm_store_open_memory();
     cbm_store_upsert_project(s, "test", "/tmp/test");
@@ -2590,6 +2631,7 @@ SUITE(store_search) {
     RUN_TEST(store_search_file_pattern_substring_issue200);
     RUN_TEST(store_search_pagination);
     RUN_TEST(store_search_degree_filter);
+    RUN_TEST(store_search_in_degree_filter);
     RUN_TEST(store_search_degree_counts_inherits);
     RUN_TEST(store_search_degree_calls_plus_inherits_no_double_count);
     RUN_TEST(store_search_min_degree_includes_inherits_only);
