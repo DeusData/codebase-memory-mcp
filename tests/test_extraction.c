@@ -10220,6 +10220,38 @@ TEST(c_imports_inside_preprocessor_blocks) {
     PASS();
 }
 
+/* `require` at any depth is an import beside `use` (issue #2949): a bare module
+ * name or a literal path, never a variable, a version or an interpolated path. */
+TEST(perl_use_and_require_imports) {
+    CBMFileResult *r = extract("package My::A;\n"
+                               "use My::Used;\n"
+                               "require My::Top;\n"
+                               "sub a {\n"
+                               "    require 'My/Path.pm';\n"
+                               "    eval { require My::Maybe; 1 } or die;\n"
+                               "    require My::Cond if $x;\n"
+                               "    require $class;\n"
+                               "    require 5.010;\n"
+                               "    require \"$dir/dyn.pl\";\n"
+                               "}\n"
+                               "package My::B { use My::Inner; }\n"
+                               "1;\n",
+                               CBM_LANG_PERL, "t", "A.pm");
+    ASSERT_NOT_NULL(r);
+    static const char *const want[][2] = {
+        {"Used", "My::Used"},   {"Top", "My::Top"},   {"Path", "My/Path.pm"},
+        {"Maybe", "My::Maybe"}, {"Cond", "My::Cond"}, {"Inner", "My::Inner"},
+    };
+    int n = (int)(sizeof(want) / sizeof(want[0]));
+    ASSERT_EQ(r->imports.count, n);
+    for (int i = 0; i < n; i++) {
+        ASSERT_STR_EQ(r->imports.items[i].local_name, want[i][0]);
+        ASSERT_STR_EQ(r->imports.items[i].module_path, want[i][1]);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(ruby_imports) {
     CBMFileResult *r = extract(
         "require 'json'\nrequire 'net/http'\nrequire_relative 'helpers'\n\nclass Foo; end\n",
@@ -25556,6 +25588,7 @@ SUITE(extraction) {
     RUN_TEST(rust_imports);
     RUN_TEST(c_imports);
     RUN_TEST(c_imports_inside_preprocessor_blocks);
+    RUN_TEST(perl_use_and_require_imports);
     RUN_TEST(ruby_imports);
     RUN_TEST(lua_imports);
     RUN_TEST(import_stress_go);
