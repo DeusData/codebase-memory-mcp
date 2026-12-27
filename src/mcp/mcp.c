@@ -18993,14 +18993,14 @@ static void attach_result_source(yyjson_mut_doc *doc, yyjson_mut_val *item, sear
                 yyjson_mut_obj_add_bool(doc, item, "source_truncated", true);
             }
         }
-    } else if (context_lines > 0 && r->match_count > 0) {
+    } else if (context_lines > 0 && r->match_stored_count > 0) {
         /* Bounded here as well as at the handler: the window must stay
          * match ± MCP_SEARCH_CONTEXT_MAX_LINES for any caller, and the
          * arithmetic must not overflow for any value. */
         int ctx_lines = context_lines > MCP_SEARCH_CONTEXT_MAX_LINES ? MCP_SEARCH_CONTEXT_MAX_LINES
                                                                      : context_lines;
         int first_match = r->match_lines[0];
-        int last_match = r->match_lines[r->match_count - SKIP_ONE];
+        int last_match = r->match_lines[r->match_stored_count - SKIP_ONE];
         int ctx_start = first_match > ctx_lines ? first_match - ctx_lines : SKIP_ONE;
         int ctx_end = last_match > INT_MAX - ctx_lines ? INT_MAX : last_match + ctx_lines;
         char *ctx = read_file_lines(abs_path, ctx_start, ctx_end);
