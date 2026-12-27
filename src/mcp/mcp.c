@@ -868,7 +868,9 @@ static const tool_def_t TOOLS[] = {
     {"manage_adr", "Outline an ADR by default; get reads it; update replaces it",
      "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},\"mode\":{\"type\":"
      "\"string\",\"enum\":[\"outline\",\"get\",\"update\",\"set_sections\",\"sections\"],"
-     "\"default\":\"outline\",\"description\":\"outline pages headings; get reads; update replaces "
+     "\"default\":\"outline\",\"description\":\"outline pages headings and the repository's own "
+     "ADR "
+     "files (records); get reads; update replaces "
      "the whole document; set_sections rewrites only the named sections and leaves every other "
      "byte untouched (an identical repeated write is byte-identical, so retrying is safe); "
      "sections is legacy.\"},"
@@ -878,6 +880,8 @@ static const tool_def_t TOOLS[] = {
      "\"additionalProperties\":{\"type\":\"string\"}},"
      "\"section_limit\":{\"type\":\"integer\",\"default\":50,\"minimum\":1,\"maximum\":500},"
      "\"section_offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0},"
+     "\"record_limit\":{\"type\":\"integer\",\"default\":50,\"minimum\":1,\"maximum\":500},"
+     "\"record_offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0},"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}},"
      "\"additionalProperties\":false,"
      "\"required\":[\"project\"]}"},
@@ -24909,6 +24913,103 @@ static void adr_add_outline(yyjson_mut_doc *doc, yyjson_mut_val *root_obj, const
     free(rows);
 }
 
+static int adr_record_cmp(const void *a, const void *b) {
+    const cbm_node_t *x = (const cbm_node_t *)a;
+    const cbm_node_t *y = (const cbm_node_t *)b;
+    int c = strcmp(x->file_path ? x->file_path : "", y->file_path ? y->file_path : "");
+    return c != 0 ? c : strcmp(x->qualified_name, y->qualified_name);
+}
+
+/* The names of the ADR nodes at the far ends of one record's SUPERSEDES edges,
+ * as `key` of `item`. False when the store could not be read. */
+static bool adr_record_add_relation(yyjson_mut_doc *doc, yyjson_mut_val *item, const char *key,
+                                    cbm_store_t *store, int64_t id, bool outgoing,
+                                    const char *fallback) {
+    cbm_edge_t *edges = NULL;
+    int count = 0;
+    int rc = outgoing
+                 ? cbm_store_find_edges_by_source_type(store, id, "SUPERSEDES", &edges, &count)
+                 : cbm_store_find_edges_by_target_type(store, id, "SUPERSEDES", &edges, &count);
+    bool ok = rc == CBM_STORE_OK;
+    yyjson_mut_val *names = yyjson_mut_arr(doc);
+    for (int i = 0; ok && i < count; i++) {
+        cbm_node_t other = {0};
+        int64_t far = outgoing ? edges[i].target_id : edges[i].source_id;
+        ok = cbm_store_find_node_by_id(store, far, &other) == CBM_STORE_OK;
+        if (ok) {
+            yyjson_mut_arr_add_strcpy(doc, names, other.name);
+            cbm_node_free_fields(&other);
+        }
+    }
+    cbm_store_free_edges(edges, count);
+    if (ok && count == 0 && fallback) {
+        yyjson_mut_arr_add_strcpy(doc, names, fallback);
+    }
+    yyjson_mut_obj_add_val(doc, item, key, names);
+    return ok;
+}
+
+int cbm_mcp_adr_records_add(yyjson_mut_doc *doc, yyjson_mut_val *root, cbm_store_t *store,
+                            const char *project, int offset, int limit) {
+    cbm_node_t *nodes = NULL;
+    int total = 0;
+    if (cbm_store_find_nodes_by_label(store, project, "ADR", &nodes, &total) != CBM_STORE_OK) {
+        yyjson_mut_obj_add_str(doc, root, "records_status", "read_error");
+        return CBM_NOT_FOUND;
+    }
+    if (total == 0) {
+        cbm_store_free_nodes(nodes, total);
+        return 0;
+    }
+    qsort(nodes, (size_t)total, sizeof(*nodes), adr_record_cmp);
+    if (offset < 0) {
+        offset = 0;
+    }
+    if (offset > total) {
+        offset = total;
+    }
+    int returned = total - offset < limit ? total - offset : limit;
+    bool ok = true;
+    yyjson_mut_val *records = yyjson_mut_arr(doc);
+    for (int i = offset; i < offset + returned; i++) {
+        const cbm_node_t *node = &nodes[i];
+        yyjson_doc *props = node->properties_json ? yyjson_read(node->properties_json,
+                                                                strlen(node->properties_json), 0)
+                                                  : NULL;
+        yyjson_val *facts = yyjson_doc_get_root(props);
+        yyjson_mut_val *item = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_strcpy(doc, item, "name", node->name);
+        static const char *const keys[] = {"title", "status"};
+        for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+            const char *value = yyjson_get_str(yyjson_obj_get(facts, keys[k]));
+            if (value) {
+                yyjson_mut_obj_add_strcpy(doc, item, keys[k], value);
+            }
+        }
+        yyjson_mut_obj_add_strcpy(doc, item, "file", node->file_path);
+        ok = adr_record_add_relation(doc, item, "supersedes", store, node->id, true, NULL) && ok;
+        /* "superseded by X" in a record's own text is a fact without an edge */
+        ok = adr_record_add_relation(doc, item, "superseded_by", store, node->id, false,
+                                     yyjson_get_str(yyjson_obj_get(facts, "superseded_by"))) &&
+             ok;
+        yyjson_mut_arr_add_val(records, item);
+        yyjson_doc_free(props);
+    }
+    cbm_store_free_nodes(nodes, total);
+    yyjson_mut_obj_add_val(doc, root, "records", records);
+    yyjson_mut_obj_add_int(doc, root, "records_total", total);
+    yyjson_mut_obj_add_int(doc, root, "records_returned", returned);
+    bool has_more = offset + returned < total;
+    yyjson_mut_obj_add_bool(doc, root, "records_has_more", has_more);
+    if (has_more) {
+        yyjson_mut_obj_add_int(doc, root, "next_record_offset", offset + returned);
+    }
+    if (!ok) {
+        yyjson_mut_obj_add_str(doc, root, "records_status", "relations_incomplete");
+    }
+    return total;
+}
+
 /* Read the legacy file-based ADR (<root>/.codebase-memory/adr.md), used by
  * older versions. Returns a heap buffer (caller frees) or NULL if missing/
  * empty. Kept only to migrate old ADRs into the store (#256). */
@@ -25364,6 +25465,14 @@ static char *handle_manage_adr(cbm_mcp_server_t *srv, const char *args) {
             section_limit = 500;
         }
         adr_add_outline(doc, root_obj, adr_content, section_offset, section_limit);
+        int record_limit = cbm_mcp_get_int_arg(args, "record_limit", 50);
+        if (record_limit < 1) {
+            record_limit = 1;
+        } else if (record_limit > 500) {
+            record_limit = 500;
+        }
+        (void)cbm_mcp_adr_records_add(doc, root_obj, store, project,
+                                      cbm_mcp_get_int_arg(args, "record_offset", 0), record_limit);
     } else { /* get */
         if (adr_content) {
             yyjson_mut_obj_add_strcpy(doc, root_obj, "content", adr_content);

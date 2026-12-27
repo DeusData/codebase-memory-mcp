@@ -2667,6 +2667,50 @@ TEST(ui_server_adr_mutation_guard_busy_preserves_existing_adr) {
     PASS();
 }
 
+/* issue #504: GET /api/adr names the ADR files the index holds, with and
+ * without a stored document. */
+TEST(ui_server_adr_get_lists_indexed_adr_files_issue504) {
+    static const char *project = "ui-adr-files";
+    ui_delete_fixture_t fx;
+    ASSERT_EQ(ui_delete_fixture_init(&fx), 0);
+    char db_path[1024];
+    ui_delete_db_path(&fx, project, db_path, sizeof(db_path));
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ(cbm_store_upsert_project(store, project, "/tmp/ui-adr-files"), CBM_STORE_OK);
+    cbm_node_t node = {.project = project,
+                       .label = "ADR",
+                       .name = "ADR-1",
+                       .qualified_name = "ui-adr-files.docs.adr.0001-first.__adr__",
+                       .file_path = "docs/adr/0001-first.md",
+                       .start_line = 1,
+                       .end_line = 9,
+                       .properties_json = "{\"title\":\"Use \\\"X\\\"\"}"};
+    ASSERT_GT(cbm_store_upsert_node(store, &node), 0);
+    cbm_store_close(store);
+
+    th_server_t ts;
+    ASSERT_EQ(th_server_start(&ts), 0);
+    static const char records[] = ",\"records\":[{\"name\":\"ADR-1\",\"title\":\"Use "
+                                  "\\\"X\\\"\",\"file\":\"docs/adr/0001-first.md\","
+                                  "\"supersedes\":[],\"superseded_by\":[]}],\"records_total\":1";
+    char resp[4096];
+    int n = ui_adr_get_request(&ts, project, resp, sizeof(resp));
+    ASSERT_GT(n, 0);
+    ASSERT_EQ(th_status(resp), 200);
+    ASSERT_NOT_NULL(strstr(resp, "{\"has_adr\":false,\"records\":["));
+    ASSERT_NOT_NULL(strstr(resp, records));
+
+    ASSERT_EQ(ui_adr_seed(&fx, project, "summary"), CBM_STORE_OK);
+    n = ui_adr_get_request(&ts, project, resp, sizeof(resp));
+    ASSERT_GT(n, 0);
+    ASSERT_NOT_NULL(strstr(resp, "\"has_adr\":true,\"content\":\"summary\""));
+    ASSERT_NOT_NULL(strstr(resp, records));
+    th_server_stop(&ts);
+    ui_delete_fixture_cleanup(&fx);
+    PASS();
+}
+
 TEST(ui_server_adr_mutation_guard_balances_success) {
     static const char *project = "ui-guard-adr-success";
     static const char *content = "coordinated architecture";
@@ -4507,6 +4551,7 @@ SUITE(httpd) {
     RUN_TEST(ui_server_nul_in_target_rejected);
     RUN_TEST(ui_server_browse_traversal_probe);
     RUN_TEST(ui_server_adr_mutation_guard_busy_preserves_existing_adr);
+    RUN_TEST(ui_server_adr_get_lists_indexed_adr_files_issue504);
     RUN_TEST(ui_server_adr_mutation_guard_balances_success);
     RUN_TEST(ui_server_delete_mutation_guard_busy_preserves_project);
     RUN_TEST(ui_server_delete_mutation_guard_balances_success);
