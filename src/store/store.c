@@ -7395,15 +7395,17 @@ static void search_apply_degree_filter(char *sql, size_t sql_sz, const cbm_searc
         {"in_deg >= ", p->has_in_degree_filter ? p->min_in_degree : -1},
         {"in_deg <= ", p->has_in_degree_filter ? p->max_in_degree : -1},
     };
+    /* The four fixed predicates, integer bounds and separators fit here.
+     * Advance by the bytes stored, even if a future predicate is longer. */
     char conditions[CBM_SZ_256] = "";
-    size_t used = 0;
     for (size_t i = 0; i < sizeof(filters) / sizeof(filters[0]); i++) {
         if (filters[i].bound >= 0) {
-            used += (size_t)snprintf(conditions + used, sizeof(conditions) - used, "%s%s%d",
-                                     used ? " AND " : "", filters[i].predicate, filters[i].bound);
+            size_t used = strlen(conditions);
+            (void)snprintf(conditions + used, sizeof(conditions) - used, "%s%s%d",
+                           used ? " AND " : "", filters[i].predicate, filters[i].bound);
         }
     }
-    if (!used) {
+    if (!conditions[0]) {
         return;
     }
     char inner_sql[CBM_SZ_4K];
