@@ -3441,3 +3441,173 @@ const char *cbm_vb6_file_class_qn(CBMExtractCtx *ctx) {
     return cbm_fqn_compute_source_lang(ctx->arena, ctx->project, ctx->rel_path, name,
                                        ctx->language);
 }
+
+/* ── FastAPI router prefixes (#678) ──────────────────────────────────────── */
+
+/* The methods APIRouter puts its prefix in front of. Those it takes unchanged
+ * from Starlette (route, websocket_route, mount) do not. */
+static bool py_router_method_takes_prefix(const char *name) {
+    static const char *const methods[] = {
+        "get",     "post",  "put",       "delete",    "patch",         "head",
+        "options", "trace", "api_route", "websocket", "add_api_route", "add_api_websocket_route"};
+    for (size_t i = 0; name && i < sizeof(methods) / sizeof(methods[0]); i++) {
+        if (strcmp(name, methods[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The text of a string literal without interpolation or escapes ("" for an
+ * empty one), or NULL. */
+static const char *py_plain_string(CBMArena *a, TSNode node, const char *source) {
+    if (ts_node_is_null(node) || strcmp(ts_node_type(node), "string") != 0) {
+        return NULL;
+    }
+    const char *text = "";
+    uint32_t nc = ts_node_named_child_count(node);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode part = ts_node_named_child(node, i);
+        const char *kind = ts_node_type(part);
+        if (strcmp(kind, "interpolation") == 0) {
+            return NULL;
+        }
+        if (strcmp(kind, "string_content") == 0) {
+            text = cbm_node_text(a, part, source);
+        }
+    }
+    return text && !strchr(text, '\\') ? text : NULL;
+}
+
+static bool py_node_is(TSNode node, const char *source, const char *name) {
+    size_t len = strlen(name);
+    uint32_t start = ts_node_is_null(node) ? 0 : ts_node_start_byte(node);
+    return !ts_node_is_null(node) && ts_node_end_byte(node) - start == len &&
+           memcmp(source + start, name, len) == 0;
+}
+
+/* Whether a function has a parameter `name`. */
+static bool py_has_param(TSNode func, const char *source, const char *name) {
+    TSNode params = ts_node_child_by_field_name(func, TS_FIELD("parameters"));
+    uint32_t nc = ts_node_is_null(params) ? 0 : ts_node_named_child_count(params);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode param = ts_node_named_child(params, i);
+        if (strcmp(ts_node_type(param), "identifier") != 0) {
+            TSNode inner = ts_node_child_by_field_name(param, TS_FIELD("name"));
+            param = ts_node_is_null(inner) ? ts_node_named_child(param, 0) : inner;
+        }
+        if (py_node_is(param, source, name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The value of the last assignment to `name` among the statements of `block`
+ * that start before `before`, or a null node. */
+static TSNode py_last_assigned(TSNode block, uint32_t before, const char *source,
+                               const char *name) {
+    TSNode value = {0};
+    TSTreeCursor cur = ts_tree_cursor_new(block);
+    if (ts_tree_cursor_goto_first_child(&cur)) {
+        do {
+            TSNode stmt = ts_tree_cursor_current_node(&cur);
+            if (ts_node_start_byte(stmt) >= before) {
+                break;
+            }
+            if (strcmp(ts_node_type(stmt), "expression_statement") != 0) {
+                continue;
+            }
+            TSNode assign = ts_node_named_child(stmt, 0);
+            if (ts_node_is_null(assign) || strcmp(ts_node_type(assign), "assignment") != 0 ||
+                !py_node_is(ts_node_child_by_field_name(assign, TS_FIELD("left")), source, name)) {
+                continue;
+            }
+            TSNode right = ts_node_child_by_field_name(assign, TS_FIELD("right"));
+            if (!ts_node_is_null(right)) { /* `router: APIRouter` alone binds nothing */
+                value = right;
+            }
+        } while (ts_tree_cursor_goto_next_sibling(&cur));
+    }
+    ts_tree_cursor_delete(&cur);
+    return value;
+}
+
+/* The value `name` has at `node`: the nearest assignment before it, from the
+ * innermost block outwards. A null node when there is none or a parameter of an
+ * enclosing function has the name. */
+static TSNode py_value_at(TSNode node, const char *source, const char *name) {
+    TSNode none = {0};
+    uint32_t before = ts_node_start_byte(node);
+    for (TSNode at = ts_node_parent(node); !ts_node_is_null(at); at = ts_node_parent(at)) {
+        const char *kind = ts_node_type(at);
+        if (strcmp(kind, "function_definition") == 0 && py_has_param(at, source, name)) {
+            return none;
+        }
+        if (strcmp(kind, "block") == 0 || strcmp(kind, "module") == 0) {
+            TSNode value = py_last_assigned(at, before, source, name);
+            if (!ts_node_is_null(value)) {
+                return value;
+            }
+        }
+    }
+    return none;
+}
+
+/* The prefix `APIRouter(..., prefix="/users")` states, or NULL. */
+static const char *py_apirouter_prefix(CBMArena *a, TSNode value, const char *source) {
+    if (ts_node_is_null(value) || strcmp(ts_node_type(value), "call") != 0) {
+        return NULL;
+    }
+    TSNode fn = ts_node_child_by_field_name(value, TS_FIELD("function"));
+    if (!ts_node_is_null(fn) && strcmp(ts_node_type(fn), "attribute") == 0) {
+        fn = ts_node_child_by_field_name(fn, TS_FIELD("attribute"));
+    }
+    if (!py_node_is(fn, source, "APIRouter")) {
+        return NULL;
+    }
+    TSNode args = ts_node_child_by_field_name(value, TS_FIELD("arguments"));
+    uint32_t nc = ts_node_is_null(args) ? 0 : ts_node_named_child_count(args);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode arg = ts_node_named_child(args, i);
+        if (strcmp(ts_node_type(arg), "keyword_argument") == 0 &&
+            py_node_is(ts_node_child_by_field_name(arg, TS_FIELD("name")), source, "prefix")) {
+            return py_plain_string(a, ts_node_child_by_field_name(arg, TS_FIELD("value")), source);
+        }
+    }
+    return NULL;
+}
+
+const char *cbm_py_router_route_path(CBMArena *a, TSNode call, const char *source,
+                                     const char *path) {
+    if (path && path[0] && path[0] != '/') {
+        return path;
+    }
+    TSNode fn = ts_node_child_by_field_name(call, TS_FIELD("function"));
+    if (ts_node_is_null(fn) || strcmp(ts_node_type(fn), "attribute") != 0) {
+        return path;
+    }
+    TSNode router = ts_node_child_by_field_name(fn, TS_FIELD("object"));
+    TSNode method = ts_node_child_by_field_name(fn, TS_FIELD("attribute"));
+    if (ts_node_is_null(router) || strcmp(ts_node_type(router), "identifier") != 0 ||
+        ts_node_is_null(method) ||
+        !py_router_method_takes_prefix(cbm_node_text(a, method, source))) {
+        return path;
+    }
+    if (!path || !path[0]) {
+        TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+        const char *first = ts_node_is_null(args) || ts_node_named_child_count(args) == 0
+                                ? NULL
+                                : py_plain_string(a, ts_node_named_child(args, 0), source);
+        if (!first || first[0]) {
+            return path;
+        }
+    }
+    const char *name = cbm_node_text(a, router, source);
+    const char *prefix =
+        name ? py_apirouter_prefix(a, py_value_at(call, source, name), source) : NULL;
+    if (!prefix || prefix[0] != '/' || !prefix[1]) {
+        return path;
+    }
+    return cbm_arena_sprintf(a, "%s%s", prefix, path ? path : "");
+}

@@ -3908,6 +3908,7 @@ static bool try_route_from_decorator_call(CBMArena *a, TSNode dchild, const char
     TSNode args = find_decorator_args(dchild);
     if (!ts_node_is_null(args)) {
         const char *path = extract_route_path_from_args(a, args, source, false);
+        path = cbm_py_router_route_path(a, dchild, source, path);
         if (path) {
             *out_path = path;
             *out_method = method;

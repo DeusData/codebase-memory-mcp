@@ -499,4 +499,13 @@ char *cbm_fqn_folder(CBMArena *a, const char *project, const char *rel_dir);
  * shape that server-side route paths already use. NULL when empty/oversized. */
 const char *cbm_template_string_text(CBMArena *a, TSNode node, const char *source);
 
+/* The path FastAPI serves for a registration on a router with its own prefix:
+ * `router = APIRouter(prefix="/users")` and `@router.get("/{id}")` give
+ * "/users/{id}" (#678). `call` is the registering call, `path` the path it
+ * names, or NULL when no path was read from it; an empty string argument then
+ * stands for the prefix itself. Returns `path` when the router has no prefix or
+ * the source does not state it as a plain string. */
+const char *cbm_py_router_route_path(CBMArena *a, TSNode call, const char *source,
+                                     const char *path);
+
 #endif // CBM_HELPERS_H
