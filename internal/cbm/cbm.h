@@ -260,6 +260,7 @@ typedef struct {
     int max_access_depth;     // deepest chained member/subscript access (a.b.c.d)
     int linear_scan_in_loop;  // count of linear-scan calls (find/contains/indexOf) inside loops
     int alloc_in_loop;        // count of allocation/append calls inside loops
+    int orm_call_in_loop;     // count of ORM query calls inside loop bodies (N+1 queries)
     bool recursion_in_loop;   // a self-call occurs inside a loop body
     bool unguarded_recursion; // recursive with no self-call guarded by a conditional
     int lines;                // body line count
@@ -585,7 +586,10 @@ typedef struct {
      * Zero for ordinary calls. Indices survive growth, compaction and spill. */
     int js_producer_call;
     int16_t arg_count;                   // captured arguments (<= CBM_MAX_CALL_ARGS)
-    uint8_t source_origin;               // CBMSourceOrigin; avoid a 4-byte Windows enum bitfield
+    uint8_t source_origin : 7;           // CBMSourceOrigin; avoid a 4-byte Windows enum bitfield
+    bool in_loop_body : 1;               // in the body of an enclosing loop. loop_depth also counts
+                                         // a loop's header: f in `for x in f():` has loop_depth 1
+                                         // and not this. Shares a byte to keep the record's size.
     bool is_method : 1;                  // method/member call with an UNRESOLVED receiver. Perl:
                                          // arrow/method call ($obj->m). TS/JS/TSX: member call
                                          // x.foo() whose receiver is not this/super. Python:

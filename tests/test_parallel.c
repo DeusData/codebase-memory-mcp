@@ -5212,6 +5212,56 @@ TEST(parallel_rust_ambiguous_project_trait_keeps_no_leaf) {
     PASS();
 }
 
+/* #600: orm_call_in_loop reaches the graph on both routes, and tells a query
+ * repeated by a loop from one that ran before it. */
+TEST(parallel_orm_call_in_loop_property_both_routes) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_orm_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/orm.py", tmpdir);
+    if (th_write_file(path, "def outside(pks):\n"
+                            "    rows = list(Model.objects.filter(active=True))\n"
+                            "    for r in rows:\n"
+                            "        do(r)\n\n\n"
+                            "def inside(pks):\n"
+                            "    for pk in pks:\n"
+                            "        do(Model.objects.get(pk=pk))\n") != 0) {
+        th_rmtree(tmpdir);
+        FAIL("fixture write failed");
+    }
+    cbm_file_info_t file = {0};
+    file.path = path;
+    file.rel_path = "orm.py";
+    file.language = CBM_LANG_PYTHON;
+    const char *project = "cbm_orm";
+    cbm_gbuf_t *graphs[2] = {run_sequential(project, tmpdir, &file, 1),
+                             run_parallel(project, tmpdir, &file, 1, 2)};
+    bool outside[2] = {false, false};
+    bool inside[2] = {false, false};
+    for (int route = 0; route < 2; route++) {
+        if (!graphs[route]) {
+            continue;
+        }
+        const cbm_gbuf_node_t *out =
+            find_unique_callable_node_by_tail(graphs[route], "orm.outside");
+        const cbm_gbuf_node_t *in = find_unique_callable_node_by_tail(graphs[route], "orm.inside");
+        outside[route] = out && out->properties_json &&
+                         strstr(out->properties_json, "\"orm_call_in_loop\":0,") != NULL;
+        inside[route] = in && in->properties_json &&
+                        strstr(in->properties_json, "\"orm_call_in_loop\":1,") != NULL;
+        cbm_gbuf_free(graphs[route]);
+    }
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(outside[0]);
+    ASSERT_TRUE(outside[1]);
+    ASSERT_TRUE(inside[0]);
+    ASSERT_TRUE(inside[1]);
+    PASS();
+}
+
 /* Contract for cbm_pipeline_java_external_target: only a Java row the
  * resolver marked lsp_external, naming a qualified member, is external. The
  * end-to-end probes live in test_java_typed_calls.c. */
@@ -7783,6 +7833,7 @@ SUITE(parallel) {
     RUN_TEST(parallel_empty_files);
     RUN_TEST(parallel_args_json_no_overflow);
     RUN_TEST(parallel_wide_definition_keeps_fp_sp_bt_f14);
+    RUN_TEST(parallel_orm_call_in_loop_property_both_routes);
 
     /* Cleanup shared state */
     parity_teardown();
