@@ -14,7 +14,13 @@ enum {
     ART_NUL = 1,             /* NUL terminator byte */
     ART_OID_SHA1_LEN = 40,   /* hex length of a SHA-1 git object id */
     ART_OID_SHA256_LEN = 64, /* hex length of a SHA-256 git object id */
+    /* Defaults of the refresh gate (cbm_artifact_refresh_due, #1884) */
+    ART_REFRESH_MIN_CHANGES = 10,
+    ART_REFRESH_MAX_AGE_S = 3600,
 };
+#define ART_NS_PER_SEC INT64_C(1000000000)
+#define ART_META_FILES "files"
+#define ART_META_EXPORTED_EPOCH "exported_epoch"
 #define ART_BYTES_PER_MB ((size_t)1024 * 1024)
 
 /* Generous ceiling on an imported artifact's decompressed size. Real indexes
@@ -655,8 +661,8 @@ static size_t read_metadata_original_size(const char *repo_path) {
 
 /* Write artifact.json metadata. */
 static int write_metadata(const char *repo_path, const char *project_name, const char *commit,
-                          int nodes, int edges, size_t original_size, size_t compressed_size,
-                          int compression_level, bool reconcile_trusted) {
+                          int nodes, int edges, int files, size_t original_size,
+                          size_t compressed_size, int compression_level, bool reconcile_trusted) {
     char ts[CBM_SZ_64];
     iso_timestamp(ts, sizeof(ts));
 
@@ -667,9 +673,15 @@ static int write_metadata(const char *repo_path, const char *project_name, const
     yyjson_mut_obj_add_int(doc, root, "schema_version", CBM_ARTIFACT_SCHEMA_VERSION);
     yyjson_mut_obj_add_str(doc, root, "commit", commit);
     yyjson_mut_obj_add_str(doc, root, "indexed_at", ts);
+    /* The same moment as a number, so no reader has to parse a date. */
+    yyjson_mut_obj_add_int(doc, root, ART_META_EXPORTED_EPOCH, (int64_t)time(NULL));
     yyjson_mut_obj_add_str(doc, root, "project", project_name);
     yyjson_mut_obj_add_int(doc, root, "nodes", nodes);
     yyjson_mut_obj_add_int(doc, root, "edges", edges);
+    /* Lets cbm_artifact_refresh_due count files deleted since this export. */
+    if (files >= 0) {
+        yyjson_mut_obj_add_int(doc, root, ART_META_FILES, files);
+    }
     yyjson_mut_obj_add_uint(doc, root, "original_size", (uint64_t)original_size);
     yyjson_mut_obj_add_uint(doc, root, "compressed_size", (uint64_t)compressed_size);
     yyjson_mut_obj_add_int(doc, root, "compression_level", compression_level);
@@ -1025,10 +1037,18 @@ int cbm_artifact_export(const char *db_path, const char *repo_path, const char *
     /* Get node/edge counts for metadata */
     int nodes = 0;
     int edges = 0;
+    int files = CBM_NOT_FOUND;
     cbm_store_t *count_store = cbm_store_open_path_query(db_path);
     if (count_store) {
         nodes = cbm_store_count_nodes(count_store, project_name);
         edges = cbm_store_count_edges(count_store, project_name);
+        cbm_file_hash_t *hashes = NULL;
+        int hash_count = 0;
+        if (cbm_store_get_file_hashes(count_store, project_name, &hashes, &hash_count) ==
+            CBM_STORE_OK) {
+            files = hash_count;
+            cbm_store_free_file_hashes(hashes, hash_count);
+        }
         cbm_store_close(count_store);
     }
 
@@ -1045,7 +1065,7 @@ int cbm_artifact_export(const char *db_path, const char *repo_path, const char *
     }
 
     /* Write metadata */
-    if (write_metadata(repo_path, project_name, commit, nodes, edges, db_size, (size_t)clen,
+    if (write_metadata(repo_path, project_name, commit, nodes, edges, files, db_size, (size_t)clen,
                        compression_level, reconcile_trusted) != 0) {
         cbm_unlink(zst_path);
         return CBM_NOT_FOUND;
@@ -1548,4 +1568,107 @@ int cbm_artifact_reconcile_hashes(const char *repo_path, const char *cache_db_pa
     cbm_log_info("artifact.reconcile", "restamped", itoa_buf(restamped), "changed",
                  itoa_buf(changed_count), "skipped", itoa_buf(skipped));
     return restamped;
+}
+
+/* ── Refresh gate (#1884) ────────────────────────────────────────── */
+
+/* A whole number >= 0 from the environment, else the default. Read on each call,
+ * so a change needs no restart. */
+static int64_t refresh_limit(const char *name, int64_t fallback) {
+    const char *raw = cbm_runtime_getenv(name);
+    if (raw && raw[0]) {
+        errno = 0;
+        char *end = NULL;
+        long long v = strtoll(raw, &end, CBM_DECIMAL_BASE);
+        if (errno == 0 && end != raw && *end == '\0' && v >= 0) {
+            return (int64_t)v;
+        }
+    }
+    return fallback;
+}
+
+/* When the artifact was exported and how many files its graph held. False when
+ * artifact.json does not say, as one written by an older version does not. */
+static bool read_refresh_basis(const char *repo_path, int64_t *epoch, int64_t *files) {
+    char meta_path[CBM_SZ_4K];
+    if (!artifact_path(meta_path, sizeof(meta_path), repo_path, CBM_ARTIFACT_META)) {
+        return false;
+    }
+    size_t len = 0;
+    char *json = read_file_alloc(meta_path, &len);
+    yyjson_doc *doc = json ? yyjson_read(json, len, 0) : NULL;
+    free(json);
+    if (!doc) {
+        return false;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *e = yyjson_obj_get(root, ART_META_EXPORTED_EPOCH);
+    yyjson_val *f = yyjson_obj_get(root, ART_META_FILES);
+    bool ok = yyjson_is_int(e) && yyjson_is_int(f);
+    if (ok) {
+        *epoch = yyjson_get_sint(e);
+        *files = yyjson_get_sint(f);
+    }
+    yyjson_doc_free(doc);
+    return ok;
+}
+
+/* Files of the graph that changed since `epoch`, plus the files it lost since it
+ * held `files_then`. A file saved in the very second of the export counts as
+ * changed: a needless export is harmless. Negative when the store cannot tell. */
+static int64_t refresh_drift(const char *db_path, const char *project_name, int64_t epoch,
+                             int64_t files_then) {
+    cbm_store_t *store = cbm_store_open_path_query(db_path);
+    if (!store) {
+        return CBM_NOT_FOUND;
+    }
+    cbm_file_hash_t *rows = NULL;
+    int count = 0;
+    int64_t drift = CBM_NOT_FOUND;
+    if (cbm_store_get_file_hashes(store, project_name, &rows, &count) == CBM_STORE_OK) {
+        drift = files_then > count ? files_then - count : 0;
+        for (int i = 0; i < count; i++) {
+            if (rows[i].mtime_ns / ART_NS_PER_SEC >= epoch) {
+                drift++;
+            }
+        }
+        cbm_store_free_file_hashes(rows, count);
+    }
+    cbm_store_close(store);
+    return drift;
+}
+
+bool cbm_artifact_refresh_due(const char *db_path, const char *repo_path,
+                              const char *project_name) {
+    int64_t min_changes = refresh_limit("CBM_ARTIFACT_EXPORT_MIN_CHANGES", ART_REFRESH_MIN_CHANGES);
+    int64_t max_age = refresh_limit("CBM_ARTIFACT_EXPORT_MAX_AGE_S", ART_REFRESH_MAX_AGE_S);
+    int64_t epoch = 0;
+    int64_t files_then = 0;
+    int64_t now = (int64_t)time(NULL);
+    /* An export time in the future is a wrong clock or a damaged file: the age
+     * cannot be known, so refresh. Below, 0 <= epoch <= now, so nothing overflows. */
+    if (!db_path || !repo_path || !project_name || min_changes == 0 ||
+        !read_refresh_basis(repo_path, &epoch, &files_then) || epoch < 0 || epoch > now ||
+        read_metadata_version(repo_path) != CBM_ARTIFACT_SCHEMA_VERSION) {
+        return true;
+    }
+    int64_t age = now - epoch;
+    if (age >= max_age) {
+        return true;
+    }
+    int64_t drift = refresh_drift(db_path, project_name, epoch, files_then);
+    if (drift < 0 || drift >= min_changes) {
+        return true;
+    }
+    char drift_s[CBM_SZ_32];
+    char min_s[CBM_SZ_32];
+    char age_s[CBM_SZ_32];
+    char max_s[CBM_SZ_32];
+    snprintf(drift_s, sizeof(drift_s), "%lld", (long long)drift);
+    snprintf(min_s, sizeof(min_s), "%lld", (long long)min_changes);
+    snprintf(age_s, sizeof(age_s), "%lld", (long long)age);
+    snprintf(max_s, sizeof(max_s), "%lld", (long long)max_age);
+    cbm_log_info("artifact.export_skipped", "changed", drift_s, "min_changes", min_s, "age_s",
+                 age_s, "max_age_s", max_s);
+    return false;
 }

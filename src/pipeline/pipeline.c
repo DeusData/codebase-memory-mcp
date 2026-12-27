@@ -290,6 +290,8 @@ struct cbm_pipeline {
     bool stage_backup_pending;
     bool backup_succeeded;
     bool live_noop;
+    /* This run updated the previous generation instead of rebuilding it. */
+    bool updated_in_place;
     const char *live_db_path; /* borrowed from cbm_pipeline_run */
 
     /* Per-file LSP surfaces serialized at the collect_all_defs seam (the only
@@ -3379,6 +3381,7 @@ static int try_incremental_or_delete_db(cbm_pipeline_t *p, cbm_file_info_t *file
         if (live_generation_current(p, baseline_manifest, baseline_count)) {
             p->stage_backup_pending = false;
             p->live_noop = true;
+            p->updated_in_place = true;
             cbm_log_info("pipeline.route", "path", "incremental_manifest", "generation", "live");
             cbm_log_info("incremental.noop", "reason", "semantic_manifest_equal", "generation",
                          "live");
@@ -3444,6 +3447,7 @@ static int try_incremental_or_delete_db(cbm_pipeline_t *p, cbm_file_info_t *file
     cbm_log_info("pipeline.route", "path", "incremental_manifest");
     int rc = cbm_pipeline_run_incremental(p, db_path, files, file_count, baseline_manifest,
                                           baseline_count, force_full_on_mismatch);
+    p->updated_in_place = rc == 0;
     /* Delete the existing generation ONLY when we are about to rebuild it.
      * On main this was guarded by an early `return rc` for the incremental
      * path; this function has no such early return, so the delete must be
@@ -5274,7 +5278,11 @@ static int export_after_publish(cbm_pipeline_t *p, const char *final_path) {
         }
         return rc;
     }
-    if (p->repo_path && cbm_artifact_exists(p->repo_path)) {
+    /* An update that changed little leaves a fresh artifact alone (#1884); a full
+     * rebuild always refreshes it. */
+    if (p->repo_path && cbm_artifact_exists(p->repo_path) &&
+        (!p->updated_in_place ||
+         cbm_artifact_refresh_due(final_path, p->repo_path, p->project_name))) {
         (void)cbm_artifact_export(final_path, p->repo_path, p->project_name, CBM_ARTIFACT_FAST);
     }
     return 0;
