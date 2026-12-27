@@ -1387,6 +1387,11 @@ TEST(mcp_tools_list_latest_metadata) {
     ASSERT_NOT_NULL(strstr(json, "IMPLEMENTS"));
     ASSERT_NULL(strstr(json, "TOTAL degree across ALL edge types"));
     ASSERT_NOT_NULL(strstr(json, "Keywords; [] ignored; else omit query."));
+    /* #1755: semantic_query ranks callables and types only. The description
+     * must say so and name the way to a table, or a data question asked there
+     * reads as "no such table". */
+    ASSERT_NOT_NULL(strstr(json, "Finds functions, methods and types only; for SQL tables, "
+                                 "views and dbt models use query or label (Table, View, Model)."));
     free(json);
     PASS();
 }
