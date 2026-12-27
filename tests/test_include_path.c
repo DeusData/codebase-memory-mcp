@@ -3943,7 +3943,7 @@ static int ip_perl_route(bool parallel) {
     int workers = cbm_pipeline_worker_count_test_last();
     int other = ip_targets(kept, "lib/My/A.pm", "lib/My/Other.pm", "Module");
     int lazy = ip_targets(kept, "lib/My/A.pm", "lib/My/Lazy.pm", "Module");
-    int far = ip_targets(kept, "lib/My/A.pm", "src/perl/Far/Away.pm", "Module");
+    int far_away = ip_targets(kept, "lib/My/A.pm", "src/perl/Far/Away.pm", "Module");
     int all = ip_targets(kept, "lib/My/A.pm", NULL, NULL);
     int tool = ip_targets(kept, "bin/tool", "lib/My/Other.pm", "Module");
     /* a second Far/Away.pm: which one is loaded is not known */
@@ -3961,7 +3961,7 @@ static int ip_perl_route(bool parallel) {
     ASSERT_TRUE(parallel ? workers > 1 : workers == 1);
     ASSERT_EQ(other, 1);
     ASSERT_EQ(lazy, 1);
-    ASSERT_EQ(far, 1);
+    ASSERT_EQ(far_away, 1);
     ASSERT_EQ(all, 3); /* strict and Carp are no file of the repository */
     ASSERT_EQ(tool, 1);
     ASSERT_TRUE(same1);

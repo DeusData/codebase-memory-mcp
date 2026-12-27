@@ -2063,7 +2063,7 @@ static cbm_include_path_verdict_t ip_perl_resolve(const cbm_include_universe_t *
         return CBM_INCLUDE_PATH_NO_FILE;
     }
     const char *hit = NULL;
-    bool near = ip_join(beside, sizeof(beside), dir, key) && cbm_ht_get(u->listed, beside) &&
+    bool here = ip_join(beside, sizeof(beside), dir, key) && cbm_ht_get(u->listed, beside) &&
                 ip_perl_inc_dir(beside, key);
     for (bool more = true; more && !hit;) {
         int n = snprintf(cand, sizeof(cand), "%s%slib/%s", dir, dir[0] ? "/" : "", key);
@@ -2074,7 +2074,7 @@ static cbm_include_path_verdict_t ip_perl_resolve(const cbm_include_universe_t *
         char *slash = strrchr(dir, '/');
         *(slash ? slash : dir) = '\0';
     }
-    if (!hit && near) {
+    if (!hit && here) {
         hit = beside;
     }
     if (!hit) {
