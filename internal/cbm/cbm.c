@@ -11,6 +11,7 @@
 #include "helpers.h"
 #include "lang_specs.h"
 #include "extract_unified.h"
+#include "extract_url_fold.h"
 #include "lsp/go_lsp.h"
 #include "lsp/c_lsp.h"
 #include "lsp/php_lsp.h"
@@ -429,6 +430,33 @@ const char *cbm_vb_call_receiver_type(const CBMFileResult *result, int call_inde
             return result->vb_call_receivers.items[mid].receiver_type;
         }
         if (have < (uint32_t)call_index) {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return NULL;
+}
+
+void cbm_call_url_ref_push(CBMCallUrlRefArray *arr, CBMArena *a, uint32_t call_index,
+                           const char *url) {
+    if (!url) {
+        return;
+    }
+    GROW_ARRAY(arr, a);
+    arr->items[arr->count++] = (CBMCallUrlRef){call_index, url};
+}
+
+const char *cbm_call_url_ref(const CBMFileResult *result, int call_index) {
+    int lo = 0;
+    int hi = result && call_index >= 0 ? result->call_url_refs.count - 1 : -1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        const CBMCallUrlRef *ref = &result->call_url_refs.items[mid];
+        if (ref->call_index == (uint32_t)call_index) {
+            return ref->url;
+        }
+        if (ref->call_index < (uint32_t)call_index) {
             lo = mid + 1;
         } else {
             hi = mid - 1;
@@ -5432,6 +5460,7 @@ static CBMFileResult *extract_file_ex_body(
         cbm_scope_walk_tree(scope);
     }
     cbm_scope_end(scope);
+    cbm_url_fold_export_constants(&ctx);
     cbm_swift_type_imports(result, language);
     cbm_go_grpc_types(result, source, source_len, language);
     cbm_py_grpc_types(result, source, source_len, language);

@@ -4481,11 +4481,10 @@ static bool config_object_callee_eligible(const CBMExtractCtx *ctx, const char *
     return !(clen >= glen && strcmp(callee_name + clen - glen, get_uri) == 0);
 }
 
-static const char *js_config_object_url(CBMExtractCtx *ctx, TSNode obj, const char *callee_name,
-                                        bool url_context) {
+static TSNode js_config_object_url_node(CBMExtractCtx *ctx, TSNode obj, const char *callee_name) {
     if (strcmp(ts_node_type(obj), "object") != 0 ||
         !config_object_callee_eligible(ctx, callee_name)) {
-        return NULL;
+        return (TSNode){0};
     }
     uint32_t n = ts_node_named_child_count(obj);
     for (uint32_t i = 0; i < n; i++) {
@@ -4500,10 +4499,32 @@ static const char *js_config_object_url(CBMExtractCtx *ctx, TSNode obj, const ch
         }
         const char *key = strip_quotes(ctx->arena, cbm_node_text(ctx->arena, key_n, ctx->source));
         if (key && strcmp(key, "url") == 0) {
-            return extract_string_value(ctx, val_n, url_context);
+            return val_n;
         }
     }
-    return NULL;
+    return (TSNode){0};
+}
+
+static const char *js_config_object_url(CBMExtractCtx *ctx, TSNode obj, const char *callee_name,
+                                        bool url_context) {
+    TSNode url = js_config_object_url_node(ctx, obj, callee_name);
+    return ts_node_is_null(url) ? NULL : extract_string_value(ctx, url, url_context);
+}
+
+/* The URL of a JS/TS client call when it names imported constants, whose
+ * values only the resolve passes know (#1147): of an HTTP client, or of
+ * `x.get(..)`, where x may be an axios instance. */
+static const char *js_imported_url(CBMExtractCtx *ctx, TSNode args, const char *callee_name) {
+    url_context_t uc = {callee_name, -1};
+    if (!callee_name || !cbm_url_fold_lang(ctx->language) || ts_node_is_null(args) ||
+        (!cbm_service_pattern_route_method(callee_name) && !url_context_get(&uc))) {
+        return NULL;
+    }
+    TSNode arg = ts_node_named_child(args, 0);
+    if (!ts_node_is_null(arg) && strcmp(ts_node_type(arg), "object") == 0) {
+        arg = js_config_object_url_node(ctx, arg, callee_name);
+    }
+    return cbm_url_fold_import_ref(ctx, arg);
 }
 
 /* Match a literal string slice case-insensitively against the 7 standard HTTP
@@ -7098,6 +7119,11 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
             if (vb_receiver_type && ctx->result->calls.count > vb_calls_before) {
                 cbm_vb_call_receiver_push(&ctx->result->vb_call_receivers, ctx->arena,
                                           (uint32_t)vb_calls_before, vb_receiver_type);
+            }
+            if (ctx->result->calls.count > vb_calls_before) {
+                cbm_call_url_ref_push(&ctx->result->call_url_refs, ctx->arena,
+                                      (uint32_t)vb_calls_before,
+                                      js_imported_url(ctx, args, call.callee_name));
             }
             invocation = describe_emitted_primary_call(node, &callee);
 
