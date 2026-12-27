@@ -43974,6 +43974,44 @@ TEST(pipeline_csharp_calls_through_generic_base_bind) {
     PASS();
 }
 
+static void cs_probe_nested_calls(cbm_store_t *s, const char *proj, bool *out) {
+    out[0] = cs_arity_edge(s, proj, "Nest.Outer.Inner.Do", "Nest.Outer.Inner.Help", "CALLS");
+    out[1] = cs_arity_edge(s, proj, "Nest.Outer.Inner.Do", "Nest.Outer.Shared", "CALLS");
+    out[2] = cs_arity_edge(s, proj, "Nest.Outer.Inner.Do", "Repo.Repo.Load", "CALLS");
+    out[3] = cs_arity_edge(s, proj, "Nest.Outer.Inner.Do", "Decoy.Decoy.Shared", "CALLS") ||
+             cs_arity_edge(s, proj, "Nest.Outer.Inner.Do", "Decoy.Decoy.Load", "CALLS") ||
+             cs_arity_edge(s, proj, "Nest.Outer.Inner.Do", "Nest.Outer.Help", "CALLS");
+}
+
+/* #2876: a call inside a nested class binds its own method, a method of the
+ * type around it, and a method through a parameter's type, on both routes. */
+TEST(pipeline_csharp_calls_inside_nested_type_issue2876) {
+    const char *files[] = {"Nest.cs", "Repo.cs", "Decoy.cs"};
+    const char *contents[] = {
+        "namespace Demo\n{\n    public class Outer\n    {\n"
+        "        static void Shared() { }\n        static void Help() { }\n"
+        "        public class Inner\n        {\n"
+        "            public void Do(Repo r) { Help(); Shared(); r.Load(); }\n"
+        "            void Help() { }\n        }\n    }\n}\n",
+        "namespace Demo\n{\n    public class Repo\n    {\n        public void Load() { }\n"
+        "    }\n}\n",
+        "namespace Demo\n{\n    public class Decoy\n    {\n        public void Load() { }\n"
+        "        public void Shared() { }\n    }\n}\n"};
+    bool seq[4] = {false};
+    bool par[4] = {false};
+    ASSERT_EQ(cs_index_on_route(files, contents, 3, false, cs_probe_nested_calls, seq), 0);
+    ASSERT_EQ(cs_index_on_route(files, contents, 3, true, cs_probe_nested_calls, par), 0);
+    printf("  C# nested: seq %d%d%d not %d; par %d%d%d not %d\n", seq[0], seq[1], seq[2], seq[3],
+           par[0], par[1], par[2], par[3]);
+    for (int i = 0; i < 3; i++) {
+        ASSERT_TRUE(seq[i]);
+        ASSERT_TRUE(par[i]);
+    }
+    ASSERT_FALSE(seq[3]);
+    ASSERT_FALSE(par[3]);
+    PASS();
+}
+
 /* C# local functions do not have graph nodes yet. Their calls must stay
  * attributed to the enclosing method, whose definition span contains the call
  * site, instead of falling back to the file node (#2964). */
@@ -60897,6 +60935,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_generic_base_never_binds_plain_project_type);
     RUN_TEST(pipeline_csharp_generic_arity_per_path_segment);
     RUN_TEST(pipeline_csharp_calls_through_generic_base_bind);
+    RUN_TEST(pipeline_csharp_calls_inside_nested_type_issue2876);
     RUN_TEST(pipeline_base_with_constructor_inherits_sequential_issue2874);
     RUN_TEST(pipeline_base_with_constructor_inherits_parallel_issue2874);
     RUN_TEST(pipeline_rust_past_cap_import_root_sequential_issue2924);
