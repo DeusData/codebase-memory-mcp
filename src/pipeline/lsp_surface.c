@@ -137,8 +137,12 @@
  * re-extracted.
  * 19: the "py" facts mark the imports that keep their name (facts version 3,
  * CBM_PY_NS_SETTLED). A version-18 row has no mark: a package of an unchanged
- * file would forget names a full index keeps; it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 19 };
+ * file would forget names a full index keeps; it must be re-extracted.
+ * 20: a C# type with bases carries in "us" the namespaces its file's using
+ * directives name (#2876). A version-19 row has none: a call in an edited file
+ * to a member that an unchanged file's type inherits through a using would
+ * lose the target a full index gives; it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 20 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
@@ -1443,6 +1447,9 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         if (d->type_params) {
             yyjson_mut_obj_add_str(doc, o, "tp", d->type_params);
         }
+        if (d->usings) {
+            yyjson_mut_obj_add_str(doc, o, "us", d->usings);
+        }
         /* Stored for the routes that resolve against this row without
          * re-extracting it; never hashed (see SURFACE_CODEC_VERSION). */
         if (stored && d->type_scope) {
@@ -2019,6 +2026,7 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->is_override = yyjson_get_bool(yyjson_obj_get(o, "ov"));
         d->mixin_refs = arena_str_or_null(arena, yyjson_obj_get(o, "mx"));
         d->type_params = arena_str_or_null(arena, yyjson_obj_get(o, "tp"));
+        d->usings = arena_str_or_null(arena, yyjson_obj_get(o, "us"));
         d->type_scope = arena_str_or_null(arena, yyjson_obj_get(o, "ty"));
         d->supertype_kinds = arena_str_or_null(arena, yyjson_obj_get(o, "sk"));
         d->member_rules = arena_str_or_null(arena, yyjson_obj_get(o, "mr"));
