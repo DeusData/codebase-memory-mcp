@@ -557,6 +557,19 @@ irm https://raw.githubusercontent.com/DeusData/codebase-memory-mcp/main/scripts/
 
 </details>
 
+### Homebrew (macOS and Linux)
+
+The formula lives in this repository, so the tap needs the explicit URL:
+
+```bash
+brew tap deusdata/codebase-memory-mcp https://github.com/DeusData/codebase-memory-mcp
+brew trust deusdata/codebase-memory-mcp   # Homebrew 6 and newer
+brew install codebase-memory-mcp
+codebase-memory-mcp install               # configure your coding agents
+```
+
+There is no separate UI formula: the release archive it installs includes [CBM Lens](#cbm-lens-beta-code-visualization-and-source-navigation). Update with `brew update && brew upgrade codebase-memory-mcp`.
+
 ### AUR (Arch Linux)
 
 ```bash
