@@ -611,19 +611,22 @@ static bool reconcile_basis_trusted(const char *repo_path, const char *db_path,
 
 /* ── Metadata read/write ─────────────────────────────────────────── */
 
-/* Read schema_version from artifact.json. Returns -1 if missing/invalid. */
-static int read_metadata_version(const char *repo_path) {
+/* Parse artifact.json. NULL if missing/invalid; the caller frees the document. */
+static yyjson_doc *read_metadata_doc(const char *repo_path) {
     char meta_path[CBM_SZ_4K];
-    artifact_path(meta_path, sizeof(meta_path), repo_path, CBM_ARTIFACT_META);
-
+    if (!artifact_path(meta_path, sizeof(meta_path), repo_path, CBM_ARTIFACT_META)) {
+        return NULL;
+    }
     size_t len = 0;
     char *json = read_file_alloc(meta_path, &len);
-    if (!json) {
-        return CBM_NOT_FOUND;
-    }
-
-    yyjson_doc *doc = yyjson_read(json, len, 0);
+    yyjson_doc *doc = json ? yyjson_read(json, len, 0) : NULL;
     free(json);
+    return doc;
+}
+
+/* Read schema_version from artifact.json. Returns -1 if missing/invalid. */
+static int read_metadata_version(const char *repo_path) {
+    yyjson_doc *doc = read_metadata_doc(repo_path);
     if (!doc) {
         return CBM_NOT_FOUND;
     }
@@ -1590,14 +1593,7 @@ static int64_t refresh_limit(const char *name, int64_t fallback) {
 /* When the artifact was exported and how many files its graph held. False when
  * artifact.json does not say, as one written by an older version does not. */
 static bool read_refresh_basis(const char *repo_path, int64_t *epoch, int64_t *files) {
-    char meta_path[CBM_SZ_4K];
-    if (!artifact_path(meta_path, sizeof(meta_path), repo_path, CBM_ARTIFACT_META)) {
-        return false;
-    }
-    size_t len = 0;
-    char *json = read_file_alloc(meta_path, &len);
-    yyjson_doc *doc = json ? yyjson_read(json, len, 0) : NULL;
-    free(json);
+    yyjson_doc *doc = read_metadata_doc(repo_path);
     if (!doc) {
         return false;
     }
