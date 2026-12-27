@@ -15112,6 +15112,70 @@ TEST(extract_python_bare_call_flags_locally_bound_callee) {
     PASS();
 }
 
+/* #1355: a bare JS/TS call is flagged unbound when no scope around it binds the
+ * name in any form: a member can only be called bare through such a binding. */
+TEST(extract_ts_bare_call_flags_unbound_callee) {
+    CBMFileResult *r = extract(
+        "import { imported } from './lib';\n"
+        "const { modMember, sub: { deepMember } } = api;\n"
+        "const { required } = require('./other');\n"
+        "function here({ paramMember, dflt = 1 }, plain) {\n"
+        "  const { localMember, key: renamed, key2: other = 1, ...rest } = api;\n"
+        "  const alias = api.alias;\n"
+        "  for (const { loopMember } of api) { loopMember(); }\n"
+        "  try { imported(); } catch ({ caught }) { caught(); }\n"
+        "  modMember(); deepMember(); required(); paramMember(); dflt(); plain();\n"
+        "  localMember(); renamed(); other(); rest(); alias(); late();\n"
+        "  const { late } = api;\n"
+        "  describe?.('x'); it<string>('y');\n"
+        "  (0, api.commaMember)(); api.dotted(); api[0].indexed(); new Built();\n"
+        "}\n"
+        "function elsewhere() { gone(); const f = () => { const { gone } = api; }; return f; }\n",
+        CBM_LANG_TYPESCRIPT, "t", "use.ts");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    struct {
+        const char *callee;
+        bool unbound;
+        int seen;
+    } cases[] = {
+        {"imported", false, 0},    {"loopMember", false, 0}, {"caught", false, 0},
+        {"modMember", false, 0},   {"deepMember", false, 0}, {"required", false, 0},
+        {"paramMember", false, 0}, {"dflt", false, 0},       {"plain", false, 0},
+        {"localMember", false, 0}, {"renamed", false, 0},    {"other", false, 0},
+        {"rest", false, 0},        {"alias", false, 0},      {"late", false, 0},
+        {"api.dotted", false, 0},  {"Built", false, 0},      {"describe", true, 0},
+        {"it", true, 0},           {"gone", true, 0},
+    };
+    const int case_count = (int)(sizeof(cases) / sizeof(cases[0]));
+    int unbound = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *call = &r->calls.items[i];
+        unbound += call->js_callee_unbound;
+        for (int c = 0; c < case_count; c++) {
+            if (call->callee_name && strcmp(call->callee_name, cases[c].callee) == 0) {
+                cases[c].seen++;
+                if (call->js_callee_unbound != cases[c].unbound) {
+                    printf("  %s(): unbound is %d\n", call->callee_name, call->js_callee_unbound);
+                }
+                ASSERT_EQ(call->js_callee_unbound, cases[c].unbound);
+            }
+        }
+    }
+    int want_unbound = 0;
+    for (int c = 0; c < case_count; c++) {
+        want_unbound += cases[c].unbound;
+        if (cases[c].seen != 1) {
+            printf("  %s() extracted %d times\n", cases[c].callee, cases[c].seen);
+        }
+        ASSERT_EQ(cases[c].seen, 1);
+    }
+    /* No other call of the file (a comma, an index, a member) is flagged. */
+    ASSERT_EQ(unbound, want_unbound);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* #1355: the JS/TS twin of the Python flag above. A bare call is flagged when
  * its nearest binding is a local that names no definition of the project: a
  * parameter, a declarator whose initializer clearly makes a value
@@ -25069,6 +25133,7 @@ SUITE(extraction) {
     RUN_TEST(extract_flag_exempt_method_call_not_flagged_is_method);
     RUN_TEST(extract_python_member_call_flags_is_method);
     RUN_TEST(extract_python_bare_call_flags_locally_bound_callee);
+    RUN_TEST(extract_ts_bare_call_flags_unbound_callee);
     RUN_TEST(extract_tsx_bare_call_flags_locally_bound_callee);
     RUN_TEST(extract_python_bare_call_flag_is_depth_independent);
     RUN_TEST(extract_go_selector_call_flags_is_method);

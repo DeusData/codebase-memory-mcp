@@ -27476,6 +27476,155 @@ TEST(pipeline_tsx_local_binding_not_bound_to_homonym_issue1355) {
     PASS();
 }
 
+/* #1355, class E: a bare `describe()` whose name nothing in the file binds is a
+ * global (Jest). A method takes a receiver, so the lone project method of that
+ * name is not its target. A name the file does bind (a destructured member, an
+ * alias) can hold a method and keeps its guess. */
+static void write_unbound_global_fixture(const char *dir, int pad_files) {
+    write_temp_file(dir, "src/report.service.ts",
+                    "export class ReportService {\n"
+                    "  describe(s: string) { return s; }\n"
+                    "  expect(n: number) { return n; }\n"
+                    "  take(n: number) { return n; }\n"
+                    "  stop() { return 0; }\n"
+                    "  peek() { return 1; }\n"
+                    "  poll() { return 2; }\n"
+                    "  flush() { return 3; }\n"
+                    "  drain() { return 4; }\n"
+                    "}\n"
+                    "export function projectHelper() { return 5; }\n");
+    write_temp_file(dir, "src/helpers.ts",
+                    "export const textTools = {\n"
+                    "  shorten(s: string) { return s.slice(1); },\n"
+                    "  widen: (s: string) => s + s,\n"
+                    "};\n");
+    write_temp_file(dir, "src/report.spec.ts",
+                    "export function specSuite() {\n"
+                    "  describe('x', () => {});\n"
+                    "  expect(1);\n"
+                    "  projectHelper();\n"
+                    "}\n");
+    write_temp_file(dir, "src/legacy.spec.js",
+                    "export function jsSuite() {\n"
+                    "  describe('x', () => {});\n"
+                    "  expect(1);\n"
+                    "  projectHelper();\n"
+                    "}\n");
+    write_temp_file(dir, "src/use.ts",
+                    "declare const api: any;\n"
+                    "const { stop } = api;\n"
+                    "export function callsModuleMember() { return stop(); }\n"
+                    "export function callsLocalMember() {\n"
+                    "  const { take } = api;\n"
+                    "  return take(1);\n"
+                    "}\n"
+                    "export function callsParamMember({ peek }: any) { return peek(); }\n"
+                    "export function callsDefaultMember({ poll = null }: any) { return poll(); }\n"
+                    "export function callsAlias() {\n"
+                    "  const flush = api.flush;\n"
+                    "  return flush();\n"
+                    "}\n"
+                    "export function callsAssigned() {\n"
+                    "  let drain;\n"
+                    "  ({ drain } = api);\n"
+                    "  return drain();\n"
+                    "}\n"
+                    "export function callsShorten() {\n"
+                    "  const { shorten } = api;\n"
+                    "  return shorten('x');\n"
+                    "}\n"
+                    "export function callsWiden() { return widen('x'); }\n"
+                    "export function callsHelper() { return projectHelper(); }\n");
+    for (int i = 0; i < pad_files; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "src/pad_%02d.ts", i);
+        snprintf(body, sizeof(body), "export function globalPad%02d(): number { return %d; }\n", i,
+                 i);
+        write_temp_file(dir, name, body);
+    }
+}
+
+/* The number of calls whose edge is not as wanted, or -1 when nothing ran. */
+static int unbound_global_mismatches(const char *dir, const char *db_name) {
+    static const struct {
+        const char *caller;
+        const char *target;
+        bool want;
+    } calls[] = {
+        {"specSuite", "describe", false}, /* nothing binds it: Jest's global */
+        {"specSuite", "expect", false},
+        {"jsSuite", "describe", false},
+        {"jsSuite", "expect", false},
+        {"specSuite", "projectHelper", true}, /* a function needs no receiver */
+        {"jsSuite", "projectHelper", true},
+        {"callsHelper", "projectHelper", true},
+        {"callsModuleMember", "stop", true}, /* const { stop } = api, at module level */
+        {"callsLocalMember", "take", true},  /* the same inside the function */
+        {"callsParamMember", "peek", true},  /* a destructured parameter */
+        {"callsDefaultMember", "poll", true},
+        {"callsAlias", "flush", true},    /* const flush = api.flush */
+        {"callsAssigned", "drain", true}, /* ({ drain } = api) */
+        {"callsShorten", "shorten", true},
+        {"callsWiden", "widen", true},
+    };
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/%s", dir, db_name);
+    cbm_pipeline_t *p = cbm_pipeline_new(dir, db_path, CBM_MODE_FULL);
+    cbm_store_t *s = p && cbm_pipeline_run(p) == 0 ? cbm_store_open_path(db_path) : NULL;
+    int wrong = s ? 0 : -1;
+    for (size_t i = 0; s && i < sizeof(calls) / sizeof(calls[0]); i++) {
+        if (cross_file_call_exists(s, cbm_pipeline_project_name(p), calls[i].caller,
+                                   calls[i].target) != calls[i].want) {
+            printf("  %s: %s -> %s should%s be an edge\n", db_name, calls[i].caller,
+                   calls[i].target, calls[i].want ? "" : " not");
+            wrong++;
+        }
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    return wrong;
+}
+
+TEST(pipeline_js_unbound_global_not_bound_to_method_issue1355) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_unbound_global_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_unbound_global_fixture(tmp, EXTERNAL_IMPORT_SHADOW_PARALLEL_PAD);
+
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    const char *old_single = getenv("CBM_INDEX_SINGLE_THREAD");
+    char *saved_single = old_single ? strdup(old_single) : NULL;
+
+    cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    int sequential = unbound_global_mismatches(tmp, "global-sequential.db");
+
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    cbm_setenv("CBM_WORKERS", "4", 1);
+    int parallel = unbound_global_mismatches(tmp, "global-parallel.db");
+
+    if (saved_workers) {
+        cbm_setenv("CBM_WORKERS", saved_workers, 1);
+        free(saved_workers);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    if (saved_single) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved_single, 1);
+        free(saved_single);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    }
+    th_rmtree(tmp);
+
+    ASSERT_EQ(sequential, 0);
+    ASSERT_EQ(parallel, 0);
+    PASS();
+}
+
 /* #1355 / #1732: the same tree, but the bare specifier now names a WORKSPACE
  * package that the repository itself ships. `main` deliberately points at a
  * build artifact that is not checked in — the shape every real monorepo has,
@@ -60670,6 +60819,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_scala_infix_call_follows_the_dotted_rule_parallel);
     RUN_TEST(pipeline_external_import_shadow_not_bound_to_local_homonym_issue1355);
     RUN_TEST(pipeline_tsx_local_binding_not_bound_to_homonym_issue1355);
+    RUN_TEST(pipeline_js_unbound_global_not_bound_to_method_issue1355);
     RUN_TEST(pipeline_external_import_shadow_keeps_workspace_sibling_issue1355);
     RUN_TEST(pipeline_external_import_shadow_keeps_declared_package_issue1355);
     RUN_TEST(pipeline_external_import_shadow_keeps_route_registration_issue1355);
