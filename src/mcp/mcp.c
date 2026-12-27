@@ -17378,6 +17378,18 @@ static char *sanitize_utf8_lossy(const char *s) {
     return out;
 }
 
+/* Add `text` as valid UTF-8; false (nothing added) when there is no text. */
+static bool add_sanitized_str(yyjson_mut_doc *doc, yyjson_mut_val *obj, const char *key,
+                              const char *text) {
+    char *safe = sanitize_utf8_lossy(text);
+    if (!safe) {
+        return false;
+    }
+    yyjson_mut_obj_add(obj, yyjson_mut_strcpy(doc, key), yyjson_mut_strcpy(doc, safe));
+    free(safe);
+    return true;
+}
+
 /* Build an enriched snippet response for a resolved node. */
 /* Add a string array to a JSON object (no-op if count == 0). */
 static void add_string_array(yyjson_mut_doc *doc, yyjson_mut_val *obj, const char *key,
@@ -17799,6 +17811,146 @@ static const char *snippet_capture_freshness(cbm_mcp_server_t *srv, const cbm_no
     return freshness;
 }
 
+/* Make `candidate` the new *best when it fits the byte budget, else drop it. */
+static bool snippet_keep_if_fits(char **best, char *candidate, size_t byte_budget) {
+    bool fits = candidate && strlen(candidate) <= byte_budget;
+    char *dropped = fits ? *best : candidate;
+    if (fits) {
+        *best = candidate;
+    }
+    free(dropped);
+    return fits;
+}
+
+/* One name defined more than once (Rust #[cfg] twins, #if/#else branches,
+ * build-tagged files) is one node with one body; graph_buffer.c "Definition
+ * variants" keeps every span in its `variants` property. Without the others
+ * the reply passes one branch, possibly the inactive one, off as the whole
+ * implementation (#495). */
+static const char MCP_SNIPPET_DEFINITIONS_NOTE[] =
+    "source shows one of several definitions of this name (cfg or #if branches, platform files, "
+    "overloads, redefinitions), maybe not the active one; a condition is usually on the lines "
+    "above each";
+
+/* List the node's other definitions, without source. Note and list take at most
+ * a quarter of the byte budget, so they never crowd out the node's own source;
+ * definitions_total counts every definition. Returns the rows, or NULL when the
+ * node has a single definition. */
+static yyjson_mut_val *add_other_definitions(yyjson_mut_doc *doc, yyjson_mut_val *root_obj,
+                                             const cbm_node_t *node, size_t byte_budget) {
+    enum { LIST_BUDGET_SHARE = 4 };
+    const char *props = node->properties_json;
+    yyjson_doc *pd =
+        props && strstr(props, "\"variants\"") ? yyjson_read(props, strlen(props), 0) : NULL;
+    yyjson_val *list = pd ? yyjson_obj_get(yyjson_doc_get_root(pd), "variants") : NULL;
+    yyjson_mut_val *rows = yyjson_mut_arr(doc);
+    int others = 0;
+    size_t used = sizeof(MCP_SNIPPET_DEFINITIONS_NOTE);
+    bool note_fits = used <= byte_budget / LIST_BUDGET_SHARE;
+    size_t index = 0;
+    size_t maximum = 0;
+    yyjson_val *span = NULL;
+    yyjson_arr_foreach(list, index, maximum, span) {
+        const char *file = yyjson_get_str(yyjson_obj_get(span, "file_path"));
+        int start = yyjson_get_int(yyjson_obj_get(span, "start_line"));
+        int end = yyjson_get_int(yyjson_obj_get(span, "end_line"));
+        if (!file || start <= 0 || end < start ||
+            (start == node->start_line && end == node->end_line && node->file_path &&
+             strcmp(file, node->file_path) == 0)) {
+            continue;
+        }
+        others++;
+        used += strlen(file) + sizeof("{\"file_path\":\"\",\"start_line\":12345,\"end_line\":12345,"
+                                      "\"source\":\"included\"},");
+        if (used > byte_budget / LIST_BUDGET_SHARE) {
+            continue;
+        }
+        yyjson_mut_val *row = yyjson_mut_arr_add_obj(doc, rows);
+        yyjson_mut_obj_add_strcpy(doc, row, "file_path", file);
+        yyjson_mut_obj_add_int(doc, row, "start_line", start);
+        yyjson_mut_obj_add_int(doc, row, "end_line", end);
+        yyjson_mut_obj_add_str(doc, row, "source", "omitted");
+    }
+    yyjson_doc_free(pd);
+    if (others == 0) {
+        return NULL;
+    }
+    yyjson_mut_obj_add_int(doc, root_obj, "definitions_total", others + 1);
+    if (note_fits) {
+        yyjson_mut_obj_add_str(doc, root_obj, "definitions_note", MCP_SNIPPET_DEFINITIONS_NOTE);
+    }
+    if (yyjson_mut_arr_size(rows) > 0) {
+        yyjson_mut_obj_add_val(doc, root_obj, "other_definitions", rows);
+    }
+    return rows;
+}
+
+/* Add the source of the listed definitions, each one whole or not at all, while
+ * it fits the lines and bytes the node's own source left over. They go into
+ * `other_sources` by "path:start-end"; the row's `source` says what happened.
+ * As for the node itself (#2585), a file whose bytes are not the indexed bytes
+ * is not sliced. Takes `payload` and returns the payload to send. */
+static char *fill_other_sources(cbm_mcp_server_t *srv, const cbm_node_t *node,
+                                const char *root_path, yyjson_mut_doc *doc,
+                                yyjson_mut_val *root_obj, yyjson_mut_val *rows, int line_budget,
+                                size_t byte_budget, const char *args, char *payload) {
+    yyjson_mut_val *sources = yyjson_mut_obj(doc);
+    const char *file = NULL; /* the file `captured` holds */
+    cbm_sb_t captured;
+    cbm_sb_init(&captured);
+    bool captured_ok = false;
+    bool verified = false;
+    bool drift = false;
+    size_t index = 0;
+    size_t maximum = 0;
+    yyjson_mut_val *row = NULL;
+    yyjson_mut_arr_foreach(rows, index, maximum, row) {
+        const char *row_file = mut_str(row, "file_path");
+        int start = (int)yyjson_mut_get_int(yyjson_mut_obj_get(row, "start_line"));
+        int end = (int)yyjson_mut_get_int(yyjson_mut_obj_get(row, "end_line"));
+        int lines = end - start + 1;
+        if (!file || strcmp(file, row_file) != 0) {
+            cbm_sb_free(&captured);
+            bool outside = false;
+            const char *freshness =
+                coverage_path_freshness_capture(srv->store, node->project, root_path, row_file,
+                                                &outside, &verified, &captured, &captured_ok);
+            drift = verified && !coverage_freshness_current(freshness, verified);
+            file = row_file;
+        }
+        char key[CBM_SZ_4K];
+        const char *state = "drift";
+        if (!drift) {
+            if (!captured_ok || lines > line_budget) {
+                continue;
+            }
+            char *source = mcp_slice_lines(&captured, start, end);
+            snprintf(key, sizeof(key), "%s:%d-%d", row_file, start, end);
+            bool added = add_sanitized_str(doc, sources, key, source);
+            free(source);
+            if (!added) {
+                continue;
+            }
+            state = verified ? "included" : "included_unverified";
+        }
+        yyjson_mut_obj_put(row, yyjson_mut_str(doc, "source"), yyjson_mut_str(doc, state));
+        (void)yyjson_mut_obj_remove_key(root_obj, "other_sources");
+        if (yyjson_mut_obj_size(sources) > 0) {
+            yyjson_mut_obj_add_val(doc, root_obj, "other_sources", sources);
+        }
+        if (snippet_keep_if_fits(&payload, snippet_render_payload(doc, args), byte_budget)) {
+            line_budget -= drift ? 0 : lines;
+            continue;
+        }
+        if (!drift) {
+            (void)yyjson_mut_obj_remove_key(sources, key);
+        }
+        yyjson_mut_obj_put(row, yyjson_mut_str(doc, "source"), yyjson_mut_str(doc, "omitted"));
+    }
+    cbm_sb_free(&captured);
+    return payload;
+}
+
 static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
                                     const char *match_method, bool include_neighbors,
                                     cbm_node_t *alternatives, int alt_count, const char *args) {
@@ -18018,11 +18170,7 @@ static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
         cbm_store_free_nodes(members, member_count);
     } else if (source) {
         yyjson_mut_obj_add_str(doc, root_obj, "source_mode", "full");
-        char *safe_source = sanitize_utf8_lossy(source);
-        if (safe_source) {
-            yyjson_mut_obj_add_strcpy(doc, root_obj, "source", safe_source);
-            free(safe_source);
-        } else {
+        if (!add_sanitized_str(doc, root_obj, "source", source)) {
             yyjson_mut_obj_add_str(doc, root_obj, "source", "(source not available)");
         }
     } else {
@@ -18083,6 +18231,8 @@ static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
     size_t snippet_byte_budget =
         bounded_default ? (size_t)max_output_tokens * (size_t)MCP_OUTPUT_BYTES_PER_TOKEN_ESTIMATE
                         : (size_t)-1;
+    yyjson_mut_val *other_definitions =
+        add_other_definitions(doc, root_obj, node, snippet_byte_budget);
     bool json_format = mcp_wants_json(args);
     char *payload = snippet_render_payload(doc, args);
 
@@ -18125,14 +18275,11 @@ static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
             int middle = low + (high - low) / 2;
             snippet_set_source_prefix(doc, root_obj, safe_whole_source, middle, start,
                                       original_end);
-            char *candidate = snippet_render_payload(doc, args);
-            if (candidate && strlen(candidate) <= snippet_byte_budget) {
-                free(best_payload);
-                best_payload = candidate;
+            if (snippet_keep_if_fits(&best_payload, snippet_render_payload(doc, args),
+                                     snippet_byte_budget)) {
                 best_lines = middle;
                 low = middle + 1;
             } else {
-                free(candidate);
                 high = middle - 1;
             }
         }
@@ -18146,6 +18293,14 @@ static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
             payload = snippet_render_payload(doc, args);
         }
         free(safe_whole_source);
+    }
+
+    /* A continuation page does not repeat them. */
+    if (other_definitions && payload && !outline && start == original_start) {
+        int line_budget = max_lines > 0 ? max_lines : MCP_SNIPPET_MAX_LINES;
+        payload =
+            fill_other_sources(srv, node, root_path, doc, root_obj, other_definitions,
+                               line_budget - (end - start + 1), snippet_byte_budget, args, payload);
     }
 
     /* Large outlines/neighbor/alternative metadata still obey the default
