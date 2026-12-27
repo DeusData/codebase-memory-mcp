@@ -11,17 +11,21 @@
 #
 # It FAILS SAFE: full=true for tier T5, a path no rule knows, an empty file
 # list, a truncated one (file_list_truncated: the pulls/files API stops at
-# 3000 files), this script, any workflow, the test harness, Makefile.cbm
-# (source registration and flag changes look identical in a file list) and
+# 3000 files), this script, any workflow, the test harness, Makefile.cbm and
 # vendored code. It is a pure function of the file SET (and the expected
-# count): order, duplicates, blank lines and CRLF never change a byte of the
-# output.
+# count, and the two files --base compares): order, duplicates, blank lines
+# and CRLF never change a byte of the output.
 #
 # Usage: scripts/ci/select-lanes.sh [--format json|github-output]
-#                                   [--expect-files N] [FILE]
+#                                   [--expect-files N] [--base REV] [FILE]
 #          FILE (default stdin): changed paths, one per line.
 #          --expect-files N: the PR's changed_files; fewer distinct paths, or
 #          N or the list at the 3000-file API cap, means truncated -> full.
+#          --base REV: compare Makefile.cbm and tests/test_main.c at REV and
+#          HEAD (git, this checkout). An edit that only adds or removes
+#          entries of a source list, or plain suite registrations, then counts
+#          as a change to the listed files, or to a test. Any other edit, and
+#          a comparison that cannot be made, still runs everything.
 #          json (default): {"full","lanes","reasons","tier"} on one line.
 #          github-output: tier=, full=, lanes=, reasons= lines ($GITHUB_OUTPUT).
 #        scripts/ci/select-lanes.sh --batch FILE
@@ -38,13 +42,14 @@
 # Exit: 0 = decided · 2 = usage error.
 set -euo pipefail
 
-usage() { sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
 
 FORMAT=json
 MODE="select"
 CODEQL_LANGUAGE=""
 INPUT=""
 EXPECT=""
+BASE=""
 while [ $# -gt 0 ]; do
     case "$1" in
     -h | --help)
@@ -73,6 +78,16 @@ while [ $# -gt 0 ]; do
         EXPECT="${2:-}"
         [ -n "$EXPECT" ] || EXPECT="missing"
         [ $# -gt 1 ] && shift
+        ;;
+    --base)
+        BASE="${2:-}"
+        case "$BASE" in
+        '' | -*)
+            echo "select-lanes.sh: --base needs a revision. Please consult --help." >&2
+            exit 2
+            ;;
+        esac
+        shift
         ;;
     -*)
         echo "select-lanes.sh: unknown option '$1'. Please consult --help." >&2
@@ -105,6 +120,10 @@ if [ "$MODE" = batch ] && [ -z "$INPUT" ]; then
     echo "select-lanes.sh: --batch needs a file. Please consult --help." >&2
     exit 2
 fi
+if [ -n "$BASE" ] && [ "$MODE" != select ]; then
+    echo "select-lanes.sh: --base only applies to selecting one change set. Please consult --help." >&2
+    exit 2
+fi
 if [ -n "$INPUT" ] && [ ! -f "$INPUT" ]; then
     echo "select-lanes.sh: no such file '$INPUT'. Please consult --help." >&2
     exit 2
@@ -126,15 +145,17 @@ if { [ "$MODE" = select ] || [ "$MODE" = codeql-scope ]; } && [ -z "$INPUT" ]; t
     INPUT="$STAGED"
 fi
 
-CODEQL_CONFIG="$(cd "$(dirname "$0")/../.." && pwd)/.github/codeql/codeql-config.yml"
-python3 - "$MODE" "$FORMAT" "$INPUT" "$EXPECT" "$CODEQL_CONFIG" "$CODEQL_LANGUAGE" <<'PY'
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+CODEQL_CONFIG="$ROOT/.github/codeql/codeql-config.yml"
+python3 - "$MODE" "$FORMAT" "$INPUT" "$EXPECT" "$CODEQL_CONFIG" "$CODEQL_LANGUAGE" "$ROOT" "$BASE" <<'PY'
 import json
 import re
+import subprocess
 import sys
 
 mode, fmt, source = sys.argv[1:4]
 expect = int(sys.argv[4]) if sys.argv[4] else None
-codeql_config, codeql_language = sys.argv[5:7]
+codeql_config, codeql_language, root, base_rev = sys.argv[5:9]
 
 # ── Path -> category (first matching rule wins; order is part of the rule) ──
 GATE_WORKFLOWS = {"pr.yml", "_test.yml", "_lint.yml", "_security.yml",
@@ -431,12 +452,110 @@ def triggers(path, cat):
     if path in HARNESS:
         found.append("test harness")
     if path == "Makefile.cbm":
-        found.append("Makefile.cbm (registration and flag changes are indistinguishable by name)")
+        found.append("Makefile.cbm (not provably a pure source registration)")
     if cat == "vendored":
         found.append("vendored code")
     if cat in ("other", "scripts-other") or not known(cat):
         found.append("path matched by no rule")
     return found
+
+
+# ── Registrations (--base) ──
+# Makefile.cbm and tests/test_main.c also change whenever a source file or a
+# suite is registered, which is no build or harness change. Both versions are
+# compared whole: a registration is an edit that leaves everything but the
+# registered entries identical. Whatever this cannot prove is None, and the
+# path keeps its full run.
+SOURCE_LIST = re.compile(r"([A-Z][A-Z0-9_]*_SRCS)[ \t]*=(.*)", re.S)
+SOURCE_ENTRY = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)+\.c")
+SUITE_LINE = re.compile(r"extern void suite_\w+\(void\);|    RUN_SELECTED_SUITE\(\w+\);", re.A)
+COMMENT_LINE = re.compile(r"\s*(?:/\*(?:(?!\*/).)*\*/)?\s*")
+
+
+def file_at(rev, path):
+    try:
+        shown = subprocess.run(["git", "-C", root, "show", f"{rev}:{path}"], capture_output=True)
+        return shown.stdout.decode("utf-8") if shown.returncode == 0 else None
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def entry_changes(old, new):
+    """The entries only one side has, or None when an entry repeats or the
+    common ones changed order."""
+    before, after = set(old), set(new)
+    if len(before) != len(old) or len(after) != len(new) or \
+            [e for e in old if e in after] != [e for e in new if e in before]:
+        return None
+    return before ^ after
+
+
+def source_lists(text):
+    """(every logical line, a source list reduced to its name; the entries of
+    each list)."""
+    lines, lists = [], []
+    for line in re.sub(r"\\\n", " ", text).split("\n"):
+        m = SOURCE_LIST.fullmatch(line)
+        if m and "#" not in line:
+            lines.append(("list", m.group(1)))
+            lists.append([e for e in re.split(r"[ \t]+", m.group(2)) if e])
+        else:
+            lines.append(line)
+    return lines, lists
+
+
+def listed_sources(old, new):
+    """The files Makefile.cbm's source lists gained or lost."""
+    (old_lines, old_lists), (new_lines, new_lists) = source_lists(old), source_lists(new)
+    if old_lines != new_lines:
+        return None
+    changed = set()
+    for before, after in zip(old_lists, new_lists):
+        if before == after:
+            continue
+        entries = entry_changes(before, after)
+        if entries is None or not all(SOURCE_ENTRY.fullmatch(e) for e in entries):
+            return None
+        changed |= entries
+    return changed
+
+
+def suite_lines(text):
+    """(the other lines, the registrations, those that directly follow another
+    one). A registration after anything else may be guarded, or be the first
+    suite, whose place is part of the harness."""
+    rest, suites, follows, after_suite = [], [], set(), False
+    for line in text.split("\n"):
+        if SUITE_LINE.fullmatch(line):
+            suites.append(line)
+            if after_suite:
+                follows.add(line)
+            after_suite = True
+        else:
+            rest.append(line)
+            after_suite = after_suite and COMMENT_LINE.fullmatch(line) is not None
+    return rest, suites, follows
+
+
+def registered_suites(old, new):
+    """The registrations tests/test_main.c gained or lost."""
+    (old_rest, before, old_follows), (new_rest, after, new_follows) = suite_lines(old), suite_lines(new)
+    changed = entry_changes(before, after)
+    if old_rest != new_rest or changed is None or not changed <= old_follows | new_follows:
+        return None
+    return changed
+
+
+def registration(path):
+    """The files a registration in `path` stands for; empty for any other change."""
+    compare = {"Makefile.cbm": listed_sources, "tests/test_main.c": registered_suites}.get(path)
+    if not base_rev or not compare:
+        return set()
+    old, new = file_at(base_rev, path), file_at("HEAD", path)
+    changed = compare(old, new) if old is not None and new is not None else None
+    if not changed:
+        return set()
+    return changed if path == "Makefile.cbm" else {path}
 
 
 LIST_CAP = 3000   # the pulls/files API lists at most this many files
@@ -457,16 +576,21 @@ def truncated(paths, expect):
 
 def select(paths, expect=None):
     paths = sorted({p for p in paths if p})
+    short = truncated(paths, expect)
+    registered = {path: files for path in paths if (files := registration(path))}
+    paths = sorted({p for path in paths for p in registered.get(path, {path})})
     by_cat, by_trigger = {}, {}
     for path in paths:
         cat = normalized(category(path))
         by_cat.setdefault(cat, []).append(path)
-        for trigger in triggers(path, cat):
+        for trigger in triggers(path, cat) if path not in registered else ():
             by_trigger.setdefault(trigger, []).append(path)
     cats = set(by_cat)
     tier = tier_of(cats)
     lanes = R1[tier] | ALWAYS
     reasons = [f"category {c}: {len(p)} file(s), e.g. {p[0]}" for c, p in by_cat.items()]
+    reasons += [f"registration only: {path}: {len(files)} file(s), e.g. {min(files)}"
+                for path, files in registered.items()]
     for when, extra in ADD_ONS:
         hit = sorted(cats & when)
         if hit and tier != "T0a-docs" and not extra <= lanes:
@@ -487,7 +611,6 @@ def select(paths, expect=None):
         reasons.append("full: empty file list (fail safe)")
     if tier == "T5-core":
         reasons.append("full: tier T5-core")
-    short = truncated(paths, expect)
     if short:
         reasons.append(f"full: file_list_truncated: {short} (fail safe)")
     full = tier == "T5-core" or bool(by_trigger) or not paths or bool(short)

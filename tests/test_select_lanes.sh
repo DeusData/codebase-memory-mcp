@@ -10,7 +10,10 @@
 #   - determinism: order and duplicates never change a byte of the output;
 #   - one decision per input channel: stdin, a file, --batch and the
 #     github-output form all agree;
-#   - a truncated file list (the pulls/files API stops at 3000) selects FULL.
+#   - a truncated file list (the pulls/files API stops at 3000) selects FULL;
+#   - with --base, an edit of Makefile.cbm or tests/test_main.c that only
+#     registers files or suites is not a build or harness change; every other
+#     edit of them still selects FULL.
 # The history replay (every September PR push + the real failures) is
 # scripts/test-impact/replay-selector.sh, a separate step.
 #
@@ -314,6 +317,174 @@ for label, args in (("an unreadable change list", ["--changed", str(work / "miss
         failures.append(f"codeql (b): with {label} the retrace helper must succeed with an "
                         f"empty list (the scan still covers all first-party C), "
                         f"exit {proc.returncode}: {proc.stdout.strip()!r}")
+
+# 9. --base REV compares Makefile.cbm and tests/test_main.c at REV and HEAD. An
+#    edit that only adds or removes source-list entries counts as a change to
+#    the listed files, one that only adds or removes suite registrations as a
+#    test change. Everything else in the two files, and every comparison that
+#    cannot be made, stays FULL.
+reg_root = work / "registration"
+reg_selector = reg_root / "scripts" / "ci" / "select-lanes.sh"
+reg_selector.parent.mkdir(parents=True)
+reg_selector.write_bytes(pathlib.Path(selector).read_bytes())
+(reg_root / "tests").mkdir()
+MAKEFILE = """CFLAGS = -O2 -Wall
+PIPELINE_SRCS = \\
+    src/pipeline/a.c \\
+    src/pipeline/b.c
+TEST_A_SRCS = \\
+    tests/test_a.c \\
+    tests/test_b.c
+TEST_ONE_SRCS = tests/test_one.c tests/test_two.c
+OVERRIDE_SRCS := src/foundation/x.c
+ALL_TEST_SRCS = $(TEST_A_SRCS) $(TEST_ONE_SRCS)
+test:
+\t$(CC) $(CFLAGS) $(ALL_TEST_SRCS)
+"""
+MAIN_C = """#define RUN_SELECTED_SUITE(name) suite_##name()
+extern void suite_a(void);
+extern void suite_b(void);
+int main(void) {
+    isolate();
+    RUN_SELECTED_SUITE(runner_isolation);
+
+    /* Foundation */
+    RUN_SELECTED_SUITE(a);
+    RUN_SELECTED_SUITE(b);
+    RUN_SELECTED_SUITE_PERF(slow);
+#ifdef _WIN32
+    RUN_SELECTED_SUITE(win);
+#endif
+    return 0;
+}
+"""
+
+
+def git(*args):
+    return subprocess.run(["git", "-C", str(reg_root), "-c", "user.name=t", "-c", "user.email=t@t",
+                           "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", *args],
+                          check=True, capture_output=True, text=True).stdout.strip()
+
+
+def commit(makefile, main_c):
+    (reg_root / "Makefile.cbm").write_bytes(makefile.encode("utf-8"))
+    (reg_root / "tests" / "test_main.c").write_bytes(main_c.encode("utf-8"))
+    git("add", "-A")
+    git("commit", "-q", "--allow-empty", "-m", "x")
+    return git("rev-parse", "HEAD")
+
+
+def edited(text, edits):
+    for old, new in edits:
+        if text.count(old) != 1:
+            failures.append(f"registration: the fixture edit {old!r} must match once")
+        text = text.replace(old, new)
+    return text
+
+
+def with_base(files, base, fmt="json"):
+    proc = subprocess.run([bash, str(reg_selector), "--format", fmt, "--expect-files",
+                           str(len(files)), "--base", base],
+                          input="".join(f + "\n" for f in files), capture_output=True, text=True)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+git("init", "-q")
+reg_base = commit(MAKEFILE, MAIN_C)
+ADD_LIST = [("    tests/test_b.c\n", "    tests/test_b.c \\\n    tests/test_new.c\n")]
+ADD_SUITE = [("suite_b(void);\n", "suite_b(void);\nextern void suite_new(void);\n"),
+             ("SUITE(b);\n", "SUITE(b);\n    RUN_SELECTED_SUITE(new);\n")]
+MK, MC = "Makefile.cbm", "tests/test_main.c"
+# label, Makefile.cbm edits, test_main.c edits, other changed files, and the
+# file list that must select the same tier and lanes.
+for label, mk, mc, others, same_as in (
+        ("a new test file and suite", ADD_LIST, ADD_SUITE, ["tests/test_new.c"], ["tests/test_new.c"]),
+        ("only the source list", ADD_LIST, [], [], ["tests/test_new.c"]),
+        ("only the suite", [], ADD_SUITE, [], ["tests/test_new.c"]),
+        ("a one-line source list", [("tests/test_two.c\n", "tests/test_two.c tests/repro/r.c\n")],
+         [], [], ["tests/repro/r.c"]),
+        ("a removed test and suite", [("    tests/test_a.c \\\n", "")],
+         [("extern void suite_b(void);\n", ""), ("    RUN_SELECTED_SUITE(b);\n", "")],
+         ["tests/test_a.c"], ["tests/test_a.c"]),
+        ("a suite after a comment", [],
+         [("    RUN_SELECTED_SUITE(a);\n", "    RUN_SELECTED_SUITE(z);\n    RUN_SELECTED_SUITE(a);\n")],
+         [], ["tests/test_new.c"]),
+        ("a production source", [("src/pipeline/b.c\n", "src/pipeline/b.c src/pipeline/c.c\n")],
+         [], [], ["src/pipeline/c.c"]),
+        ("a platform source", [("src/pipeline/b.c\n", "src/pipeline/b.c src/daemon/c.c\n")],
+         [], [], ["src/daemon/c.c"]),
+        ("a pipeline change besides", ADD_LIST, ADD_SUITE, ["src/pipeline/a.c"],
+         ["src/pipeline/a.c", "tests/test_new.c"])):
+    commit(edited(MAKEFILE, mk), edited(MAIN_C, mc))
+    files = ([MK] if mk else []) + ([MC] if mc else []) + others
+    rc, out, err = with_base(files, reg_base)
+    want = json.loads(run([], "".join(f + "\n" for f in same_as))[1])
+    got = json.loads(out) if rc == 0 else {}
+    if [got.get(k) for k in ("tier", "full", "lanes")] != [want["tier"], False, want["lanes"]]:
+        failures.append(f"registration: {label} must select what {same_as} selects, "
+                        f"got {out.strip()} {err.strip()}")
+
+for label, mk, mc in (
+        ("a flag", [("-O2", "-O3")], []),
+        ("a flag next to a registration", [("-O2", "-O3"), *ADD_LIST], []),
+        ("a recipe", [("\t$(CC)", "\t@$(CC)")], []),
+        ("a new list", [("TEST_ONE_SRCS =", "TEST_C_SRCS = tests/c.c\nTEST_ONE_SRCS =")], []),
+        ("a renamed list", [("TEST_ONE_SRCS =", "TEST_1_SRCS =")], []),
+        ("a := list", [("src/foundation/x.c", "src/foundation/x.c src/foundation/y.c")], []),
+        ("a list of lists", [(" $(TEST_ONE_SRCS)\n", "\n")], []),
+        ("a variable as an entry", [("tests/test_two.c", "tests/test_two.c $(X)")], []),
+        ("a function call as an entry", [("tests/test_two.c", "$(shell x) tests/test_two.c")], []),
+        ("a comment in a list", [("tests/test_two.c", "tests/test_two.c # tests/c.c")], []),
+        ("an entry that is no C source", [("tests/test_two.c", "tests/test_two.c tests/x.S")], []),
+        ("an entry that leaves the tree", [("tests/test_two.c", "tests/test_two.c tests/../x.c")], []),
+        ("a duplicate entry", [("tests/test_two.c", "tests/test_two.c tests/test_two.c")], []),
+        ("a new order", [("tests/test_one.c tests/test_two.c", "tests/test_two.c tests/test_one.c")], []),
+        ("only layout", [("tests/test_one.c tests", "tests/test_one.c  tests")], []),
+        ("a continuation that swallows a line", [("    tests/test_b.c\n", "    tests/test_b.c \\\n")], []),
+        ("a vendored source", [("tests/test_two.c", "tests/test_two.c vendored/x/x.c")], []),
+        ("a memory-core source", [("src/pipeline/b.c", "src/pipeline/b.c src/foundation/mem_x.c")], []),
+        ("harness code", [], [("isolate();", "isolate_more();")]),
+        ("harness code next to a suite", [], [("isolate();", "isolate_more();"), *ADD_SUITE]),
+        ("a registration next to a flag", [("-O2", "-O3")], ADD_SUITE),
+        ("a suite before the isolation", [], [("    isolate();\n", "    RUN_SELECTED_SUITE(z);\n    isolate();\n")]),
+        ("a suite as the first one", [],
+         [("    RUN_SELECTED_SUITE(runner", "    RUN_SELECTED_SUITE(z);\n    RUN_SELECTED_SUITE(runner")]),
+        ("the isolation suite removed", [], [("    RUN_SELECTED_SUITE(runner_isolation);\n", "")]),
+        ("a perf suite", [], [("    RUN_SELECTED_SUITE_PERF(slow);\n", "")]),
+        ("a suite turned into a perf suite", [], [("RUN_SELECTED_SUITE(b)", "RUN_SELECTED_SUITE_PERF(b)")]),
+        ("a suite in an #if block", [], [("#ifdef _WIN32\n", "#ifdef _WIN32\n    RUN_SELECTED_SUITE(z);\n")]),
+        ("a suite in a new #if block", [],
+         [("SUITE(b);\n", "SUITE(b);\n#if X\n    RUN_SELECTED_SUITE(z);\n#endif\n")]),
+        ("a condition on a suite", [],
+         [("    RUN_SELECTED_SUITE(b);\n", "    if (x) RUN_SELECTED_SUITE(b);\n")]),
+        ("suites in a new order", [],
+         [("    RUN_SELECTED_SUITE(a);\n    RUN_SELECTED_SUITE(b);\n",
+           "    RUN_SELECTED_SUITE(b);\n    RUN_SELECTED_SUITE(a);\n")]),
+        ("a suite registered twice", [],
+         [("    RUN_SELECTED_SUITE(b);\n", "    RUN_SELECTED_SUITE(b);\n    RUN_SELECTED_SUITE(b);\n")]),
+        ("no difference at all", [], [])):
+    commit(edited(MAKEFILE, mk), edited(MAIN_C, mc))
+    files = ([MK] if mk else []) + ([MC] if mc else []) or [MK, MC]
+    rc, out, err = with_base(files, reg_base)
+    got = json.loads(out) if rc == 0 else {}
+    if got.get("full") is not True or set(got["lanes"]) != FULL:
+        failures.append(f"registration: {label} must stay FULL, got {out.strip()} {err.strip()}")
+
+commit(edited(MAKEFILE, ADD_LIST), edited(MAIN_C, ADD_SUITE))
+for label, files, base in (("an unknown base", [MK, MC], "0" * 40),
+                           ("tests/test_framework.h", [MK, MC, "tests/test_framework.h"], reg_base),
+                           ("a workflow", [MK, ".github/workflows/pr.yml"], reg_base)):
+    rc, out, err = with_base(files, base)
+    if rc != 0 or not json.loads(out)["full"]:
+        failures.append(f"registration: {label} must stay FULL, got {out.strip()} {err.strip()}")
+if "full=false" not in with_base([MK, MC], reg_base, "github-output")[1].splitlines():
+    failures.append("registration: the github-output form must say full=false")
+rc, out, _ = run(["--base", reg_base, "--batch", str(batch)])
+if rc != 2:
+    failures.append("--base with --batch must be a usage error (exit 2)")
+rc, _, err = with_base([MK], "")
+if rc != 2 or "Please consult --help." not in err:
+    failures.append("--base with an empty value must be a usage error (exit 2)")
 
 if failures:
     print("LANE SELECTOR CONTRACT VIOLATED:")

@@ -1,7 +1,8 @@
 # PR validation: security gates + lint + the test legs this PR's changes need.
 # `changes` runs scripts/ci/select-lanes.sh on the PR's file list; every lane
 # job below runs only when selected (unknown paths, workflows, the harness,
-# Makefile.cbm and vendored code select everything). Builds, smoke and soak at
+# Makefile.cbm and vendored code select everything; an edit that only registers
+# a source file or a suite counts as that file). Builds, smoke and soak at
 # full breadth stay maintainer-driven via the dry-run workflow_dispatch. Branch
 # protection requires `dco` + `ci-ok` — a single stable summary context that
 # fails unless every PR stage succeeded and every selected lane ran green.
@@ -194,6 +195,9 @@ jobs:
       # token-bearing one, from a checkout that keeps no credentials.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The merge commit and its parents: the selector compares
+          # Makefile.cbm and tests/test_main.c with the base side.
+          fetch-depth: 2
           persist-credentials: false
 
       # The pulls/files API lists at most 3000 files: the PR's own count lets
@@ -203,7 +207,7 @@ jobs:
         env:
           CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
         run: |
-          scripts/ci/select-lanes.sh --format github-output --expect-files "$CHANGED_FILES" "$RUNNER_TEMP/changed-files.txt" > "$RUNNER_TEMP/selection.txt"
+          scripts/ci/select-lanes.sh --format github-output --expect-files "$CHANGED_FILES" --base HEAD^1 "$RUNNER_TEMP/changed-files.txt" > "$RUNNER_TEMP/selection.txt"
           cat "$RUNNER_TEMP/selection.txt"
           cat "$RUNNER_TEMP/selection.txt" >> "$GITHUB_OUTPUT"
           # pr-smoke's legs, each tagged with its lane (kept in the job name,
