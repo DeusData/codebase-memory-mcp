@@ -524,3 +524,47 @@ EOF
     fi
     echo "sanitizer runtime defaults OK (3 ASAN_OPTIONS cases through scripts/test.sh)"
 fi
+
+# ── Layer 7: file modes (real repo root only, #1483). The activation tests
+# install the test-runner or the image probe beside it and refuse a group- or
+# world-writable file, so test.sh must not pass the caller's umask on, and must
+# repair both files when an earlier build under umask 002 left them
+# group-writable. Same no-op `make` and probe runner as layer 6. Windows has no
+# such mode bits.
+case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*) mode_bits=0 ;;
+    *) mode_bits=1 ;;
+esac
+if [ "$mode_bits" -eq 1 ] && [ -d "$ROOT/scripts" ] && [ -f "$ROOT/scripts/test.sh" ]; then
+    mode_tmp="$(mktemp -d)"
+    trap 'rm -rf "${asan_tmp:-}" "$mode_tmp"' EXIT
+    mkdir -p "$mode_tmp/bin" "$mode_tmp/build"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$mode_tmp/bin/make"
+    cat > "$mode_tmp/build/test-runner" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--build-config" ]; then
+    printf 'sanitized=1 test_seams=1\n'
+    exit 0
+fi
+printf '%s %s %s' "$(umask)" "$(ls -l "$0" | cut -c1-10)" \
+    "$(ls -l "$0-image-probe" | cut -c1-10)" > "$CBM_MODE_PROBE_OUT"
+EOF
+    chmod 755 "$mode_tmp/bin/make"
+    : > "$mode_tmp/build/test-runner-image-probe"
+    chmod 775 "$mode_tmp/build/test-runner" "$mode_tmp/build/test-runner-image-probe"
+    (
+        umask 002
+        cd "$ROOT" && PATH="$mode_tmp/bin:$PATH" CBM_NO_CCACHE=1 \
+            CBM_MODE_PROBE_OUT="$mode_tmp/seen" \
+            bash scripts/test.sh --suites probe "BUILD_DIR=$mode_tmp/build"
+    ) >"$mode_tmp/log" 2>&1 && rc=0 || rc=$?
+    seen="$(cat "$mode_tmp/seen" 2>/dev/null || printf '<runner not reached>')"
+    want="0022 -rwxr-xr-x -rwxr-xr-x"
+    if [ "$rc" -ne 0 ] || [ "$seen" != "$want" ]; then
+        echo "FILE MODES: under umask 002 the runner saw [$seen], want [$want] (test.sh rc=$rc)" >&2
+        sed 's/^/      /' "$mode_tmp/log" >&2
+        echo "VENUE PARITY CONTRACT VIOLATED — file modes failed (layer 7)" >&2
+        exit 1
+    fi
+    echo "file modes OK (umask 002 caller, group-writable runner and image probe)"
+fi
