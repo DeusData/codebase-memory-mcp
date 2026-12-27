@@ -21551,8 +21551,21 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
         return _res;
     }
 
-    bool root_ok = validate_search_root(root_path);
-    if (!root_ok || (file_pattern && !validate_search_path_arg(file_pattern))) {
+    const char *path_error = NULL;
+    if (!validate_search_root(root_path)) {
+        path_error = "project root_path contains characters search_code cannot pass to the scan "
+                     "command";
+    } else if (file_pattern && !validate_search_path_arg(file_pattern)) {
+        path_error = "path or file_pattern contains invalid characters; file_pattern is a glob "
+                     "(*, ?, **), so use path_filter for a regex on the repo-relative path";
+    } else if (!cbm_is_dir(root_path)) {
+        /* issue #679: the scoped scan skips indexed files that no longer exist,
+         * so a deleted or moved root would scan nothing and still answer "no
+         * matches". */
+        path_error = "project root_path is not an accessible directory, so nothing was searched; "
+                     "restore it, or index the repository at its current location";
+    }
+    if (path_error) {
         if (has_path_filter) {
             cbm_regfree(&path_regex);
         }
@@ -21560,12 +21573,7 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
         free(pattern);
         free(project);
         free(file_pattern);
-        return cbm_mcp_text_result(
-            root_ok ? "path or file_pattern contains invalid characters; file_pattern is a glob "
-                      "(*, ?, **), so use path_filter for a regex on the repo-relative path"
-                    : "project root_path contains characters search_code cannot pass to the scan "
-                      "command",
-            true);
+        return cbm_mcp_text_result(path_error, true);
     }
 
     /* issue #283: when regex=true, a syntactically invalid pattern (e.g. an
