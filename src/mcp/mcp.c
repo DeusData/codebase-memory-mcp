@@ -24934,8 +24934,8 @@ static bool adr_record_add_relation(yyjson_mut_doc *doc, yyjson_mut_val *item, c
     yyjson_mut_val *names = yyjson_mut_arr(doc);
     for (int i = 0; ok && i < count; i++) {
         cbm_node_t other = {0};
-        int64_t far = outgoing ? edges[i].target_id : edges[i].source_id;
-        ok = cbm_store_find_node_by_id(store, far, &other) == CBM_STORE_OK;
+        int64_t other_id = outgoing ? edges[i].target_id : edges[i].source_id;
+        ok = cbm_store_find_node_by_id(store, other_id, &other) == CBM_STORE_OK;
         if (ok) {
             yyjson_mut_arr_add_strcpy(doc, names, other.name);
             cbm_node_free_fields(&other);
