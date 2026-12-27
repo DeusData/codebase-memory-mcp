@@ -2332,7 +2332,7 @@ static void handle_layout(cbm_http_conn_t *c, const cbm_http_req_t *req) {
             cbm_http_replyf(c, 500, g_cors_json, "{\"error\":\"region computation failed\"}");
             return;
         }
-        cbm_http_replyf(c, 200, g_cors_json, "%s", regions_json);
+        cbm_http_reply_buf(c, 200, g_cors_json, regions_json, strlen(regions_json));
         cbm_free(CBM_MEM_CLASS_OTHER, regions_json);
         return;
     }
@@ -2363,7 +2363,7 @@ static void handle_layout(cbm_http_conn_t *c, const cbm_http_req_t *req) {
             cbm_http_replyf(c, 500, g_cors_json, "{\"error\":\"JSON serialization failed\"}");
             return;
         }
-        cbm_http_replyf(c, 200, g_cors_json, "%s", scoped_json);
+        cbm_http_reply_buf(c, 200, g_cors_json, scoped_json, strlen(scoped_json));
         cbm_layout_free_json(scoped_json);
         return;
     }
@@ -2399,7 +2399,7 @@ static void handle_layout(cbm_http_conn_t *c, const cbm_http_req_t *req) {
      * the CODE graph — a graph=missed request already IS the miss graph. */
     if (linked_count == 0 && missed_graph) {
         cbm_store_close(store);
-        cbm_http_replyf(c, 200, g_cors_json, "%s", primary_json);
+        cbm_http_reply_buf(c, 200, g_cors_json, primary_json, strlen(primary_json));
         cbm_layout_free_json(primary_json);
         return;
     }
@@ -2576,7 +2576,7 @@ static void handle_layout(cbm_http_conn_t *c, const cbm_http_req_t *req) {
     yyjson_mut_doc_free(mdoc);
 
     if (final_json) {
-        cbm_http_replyf(c, 200, g_cors_json, "%s", final_json);
+        cbm_http_reply_buf(c, 200, g_cors_json, final_json, len);
         free(final_json);
     } else {
         cbm_http_replyf(c, 500, g_cors_json, "{\"error\":\"JSON write failed\"}");
