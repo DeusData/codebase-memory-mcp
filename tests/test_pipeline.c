@@ -46949,6 +46949,57 @@ TEST(registry_cpp_member_call_never_binds_a_free_function) {
     PASS();
 }
 
+/* `d->temps(i)` on an array member reads an element through operator(): a
+ * USAGE of the Field. A member that holds a function is called. */
+static int cpp_array_member_read_is_not_a_call(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cpparray_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    th_write_file(TH_PATH(tmp, "src/data.hpp"), "#include <functional>\n"
+                                                "#include <array.hh>\n"
+                                                "struct Data {\n"
+                                                "    Array1D<double> temps;\n"
+                                                "    std::function<void(int)> notify;\n"
+                                                "    void (*report)(int);\n"
+                                                "};\n");
+    th_write_file(TH_PATH(tmp, "src/use.cpp"),
+                  "#include \"data.hpp\"\n"
+                  "double read_arrow(Data *d) { return d->temps(1); }\n"
+                  "double read_dot(Data &d) { return d.temps(2); }\n"
+                  "void tell(Data *d) { d->notify(1); d->report(2); }\n");
+    py_write_padding(tmp, "arrpad", parallel);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cpparray.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    int arrow = labeled_edge_count(store, project, "CALLS", "read_arrow", "temps", "Field");
+    int dot = labeled_edge_count(store, project, "CALLS", "read_dot", "temps", "Field");
+    int arrow_use = labeled_edge_count(store, project, "USAGE", "read_arrow", "temps", "Field");
+    int dot_use = labeled_edge_count(store, project, "USAGE", "read_dot", "temps", "Field");
+    int notify = labeled_edge_count(store, project, "CALLS", "tell", "notify", "Field");
+    int report = labeled_edge_count(store, project, "CALLS", "tell", "report", "Field");
+    cbm_store_close(store);
+    cbm_pipeline_free(p);
+    th_cleanup(tmp);
+    ASSERT_EQ(arrow, 0);
+    ASSERT_EQ(dot, 0);
+    ASSERT_EQ(arrow_use, 1);
+    ASSERT_EQ(dot_use, 1);
+    ASSERT_EQ(notify, 1);
+    ASSERT_EQ(report, 1);
+    return 0;
+}
+
+TEST(pipeline_cpp_array_member_read_is_not_a_call) {
+    ASSERT_EQ(cpp_array_member_read_is_not_a_call(false), 0);
+    ASSERT_EQ(cpp_array_member_read_is_not_a_call(true), 0);
+    PASS();
+}
+
 TEST(pipeline_cpp_field_call_binds_only_from_its_own_class) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppfield_XXXXXX");
@@ -61234,6 +61285,7 @@ SUITE(pipeline_e) {
     RUN_TEST(registry_cpp_type_name_call_never_binds_a_conversion_operator);
     RUN_TEST(pipeline_cpp_member_call_through_value_or_pointer_never_binds_a_free_function);
     RUN_TEST(pipeline_cpp_system_include_never_targets_a_project_symbol);
+    RUN_TEST(pipeline_cpp_array_member_read_is_not_a_call);
     RUN_TEST(pipeline_cpp_field_call_binds_only_from_its_own_class);
     RUN_TEST(pipeline_c_include_targets_the_named_file_whatever_its_extension);
     RUN_TEST(pipeline_cpp_call_through_optional_pointer_reaches_the_out_of_line_method);

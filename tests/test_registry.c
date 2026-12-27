@@ -2670,6 +2670,25 @@ TEST(call_onto_field_follows_language_and_shape) {
  * by a weak name-only pick is a phantom (`list.Add(x)` bound
  * CmHomeConstBase.ADD — 6,115 bogus USAGE edges); bare indexing and
  * receiver/module-aware binds keep their USAGE. */
+TEST(cpp_field_type_says_whether_it_can_be_called) {
+    ASSERT_FALSE(cbm_cpp_field_type_callable("Array1D<double>"));
+    ASSERT_FALSE(cbm_cpp_field_type_callable("const Array2D<std::pair<int, int>> &"));
+    ASSERT_FALSE(cbm_cpp_field_type_callable("std::vector<std::function<void()>>"));
+    ASSERT_FALSE(cbm_cpp_field_type_callable("unsigned long"));
+    ASSERT_FALSE(cbm_cpp_field_type_callable("mutable int"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable("void (*)(int)"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable("std::vector<int> (*)(int)"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable("std::function<void(int)>"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable("llvm::function_ref<bool(int)>"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable("folly::Function<void()>"));
+    /* A plain name may be a typedef of a function type. */
+    ASSERT_TRUE(cbm_cpp_field_type_callable("close_cb"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable("interval_t"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable(""));
+    ASSERT_TRUE(cbm_cpp_field_type_callable(NULL));
+    PASS();
+}
+
 TEST(visual_basic_member_call_onto_field_drops_weak_name_picks) {
     ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "list.Add", "Field", "src/a.vb",
                                          NULL, NULL, "suffix_match"),
@@ -5805,6 +5824,7 @@ SUITE(registry) {
     RUN_TEST(registry_receiver_gate_judges_type_roots_at_import_fallback);
     RUN_TEST(registry_scala_same_file_candidate_outranks_imported_namesake);
     RUN_TEST(call_onto_field_follows_language_and_shape);
+    RUN_TEST(cpp_field_type_says_whether_it_can_be_called);
     RUN_TEST(visual_basic_member_call_onto_field_drops_weak_name_picks);
     RUN_TEST(visual_basic_member_access_field_ref_suppression);
     RUN_TEST(c_bare_call_does_not_weigh_field_namesakes);

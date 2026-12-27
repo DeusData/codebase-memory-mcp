@@ -689,6 +689,15 @@ bool cbm_vb6_same_file_ref(CBMLanguage caller_lang, const char *caller_rel,
  * bare inside method bodies. Pure; unit-tested in test_registry.c. */
 bool cbm_suppress_bare_field_ref(CBMLanguage lang, bool is_member_access, const char *target_label);
 
+/* False when `type_text`, the declared type of a C++ data member, says that
+ * the member cannot be a function: a number, or a class template such as
+ * `Array1D<double>`. `grid(i)` on such a member reads an element through
+ * operator(), as VB indexing does; it does not call the member. True for a
+ * function pointer, for `std::function<...>` and its kin, and for a plain type
+ * name, which may be a typedef of either. Pure; unit-tested in
+ * test_registry.c. */
+bool cbm_cpp_field_type_callable(const char *type_text);
+
 /* What to do with a call whose registry resolution landed on a Field node.
  * Pure; unit-tested in test_registry.c. */
 typedef enum {
