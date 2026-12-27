@@ -1903,7 +1903,7 @@ TEST(cpp_empty_brace_default_keeps_broken_file_issue2482) {
     for (int i = 0; i < r->defs.count; i++) {
         const CBMDefinition *d = &r->defs.items[i];
         named = named || (d->name && strcmp(d->name, "read_ports") == 0 && d->qualified_name &&
-                          strstr(d->qualified_name, "app::config.read_ports"));
+                          strstr(d->qualified_name, "app.config.read_ports"));
     }
     cbm_free_result(r);
     ASSERT_TRUE(named);
