@@ -20723,6 +20723,75 @@ TEST(cli_windows_optional_hooks_require_a_documented_shell) {
     PASS();
 }
 
+TEST(cli_kimi_windows_hook_command_uses_double_quotes) {
+    const char *bin = "C:\\Program Files\\codebase-memory-mcp\\codebase-memory-mcp.exe";
+    char command[1024];
+    ASSERT_EQ(cbm_build_kimi_hook_command_for_testing(bin, true, command, sizeof(command)), 0);
+    ASSERT_STR_EQ(command, "\"C:\\Program Files\\codebase-memory-mcp\\codebase-memory-mcp.exe\" "
+                           "hook-augment --dialect kimi");
+    ASSERT(strchr(command, '\'') == NULL);
+
+    ASSERT_EQ(cbm_build_kimi_hook_command_for_testing(
+                  "C:\\Users\\O'Brien\\cbm & tools\\codebase-memory-mcp.exe", true, command,
+                  sizeof(command)),
+              0);
+    ASSERT_STR_EQ(command,
+                  "\"C:\\Users\\O'Brien\\cbm & tools\\codebase-memory-mcp.exe\" hook-augment "
+                  "--dialect kimi");
+
+    ASSERT_EQ(cbm_build_kimi_hook_command_for_testing(bin, false, command, sizeof(command)), 0);
+    ASSERT(strstr(command, "'") != NULL);
+
+    ASSERT_NEQ(cbm_build_kimi_hook_command_for_testing("C:\\bad\npath\\cbm.exe", true, command,
+                                                       sizeof(command)),
+               0);
+    ASSERT_NEQ(cbm_build_kimi_hook_command_for_testing("C:\\bad\"path\\cbm.exe", true, command,
+                                                       sizeof(command)),
+               0);
+
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-kimi-windows-hook-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("cbm_mkdtemp failed");
+    }
+    char config[512];
+    snprintf(config, sizeof(config), "%s/config.toml", tmpdir);
+    write_test_file(config,
+                    "theme = \"dark\"\n"
+                    "# >>> codebase-memory-mcp Kimi UserPromptSubmit >>>\n"
+                    "[[hooks]]\n"
+                    "event = \"UserPromptSubmit\"\n"
+                    "command = \"'C:/old/codebase-memory-mcp.exe' hook-augment --dialect kimi\"\n"
+                    "timeout = 5\n"
+                    "# <<< codebase-memory-mcp Kimi UserPromptSubmit <<<\n");
+
+    ASSERT_EQ(cbm_upsert_kimi_context_hooks_for_testing(config, bin, true), 0);
+    char *once = read_test_file_alloc(config);
+    ASSERT_NOT_NULL(once);
+    ASSERT(strstr(once, "theme = \"dark\"") != NULL);
+    ASSERT(strstr(once, "--dialect kimi") != NULL);
+    ASSERT(strstr(once, "'C:/old/") == NULL);
+    ASSERT(strstr(once, "shell =") == NULL);
+    ASSERT(test_count_substring(once, "[[hooks]]") == 1U);
+
+    ASSERT_EQ(cbm_upsert_kimi_context_hooks_for_testing(config, bin, true), 0);
+    char *twice = read_test_file_alloc(config);
+    ASSERT_NOT_NULL(twice);
+    ASSERT_STR_EQ(once, twice);
+    free(once);
+    free(twice);
+
+    ASSERT_EQ(cbm_remove_kimi_context_hooks_for_testing(config), 0);
+    char *after_remove = read_test_file_alloc(config);
+    ASSERT_NOT_NULL(after_remove);
+    ASSERT(strstr(after_remove, "theme = \"dark\"") != NULL);
+    ASSERT(strstr(after_remove, "--dialect kimi") == NULL);
+    ASSERT(strstr(after_remove, "[[hooks]]") == NULL);
+    free(after_remove);
+    test_rmdir_r(tmpdir);
+    PASS();
+}
+
 TEST(cli_installed_skill_limits_match_server_contract) {
     const cbm_skill_t *installed = cbm_get_skills();
     ASSERT_NOT_NULL(installed);
@@ -24665,6 +24734,7 @@ SUITE(cli_b) {
     RUN_TEST(cli_guidance_resolves_project_by_root_path_issue1690);
     RUN_TEST(cli_qwen_windows_hook_command_uses_powershell_schema);
     RUN_TEST(cli_windows_optional_hooks_require_a_documented_shell);
+    RUN_TEST(cli_kimi_windows_hook_command_uses_double_quotes);
     RUN_TEST(cli_installed_skill_limits_match_server_contract);
 
     /* Claude Code hooks (5 tests — group D) */

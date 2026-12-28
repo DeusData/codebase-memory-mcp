@@ -4927,6 +4927,25 @@ static int cbm_build_qoder_hook_command(const char *binary_path, bool windows, c
                                           shell, shell_size);
 }
 
+static int cbm_build_kimi_hook_command(const char *binary_path, bool windows, char *out,
+                                       size_t out_size) {
+    if (!binary_path || !binary_path[0] || !out || out_size == 0U) {
+        return CLI_ERR;
+    }
+    if (!windows) {
+        return cbm_build_augment_dialect_command(binary_path, "kimi", out, out_size);
+    }
+    /* Kimi has no shell selector and runs commands via cmd.exe on Windows,
+     * where POSIX single quotes are literal characters. */
+    for (const unsigned char *c = (const unsigned char *)binary_path; *c; c++) {
+        if (*c < 0x20U || *c == 0x7fU || *c == '"') {
+            return CLI_ERR;
+        }
+    }
+    int written = snprintf(out, out_size, "\"%s\" hook-augment --dialect kimi", binary_path);
+    return written > 0 && (size_t)written < out_size ? CLI_OK : CLI_ERR;
+}
+
 static bool cbm_optional_hook_supported(const char *agent_name, bool windows) {
     if (!agent_name || strcmp(agent_name, "cline") == 0) {
         return false;
@@ -6173,12 +6192,12 @@ int cbm_remove_qoder_context_hooks_for_testing(const char *settings_path, const 
 #define KIMI_HOOK_BEGIN "# >>> codebase-memory-mcp Kimi UserPromptSubmit >>>"
 #define KIMI_HOOK_END "# <<< codebase-memory-mcp Kimi UserPromptSubmit <<<"
 
-static int cbm_upsert_kimi_context_hook(const char *config_path, const char *binary_path) {
+static int cbm_upsert_kimi_context_hook(const char *config_path, const char *binary_path,
+                                        bool windows) {
     char command[CLI_BUF_8K];
     char escaped[CLI_BUF_8K];
     char block[CLI_BUF_8K];
-    if (cbm_build_augment_dialect_command(binary_path, "kimi", command, sizeof(command)) !=
-            CLI_OK ||
+    if (cbm_build_kimi_hook_command(binary_path, windows, command, sizeof(command)) != CLI_OK ||
         cbm_toml_escape_basic_string(command, escaped, sizeof(escaped)) != 0) {
         return CLI_ERR;
     }
@@ -6202,6 +6221,22 @@ static int cbm_remove_kimi_context_hook(const char *config_path) {
                ? CLI_OK
                : CLI_ERR;
 }
+
+#ifdef CBM_CLI_ENABLE_TEST_API
+int cbm_build_kimi_hook_command_for_testing(const char *binary_path, bool windows, char *command,
+                                            size_t command_size) {
+    return cbm_build_kimi_hook_command(binary_path, windows, command, command_size);
+}
+
+int cbm_upsert_kimi_context_hooks_for_testing(const char *config_path, const char *binary_path,
+                                              bool windows) {
+    return cbm_upsert_kimi_context_hook(config_path, binary_path, windows);
+}
+
+int cbm_remove_kimi_context_hooks_for_testing(const char *config_path) {
+    return cbm_remove_kimi_context_hook(config_path);
+}
+#endif
 
 static int cbm_upsert_gitlab_session_hook(const char *hooks_path, const char *binary_path) {
     char command[CLI_BUF_8K];
@@ -11116,7 +11151,8 @@ static void install_kimi_durable_context(const cbm_agent_registry_context_t *reg
     }
     bool installed = true;
     if (!dry_run && (!prepare_config_parent(config_path) ||
-                     cbm_upsert_kimi_context_hook(config_path, binary_path) != CLI_OK)) {
+                     cbm_upsert_kimi_context_hook(config_path, binary_path,
+                                                  registry->options.is_windows) != CLI_OK)) {
         installed = false;
         record_agent_config_error(false, "Kimi Code CLI", "prompt_hook_install", config_path);
     }
