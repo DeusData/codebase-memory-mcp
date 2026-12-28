@@ -755,6 +755,7 @@ static uint64_t sig_fold_path_stat(uint64_t h, const char *root_path, const char
     return h;
 }
 
+#if !defined(_WIN32)
 /* The submodule config belongs to the repository root, not necessarily the
  * watched monorepo sub-directory. Skip only a proven absent file: inspection
  * errors and unusual path types retain the old probe rather than risking a
@@ -769,6 +770,7 @@ static bool git_submodule_probe_needed(const project_state_t *state) {
     cbm_path_info_t info;
     return watcher_path_info(path, &info) != CBM_PATH_INFO_ABSENT;
 }
+#endif
 
 /* Signature of the current dirty state: FNV-1a over the entries of
  * `git status --porcelain -uall -z` plus each listed path's (size, mtime).
