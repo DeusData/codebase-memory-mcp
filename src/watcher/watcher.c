@@ -762,8 +762,8 @@ static uint64_t sig_fold_path_stat(uint64_t h, const char *root_path, const char
  * missed dirty submodule. */
 static bool git_submodule_probe_needed(const project_state_t *state) {
     char path[CBM_SZ_4K];
-    int written = snprintf(path, sizeof(path), "%s/%s.gitmodules", state->root_path,
-                           state->repo_cdup);
+    int written =
+        snprintf(path, sizeof(path), "%s/%s.gitmodules", state->root_path, state->repo_cdup);
     if (written <= 0 || (size_t)written >= sizeof(path)) {
         return true;
     }
@@ -880,20 +880,20 @@ static watcher_git_status_t git_dirty_signature(cbm_watcher_t *w, project_state_
      * Git's documented POSIX-shell environment. No repository/user text is
      * interpolated into that argument; the outer process is still argv-spawned
      * and its complete descendant tree remains supervised. */
-    const char *submodule_argv[] = {
-        "git",
-        "--no-optional-locks",
-        "-C",
-        state->root_path,
-        "submodule",
-        "foreach",
-        "--quiet",
-        "--recursive",
-        "git status --porcelain -uall 2>/dev/null | sed -e \"s@^\\(..\\) @\\1 $displaypath/@\"",
-        NULL,
-    };
     watcher_git_status_t submodule_status = WATCHER_GIT_COMMAND_FAILED;
     if (git_submodule_probe_needed(state)) {
+        const char *submodule_argv[] = {
+            "git",
+            "--no-optional-locks",
+            "-C",
+            state->root_path,
+            "submodule",
+            "foreach",
+            "--quiet",
+            "--recursive",
+            "git status --porcelain -uall 2>/dev/null | sed -e \"s@^\\(..\\) @\\1 $displaypath/@\"",
+            NULL,
+        };
         submodule_status =
             watcher_git_run(w, state, submodule_argv, WATCHER_GIT_OUTPUT_MAX, &output);
     }
