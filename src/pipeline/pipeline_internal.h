@@ -2900,13 +2900,18 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      comment behind a Kotlin import is no part of the name (pass_pkgmap.c,
  *      extract_imports.c). An index built before lacks these imports and the
  *      packages of the .proto and Groovy files, so it rebuilds once on upgrade.
- *  91: sequential route: a call with an API path in its arguments gets the
+ *  91: JavaScript: an untyped parameter that every call in the file gives an
+ *      array of strings, numbers or booleans has that type (ts_lsp.c), so a call
+ *      of `map` on it is one of the language and no longer listed as unresolved.
+ *      An index built before lists those calls for its unchanged files, so it
+ *      rebuilds once on upgrade.
+ *  92: sequential route: a call with an API path in its arguments gets the
  *      Route and "via":"arg_url" HTTP_CALLS edge the parallel route gives it,
  *      and a route registration's path is read as the parallel route reads it
  *      (`include_router(r, prefix="/api")`; pass_calls.c, #2848). An index
  *      built before on that route lacks them, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 91 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 92 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
