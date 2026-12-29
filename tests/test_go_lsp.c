@@ -709,6 +709,56 @@ TEST(golsp_multi_name_var) {
     PASS();
 }
 
+/* ── Multi-value declarations ──────────────────────────────────── */
+
+/* `var r, w = x, y` and `r, w := x, y` give name i the type of value i. */
+TEST(golsp_multi_value_declaration) {
+    CBMFileResult *r = extract_go("package main\n\n"
+                                  "type Reader struct{}\n\n"
+                                  "func (Reader) Close() string { return \"reader\" }\n\n"
+                                  "type Writer struct{}\n\n"
+                                  "func (Writer) Close() string { return \"writer\" }\n\n"
+                                  "func declared() string {\n"
+                                  "\tvar r, w = Reader{}, Writer{}\n"
+                                  "\treturn r.Close() + w.Close()\n}\n\n"
+                                  "func short() string {\n"
+                                  "\tr, w := Reader{}, Writer{}\n"
+                                  "\treturn r.Close() + w.Close()\n}\n\n"
+                                  "func swapped() string {\n"
+                                  "\tr, w := Reader{}, Writer{}\n"
+                                  "\tr2, w2 := w, r\n"
+                                  "\treturn r2.Close() + w2.Close()\n}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(count_resolved(r, "declared", "Reader.Close"), 1);
+    ASSERT_EQ(count_resolved(r, "declared", "Writer.Close"), 1);
+    ASSERT_EQ(count_resolved(r, "short", "Reader.Close"), 1);
+    ASSERT_EQ(count_resolved(r, "short", "Writer.Close"), 1);
+    ASSERT_EQ(count_resolved(r, "swapped", "Reader.Close"), 1);
+    ASSERT_EQ(count_resolved(r, "swapped", "Writer.Close"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A function value in a multi-value declaration binds to its own name. */
+TEST(golsp_multi_value_declaration_callable) {
+    CBMFileResult *r = extract_go("package main\n\n"
+                                  "func hello() {}\n\n"
+                                  "func world() {}\n\n"
+                                  "func declared() {\n"
+                                  "\tvar f, g = hello, world\n"
+                                  "\tg()\n}\n\n"
+                                  "func short() {\n"
+                                  "\tf, g := hello, world\n"
+                                  "\tg()\n}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(count_resolved(r, "declared", "world"), 1);
+    ASSERT_EQ(count_resolved(r, "declared", "hello"), 0);
+    ASSERT_EQ(count_resolved(r, "short", "world"), 1);
+    ASSERT_EQ(count_resolved(r, "short", "hello"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── Switch init ───────────────────────────────────────────────── */
 
 TEST(golsp_switch_init) {
@@ -2059,6 +2109,8 @@ SUITE(go_lsp) {
     RUN_TEST(golsp_for_init);
     RUN_TEST(golsp_type_conversion);
     RUN_TEST(golsp_multi_name_var);
+    RUN_TEST(golsp_multi_value_declaration);
+    RUN_TEST(golsp_multi_value_declaration_callable);
     RUN_TEST(golsp_switch_init);
 
     /* Interface method dispatch variants */
