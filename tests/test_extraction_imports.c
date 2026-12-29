@@ -1248,6 +1248,23 @@ static const char *imp_local_at(const CBMFileResult *r, const char *module_path)
     return "";
 }
 
+/* `import a, b` and `import a as x, b as y` bind every module, not only the
+ * first one (each module is a `name` field of the same import_statement). */
+TEST(python_import_list_binds_every_module) {
+    CBMFileResult *r =
+        do_extract("import a, b\nimport c as x, d.e as y, f\n", CBM_LANG_PYTHON, "main.py");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->imports.count, 5);
+    ASSERT_STR_EQ(imp_local_at(r, "a"), "a");
+    ASSERT_STR_EQ(imp_local_at(r, "b"), "b");
+    ASSERT_STR_EQ(imp_local_at(r, "c"), "x");
+    ASSERT_STR_EQ(imp_local_at(r, "d.e"), "y");
+    ASSERT_STR_EQ(imp_local_at(r, "f"), "f");
+    cbm_free_result(r);
+    PASS();
+}
+
 /* An on-demand import (`import a.b.*;`, `import static a.B.*;`) binds no name:
  * it is an open import, local "*" with the package or type as its path (the
  * declared-type step's open-import key). A single-type import beside it keeps
@@ -1579,6 +1596,7 @@ SUITE(extraction_imports) {
     RUN_TEST(rust_local_name_last_segment);
     RUN_TEST(java_local_name_last_segment);
     RUN_TEST(java_on_demand_import_is_open);
+    RUN_TEST(python_import_list_binds_every_module);
     RUN_TEST(csharp_local_name_last_segment);
 
     /* ES named-import member (call resolution spells calls through it) */

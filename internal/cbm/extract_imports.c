@@ -231,33 +231,23 @@ static void emit_py_aliased_import(CBMExtractCtx *ctx, TSNode child, const char 
 }
 
 // Process a single Python import_statement node (import X, import X as Y).
+// `import a, b as c` gives every module the `name` field, so walk all the
+// children: ts_node_child_by_field_name would return only the first one.
 static void process_py_import_stmt(CBMExtractCtx *ctx, TSNode node) {
     CBMArena *a = ctx->arena;
-    TSNode name_node = ts_node_child_by_field_name(node, TS_FIELD("name"));
-    if (ts_node_is_null(name_node)) {
-        uint32_t nc = ts_node_child_count(node);
-        for (uint32_t j = 0; j < nc; j++) {
-            TSNode child = ts_node_child(node, j);
-            const char *ck = ts_node_type(child);
-            if (strcmp(ck, "dotted_name") == 0 || strcmp(ck, "identifier") == 0) {
-                char *mod = cbm_node_text(a, child, ctx->source);
-                if (mod && mod[0]) {
-                    CBMImport imp = {.local_name = python_import_root(a, mod), .module_path = mod};
-                    cbm_imports_push(&ctx->result->imports, a, imp);
-                }
-            } else if (strcmp(ck, "aliased_import") == 0) {
-                emit_py_aliased_import(ctx, child, NULL);
+    uint32_t nc = ts_node_child_count(node);
+    for (uint32_t j = 0; j < nc; j++) {
+        TSNode child = ts_node_child(node, j);
+        const char *ck = ts_node_type(child);
+        if (strcmp(ck, "dotted_name") == 0 || strcmp(ck, "identifier") == 0) {
+            char *mod = cbm_node_text(a, child, ctx->source);
+            if (mod && mod[0]) {
+                CBMImport imp = {.local_name = python_import_root(a, mod), .module_path = mod};
+                cbm_imports_push(&ctx->result->imports, a, imp);
             }
-        }
-    } else if (strcmp(ts_node_type(name_node), "aliased_import") == 0) {
-        /* `import util as u` — the import_statement's `name` field points at the
-         * aliased_import; extract its real module name (not "util as u"). */
-        emit_py_aliased_import(ctx, name_node, NULL);
-    } else {
-        char *mod = cbm_node_text(a, name_node, ctx->source);
-        if (mod && mod[0]) {
-            CBMImport imp = {.local_name = python_import_root(a, mod), .module_path = mod};
-            cbm_imports_push(&ctx->result->imports, a, imp);
+        } else if (strcmp(ck, "aliased_import") == 0) {
+            /* `import util as u`: take the real module name, not "util as u". */
+            emit_py_aliased_import(ctx, child, NULL);
         }
     }
 }
