@@ -4582,11 +4582,12 @@ static uint64_t c_field_ref_hash(const char *caller_qn, const char *type_qn,
  * lookup of `b` returns whichever Field happens to be called `b`. Publish the
  * owner here so they bind the member through its object's type.
  *
- * One row per (enclosing function, object type, field): the pipeline edge is
- * function -> Field, so repeating the row for every occurrence would add a
- * record per member access in the corpus and no edge. An object whose type is
- * unknown, or whose type declares no such field, publishes nothing. */
-static void c_publish_field_owner(CLSPContext *ctx, const char *type_qn, const char *field_name);
+ * C: one row per (enclosing function, object type, field): the pipeline edge
+ * is function -> Field, so repeating the row for every occurrence would add a
+ * record per member access in the corpus and no edge. C++: one row per access,
+ * matched by position. An object whose type is unknown publishes nothing. */
+static void c_publish_field_owner(CLSPContext *ctx, const char *type_qn, const char *field_name,
+                                  TSNode site);
 
 static void c_emit_field_reference(CLSPContext *ctx, TSNode node) {
     if (!ctx->resolved_calls || !ctx->enclosing_func_qn)
@@ -4599,6 +4600,12 @@ static void c_emit_field_reference(CLSPContext *ctx, TSNode node) {
     char *field_name = c_node_text(ctx, field_node);
     if (!field_name || !field_name[0])
         return;
+    const CBMVarBinding *local =
+        ctx->cpp_mode && strcmp(ts_node_type(arg_node), "identifier") == 0
+            ? cbm_scope_lookup_binding(ctx->current_scope, c_node_text(ctx, arg_node))
+            : NULL;
+    if (local && cbm_type_is_unknown(local->type))
+        return;
 
     const CBMType *obj_type = c_eval_expr_type(ctx, arg_node);
     if (cbm_type_is_unknown(obj_type))
@@ -4609,21 +4616,25 @@ static void c_emit_field_reference(CLSPContext *ctx, TSNode node) {
         TSNode child = ts_node_child(node, i);
         is_arrow = !ts_node_is_named(child) && strcmp(ts_node_type(child), "->") == 0;
     }
-    c_publish_field_owner(ctx, type_to_qn(c_simplify_type(ctx, obj_type, is_arrow)), field_name);
+    c_publish_field_owner(ctx, type_to_qn(c_simplify_type(ctx, obj_type, is_arrow)), field_name,
+                          node);
 }
 
 /* Publish the owner of member `field_name` of the type `type_qn` for the
  * enclosing function (the module, at file scope). */
-static void c_publish_field_owner(CLSPContext *ctx, const char *type_qn, const char *field_name) {
+static void c_publish_field_owner(CLSPContext *ctx, const char *type_qn, const char *field_name,
+                                  TSNode site) {
     if (!ctx->resolved_calls || !ctx->enclosing_func_qn || !type_qn || !field_name ||
         !field_name[0])
         return;
 
-    /* Decided once per (function, type, field), hit or miss: the owner lookup
-     * below formats a module-qualified name on its way. */
+    /* Decided once per (function, type, field), in C++ once per access, hit or
+     * miss: the owner lookup below formats a module-qualified name on its way. */
+    uint64_t seen = c_field_ref_hash(ctx->enclosing_func_qn, type_qn, field_name);
+    if (ctx->cpp_mode)
+        seen = ((seen ^ ts_node_end_byte(site)) * 1099511628211ULL) | 1ULL;
     if (!c_u64_set_insert(&ctx->field_ref_seen, &ctx->field_ref_seen_cap,
-                          &ctx->field_ref_seen_count,
-                          c_field_ref_hash(ctx->enclosing_func_qn, type_qn, field_name)))
+                          &ctx->field_ref_seen_count, seen))
         return;
 
     const CBMRegisteredType *owner = c_lookup_field_owner(ctx, type_qn, field_name, 0);
@@ -4646,6 +4657,10 @@ static void c_publish_field_owner(CLSPContext *ctx, const char *type_qn, const c
     resolved.confidence = 0.95f;
     resolved.kind = CBM_RESOLVED_FIELD_REFERENCE;
     resolved.source_origin = ctx->source_origin;
+    if (ctx->cpp_mode) {
+        resolved.site_start_byte = ts_node_start_byte(site);
+        resolved.site_end_byte = ts_node_end_byte(site);
+    }
     if (resolved.callee_qn)
         c_publish_resolved_call(ctx, resolved);
 }
@@ -4703,7 +4718,7 @@ static const CBMType *c_designate_member(CLSPContext *ctx, const CBMType *type, 
     char *name = c_node_text(ctx, name_node);
     if (!type_qn || !name || !name[0])
         return NULL;
-    c_publish_field_owner(ctx, type_qn, name);
+    c_publish_field_owner(ctx, type_qn, name, name_node);
     return c_lookup_field_type(ctx, type_qn, name, 0);
 }
 
@@ -4884,6 +4899,11 @@ static void c_resolve_calls_in_node_inner(CLSPContext *ctx, TSNode node) {
     // --- Member access: publish which type owns the field ---
     if (strcmp(kind, "field_expression") == 0) {
         c_emit_field_reference(ctx, node);
+    } else if (ctx->cpp_mode && ctx->enclosing_class_qn && strcmp(kind, "identifier") == 0) {
+        const char *name = c_node_text(ctx, node);
+        if (name && !cbm_scope_lookup_binding(ctx->current_scope, name) &&
+            c_lookup_field_owner(ctx, ctx->enclosing_class_qn, name, 0))
+            c_publish_field_owner(ctx, ctx->enclosing_class_qn, name, node);
     }
 
     // --- Resolve call expressions ---
@@ -5942,6 +5962,10 @@ static void c_process_function_in_namespace(CLSPContext *ctx, TSNode func_node) 
                 } else if (cbm_registry_lookup_type(ctx->registry, path)) {
                     ctx->enclosing_class_qn = path;
                     owner_qn = path;
+                } else {
+                    const CBMRegisteredType *owner = c_resolve_field_owner_type(ctx, owner_qn);
+                    if (owner)
+                        ctx->enclosing_class_qn = owner->qualified_name;
                 }
             }
             break;

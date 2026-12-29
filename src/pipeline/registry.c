@@ -2307,8 +2307,8 @@ bool cbm_c_member_binds_by_owner(bool is_c, bool is_member_access) {
      * (cbm_registry_unique_field_qn), never one of several.
      *
      * C-gated like the Go rule above: a C++ or Objective-C method body
-     * reaches its own members without a selector, and their member accesses
-     * keep the existing resolution until their LSPs publish owners too. */
+     * reaches its own members without a selector, and a member access
+     * without a published owner keeps the existing resolution there. */
     return is_c && is_member_access;
 }
 
