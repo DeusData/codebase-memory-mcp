@@ -3121,6 +3121,35 @@ static int lrp_nodes_named(cbm_store_t *store, const char *project, const char *
     return matches;
 }
 
+TEST(lrp_cpp_global_subscript_keeps_call_issue3702) {
+    const LRP_File f[] = {
+        {"src/cache.cpp", "namespace gd { int hue(int n) { return n; } }\n"
+                          "namespace app {\n"
+                          "  class Cache {\n"
+                          "    void paint() { values[::gd::hue(3)] = 1; }\n"
+                          "    int count;\n"
+                          "    int values[8];\n"
+                          "  };\n"
+                          "  void after() {}\n"
+                          "}\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, 1);
+    ASSERT_NOT_NULL(store);
+    int partial = lrp_parse_partial_count(store, lp.project);
+    int calls = lrp_calls_named(store, lp.project, "paint", "hue");
+    int exact = 0;
+    int after = lrp_nodes_named(store, lp.project, "after", "Function", 8, 8, &exact);
+    printf("  [cpp/3702] parse_partial=%d paint->hue=%d after=%d (line 8: %d)\n", partial,
+           calls, after, exact);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(partial, 0);
+    ASSERT_EQ(calls, 1);
+    ASSERT_EQ(after, 1);
+    ASSERT_EQ(exact, 1);
+    PASS();
+}
+
 /* #3233: `template class Foo<int>;`, `extern template class Foo<long>;` and
  * `template struct ns::Bar<&f>;` hold a class or struct specifier without a body.
  * That is a reference to the class, never a definition: the real class stays
@@ -3600,6 +3629,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_ts_import_type_array_keeps_call_issue2576);
     RUN_TEST(lrp_json_plus_signed_exponent_not_partial_issue3235);
     RUN_TEST(lrp_rust_tuple_element_attribute_keeps_references_issue3237);
+    RUN_TEST(lrp_cpp_global_subscript_keeps_call_issue3702);
     RUN_TEST(lrp_cpp_class_explicit_instantiation_one_class_node_issue3233);
     RUN_TEST(lrp_cpp_empty_brace_default_keeps_calls_issue2482);
     RUN_TEST(lrp_css_named_container_not_partial_issue3234);

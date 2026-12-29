@@ -1821,6 +1821,44 @@ TEST(rust_attribute_on_tuple_element_parses_issue3237) {
     PASS();
 }
 
+TEST(cpp_global_subscript_parses_issue3702) {
+    static const char *const defs[] = {"Cache", "paint", "count", "values", "after", NULL};
+    const char *src = "namespace app {\n"
+                      "  class Cache {\n"
+                      "    void paint() { values[::gd::hue(3)] = 1; }\n"
+                      "    int count;\n"
+                      "    int values[8];\n"
+                      "  };\n"
+                      "  void after() {}\n"
+                      "}\n";
+    CBMFileResult *r = do_extract(src, CBM_LANG_CPP, "src/cache.cpp");
+    ASSERT_NOT_NULL(r);
+    bool clean = !r->parse_incomplete && r->error_region_count == 0;
+    bool all_scoped = true;
+    for (int i = 0; defs[i]; i++) {
+        bool found = false;
+        for (int j = 0; j < r->defs.count; j++) {
+            const CBMDefinition *d = &r->defs.items[j];
+            if (d->name && strcmp(d->name, defs[i]) == 0 && d->qualified_name &&
+                strstr(d->qualified_name, ".app.")) {
+                found = true;
+                break;
+            }
+        }
+        all_scoped = all_scoped && found;
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(clean);
+    ASSERT_TRUE(all_scoped);
+    PASS();
+}
+
+TEST(cpp_reflection_splices_parse_issue3702) {
+    const char *src = "int use() { return [:r:] + [: ::ns::r :] + [:::r:]; }\n";
+    ASSERT_EQ(g1_parse_failures(CBM_LANG_CPP, "src/splice.cpp", src, NULL), 0);
+    PASS();
+}
+
 /* #3233: an explicit instantiation of a class template has no declarator,
  * `template struct ui::Builder<&ui::on_click>;`; it got a MISSING identifier. */
 TEST(cpp_class_explicit_instantiation_parses_issue3233) {
@@ -3475,6 +3513,8 @@ SUITE(parse_coverage) {
     RUN_TEST(ts_import_type_array_broken_still_parse_partial_issue2576);
     RUN_TEST(json_plus_signed_exponent_parses_issue3235);
     RUN_TEST(rust_attribute_on_tuple_element_parses_issue3237);
+    RUN_TEST(cpp_global_subscript_parses_issue3702);
+    RUN_TEST(cpp_reflection_splices_parse_issue3702);
     RUN_TEST(cpp_class_explicit_instantiation_parses_issue3233);
     RUN_TEST(cpp_empty_brace_default_argument_parses_issue2482);
     RUN_TEST(cpp_empty_brace_default_keeps_broken_file_issue2482);

@@ -5,7 +5,7 @@
 #include <string.h>
 #include <wctype.h>
 
-enum TokenType { RAW_STRING_DELIMITER, RAW_STRING_CONTENT };
+enum TokenType { RAW_STRING_DELIMITER, RAW_STRING_CONTENT, SPLICE_OPEN };
 
 /// The spec limits delimiters to 16 chars
 #define MAX_DELIMITER_LENGTH 16
@@ -15,7 +15,9 @@ typedef struct {
     wchar_t delimiter[MAX_DELIMITER_LENGTH];
 } Scanner;
 
-static inline void advance(TSLexer *lexer) { lexer->advance(lexer, false); }
+static inline void advance(TSLexer *lexer) {
+    lexer->advance(lexer, false);
+}
 
 static inline void reset(Scanner *scanner) {
     scanner->delimiter_length = 0;
@@ -41,8 +43,8 @@ static bool scan_raw_string_delimiter(Scanner *scanner, TSLexer *lexer) {
     // Opening delimiter: record the d-char-sequence up to (.
     // d-char is any basic character except parens, backslashes, and spaces.
     for (;;) {
-        if (scanner->delimiter_length >= MAX_DELIMITER_LENGTH || lexer->eof(lexer) || lexer->lookahead == '\\' ||
-            iswspace(lexer->lookahead)) {
+        if (scanner->delimiter_length >= MAX_DELIMITER_LENGTH || lexer->eof(lexer) ||
+            lexer->lookahead == '\\' || iswspace(lexer->lookahead)) {
             return false;
         }
         if (lexer->lookahead == '(') {
@@ -95,12 +97,11 @@ static bool scan_raw_string_content(Scanner *scanner, TSLexer *lexer) {
 }
 
 void *tree_sitter_cpp_external_scanner_create() {
-    Scanner *scanner = (Scanner *)ts_calloc(1, sizeof(Scanner));
-    memset(scanner, 0, sizeof(Scanner));
-    return scanner;
+    return ts_calloc(1, sizeof(Scanner));
 }
 
-bool tree_sitter_cpp_external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
+bool tree_sitter_cpp_external_scanner_scan(void *payload, TSLexer *lexer,
+                                           const bool *valid_symbols) {
     Scanner *scanner = (Scanner *)payload;
 
     if (valid_symbols[RAW_STRING_DELIMITER] && valid_symbols[RAW_STRING_CONTENT]) {
@@ -119,6 +120,41 @@ bool tree_sitter_cpp_external_scanner_scan(void *payload, TSLexer *lexer, const 
         return scan_raw_string_content(scanner, lexer);
     }
 
+    if (valid_symbols[SPLICE_OPEN]) {
+        // Match the C grammar's whitespace extras, including line continuations.
+        while (iswspace(lexer->lookahead) || lexer->lookahead == '\\') {
+            if (lexer->lookahead == '\\') {
+                lexer->advance(lexer, true);
+                if (lexer->lookahead == '\r') {
+                    lexer->advance(lexer, true);
+                }
+                if (lexer->lookahead != '\n') {
+                    return false;
+                }
+            }
+            lexer->advance(lexer, true);
+        }
+        if (lexer->lookahead != '[') {
+            return false;
+        }
+        advance(lexer);
+        if (lexer->lookahead != ':') {
+            return false;
+        }
+        advance(lexer);
+        lexer->mark_end(lexer);
+        // C++26 [lex.pptoken]: `[::` not followed by `:` splits as `[` + `::`,
+        // while `[:::` splits as `[:` + `::`.
+        if (lexer->lookahead == ':') {
+            advance(lexer);
+            if (lexer->lookahead != ':') {
+                return false;
+            }
+        }
+        lexer->result_symbol = SPLICE_OPEN;
+        return true;
+    }
+
     return false;
 }
 
@@ -132,7 +168,8 @@ unsigned tree_sitter_cpp_external_scanner_serialize(void *payload, char *buffer)
     return (unsigned)size;
 }
 
-void tree_sitter_cpp_external_scanner_deserialize(void *payload, const char *buffer, unsigned length) {
+void tree_sitter_cpp_external_scanner_deserialize(void *payload, const char *buffer,
+                                                  unsigned length) {
     assert(length % sizeof(wchar_t) == 0 && "Can't decode serialized delimiter!");
 
     Scanner *scanner = (Scanner *)payload;
