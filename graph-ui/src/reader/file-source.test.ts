@@ -308,6 +308,46 @@ describe('loadFileDocument, seit dem schlanken Vertrag (#1597)', () => {
         expect(calls[1]?.args['max_lines']).toBe(500);
     });
 
+    it.each([501, 1])('stops at a different index generation (page starts at %i) and reads the full file on reload', async (startLine) => {
+        const oldSource = Array.from({ length: 174 }, (_, i) => `def old_fn${i}():\n    return ${i}\n\n`).join('');
+        const newSource = oldSource.replaceAll('old_', 'new_');
+        const firstPage = (source: string, generation: string) => ({
+            start_line: 1, end_line: 500, original_end_line: 523, next_start_line: 501,
+            source_mode: 'full', source_clipped: true, content_verified: true,
+            store_generation: generation, source: source.split('\n').slice(0, 500).join('\n') + '\n',
+        });
+        const continuation = {
+            start_line: 501, end_line: 523, source_mode: 'full', content_verified: true,
+            store_generation: 'new-generation', source: newSource.split('\n').slice(500).join('\n'),
+        };
+        let reloaded = false;
+        const { client } = clientFor([
+            moduleRoute('probe-small.app', 523),
+            { tool: 'get_code_snippet', when: args => args['start_line'] === undefined && !reloaded,
+                json: firstPage(oldSource, 'old-generation') },
+            { tool: 'get_code_snippet', when: args => args['start_line'] === undefined,
+                json: firstPage(newSource, 'new-generation') },
+            { tool: 'get_code_snippet', when: args => args['start_line'] === 501 && !reloaded,
+                json: { ...continuation, start_line: startLine } },
+            { tool: 'get_code_snippet', when: args => args['start_line'] === 501, json: continuation },
+        ]);
+
+        const partial = await loadFileDocument(client, PROJECT, 'app.py');
+        expect(partial.source).toBe(firstPage(oldSource, 'old-generation').source);
+        expect(partial.lastLine).toBe(500);
+        expect(partial.truncated).toBe(true);
+        expect(partial.generationChanged).toBe(true);
+        expect(partial.truncationNote).toMatch(/index changed.*reload/i);
+
+        reloaded = true;
+        const complete = await loadFileDocument(client, PROJECT, 'app.py');
+        expect(complete.source).toBe(newSource);
+        expect(complete.lastLine).toBe(523);
+        expect(complete.truncated).toBe(false);
+        expect(complete.generationChanged).toBeUndefined();
+        expect(complete.truncationNote).toBe('');
+    });
+
     it('benennt die fehlende Seite, wenn eine nicht ankommt', async () => {
         const { client } = clientFor([
             moduleRoute('probe-small.src.ui.http_server', 2244),
