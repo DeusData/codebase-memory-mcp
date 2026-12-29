@@ -767,10 +767,8 @@ bool cbm_pipeline_manifests_equal_ignoring_git_context(const cbm_file_hash_t *le
         (right_count > 0 && !right)) {
         return false;
     }
-    cbm_file_hash_t *lf =
-        left_count ? malloc((size_t)left_count * sizeof(*lf)) : NULL;
-    cbm_file_hash_t *rf =
-        right_count ? malloc((size_t)right_count * sizeof(*rf)) : NULL;
+    cbm_file_hash_t *lf = left_count ? malloc((size_t)left_count * sizeof(*lf)) : NULL;
+    cbm_file_hash_t *rf = right_count ? malloc((size_t)right_count * sizeof(*rf)) : NULL;
     if ((left_count && !lf) || (right_count && !rf)) {
         free(lf);
         free(rf);
