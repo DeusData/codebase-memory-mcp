@@ -2264,6 +2264,19 @@ int cbm_pipeline_build_semantic_manifest(const cbm_pipeline_t *p, const char *pr
 void cbm_pipeline_free_semantic_manifest(cbm_file_hash_t *manifest, int count);
 bool cbm_pipeline_semantic_manifests_equal(const cbm_file_hash_t *left, int left_count,
                                            const cbm_file_hash_t *right, int right_count);
+/* Compare every manifest row except the git-context synthetic row on both
+ * sides. The git-context row is metadata-only once file/config digests match. */
+bool cbm_pipeline_manifests_equal_ignoring_git_context(const cbm_file_hash_t *left, int left_count,
+                                                       const cbm_file_hash_t *right,
+                                                       int right_count);
+/* Copy the git-context row's sha256 from baseline into manifest in place so a
+ * publish uses one consistent run-start git snapshot. Returns 0 on success,
+ * -1 on invalid arguments or OOM. */
+int cbm_pipeline_align_manifest_git_context(cbm_file_hash_t *manifest, int manifest_count,
+                                            const cbm_file_hash_t *baseline, int baseline_count);
+/* Log differing manifest rows (up to 8 sample paths) and return their count. */
+int cbm_pipeline_log_manifest_diff(const char *reason, const cbm_file_hash_t *left, int left_count,
+                                   const cbm_file_hash_t *right, int right_count);
 /* Re-run discovery and hash its exact semantic inputs. Used at the publication
  * boundary so late additions/deletions cannot escape a frozen file list. */
 int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *project,
@@ -3172,6 +3185,9 @@ const cbm_index_resource_policy_t *cbm_pipeline_resource_policy(const cbm_pipeli
 cbm_index_resource_violation_t *cbm_pipeline_resource_violation(cbm_pipeline_t *p);
 /* Borrowed checkout identity captured and validated for this pipeline run. */
 const char *cbm_pipeline_indexed_checkout_sha(const cbm_pipeline_t *p);
+const char *cbm_pipeline_branch_git_qn(const cbm_pipeline_t *p);
+int cbm_pipeline_branch_git_props_json(const cbm_pipeline_t *p, char *buf, int buf_size);
+int cbm_pipeline_upsert_branch_git_node(cbm_pipeline_t *p, cbm_gbuf_t *gbuf);
 atomic_int *cbm_pipeline_cancelled_ptr(cbm_pipeline_t *p);
 /* Record committed graph size (#334 gate axis) from the incremental path,
  * which cannot see the opaque cbm_pipeline struct. Call before the dump. */

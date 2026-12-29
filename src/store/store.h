@@ -796,6 +796,16 @@ int cbm_store_delete_edges_by_type(cbm_store_t *s, const char *project, const ch
 int cbm_store_upsert_file_hash(cbm_store_t *s, const char *project, const char *rel_path,
                                const char *sha256, int64_t mtime_ns, int64_t size);
 
+/* Atomically refresh only git-context metadata on an existing generation:
+ * Branch node properties (matched by branch_qn), index_checkout sha and the
+ * git-context row in file_hashes. Graph nodes/edges, coverage and other hashes
+ * are untouched. Returns CBM_STORE_NOT_FOUND when branch_qn is not present. */
+int cbm_store_update_git_context_metadata(cbm_store_t *s, const char *project,
+                                          const char *branch_qn, const char *branch_props_json,
+                                          const char *indexed_checkout_sha,
+                                          const char *manifest_rel_path,
+                                          const char *manifest_sha256);
+
 int cbm_store_get_file_hashes(cbm_store_t *s, const char *project, cbm_file_hash_t **out,
                               int *count);
 
