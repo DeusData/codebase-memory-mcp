@@ -617,7 +617,8 @@ static cbm_store_t *setup_cypher_store(void) {
                      .qualified_name = "test.ValidateOrder",
                      .file_path = "validate.go",
                      .start_line = 5,
-                     .end_line = 15};
+                     .end_line = 15,
+                     .properties_json = "{\"loop_count\":0,\"recursive\":false}"};
     cbm_node_t n3 = {.project = "test",
                      .label = "Function",
                      .name = "SubmitOrder",
@@ -638,7 +639,11 @@ static cbm_store_t *setup_cypher_store(void) {
     int64_t id5 = cbm_store_upsert_node(s, &n5);
 
     cbm_edge_t e1 = {.project = "test", .source_id = id1, .target_id = id2, .type = "CALLS"};
-    cbm_edge_t e2 = {.project = "test", .source_id = id2, .target_id = id3, .type = "CALLS"};
+    cbm_edge_t e2 = {.project = "test",
+                     .source_id = id2,
+                     .target_id = id3,
+                     .type = "CALLS",
+                     .properties_json = "{\"note\":\"\"}"};
     cbm_edge_t e3 = {.project = "test", .source_id = id1, .target_id = id5, .type = "CALLS"};
     cbm_edge_t e4 = {.project = "test", .source_id = id4, .target_id = id1, .type = "DEFINES"};
     cbm_store_insert_edge(s, &e1);
@@ -6753,12 +6758,13 @@ TEST(cypher_with_count_optional_nulls) {
     cbm_store_t *s = setup_cypher_store();
     const char *queries[] = {
         "MATCH (f:Function) OPTIONAL MATCH (x)-[r:CALLS]->(f) "
-        "RETURN f.name, count(x), count(r), count(x.name), count(DISTINCT x.name), count(*) "
-        "ORDER BY f.name",
+        "RETURN f.name, count(x), count(r), count(x.name), count(DISTINCT x.name), count(*), "
+        "count(x.loop_count), count(x.recursive), count(DISTINCT r.note) ORDER BY f.name",
         "MATCH (f:Function) OPTIONAL MATCH (x)-[r:CALLS]->(f) "
         "WITH f, count(x) AS c, count(r) AS edges, count(x.name) AS names, "
-        "count(DISTINCT x.name) AS unique_names, count(*) AS rows "
-        "RETURN f.name, c, edges, names, unique_names, rows ORDER BY f.name",
+        "count(DISTINCT x.name) AS unique_names, count(*) AS rows, "
+        "count(x.loop_count) AS loops, count(x.recursive) AS flags, count(DISTINCT r.note) AS notes "
+        "RETURN f.name, c, edges, names, unique_names, rows, loops, flags, notes ORDER BY f.name",
     };
     for (size_t qi = 0; qi < sizeof(queries) / sizeof(queries[0]); qi++) {
         cbm_cypher_result_t r = {0};
@@ -6770,6 +6776,10 @@ TEST(cypher_with_count_optional_nulls) {
                 ASSERT_STR_EQ(r.rows[row][col], row == 0 ? "0" : "1");
             }
             ASSERT_STR_EQ(r.rows[row][5], "1");
+            const char *present = strcmp(r.rows[row][0], "SubmitOrder") == 0 ? "1" : "0";
+            ASSERT_STR_EQ(r.rows[row][6], present);
+            ASSERT_STR_EQ(r.rows[row][7], present);
+            ASSERT_STR_EQ(r.rows[row][8], present);
         }
         cbm_cypher_result_free(&r);
     }
