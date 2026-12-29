@@ -767,11 +767,13 @@ bool cbm_pipeline_manifests_equal_ignoring_git_context(const cbm_file_hash_t *le
         (right_count > 0 && !right)) {
         return false;
     }
-    cbm_file_hash_t *lf = left_count ? malloc((size_t)left_count * sizeof(*lf)) : NULL;
-    cbm_file_hash_t *rf = right_count ? malloc((size_t)right_count * sizeof(*rf)) : NULL;
+    cbm_file_hash_t *lf =
+        left_count ? cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)left_count * sizeof(*lf)) : NULL;
+    cbm_file_hash_t *rf =
+        right_count ? cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)right_count * sizeof(*rf)) : NULL;
     if ((left_count && !lf) || (right_count && !rf)) {
-        free(lf);
-        free(rf);
+        cbm_free(CBM_MEM_CLASS_OTHER, lf);
+        cbm_free(CBM_MEM_CLASS_OTHER, rf);
         return false;
     }
     int ln = 0;
@@ -790,8 +792,8 @@ bool cbm_pipeline_manifests_equal_ignoring_git_context(const cbm_file_hash_t *le
         }
     }
     bool equal = valid && cbm_pipeline_semantic_manifests_equal(lf, ln, rf, rn);
-    free(lf);
-    free(rf);
+    cbm_free(CBM_MEM_CLASS_OTHER, lf);
+    cbm_free(CBM_MEM_CLASS_OTHER, rf);
     return equal;
 }
 
@@ -806,11 +808,11 @@ int cbm_pipeline_align_manifest_git_context(cbm_file_hash_t *manifest, int manif
     }
     for (int i = 0; i < manifest_count; i++) {
         if (manifest_is_git_context_row(&manifest[i])) {
-            char *copy = strdup(baseline_sha);
+            char *copy = cbm_strdup(baseline_sha);
             if (!copy) {
                 return -1;
             }
-            free((void *)manifest[i].sha256);
+            safe_str_free(&manifest[i].sha256);
             manifest[i].sha256 = copy;
             manifest[i].mtime_ns = 0;
             manifest[i].size = 0;
