@@ -162,6 +162,7 @@ typedef struct {
     const char **enclosing_class_stack; /* nested-class stack (enclosing_class_qn at each depth) */
     int enclosing_class_depth;
     int enclosing_class_cap;
+    CBMScope *class_scope; /* field scope of the nearest class body */
 
     /* Output: resolved + diagnostic call edges. */
     CBMResolvedCallArray *resolved_calls;

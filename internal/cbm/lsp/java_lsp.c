@@ -1758,11 +1758,15 @@ static const CBMType *eval_field_access(JavaLSPContext *ctx, TSNode node) {
         return cbm_type_builtin(ctx->arena, "int");
     }
 
-    /* For `this.field`, try the scope chain first — process_field_decl
-     * binds class fields into the enclosing scope, which has accurate type
-     * info even when the registered class lacks field metadata. */
-    if (!ts_node_is_null(obj) && strcmp(ts_node_type(obj), "this") == 0) {
-        const CBMType *scope_t = cbm_scope_lookup(ctx->current_scope, fname);
+    /* For `this.field`, try the class scope first — process_field_decl
+     * binds class fields into the class body's scope, which has accurate type
+     * info even when the registered class lacks field metadata. Start the
+     * lookup there, not at the current scope: `this.x` never names a
+     * parameter or local, so one of the same name must not hide the field. */
+    bool is_this = !ts_node_is_null(obj) && strcmp(ts_node_type(obj), "this") == 0;
+    CBMScope *field_scope = (is_this && ctx->class_scope) ? ctx->class_scope : ctx->current_scope;
+    if (is_this) {
+        const CBMType *scope_t = cbm_scope_lookup(field_scope, fname);
         if (scope_t && !cbm_type_is_unknown(scope_t))
             return scope_t;
     }
@@ -1774,7 +1778,7 @@ static const CBMType *eval_field_access(JavaLSPContext *ctx, TSNode node) {
     /* Last resort: if receiver is `this` or an unresolved identifier, fall
      * back to scope chain by name. */
     if (!ts_node_is_null(obj)) {
-        const CBMType *scope_t = cbm_scope_lookup(ctx->current_scope, fname);
+        const CBMType *scope_t = cbm_scope_lookup(field_scope, fname);
         if (scope_t && !cbm_type_is_unknown(scope_t))
             return scope_t;
     }
@@ -2584,7 +2588,9 @@ static void java_process_class_decl(JavaLSPContext *ctx, TSNode node) {
     TSNode body = java_type_declaration_body(node);
     if (!ts_node_is_null(body)) {
         CBMScope *saved_scope = ctx->current_scope;
+        CBMScope *saved_class_scope = ctx->class_scope;
         ctx->current_scope = cbm_scope_push(ctx->arena, saved_scope);
+        ctx->class_scope = ctx->current_scope;
 
         /* First pass: bind fields so methods see them. */
         TSTreeCursor cur = ts_tree_cursor_new(body);
@@ -2625,6 +2631,7 @@ static void java_process_class_decl(JavaLSPContext *ctx, TSNode node) {
         ts_tree_cursor_delete(&cur);
 
         ctx->current_scope = saved_scope;
+        ctx->class_scope = saved_class_scope;
     }
 
     pop_enclosing_class(ctx);
