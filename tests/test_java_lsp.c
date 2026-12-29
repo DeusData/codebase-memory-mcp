@@ -444,6 +444,109 @@ TEST(jlsp_inherited_method) {
     PASS();
 }
 
+TEST(jlsp_inherited_overload_arity) {
+    const char *src = "class Base { void text() {} void other() {} void send(String s) {} }\n"
+                      "class Doc extends Base {\n"
+                      "  void text(String s) {}\n"
+                      "  void send() {}\n"
+                      "  void bare() { text(); }\n"
+                      "  void explicitThis() { this.text(); }\n"
+                      "}\n"
+                      "class GrandChild extends Doc {}\n"
+                      "class Main {\n"
+                      "  void empty(Doc d) { d.text(); }\n"
+                      "  void single(Doc d) { d.text(\"x\"); }\n"
+                      "  void sibling(Doc d) { d.other(); }\n"
+                      "  void reverse(Doc d) { d.send(\"x\"); }\n"
+                      "  void deep(GrandChild d) { d.text(); }\n"
+                      "  void noFit(Doc d) { d.text(1, 2); }\n"
+                      "}\n";
+    CBMFileResult *r = extract_java(src);
+    ASSERT_NOT_NULL(r);
+    const struct {
+        const char *caller;
+        const char *target;
+        const char *strategy;
+    } cases[] = {
+        {"empty", "Base.text", "lsp_inherited_dispatch"},
+        {"single", "Doc.text", "lsp_type_dispatch"},
+        {"sibling", "Base.other", "lsp_inherited_dispatch"},
+        {"reverse", "Base.send", "lsp_inherited_dispatch"},
+        {"bare", "Base.text", "lsp_inherited_dispatch"},
+        {"explicitThis", "Base.text", "lsp_this_dispatch"},
+        {"deep", "Base.text", "lsp_inherited_dispatch"},
+        {"noFit", "Doc.text", "lsp_type_dispatch"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int idx = require_resolved(r, cases[i].caller, cases[i].target);
+        ASSERT_GTE(idx, 0);
+        ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, cases[i].strategy);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(jlsp_inherited_fixed_before_array) {
+    const char *src = "class Base { void text() {} }\n"
+                      "class Doc extends Base { void text(String[] args) {} }\n"
+                      "class Main { void arrayCall(Doc d) { d.text(); } }\n";
+    CBMFileResult *r = extract_java(src);
+    ASSERT_NOT_NULL(r);
+    int idx = require_resolved(r, "arrayCall", "Base.text");
+    ASSERT_GTE(idx, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, "lsp_inherited_dispatch");
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(jlsp_local_override_and_varargs) {
+    const char *src = "class Base { void text() {} void format(int n, int m) {} }\n"
+                      "class Doc extends Base { @Override void text() {} }\n"
+                      "class Spread extends Base {\n"
+                      "  void text(String... args) {}\n"
+                      "  void format(int n) {}\n"
+                      "  void format(String... args) {}\n"
+                      "}\n"
+                      "class Child extends Spread { void format(int n, int m, int k) {} }\n"
+                      "class Main {\n"
+                      "  void overridden(Doc d) { d.text(); }\n"
+                      "  void variadic(Spread d) { d.text(); }\n"
+                      "  void formatCall(Spread d) { d.format(); }\n"
+                      "  void inheritedFormat(Child d) { d.format(); }\n"
+                      "}\n";
+    CBMFileResult *r = extract_java(src);
+    ASSERT_NOT_NULL(r);
+    int idx = require_resolved(r, "overridden", "Doc.text");
+    ASSERT_GTE(idx, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, "lsp_type_dispatch");
+    idx = require_resolved(r, "variadic", "Base.text");
+    ASSERT_GTE(idx, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, "lsp_inherited_dispatch");
+    idx = require_resolved(r, "formatCall", "Spread.format");
+    ASSERT_GTE(idx, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, "lsp_type_dispatch");
+    idx = require_resolved(r, "inheritedFormat", "Spread.format");
+    ASSERT_GTE(idx, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, "lsp_inherited_dispatch");
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(jlsp_project_varargs_before_seed) {
+    const char *src = "class VarargList extends java.util.ArrayList<String> {\n"
+                      "  void add(String... items) {}\n"
+                      "}\n"
+                      "class Main { void append(VarargList l) { l.add(\"a\", \"b\", \"c\"); } }\n";
+    CBMFileResult *r = extract_java(src);
+    ASSERT_NOT_NULL(r);
+    int idx = require_resolved(r, "append", "VarargList.add");
+    ASSERT_GTE(idx, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, "lsp_type_dispatch");
+    ASSERT_EQ(find_resolved(r, "append", "ArrayList.add"), -1);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(jlsp_inherited_through_chain) {
     const char *src =
         "public class Main {\n"
@@ -1945,6 +2048,10 @@ void suite_java_lsp(void) {
 
     /* Inheritance */
     RUN_TEST(jlsp_inherited_method);
+    RUN_TEST(jlsp_inherited_overload_arity);
+    RUN_TEST(jlsp_inherited_fixed_before_array);
+    RUN_TEST(jlsp_local_override_and_varargs);
+    RUN_TEST(jlsp_project_varargs_before_seed);
     RUN_TEST(jlsp_inherited_through_chain);
     RUN_TEST(jlsp_super_chain_object_toString);
 
