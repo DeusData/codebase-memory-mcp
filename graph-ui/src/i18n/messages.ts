@@ -375,7 +375,6 @@ export const messages = {
     reader: {
         /** Die Marke vor der Kappungszeile unter dem Editor. */
         incompleteLabel: 'incomplete: ',
-        reloadFile: 'Reload file',
         pickFile: 'pick a file in the explorer',
         loading: (path: string, tool: string): string => `loading ${path} over ${tool} ...`,
     },

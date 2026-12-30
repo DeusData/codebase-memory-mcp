@@ -63,7 +63,6 @@ export interface ReaderDocument {
     fileLastLine?: number;
     /** Ob geladen wurde, was der Server hergibt, aber nicht, was die Datei ist. */
     truncated: boolean;
-    generationChanged?: boolean;
     /** Der Satz, den der Reader unter den Quelltext schreibt. Leer wenn vollstaendig. */
     truncationNote: string;
 }
@@ -211,7 +210,6 @@ export async function loadFileDocument(
     let pages = 1;
     let pageFailed = false;
     let generation = snippet.store_generation;
-    let generationChanged = false;
     while (next !== undefined && pages < MAX_SOURCE_PAGES) {
         let page: CodeSnippetResult;
         try {
@@ -225,7 +223,7 @@ export async function loadFileDocument(
         }
         if (generation !== undefined && page.store_generation !== undefined
             && generation !== page.store_generation) {
-            generationChanged = true;
+            pageFailed = true;
             break;
         }
         if (page.source.length === 0 || page.source === SOURCE_UNAVAILABLE
@@ -258,17 +256,12 @@ export async function loadFileDocument(
         firstLine,
         lastLine,
         truncated,
-        truncationNote: generationChanged
-            ? `The index changed while loading source after line ${lastLine}. Reload the file to read the current index.`
-            : truncated
-                ? (pagesMissing
-                    ? pagingNoteFor(lastLine, fileLastLine)
-                    : truncationNoteFor(lastLine, fileLastLine, snippet.clipped_at_lines))
-                : '',
+        truncationNote: truncated
+            ? (pagesMissing
+                ? pagingNoteFor(lastLine, fileLastLine)
+                : truncationNoteFor(lastLine, fileLastLine, snippet.clipped_at_lines))
+            : '',
     };
-    if (generationChanged) {
-        document.generationChanged = true;
-    }
     if (fileLastLine !== undefined) {
         document.fileLastLine = fileLastLine;
     }

@@ -270,7 +270,7 @@ describe('loadFileDocument, seit dem schlanken Vertrag (#1597)', () => {
      * in original_end_line. Die Formen unten sind die, die der Server am
      * 2026-09-06 fuer src/ui/http_server.c (2244 Zeilen) geantwortet hat.
      */
-    it('fordert vollen Quelltext an und fuegt die Seiten zusammen', async () => {
+    it.each([undefined, 'generation-1'])('fordert vollen Quelltext an und fuegt die Seiten zusammen (generation %s)', async (generation) => {
         const { client, rpc } = clientFor([
             moduleRoute('probe-small.src.ui.http_server', 2244),
             {
@@ -280,7 +280,7 @@ describe('loadFileDocument, seit dem schlanken Vertrag (#1597)', () => {
                     qualified_name: 'probe-small.src.ui.http_server', label: 'Module',
                     start_line: 1, end_line: 500, source_truncated: true, source_clipped: true,
                     next_start_line: 501, original_end_line: 1000, source_mode: 'full',
-                    source: 'page one\n',
+                    store_generation: generation, source: 'page one\n',
                 },
             },
             {
@@ -288,7 +288,7 @@ describe('loadFileDocument, seit dem schlanken Vertrag (#1597)', () => {
                 when: (args) => args['start_line'] === 501,
                 json: {
                     qualified_name: 'probe-small.src.ui.http_server', label: 'Module',
-                    start_line: 501, end_line: 1000, source_mode: 'full', source: 'page two\n',
+                    start_line: 501, end_line: 1000, source_mode: 'full', store_generation: generation, source: 'page two\n',
                 },
             },
         ]);
@@ -308,44 +308,33 @@ describe('loadFileDocument, seit dem schlanken Vertrag (#1597)', () => {
         expect(calls[1]?.args['max_lines']).toBe(500);
     });
 
-    it.each([501, 1])('stops at a different index generation (page starts at %i) and reads the full file on reload', async (startLine) => {
-        const oldSource = Array.from({ length: 174 }, (_, i) => `def old_fn${i}():\n    return ${i}\n\n`).join('');
-        const newSource = oldSource.replaceAll('old_', 'new_');
-        const firstPage = (source: string, generation: string) => ({
-            start_line: 1, end_line: 500, original_end_line: 523, next_start_line: 501,
-            source_mode: 'full', source_clipped: true, content_verified: true,
-            store_generation: generation, source: source.split('\n').slice(0, 500).join('\n') + '\n',
-        });
-        const continuation = {
-            start_line: 501, end_line: 523, source_mode: 'full', content_verified: true,
-            store_generation: 'new-generation', source: newSource.split('\n').slice(500).join('\n'),
-        };
-        let reloaded = false;
+    it('stops appending when the index generation changes', async () => {
+        const first = 'def old_fn0():\n    return 0\n';
         const { client } = clientFor([
             moduleRoute('probe-small.app', 523),
-            { tool: 'get_code_snippet', when: args => args['start_line'] === undefined && !reloaded,
-                json: firstPage(oldSource, 'old-generation') },
-            { tool: 'get_code_snippet', when: args => args['start_line'] === undefined,
-                json: firstPage(newSource, 'new-generation') },
-            { tool: 'get_code_snippet', when: args => args['start_line'] === 501 && !reloaded,
-                json: { ...continuation, start_line: startLine } },
-            { tool: 'get_code_snippet', when: args => args['start_line'] === 501, json: continuation },
+            {
+                tool: 'get_code_snippet',
+                when: args => args['start_line'] === undefined,
+                json: {
+                    start_line: 1, end_line: 500, original_end_line: 523, next_start_line: 501,
+                    source_clipped: true, content_verified: true, store_generation: 'old-generation', source: first,
+                },
+            },
+            {
+                tool: 'get_code_snippet',
+                when: args => args['start_line'] === 501,
+                json: {
+                    start_line: 501, end_line: 523, content_verified: true,
+                    store_generation: 'new-generation', source: 'def new_fn173():\n    return 173\n',
+                },
+            },
         ]);
 
-        const partial = await loadFileDocument(client, PROJECT, 'app.py');
-        expect(partial.source).toBe(firstPage(oldSource, 'old-generation').source);
-        expect(partial.lastLine).toBe(500);
-        expect(partial.truncated).toBe(true);
-        expect(partial.generationChanged).toBe(true);
-        expect(partial.truncationNote).toMatch(/index changed.*reload/i);
-
-        reloaded = true;
-        const complete = await loadFileDocument(client, PROJECT, 'app.py');
-        expect(complete.source).toBe(newSource);
-        expect(complete.lastLine).toBe(523);
-        expect(complete.truncated).toBe(false);
-        expect(complete.generationChanged).toBeUndefined();
-        expect(complete.truncationNote).toBe('');
+        const doc = await loadFileDocument(client, PROJECT, 'app.py');
+        expect(doc.source).toBe(first);
+        expect(doc.lastLine).toBe(500);
+        expect(doc.truncated).toBe(true);
+        expect(doc.truncationNote).toContain('501-523 not loaded');
     });
 
     it('benennt die fehlende Seite, wenn eine nicht ankommt', async () => {
