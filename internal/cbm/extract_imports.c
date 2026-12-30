@@ -3964,6 +3964,7 @@ static void parse_scala_imports(CBMExtractCtx *ctx) {
 //
 // The header's text runs to the end of the line, comments included
 // (`import a.B // why`): they go, and a run of blanks (`a.B   as  C`) is one.
+// An alias (`import a.B as C`) binds C to the path a.B.
 static void extract_one_import_header(CBMExtractCtx *ctx, TSNode header) {
     if (try_generic_path_fields(ctx, header)) {
         return;
@@ -3986,7 +3987,13 @@ static void extract_one_import_header(CBMExtractCtx *ctx, TSNode header) {
     if (n > strlen("import ") && strncmp(text, "import ", strlen("import ")) == 0) {
         text[n] = '\0';
         text += strlen("import ");
-        CBMImport imp = {.local_name = path_last(ctx->arena, text), .module_path = text};
+        char *as = strstr(text, " as ");
+        const char *local = as ? as + strlen(" as ") : NULL;
+        if (as) {
+            *as = '\0';
+        }
+        CBMImport imp = {.local_name = local ? local : path_last(ctx->arena, text),
+                         .module_path = text};
         cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
     }
 }
