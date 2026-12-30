@@ -45,6 +45,7 @@ static void parse_php_imports(CBMExtractCtx *ctx);
 static void parse_csharp_imports(CBMExtractCtx *ctx);
 static void parse_visual_basic_imports(CBMExtractCtx *ctx);
 static void parse_spec_imports(CBMExtractCtx *ctx);
+static void parse_julia_imports(CBMExtractCtx *ctx);
 static void parse_hare_imports(CBMExtractCtx *ctx);
 static void parse_pascal_imports(CBMExtractCtx *ctx);
 static void parse_powershell_imports(CBMExtractCtx *ctx);
@@ -4451,6 +4452,83 @@ static void parse_spec_imports(CBMExtractCtx *ctx) {
     ts_tree_cursor_delete(&cursor);
 }
 
+// --- Julia imports ---
+// `using A, B` and `import C: d, e` list several names in one statement:
+// tree-sitter-julia gives each module its own identifier/import_path child, an
+// `X as Y` an import_alias, and `M: a, b` a selected_import whose first child
+// is the module and the rest the names it binds. Each name is its own import
+// (`C: d` binds d with the path C.d, as a Python `from C import d` does).
+// The spec's other import kinds keep the generic text handling.
+static bool julia_import_name(CBMExtractCtx *ctx, TSNode node, const char **path,
+                              const char **local) {
+    CBMArena *a = ctx->arena;
+    if (strcmp(ts_node_type(node), "import_alias") == 0) {
+        if (ts_node_named_child_count(node) < PAIR_LEN) {
+            return false;
+        }
+        *path = cbm_node_text(a, ts_node_named_child(node, 0), ctx->source);
+        *local = cbm_node_text(a, ts_node_named_child(node, SKIP_ONE), ctx->source);
+    } else {
+        *path = cbm_node_text(a, node, ctx->source);
+        *local = *path ? path_last(a, *path) : NULL;
+    }
+    return *path && (*path)[0] && *local && (*local)[0];
+}
+
+static void julia_push_import(CBMExtractCtx *ctx, TSNode stmt, const char *path,
+                              const char *local) {
+    CBMImport imp = {.local_name = local, .module_path = path};
+    imp.start_byte = ts_node_start_byte(stmt);
+    cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+}
+
+static void julia_record_import(CBMExtractCtx *ctx, TSNode stmt) {
+    CBMArena *a = ctx->arena;
+    uint32_t nc = ts_node_named_child_count(stmt);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode child = ts_node_named_child(stmt, i);
+        const char *path = NULL;
+        const char *local = NULL;
+        if (strcmp(ts_node_type(child), "selected_import") != 0) {
+            if (julia_import_name(ctx, child, &path, &local)) {
+                julia_push_import(ctx, stmt, path, local);
+            }
+            continue;
+        }
+        uint32_t sc = ts_node_named_child_count(child);
+        char *mod = sc > 0 ? cbm_node_text(a, ts_node_named_child(child, 0), ctx->source) : NULL;
+        if (!mod || !mod[0]) {
+            continue;
+        }
+        for (uint32_t k = SKIP_ONE; k < sc; k++) {
+            if (julia_import_name(ctx, ts_node_named_child(child, k), &path, &local)) {
+                julia_push_import(ctx, stmt, python_join_from_import(a, mod, path), local);
+            }
+        }
+    }
+}
+
+static void parse_julia_imports(CBMExtractCtx *ctx) {
+    const CBMLangSpec *spec = cbm_lang_spec(ctx->language);
+    uint32_t nc = ts_node_named_child_count(ctx->root);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode node = ts_node_named_child(ctx->root, i);
+        const char *kind = ts_node_type(node);
+        if (strcmp(kind, "using_statement") == 0 || strcmp(kind, "import_statement") == 0) {
+            julia_record_import(ctx, node);
+        } else if (spec && spec->import_node_types &&
+                   spec_type_matches(spec->import_node_types, kind)) {
+            int first = ctx->result->imports.count;
+            if (!try_generic_path_fields(ctx, node)) {
+                generic_import_from_text(ctx, node);
+            }
+            for (int k = first; k < ctx->result->imports.count; k++) {
+                ctx->result->imports.items[k].start_byte = ts_node_start_byte(node);
+            }
+        }
+    }
+}
+
 // --- Embedded-language structure and imports ---
 // Generic walker for host grammars (Svelte, Vue, HTML, Astro, CFML, ...) whose
 // AST keeps embedded sub-language source as raw_text (or similar) without
@@ -6938,6 +7016,9 @@ void cbm_extract_imports(CBMExtractCtx *ctx) {
     case CBM_LANG_CFML:
         parse_embedded_imports(ctx);
         parse_cfml_imports(ctx);
+        break;
+    case CBM_LANG_JULIA:
+        parse_julia_imports(ctx);
         break;
     default:
         // Grammar-only languages with no dedicated parser: consume the
