@@ -159,9 +159,8 @@ static const char *go_import_local_name(CBMArena *a, const char *path) {
             while (parent > path && parent[-1] != '/') {
                 parent--;
             }
-            bool valid = parent < slash &&
-                         ((*parent >= 'a' && *parent <= 'z') || (*parent >= 'A' && *parent <= 'Z') ||
-                          *parent == '_');
+            bool valid = parent < slash && ((*parent >= 'a' && *parent <= 'z') ||
+                                            (*parent >= 'A' && *parent <= 'Z') || *parent == '_');
             for (const char *p = parent + SKIP_ONE; valid && p < slash; p++) {
                 valid = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
                         (*p >= '0' && *p <= '9') || *p == '_';
@@ -200,8 +199,8 @@ static void parse_go_import_spec(CBMExtractCtx *ctx, TSNode spec) {
     }
 
     TSNode name_node = ts_node_child_by_field_name(spec, TS_FIELD("name"));
-    const char *local_name =
-        !ts_node_is_null(name_node) ? cbm_node_text(a, name_node, ctx->source) : go_import_local_name(a, path);
+    const char *local_name = !ts_node_is_null(name_node) ? cbm_node_text(a, name_node, ctx->source)
+                                                         : go_import_local_name(a, path);
 
     CBMImport imp = {.local_name = local_name, .module_path = path};
     cbm_imports_push(&ctx->result->imports, a, imp);
