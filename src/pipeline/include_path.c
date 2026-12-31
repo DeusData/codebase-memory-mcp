@@ -31,6 +31,7 @@ enum {
     IP_UP_LEN = 3,             /* "../" */
     IP_DART_SCHEME_LEN = 5,    /* "dart:" */
     IP_PACKAGE_SCHEME_LEN = 8, /* "package:" */
+    IP_PERL_LIB_LEN = 3,       /* "lib" */
     IP_SEGS_MAX = 512,         /* segments of one Dart URI path */
     IP_WS_DEPTH = 16,          /* nested pub workspaces followed */
 };
@@ -131,6 +132,7 @@ static const char *const IP_MAKE_SUFFIXES[] = {".mk", ".make", NULL};
 static const char *const IP_MAKE_PREFIXES[] = {"Makefile", "makefile", "GNUmakefile", NULL};
 static const char *const IP_DART_SUFFIXES[] = {".dart", NULL};
 static const char *const IP_DART_ROOTS[] = {"pubspec.yaml", "pubspec_overrides.yaml", NULL};
+static const char *const IP_PERL_SUFFIXES[] = {".pm", ".pl", NULL};
 static const char IP_PUB_OVERRIDES[] = "pubspec_overrides.yaml";
 
 static const cbm_include_path_row_t IP_ROWS[] = {
@@ -166,6 +168,8 @@ static const cbm_include_path_row_t IP_ROWS[] = {
      .suffixes = IP_DART_SUFFIXES,
      .root_names = IP_DART_ROOTS,
      .dart_uri = true},
+    /* Perl: `use My::Other` names My/Other.pm below a directory of @INC. */
+    {.lang = CBM_LANG_PERL, .suffixes = IP_PERL_SUFFIXES, .perl_module = true},
 };
 
 const cbm_include_path_row_t *cbm_include_path_row(CBMLanguage lang) {
@@ -229,14 +233,21 @@ bool cbm_include_path_root_file(const char *rel) {
     return base && ip_root_name(base);
 }
 
-/* A name a row other than Dart's keeps: a Protobuf or Make suffix or prefix
+/* A name the Perl row keeps. */
+static bool ip_perl_name(const char *name) {
+    const cbm_include_path_row_t *row = cbm_include_path_row(CBM_LANG_PERL);
+    return name && row && ip_row_names(row, name);
+}
+
+/* A name a row other than Dart's and Perl's keeps: a Protobuf or Make suffix or prefix
  * (CFML keeps none of its own). This is main's set of listed names: the Make
  * and Protobuf candidates are gated by it, and only its paths go into the
  * suffix tables. Not a Dart file or a pubspec: the Dart row lists those for its
- * own answers, and no Make or Protobuf answer may change because it does. */
+ * own answers, and no Make or Protobuf answer may change because it does. Not
+ * a Perl file either, for the same reason. */
 static bool ip_path_row_name(const char *name) {
     for (size_t i = 0; name && i < sizeof(IP_ROWS) / sizeof(IP_ROWS[0]); i++) {
-        if (!IP_ROWS[i].dart_uri && ip_row_names(&IP_ROWS[i], name)) {
+        if (!IP_ROWS[i].dart_uri && !IP_ROWS[i].perl_module && ip_row_names(&IP_ROWS[i], name)) {
             return true;
         }
     }
@@ -244,12 +255,12 @@ static bool ip_path_row_name(const char *name) {
 }
 
 /* A listed name whose indexed SET decides an answer for other paths: a name a
- * base or tail row keeps (Protobuf, Make: a file elsewhere can make a tail
+ * base or tail row keeps (Protobuf, Make, Perl: a file elsewhere can make a tail
  * ambiguous or a base exist), or a root name. Not a Dart file: a Dart URI
  * names one exact path, so deleting a Dart file changes only the answers that
  * named that file, whose importers had their edges into it. */
 static bool ip_keyed_name(const char *name) {
-    return ip_path_row_name(name) || ip_root_name(name);
+    return ip_path_row_name(name) || ip_perl_name(name) || ip_root_name(name);
 }
 
 /* ── Paths ───────────────────────────────────────────────────────────── */
@@ -464,7 +475,8 @@ struct cbm_include_universe {
      * tail and base rows. A Dart file that does not fit changes nothing: no
      * URI the rule reads can name it (its candidate does not fit either). */
     bool complete;
-    bool all_paths; /* CFML templates can name any indexed file */
+    bool perl_complete; /* the same for the Perl row's names */
+    bool all_paths;     /* CFML templates can name any indexed file */
     /* an insert into a table failed (no memory): every answer is NONE. Atomic:
      * a Dart walk may set it (under the lock) while any question reads it
      * (without the lock); only ip_fail and ip_failed touch it */
@@ -1785,6 +1797,7 @@ cbm_include_universe_t *cbm_include_universe_new(const cbm_file_info_t *files, i
     /* Keep the usual name-filtered inventory in repos without CFML. */
     bool has_cfml = ip_has_cfml(files, count);
     u->complete = true;
+    u->perl_complete = true;
     u->all_paths = has_cfml;
     for (int i = 0; files && i < count && !ip_failed(u); i++) {
         const char *rel = files[i].rel_path;
@@ -1799,6 +1812,7 @@ cbm_include_universe_t *cbm_include_universe_new(const cbm_file_info_t *files, i
         }
         /* a base or tail row's name (not a Dart file or a pubspec) */
         bool keyed = ip_path_row_name(base);
+        bool perl = ip_perl_name(base);
         if (strlen(rel) >= IP_PATH_MAX) {
             /* a path the rule cannot hold: a pubspec whose package may hold a
              * file below it, or a keyed name the tail and base rows cannot
@@ -1806,8 +1820,10 @@ cbm_include_universe_t *cbm_include_universe_new(const cbm_file_info_t *files, i
             if (ip_root_name(base)) {
                 u->long_pubs++;
                 u->unnamed_pubs += strcmp(base, IP_DART_ROOTS[0]) == 0;
-            } else if (ip_path_row_name(base)) {
+            } else if (keyed) {
                 u->complete = false;
+            } else if (perl) {
+                u->perl_complete = false;
             }
             if (!has_cfml) {
                 continue;
@@ -1820,7 +1836,7 @@ cbm_include_universe_t *cbm_include_universe_new(const cbm_file_info_t *files, i
             }
             continue;
         }
-        if (!ip_list_add(u, rel, keyed || has_cfml, keyed) ||
+        if (!ip_list_add(u, rel, keyed || perl || has_cfml, keyed) ||
             (ip_root_name(base) && !ip_pkg_add(u, &files[i]))) {
             cbm_include_universe_free(u);
             return NULL;
@@ -1900,7 +1916,9 @@ static const char *ip_unique_tail(const cbm_include_universe_t *u,
     const char *base = strrchr(key, '/');
     base = base ? base + SKIP_ONE : key;
     bool complete =
-        row->lang == CBM_LANG_CFML ? u->all_paths : u->complete && ip_row_names(row, base);
+        row->lang == CBM_LANG_CFML
+            ? u->all_paths
+            : (row->perl_module ? u->perl_complete : u->complete) && ip_row_names(row, base);
     if (!base[0] || !complete) {
         return NULL; /* a name the universe does not keep, or not whole */
     }
@@ -1984,6 +2002,91 @@ static cbm_include_path_verdict_t ip_cfml_resolve(const cbm_include_universe_t *
         return CBM_INCLUDE_PATH_FILE;
     }
     return CBM_INCLUDE_PATH_NO_FILE;
+}
+
+/* ── Perl modules ────────────────────────────────────────────────────── */
+
+/* `use My::Other`, `require My::Other` -> "My/Other.pm"; `require 'My/Other.pm'`
+ * and `require 'util.pl'` are paths already. False for a path that does not
+ * go through @INC (absolute, `./`, `../`) or does not fit. */
+static bool ip_perl_path(char *out, size_t sz, const char *raw) {
+    bool path = strchr(raw, '/') || ip_has_suffix(raw, ".pm") || ip_has_suffix(raw, ".pl");
+    size_t n = 0;
+    for (const char *p = raw; *p && n + 1 < sz; p++) {
+        bool sep = !path && p[0] == ':' && p[1] == ':';
+        out[n++] = sep ? '/' : *p;
+        p += sep;
+    }
+    out[n] = '\0';
+    int suffix = path ? 0 : snprintf(out + n, sz - n, ".pm");
+    return n + 1 < sz && suffix >= 0 && (size_t)suffix < sz - n && ip_virtual_ok(out);
+}
+
+/* Whether the directory `file` holds `key` in can be one of @INC. Below a
+ * `lib`, a capitalised directory is a part of the module's name (perlmodlib:
+ * module names are capitalised), so the file is another module. With no `lib`
+ * that is taken for the directory of a one-word module: MyApp/Carp.pm is
+ * MyApp::Carp, not Carp. */
+static bool ip_perl_inc_dir(const char *file, const char *key) {
+    const char *end = file + (strlen(file) - strlen(key));
+    bool below_lib = false;
+    bool named = false; /* a capitalised directory after the last `lib` */
+    bool last_named = false;
+    for (const char *s = file; s < end;) {
+        size_t sl = strcspn(s, "/");
+        if (sl == IP_PERL_LIB_LEN && strncmp(s, "lib", sl) == 0) {
+            below_lib = true;
+            named = false;
+            last_named = false;
+        } else {
+            last_named = *s >= 'A' && *s <= 'Z';
+            named = named || last_named;
+        }
+        s += sl + SKIP_ONE;
+    }
+    if (below_lib) {
+        return !named;
+    }
+    return !last_named || strchr(key, '/') || !ip_has_suffix(key, ".pm");
+}
+
+/* The file a Perl `use` or `require` names (include_path.h). */
+static cbm_include_path_verdict_t ip_perl_resolve(const cbm_include_universe_t *u,
+                                                  const cbm_include_path_row_t *row,
+                                                  const char *rel, const char *raw, char *buf,
+                                                  size_t buf_sz) {
+    char key[IP_PATH_MAX];
+    char dir[IP_PATH_MAX];
+    char cand[IP_PATH_MAX];
+    char beside[IP_PATH_MAX];
+    if (!ip_perl_path(key, sizeof(key), raw) || !ip_dirname(dir, sizeof(dir), rel)) {
+        return CBM_INCLUDE_PATH_NO_FILE;
+    }
+    const char *hit = NULL;
+    bool here = ip_join(beside, sizeof(beside), dir, key) && cbm_ht_get(u->listed, beside) &&
+                ip_perl_inc_dir(beside, key);
+    for (bool more = true; more && !hit;) {
+        int n = snprintf(cand, sizeof(cand), "%s%slib/%s", dir, dir[0] ? "/" : "", key);
+        if (n > 0 && (size_t)n < sizeof(cand) && cbm_ht_get(u->listed, cand)) {
+            hit = cand;
+        }
+        more = dir[0] != '\0';
+        char *slash = strrchr(dir, '/');
+        *(slash ? slash : dir) = '\0';
+    }
+    if (!hit && here) {
+        hit = beside;
+    }
+    if (!hit) {
+        hit = ip_unique_tail(u, row, key, cand, sizeof(cand));
+        hit = hit && ip_perl_inc_dir(hit, key) ? hit : NULL;
+    }
+    /* a file does not load itself: util/Carp.pm that uses Carp means perl's */
+    if (!hit || strcmp(hit, rel) == 0 || strlen(hit) >= buf_sz) {
+        return CBM_INCLUDE_PATH_NO_FILE;
+    }
+    memcpy(buf, hit, strlen(hit) + SKIP_ONE);
+    return CBM_INCLUDE_PATH_FILE;
 }
 
 /* ── Dart URIs ───────────────────────────────────────────────────────── */
@@ -2312,6 +2415,9 @@ cbm_include_path_verdict_t cbm_include_path_resolve(const cbm_include_universe_t
     }
     if (row->dart_uri) {
         return u->dart_failed ? CBM_INCLUDE_PATH_NONE : ip_dart_resolve(u, rel, p, buf, buf_sz);
+    }
+    if (row->perl_module) {
+        return ip_perl_resolve(u, row, rel, p, buf, buf_sz);
     }
     if (row->path_needs_suffix) {
         bool named = false;

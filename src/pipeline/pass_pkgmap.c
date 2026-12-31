@@ -4594,7 +4594,10 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
             src_base = pb + SKIP_ONE;
         }
     }
-    const CBMLanguage src_lang = cbm_language_for_filename(src_base);
+    CBMLanguage src_lang = cbm_language_for_filename(src_base);
+    if (language == CBM_LANG_PERL) {
+        src_lang = language; /* a script without a suffix is Perl by its first line */
+    }
     if (src_lang == CBM_LANG_KUSTOMIZE) {
         return resolve_kustomize_entry(ctx, source_rel, imp->module_path);
     }
