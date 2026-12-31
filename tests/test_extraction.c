@@ -25586,6 +25586,35 @@ static const char *axios_base_url_of(const CBMFileResult *r, const char *name) {
     return NULL;
 }
 
+/* #3366: a constant is known from its line on, however many stand between it and the
+ * client; one that is declared twice is not known, nor is one used before its line. */
+TEST(axios_baseurl_constants_in_file_order_issue3366) {
+    const char *src = "import axios from 'axios';\n"
+                      "const early = late;\n"
+                      "const late = '/late', c0 = '/c';\n"
+                      "const c1 = c0; const c2 = c1; const c3 = c2; const c4 = c3;\n"
+                      "const c5 = c4; const c6 = c5; const c7 = c6; const c8 = `${c7}/8`;\n"
+                      "const origin = `${process.env.HOST}/v1`;\n"
+                      "const twice = '/one';\n"
+                      "const twice = '/two';\n"
+                      "export const chain = axios.create({ baseURL: c8 });\n"
+                      "export const second = axios.create({ baseURL: late });\n"
+                      "export const before = axios.create({ baseURL: early });\n"
+                      "export const both = axios.create({ baseURL: twice });\n"
+                      "export const behind = axios.create({ baseURL: origin });\n"
+                      "export const inside = axios.create({ baseURL: `${origin}/x` });\n";
+    CBMFileResult *r = extract(src, CBM_LANG_TYPESCRIPT, "t", "src/order.ts");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(axios_base_url_of(r, "chain"), "/c/8");
+    ASSERT_STR_EQ(axios_base_url_of(r, "second"), "/late");
+    ASSERT_STR_EQ(axios_base_url_of(r, "before"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "both"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "behind"), "/v1");
+    ASSERT_STR_EQ(axios_base_url_of(r, "inside"), "/x");
+    cbm_free_result(r);
+    PASS();
+}
+
 /* #3366: static baseURL resolution for axios.create({ baseURL: ... }). */
 TEST(axios_baseurl_static_expressions_issue3366) {
     const char *src =
@@ -25654,6 +25683,7 @@ SUITE(extraction) {
     RUN_TEST(go_kit_grpc_client_names_issue3537);
     RUN_TEST(go_constant_carries_its_grpc_service_issue3537);
     RUN_TEST(axios_baseurl_static_expressions_issue3366);
+    RUN_TEST(axios_baseurl_constants_in_file_order_issue3366);
 #ifdef _WIN32
     RUN_TEST(extraction_marker_round_trips_non_ascii_environment_path);
 #endif

@@ -14529,49 +14529,15 @@ static TSNode js_unwrap_expr(TSNode node) {
     return node;
 }
 
-/* Find the unique top-level `const <name> = <init>` initializer in `root`.
- * Only `const` (never `let`/`var`) is resolved; duplicate declarations fail closed. */
-static TSNode js_find_module_const_init(TSNode root, const char *name, const char *source) {
-    TSNode found = {0};
-    if (ts_node_is_null(root) || !name || !name[0]) {
-        return found;
-    }
-    int matches = 0;
-    uint32_t nc = ts_node_named_child_count(root);
-    for (uint32_t i = 0; i < nc; i++) {
-        TSNode stmt = ts_node_named_child(root, i);
-        if (strcmp(ts_node_type(stmt), "export_statement") == 0) {
-            stmt = ts_node_child_by_field_name(stmt, TS_FIELD("declaration"));
-        }
-        if (ts_node_is_null(stmt) || strcmp(ts_node_type(stmt), "lexical_declaration") != 0) {
-            continue;
-        }
-        TSNode kw = ts_node_child(stmt, 0);
-        if (ts_node_is_null(kw) || !js_node_text_is(kw, source, "const")) {
-            continue;
-        }
-        uint32_t dn = ts_node_named_child_count(stmt);
-        for (uint32_t j = 0; j < dn; j++) {
-            TSNode decl = ts_node_named_child(stmt, j);
-            if (strcmp(ts_node_type(decl), "variable_declarator") != 0) {
-                continue;
-            }
-            TSNode vname = ts_node_child_by_field_name(decl, TS_FIELD("name"));
-            if (ts_node_is_null(vname) || strcmp(ts_node_type(vname), "identifier") != 0 ||
-                !js_node_text_is(vname, source, name)) {
-                continue;
-            }
-            matches++;
-            if (matches > SKIP_ONE) {
-                return (TSNode){0};
-            }
-            found = ts_node_child_by_field_name(decl, TS_FIELD("value"));
-        }
-    }
-    return matches == SKIP_ONE ? found : (TSNode){0};
-}
+/* What a top-level `const` is as a base URL: `full` is its whole text, `suffix` also the
+ * path behind an origin that is not known. NULL for what is unknown, and for a name that is
+ * declared twice. */
+typedef struct {
+    const char *full;
+    const char *suffix;
+} js_base_const_t;
 
-static const char *js_static_base_url_expr(CBMArena *a, TSNode root, TSNode node,
+static const char *js_static_base_url_expr(CBMArena *a, const CBMHashTable *consts, TSNode node,
                                            const char *source, int depth,
                                            bool allow_dynamic_suffix);
 
@@ -14602,8 +14568,8 @@ static bool js_prefix_is_empty_or_scheme(const char *s, size_t len) {
  *     `/api` when allow_dynamic_suffix is true.
  *   - Any escape, trailing substitution (`/api/${v}`), or mid-path substitution
  *     (`${host}/v1/${tenant}/items`) -> NULL. */
-static const char *js_template_base_url(CBMArena *a, TSNode root, TSNode node, const char *source,
-                                        int depth, bool allow_dynamic_suffix) {
+static const char *js_template_pieces(CBMArena *a, const CBMHashTable *consts, TSTreeCursor *cursor,
+                                      const char *source, int depth, bool allow_dynamic_suffix) {
     char full[JS_BASE_URL_MAX_LEN];
     char tail[JS_BASE_URL_MAX_LEN];
     size_t full_len = 0;
@@ -14613,9 +14579,12 @@ static const char *js_template_base_url(CBMArena *a, TSNode root, TSNode node, c
     bool seen_dynamic = false;
     bool prefix_ok = true;
 
-    uint32_t nc = ts_node_named_child_count(node);
-    for (uint32_t i = 0; i < nc; i++) {
-        TSNode child = ts_node_named_child(node, i);
+    for (bool more = ts_tree_cursor_goto_first_child(cursor); more;
+         more = ts_tree_cursor_goto_next_sibling(cursor)) {
+        TSNode child = ts_tree_cursor_current_node(cursor);
+        if (!ts_node_is_named(child)) {
+            continue;
+        }
         const char *ck = ts_node_type(child);
         if (strcmp(ck, "escape_sequence") == 0) {
             return NULL;
@@ -14640,7 +14609,7 @@ static const char *js_template_base_url(CBMArena *a, TSNode root, TSNode node, c
             TSNode inner =
                 ts_node_named_child_count(child) > 0 ? ts_node_named_child(child, 0) : (TSNode){0};
             const char *sub =
-                js_static_base_url_expr(a, root, inner, source, depth + SKIP_ONE, false);
+                js_static_base_url_expr(a, consts, inner, source, depth + SKIP_ONE, false);
             if (sub) {
                 if (!seen_dynamic) {
                     if (!js_append_buf(full, sizeof(full), &full_len, sub)) {
@@ -14681,10 +14650,18 @@ static const char *js_template_base_url(CBMArena *a, TSNode root, TSNode node, c
     return NULL;
 }
 
+static const char *js_template_base_url(CBMArena *a, const CBMHashTable *consts, TSNode node,
+                                        const char *source, int depth, bool allow_dynamic_suffix) {
+    TSTreeCursor cursor = ts_tree_cursor_new(node);
+    const char *url = js_template_pieces(a, consts, &cursor, source, depth, allow_dynamic_suffix);
+    ts_tree_cursor_delete(&cursor);
+    return url;
+}
+
 /* Resolve the static baseURL (or static '/'-leading path suffix) of an
  * expression inside `axios.create({ baseURL: ... })` (#1916, #3366).
  * Purely opaque expressions (e.g. `process.env.API_BASE`) return NULL. */
-static const char *js_static_base_url_expr(CBMArena *a, TSNode root, TSNode node,
+static const char *js_static_base_url_expr(CBMArena *a, const CBMHashTable *consts, TSNode node,
                                            const char *source, int depth,
                                            bool allow_dynamic_suffix) {
     if (depth >= JS_BASE_URL_MAX_DEPTH) {
@@ -14699,16 +14676,11 @@ static const char *js_static_base_url_expr(CBMArena *a, TSNode root, TSNode node
         return js_plain_string_text(a, node, source);
     }
     if (strcmp(k, "template_string") == 0) {
-        return js_template_base_url(a, root, node, source, depth, allow_dynamic_suffix);
+        return js_template_base_url(a, consts, node, source, depth, allow_dynamic_suffix);
     }
-    if (strcmp(k, "identifier") == 0) {
-        char *id = cbm_node_text(a, node, source);
-        TSNode init = js_find_module_const_init(root, id, source);
-        if (ts_node_is_null(init)) {
-            return NULL;
-        }
-        return js_static_base_url_expr(a, root, init, source, depth + SKIP_ONE,
-                                       allow_dynamic_suffix);
+    if (strcmp(k, "identifier") == 0 || strcmp(k, "shorthand_property_identifier") == 0) {
+        const js_base_const_t *known = cbm_ht_get(consts, cbm_node_text(a, node, source));
+        return !known ? NULL : allow_dynamic_suffix ? known->suffix : known->full;
     }
     if (strcmp(k, "binary_expression") == 0) {
         TSNode left = ts_node_child_by_field_name(node, TS_FIELD("left"));
@@ -14718,19 +14690,19 @@ static const char *js_static_base_url_expr(CBMArena *a, TSNode root, TSNode node
             return NULL;
         }
         if (js_node_text_is(op, source, "??") || js_node_text_is(op, source, "||")) {
-            const char *lv = js_static_base_url_expr(a, root, left, source, depth + SKIP_ONE,
+            const char *lv = js_static_base_url_expr(a, consts, left, source, depth + SKIP_ONE,
                                                      allow_dynamic_suffix);
             if (lv && lv[0] != '\0') {
                 return lv;
             }
-            return js_static_base_url_expr(a, root, right, source, depth + SKIP_ONE,
+            return js_static_base_url_expr(a, consts, right, source, depth + SKIP_ONE,
                                            allow_dynamic_suffix);
         }
         if (js_node_text_is(op, source, "+")) {
             const char *lv =
-                js_static_base_url_expr(a, root, left, source, depth + SKIP_ONE, false);
+                js_static_base_url_expr(a, consts, left, source, depth + SKIP_ONE, false);
             const char *rv =
-                js_static_base_url_expr(a, root, right, source, depth + SKIP_ONE, false);
+                js_static_base_url_expr(a, consts, right, source, depth + SKIP_ONE, false);
             if (lv && rv) {
                 char joined[JS_BASE_URL_MAX_LEN];
                 size_t jlen = 0;
@@ -14759,10 +14731,10 @@ static const char *js_static_base_url_expr(CBMArena *a, TSNode root, TSNode node
     if (strcmp(k, "ternary_expression") == 0) {
         TSNode cons = ts_node_child_by_field_name(node, TS_FIELD("consequence"));
         TSNode alt = ts_node_child_by_field_name(node, TS_FIELD("alternative"));
-        const char *cv =
-            js_static_base_url_expr(a, root, cons, source, depth + SKIP_ONE, allow_dynamic_suffix);
+        const char *cv = js_static_base_url_expr(a, consts, cons, source, depth + SKIP_ONE,
+                                                 allow_dynamic_suffix);
         const char *av =
-            js_static_base_url_expr(a, root, alt, source, depth + SKIP_ONE, allow_dynamic_suffix);
+            js_static_base_url_expr(a, consts, alt, source, depth + SKIP_ONE, allow_dynamic_suffix);
         if (cv && av && strcmp(cv, av) == 0) {
             return cv;
         }
@@ -14771,14 +14743,68 @@ static const char *js_static_base_url_expr(CBMArena *a, TSNode root, TSNode node
     return NULL;
 }
 
+/* The top-level constants of the file, worked out once for all its clients. A constant is
+ * known from its line on, so each needs only those before it. */
+static const CBMHashTable *js_base_consts(CBMExtractCtx *ctx) {
+    if (ctx->js_base_consts) {
+        return ctx->js_base_consts;
+    }
+    CBMHashTable *consts = cbm_ht_create(CBM_SZ_64);
+    ctx->js_base_consts = consts;
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    for (bool more = consts && ts_tree_cursor_goto_first_child(&cursor); more;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode stmt = ts_tree_cursor_current_node(&cursor);
+        if (strcmp(ts_node_type(stmt), "export_statement") == 0) {
+            stmt = ts_node_child_by_field_name(stmt, TS_FIELD("declaration"));
+        }
+        if (ts_node_is_null(stmt) || strcmp(ts_node_type(stmt), "lexical_declaration") != 0 ||
+            !js_node_text_is(ts_node_child(stmt, 0), ctx->source, "const")) {
+            continue;
+        }
+        TSTreeCursor decls = ts_tree_cursor_new(stmt);
+        for (bool next = ts_tree_cursor_goto_first_child(&decls); next;
+             next = ts_tree_cursor_goto_next_sibling(&decls)) {
+            TSNode decl = ts_tree_cursor_current_node(&decls);
+            TSNode name = strcmp(ts_node_type(decl), "variable_declarator") == 0
+                              ? ts_node_child_by_field_name(decl, TS_FIELD("name"))
+                              : (TSNode){0};
+            if (ts_node_is_null(name) || strcmp(ts_node_type(name), "identifier") != 0) {
+                continue;
+            }
+            const char *key = cbm_node_text(ctx->arena, name, ctx->source);
+            js_base_const_t *c = cbm_arena_calloc(ctx->arena, sizeof(*c));
+            if (!key || !c) {
+                continue;
+            }
+            TSNode value = ts_node_child_by_field_name(decl, TS_FIELD("value"));
+            if (!cbm_ht_has(consts, key)) {
+                c->full = js_static_base_url_expr(ctx->arena, consts, value, ctx->source, 0, false);
+                c->suffix =
+                    js_static_base_url_expr(ctx->arena, consts, value, ctx->source, 0, true);
+            }
+            cbm_ht_set(consts, key, c);
+        }
+        ts_tree_cursor_delete(&decls);
+    }
+    ts_tree_cursor_delete(&cursor);
+    return consts;
+}
+
+static void js_base_consts_free(CBMExtractCtx *ctx) {
+    cbm_ht_free(ctx->js_base_consts);
+    ctx->js_base_consts = NULL;
+}
+
 /* The static `baseURL` of `axios.create({ baseURL: ... })`, or NULL when the
  * config is absent, not an object literal, or purely dynamic (e.g. bare
  * `process.env.API_BASE`): an unknown base is never guessed. Handles plain
  * strings, template literals (including `${origin}/api` static path suffixes),
  * `??`/`||` fallback literals, `+` concatenation, and same-file top-level
  * `const` references (#1916, #3366). */
-static const char *js_axios_create_base_url(CBMArena *a, TSNode root, TSNode call,
-                                            const char *source) {
+static const char *js_axios_create_base_url(CBMExtractCtx *ctx, TSNode call) {
+    CBMArena *a = ctx->arena;
+    const char *source = ctx->source;
     TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
     if (ts_node_is_null(args) || ts_node_named_child_count(args) == 0) {
         return NULL;
@@ -14802,21 +14828,21 @@ static const char *js_axios_create_base_url(CBMArena *a, TSNode root, TSNode cal
             val = ts_node_child_by_field_name(entry, TS_FIELD("value"));
         } else if (strcmp(ek, "shorthand_property_identifier") == 0 &&
                    js_node_text_is(entry, source, "baseURL")) {
-            val = js_find_module_const_init(root, "baseURL", source);
+            val = entry; /* `{ baseURL }`: the constant of that name */
         } else {
             continue;
         }
-        const char *resolved = js_static_base_url_expr(a, root, val, source, 0, true);
+        const char *resolved =
+            js_static_base_url_expr(a, js_base_consts(ctx), val, source, 0, true);
         return js_base_url_is_valid(resolved) ? resolved : NULL;
     }
     return NULL;
 }
 
 /* Mark `def` as an axios client instance created by `call` (#1916). */
-static void js_mark_axios_client(CBMArena *a, TSNode root, CBMDefinition *def, TSNode call,
-                                 const char *source) {
+static void js_mark_axios_client(CBMExtractCtx *ctx, CBMDefinition *def, TSNode call) {
     def->http_client = "axios";
-    def->http_base_url = js_axios_create_base_url(a, root, call, source);
+    def->http_base_url = js_axios_create_base_url(ctx, call);
 }
 
 /* #1916: `export default api;` (api an axios instance declared above) or
@@ -14842,7 +14868,7 @@ static void js_mark_default_export_client(CBMExtractCtx *ctx, int mod_idx) {
         }
         CBMDefinition *mod = &ctx->result->defs.items[mod_idx];
         if (js_is_axios_create_call(val, ctx->source)) {
-            js_mark_axios_client(ctx->arena, ctx->root, mod, val, ctx->source);
+            js_mark_axios_client(ctx, mod, val);
             continue;
         }
         if (strcmp(ts_node_type(val), "identifier") != 0) {
@@ -14905,8 +14931,7 @@ static void extract_js_vars(CBMExtractCtx *ctx, TSNode node, CBMArena *a) {
         int before = ctx->result->defs.count;
         push_var_def(ctx, cbm_node_text(a, vname, ctx->source), child);
         if (ctx->result->defs.count > before && js_is_axios_create_call(value, ctx->source)) {
-            js_mark_axios_client(a, ctx->root, &ctx->result->defs.items[before], value,
-                                 ctx->source);
+            js_mark_axios_client(ctx, &ctx->result->defs.items[before], value);
         }
     }
 }
@@ -18545,6 +18570,7 @@ void cbm_extract_definitions_without_module(CBMExtractCtx *ctx) {
     if (ctx->language == CBM_LANG_RUST) {
         fence_fields_named_like_methods_anywhere(ctx);
     }
+    js_base_consts_free(ctx);
 }
 
 /* True when rel_path names a Blazor component file. */
@@ -18772,6 +18798,7 @@ void cbm_extract_definitions(CBMExtractCtx *ctx) {
         ctx->language == CBM_LANG_TSX || ctx->language == CBM_LANG_ARKTS) {
         /* Same language set as extract_js_vars, which marks the bindings. */
         js_mark_default_export_client(ctx, mod_idx);
+        js_base_consts_free(ctx);
     }
     ctx->enclosing_class_qn = saved_enclosing;
 }

@@ -1811,6 +1811,9 @@ typedef struct {
      * (extract_defs.c php_names_at); NULL until a class uses a trait;
      * allocated in `scratch`. */
     void *php_names;
+    /* JS/TS: the file's top-level constants as base URLs (extract_defs.c
+     * js_base_consts), NULL until the first axios client asks. */
+    struct CBMHashTable *js_base_consts;
     const char *cpp_namespace_names;
 } CBMExtractCtx;
 
