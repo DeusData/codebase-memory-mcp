@@ -1949,6 +1949,40 @@ static int ei_py_external_base_case(int pad) {
     return ok;
 }
 
+/* Import aliases and lists outside Python, on both routes: a Kotlin alias leads
+ * to the class or function it renames; a Julia name imported from a package
+ * outside the project is no function that adds to that package; a Haskell
+ * module alias is no constructor of the same letter, though the module holds a
+ * type of its own name. */
+TEST(ei_import_aliases_and_lists_lead_where_they_say) {
+    static const EILangFile files[] = {
+        {"D.kt", "package a.b\n\nclass D { fun run() {} }\nfun help() {}\n"},
+        {"E.kt", "package c.d\n\nclass D { fun run() {} }\nfun help() {}\n"},
+        {"U.kt", "package u\n\nimport c.d.D as E\nimport c.d.help as h2\n\n"
+                 "fun kt_class(e: E) { e.run() }\nfun kt_constructor() { E() }\n"
+                 "fun kt_function() { h2() }\n"},
+        {"adds.jl", "function MLUtils.getobs(x)\n    x\nend\n"},
+        {"tools.jl", "module Tools\nfunction polish(x)\n    x\nend\nend\n"},
+        {"use.jl", "using MLUtils: mapobs\nusing Tools: polish, other\n\n"
+                   "function jl_outside(x)\n    mapobs(x)\nend\n\n"
+                   "function jl_inside(x)\n    polish(x)\nend\n"},
+        {"lib/src/Data/Tool.hs", "module Data.Tool where\n\nnewtype Tool = Tool Int\n"},
+        {"Main.hs", "module Main where\n\nimport qualified Data.Tool as S\n\n"
+                    "hs_constructor x = S x\n"}};
+    static const EIPkgCall want[] = {{"kt_class", ".E.D.run"},
+                                     {"kt_constructor", ".E.D"},
+                                     {"kt_function", ".E.help"},
+                                     {"jl_outside", NULL},
+                                     {"jl_inside", ".polish"},
+                                     {"hs_constructor", NULL}};
+    enum { FILES = sizeof(files) / sizeof(files[0]), WANTS = sizeof(want) / sizeof(want[0]) };
+    bool seq = ei_pkgcall_case("import aliases", files, FILES, want, WANTS, 0);
+    bool par = ei_pkgcall_case("import aliases", files, FILES, want, WANTS, EI_PKGCALL_PAD);
+    ASSERT_TRUE(seq);
+    ASSERT_TRUE(par);
+    PASS();
+}
+
 TEST(ei_py_external_base_never_inherits_project_class) {
     /* Both legs run before asserting so a failure diagnoses both drivers. */
     int sequential_ok = ei_py_external_base_case(0);
@@ -5525,6 +5559,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_py_http_library_calls_its_own_client);
     RUN_TEST(ei_py_installed_http_client_is_no_project_class);
     RUN_TEST(ei_py_external_base_never_inherits_project_class);
+    RUN_TEST(ei_import_aliases_and_lists_lead_where_they_say);
     RUN_TEST(ei_cpp_header_include_targets_header_file);
 
     /* ── GREEN GUARDS — Scala package-aware resolution ── */

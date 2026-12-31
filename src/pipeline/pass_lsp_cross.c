@@ -1398,18 +1398,10 @@ static int pxc_scope_imports_from_rows(const cbm_pipeline_ctx_t *ctx, const cbm_
         if (imp->local_name && imp->local_name[0] && imp->module_path && imp->module_path[0]) {
             const char *local = imp->local_name;
             const char *path = imp->module_path;
-            /* A Kotlin import row keeps its source text: `import a.b.*` is
-             * the path "a.b.*" under "*", `import a.B as C` the path
-             * "a.B as C" under "B as C". The map reads the package or type
-             * and the bound name (a Java row has neither form). */
-            const char *as = strstr(path, " as ");
-            size_t len = as ? (size_t)(as - path) : strlen(path);
-            if (as) {
-                local = as + 4;
-                while (*local == ' ') {
-                    local++;
-                }
-            } else if (len > 2 && strcmp(path + len - 2, ".*") == 0) {
+            /* `import a.b.*` is the path "a.b.*" under "*" in a Kotlin row: the
+             * map reads the package. `import a.B as C` is a.B under C. */
+            size_t len = strlen(path);
+            if (len > 2 && strcmp(path + len - 2, ".*") == 0) {
                 len -= 2;
             }
             if (len < strlen(path)) {
@@ -2848,14 +2840,19 @@ static const char *pxc_jvm_import_declaration(const cbm_gbuf_t *gbuf, const CBMF
  * map, cbm_pxc_build_calls_import_map). Python: the target's own QN, no member
  * reattached, as the sequential route's CALLS map holds it. Kotlin: the QN of
  * the declaration, where the other map keeps the source path its cross
- * registry is keyed by. */
+ * registry is keyed by. lsp_map: the engine's map (cbm_pxc_build_import_map_ex). */
 static char *pxc_import_value_qn(const cbm_gbuf_t *gbuf, CBMLanguage lang,
                                  const CBMFileResult *result, const char *local_name,
-                                 const cbm_gbuf_node_t *target, bool calls_reach) {
+                                 const cbm_gbuf_node_t *target, bool calls_reach, bool lsp_map) {
     if (!target || !target->qualified_name)
         return NULL;
-    if (lang == CBM_LANG_KOTLIN && !calls_reach)
-        return pxc_kotlin_import_from_metadata(result, local_name);
+    if (lang == CBM_LANG_KOTLIN && !calls_reach) {
+        /* The search by name knows `E` of `import a.b.D as E` by the declaration
+         * alone: no node ends in E. */
+        const char *leaf = pxc_import_leaf(pxc_unique_import_path(result, local_name, NULL));
+        if (lsp_map || !leaf || strcmp(leaf, local_name) == 0)
+            return pxc_kotlin_import_from_metadata(result, local_name);
+    }
     const char *declaration = NULL;
     if (lang == CBM_LANG_JAVA || lang == CBM_LANG_KOTLIN)
         declaration = pxc_jvm_import_declaration(gbuf, result, local_name, target);
@@ -4375,8 +4372,9 @@ static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const cbm_python_pa
                 value_node = through;
             }
         }
-        char *value =
-            binds ? pxc_import_value_qn(gbuf, lang, result, local, value_node, calls_reach) : NULL;
+        char *value = binds ? pxc_import_value_qn(gbuf, lang, result, local, value_node,
+                                                  calls_reach, include_type_only)
+                            : NULL;
         if (!value) {
             free(local);
             continue;
@@ -4407,7 +4405,7 @@ static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const cbm_python_pa
         } else if (calls_reach) {
             const cbm_gbuf_node_t *node =
                 pxc_python_import_reach_node(gbuf, project_name, imp->local_name, path);
-            value = pxc_import_value_qn(gbuf, lang, result, imp->local_name, node, true);
+            value = pxc_import_value_qn(gbuf, lang, result, imp->local_name, node, true, false);
         } else {
             value = pxc_python_import_from_metadata(gbuf, packages, project_name, rel_path,
                                                     imp->local_name, path);

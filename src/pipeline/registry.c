@@ -4945,6 +4945,12 @@ static cbm_resolution_t registry_resolve_chain(const cbm_registry_t *r, const ch
      * exactly as it does without the definition (cbm_registry_add_typed_only). */
     cbm_resolution_t res =
         resolve_import_map(r, prefix, suffix, import_map_keys, import_map_vals, import_map_count);
+    /* Haskell: `S` of `import qualified Data.Tool as S` names the module, and
+     * only in `S.f`. A bare `S x` is the constructor S. */
+    if (file_lang == CBM_LANG_HASKELL && !suffix && res.qualified_name && res.qualified_name[0] &&
+        strcmp(simple_name(res.qualified_name), prefix) != 0) {
+        res = empty_result();
+    }
     /* An index file's definitions leave its stem out (lang_scope_len), so
      * their scope is the directory. A Python package (`__init__`) keeps its
      * one scope unfiltered, as before. */
