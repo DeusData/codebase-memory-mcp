@@ -757,6 +757,18 @@ static void cs_frontier_push_plain(CSLSPContext *ctx, const char *parent, const 
     }
 }
 
+/* Put the bases of `t` on the walk's stack, while it holds fewer than `cap`,
+ * in reverse: the first one written is asked first. A base class precedes the
+ * interfaces, and its members are the ones a call on the class reaches. */
+static void cs_frontier_push_bases(const CBMRegisteredType *t, const char **frontier, int *count,
+                                   int cap) {
+    int n = 0;
+    while (t->embedded_types && t->embedded_types[n] && *count + n < cap)
+        n++;
+    while (n > 0)
+        frontier[(*count)++] = t->embedded_types[--n];
+}
+
 /* A TEMPLATE extension receiver (IEnumerable<T>) matches when the receiver
  * type, or one of its bases, shares the template name. */
 static bool cs_template_receiver_matches(CSLSPContext *ctx, const char *receiver_qn,
@@ -841,14 +853,14 @@ const CBMRegisteredFunc *cs_lookup_method(CSLSPContext *ctx, const char *type_qn
     const char *frontier[CS_LSP_PARENT_WALK_MAX];
     int frontier_count = 0;
 
-    for (int k = -1; k < twin_count; k++) {
-        const CBMRegisteredType *decl = k < 0 ? t : twins[k];
-        for (int i = 0; decl->embedded_types && decl->embedded_types[i] &&
-                        frontier_count < CS_LSP_PARENT_WALK_MAX;
-             i++) {
-            frontier[frontier_count++] = decl->embedded_types[i];
-        }
-    }
+    /* The type's own bases last, so first asked, with their room kept. */
+    int own_bases = 0;
+    while (t->embedded_types && t->embedded_types[own_bases] && own_bases < CS_LSP_PARENT_WALK_MAX)
+        own_bases++;
+    for (int k = twin_count - 1; k >= 0; k--)
+        cs_frontier_push_bases(twins[k], frontier, &frontier_count,
+                               CS_LSP_PARENT_WALK_MAX - own_bases);
+    cs_frontier_push_bases(t, frontier, &frontier_count, CS_LSP_PARENT_WALK_MAX);
 
     /* Always try System.Object as the universal root. */
     while (frontier_count > 0 && visited_count < CS_LSP_PARENT_WALK_MAX) {
@@ -873,12 +885,7 @@ const CBMRegisteredFunc *cs_lookup_method(CSLSPContext *ctx, const char *type_qn
             cs_frontier_push_plain(ctx, parent, frontier, &frontier_count);
             continue;
         }
-        if (next->embedded_types) {
-            for (int i = 0; next->embedded_types[i] && frontier_count < CS_LSP_PARENT_WALK_MAX;
-                 i++) {
-                frontier[frontier_count++] = next->embedded_types[i];
-            }
-        }
+        cs_frontier_push_bases(next, frontier, &frontier_count, CS_LSP_PARENT_WALK_MAX);
     }
 
     /* Fall back to System.Object root members (ToString, Equals, GetHashCode). */
@@ -4419,6 +4426,100 @@ static void cs_register_type_fields(CBMArena *arena, CBMTypeRegistry *reg, const
     }
 }
 
+/* Whether a second type without a namespace has the simple name of `t`. */
+static bool cs_global_name_repeats(CSLSPContext *ctx, const CBMRegisteredType *t) {
+    CBMTypeShortIter it;
+    cbm_registry_types_by_short_name_chain(ctx->registry, t->short_name, &it);
+    int i;
+    while ((i = cbm_type_short_iter_next(&it)) >= 0) {
+        const CBMRegisteredType *c = &it.reg->types[i];
+        if (c != t && c->namespace_qn && !c->namespace_qn[0] && c->short_name &&
+            strcmp(c->short_name, t->short_name) == 0)
+            return true;
+    }
+    return false;
+}
+
+/* The project type a base written as `raw` on the type `type_qn` names, in the
+ * scope of the declaration: a member of a type around it, a type of its own
+ * file and namespace, then whatever its namespaces and usings reach. `ns` is
+ * the declared namespace, NULL when extraction could not tell: only its own
+ * file is asked then. NULL: no project type is known to be meant (a framework
+ * base, or a global name that several assemblies of the repository declare). */
+static const char *cs_resolve_base(CSLSPContext *ctx, const char *type_qn, const char *ns,
+                                   const char *raw) {
+    const char *name = cs_normalize_name(ctx->arena, raw);
+    size_t mlen = strlen(ctx->module_qn);
+    if (!name)
+        return NULL;
+    for (const char *dot = strrchr(type_qn, '.'); dot && (size_t)(dot - type_qn) > mlen;) {
+        const char *outer = cbm_arena_strndup(ctx->arena, type_qn, (size_t)(dot - type_qn));
+        const char *hit = cs_try_type_qn(ctx, cbm_arena_sprintf(ctx->arena, "%s.%s", outer, name));
+        if (hit)
+            return hit;
+        type_qn = outer;
+        dot = strrchr(type_qn, '.');
+    }
+    const char *local = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, name);
+    const CBMRegisteredType *t = cs_lookup_type_qn(ctx, local);
+    if (t && (ns && t->namespace_qn ? strcmp(ns, t->namespace_qn) == 0 : ns == t->namespace_qn))
+        return local;
+    const char *hit = ns ? cs_resolve_by_declared_namespace(ctx, name) : NULL;
+    t = hit ? cs_lookup_type_qn(ctx, hit) : NULL;
+    return t && t->namespace_qn && !t->namespace_qn[0] && cs_global_name_repeats(ctx, t) ? NULL
+                                                                                         : hit;
+}
+
+/* Replace each base of the types registered from `defs` (reg's types from
+ * `first` on, in the same order) by the QN of the project type it names. A def
+ * carries its bases as written, and a type of another file is registered under
+ * a path-derived QN, so the base walk found none of them (#2876). A base that
+ * names no project type stays as written. Runs on a finalized registry. */
+static void cs_resolve_registered_bases(CBMArena *arena, CBMTypeRegistry *reg, int first,
+                                        const CBMLSPDef *defs, int def_count) {
+    CBMArena scratch;
+    cbm_arena_init_lazy(&scratch, CS_SCRATCH_ARENA_BLOCK);
+    CSLSPContext ctx = {0};
+    const char *usings = NULL;
+    for (int i = 0, t = first; i < def_count && t < reg->type_count; i++) {
+        const CBMLSPDef *d = &defs[i];
+        if (reg->types[t].qualified_name != d->qualified_name)
+            continue;
+        CBMRegisteredType *slot = &reg->types[t++];
+        if (!slot->embedded_types || !d->def_module_qn)
+            continue;
+        if (ctx.module_qn != d->def_module_qn || usings != d->usings) {
+            cbm_arena_destroy(&scratch);
+            cbm_arena_init_lazy(&scratch, CS_SCRATCH_ARENA_BLOCK);
+            ctx = (CSLSPContext){.arena = &scratch, .registry = reg, .module_qn = d->def_module_qn};
+            usings = d->usings;
+            int n = 0;
+            char **targets = usings ? cbm_str_split(&scratch, usings, '|', &n) : NULL;
+            for (int u = 0; targets && u < n; u++) {
+                cs_lsp_add_using(&ctx, CBM_CS_USING_NAMESPACE, "",
+                                 cs_normalize_name(&scratch, targets[u]), false);
+            }
+        }
+        /* A nested type is in the namespace of the outermost type around it. */
+        size_t mlen = strlen(d->def_module_qn);
+        const char *ns = slot->namespace_qn;
+        if (!ns && strlen(d->qualified_name) > mlen) {
+            size_t top = mlen + 1 + strcspn(d->qualified_name + mlen + 1, ".");
+            const CBMRegisteredType *outer =
+                cs_lookup_type_qn(&ctx, cbm_arena_strndup(&scratch, d->qualified_name, top));
+            ns = outer ? outer->namespace_qn : NULL;
+        }
+        ctx.namespace_count = 0;
+        cs_namespace_push(&ctx, ns);
+        for (int b = 0; slot->embedded_types[b]; b++) {
+            const char *qn = cs_resolve_base(&ctx, d->qualified_name, ns, slot->embedded_types[b]);
+            if (qn && strcmp(qn, d->qualified_name) != 0)
+                slot->embedded_types[b] = cbm_arena_strdup(arena, qn);
+        }
+    }
+    cbm_arena_destroy(&scratch);
+}
+
 CBMTypeRegistry *cbm_cs_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, int def_count) {
     if (!arena)
         return NULL;
@@ -4458,12 +4559,15 @@ CBMTypeRegistry *cbm_cs_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, i
         if (defs[i].lang == CBM_LANG_CSHARP && !cs_def_is_type(&defs[i]))
             cs[total++] = defs[i];
     }
+    int first_type = reg->type_count;
     cs_register_lsp_defs(arena, reg, cs, type_count);
     cbm_registry_finalize(reg);
     cs_register_type_fields(arena, reg, cs, type_count);
     if (total > type_count) { /* cs is NULL for an empty corpus: no offset */
         cs_register_lsp_defs(arena, reg, cs + type_count, total - type_count);
     }
+    /* Before the last finalize: it indexes the types by their bases. */
+    cs_resolve_registered_bases(arena, reg, first_type, cs, type_count);
     cbm_registry_finalize(reg);
     reg->read_only = true; /* seal: shared Tier-2 registry is read-only during resolve */
     return reg;
@@ -4516,6 +4620,7 @@ void cbm_run_cs_lsp_cross(CBMArena *arena, const char *source, int source_len,
     CBMTypeRegistry reg;
     cbm_registry_init(&reg, arena);
     cs_register_seed(&reg, arena);
+    int first_type = reg.type_count;
     cs_register_lsp_defs(arena, &reg, defs, def_count);
 
     /* Parse if needed. */
@@ -4543,6 +4648,8 @@ void cbm_run_cs_lsp_cross(CBMArena *arena, const char *source, int source_len,
 
     CSLSPContext ctx;
     cs_lsp_init(&ctx, arena, source, source_len, &reg, module_qn, out);
+
+    cs_resolve_registered_bases(arena, &reg, first_type, defs, def_count);
 
     /* Pre-populate using directives from the supplied list. */
     for (int i = 0; i < using_count; i++) {

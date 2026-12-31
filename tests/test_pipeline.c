@@ -44241,6 +44241,70 @@ TEST(pipeline_csharp_calls_inside_nested_type_issue2876) {
     PASS();
 }
 
+static const char *const cs_base_files[] = {"Base.cs", "Child.cs", "Decoy.cs", "Use.cs"};
+static const char *const cs_base_contents[] = {
+    "namespace N.One\n{\n    public class Base\n    {\n        public void Up() { }\n    }\n}\n",
+    "using N.One;\nnamespace N.Two\n{\n    public class Child : Base { }\n}\n",
+    "namespace N.Far\n{\n    public class Base\n    {\n        public void Up() { }\n    }\n}\n",
+    "namespace N.Two\n{\n    public class Use\n    {\n"
+    "        public void R(Child c) { c.Up(); }\n    }\n}\n"};
+
+static void cs_probe_cross_file_base(cbm_store_t *s, const char *proj, bool *out) {
+    out[0] = cs_arity_edge(s, proj, "Use.Use.R", "Base.Base.Up", "CALLS");
+    out[1] = cs_arity_edge(s, proj, "Use.Use.R", "Decoy.Base.Up", "CALLS");
+}
+
+/* #2876: `c.Up()` on a typed receiver whose class inherits Up from a base in
+ * another file, named through a using of the class's own file. */
+TEST(pipeline_csharp_member_of_cross_file_base_issue2876) {
+    bool seq[2] = {false, false};
+    bool par[2] = {false, false};
+    ASSERT_EQ(cs_index_on_route(cs_base_files, cs_base_contents, 4, false, cs_probe_cross_file_base,
+                                seq),
+              0);
+    ASSERT_EQ(
+        cs_index_on_route(cs_base_files, cs_base_contents, 4, true, cs_probe_cross_file_base, par),
+        0);
+    ASSERT_TRUE(seq[0]);
+    ASSERT_FALSE(seq[1]);
+    ASSERT_TRUE(par[0]);
+    ASSERT_FALSE(par[1]);
+    PASS();
+}
+
+/* An edit of the caller re-extracts only Use.cs: Child's base and the usings of
+ * its file come from the surface cache (codec 21), and the call must bind as in
+ * a full index. */
+TEST(pipeline_csharp_member_of_cross_file_base_incremental_issue2876) {
+    char tmp[CBM_SZ_512] = "/tmp/cbm_cs_base_inc_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    for (int i = 0; i < 4; i++) {
+        write_temp_file(tmp, cs_base_files[i], cs_base_contents[i]);
+    }
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, 0, "cs_base_inc.db", &p);
+    ASSERT_NOT_NULL(s);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    write_temp_file(tmp, "Use.cs",
+                    "namespace N.Two\n{\n    public class Use\n    {\n"
+                    "        public void R(Child c) { int edited = 1; c.Up(); }\n    }\n}\n");
+    cbm_pipeline_incremental_test_reset_faults();
+    s = rust_fixture_run(tmp, 0, "cs_base_inc.db", &p);
+    ASSERT_NOT_NULL(s);
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+    bool got[2] = {false, false};
+    cs_probe_cross_file_base(s, cbm_pipeline_project_name(p), got);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_TRUE(got[0]);
+    ASSERT_FALSE(got[1]);
+    PASS();
+}
+
 /* C# local functions do not have graph nodes yet. Their calls must stay
  * attributed to the enclosing method, whose definition span contains the call
  * site, instead of falling back to the file node (#2964). */
@@ -54140,7 +54204,7 @@ TEST(pipeline_python_namespace_change_admission) {
     }
     int body = -9, signature = -9, alias = -9, order = -9;
     int empty = -9, literal = -9, unknown = -9, deletion = -9, transition = -9;
-    const char *non_python = "{\"v\":20,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
+    const char *non_python = "{\"v\":21,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
     if (complete) {
         body = cbm_lsp_surface_python_change(json[0], json[1]);
         signature = cbm_lsp_surface_python_change(json[0], json[2]);
@@ -54267,32 +54331,32 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
      * changed which statements extraction proves harmless, version 3 marks the
      * imports that keep their name; neither changed the wire shape). Even an
      * empty LSP array must validate its namespace envelope, a row of the codec
-     * before (19) is none whatever its facts say,
+     * before (20) is none whatever its facts say,
      * and a payload of an older facts version is no authority: its facts
      * were extracted under other rules, so the incremental run that reads
      * it re-extracts in full. */
     const char *bad[] = {
         "{\"v\":1,\"lsp\":[]}",
-        "{\"v\":19,\"lang\":1,\"lsp\":[],\"py\":{\"v\":3,\"lang\":1,"
-        "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":20,\"lang\":1,\"lsp\":[]}",
-        "{\"v\":20,\"lang\":1,\"lsp\":[],\"py\":null}",
-        "{\"v\":20,\"lang\":1.0,\"lsp\":[],\"py\":null}",
-        "{\"v\":20,\"v\":20,\"lang\":0,\"lsp\":[],\"py\":null}",
         "{\"v\":20,\"lang\":1,\"lsp\":[],\"py\":{\"v\":3,\"lang\":1,"
+        "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
+        "{\"v\":21,\"lang\":1,\"lsp\":[]}",
+        "{\"v\":21,\"lang\":1,\"lsp\":[],\"py\":null}",
+        "{\"v\":21,\"lang\":1.0,\"lsp\":[],\"py\":null}",
+        "{\"v\":21,\"v\":21,\"lang\":0,\"lsp\":[],\"py\":null}",
+        "{\"v\":21,\"lang\":1,\"lsp\":[],\"py\":{\"v\":3,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":3,\"failure\":2,\"events\":[]}}",
-        "{\"v\":20,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":21,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":20,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
+        "{\"v\":21,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":20,\"lang\":1,\"lsp\":[],\"py\":{\"v\":3,\"lang\":1,"
+        "{\"v\":21,\"lang\":1,\"lsp\":[],\"py\":{\"v\":3,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\\u0000suffix\",\"status\":2,"
         "\"failure\":0,\"events\":[]}}",
-        "{\"v\":20,\"lang\":1,\"lsp\":[],\"py\":{\"v\":3,\"lang\":1,"
+        "{\"v\":21,\"lang\":1,\"lsp\":[],\"py\":{\"v\":3,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":999,\"d\":0,\"s\":0,\"r\":0,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
-        "{\"v\":20,\"lang\":1,\"lsp\":[],\"py\":{\"v\":3,\"lang\":1,"
+        "{\"v\":21,\"lang\":1,\"lsp\":[],\"py\":{\"v\":3,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":8,\"d\":0,\"s\":1,\"r\":0,\"f\":0,\"l\":4294967296,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
@@ -54312,7 +54376,7 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
         cbm_arena_destroy(&arena);
     }
     const char *unknown =
-        "{\"v\":20,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":3,\"lang\":1,"
+        "{\"v\":21,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":3,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":7,\"d\":0,\"s\":0,\"r\":7,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}";
@@ -54340,7 +54404,7 @@ TEST(pipeline_lsp_surface_large_object_array_decode) {
     const size_t capacity = (size_t)count * 192 + 64;
     char *json = malloc(capacity);
     ASSERT_NOT_NULL(json);
-    size_t used = (size_t)snprintf(json, capacity, "{\"v\":20,\"lang\":0,\"py\":null,\"lsp\":[");
+    size_t used = (size_t)snprintf(json, capacity, "{\"v\":21,\"lang\":0,\"py\":null,\"lsp\":[");
     for (int i = 0; i < count; i++) {
         int n = snprintf(json + used, capacity - used,
                          "%s{\"qn\":\"pkg.f%d\",\"sn\":\"f%d\",\"lb\":\"Function\","
@@ -54433,7 +54497,7 @@ TEST(pipeline_lsp_surface_persisted_and_body_edit_invariant) {
             /* The row is the versioned codec envelope (codec version 10) with
              * the def present. */
             snprintf(json_probe, sizeof(json_probe), "%.20s", row_a->defs_json);
-            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":20") != NULL);
+            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":21") != NULL);
             ASSERT_TRUE(strstr(row_a->defs_json, "surface_probe") != NULL);
         } else if (round == 1) {
             ASSERT_STR_EQ(row_a->surface_sha, sha_baseline);
@@ -61613,6 +61677,8 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_generic_arity_per_path_segment);
     RUN_TEST(pipeline_csharp_calls_through_generic_base_bind);
     RUN_TEST(pipeline_csharp_calls_inside_nested_type_issue2876);
+    RUN_TEST(pipeline_csharp_member_of_cross_file_base_issue2876);
+    RUN_TEST(pipeline_csharp_member_of_cross_file_base_incremental_issue2876);
     RUN_TEST(pipeline_base_with_constructor_inherits_sequential_issue2874);
     RUN_TEST(pipeline_base_with_constructor_inherits_parallel_issue2874);
     RUN_TEST(pipeline_rust_past_cap_import_root_sequential_issue2924);

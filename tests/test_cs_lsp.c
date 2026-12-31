@@ -1690,6 +1690,121 @@ TEST(cslsp_nested_type_keeps_its_outer_type_issue2876) {
     PASS();
 }
 
+/* #2876: a def carries the bases of a C# type as written, and a type of another
+ * file is registered under a path-derived QN: a call through a typed receiver to
+ * a member of such a base bound to nothing. The registrar binds each base in the
+ * scope of its declaration (usings, namespaces, types around it, arity), not of
+ * the calling file, whose own usings name none of them here. */
+#define CS_TYPE(qn, name, module, ns, bases, uses) \
+    {.qualified_name = qn,                         \
+     .short_name = name,                           \
+     .label = "Class",                             \
+     .def_module_qn = module,                      \
+     .namespace_name = ns,                         \
+     .embedded_types = bases,                      \
+     .usings = uses,                               \
+     .lang = CBM_LANG_CSHARP}
+#define CS_METHOD(owner, name, module) \
+    {.qualified_name = owner "." name, \
+     .short_name = name,               \
+     .label = "Method",                \
+     .receiver_type = owner,           \
+     .def_module_qn = module,          \
+     .lang = CBM_LANG_CSHARP}
+
+TEST(cslsp_cross_file_bases_bind_in_their_own_scope_issue2876) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMLSPDef defs[] = {
+        /* A Base of a namespace that Child's file does not use comes first. */
+        CS_TYPE("p.Far.Base", "Base", "p.Far", "N.Far", NULL, NULL),
+        CS_METHOD("p.Far.Base", "Up", "p.Far"),
+        CS_TYPE("p.Base.Root", "Root", "p.Base", "N.One", NULL, NULL),
+        CS_METHOD("p.Base.Root", "Deep", "p.Base"),
+        CS_TYPE("p.Base.Base", "Base", "p.Base", "N.One", "Root", NULL),
+        CS_METHOD("p.Base.Base", "Up", "p.Base"),
+        CS_TYPE("p.Base.Box`1", "Box", "p.Base", "N.One", NULL, NULL),
+        CS_METHOD("p.Base.Box`1", "Open", "p.Base"),
+        CS_TYPE("p.IUp.IUp", "IUp", "p.IUp", "N.Two", NULL, NULL),
+        CS_METHOD("p.IUp.IUp", "Up", "p.IUp"),
+        CS_TYPE("p.Child.Child", "Child", "p.Child", "N.Two", "Base", "System|N.One"),
+        CS_TYPE("p.Child.Full", "Full", "p.Child", "N.Two", "One.Base", "System|N.One"),
+        CS_TYPE("p.Child.Both", "Both", "p.Child", "N.Two", "Base|IUp", "System|N.One"),
+        CS_TYPE("p.Child.Kid", "Kid", "p.Child", "N.Two", "Box`1", "System|N.One"),
+        CS_TYPE("p.Child.Plain", "Plain", "p.Child", "N.Two", "Box", "System|N.One"),
+        /* Core of Outer, not the top-level Core of the same namespace. */
+        CS_TYPE("p.Core.Core", "Core", "p.Core", "N.Two", NULL, NULL),
+        CS_METHOD("p.Core.Core", "Spin", "p.Core"),
+        CS_TYPE("p.Out.Outer", "Outer", "p.Out", "N.Two", NULL, NULL),
+        CS_TYPE("p.Out.Outer.Core", "Core", "p.Out", NULL, NULL, NULL),
+        CS_METHOD("p.Out.Outer.Core", "Spin", "p.Out"),
+        CS_TYPE("p.Out.Outer.Rim", "Rim", "p.Out", NULL, "Core", NULL),
+        /* Global names are one type per assembly: two of them name none. */
+        CS_TYPE("p.A.Helper", "Helper", "p.A", "", NULL, NULL),
+        CS_METHOD("p.A.Helper", "Ping", "p.A"),
+        CS_TYPE("p.B.Helper", "Helper", "p.B", "", NULL, NULL),
+        CS_METHOD("p.B.Helper", "Ping", "p.B"),
+        CS_TYPE("p.C.Pinger", "Pinger", "p.C", "N.Two", "Helper", NULL),
+        CS_TYPE("p.Lone.Lone", "Lone", "p.Lone", "", NULL, NULL),
+        CS_METHOD("p.Lone.Lone", "Hum", "p.Lone"),
+        CS_TYPE("p.C.Hummer", "Hummer", "p.C", "N.Two", "Lone", NULL),
+    };
+    int def_count = (int)(sizeof(defs) / sizeof(defs[0]));
+    const char *src = "namespace N.Two {\n"
+                      "public class Use {\n"
+                      "    void InChild(Child c) { c.Up(); }\n"
+                      "    void InRoot(Child c) { c.Deep(); }\n"
+                      "    void InFull(Full c) { c.Up(); }\n"
+                      "    void InBoth(Both c) { c.Up(); }\n"
+                      "    void InKid(Kid c) { c.Open(); }\n"
+                      "    void InPlain(Plain c) { c.Open(); }\n"
+                      "    void InRim(Outer.Rim c) { c.Spin(); }\n"
+                      "    void InPinger(Pinger c) { c.Ping(); }\n"
+                      "    void InHummer(Hummer c) { c.Hum(); }\n"
+                      "}\n"
+                      "}\n";
+    static const struct {
+        const char *caller;
+        const char *callee;
+        bool bound;
+    } want[] = {
+        {"p.Use.Use.InChild", "p.Base.Base.Up", true},
+        {"p.Use.Use.InChild", "p.Far.Base.Up", false},
+        {"p.Use.Use.InRoot", "p.Base.Root.Deep", true},
+        {"p.Use.Use.InFull", "p.Base.Base.Up", true},
+        {"p.Use.Use.InBoth", "p.Base.Base.Up", true},
+        {"p.Use.Use.InBoth", "p.IUp.IUp.Up", false},
+        {"p.Use.Use.InKid", "p.Base.Box`1.Open", true},
+        {"p.Use.Use.InPlain", "p.Base.Box`1.Open", false},
+        {"p.Use.Use.InRim", "p.Out.Outer.Core.Spin", true},
+        {"p.Use.Use.InRim", "p.Core.Core.Spin", false},
+        {"p.Use.Use.InPinger", "p.A.Helper.Ping", false},
+        {"p.Use.Use.InPinger", "p.B.Helper.Ping", false},
+        {"p.Use.Use.InHummer", "p.Lone.Lone.Hum", true},
+    };
+    CBMTypeRegistry *reg = cbm_cs_build_cross_registry(&arena, defs, def_count);
+    ASSERT_NOT_NULL(reg);
+    /* The shared registry, then the one built for a single file. */
+    CBMResolvedCallArray out[2] = {{0}, {0}};
+    cbm_run_cs_lsp_cross_with_registry(&arena, src, (int)strlen(src), "p.Use", reg, NULL, 0, NULL,
+                                       &out[0]);
+    cbm_run_cs_lsp_cross(&arena, src, (int)strlen(src), "p.Use", defs, def_count, NULL, 0, NULL,
+                         &out[1]);
+    int wrong = 0;
+    for (int r = 0; r < 2; r++) {
+        for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+            if (has_resolved_row(&out[r], want[i].caller, want[i].callee) != want[i].bound) {
+                printf("  registry %d: %s -> %s expected %d\n", r, want[i].caller, want[i].callee,
+                       want[i].bound);
+                wrong++;
+            }
+        }
+    }
+    cbm_arena_destroy(&arena);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* The using-directive walk kept its pending nodes in a fixed 256-entry stack
  * and skipped every child it had no room for. A file of 300 namespace blocks
  * left the last block, and the `using static` inside it, unwalked, so the
@@ -1881,6 +1996,7 @@ SUITE(cs_lsp) {
     RUN_TEST(cslsp_cyclic_alias_qualifier_terminates);
     RUN_TEST(cslsp_global_namespace_types_are_not_partial_twins);
     RUN_TEST(cslsp_nested_type_keeps_its_outer_type_issue2876);
+    RUN_TEST(cslsp_cross_file_bases_bind_in_their_own_scope_issue2876);
     RUN_TEST(cslsp_decl_namespace_global_needs_clean_parse);
     RUN_TEST(cslsp_using_after_many_namespace_blocks);
     RUN_TEST(cslsp_wide_class_keeps_late_field_issue2388);

@@ -158,6 +158,10 @@ typedef struct {
      * declares it and no other module defines this method name on that class.
      * Decided once project-wide by cbm_c_resolve_out_of_line_methods(). */
     const char *cpp_decl_owner_qn;
+    /* C# only: the namespaces the declaring file's using directives name,
+     * '|'-joined, on a type with bases: embedded_types holds them as written,
+     * and the registrar binds them in that scope (#2876). */
+    const char *usings;
 } CBMLSPDef;
 
 // Parse source, build registry from defs + stdlib, run LSP.

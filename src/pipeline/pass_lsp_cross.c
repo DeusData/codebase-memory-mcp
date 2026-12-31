@@ -1687,6 +1687,26 @@ static bool pxc_meets_parse_gap(const CBMFileResult *fr, uint32_t start, uint32_
     return false;
 }
 
+/* The targets of a C# file's using directives, '|'-joined; NULL when none. An
+ * alias or a static import stands among them and names no namespace. */
+static const char *pxc_cs_usings(CBMArena *arena, const CBMImportArray *imports) {
+    const char **paths = imports->count > 0
+                             ? (const char **)cbm_arena_alloc(arena, (size_t)(imports->count + 1) *
+                                                                         sizeof(const char *))
+                             : NULL;
+    int n = 0;
+    for (int i = 0; paths && i < imports->count; i++) {
+        const char *path = imports->items[i].module_path;
+        if (path && path[0]) {
+            paths[n++] = path;
+        }
+    }
+    if (paths) {
+        paths[n] = NULL;
+    }
+    return pxc_join_pipe(arena, paths);
+}
+
 /* Convert one CBMDefinition into a CBMLSPDef. Returns 0 on success, -1
  * to skip (unsupported label or missing required field). dst gets borrowed
  * pointers into src and into `arena` for synthesised composites. */
@@ -2660,10 +2680,13 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
         /* Rust: one answer per distinct path of the file's signatures. */
         CBMHashTable *rust_paths =
             files[fi].language == CBM_LANG_RUST ? cbm_ht_create(CBM_SZ_16) : NULL;
+        const char *cs_usings =
+            files[fi].language == CBM_LANG_CSHARP ? pxc_cs_usings(arena, &fr->imports) : NULL;
         for (int di = 0; di < fr->defs.count; di++) {
             const CBMDefinition *src = &fr->defs.items[di];
             if (pxc_build_lsp_def(arena, src, def_modules[fi], namespace_name, files[fi].language,
                                   &defs[idx], bs.reg ? &bs : NULL) == 0) {
+                defs[idx].usings = defs[idx].embedded_types ? cs_usings : NULL;
                 if (files[fi].language == CBM_LANG_RUST) {
                     pxc_rust_resolve_signature(arena, &defs[idx], &bs, def_modules[fi], rust_paths);
                 }
