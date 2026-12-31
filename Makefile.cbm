@@ -1554,7 +1554,12 @@ REPLAY_DROP = $(addprefix $(BUILD_DIR)/p/,$(addsuffix .o,$(REPLAY_UNITS) src/ver
 REPLAY_OBJS = $(addprefix $(BUILD_DIR)/replay/,$(addsuffix .o,$(REPLAY_UNITS)))
 REPLAY_BIN_OBJS = $(filter-out $(REPLAY_DROP),$(PROD_BIN_OBJS)) $(REPLAY_OBJS)
 
-.PHONY: cbm-replay test-verify-replay
+.PHONY: cbm-replay test-verify-replay test-verify-fuzz
+# Compare decisive verdicts with real compilers and interpreters. Needs a C
+# compiler, Go, Rust, Node and Python. The seeds are pinned.
+test-verify-fuzz: cbm
+	python3 -B tests/test_verify_fuzz.py $(BUILD_DIR)/codebase-memory-mcp
+
 test-verify-replay: cbm cbm-replay
 	python3 tests/test_verify_replay.py $(BUILD_DIR)/codebase-memory-mcp $(BUILD_DIR)/codebase-memory-mcp-replay
 	python3 -B tests/test_verify_matrix.py $(BUILD_DIR)/codebase-memory-mcp $(BUILD_DIR)/codebase-memory-mcp-replay

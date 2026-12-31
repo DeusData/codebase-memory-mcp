@@ -6,6 +6,7 @@ case "${1:-}" in
     --help|-h)
         echo "Usage: scripts/ci/test-verification.sh"
         echo "Builds both native binaries and runs the offline verification fixtures."
+        echo "Then compares verdicts with the C, Go, Rust, Node and Python toolchains."
         exit 0 ;;
 esac
 if (( $# )); then
@@ -14,4 +15,4 @@ if (( $# )); then
 fi
 cd "$(dirname "$0")/../.."
 source scripts/env.sh
-exec "$MAKE" -j"$NPROC" -f Makefile.cbm TEST_SEAMS=1 test-verify-replay
+exec "$MAKE" -j"$NPROC" -f Makefile.cbm TEST_SEAMS=1 test-verify-replay test-verify-fuzz

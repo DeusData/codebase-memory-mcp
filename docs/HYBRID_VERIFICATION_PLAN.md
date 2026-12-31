@@ -40,6 +40,10 @@ The optional standard-call test (`tests/test_verify_stdlib.py`) exercises all 27
 
 The typed scalar test (`tests/test_verify_typed.py`) exercises six Boolean declarations across C, Python, Rust, TypeScript and both Go input types, plus a numeric maximum over Go int. The matrix checks 342 claims against expected values and witness types, in reverse order under Core, and through independent replay with edited certificates. Four further claims cover negated and short-circuit returns on separate branches. The indexed controls exercise all seven declarations, reject changed files and check both directions of Go type drift. The signed i32 restriction applies on every host.
 
+### Differential fuzzing
+
+Run `make -f Makefile.cbm TEST_SEAMS=1 test-verify-fuzz` with a C compiler, Go, Rust, Node and Python installed. Two pinned seeds generate 10,000 functions, about half of them with token mutations. The test executes every proof on boundary inputs and every counterexample on its witness. It fails on any disagreement, on accepted source that the toolchain rejects, and when a language has no decisive result. Each comparison is repeated with the opposite guarantee, which the oracle must reject. Use `--seed` and `--count` to explore further. Sampled execution can find a wrong verdict. It cannot prove that none exists.
+
 ### Indexed language and CBM checks
 
 The replay target runs `tests/test_verify_indexed.py` against two temporary projects. It discovers all five `clamp` functions with `search_graph`, then gets each generation-pinned request from `get_code_snippet`. The two claims are `result <= hi` and `result >= lo` under `lo <= hi`. The second explicitly depends on the first to test eligibility. The C fixture uses a conditional expression, Python a conditional return, Go a grouped parameter list, Rust an expression-valued branch and TypeScript early returns.
