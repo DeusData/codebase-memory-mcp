@@ -3143,7 +3143,7 @@ static void c_u64_set_free(uint64_t **table, int *cap, int *count) {
 static void c_neg_memo_free(CLSPContext *ctx) {
     c_u64_set_free(&ctx->neg_memo, &ctx->neg_memo_cap, &ctx->neg_memo_count);
     c_u64_set_free(&ctx->field_ref_seen, &ctx->field_ref_seen_cap, &ctx->field_ref_seen_count);
-    free(ctx->member_owners);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, ctx->member_owners);
     ctx->member_owners = NULL;
     ctx->member_owner_cap = 0;
     ctx->member_owner_count = 0;
@@ -4686,7 +4686,8 @@ enum { C_MEMBER_OWNERS_MIN = 256, C_MEMBER_BASES_DEEP = 64 };
 static struct CMemberOwner *c_member_owner_slot(CLSPContext *ctx, uint64_t key) {
     if ((ctx->member_owner_count + 1) * 2 > ctx->member_owner_cap) {
         int cap = ctx->member_owner_cap > 0 ? ctx->member_owner_cap * 2 : C_MEMBER_OWNERS_MIN;
-        struct CMemberOwner *grown = calloc((size_t)cap, sizeof(*grown));
+        struct CMemberOwner *grown =
+            cbm_calloc(CBM_MEM_CLASS_EXTRACT, (size_t)cap * sizeof(*grown));
         if (!grown && ctx->member_owner_count + 1 >= ctx->member_owner_cap) {
             return NULL;
         }
@@ -4700,7 +4701,7 @@ static struct CMemberOwner *c_member_owner_slot(CLSPContext *ctx, uint64_t key) 
             }
         }
         if (grown) {
-            free(ctx->member_owners);
+            cbm_free(CBM_MEM_CLASS_EXTRACT, ctx->member_owners);
             ctx->member_owners = grown;
             ctx->member_owner_cap = cap;
         }
