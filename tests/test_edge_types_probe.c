@@ -605,6 +605,30 @@ TEST(calls_jsx_namespace_member_parallel_issue3434) {
     PASS();
 }
 
+/* A bare element names what it uses. Where that is an object, as wrappers give one, no
+ * call can be drawn, and the use stays. */
+TEST(usage_jsx_bare_element_without_a_call) {
+    static const EtFile files[] = {
+        {"app.tsx", "import { wrap } from 'lib';\nexport const App = wrap(() => <b />);\n"},
+        {"main.tsx", "import { App } from './app';\nimport { render } from 'preact';\n"
+                     "render(<App />, document.body);\n"},
+        {"Keep.ts", "export const Keep = { name: 'keep' };\n"},
+        {"Uses.tsx", "import { Keep } from './Keep';\n"
+                     "export function Uses() { return <Keep><i /></Keep>; }\n"},
+    };
+    static const EtLink uses[] = {
+        {"main.tsx", "main.tsx", "app.tsx", "App"},
+        {"Uses.tsx", "Uses", "Keep.ts", "Keep"},
+    };
+    EtProj lp;
+    cbm_store_t *store = et_index_files(&lp, files, 4);
+    int ok = et_links_exact(store, lp.project, "USAGE", NULL, uses, 2) &&
+             et_links_exact(store, lp.project, "CALLS", NULL, NULL, 0);
+    et_cleanup(&lp, store);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 /* ══════════════════════════════════════════════════════════════════
  *  HANDLES — route→handler across web frameworks
  *
@@ -3351,6 +3375,7 @@ SUITE(edge_types_probe) {
     RUN_TEST(calls_jsx_from_nested_index_tsx_parallel_issue3407);
     RUN_TEST(calls_jsx_namespace_member_sequential_issue3434);
     RUN_TEST(calls_jsx_namespace_member_parallel_issue3434);
+    RUN_TEST(usage_jsx_bare_element_without_a_call);
     RUN_TEST(graphql_route_keyed_by_operation_name_issue598);
     RUN_TEST(graphql_operation_identity_parser_issue598);
     RUN_TEST(handles_flask_python);

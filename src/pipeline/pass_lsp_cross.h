@@ -222,16 +222,15 @@ typedef struct CBMTsBarrels CBMTsBarrels;
 CBMTsBarrels *cbm_pxc_ts_barrels_new(void);
 void cbm_pxc_ts_barrels_free(CBMTsBarrels *barrels);
 /* Record the member a JS/TS named or default import binds from `target`, the node its
- * IMPORTS edge reaches. Namespace and re-export records, and other
+ * IMPORTS edge reaches. A namespace import is noted for the file's calls
+ * (cbm_pxc_ts_barrels_request_namespace_calls). Re-export records, and other
  * languages, are ignored. NULL barrels is a no-op. */
 void cbm_pxc_ts_barrels_request(CBMTsBarrels *barrels, const char *rel_path, const CBMImport *imp,
                                 const cbm_gbuf_node_t *target);
-/* Record barrel requests for `<Ns>.<Member>` calls made through a JS/TS
- * namespace import (`import * as Ns from './folder'`). Ignored for non-JS/TS
- * files or non-namespace imports. NULL barrels/result is a no-op. */
-void cbm_pxc_ts_barrels_request_namespace_calls(CBMTsBarrels *barrels, const char *rel_path,
-                                                const CBMFileResult *result, const CBMImport *imp,
-                                                const cbm_gbuf_node_t *target);
+/* Record barrel requests for the `<Ns>.<Member>` calls of a file, whose imports have all
+ * been given to cbm_pxc_ts_barrels_request: those through a JS/TS namespace import
+ * (`import * as Ns from './folder'`). NULL barrels/result is a no-op. */
+void cbm_pxc_ts_barrels_request_namespace_calls(CBMTsBarrels *barrels, const CBMFileResult *result);
 /* Keep the import and export lines of a JS/TS file's scope
  * (CBMFileResult.doc_scope) until the requests are answered. */
 void cbm_pxc_ts_barrels_scope(CBMTsBarrels *barrels, const char *rel_path, const char *scope);

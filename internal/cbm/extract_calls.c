@@ -5396,10 +5396,11 @@ static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
 static TSNode terminal_callee_leaf(const CBMExtractCtx *ctx, TSNode expr);
 
 // Extract JSX component refs (uppercase tags and member-expression tags like
-// `<Ns.Part />` or `<low.Panel />`) as CALLS edges and return an invocation
-// descriptor so the terminal tag leaf is not also emitted as a stray USAGE.
-// Closing tags (`</Ns.Part>`) emit no second CALLS edge, but still consume
-// their tag leaf so the closing identifier does not fall back to USAGE.
+// `<Ns.Part />` or `<low.Panel />`) as CALLS edges. For a member tag, return an
+// invocation descriptor so its terminal leaf is not also emitted as a stray USAGE:
+// `Part` alone names anything. Closing tags (`</Ns.Part>`) emit no second CALLS edge,
+// but still consume their leaf. A bare `<App />` names what it uses: where that is an
+// object (`const App = memo(...)`), no call can be drawn, and the use is what is left.
 static CBMInvocationDescriptor extract_jsx_component_ref(CBMExtractCtx *ctx, TSNode node,
                                                          const char *kind,
                                                          const char *enclosing_func_qn) {
@@ -5431,6 +5432,9 @@ static CBMInvocationDescriptor extract_jsx_component_ref(CBMExtractCtx *ctx, TSN
              * through to the textual call resolver. */
             call.requires_lsp_resolution = true;
             cbm_calls_push(&ctx->result->calls, ctx->arena, call);
+        }
+        if (!is_member) {
+            return invocation;
         }
         invocation.kind = CBM_INVOCATION_PRIMARY;
         invocation.site = node;
