@@ -1120,6 +1120,16 @@ static const CBMRegisteredFunc *cs_lookup_enclosing_method(CSLSPContext *ctx, co
     return NULL;
 }
 
+/* The same for the call `name(...)`: a method that can take its arguments. */
+static const CBMRegisteredFunc *cs_lookup_bare_call(CSLSPContext *ctx, TSNode call,
+                                                    const char *name, bool *own) {
+    int outer_args = ctx->call_args;
+    ctx->call_args = cs_count_args(ts_node_child_by_field_name(call, "arguments", 9)) + 1;
+    const CBMRegisteredFunc *f = cs_lookup_enclosing_method(ctx, name, own);
+    ctx->call_args = outer_args;
+    return f;
+}
+
 /* A static import is precise only when every matching directive reaches the
  * same method. Repeated imports of one type are harmless, but selecting the
  * first of two distinct targets would make resolution declaration-order
@@ -1884,7 +1894,7 @@ static const CBMType *cs_eval_invocation_type(CSLSPContext *ctx, TSNode call) {
 
         /* Try enclosing class member. */
         {
-            const CBMRegisteredFunc *f = cs_lookup_enclosing_method(ctx, bare, NULL);
+            const CBMRegisteredFunc *f = cs_lookup_bare_call(ctx, call, bare, NULL);
             if (f && f->signature && f->signature->kind == CBM_TYPE_FUNC &&
                 f->signature->data.func.return_types && f->signature->data.func.return_types[0]) {
                 return cs_apply_method_type_args(ctx, f, fn,
@@ -2784,7 +2794,7 @@ static void cs_resolve_invocation(CSLSPContext *ctx, TSNode call) {
          * actually declared on an enclosing class is cs_self_method; one found
          * on a base is cs_inherited_method. */
         bool own = false;
-        const CBMRegisteredFunc *member = cs_lookup_enclosing_method(ctx, bare, &own);
+        const CBMRegisteredFunc *member = cs_lookup_bare_call(ctx, call, bare, &own);
         if (member) {
             cs_emit_resolved(ctx, member->qualified_name,
                              own ? "cs_self_method" : "cs_inherited_method", own ? 0.95f : 0.92f);

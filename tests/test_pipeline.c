@@ -45291,6 +45291,46 @@ TEST(pipeline_csharp_arguments_have_to_fit_in_the_own_file) {
     PASS();
 }
 
+static const char *const cs_bare_files[] = {"Kinds.cs", "Low.cs", "Top.cs"};
+static const char *const cs_bare_contents[] = {("namespace N;\n"
+                                                "\n"
+                                                "public class A\n"
+                                                "{\n"
+                                                "    public void Run() { }\n"
+                                                "}\n"
+                                                "\n"
+                                                "public class B\n"
+                                                "{\n"
+                                                "    public void Run() { }\n"
+                                                "}\n"),
+                                               ("namespace N;\n"
+                                                "\n"
+                                                "public class Low : Top\n"
+                                                "{\n"
+                                                "    public A Go(int a) { return null; }\n"
+                                                "    public void One() { Go(1); }\n"
+                                                "    public void Two() { Go(1, 2); }\n"
+                                                "    public void Then() { Go(1, 2).Run(); }\n"
+                                                "}\n"),
+                                               ("namespace N;\n"
+                                                "\n"
+                                                "public class Top\n"
+                                                "{\n"
+                                                "    public B Go(int a, int b) { return null; }\n"
+                                                "}\n")};
+static const cs_wanted_call_t cs_bare_calls[] = {{"Low.Low.One", "Low.Low.Go", true},
+                                                 {"Low.Low.Two", "Top.Top.Go", true},
+                                                 {"Low.Low.Two", "Low.Low.Go", false},
+                                                 {"Low.Low.Then", "Kinds.B.Run", true},
+                                                 {"Low.Low.Then", "Kinds.A.Run", false}};
+
+/* `Go(1, 2)` without a receiver: the base's Go, and the class that one returns. */
+TEST(pipeline_csharp_bare_call_has_to_fit) {
+    ASSERT_TRUE(cs_calls_on_routes(cs_bare_files, cs_bare_contents, 3, cs_bare_calls,
+                                   (int)(sizeof(cs_bare_calls) / sizeof(cs_bare_calls[0]))));
+    PASS();
+}
+
 /* C# local functions do not have graph nodes yet. Their calls must stay
  * attributed to the enclosing method, whose definition span contains the call
  * site, instead of falling back to the file node (#2964). */
@@ -62794,6 +62834,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_calls_inside_nested_type_issue2876);
     RUN_TEST(pipeline_csharp_member_of_cross_file_base_issue2876);
     RUN_TEST(pipeline_csharp_member_type_is_read_with_its_files_usings);
+    RUN_TEST(pipeline_csharp_bare_call_has_to_fit);
     RUN_TEST(pipeline_csharp_arguments_have_to_fit_in_the_own_file);
     RUN_TEST(pipeline_csharp_unknown_base_in_its_own_file);
     RUN_TEST(pipeline_csharp_an_interface_gives_no_member);
