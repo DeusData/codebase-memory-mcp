@@ -34469,6 +34469,59 @@ TEST(search_code_rejects_newline_in_root_path_issue3151) {
     PASS();
 }
 
+/* Issue #679: the scoped scan skips indexed files that are gone. When the whole
+ * root is gone nothing is scanned, and that must not read as "no matches". */
+TEST(search_code_missing_root_is_error_issue679) {
+    char tmp[CBM_SZ_512];
+    snprintf(tmp, sizeof(tmp), "%s/cbm-search-gone-root-XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char source_path[CBM_SZ_1K];
+    snprintf(source_path, sizeof(source_path), "%s/main.c", tmp);
+    ASSERT_EQ(th_write_file(source_path, "int GONE_ROOT_NEEDLE = 1;\n"), 0);
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    const char *project = "gone-root";
+    cbm_mcp_server_set_project(srv, project);
+    ASSERT_EQ(cbm_store_upsert_project(store, project, tmp), CBM_STORE_OK);
+    cbm_node_t file = {.project = project,
+                       .label = "File",
+                       .name = "main.c",
+                       .qualified_name = "gone-root.main.c",
+                       .file_path = "main.c"};
+    ASSERT_GT(cbm_store_upsert_node(store, &file), 0);
+
+    const char *req = "{\"project\":\"gone-root\",\"pattern\":\"GONE_ROOT_NEEDLE\","
+                      "\"path_filter\":\"main\",\"format\":\"json\"}";
+    char *present = cbm_mcp_handle_tool(srv, "search_code", req);
+    ASSERT_EQ(cbm_unlink(source_path), 0);
+    /* An empty root was searched: zero matches is the right answer. */
+    char *empty = cbm_mcp_handle_tool(srv, "search_code", req);
+    ASSERT_EQ(cbm_rmdir(tmp), 0);
+    char *missing = cbm_mcp_handle_tool(srv, "search_code", req);
+    cbm_mcp_server_free(srv);
+
+    char *present_inner = extract_text_content(present);
+    char *empty_inner = extract_text_content(empty);
+    bool present_ok = present && !strstr(present, "\"isError\":true") && present_inner &&
+                      strstr(present_inner, "\"total_grep_matches\":1");
+    bool empty_ok = empty && !strstr(empty, "\"isError\":true") && empty_inner &&
+                    strstr(empty_inner, "\"total_grep_matches\":0");
+    bool missing_ok = missing && strstr(missing, "\"isError\":true") &&
+                      strstr(missing, "project root_path is not an accessible directory");
+    free(present_inner);
+    free(empty_inner);
+    free(present);
+    free(empty);
+    free(missing);
+    ASSERT_TRUE(present_ok);
+    ASSERT_TRUE(empty_ok);
+    ASSERT_TRUE(missing_ok);
+    PASS();
+}
+
 TEST(tool_check_index_coverage_parse_gap_precedes_unresolved_calls) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
     ASSERT_NOT_NULL(srv);
@@ -36114,6 +36167,7 @@ SUITE(mcp) {
     RUN_TEST(tool_trace_cursor_truncated_after_leg_is_rejected);
     RUN_TEST(search_code_rejects_quote_in_file_pattern);
     RUN_TEST(search_code_rejects_newline_in_root_path_issue3151);
+    RUN_TEST(search_code_missing_root_is_error_issue679);
 
     /* search_code: every match resolves inside the project root */
     RUN_TEST(search_code_matches_stay_inside_project_root);
