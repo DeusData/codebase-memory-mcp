@@ -2068,8 +2068,70 @@ TEST(cslsp_unfinished_class_is_walked_once) {
     PASS();
 }
 
+/* `types` classes X in as many namespaces, a class with `overloads` methods Go
+ * that take three arguments, and `calls` calls x.Up() and o.Go(). */
+static uint64_t cs_chain_work(int types, int overloads, int calls) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    int count = types + overloads + 3;
+    CBMLSPDef *defs = cbm_arena_alloc(&arena, (size_t)count * sizeof(*defs));
+    memset(defs, 0, (size_t)count * sizeof(*defs));
+    static const char *three[] = {"int", "int", "int", NULL};
+    for (int i = 0; i < count; i++) {
+        CBMLSPDef *d = &defs[i];
+        bool method = i >= types + 1;
+        bool up = i == types + 1;
+        d->lang = CBM_LANG_CSHARP;
+        d->label = method ? "Method" : "Class";
+        d->def_module_qn = i < types ? cbm_arena_sprintf(&arena, "p.F%d", i) : "p.O";
+        d->short_name = i < types ? "X" : !method ? "Own" : up ? "Up" : "Go";
+        d->namespace_name = i < types ? cbm_arena_sprintf(&arena, "N.A%d", i) : "N.U";
+        d->receiver_type = up ? "p.Top.Top" : method ? "p.O.Own" : NULL;
+        d->embedded_types = i < types ? "N.Far" : NULL;
+        d->qualified_name =
+            method ? cbm_arena_sprintf(&arena, "%s.%s", d->receiver_type, d->short_name)
+                   : cbm_arena_sprintf(&arena, "%s.%s", d->def_module_qn, d->short_name);
+        if (method && !up) {
+            d->signature_param_types = three;
+            d->signature_param_count = 3;
+        }
+    }
+    CBMTypeRegistry *reg = cbm_cs_build_cross_registry(&arena, defs, count);
+    size_t cap = (size_t)calls * 24 + 128;
+    char *src = cbm_arena_alloc(&arena, cap);
+    size_t at =
+        (size_t)snprintf(src, cap, "namespace N.U;\nclass Use { void M(N.A0.X x, Own o) {\n");
+    for (int i = 0; i < calls; i++) {
+        at += (size_t)snprintf(src + at, cap - at, "x.Up(); o.Go();\n");
+    }
+    snprintf(src + at, cap - at, "} }\n");
+    CBMResolvedCallArray out = {0};
+    (void)cbm_lsp_work_take();
+    cbm_run_cs_lsp_cross_with_registry(&arena, src, (int)strlen(src), "p.Use", reg, NULL, 0, NULL,
+                                       &out);
+    uint64_t work = cbm_lsp_work_take();
+    cbm_arena_destroy(&arena);
+    return work;
+}
+
+/* How many types share a name, or how many overloads a method has, is not paid
+ * for again by every call. */
+TEST(cslsp_overloads_and_parts_are_not_counted_out) {
+    enum { CALLS = 200, MANY = 2000 };
+    uint64_t few = cs_chain_work(1, 40, CALLS);
+    uint64_t types = cs_chain_work(MANY, 40, CALLS);
+    uint64_t overloads = cs_chain_work(1, MANY, CALLS);
+    printf("    work %llu, %llu with %d types, %llu with %d overloads\n", (unsigned long long)few,
+           (unsigned long long)types, MANY, (unsigned long long)overloads, MANY);
+    ASSERT(few > 0);
+    ASSERT(types < few + (uint64_t)10 * MANY);
+    ASSERT(overloads < few + (uint64_t)10 * MANY);
+    PASS();
+}
+
 SUITE(cs_lsp) {
     RUN_TEST(cslsp_deeply_nested_types_cost_no_cube);
+    RUN_TEST(cslsp_overloads_and_parts_are_not_counted_out);
     RUN_TEST(cslsp_unfinished_class_is_walked_once);
     RUN_TEST(cslsp_type_lookup_builds_names_in_place);
     RUN_TEST(cslsp_usings_are_read_once_per_file);

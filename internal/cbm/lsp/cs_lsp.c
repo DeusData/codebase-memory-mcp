@@ -847,11 +847,19 @@ static int cs_namespace_twins(CSLSPContext *ctx, const CBMRegisteredType *t,
                               const CBMRegisteredType **out, int cap) {
     if (!ctx->registry || !t || !t->namespace_qn || !t->namespace_qn[0] || !t->short_name)
         return 0;
+    /* One type is asked again and again: by every call on it and on the types
+     * below it. */
+    cs_twins_t *memo = &ctx->twins[((uintptr_t)t / sizeof(*t)) % CBM_CS_TWIN_SLOTS];
+    if (memo->type == t && memo->registered == ctx->registry->type_count && memo->cap == cap) {
+        memcpy(out, memo->twins, (size_t)memo->count * sizeof(*out));
+        return memo->count;
+    }
     int n = 0;
     CBMTypeShortIter it;
     cbm_registry_types_by_short_name_chain(ctx->registry, t->short_name, &it);
     int i;
     while (n < cap && (i = cbm_type_short_iter_next(&it)) >= 0) {
+        CBM_LSP_WORK(1);
         const CBMRegisteredType *c = &it.reg->types[i];
         if (!c->namespace_qn || !c->short_name || !c->qualified_name ||
             strcmp(c->short_name, t->short_name) != 0 ||
@@ -859,6 +867,12 @@ static int cs_namespace_twins(CSLSPContext *ctx, const CBMRegisteredType *t,
             strcmp(c->qualified_name, t->qualified_name) == 0)
             continue;
         out[n++] = c;
+    }
+    const CBMRegisteredType **kept =
+        (const CBMRegisteredType **)cbm_arena_alloc(ctx->arena, (size_t)(n + 1) * sizeof(*kept));
+    if (kept) {
+        memcpy(kept, out, (size_t)n * sizeof(*kept));
+        *memo = (cs_twins_t){t, kept, n, cap, ctx->registry->type_count};
     }
     return n;
 }

@@ -412,7 +412,7 @@ const CBMRegisteredFunc *cbm_registry_lookup_func(const CBMTypeRegistry *reg,
  * signature suffix registers its overloads under one QN), from the first link
  * of the chain that holds one, walked as cbm_registry_lookup_func walks it
  * (the head's visibility): up to `cap` of them into `out`. Returns how many
- * that link holds, which may exceed `cap` (the rest are not written). */
+ * that link holds, `cap` + 1 when there are more than `cap`. */
 int cbm_registry_lookup_funcs(const CBMTypeRegistry *reg, const char *qualified_name,
                               const CBMRegisteredFunc **out, int cap);
 
