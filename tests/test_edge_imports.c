@@ -4198,6 +4198,61 @@ TEST(ei_rust_every_change_that_importers_see_counts) {
     PASS();
 }
 
+/* The same for types written through their module: a full index finds the class
+ * by the imports, the update keeps `models.User` as spelled. A field whose type
+ * names no class is in the row by its name. */
+TEST(ei_py_types_through_a_module_count_as_written) {
+#define EI_PYMOD(imp, count, field, param, made, body)                          \
+    imp "\nimport pkg.models as m\n\n\nclass Shop:\n    owner: " field          \
+        "\n\n    def __init__(self):\n        self." count ": list[int] = []\n" \
+        "\n    def go(self, x: " param "):\n        " body "\n\n\nfirst = " made "()\n"
+#define EI_PYIMP "from pkg import models"
+    static const char whole[] =
+        EI_PYMOD(EI_PYIMP, "count", "m.User", "models.User", "models.User", "return x.save()");
+    static const EIDeclEdit edits[] = {
+        {"comment", whole,
+         EI_PYMOD(EI_PYIMP "  # the models", "count", "m.User", "models.User", "models.User",
+                  "return x.save()"),
+         false},
+        {"method's body", whole,
+         EI_PYMOD(EI_PYIMP, "count", "m.User", "models.User", "models.User",
+                  "return self.owner.save()"),
+         false},
+        {"parameter type", whole,
+         EI_PYMOD(EI_PYIMP, "count", "m.User", "models.Order", "models.User", "return x.save()"),
+         true},
+        {"field type", whole,
+         EI_PYMOD(EI_PYIMP, "count", "m.Order", "models.User", "models.User", "return x.save()"),
+         true},
+        {"name of a field without a class", whole,
+         EI_PYMOD(EI_PYIMP, "size", "m.User", "models.User", "models.User", "return x.save()"),
+         true},
+        {"class of a variable", whole,
+         EI_PYMOD(EI_PYIMP, "count", "m.User", "models.User", "models.Order", "return x.save()"),
+         true},
+        {"import", whole,
+         EI_PYMOD("from other import models", "count", "m.User", "models.User", "models.User",
+                  "return x.save()"),
+         true},
+    };
+#undef EI_PYMOD
+#undef EI_PYIMP
+    static const EILangFile f[] = {
+        {"pkg/__init__.py", ""},
+        {"other/__init__.py", ""},
+        {"pkg/models.py", "class User:\n    def save(self):\n        return 1\n\n\n"
+                          "class Order:\n    def save(self):\n        return 2\n"},
+        {"other/models.py", "class User:\n    def save(self):\n        return 3\n"},
+        {"pkg/shop.py", whole},
+        {"pkg/app.py", "from pkg.shop import Shop, first\n\n\ndef run(s: Shop):\n"
+                       "    s.go(first)\n    return s.owner.save()\n"},
+    };
+    ASSERT_EQ(ei_declared_edits("py-module", f, (int)(sizeof(f) / sizeof(f[0])), "pkg/shop.py",
+                                edits, (int)(sizeof(edits) / sizeof(edits[0]))),
+              0);
+    PASS();
+}
+
 /* An edit that the old rule calls a body edit (a parameter's name, a default
  * value) stays one: the fingerprint holds no parameter names and no defaults. */
 TEST(ei_py_edits_the_old_rule_passed_stay_body_edits) {
@@ -6126,6 +6181,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_ts_every_change_that_importers_see_counts);
     RUN_TEST(ei_py_every_change_that_importers_see_counts);
     RUN_TEST(ei_rust_every_change_that_importers_see_counts);
+    RUN_TEST(ei_py_types_through_a_module_count_as_written);
     RUN_TEST(ei_py_edits_the_old_rule_passed_stay_body_edits);
     RUN_TEST(ei_py_rust_every_value_of_a_row_counts);
     RUN_TEST(ei_typescript_long_reexport_names_keep_whole_properties);
