@@ -1502,9 +1502,12 @@ TEST(mcp_metadata_byte_budget) {
      * plus 1 KiB for the read tools' `project` description: it says that the
      * argument defaults to the working folder's project (#3243), which saves
      * the failed first call an agent made without it.
+     * plus 512 bytes for test callers left out of the counts, unresolved call
+     * sites by page and the repository's own ADR files (#3666, #3667, #3659):
+     * five new arguments, each with a short line at most.
      * Only detect_changes may exceed the 3200-byte per-tool ceiling,
      * with its own 4096-byte bound. */
-    ASSERT_LT((int)strlen(json), (22 * 1024) + 512);
+    ASSERT_LT((int)strlen(json), 23 * 1024);
 
     yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
     ASSERT_NOT_NULL(doc);

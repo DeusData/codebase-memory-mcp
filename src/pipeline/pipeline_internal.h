@@ -2940,8 +2940,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      read (c_sharp/scanner.c, #1801), and a call in a nested Java block has
  *      one record (java_lsp.c). An index built before lacks the first two for
  *      its unchanged files, so it rebuilds once on upgrade.
+ *  95: Perl `use` and `require` lead to the file of the module
+ *      (extract_imports.c, include_path.c, #2949), a Kotlin interface is an
+ *      Interface node (extract_defs.c, #1557), and a method records its
+ *      parameter names (#514). An index built before lacks these for its
+ *      unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 94 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 95 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
