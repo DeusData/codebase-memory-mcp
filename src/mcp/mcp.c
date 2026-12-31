@@ -667,8 +667,9 @@ static const tool_def_t TOOLS[] = {
      "jobs and scripts run and deploy; run: what a Service runs (image, Dockerfile, program, "
      "env).\"},"
      "\"include_overrides\":{\"type\":\"boolean\",\"default\":false,"
-     "\"description\":\"For outbound calls, list OVERRIDE implementations separately as possible "
-     "callees. Declared CALLS edges remain unchanged.\"},"
+     "\"description\":\"List separately, over OVERRIDE edges: outbound, the implementations a call "
+     "may run (possible_callees); inbound, the calls of a method this one overrides or implements "
+     "(possible_callers). Declared CALLS edges remain unchanged.\"},"
      "\"parameter_name\":{\"type\":\"string\",\"description\":\"data_flow parameter filter.\"},"
      "\"edge_types\":{\"type\":\"array\",\"items\":{"
      "\"type\":\"string\"}},\"risk_labels\":{\"type\":\"boolean\",\"default\":false,"
@@ -12475,6 +12476,171 @@ static void trace_possibles_tree(cbm_sb_t *sb, const cbm_traverse_result_t *tr,
     }
 }
 
+/* include_overrides, the other way round: a call of a contract may run the
+ * function the trace starts at, and no CALLS edge says so. The walk follows
+ * outbound OVERRIDE edges from the roots, transitively as above, and lists the
+ * callers of each contract whose call dispatches. Nothing is written, and no row
+ * of the trace changes. */
+typedef struct {
+    cbm_node_t contract; /* owned strings, as the caller's */
+    cbm_node_t caller;
+} trace_possible_caller_t;
+
+typedef struct {
+    CBM_DYN_ARRAY(trace_possible_caller_t) items;
+    bool truncated; /* TRACE_OVERRIDE_WALK_CAP stopped the walk */
+    bool failed;    /* a store lookup failed; the list may be incomplete */
+} trace_possible_callers_t;
+
+/* Contract QN, then caller QN. */
+static int trace_possible_caller_cmp(const void *pa, const void *pb) {
+    const trace_possible_caller_t *a = pa;
+    const trace_possible_caller_t *b = pb;
+    int c = strcmp(trace_node_qn(&a->contract), trace_node_qn(&b->contract));
+    if (c == 0) {
+        c = strcmp(trace_node_qn(&a->caller), trace_node_qn(&b->caller));
+    }
+    return c ? c : (a->caller.id > b->caller.id) - (a->caller.id < b->caller.id);
+}
+
+static void trace_possible_callers_free(trace_possible_callers_t *p) {
+    for (int i = 0; i < p->items.count; i++) {
+        free_node_contents(&p->items.items[i].contract);
+        free_node_contents(&p->items.items[i].caller);
+    }
+    cbm_da_free(&p->items);
+}
+
+/* Lists one caller of a contract, unless it is hidden as a test. */
+static void trace_possible_caller_add(cbm_store_t *store, int64_t contract, int64_t caller,
+                                      bool include_tests, trace_possible_callers_t *out) {
+    trace_possible_caller_t item = {0};
+    if (cbm_store_find_node_by_id(store, contract, &item.contract) != CBM_STORE_OK ||
+        cbm_store_find_node_by_id(store, caller, &item.caller) != CBM_STORE_OK) {
+        out->failed = true;
+    } else if (include_tests || !trace_node_is_test(&item.caller)) {
+        int before = out->items.count;
+        cbm_da_push(&out->items, item);
+        if (out->items.count > before) {
+            return;
+        }
+        out->failed = true;
+    }
+    free_node_contents(&item.contract);
+    free_node_contents(&item.caller);
+}
+
+/* The callers of one contract whose call may run an override of it. */
+static void trace_contract_callers(cbm_store_t *store, int64_t contract, bool include_tests,
+                                   int *walk_budget, trace_possible_callers_t *out) {
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    if (cbm_store_find_edges_by_target_type(store, contract, "CALLS", &edges, &edge_count) !=
+        CBM_STORE_OK) {
+        out->failed = true;
+    }
+    for (int i = 0; i < edge_count; i++) {
+        if (!trace_call_dispatches(edges[i].properties_json)) {
+            continue;
+        }
+        if (*walk_budget <= 0) {
+            out->truncated = true;
+            break;
+        }
+        (*walk_budget)--;
+        trace_possible_caller_add(store, contract, edges[i].source_id, include_tests, out);
+    }
+    cbm_store_free_edges(edges, edge_count);
+}
+
+static bool trace_id_is_callable(cbm_store_t *store, int64_t id, bool *failed) {
+    cbm_node_t node = {0};
+    bool found = cbm_store_find_node_by_id(store, id, &node) == CBM_STORE_OK;
+    bool callable = found && trace_label_is_callable(node.label);
+    *failed = *failed || !found;
+    free_node_contents(&node);
+    return callable;
+}
+
+static void trace_ids_free(trace_id_array_t *ids) {
+    cbm_da_free(ids);
+}
+
+static void trace_possible_callers_find(cbm_store_t *store, const cbm_node_t *roots, int root_count,
+                                        bool include_tests, trace_possible_callers_t *out) {
+    int walk_budget = TRACE_OVERRIDE_WALK_CAP;
+    trace_id_array_t seen = {0};
+    trace_id_array_t frontier = {0};
+    for (int i = 0; i < root_count; i++) {
+        cbm_da_push(&seen, roots[i].id);
+        if (trace_label_is_callable(roots[i].label)) {
+            cbm_da_push(&frontier, roots[i].id);
+        }
+    }
+    for (int head = 0; head < frontier.count && !out->truncated; head++) {
+        cbm_edge_t *edges = NULL;
+        int edge_count = 0;
+        if (cbm_store_find_edges_by_source_type(store, frontier.items[head], "OVERRIDE", &edges,
+                                                &edge_count) != CBM_STORE_OK) {
+            out->failed = true;
+        }
+        for (int e = 0; e < edge_count && !out->truncated; e++) {
+            int64_t contract = edges[e].target_id;
+            if (trace_id_seen(&seen, contract)) {
+                continue;
+            }
+            if (walk_budget <= 0) {
+                out->truncated = true;
+                break;
+            }
+            walk_budget--;
+            cbm_da_push(&seen, contract);
+            if (trace_id_is_callable(store, contract, &out->failed)) {
+                cbm_da_push(&frontier, contract);
+                trace_contract_callers(store, contract, include_tests, &walk_budget, out);
+            }
+        }
+        cbm_store_free_edges(edges, edge_count);
+    }
+    trace_ids_free(&seen);
+    trace_ids_free(&frontier);
+    if (out->items.count > 1) {
+        qsort(out->items.items, (size_t)out->items.count, sizeof(out->items.items[0]),
+              trace_possible_caller_cmp);
+    }
+}
+
+/* JSON: [{contract, callers: [qn, ...]}], one entry per contract. */
+static yyjson_mut_val *trace_possible_callers_json(yyjson_mut_doc *doc,
+                                                   const trace_possible_callers_t *p) {
+    yyjson_mut_val *arr = yyjson_mut_arr(doc);
+    yyjson_mut_val *callers = NULL;
+    for (int i = 0; i < p->items.count; i++) {
+        const trace_possible_caller_t *item = &p->items.items[i];
+        if (i == 0 || item->contract.id != p->items.items[i - 1].contract.id) {
+            yyjson_mut_val *entry = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, entry, "contract", trace_node_qn(&item->contract));
+            callers = yyjson_mut_arr(doc);
+            yyjson_mut_obj_add_val(doc, entry, "callers", callers);
+            yyjson_mut_arr_add_val(arr, entry);
+        }
+        yyjson_mut_arr_add_str(doc, callers, trace_node_qn(&item->caller));
+    }
+    return arr;
+}
+
+static void trace_possible_callers_tree(cbm_sb_t *sb, const trace_possible_callers_t *p) {
+    static const char *const cols[] = {"contract", "caller"};
+    cbm_tree_table_header(sb, "possible_callers", p->items.count, cols,
+                          (int)(sizeof(cols) / sizeof(cols[0])));
+    for (int i = 0; i < p->items.count; i++) {
+        cbm_tree_row_begin(sb);
+        cbm_tree_cell_str(sb, trace_node_qn(&p->items.items[i].contract), true);
+        cbm_tree_cell_str(sb, trace_node_qn(&p->items.items[i].caller), false);
+        cbm_tree_row_end(sb);
+    }
+}
+
 /* A caller or a callee in another indexed project. A CROSS_* edge cannot point
  * into another store, so on either side it runs from the function here to its own
  * Route or Channel and names the far end in its properties: no traversal reaches
@@ -13813,6 +13979,14 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
         trace_possibles_for_page(store, nodes, node_count, &tr_out, out_start, requested_out_len,
                                  include_tests, &possibles);
     }
+    /* The possible callers belong to the roots, not to a row: first page only. */
+    trace_possible_callers_t possible_callers = {0};
+    bool emit_possible_callers =
+        include_overrides && do_inbound && trace_includes_calls && !have_cursor;
+    bool possible_callers_omitted = false;
+    if (emit_possible_callers) {
+        trace_possible_callers_find(store, nodes, node_count, include_tests, &possible_callers);
+    }
     /* Callers and callees in other projects, on the first page only:
      * cross_service lists them, a calls trace says that there are callers. */
     trace_remotes_t remote_in = {0};
@@ -13968,6 +14142,15 @@ render_trace_output:;
                                            &in_edge_ctx);
             }
         }
+        if (emit_possible_callers) {
+            trace_possible_callers_tree(&sb, &possible_callers);
+            if (possible_callers.truncated) {
+                cbm_tree_scalar_bool(&sb, "possible_callers_truncated", true);
+            }
+            if (possible_callers.failed) {
+                cbm_tree_scalar_bool(&sb, "possible_callers_incomplete", true);
+            }
+        }
         trace_remotes_tree(&sb, &remote_in, list_remotes);
         if (trace_truncated) {
             cbm_tree_scalar_bool(&sb, "truncated", true);
@@ -13988,6 +14171,9 @@ render_trace_output:;
             }
             if (possibles_omitted) {
                 cbm_tree_scalar_bool(&sb, "possible_callees_omitted", true);
+            }
+            if (possible_callers_omitted) {
+                cbm_tree_scalar_bool(&sb, "possible_callers_omitted", true);
             }
             if (engine_saturated) {
                 cbm_tree_scalar_bool(&sb, "engine_saturated", true);
@@ -14057,6 +14243,16 @@ render_trace_output:;
                                  data_flow && emit_optional_fields,
                                  include_evidence && emit_optional_fields, &in_edge_ctx));
         }
+        if (emit_possible_callers) {
+            yyjson_mut_obj_add_val(doc, root, "possible_callers",
+                                   trace_possible_callers_json(doc, &possible_callers));
+            if (possible_callers.truncated) {
+                yyjson_mut_obj_add_bool(doc, root, "possible_callers_truncated", true);
+            }
+            if (possible_callers.failed) {
+                yyjson_mut_obj_add_bool(doc, root, "possible_callers_incomplete", true);
+            }
+        }
         trace_remotes_json(doc, root, &remote_in, list_remotes);
         if (trace_truncated) {
             yyjson_mut_obj_add_bool(doc, root, "truncated", true);
@@ -14077,6 +14273,9 @@ render_trace_output:;
             }
             if (possibles_omitted) {
                 yyjson_mut_obj_add_bool(doc, root, "possible_callees_omitted", true);
+            }
+            if (possible_callers_omitted) {
+                yyjson_mut_obj_add_bool(doc, root, "possible_callers_omitted", true);
             }
             if (engine_saturated) {
                 yyjson_mut_obj_add_bool(doc, root, "engine_saturated", true);
@@ -14102,6 +14301,11 @@ render_trace_output:;
         if (emit_possibles && possibles.items.count > 0) {
             emit_possibles = false;
             possibles_omitted = true;
+            goto render_trace_output;
+        }
+        if (emit_possible_callers && possible_callers.items.count > 0) {
+            emit_possible_callers = false;
+            possible_callers_omitted = true;
             goto render_trace_output;
         }
         if (emit_optional_fields) {
@@ -14154,6 +14358,9 @@ render_trace_output:;
                 if (possibles_omitted) {
                     cbm_tree_scalar_bool(&floor, "possible_callees_omitted", true);
                 }
+                if (possible_callers_omitted) {
+                    cbm_tree_scalar_bool(&floor, "possible_callers_omitted", true);
+                }
                 cbm_tree_scalar_str(&floor, "hint",
                                     "raise max_output_tokens; no identifier was sliced");
                 json = cbm_sb_finish(&floor);
@@ -14189,6 +14396,9 @@ render_trace_output:;
                 }
                 if (possibles_omitted) {
                     yyjson_mut_obj_add_bool(floor_doc, floor, "possible_callees_omitted", true);
+                }
+                if (possible_callers_omitted) {
+                    yyjson_mut_obj_add_bool(floor_doc, floor, "possible_callers_omitted", true);
                 }
                 yyjson_mut_obj_add_str(floor_doc, floor, "hint",
                                        "raise max_output_tokens; no identifier was sliced");
@@ -14244,6 +14454,7 @@ trace_output_ready:
     free(mode);
     free(param_name);
     trace_possibles_free(&possibles);
+    trace_possible_callers_free(&possible_callers);
     trace_remotes_free(&remote_in);
     trace_remotes_free(&remote_out);
     if (et_doc_keep) {
