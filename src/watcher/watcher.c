@@ -756,6 +756,62 @@ static uint64_t sig_fold_path_stat(uint64_t h, const char *root_path, const char
     return h;
 }
 
+#if !defined(_WIN32)
+/* Read one NUL-terminated token. False once the stream is exhausted. A token
+ * that does not fit is truncated and reported through *overflow. */
+static bool sig_read_token(FILE *fp, char *buf, size_t size, size_t *len_out, bool *overflow) {
+    size_t len = 0;
+    int c;
+    *overflow = false;
+    while ((c = fgetc(fp)) != EOF && c != '\0') {
+        if (len + SKIP_ONE < size) {
+            buf[len++] = (char)c;
+        } else {
+            *overflow = true;
+        }
+    }
+    buf[len] = '\0';
+    *len_out = len;
+    return c != EOF || len > 0;
+}
+
+/* Fold the per-submodule status stream: for each submodule its path, then the
+ * `git status --porcelain -z` entries, then one empty token. Entry paths are
+ * relative to the submodule, so the submodule path is joined on here. */
+static uint64_t sig_fold_submodules(uint64_t h, FILE *fp, const project_state_t *state, bool *any) {
+    char prefix[CBM_SZ_4K];
+    char entry[CBM_SZ_4K];
+    char rel[CBM_SZ_8K];
+    size_t len = 0;
+    bool overflow = false;
+    while (sig_read_token(fp, prefix, sizeof(prefix), &len, &overflow)) {
+        bool prefix_ok = !overflow;
+        /* The origin path that follows a rename/copy entry has no XY prefix. */
+        bool origin_token = false;
+        while (sig_read_token(fp, entry, sizeof(entry), &len, &overflow) && len > 0) {
+            *any = true;
+            h = sig_fold(h, prefix, strlen(prefix));
+            h = sig_fold(h, "", 1);
+            h = sig_fold(h, entry, len);
+            h = sig_fold(h, "", 1);
+            if (origin_token) {
+                origin_token = false;
+                continue;
+            }
+            if (len <= 3 || entry[2] != ' ') {
+                continue;
+            }
+            origin_token = entry[0] == 'R' || entry[0] == 'C';
+            if (prefix_ok && !overflow) {
+                snprintf(rel, sizeof(rel), "%s/%s", prefix, entry + 3);
+                h = sig_fold_path_stat(h, state->root_path, state->repo_cdup, rel);
+            }
+        }
+    }
+    return h;
+}
+#endif
+
 /* Signature of the current dirty state: FNV-1a over the entries of
  * `git status --porcelain -uall -z` plus each listed path's (size, mtime).
  * Returns 0 for a clean tree. Two polls over an untouched dirty tree yield
@@ -860,10 +916,10 @@ static watcher_git_status_t git_dirty_signature(cbm_watcher_t *w, project_state_
     }
 
 #if !defined(_WIN32)
-    /* `submodule foreach` necessarily evaluates its final fixed argument in
-     * Git's documented POSIX-shell environment. No repository/user text is
-     * interpolated into that argument; the outer process is still argv-spawned
-     * and its complete descendant tree remains supervised. */
+    /* `submodule foreach` evaluates its final argument in a POSIX shell with
+     * $displaypath set to the submodule's path. The path is printed as a token
+     * of its own and joined onto the entries by sig_fold_submodules, so paths
+     * and file names are read back exactly as git reports them. */
     const char *submodule_argv[] = {
         "git",
         "--no-optional-locks",
@@ -873,7 +929,9 @@ static watcher_git_status_t git_dirty_signature(cbm_watcher_t *w, project_state_
         "foreach",
         "--quiet",
         "--recursive",
-        "git status --porcelain -uall 2>/dev/null | sed -e \"s@^\\(..\\) @\\1 $displaypath/@\"",
+        "printf '%s\\0' \"$displaypath\"; "
+        "git status --porcelain -uall -z 2>/dev/null; "
+        "printf '\\0'",
         NULL,
     };
     watcher_git_status_t submodule_status =
@@ -884,22 +942,7 @@ static watcher_git_status_t git_dirty_signature(cbm_watcher_t *w, project_state_
             watcher_git_output_cleanup(&output);
             return WATCHER_GIT_SUPERVISION_FAILED;
         }
-        char line[CBM_SZ_4K];
-        while (fgets(line, sizeof(line), fp)) {
-            size_t len = strlen(line);
-            while (len > 0 && (line[len - SKIP_ONE] == '\n' || line[len - SKIP_ONE] == '\r')) {
-                line[--len] = '\0';
-            }
-            if (len == 0) {
-                continue;
-            }
-            any = true;
-            h = sig_fold(h, line, len);
-            h = sig_fold(h, "", 1);
-            if (len > 3 && line[2] == ' ') {
-                h = sig_fold_path_stat(h, state->root_path, state->repo_cdup, line + 3);
-            }
-        }
+        h = sig_fold_submodules(h, fp, state, &any);
         parsed = !ferror(fp) && fclose(fp) == 0;
         watcher_git_output_cleanup(&output);
         if (!parsed) {
