@@ -7,6 +7,7 @@
  */
 #include "test_framework.h"
 #include "cbm.h"
+#include "lsp/lsp_work.h"
 #include "lsp/type_rep.h"
 
 /* ── UNION: flatten, dedup, collapse ──────────────────────────── */
@@ -89,6 +90,33 @@ TEST(typerep_union_flattens_large_nested) {
         }
         ASSERT(found);
     }
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
+/* `x = C1() if c else x`, line after line: each step adds one alternative to a
+ * union of all before it. The members of that union are distinct already, so a
+ * step compares the new one with each of them, and no more. */
+TEST(typerep_union_chain_compares_only_the_new_member) {
+    enum { N = 400 };
+    CBMArena a;
+    cbm_arena_init(&a);
+    (void)cbm_lsp_work_take();
+    const CBMType *u = cbm_type_builtin(&a, "C0");
+    for (int i = 1; i < N; i++) {
+        const CBMType *step[2] = {cbm_type_builtin(&a, cbm_arena_sprintf(&a, "C%d", i)), u};
+        u = cbm_type_union(&a, step, 2);
+    }
+    uint64_t work = cbm_lsp_work_take();
+    ASSERT(cbm_type_is_union(u));
+    ASSERT_EQ(u->data.union_type.count, N);
+    ASSERT_STR_EQ(u->data.union_type.members[0]->data.builtin.name, "C399");
+    ASSERT_STR_EQ(u->data.union_type.members[N - 1]->data.builtin.name, "C0");
+    ASSERT_EQ(work, (uint64_t)N * (N - 1) / 2);
+
+    /* A member of both is kept once, where it came first. */
+    const CBMType *again[2] = {u, cbm_type_builtin(&a, "C7")};
+    ASSERT_EQ(cbm_type_union(&a, again, 2)->data.union_type.count, N);
     cbm_arena_destroy(&a);
     PASS();
 }
@@ -336,6 +364,7 @@ SUITE(type_rep) {
     RUN_TEST(typerep_union_dedupes_duplicates);
     RUN_TEST(typerep_union_flattens_nested);
     RUN_TEST(typerep_union_flattens_large_nested);
+    RUN_TEST(typerep_union_chain_compares_only_the_new_member);
     RUN_TEST(typerep_union_single_member_collapses);
     RUN_TEST(typerep_union_empty_is_unknown);
     RUN_TEST(typerep_optional_is_union_with_none);

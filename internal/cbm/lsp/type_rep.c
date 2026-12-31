@@ -1,4 +1,5 @@
 #include "type_rep.h"
+#include "lsp_work.h"
 #include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
@@ -245,27 +246,19 @@ const CBMType *cbm_type_alias(CBMArena *a, const char *alias_qn, const CBMType *
 
 // --- Python-flavored constructors -------------------------------------------
 
-// Dedupe members by structural equality, in place. Returns new length.
-// Preserves first-seen order so output is deterministic.
-static int union_member_dedupe(const CBMType **scratch, int count) {
-    int out = 0;
+// True when one of the first `count` members equals `t` structurally.
+static bool union_has_member(const CBMType **members, int count, const CBMType *t) {
     for (int i = 0; i < count; i++) {
-        bool seen = false;
-        for (int j = 0; j < out; j++) {
-            if (cbm_type_equal(scratch[i], scratch[j])) {
-                seen = true;
-                break;
-            }
-        }
-        if (!seen) {
-            scratch[out++] = scratch[i];
-        }
+        CBM_LSP_WORK(1);
+        if (cbm_type_equal(members[i], t))
+            return true;
     }
-    return out;
+    return false;
 }
 
 // Shared by Python (cbm_type_union) and TS (`A | B`). Flattens nested UNIONs and
-// dedupes members.
+// dedupes members by structural equality, in first-seen order, so the output is
+// deterministic.
 const CBMType *cbm_type_union(CBMArena *a, const CBMType **members, int count) {
     if (!members || count <= 0)
         return &unknown_singleton;
@@ -277,26 +270,25 @@ const CBMType *cbm_type_union(CBMArena *a, const CBMType **members, int count) {
     const CBMType **flat = (const CBMType **)cbm_arena_alloc(a, flat_cap * sizeof(const CBMType *));
     if (!flat)
         return &unknown_singleton;
-    int flat_count = 0;
+    /* A union's own members are distinct already, so each is compared only with
+     * what came before that union: comparing them with each other again made a
+     * chain of n alternatives cost n^3. */
+    int unique_count = 0;
     for (int i = 0; i < count; i++) {
         const CBMType *m = members[i];
         if (!m || cbm_type_is_unknown(m))
             continue;
-        if (m->kind == CBM_TYPE_UNION) {
-            for (int j = 0; j < m->data.union_type.count; j++) {
-                if (flat_count < flat_cap)
-                    flat[flat_count++] = m->data.union_type.members[j];
-            }
-        } else {
-            if (flat_count < flat_cap)
-                flat[flat_count++] = m;
+        const int before = unique_count;
+        const bool nested = m->kind == CBM_TYPE_UNION;
+        const CBMType **part = nested ? m->data.union_type.members : &m;
+        const int part_count = nested ? m->data.union_type.count : 1;
+        for (int j = 0; j < part_count; j++) {
+            if (!union_has_member(flat, before, part[j]))
+                flat[unique_count++] = part[j];
         }
     }
-    if (flat_count == 0)
+    if (unique_count == 0)
         return &unknown_singleton;
-
-    // Dedupe by structural equality.
-    int unique_count = union_member_dedupe(flat, flat_count);
     if (unique_count == 1)
         return flat[0];
 
