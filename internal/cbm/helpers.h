@@ -308,6 +308,10 @@ TSNode cbm_find_child_by_kind(TSNode parent, const char *kind);
 // the grammar gives no `name` field: its first identifier child. A null node
 // for every other node and language.
 TSNode cbm_dart_mixin_name(CBMLanguage lang, TSNode node);
+/* Dart `type_alias` carries no `name` field. Return the declared alias
+ * `type_identifier` for both modern (`typedef Name<T> = RHS;`) and legacy
+ * function-typedef (`typedef [Ret] Name<T>(...);`) forms, else null. */
+TSNode cbm_dart_type_alias_name(CBMLanguage lang, TSNode node);
 
 // ObjectScript `Do obj.M()` / `Job obj.M()`: grammar v1.9.15+ hides the old
 // `method_call` wrapper, so its receiver and `oref_method` sit directly under

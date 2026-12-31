@@ -531,6 +531,234 @@ TEST(diagrams_drawio) {
     PASS();
 }
 
+static CBMFileResult *dg_file_exact(const char *src, size_t len, const char *rel) {
+    char *buf = malloc(len > 0 ? len : 1);
+    if (!buf) {
+        return NULL;
+    }
+    if (len > 0) {
+        memcpy(buf, src, len);
+    } else {
+        buf[0] = 'X'; /* non-NUL so any 0-length C-string scan hits ASan */
+    }
+    CBMFileResult *r = cbm_extract_file(buf, (int)len, CBM_LANG_DIAGRAM, "p", rel, 0, NULL, NULL);
+    free(buf);
+    return r;
+}
+
+static int dg_count_label(const CBMFileResult *r, const char *label) {
+    int n = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        if (r->defs.items[i].label && strcmp(r->defs.items[i].label, label) == 0) {
+            n++;
+        }
+    }
+    return n;
+}
+
+TEST(diagrams_drawio_svg_content_attr) {
+    static const char *const ESC_PAGE =
+        "&lt;mxfile&gt;&lt;diagram name=&quot;Edge&quot;&gt;&lt;mxGraphModel&gt;&lt;root&gt;"
+        "&lt;mxCell id=&quot;2&quot; value=&quot;Alpha&quot; vertex=&quot;1&quot;/&gt;"
+        "&lt;mxCell id=&quot;3&quot; value=&quot;Beta&quot; vertex=&quot;1&quot;/&gt;"
+        "&lt;mxCell id=&quot;4&quot; edge=&quot;1&quot; source=&quot;2&quot; "
+        "target=&quot;3&quot;/&gt;"
+        "&lt;/root&gt;&lt;/mxGraphModel&gt;&lt;/diagram&gt;&lt;/mxfile&gt;";
+    static const char *const DECOY_PAGE =
+        "&lt;mxfile&gt;&lt;diagram name=&quot;Wrong&quot;&gt;&lt;mxGraphModel&gt;&lt;root&gt;"
+        "&lt;mxCell id=&quot;9&quot; value=&quot;Decoy&quot; vertex=&quot;1&quot;/&gt;"
+        "&lt;/root&gt;&lt;/mxGraphModel&gt;&lt;/diagram&gt;&lt;/mxfile&gt;";
+
+    /* Single-quoted content attribute with trailing content=" in SVG body:
+     * used to underflow (size_t)(gt - v - 9) and scan past the buffer. */
+    const char *underflow = "<svg content='x'><text>content=\"</svg>";
+    CBMFileResult *r = dg_file_exact(underflow, strlen(underflow), "docs/underflow.drawio.svg");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(dg_count_label(r, "Diagram"), 0);
+    ASSERT_EQ(r->diagram_arrows.count, 0);
+    cbm_free_result(r);
+
+    /* Valid single-quoted content attribute (including literal double quotes
+     * inside the value and an XML declaration before <svg>) extracts cleanly. */
+    char svg_buf[2048];
+    int n = snprintf(
+        svg_buf, sizeof(svg_buf),
+        "<?xml version=\"1.0\"?><svg xmlns='http://www.w3.org/2000/svg' "
+        "content='&lt;mxfile&gt;&lt;diagram name=\"Edge\"&gt;&lt;mxGraphModel&gt;&lt;root&gt;"
+        "&lt;mxCell id=\"2\" value=\"Alpha\" vertex=\"1\"/&gt;"
+        "&lt;mxCell id=\"3\" value=\"Beta\" vertex=\"1\"/&gt;"
+        "&lt;mxCell id=\"4\" edge=\"1\" source=\"2\" target=\"3\"/&gt;"
+        "&lt;/root&gt;&lt;/mxGraphModel&gt;&lt;/diagram&gt;&lt;/mxfile&gt;'><g/></svg>");
+    ASSERT(n > 0 && (size_t)n < sizeof(svg_buf));
+    r = dg_file_exact(svg_buf, (size_t)n, "docs/single.drawio.svg");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(dg_count_label(r, "Diagram"), 1);
+    ASSERT_EQ(dg_count_label(r, "DiagramElement"), 2);
+    const CBMDefinition *d = dg_def(r, "single.drawio#diagram-1");
+    ASSERT_NOT_NULL(d);
+    ASSERT_STR_EQ(d->name, "Edge");
+    const CBMDefinition *e2 = dg_def(r, "single.drawio#diagram-1.2");
+    const CBMDefinition *e3 = dg_def(r, "single.drawio#diagram-1.3");
+    ASSERT_NOT_NULL(e2);
+    ASSERT_NOT_NULL(e3);
+    ASSERT_STR_EQ(e2->name, "Alpha");
+    ASSERT_STR_EQ(e3->name, "Beta");
+    ASSERT_EQ(dg_arrows(r, "#diagram-1.2", "#diagram-1.3", "arrow", ""), 1);
+    ASSERT_EQ(r->diagram_arrows.count, 1);
+    cbm_free_result(r);
+
+    /* Decoy data-content carrying valid XML, double-quoted attribute containing
+     * an apostrophe and content=', and single-quoted attribute containing " and
+     * content=" must not shadow the real content attribute (with CRLF directly
+     * preceding content= to exercise isspace). */
+    n = snprintf(svg_buf, sizeof(svg_buf),
+                 "<svg data-content=\"%s\" data-note=\"it's content='%s'\" "
+                 "data-sq='skip \" content=\"%s\"'\r\n"
+                 "content=\"%s\"><g/></svg>\r\n",
+                 DECOY_PAGE, DECOY_PAGE, DECOY_PAGE, ESC_PAGE);
+    ASSERT(n > 0 && (size_t)n < sizeof(svg_buf));
+    r = dg_file_exact(svg_buf, (size_t)n, "docs/decoy.drawio.svg");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(dg_count_label(r, "Diagram"), 1);
+    ASSERT_EQ(dg_count_label(r, "DiagramElement"), 2);
+    d = dg_def(r, "decoy.drawio#diagram-1");
+    ASSERT_NOT_NULL(d);
+    ASSERT_STR_EQ(d->name, "Edge");
+    e2 = dg_def(r, "decoy.drawio#diagram-1.2");
+    ASSERT_NOT_NULL(e2);
+    ASSERT_STR_EQ(e2->name, "Alpha");
+    ASSERT_EQ(dg_arrows(r, "#diagram-1.2", "#diagram-1.3", "arrow", ""), 1);
+    cbm_free_result(r);
+
+    /* Negative: only data-content (no real content attribute) must yield 0 diagrams. */
+    n = snprintf(svg_buf, sizeof(svg_buf), "<svg data-content=\"%s\"><g/></svg>", ESC_PAGE);
+    ASSERT(n > 0 && (size_t)n < sizeof(svg_buf));
+    r = dg_file_exact(svg_buf, (size_t)n, "docs/only_data.drawio.svg");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(dg_count_label(r, "Diagram"), 0);
+    ASSERT_EQ(r->diagram_arrows.count, 0);
+    cbm_free_result(r);
+
+    /* Negative: unclosed content quote, exact boundary content=">, empty
+     * content="", truncated <sv / <svg without >, and empty input. */
+    const char *negatives[] = {
+        "<svg content=\"&lt;mxGraphModel&gt;><g/></svg>",
+        "<svg content=\">",
+        "<svg content=\"\"></svg>",
+        "<svg",
+        "<sv",
+        "",
+    };
+    for (size_t i = 0; i < sizeof(negatives) / sizeof(negatives[0]); i++) {
+        r = dg_file_exact(negatives[i], strlen(negatives[i]), "docs/neg.drawio.svg");
+        ASSERT_NOT_NULL(r);
+        ASSERT_EQ(dg_count_label(r, "Diagram"), 0);
+        ASSERT_EQ(r->diagram_arrows.count, 0);
+        cbm_free_result(r);
+    }
+
+    /* Negative source_len must be ignored cleanly without forming an invalid end. */
+    r = cbm_extract_file("<svg>", -1, CBM_LANG_DIAGRAM, "p", "docs/neg_len.drawio.svg", 0, NULL,
+                         NULL);
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(dg_count_label(r, "Diagram"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(diagrams_drawio_slice_bounds) {
+    /* Trailing tags of exact lengths 8, 10, 11, and 12 bytes exercise the
+     * <object > (8) and <UserObject > (12) memcmp bounds without over-reading. */
+    const char *short_tags[] = {
+        "<mxGraphModel><object>",
+        "<mxGraphModel><12345678>",
+        "<mxGraphModel><UserObjec>",
+        "<mxGraphModel><UserObject>",
+    };
+    for (size_t i = 0; i < sizeof(short_tags) / sizeof(short_tags[0]); i++) {
+        CBMFileResult *r =
+            dg_file_exact(short_tags[i], strlen(short_tags[i]), "docs/short_tag.drawio");
+        ASSERT_NOT_NULL(r);
+        ASSERT_EQ(dg_count_label(r, "Diagram"), 1);
+        ASSERT_EQ(dg_count_label(r, "DiagramElement"), 0);
+        cbm_free_result(r);
+    }
+
+    /* Exact 13-byte "<mxGraphModel" matches at hit + n == end; 12-byte prefix does not. */
+    CBMFileResult *r = dg_file_exact("<mxGraphModel", 13, "docs/exact_model.drawio");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(dg_count_label(r, "Diagram"), 1);
+    ASSERT_EQ(dg_count_label(r, "DiagramElement"), 0);
+    cbm_free_result(r);
+
+    r = dg_file_exact("<mxGraphMode", 12, "docs/short_model.drawio");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(dg_count_label(r, "Diagram"), 0);
+    cbm_free_result(r);
+
+    /* Exact 8-byte "<diagram" at EOF used to read q[8] past end. */
+    const char *eof_diagram = "<diagram";
+    r = dg_file_exact(eof_diagram, strlen(eof_diagram), "docs/eof_diag.drawio");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(dg_count_label(r, "Diagram"), 0);
+    cbm_free_result(r);
+
+    /* Unclosed <object> at EOF of an exact non-NUL-terminated buffer used to
+     * scan past end in strstr(gt, "<mxCell"). */
+    const char *dangling_obj = "<mxGraphModel><object id=\"1\" label=\"A\">";
+    r = dg_file_exact(dangling_obj, strlen(dangling_obj), "docs/dangling_obj.drawio");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(dg_count_label(r, "Diagram"), 1);
+    ASSERT_EQ(dg_count_label(r, "DiagramElement"), 0);
+    cbm_free_result(r);
+
+    /* Multi-page draw.io: an attributeless <diagram> with an empty <object>
+     * stays isolated from page 2's <mxCell>, and page 2 keeps its element. */
+    const char *two_pages = "<mxfile>"
+                            "<diagram><mxGraphModel><root>"
+                            "<object id=\"ghost\" label=\"Ghost\"></object>"
+                            "</root></mxGraphModel></diagram>"
+                            "<diagram name=\"RealPage\"><mxGraphModel><root>"
+                            "<mxCell id=\"2\" value=\"Real\" vertex=\"1\"/>"
+                            "</root></mxGraphModel></diagram>"
+                            "</mxfile>";
+    r = dg_file_exact(two_pages, strlen(two_pages), "docs/pages.drawio");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(dg_count_label(r, "Diagram"), 2);
+    ASSERT_EQ(dg_count_label(r, "DiagramElement"), 1);
+    const CBMDefinition *d2 = dg_def(r, "pages#diagram-2");
+    ASSERT_NOT_NULL(d2);
+    ASSERT_STR_EQ(d2->name, "RealPage");
+    const CBMDefinition *real = dg_def(r, "pages#diagram-2.2");
+    ASSERT_NOT_NULL(real);
+    ASSERT_STR_EQ(real->name, "Real");
+    cbm_free_result(r);
+
+    /* Positive: <UserObject> and <object> wrappers still extract exact elements,
+     * and an attribute value containing "vertex='1'" does not spoof vertex=1. */
+    const char *wrapped =
+        "<mxfile><diagram name=\"Wrap\"><mxGraphModel><root>"
+        "<UserObject id=\"u1\" label=\"Gateway\"><mxCell vertex=\"1\"/></UserObject>"
+        "<object id=\"o1\" label=\"Worker\"><mxCell vertex=\"1\"/></object>"
+        "<mxCell id=\"e1\" value=\"calls\" edge=\"1\" source=\"u1\" target=\"o1\"/>"
+        "<mxCell id=\"s1\" value=\"not vertex='1'\" edge=\"0\"/>"
+        "</root></mxGraphModel></diagram></mxfile>";
+    r = dg_file_exact(wrapped, strlen(wrapped), "docs/wrap.drawio");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(dg_count_label(r, "Diagram"), 1);
+    ASSERT_EQ(dg_count_label(r, "DiagramElement"), 2);
+    const CBMDefinition *u1 = dg_def(r, "wrap#diagram-1.u1");
+    const CBMDefinition *o1 = dg_def(r, "wrap#diagram-1.o1");
+    ASSERT_NOT_NULL(u1);
+    ASSERT_NOT_NULL(o1);
+    ASSERT_STR_EQ(u1->name, "Gateway");
+    ASSERT_STR_EQ(o1->name, "Worker");
+    ASSERT_EQ(dg_arrows(r, "#diagram-1.u1", "#diagram-1.o1", "arrow", "calls"), 1);
+    ASSERT_EQ(r->diagram_arrows.count, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(diagrams_excalidraw) {
     CBMFileResult *r =
         dg_file("{\"type\":\"excalidraw\",\"elements\":["
@@ -1141,6 +1369,8 @@ SUITE(diagrams) {
     RUN_TEST(diagrams_dot);
     RUN_TEST(diagrams_d2);
     RUN_TEST(diagrams_drawio);
+    RUN_TEST(diagrams_drawio_svg_content_attr);
+    RUN_TEST(diagrams_drawio_slice_bounds);
     RUN_TEST(diagrams_excalidraw);
     RUN_TEST(diagrams_d2_blocks);
     RUN_TEST(diagrams_excalidraw_layout);

@@ -12414,6 +12414,128 @@ TEST(tool_trace_path_possible_callees_follow_the_hierarchy) {
     PASS();
 }
 
+/* A trace of one function of `project`, inbound, with `extra` arguments. */
+static char *ov_trace_inbound(cbm_mcp_server_t *srv, const char *project, const char *function,
+                              const char *extra) {
+    char args[640];
+    snprintf(args, sizeof(args),
+             "{\"project\":\"%s\",\"function_name\":\"%s\","
+             "\"direction\":\"inbound\",\"depth\":1%s}",
+             project, function, extra);
+    char *response = cbm_mcp_handle_tool(srv, "trace_path", args);
+    char *inner = extract_text_content(response);
+    free(response);
+    return inner;
+}
+
+/* Who calls an implementation: nobody by name, and run_local through the
+ * contract it stands for, two OVERRIDE edges up. The callers stay apart, and
+ * without the flag nothing is said about them. */
+TEST(tool_trace_path_possible_callers_come_through_the_contract) {
+    cbm_mcp_server_t *srv = ov_fixture();
+    ASSERT_NOT_NULL(srv);
+    const char *project = "dispatch-fixture";
+    const char *gamma = "dispatch_fixture.LocalGammaProcessor.process";
+    char *inner =
+        ov_trace_inbound(srv, project, gamma, ",\"include_overrides\":true,\"format\":\"json\"");
+    ASSERT_NOT_NULL(inner);
+    yyjson_doc *doc = yyjson_read(inner, strlen(inner), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root, "callers_total")), 0);
+    yyjson_val *possible = yyjson_obj_get(root, "possible_callers");
+    ASSERT_EQ(yyjson_arr_size(possible), 1);
+    yyjson_val *entry = yyjson_arr_get_first(possible);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(entry, "contract")),
+                  "dispatch_fixture.LocalProcessor.process");
+    yyjson_val *callers = yyjson_obj_get(entry, "callers");
+    ASSERT_EQ(yyjson_arr_size(callers), 1);
+    ASSERT_TRUE(ov_lists(callers, "dispatch_fixture.run_local"));
+    ASSERT_NULL(yyjson_obj_get(root, "possible_callees"));
+    yyjson_doc_free(doc);
+    free(inner);
+
+    char *tree = ov_trace_inbound(srv, project, gamma, ",\"include_overrides\":true");
+    ASSERT_NOT_NULL(tree);
+    ASSERT_NOT_NULL(strstr(tree, "possible_callers: 1  (cols: contract caller)\n"));
+    free(tree);
+    char *off = ov_trace_inbound(srv, project, gamma, "");
+    ASSERT_NOT_NULL(off);
+    ASSERT_NULL(strstr(off, "possible_callers"));
+    free(off);
+
+    /* The contract itself overrides nothing; a contract nobody calls has none. */
+    const char *const none[] = {"dispatch_fixture.LocalProcessor.process",
+                                "dispatch_fixture.OtherImpl.process"};
+    for (size_t i = 0; i < sizeof(none) / sizeof(none[0]); i++) {
+        tree = ov_trace_inbound(srv, project, none[i], ",\"include_overrides\":true");
+        ASSERT_NOT_NULL(tree);
+        ASSERT_NOT_NULL(strstr(tree, "possible_callers: 0"));
+        free(tree);
+    }
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* A call that runs the declared method itself (`super().save()`) is no possible
+ * caller of an override; a caller in a test file follows include_tests; a list
+ * that does not fit the output budget is left out whole and said so. */
+TEST(tool_trace_path_possible_callers_filter_and_budget) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    const char *p = "callers-fixture";
+    cbm_mcp_server_set_project(srv, p);
+    ASSERT_EQ(cbm_store_upsert_project(st, p, "/tmp/callers-fixture"), CBM_STORE_OK);
+    int64_t base = ov_node(st, p, "Method", "save", "shop.Store.save", "shop/store.py");
+    int64_t impl = ov_node(st, p, "Method", "save", "shop.SqlStore.save", "shop/sql.py");
+    int64_t parent = ov_node(st, p, "Method", "again", "shop.Kid.again", "shop/kid.py");
+    int64_t test = ov_node(st, p, "Function", "test_save", "tests.test_save", "tests/test_shop.py");
+    ASSERT_TRUE(ov_edge(st, p, impl, base, "OVERRIDE") && ov_edge(st, p, test, base, "CALLS"));
+    cbm_edge_t up = {.project = p,
+                     .source_id = parent,
+                     .target_id = base,
+                     .type = "CALLS",
+                     .properties_json = "{\"callee\":\"super().save\"}"};
+    ASSERT_TRUE(cbm_store_insert_edge(st, &up) > 0);
+    enum { CALLERS = 60 };
+    for (int i = 0; i < CALLERS; i++) {
+        char qn[160];
+        snprintf(qn, sizeof(qn), "shop.a.rather.long.package.path.of.callers.checkout%02d", i);
+        int64_t caller = ov_node(st, p, "Function", "checkout", qn, "shop/callers.py");
+        ASSERT_TRUE(ov_edge(st, p, caller, base, "CALLS"));
+    }
+    char *tree = ov_trace_inbound(srv, p, "shop.SqlStore.save",
+                                  ",\"include_overrides\":true,\"max_output_tokens\":4000");
+    ASSERT_NOT_NULL(tree);
+    ASSERT_NOT_NULL(strstr(tree, "possible_callers: 60 "));
+    ASSERT_NULL(strstr(tree, "shop.Kid.again"));
+    ASSERT_NULL(strstr(tree, "tests.test_save"));
+    free(tree);
+    tree = ov_trace_inbound(
+        srv, p, "shop.SqlStore.save",
+        ",\"include_overrides\":true,\"include_tests\":true,\"max_output_tokens\":4000");
+    ASSERT_NOT_NULL(tree);
+    ASSERT_NOT_NULL(strstr(tree, "possible_callers: 61 "));
+    ASSERT_NOT_NULL(strstr(tree, "tests.test_save"));
+    free(tree);
+    const char *const formats[] = {"json", "tree"};
+    for (size_t f = 0; f < sizeof(formats) / sizeof(formats[0]); f++) {
+        char extra[160];
+        snprintf(extra, sizeof(extra),
+                 ",\"include_overrides\":true,\"max_output_tokens\":300,\"format\":\"%s\"",
+                 formats[f]);
+        char *small = ov_trace_inbound(srv, p, "shop.SqlStore.save", extra);
+        ASSERT_NOT_NULL(small);
+        ASSERT_NOT_NULL(strstr(small, "possible_callers_omitted"));
+        ASSERT_NULL(strstr(small, "checkout00"));
+        ASSERT_NULL(strstr(small, "output_budget_floor_exceeded"));
+        free(small);
+    }
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 /* Test-file implementations follow include_tests like every trace row; an
  * OVERRIDE edge from something that is not callable (a tfvars variable) is
  * never a possible callee. */
@@ -33915,6 +34037,60 @@ TEST(search_code_context_extreme_values_answer_normally) {
     PASS();
 }
 
+TEST(search_code_context_many_matches_uses_stored_count) {
+    char tmp[256];
+    cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+
+    enum { TOTAL_MATCHES = 510, RETAINED_CAP = 500 };
+    char fixture[512];
+    snprintf(fixture, sizeof(fixture), "%s/project/many.md", tmp);
+    FILE *fp = cbm_fopen(fixture, "wb");
+    ASSERT_NOT_NULL(fp);
+    for (int line = 1; line <= TOTAL_MATCHES; line++) {
+        fprintf(fp, "needle %03d\n", line);
+    }
+    ASSERT_EQ(fclose(fp), 0);
+
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(st);
+    cbm_node_t node = {.project = "test-project",
+                       .label = "Section",
+                       .name = "many",
+                       .qualified_name = "test-project.many",
+                       .file_path = "many.md",
+                       .start_line = 1,
+                       .end_line = TOTAL_MATCHES};
+    ASSERT_TRUE(cbm_store_upsert_node(st, &node) > 0);
+
+    char *resp = cbm_mcp_handle_tool(srv, "search_code",
+                                     "{\"project\":\"test-project\","
+                                     "\"pattern\":\"needle\","
+                                     "\"format\":\"json\",\"context\":1,\"limit\":5}");
+    ASSERT_NOT_NULL(resp);
+    char *inner = extract_text_content(resp);
+    free(resp);
+    ASSERT_NOT_NULL(inner);
+
+    yyjson_doc *doc = NULL;
+    yyjson_val *ctx = search_code_context_object(inner, &doc);
+    ASSERT_NOT_NULL(ctx);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(ctx, "context_start")), 1);
+    const char *text = yyjson_get_str(yyjson_obj_get(ctx, "context"));
+    ASSERT_NOT_NULL(text);
+    ASSERT_EQ(count_newlines(text), RETAINED_CAP + 1);
+    ASSERT_NOT_NULL(strstr(text, "needle 001\n"));
+    ASSERT_NOT_NULL(strstr(text, "needle 501\n"));
+    ASSERT_NULL(strstr(text, "needle 502"));
+    yyjson_doc_free(doc);
+    free(inner);
+
+    unlink(fixture);
+    cbm_mcp_server_free(srv);
+    cleanup_snippet_dir(tmp);
+    PASS();
+}
+
 TEST(tool_query_graph_max_rows_above_ceiling_is_capped) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
     ASSERT_NOT_NULL(srv);
@@ -35493,6 +35669,8 @@ SUITE(mcp) {
     RUN_TEST(tool_trace_path_possible_callees_yield_first_under_budget);
     RUN_TEST(tool_trace_path_possible_callees_only_for_dispatching_calls);
     RUN_TEST(tool_trace_path_include_overrides_keeps_cursor_identity);
+    RUN_TEST(tool_trace_path_possible_callers_come_through_the_contract);
+    RUN_TEST(tool_trace_path_possible_callers_filter_and_budget);
     RUN_TEST(tool_trace_pagination_exactly_once);
     RUN_TEST(tool_trace_paging_filters_before_window_and_hashes_effective_args);
     RUN_TEST(tool_trace_budget_never_slices_identifiers);
@@ -35744,6 +35922,7 @@ SUITE(mcp) {
     RUN_TEST(mcp_background_flag_existing_index_keeps_headroom);
     RUN_TEST(search_code_context_window_is_bounded);
     RUN_TEST(search_code_context_extreme_values_answer_normally);
+    RUN_TEST(search_code_context_many_matches_uses_stored_count);
     RUN_TEST(tool_query_graph_max_rows_above_ceiling_is_capped);
     RUN_TEST(tool_search_graph_limit_above_ceiling_is_capped);
     RUN_TEST(tool_trace_cursor_truncated_after_leg_is_rejected);

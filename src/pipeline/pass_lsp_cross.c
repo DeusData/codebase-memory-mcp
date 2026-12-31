@@ -6768,8 +6768,6 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
      * strings that the later calls pass still reads, so the arena must
      * outlive this pass (run_sequential_pipeline destroys it after all
      * passes; freeing here was a pass_calls use-after-free). */
-    CBMModuleDefIndex *module_def_index =
-        all_defs ? cbm_pxc_build_module_def_index(all_defs, def_count) : NULL;
     CBMCrossLspRegistries cross_registries;
     memset(&cross_registries, 0, sizeof(cross_registries));
     cross_registries.ctx = ctx;
@@ -6782,6 +6780,10 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
         }
         cbm_pxc_build_cross_registries(xa, all_defs, def_count, &cross_registries);
     }
+    /* After the registries: building them sets cpp_decl_owner_qn, which the
+     * index reads (as run_parallel_pipeline does). */
+    CBMModuleDefIndex *module_def_index =
+        all_defs ? cbm_pxc_build_module_def_index(all_defs, def_count) : NULL;
 
     int processed = 0;
     int skipped_no_lsp = 0;

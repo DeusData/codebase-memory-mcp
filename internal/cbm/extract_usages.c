@@ -957,7 +957,21 @@ static bool dart_pattern_kind(const char *kind) {
  *   `_` is the wildcard and binds nothing.
  * Parent steps go through the walk's occurrence cursor where there is one. */
 static bool is_dart_local_binding(CBMExtractCtx *ctx, TSNode node, WalkState *state) {
-    if (strcmp(ts_node_type(node), "identifier") != 0) {
+    const char *nk = ts_node_type(node);
+    if (strcmp(nk, "type_identifier") == 0) {
+        TSTreeCursor *cursor = reset_occurrence_cursor(state, node);
+        TSNode parent;
+        const char *field = NULL;
+        if (!occurrence_parent(cursor, node, &parent, &field)) {
+            return false;
+        }
+        if (strcmp(ts_node_type(parent), "type_alias") == 0) {
+            TSNode alias_name = cbm_dart_type_alias_name(CBM_LANG_DART, parent);
+            return !ts_node_is_null(alias_name) && ts_node_eq(alias_name, node);
+        }
+        return false;
+    }
+    if (strcmp(nk, "identifier") != 0) {
         return false;
     }
     TSTreeCursor *cursor = reset_occurrence_cursor(state, node);

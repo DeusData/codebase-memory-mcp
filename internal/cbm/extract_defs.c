@@ -11774,9 +11774,12 @@ static void extract_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec
     if (ts_node_is_null(name_node) && ctx->language == CBM_LANG_OBJC) {
         name_node = cbm_find_child_by_kind(node, "identifier");
     }
-    // Dart: a mixin's name is its first identifier child (no "name" field).
+    // Dart: mixin_declaration and type_alias carry no "name" field.
     if (ts_node_is_null(name_node)) {
         name_node = cbm_dart_mixin_name(ctx->language, node);
+    }
+    if (ts_node_is_null(name_node)) {
+        name_node = cbm_dart_type_alias_name(ctx->language, node);
     }
     // ObjectScript UDL: class name is a `class_name` child (no "name" field).
     if (ts_node_is_null(name_node) && ctx->language == CBM_LANG_OBJECTSCRIPT_UDL) {
@@ -17278,6 +17281,9 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const char 
     }
     if (ts_node_is_null(name_node)) {
         name_node = cbm_dart_mixin_name(ctx->language, node);
+    }
+    if (ts_node_is_null(name_node)) {
+        name_node = cbm_dart_type_alias_name(ctx->language, node);
     }
     if (ts_node_is_null(name_node) && ctx->language == CBM_LANG_SWIFT) {
         name_node = cbm_find_child_by_kind(node, "type_identifier");

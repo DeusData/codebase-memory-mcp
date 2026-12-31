@@ -377,6 +377,253 @@ TEST(extract_cpp_namespace_alias_call_is_named_by_its_target) {
     PASS();
 }
 
+/* #2388: namespace alias expansion must not stop after 16 aliases. Test the
+ * exact boundary (15..18) plus a 200-alias file (both LF and CRLF) with
+ * chained aliases and prefix/global-qualifier decoys that must stay untouched. */
+static int check_cpp_ns_alias_count(int n, const char *eol) {
+    size_t cap = (size_t)(n + 16) * 160;
+    char *src = (char *)malloc(cap);
+    ASSERT_NOT_NULL(src);
+    size_t pos = 0;
+    for (int i = 0; i < n; i++) {
+        int w = snprintf(src + pos, cap - pos, "namespace a%d = ns%d;%s", i, i, eol);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+        pos += (size_t)w;
+    }
+    int w = snprintf(src + pos, cap - pos,
+                     "namespace chain = a%d::sub;%s"
+                     "namespace bare_chain = a%d;%s"
+                     "int go() {%s",
+                     n - 1, eol, n - 1, eol, eol);
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+    pos += (size_t)w;
+    for (int i = 0; i < n; i++) {
+        w = snprintf(src + pos, cap - pos, "  a%d::target();%s", i, eol);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+        pos += (size_t)w;
+    }
+    w = snprintf(src + pos, cap - pos,
+                 "  chain::leaf();%s"
+                 "  bare_chain::direct();%s"
+                 "  a0_extra::target();%s"
+                 "  ::a0::target();%s"
+                 "  elsewhere::target();%s"
+                 "  return 0;%s}%s",
+                 eol, eol, eol, eol, eol, eol, eol);
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "proj", "src/many_aliases.cpp");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->calls.count, n + 5);
+    for (int i = 0; i < n; i++) {
+        char want[64];
+        char raw[64];
+        snprintf(want, sizeof(want), "ns%d::target", i);
+        snprintf(raw, sizeof(raw), "a%d::target", i);
+        ASSERT_EQ(count_calls_named(r, want), 1);
+        ASSERT_EQ(count_calls_named(r, raw), 0);
+    }
+    char want_chain[64];
+    char want_bare[64];
+    snprintf(want_chain, sizeof(want_chain), "ns%d::sub::leaf", n - 1);
+    snprintf(want_bare, sizeof(want_bare), "ns%d::direct", n - 1);
+    ASSERT_EQ(count_calls_named(r, want_chain), 1);
+    ASSERT_EQ(count_calls_named(r, "chain::leaf"), 0);
+    ASSERT_EQ(count_calls_named(r, want_bare), 1);
+    ASSERT_EQ(count_calls_named(r, "bare_chain::direct"), 0);
+    ASSERT_EQ(count_calls_named(r, "a0_extra::target"), 1);
+    ASSERT_EQ(count_calls_named(r, "::a0::target"), 1);
+    ASSERT_EQ(count_calls_named(r, "elsewhere::target"), 1);
+    cbm_free_result(r);
+    return 0;
+}
+
+TEST(extract_cpp_namespace_aliases_past_sixteen_boundary) {
+    static const int counts[] = {15, 16, 17, 18, 200};
+    for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); i++) {
+        if (check_cpp_ns_alias_count(counts[i], "\n") != 0) {
+            return 1;
+        }
+    }
+    if (check_cpp_ns_alias_count(200, "\r\n") != 0) {
+        return 1;
+    }
+    PASS();
+}
+
+/* Each `namespace a = a::b;` would name a longer target than the one before; the
+ * expanded name stops growing at a fixed length. */
+TEST(extract_cpp_self_extending_namespace_alias_stays_short) {
+    enum { N = 2000 };
+    size_t cap = (size_t)N * 20 + 128;
+    char *src = malloc(cap);
+    ASSERT_NOT_NULL(src);
+    size_t pos = 0;
+    for (int i = 0; i < N; i++) {
+        pos += (size_t)snprintf(src + pos, cap - pos, "namespace a = a::b;\n");
+    }
+    (void)snprintf(src + pos, cap - pos, "void f() { a::g(); }\n");
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "a.cpp");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(r->calls.count, 1);
+    ASSERT_LT((int)strlen(r->calls.items[0].callee_name), 1100);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_cpp_scoped_namespace_aliases_retire_and_restore_past_sixteen) {
+    enum { SEQ_FUNCS = 24, PAD_ALIASES = 18 };
+    size_t cap = 16384;
+    char *src = (char *)malloc(cap);
+    ASSERT_NOT_NULL(src);
+    size_t pos = 0;
+    int w = snprintf(src + pos, cap - pos, "namespace shared = outer_ns;\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+    pos += (size_t)w;
+    for (int i = 0; i < SEQ_FUNCS; i++) {
+        w = snprintf(src + pos, cap - pos,
+                     "int fn_%d() { namespace loc_%d = tgt_%d; return loc_%d::run(); }\n", i, i, i,
+                     i);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+        pos += (size_t)w;
+    }
+    for (int i = 0; i < PAD_ALIASES; i++) {
+        w = snprintf(src + pos, cap - pos, "namespace pad_%d = pns_%d;\n", i, i);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+        pos += (size_t)w;
+    }
+    w = snprintf(src + pos, cap - pos,
+                 "int leaked() { loc_0::run(); return loc_23::run(); }\n"
+                 "int shadowed() {\n"
+                 "  {\n"
+                 "    namespace shared = inner_ns;\n"
+                 "    shared::inner_hit();\n"
+                 "  }\n"
+                 "  shared::outer_restored();\n"
+                 "  {\n"
+                 "    namespace shared = shared::nested;\n"
+                 "    shared::self_hit();\n"
+                 "  }\n"
+                 "  shared::after_self();\n"
+                 "  {\n"
+                 "    namespace shared = grow_ns;\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+    pos += (size_t)w;
+    for (int i = 0; i < 40; i++) {
+        w = snprintf(src + pos, cap - pos, "    namespace blk_%d = bns_%d;\n", i, i);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+        pos += (size_t)w;
+    }
+    w = snprintf(src + pos, cap - pos,
+                 "    shared::during_grow();\n"
+                 "    blk_39::inside_grow();\n"
+                 "  }\n"
+                 "  shared::after_grow();\n"
+                 "  blk_39::after_grow();\n"
+                 "  return pad_17::done();\n"
+                 "}\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "proj", "src/scoped_aliases.cpp");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    for (int i = 0; i < SEQ_FUNCS; i++) {
+        char want[64];
+        snprintf(want, sizeof(want), "tgt_%d::run", i);
+        ASSERT_EQ(count_calls_named(r, want), 1);
+    }
+    ASSERT_EQ(count_calls_named(r, "loc_0::run"), 1);
+    ASSERT_EQ(count_calls_named(r, "loc_23::run"), 1);
+    ASSERT_EQ(count_calls_named(r, "inner_ns::inner_hit"), 1);
+    ASSERT_EQ(count_calls_named(r, "outer_ns::inner_hit"), 0);
+    ASSERT_EQ(count_calls_named(r, "outer_ns::outer_restored"), 1);
+    ASSERT_EQ(count_calls_named(r, "inner_ns::outer_restored"), 0);
+    ASSERT_EQ(count_calls_named(r, "outer_ns::nested::self_hit"), 1);
+    ASSERT_EQ(count_calls_named(r, "outer_ns::after_self"), 1);
+    ASSERT_EQ(count_calls_named(r, "grow_ns::during_grow"), 1);
+    ASSERT_EQ(count_calls_named(r, "bns_39::inside_grow"), 1);
+    ASSERT_EQ(count_calls_named(r, "outer_ns::after_grow"), 1);
+    ASSERT_EQ(count_calls_named(r, "grow_ns::after_grow"), 0);
+    ASSERT_EQ(count_calls_named(r, "blk_39::after_grow"), 1);
+    ASSERT_EQ(count_calls_named(r, "pns_17::done"), 1);
+    ASSERT_EQ(count_calls_named(r, "pad_17::done"), 0);
+    ASSERT_EQ(r->calls.count, SEQ_FUNCS + 11);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_cuda_namespace_aliases_past_sixteen) {
+    enum { N = 20 };
+    char src[4096];
+    size_t pos = 0;
+    for (int i = 0; i < N; i++) {
+        int w = snprintf(src + pos, sizeof(src) - pos, "namespace g%d = gpu%d;\n", i, i);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < sizeof(src));
+        pos += (size_t)w;
+    }
+    int w = snprintf(src + pos, sizeof(src) - pos,
+                     "namespace ch = g19::sub;\n"
+                     "__global__ void run() {\n"
+                     "  g0::launch();\n"
+                     "  g16::launch();\n"
+                     "  g19::launch();\n"
+                     "  ch::launch();\n"
+                     "  g19_other::launch();\n"
+                     "}\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < sizeof(src));
+    CBMFileResult *r = extract(src, CBM_LANG_CUDA, "proj", "src/kernel.cu");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->calls.count, 5);
+    ASSERT_EQ(count_calls_named(r, "gpu0::launch"), 1);
+    ASSERT_EQ(count_calls_named(r, "gpu16::launch"), 1);
+    ASSERT_EQ(count_calls_named(r, "gpu19::launch"), 1);
+    ASSERT_EQ(count_calls_named(r, "gpu19::sub::launch"), 1);
+    ASSERT_EQ(count_calls_named(r, "g19::launch"), 0);
+    ASSERT_EQ(count_calls_named(r, "g19_other::launch"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_cpp_namespace_alias_ignores_comments_and_broken_target) {
+    CBMFileResult *r = extract("namespace /* before */ c1 = target_one::sub;\n"
+                               "namespace c2 = target_two::sub /* after */;\n"
+                               "namespace /* a */ c3 /* b */ = /* c */ target_three // eol\n"
+                               ";\n"
+                               "namespace dup = first_ns;\n"
+                               "namespace dup = second_ns;\n"
+                               "int ok() {\n"
+                               "  c1::go();\n"
+                               "  c2::go();\n"
+                               "  c3::go();\n"
+                               "  dup::go();\n"
+                               "  return 0;\n"
+                               "}\n",
+                               CBM_LANG_CPP, "proj", "src/comment_alias.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->calls.count, 4);
+    ASSERT_EQ(count_calls_named(r, "target_one::sub::go"), 1);
+    ASSERT_EQ(count_calls_named(r, "target_two::sub::go"), 1);
+    ASSERT_EQ(count_calls_named(r, "target_three::go"), 1);
+    ASSERT_EQ(count_calls_named(r, "second_ns::go"), 1);
+    ASSERT_EQ(count_calls_named(r, "first_ns::go"), 0);
+    ASSERT_EQ(count_calls_named(r, "c1::go"), 0);
+    ASSERT_EQ(count_calls_named(r, "/* after */::go"), 0);
+    cbm_free_result(r);
+
+    CBMFileResult *broken = extract("namespace bad /* comment */ = ;\n"
+                                    "int keep() { return bad::go(); }\n",
+                                    CBM_LANG_CPP, "proj", "src/broken_alias.cpp");
+    ASSERT_NOT_NULL(broken);
+    ASSERT_EQ(count_calls_named(broken, "bad::go"), 1);
+    ASSERT_EQ(count_calls_named(broken, "/* comment */::go"), 0);
+    cbm_free_result(broken);
+    PASS();
+}
+
 TEST(extract_cpp_macros_issue375) {
     CBMFileResult *r = extract("#define MAX(a, b) ((a) > (b) ? (a) : (b))\n"
                                "#define PI 3.14159\n"
@@ -2204,6 +2451,62 @@ TEST(dart_mixin_members) {
             ASSERT_STR_EQ(d->parent_class, "t.lib.base_mix.B");
         }
     }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #3011: Dart typedef declarations (modern `typedef Name = RHS;` and legacy
+ * function typedefs `typedef [Ret] Name<T>(...);`) are indexed as Type nodes,
+ * never misread as the return type, and do not emit a self-USAGE on the
+ * declared alias name while keeping RHS type references intact. */
+TEST(dart_typedef_extraction_issue3011) {
+    const char *src = "class Payload {}\n"
+                      "class Result {}\n"
+                      "/// Handles incoming messages.\n"
+                      "typedef Handler = void Function(String message);\n"
+                      "typedef JsonMap<T> = Map<String, T>;\n"
+                      "typedef PayloadList = List<Payload>;\n"
+                      "typedef void VoidCallback(String msg);\n"
+                      "typedef Result Transform<T>(Payload input, T extra);\n"
+                      "typedef BareCallback(int x);\n";
+    CBMFileResult *r = extract(src, CBM_LANG_DART, "t", "lib/repro.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+
+    static const char *const want_types[] = {
+        "Handler", "JsonMap", "PayloadList", "VoidCallback", "Transform", "BareCallback",
+    };
+    for (size_t i = 0; i < sizeof(want_types) / sizeof(want_types[0]); i++) {
+        ASSERT(has_def(r, "Type", want_types[i]));
+    }
+    /* Return types must never be emitted as typedef names. */
+    ASSERT_FALSE(has_def(r, "Type", "Result"));
+    ASSERT_FALSE(has_def(r, "Type", "void"));
+    ASSERT_FALSE(has_def(r, "Type", "int"));
+    /* Qualified names follow the file's module prefix. */
+    bool handler_qn_ok = false;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && strcmp(d->name, "Handler") == 0) {
+            ASSERT_STR_EQ(d->label, "Type");
+            ASSERT_STR_EQ(d->qualified_name, "t.lib.repro.Handler");
+            handler_qn_ok = true;
+        }
+    }
+    ASSERT_TRUE(handler_qn_ok);
+    /* Declared typedef names must not emit self-USAGE entries, while RHS
+     * references to Payload/Result remain present. */
+    bool payload_used = false;
+    for (int i = 0; i < r->usages.count; i++) {
+        const char *rn = r->usages.items[i].ref_name;
+        for (size_t k = 0; k < sizeof(want_types) / sizeof(want_types[0]); k++) {
+            ASSERT_FALSE(rn && strcmp(rn, want_types[k]) == 0);
+        }
+        if (rn && strcmp(rn, "Payload") == 0) {
+            payload_used = true;
+        }
+    }
+    ASSERT_TRUE(payload_used);
     cbm_free_result(r);
     PASS();
 }
@@ -4143,6 +4446,83 @@ TEST(bash_heredoc_line_starting_with_delimiter_is_content) {
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
     ASSERT_FALSE(r->parse_incomplete);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #1626: a block opened on the heredoc's own line starts after the heredoc. The
+ * grammar read the heredoc text as the block's commands and never closed the
+ * heredoc, so every later function was missing, often with no parse gap. */
+TEST(bash_heredoc_before_open_block_issue1626) {
+    static const char *const heads[] = {
+        "python3 <<PY | while IFS='|' read -r name value; do\n"
+        "for i in range(3):\n    print(f\"item{i}|{i}\")\nPY\n"
+        "  consume \"$name\"\ndone\n",
+        "cat <<'PY' | while read -r name\n$(ghost) it's\nPY\ndo\n  consume \"$name\"\ndone\n",
+        "cat <<PY | {\nghost (\nPY\n  consume x\n}\n",
+        "cat <<PY && {\nghost (\nPY\n  consume x\n}\n",
+        "cat <<PY || (\nghost (\nPY\n  consume x\n)\n",
+        "if cat <<PY; then\nghost (\nPY\n  consume x\nfi\n",
+        "cat <<PY | if read -r n; then\nghost (\nPY\n  consume x\nfi\n",
+        "cat <<PY |\nghost (\nPY\n  consume x\n",
+        "run() {\n\tcat <<-PY | while read -r n; do\n\t\tghost (\n\tPY\n\t\tconsume x\n\tdone\n}\n",
+        "cat <<PY 3<<\"B\" | while read n; do\nghost (\nPY\nghost )\nB\n  consume x\ndone\n",
+        "cat <<PY | while read -r n; do\r\nghost (\r\nPY\r\n  consume x\r\ndone\r\n",
+    };
+    for (size_t i = 0; i < sizeof(heads) / sizeof(heads[0]); i++) {
+        char source[1024];
+        snprintf(source, sizeof(source), "%safter() {\n  tail_call\n}\n", heads[i]);
+        CBMFileResult *r = extract(source, CBM_LANG_BASH, "t", "feed.sh");
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        ASSERT_FALSE(r->parse_incomplete);
+        ASSERT_FALSE(r->parse_unusable);
+        ASSERT(has_def(r, "Function", "after"));
+        ASSERT(has_call(r, "consume"));
+        ASSERT(has_call(r, "tail_call"));
+        ASSERT_FALSE(has_call(r, "ghost"));
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
+/* The heredoc view keeps what bash runs inside a body, and leaves heredocs that
+ * already parse, and `<<` that is only text, alone. */
+TEST(bash_heredoc_view_keeps_the_rest_issue1626) {
+    CBMFileResult *r = extract("# usage: cat <<EOF | feed.sh\n"
+                               "before() {\n"
+                               "  cat <<EOF\n"
+                               "plain $(in_plain)\n"
+                               "EOF\n"
+                               "}\n"
+                               "cat <<EOF | while read -r n; do\n"
+                               "text $(in_piped a) \\$(ghost) $((1 + 2)) $(outer \"$(inner)\")\n"
+                               "at ${BRACED}/x$PLAIN\n"
+                               "$FIRST\n"
+                               "EOF\n"
+                               "  consume \"$n\"\n"
+                               "done\n"
+                               "wc -c <<<\"$n\" | cat\n"
+                               "after() {\n"
+                               "  echo ok\n"
+                               "}\n",
+                               CBM_LANG_BASH, "t", "feed.sh");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT(has_def(r, "Function", "before"));
+    ASSERT(has_def(r, "Function", "after"));
+    ASSERT(has_call(r, "in_plain"));
+    ASSERT(has_call(r, "in_piped"));
+    ASSERT(has_call(r, "outer"));
+    ASSERT(has_call(r, "inner"));
+    ASSERT_FALSE(has_call(r, "ghost"));
+    ASSERT(count_usages_named(r, "BRACED"));
+    ASSERT(count_usages_named(r, "PLAIN"));
+    for (int i = 0; i < r->defs.count; i++) {
+        if (r->defs.items[i].name && strcmp(r->defs.items[i].name, "after") == 0) {
+            ASSERT_EQ(r->defs.items[i].start_line, 15);
+        }
+    }
     cbm_free_result(r);
     PASS();
 }
@@ -20642,6 +21022,52 @@ TEST(iris_export_xml_multi_class) {
     PASS();
 }
 
+static __attribute__((noinline)) unsigned char iris_dirty_stack_for_test(void) {
+    unsigned char pad[24576];
+    volatile unsigned char *p = pad;
+    for (size_t i = 0; i < sizeof(pad); i++)
+        p[i] = 'Z';
+    return p[sizeof(pad) - 1];
+}
+
+TEST(iris_export_xml_long_property_parameter_nul_terminated) {
+    char body[301];
+    memset(body, 'A', 300);
+    body[300] = '\0';
+
+    char xml[1024];
+    int xml_len = snprintf(xml, sizeof(xml),
+                           "<?xml version=\"1.0\"?>\n"
+                           "<Export generator=\"Cache\" version=\"25\">\n"
+                           "<Class name=\"Test.LongParam\">\n"
+                           "<Property name=\"P\">\n"
+                           "<Parameter name=\"BIG\">%s</Parameter>\n"
+                           "</Property>\n"
+                           "</Class>\n"
+                           "</Export>\n",
+                           body);
+    ASSERT(xml_len > 0 && xml_len < (int)sizeof(xml));
+
+    ASSERT(iris_dirty_stack_for_test() == 'Z');
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    int count = 0;
+    char **udl = cbm_iris_export_to_udl(&arena, xml, xml_len, &count);
+    ASSERT_NOT_NULL(udl);
+    ASSERT(count == 1);
+
+    char val255[256];
+    memset(val255, 'A', 255);
+    val255[255] = '\0';
+    char expected[280];
+    snprintf(expected, sizeof(expected), "Property P(BIG = %s);", val255);
+    ASSERT(strstr(udl[0], expected) != NULL);
+
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
 /* ── #518 / #519: prose that BM25 can index ────────────────────────
  *
  * A Section carried only its heading and a config Module only its path, so a
@@ -25188,6 +25614,7 @@ SUITE(extraction) {
     RUN_TEST(iris_export_xml_property_parameter_index);
     RUN_TEST(iris_export_xml_calls_extracted);
     RUN_TEST(iris_export_xml_multi_class);
+    RUN_TEST(iris_export_xml_long_property_parameter_nul_terminated);
 
     /* R box-module imports + member calls */
     RUN_TEST(extract_r_box_use_imports_issue218);
@@ -25198,6 +25625,11 @@ SUITE(extraction) {
     RUN_TEST(extract_c_macros_issue375);
     RUN_TEST(extract_cpp_inc_linkage_and_callback);
     RUN_TEST(extract_cpp_namespace_alias_call_is_named_by_its_target);
+    RUN_TEST(extract_cpp_namespace_aliases_past_sixteen_boundary);
+    RUN_TEST(extract_cpp_self_extending_namespace_alias_stays_short);
+    RUN_TEST(extract_cpp_scoped_namespace_aliases_retire_and_restore_past_sixteen);
+    RUN_TEST(extract_cuda_namespace_aliases_past_sixteen);
+    RUN_TEST(extract_cpp_namespace_alias_ignores_comments_and_broken_target);
     RUN_TEST(extract_cpp_macros_issue375);
     RUN_TEST(extract_cpp_functionlike_macro_type_arg_no_false_parse_partial_issue1071);
     RUN_TEST(extract_cpp_real_in_body_error_still_flagged_issue1071);
@@ -25268,6 +25700,7 @@ SUITE(extraction) {
     RUN_TEST(dart_class);
     RUN_TEST(dart_extension_members);
     RUN_TEST(dart_mixin_members);
+    RUN_TEST(dart_typedef_extraction_issue3011);
     RUN_TEST(dart_call_bare_shape);
     RUN_TEST(dart_call_locally_bound);
     RUN_TEST(dart_call_bound_with_and_without_an_error);
@@ -25319,6 +25752,8 @@ SUITE(extraction) {
     RUN_TEST(lua_function);
     RUN_TEST(bash_function);
     RUN_TEST(bash_heredoc_line_starting_with_delimiter_is_content);
+    RUN_TEST(bash_heredoc_before_open_block_issue1626);
+    RUN_TEST(bash_heredoc_view_keeps_the_rest_issue1626);
     RUN_TEST(perl_function);
     RUN_TEST(r_function);
 
