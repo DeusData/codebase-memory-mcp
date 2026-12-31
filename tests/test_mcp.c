@@ -5076,6 +5076,175 @@ TEST(tool_get_code_snippet_pages_outline_rows_to_exact_budget) {
     PASS();
 }
 
+/* The source of the other definition at `where` ("path:start-end"), or "". */
+static const char *other_source_495(yyjson_val *root, const char *where) {
+    const char *text = yyjson_get_str(yyjson_obj_get(yyjson_obj_get(root, "other_sources"), where));
+    return text ? text : "";
+}
+
+/* #495: cfg-gated twins are one node. The reply showed one branch's body, here
+ * the fallback, and never said that another definition exists. */
+TEST(tool_get_code_snippet_shows_every_cfg_twin_issue495) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_sniptwin_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    ASSERT_EQ(th_write_file(TH_PATH(tmp, "src/lib.rs"),
+                            "#[cfg(feature = \"pdf\")]\n"
+                            "fn extract(bytes: &[u8]) -> Option<String> {\n"
+                            "    if bytes.len() < 5 { return None; }\n"
+                            "    Some(String::from(\"REAL_BODY\"))\n"
+                            "}\n"
+                            "\n"
+                            "#[cfg(not(feature = \"pdf\"))]\n"
+                            "fn extract(_bytes: &[u8]) -> Option<String> { None }\n"
+                            "\n"
+                            "fn single() {}\n"),
+              0);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    char args[1024];
+    snprintf(args, sizeof(args), "{\"repo_path\":\"%s\",\"mode\":\"full\"}", tmp);
+    char *response = cbm_mcp_handle_tool(srv, "index_repository", args);
+    ASSERT_NOT_NULL(response);
+    ASSERT(response_contains_json_fragment(response, "\"status\":\"indexed\""));
+    free(response);
+    char *project = cbm_project_name_from_path(tmp);
+    ASSERT_NOT_NULL(project);
+
+    yyjson_doc *doc = NULL;
+    char *inner = snippet_json_2791(srv, project, "extract", NULL, &doc);
+    yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(root);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root, "definitions_total")), 2);
+    ASSERT_NOT_NULL(yyjson_obj_get(root, "definitions_note"));
+    yyjson_val *others = yyjson_obj_get(root, "other_definitions");
+    ASSERT_EQ(yyjson_arr_size(others), 1);
+    yyjson_val *other = yyjson_arr_get_first(others);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(other, "file_path")), "src/lib.rs");
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(other, "source")), "included");
+    /* Whichever twin the node stands for, the other one is there too. */
+    bool stub_is_node = yyjson_get_int(yyjson_obj_get(root, "start_line")) == 8;
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(other, "start_line")), stub_is_node ? 2 : 8);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(other, "end_line")), stub_is_node ? 5 : 8);
+    const char *node_source = yyjson_get_str(yyjson_obj_get(root, "source"));
+    const char *twin_source =
+        other_source_495(root, stub_is_node ? "src/lib.rs:2-5" : "src/lib.rs:8-8");
+    ASSERT_NOT_NULL(strstr(stub_is_node ? twin_source : node_source, "REAL_BODY"));
+    ASSERT_NOT_NULL(strstr(stub_is_node ? node_source : twin_source, "_bytes"));
+    yyjson_doc_free(doc);
+    free(inner);
+
+    /* The default tree form keeps the other body as readable lines. */
+    snprintf(args, sizeof(args), "{\"project\":\"%s\",\"qualified_name\":\"extract\"}", project);
+    response = cbm_mcp_handle_tool(srv, "get_code_snippet", args);
+    inner = response ? extract_text_content(response) : NULL;
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "    Some(String::from(\"REAL_BODY\"))\n"));
+    ASSERT_NOT_NULL(strstr(inner, "fn extract(_bytes: &[u8])"));
+    free(inner);
+    free(response);
+
+    /* A name defined once says nothing about other definitions. */
+    inner = snippet_json_2791(srv, project, "single", NULL, &doc);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "fn single()"));
+    ASSERT_NULL(strstr(inner, "definitions"));
+    ASSERT_NULL(strstr(inner, "other_sources"));
+    yyjson_doc_free(doc);
+    free(inner);
+
+    free(project);
+    cbm_mcp_server_free(srv);
+    th_rmtree(tmp);
+    PASS();
+}
+
+/* #495: other definitions stay within the reply's own limits, and their source
+ * is withheld when the file changed after indexing. */
+TEST(tool_get_code_snippet_bounds_other_definitions_issue495) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_snipdefs_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    ASSERT_EQ(write_lines_2791(tmp, "own.c", "OWN", 400), 0);
+    ASSERT_EQ(write_lines_2791(tmp, "drifted.c", "DRIFT", 10), 0);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    const char *project = "p495";
+    cbm_mcp_server_set_project(srv, project);
+    ASSERT_EQ(cbm_store_upsert_project(store, project, tmp), CBM_STORE_OK);
+    ASSERT_EQ(record_hash_2791(store, project, tmp, "own.c", true), CBM_STORE_OK);
+    ASSERT_EQ(record_hash_2791(store, project, tmp, "drifted.c", false), CBM_STORE_OK);
+    cbm_node_t node = {.project = project,
+                       .label = "Function",
+                       .name = "few",
+                       .qualified_name = "p495.few",
+                       .file_path = "own.c",
+                       .start_line = 1,
+                       .end_line = 10,
+                       .properties_json =
+                           "{\"variants\":["
+                           "{\"file_path\":\"drifted.c\",\"start_line\":1,\"end_line\":5},"
+                           "{\"file_path\":\"own.c\",\"start_line\":1,\"end_line\":10},"
+                           "{\"file_path\":\"own.c\",\"start_line\":21,\"end_line\":320},"
+                           "{\"file_path\":\"own.c\",\"start_line\":331,\"end_line\":335}]}"};
+    ASSERT_GT(cbm_store_upsert_node(store, &node), 0);
+
+    /* max_lines counts all definitions: 10 + 5 fit into 20, 300 more do not. */
+    yyjson_doc *doc = NULL;
+    char *inner = snippet_json_2791(srv, project, "p495.few", ",\"max_lines\":20", &doc);
+    yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(root);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root, "definitions_total")), 4);
+    yyjson_val *others = yyjson_obj_get(root, "other_definitions");
+    ASSERT_EQ(yyjson_arr_size(others), 3);
+    static const char *const states[] = {"drift", "omitted", "included"};
+    for (size_t i = 0; i < 3; i++) {
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(yyjson_arr_get(others, i), "source")),
+                      states[i]);
+    }
+    ASSERT_NOT_NULL(strstr(other_source_495(root, "own.c:331-335"), "OWN_0335"));
+    ASSERT_NULL(strstr(inner, "DRIFT_"));
+    ASSERT_NULL(strstr(inner, "OWN_0021"));
+    yyjson_doc_free(doc);
+    free(inner);
+
+    /* Many definitions must not push the node's own source out of the reply. */
+    char *props = malloc(CBM_SZ_64K);
+    ASSERT_NOT_NULL(props);
+    int len = snprintf(props, CBM_SZ_64K, "{\"variants\":[");
+    for (int i = 1; i <= 400; i++) {
+        len += snprintf(props + len, CBM_SZ_64K - (size_t)len,
+                        "%s{\"file_path\":\"own.c\",\"start_line\":%d,\"end_line\":%d}",
+                        i > 1 ? "," : "", i, i);
+    }
+    snprintf(props + len, CBM_SZ_64K - (size_t)len, "]}");
+    node.name = "many";
+    node.qualified_name = "p495.many";
+    node.end_line = 1;
+    node.properties_json = props;
+    ASSERT_GT(cbm_store_upsert_node(store, &node), 0);
+    free(props);
+    static const int budgets[] = {2500, 256, 128};
+    for (size_t i = 0; i < sizeof(budgets) / sizeof(budgets[0]); i++) {
+        char extra[64];
+        snprintf(extra, sizeof(extra), ",\"max_output_tokens\":%d", budgets[i]);
+        inner = snippet_json_2791(srv, project, "p495.many", extra, &doc);
+        root = doc ? yyjson_doc_get_root(doc) : NULL;
+        ASSERT_NOT_NULL(root);
+        ASSERT_TRUE(strlen(inner) <= (size_t)budgets[i] * 4U);
+        ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root, "definitions_total")), 400);
+        ASSERT_TRUE(yyjson_arr_size(yyjson_obj_get(root, "other_definitions")) < 399);
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(root, "source")), "OWN_0001\n");
+        yyjson_doc_free(doc);
+        free(inner);
+    }
+
+    cbm_mcp_server_free(srv);
+    th_rmtree(tmp);
+    PASS();
+}
+
 /* EVERY tool, not just the one that was reported.
  *
  * The duplication was invisible per-tool: each result looked reasonable on its
@@ -35933,6 +36102,8 @@ SUITE(mcp) {
     RUN_TEST(tool_get_code_snippet_pages_markdown_section_body);
     RUN_TEST(tool_get_code_snippet_omits_over_budget_whole_line);
     RUN_TEST(tool_get_code_snippet_pages_outline_rows_to_exact_budget);
+    RUN_TEST(tool_get_code_snippet_shows_every_cfg_twin_issue495);
+    RUN_TEST(tool_get_code_snippet_bounds_other_definitions_issue495);
     RUN_TEST(tool_search_graph_includes_node_properties);
     RUN_TEST(tool_search_graph_toon_never_leaks_internal_fields);
     RUN_TEST(tool_lean_defaults_schema_and_status);
