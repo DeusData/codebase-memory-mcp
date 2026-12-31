@@ -481,6 +481,17 @@ static inline bool cbm_pipeline_php_unindexed_row_verdict(const CBMResolvedCall 
     class_qn[class_len] = '\0';
     const char *class_name = cbm_lsp_bare_segment(class_qn);
     if (strcmp(rc->strategy, "php_static_unindexed") == 0) {
+        if (strchr(class_qn, '$')) {
+            return false; /* `$class::m()`: the source names no class */
+        }
+        /* An imported class may stand for its file, `<dirs>.Cache.php.__file__`:
+         * the file has the name of the class. */
+        static const char file_tail[] = ".php.__file__";
+        size_t tail = sizeof(file_tail) - SKIP_ONE;
+        if (class_len > tail && strcmp(class_qn + class_len - tail, file_tail) == 0) {
+            class_qn[class_len - tail] = '\0';
+            class_name = cbm_lsp_bare_segment(class_qn);
+        }
         return cbm_registry_php_static_outside(registry, gbuf, class_name, method_dot + SKIP_ONE);
     }
     return !cbm_registry_has_type_named(registry, class_name);

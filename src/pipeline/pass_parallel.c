@@ -3561,6 +3561,9 @@ static void lsp_idx_insert_php(cbm_pipeline_lsp_index_t *idx, CBMResolvedCall *r
         return;
     }
     idx->php_rows++;
+    if (!idx->php_static_answers && strcmp(row->strategy, "php_static_unindexed") == 0) {
+        idx->php_static_answers = cbm_ht_create(0);
+    }
     CBMHashTable **table = exact_site ? &idx->php_exact : &idx->php_legacy;
     if (!*table) {
         *table = cbm_ht_create(capacity);
@@ -3606,6 +3609,7 @@ void cbm_pipeline_lsp_index_build(cbm_pipeline_lsp_index_t *idx, const CBMResolv
     idx->php_legacy = NULL;
     idx->php_rows = 0;
     idx->php_complete = true;
+    idx->php_static_answers = NULL;
     if (!arr || arr->count <= 0) {
         return;
     }
@@ -3697,6 +3701,26 @@ void cbm_pipeline_lsp_index_free(cbm_pipeline_lsp_index_t *idx) {
         cbm_ht_free(idx->php_legacy);
         idx->php_legacy = NULL;
     }
+    cbm_ht_free(idx->php_static_answers); /* its keys are the rows' callees */
+    idx->php_static_answers = NULL;
+}
+
+/* The row's verdict, for a static call computed once per callee. */
+static bool lsp_idx_php_verdict(const cbm_pipeline_lsp_index_t *idx, const CBMResolvedCall *row,
+                                const cbm_registry_t *registry, const cbm_gbuf_t *gbuf) {
+    static const char yes[] = "yes";
+    static const char no[] = "no";
+    CBMHashTable *answers =
+        strcmp(row->strategy, "php_static_unindexed") == 0 ? idx->php_static_answers : NULL;
+    const char *known = answers ? cbm_ht_get(answers, row->callee_qn) : NULL;
+    if (known) {
+        return known == yes;
+    }
+    bool verdict = cbm_pipeline_php_unindexed_row_verdict(row, registry, gbuf);
+    if (answers) {
+        cbm_ht_set(answers, row->callee_qn, (void *)(verdict ? yes : no));
+    }
+    return verdict;
 }
 
 /* PHP's check for a receiver typed as a class the index does not hold
@@ -3756,7 +3780,7 @@ bool cbm_pipeline_lsp_index_php_receiver_unindexed(const cbm_pipeline_lsp_index_
             }
         }
         if (!scan) {
-            return first ? cbm_pipeline_php_unindexed_row_verdict(first, registry, gbuf) : false;
+            return first ? lsp_idx_php_verdict(idx, first, registry, gbuf) : false;
         }
     }
     atomic_fetch_add_explicit(&g_lsp_linear_fallback_rows, (uint64_t)arr->count,

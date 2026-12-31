@@ -59843,6 +59843,22 @@ static const char *const PHP_STATIC_FILES[][2] = {
                          "    public function declared() { return AgencyPolicy::create([]); }\n"
                          "    public function fromTrait() { return User::findBySlug('a'); }\n"
                          "}\n"},
+    /* A namespace that composer.json maps to a folder of another name: the
+     * import stands for the file of the class. */
+    {"composer.json", "{\"autoload\": {\"psr-4\": {\"Tool\\\\\": \"src/\"}}}\n"},
+    {"src/Cache.php", "<?php\nnamespace Tool;\nclass Cache {\n"
+                      "    public static function isUsable($path) { return true; }\n}\n"},
+    {"src/Disk/Store.php", "<?php\nnamespace Tool\\Disk;\nclass Store {\n"
+                           "    public static function isFull() { return false; }\n"
+                           "    public function used() { return 1; }\n}\n"},
+    {"src/Repo/Show.php", "<?php\nnamespace Tool\\Repo;\nuse Tool\\Config;\nuse Tool\\Cache;\n"
+                          "use Tool\\Disk;\n"
+                          "class Show {\n"
+                          "    public function mapped() { return Cache::isUsable('/x'); }\n"
+                          "    public function inNamespace() { return Disk\\Store::isFull(); }\n"
+                          "    public function variable($c) { return $c::isFull(); }\n"
+                          "    public function typed(Disk\\Store $s) { return $s->used(); }\n"
+                          "}\n"},
 };
 
 static int php_static_guess_case(bool parallel) {
@@ -59878,7 +59894,9 @@ static int php_static_guess_case(bool parallel) {
                 int want;
             } calls[] = {{"vendorParent", "create", 0}, {"vendorOnly", "forceMake", 0},
                          {"absent", "create", 0},       {"projectParent", "create", 1},
-                         {"declared", "create", 1},     {"fromTrait", "findBySlug", 1}};
+                         {"declared", "create", 1},     {"fromTrait", "findBySlug", 1},
+                         {"mapped", "isUsable", 1},     {"typed", "used", 1},
+                         {"inNamespace", "isFull", 1},  {"variable", "isFull", 1}};
             wrong = 0;
             for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
                 int got = named_edge_count(s, cbm_pipeline_project_name(pipeline), "CALLS",

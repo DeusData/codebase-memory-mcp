@@ -259,8 +259,11 @@ const char *php_resolve_class_name(PHPLSPContext *ctx, const char *name) {
     if (use_target) {
         if (*sep) {
             /* use App\\Models as M;  M\\User -> App.Models.User */
-            return cbm_arena_sprintf(ctx->arena, "%s%s", use_target,
-                                     php_ns_to_dot(ctx->arena, sep));
+            const char *rest = php_ns_to_dot(ctx->arena, sep);
+            const CBMRegisteredType *type = php_fqn_type_ns(ctx, use_target, rest);
+            return type && type->qualified_name
+                       ? type->qualified_name
+                       : cbm_arena_sprintf(ctx->arena, "%s.%s", use_target, rest);
         }
         return use_target;
     }
