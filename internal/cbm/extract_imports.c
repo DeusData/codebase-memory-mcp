@@ -40,6 +40,7 @@ static void parse_dart_imports(CBMExtractCtx *ctx);
 static void parse_haskell_imports(CBMExtractCtx *ctx);
 static void parse_zig_imports(CBMExtractCtx *ctx);
 static void parse_generic_imports(CBMExtractCtx *ctx, const char *node_type);
+static void parse_perl_imports(CBMExtractCtx *ctx);
 static void parse_wolfram_imports(CBMExtractCtx *ctx);
 static void parse_php_imports(CBMExtractCtx *ctx);
 static void parse_csharp_imports(CBMExtractCtx *ctx);
@@ -3730,6 +3731,60 @@ static void parse_generic_imports(CBMExtractCtx *ctx, const char *node_type) {
     ts_tree_cursor_delete(&cursor);
 }
 
+// --- Perl imports ---
+
+/* `require My::Other` and `require 'My/Other.pm'`: a module or file known from
+ * the text. `require $class`, an interpolated string and `require 5.010` are
+ * none. */
+static void perl_require_import(CBMExtractCtx *ctx, TSNode node) {
+    CBMArena *a = ctx->arena;
+    if (ts_node_named_child_count(node) == 0) {
+        return;
+    }
+    TSNode arg = ts_node_named_child(node, 0);
+    const char *kind = ts_node_type(arg);
+    bool quoted = strstr(kind, "string_literal") != NULL;
+    if (!quoted && strcmp(kind, "bareword") != 0) {
+        return;
+    }
+    char *path = strip_quotes(a, cbm_node_text(a, arg, ctx->source));
+    if (!path || !path[0] || (quoted && strpbrk(path, "$@\\"))) {
+        return;
+    }
+    /* The name bound is the module's last part: Other for My/Other.pm. */
+    const char *slash = strrchr(path, '/');
+    char *local = cbm_arena_strdup(a, slash ? slash + SKIP_ONE : path_last(a, path));
+    char *dot = quoted && local ? strrchr(local, '.') : NULL;
+    if (dot && dot != local) {
+        *dot = '\0';
+    }
+    CBMImport imp = {.local_name = local, .module_path = path};
+    cbm_imports_push(&ctx->result->imports, a, imp);
+}
+
+/* `use` and `require`, at any depth: `package Foo { use Bar; }`, a `require`
+ * in a sub or behind a condition. */
+static void parse_perl_imports(CBMExtractCtx *ctx) {
+    TSNodeStack stack;
+    ts_nstack_init(&stack, ctx, CBM_SZ_512);
+    ts_nstack_push(&stack, ctx->root);
+    while (stack.count > 0) {
+        TSNode node = ts_nstack_pop(&stack);
+        const char *kind = ts_node_type(node);
+        if (strcmp(kind, "use_statement") == 0) {
+            if (!try_generic_path_fields(ctx, node)) {
+                generic_import_from_text(ctx, node);
+            }
+            continue;
+        }
+        if (strcmp(kind, "require_expression") == 0) {
+            perl_require_import(ctx, node);
+            continue;
+        }
+        ts_nstack_push_children(&stack, node);
+    }
+}
+
 // --- Scala imports ---
 
 static char *scala_trim_span(CBMArena *a, const char *start, const char *end) {
@@ -6792,7 +6847,7 @@ void cbm_extract_imports(CBMExtractCtx *ctx) {
         parse_css_imports(ctx);
         break;
     case CBM_LANG_PERL:
-        parse_generic_imports(ctx, "use_statement");
+        parse_perl_imports(ctx);
         break;
     case CBM_LANG_GROOVY:
         parse_generic_imports(ctx, "groovy_import");

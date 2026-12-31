@@ -48576,6 +48576,133 @@ TEST(pkgmap_scan_repo_honors_discovery_exclusions) {
     PASS();
 }
 
+/* One walk rule for every walker (#802). Writes dir with a source file, a
+ * package.json naming @org/<name> and a tsconfig.json with an alias. */
+static void walk_rule_write_dir(const char *root, const char *dir, const char *name) {
+    char rel[CBM_SZ_256];
+    char text[CBM_SZ_256];
+    snprintf(rel, sizeof(rel), "%s/index.ts", dir);
+    write_temp_file(root, rel, "export function walked() { return 1; }\n");
+    snprintf(rel, sizeof(rel), "%s/package.json", dir);
+    snprintf(text, sizeof(text), "{\"name\":\"@org/%s\",\"main\":\"index.ts\"}\n", name);
+    write_temp_file(root, rel, text);
+    snprintf(rel, sizeof(rel), "%s/tsconfig.json", dir);
+    write_temp_file(root, rel, "{\"compilerOptions\":{\"paths\":{\"@x/*\":[\"./src/*\"]}}}\n");
+}
+
+enum { WALK_DISCOVERY = 1, WALK_ALIASES = 2, WALK_PACKAGES = 4, WALK_MANIFEST = 8, WALK_ALL = 15 };
+
+/* Which walkers reached dir, as a set of WALK_*; -1 when a walk failed. All of
+ * them get the exclusion list of one discovery run, as in the pipeline. */
+static int walk_rule_reached(const char *root, const char *dir, const char *name) {
+    cbm_discover_opts_t opts = {.mode = CBM_MODE_FULL};
+    cbm_file_info_t *files = NULL;
+    int count = 0;
+    char **excluded = NULL;
+    int excluded_count = 0;
+    if (cbm_discover_ex(root, &opts, &files, &count, &excluded, &excluded_count) != 0) {
+        return -1;
+    }
+    int reached = 0;
+    char rel[CBM_SZ_256];
+    snprintf(rel, sizeof(rel), "%s/index.ts", dir);
+    for (int i = 0; i < count; i++) {
+        reached |= strcmp(files[i].rel_path, rel) == 0 ? WALK_DISCOVERY : 0;
+    }
+    cbm_path_alias_collection_t *aliases =
+        cbm_load_path_aliases_excluded(root, excluded, excluded_count);
+    for (int i = 0; aliases && i < aliases->count; i++) {
+        reached |= strcmp(aliases->scopes[i].dir_prefix, dir) == 0 ? WALK_ALIASES : 0;
+    }
+    cbm_path_alias_collection_free(aliases);
+    cbm_pkg_entries_t entries;
+    cbm_pkg_entries_init(&entries);
+    cbm_pkgmap_scan_repo(root, &entries, excluded, excluded_count);
+    snprintf(rel, sizeof(rel), "@org/%s", name);
+    reached |= pkg_entries_has_name(&entries, rel) ? WALK_PACKAGES : 0;
+    cbm_pkg_entries_free(&entries);
+    cbm_file_hash_t *manifest = NULL;
+    int manifest_count = 0;
+    int rc = cbm_pipeline_build_semantic_manifest(NULL, "walk-rule", root, files, count, excluded,
+                                                  excluded_count, NULL, NULL, &manifest,
+                                                  &manifest_count);
+    snprintf(rel, sizeof(rel), "%s/package.json", dir);
+    for (int i = 0; i < manifest_count; i++) {
+        reached |= strcmp(manifest[i].rel_path, rel) == 0 ? WALK_MANIFEST : 0;
+    }
+    cbm_pipeline_free_semantic_manifest(manifest, manifest_count);
+    cbm_discover_free(files, count);
+    cbm_discover_free_excluded(excluded, excluded_count);
+    return rc == 0 ? reached : -1;
+}
+
+/* A .cbmignore negation holds for every walker: the directory is reached by
+ * discovery, the path-alias walk, the package-map walk and the manifest walk
+ * of incremental runs, or by none of them. The safety core stays skipped. */
+TEST(walkers_share_one_exclusion_rule) {
+    static const struct {
+        const char *dir;
+        const char *name;
+        int reached;
+    } dirs[] = {
+        {"dist/lib", "dist", WALK_ALL}, /* negated built-in skips */
+        {"vendor/lib", "vendor", WALK_ALL},
+        {"deploy/web", "deploy", WALK_ALL}, /* negated: walked in full */
+        {"build/lib", "build", WALK_ALL},   /* discovery walks these in full mode */
+        {".storybook", "storybook", WALK_ALL},
+        {"src/main/java/com/acme/target", "jvm", WALK_ALL}, /* a package, not build output */
+        {"target/lib", "target", 0},                        /* not negated */
+        {"ignored/lib", "ignored", 0},                      /* a .cbmignore rule */
+        {"node_modules/dep", "nm", 0},                      /* negated, but in the safety core */
+        {".worktrees/wt", "wt", 0},
+        {".claude-worktrees/wt", "cwt", 0},
+    };
+    enum { DIRS = sizeof(dirs) / sizeof(dirs[0]) };
+    char root[256];
+    snprintf(root, sizeof(root), "/tmp/cbm_walk_rule_XXXXXX");
+    if (!cbm_mkdtemp(root)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(root, ".cbmignore",
+                    "!dist/\n!vendor/\n!deploy/\nignored/\n"
+                    "!node_modules/\n!.worktrees/\n!.claude-worktrees/\n");
+    for (int i = 0; i < DIRS; i++) {
+        walk_rule_write_dir(root, dirs[i].dir, dirs[i].name);
+    }
+    int wrong = 0;
+    for (int i = 0; i < DIRS; i++) {
+        int reached = walk_rule_reached(root, dirs[i].dir, dirs[i].name);
+        if (reached != dirs[i].reached) {
+            printf("    %s: reached %d, expected %d\n", dirs[i].dir, reached, dirs[i].reached);
+            wrong++;
+        }
+    }
+    th_rmtree(root);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* A discovery run that excluded nothing still says so: its empty list is not
+ * "no list", for which the walkers fall back to the built-in names. */
+TEST(walkers_honor_negation_when_nothing_is_excluded) {
+    char root[256];
+    snprintf(root, sizeof(root), "/tmp/cbm_walk_none_XXXXXX");
+    if (!cbm_mkdtemp(root)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(root, ".cbmignore", "!vendor/\n");
+    walk_rule_write_dir(root, "vendor/lib", "vendor");
+    int reached = walk_rule_reached(root, "vendor/lib", "vendor");
+    /* no discovery run: the built-in names decide */
+    cbm_path_alias_collection_t *aliases = cbm_load_path_aliases_excluded(root, NULL, 0);
+    bool unlisted = aliases != NULL;
+    cbm_path_alias_collection_free(aliases);
+    th_rmtree(root);
+    ASSERT_EQ(reached, WALK_ALL);
+    ASSERT_FALSE(unlisted);
+    PASS();
+}
+
 /* ── Git history tests (port of githistory_test.go) ────────────── */
 
 /* Port of Go TestIsTrackableFile from githistory_test.go */
@@ -61752,6 +61879,8 @@ SUITE(pipeline_c) {
     /* Discovery-exclusion plumbing in auxiliary repo walks (#792) */
     RUN_TEST(pipeline_relpath_excluded_boundary);
     RUN_TEST(pkgmap_scan_repo_honors_discovery_exclusions);
+    RUN_TEST(walkers_share_one_exclusion_rule);
+    RUN_TEST(walkers_honor_negation_when_nothing_is_excluded);
     /* Function registry / resolver */
     RUN_TEST(registry_resolve_single_candidate);
     RUN_TEST(registry_fuzzy_nonexistent);

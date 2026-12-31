@@ -72,6 +72,16 @@
  * therefore holds the pubspecs, not the Dart files; an edited pubspec declines
  * the closure repair.
  *
+ * Perl names a module, `use My::Other` or `require My::Other`, which is the
+ * path My/Other.pm below a directory of @INC (`require 'My/Other.pm'` spells
+ * that path). The index does not know @INC, so the rule reads the usual
+ * layout: first the nearest `lib` directory beside or above the importing file
+ * (lib/My/Other.pm at the root, dist/lib/My/Other.pm for a file of dist/),
+ * then the path from the importing file's directory (scripts/Util.pm for
+ * scripts/run.pl), then the one indexed file whose path ends with the module's. A file below a
+ * `lib` is the module its path from that `lib` spells, so `use Carp` never
+ * names lib/My/Carp.pm. Several files, or none, are no edge.
+ *
  * Lifted from the parked include-scope branch (round 5, include_scope.c
  * section 2): its bases, exactly-one, tail index and import node; the shell
  * and Make evaluated paths and run directories stay there.
@@ -107,6 +117,9 @@ typedef struct {
     /* a Dart URI (`package:`, `dart:`, else relative to the importing file)
      * instead of the bases and tail below */
     bool dart_uri;
+    /* a Perl module name (`My::Other`) or a path in @INC (`My/Other.pm`)
+     * instead of the bases and tail below */
+    bool perl_module;
     /* an import whose path does not end in one of `suffixes` is not a path
      * the rule reads (Protobuf: a row that names no `.proto` file) */
     bool path_needs_suffix;
@@ -154,7 +167,7 @@ typedef enum {
     CBM_INCLUDE_PATH_FILE,           /* names one indexed file (path in the buffer) */
     CBM_INCLUDE_PATH_NONE,           /* a path whose file the rule cannot tell (several, unknown) */
     /* No indexed file can be selected: the path is absent, or the CFML
-     * mapping rule has no unique match; Dart: the one path the URI names is
+     * mapping rule or the Perl module rule has no unique match; Dart: the one path the URI names is
      * not indexed, or the URI names an SDK library or a package outside the
      * repository */
     CBM_INCLUDE_PATH_NO_FILE,
@@ -245,7 +258,7 @@ bool cbm_include_path_accepts(const cbm_pipeline_ctx_t *ctx, const char *rel, CB
                               const CBMImport *imp, const cbm_gbuf_node_t *target);
 
 /* The semantic-manifest key of the universe: every indexed path whose set
- * decides answers for other paths (a name the Protobuf and Make rows keep, and
+ * decides answers for other paths (a name the Protobuf, Make and Perl rows keep, and
  * every pubspec.yaml; not a Dart file; every path when the repository holds a
  * CFML file, since a template may name any file), sorted, hashed. Reads the
  * list only (no disk). Returns 0, or -1 on allocation failure. */

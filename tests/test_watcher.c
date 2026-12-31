@@ -48,6 +48,25 @@ static const char *wt_path(char *buf, size_t n, const char *dir, const char *rel
     return buf;
 }
 
+#if !defined(_WIN32)
+static bool wt_git_trace_has_submodule(const char *path) {
+    FILE *fp = cbm_fopen(path, "rb");
+    if (!fp) {
+        return false;
+    }
+    bool found = false;
+    char line[CBM_SZ_4K];
+    while (fgets(line, sizeof(line), fp)) {
+        if (strstr(line, "submodule")) {
+            found = true;
+            break;
+        }
+    }
+    (void)fclose(fp);
+    return found;
+}
+#endif
+
 /* ══════════════════════════════════════════════════════════════════
  *  ADAPTIVE INTERVAL
  * ══════════════════════════════════════════════════════════════════ */
@@ -1726,6 +1745,68 @@ TEST(watcher_detects_dirty_worktree) {
     th_rmtree(tmpdir);
     PASS();
 }
+
+#if !defined(_WIN32)
+TEST(watcher_skips_submodule_probe_without_gitmodules_issue3693) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_watcher_no_submodules_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("cbm_mkdtemp failed");
+    }
+    if (wt_git(tmpdir, "init -q") != 0) {
+        th_rmtree(tmpdir);
+        FAIL("git init failed");
+    }
+
+    char package_dir[300];
+    char trace_path[300];
+    char gitmodules_path[300];
+    wt_path(package_dir, sizeof(package_dir), tmpdir, "pkg");
+    wt_path(trace_path, sizeof(trace_path), tmpdir, "git-trace.log");
+    wt_path(gitmodules_path, sizeof(gitmodules_path), tmpdir, ".gitmodules");
+    if (mkdir(package_dir, 0755) != 0) {
+        th_rmtree(tmpdir);
+        FAIL("mkdir failed");
+    }
+    char source_path[300];
+    th_write_file(wt_path(source_path, sizeof(source_path), package_dir, "file.txt"), "hello\n");
+    wt_git(tmpdir, "add pkg/file.txt");
+    wt_git(tmpdir, "commit -q -m init");
+
+    const char *previous_trace = getenv("GIT_TRACE");
+    char *saved_trace = previous_trace ? strdup(previous_trace) : NULL;
+    ASSERT_EQ(cbm_setenv("GIT_TRACE", trace_path, 1), 0);
+
+    cbm_store_t *store = cbm_store_open_memory();
+    cbm_watcher_t *w = cbm_watcher_new(store, index_callback, NULL);
+    cbm_watcher_watch(w, "no-submodules", package_dir);
+    index_call_count = 0;
+    cbm_watcher_poll_once(w);
+    bool probed_without_gitmodules = wt_git_trace_has_submodule(trace_path);
+
+    /* The config lives at the repository root even when the watched root is a
+     * monorepo sub-package. Its later addition must re-enable the probe. */
+    th_write_file(trace_path, "");
+    th_write_file(gitmodules_path, "");
+    cbm_watcher_touch(w, "no-submodules");
+    cbm_watcher_poll_once(w);
+    bool probed_with_gitmodules = wt_git_trace_has_submodule(trace_path);
+
+    cbm_watcher_free(w);
+    cbm_store_close(store);
+    if (saved_trace) {
+        cbm_setenv("GIT_TRACE", saved_trace, 1);
+        free(saved_trace);
+    } else {
+        cbm_unsetenv("GIT_TRACE");
+    }
+    th_rmtree(tmpdir);
+
+    ASSERT_FALSE(probed_without_gitmodules);
+    ASSERT_TRUE(probed_with_gitmodules);
+    PASS();
+}
+#endif
 
 TEST(watcher_identical_watch_preserves_dirty_baseline) {
     char tmpdir[256];
@@ -4960,6 +5041,9 @@ SUITE(watcher) {
 #endif
     RUN_TEST(watcher_detects_sha256_git_commit);
     RUN_TEST(watcher_detects_dirty_worktree);
+#if !defined(_WIN32)
+    RUN_TEST(watcher_skips_submodule_probe_without_gitmodules_issue3693);
+#endif
     RUN_TEST(watcher_identical_watch_preserves_dirty_baseline);
     RUN_TEST(watcher_detects_new_file);
     RUN_TEST(watcher_no_change_no_reindex);
