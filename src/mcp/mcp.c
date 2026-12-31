@@ -283,7 +283,7 @@ int cbm_jsonrpc_parse(const char *line, cbm_jsonrpc_request_t *out) {
     if (v_id) {
         out->has_id = true;
         if (yyjson_is_int(v_id)) {
-            out->id = yyjson_get_int(v_id);
+            out->id = yyjson_get_sint(v_id);
         } else if (yyjson_is_str(v_id)) {
             /* JSON-RPC 2.0 §4 permits string ids (Claude Desktop uses them).
              * Preserve verbatim instead of coercing via strtol (issue #253). */
@@ -527,7 +527,7 @@ bool cbm_mcp_cancel_request_matches(const char *params_json, int64_t active_id,
             matches =
                 yyjson_is_str(request_id) && strcmp(yyjson_get_str(request_id), active_id_str) == 0;
         } else {
-            matches = yyjson_is_int(request_id) && yyjson_get_int(request_id) == active_id;
+            matches = yyjson_is_int(request_id) && yyjson_get_sint(request_id) == active_id;
         }
     }
 

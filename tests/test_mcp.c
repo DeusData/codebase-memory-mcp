@@ -1165,6 +1165,30 @@ TEST(jsonrpc_parse_string_id_issue253) {
     PASS();
 }
 
+/* Numeric JSON-RPC ids above INT_MAX must survive parsing and formatting.
+ * yyjson_get_int() returns a 32-bit int, so it truncated ids like
+ * 9007199254740991 (2^53-1, used by clients that generate random ids). */
+TEST(jsonrpc_parse_large_numeric_id) {
+    const char *line = "{\"jsonrpc\":\"2.0\",\"id\":9007199254740991,"
+                       "\"method\":\"initialize\"}";
+    cbm_jsonrpc_request_t req = {0};
+    int rc = cbm_jsonrpc_parse(line, &req);
+    ASSERT_EQ(rc, 0);
+    ASSERT_TRUE(req.has_id);
+    ASSERT_EQ(req.id, 9007199254740991LL);
+    cbm_jsonrpc_request_free(&req);
+
+    cbm_jsonrpc_response_t resp = {
+        .id = 9007199254740991LL,
+        .result_json = "{\"ok\":true}",
+    };
+    char *json = cbm_jsonrpc_format_response(&resp);
+    ASSERT_NOT_NULL(json);
+    ASSERT_NOT_NULL(strstr(json, "\"id\":9007199254740991"));
+    free(json);
+    PASS();
+}
+
 /* issue #253: the response must echo the string id verbatim, not as a number. */
 TEST(jsonrpc_format_response_string_id_issue253) {
     cbm_jsonrpc_response_t resp = {
@@ -2080,6 +2104,10 @@ TEST(mcp_cancel_matches_request_id) {
     ASSERT_FALSE(cbm_mcp_cancel_request_matches("{\"requestId\":\"call-2\"}", -1, "call-1"));
     ASSERT_FALSE(cbm_mcp_cancel_request_matches("{\"requestId\":7}", -1, "7"));
     ASSERT_FALSE(cbm_mcp_cancel_request_matches("{}", 7, NULL));
+    ASSERT_TRUE(cbm_mcp_cancel_request_matches("{\"requestId\":9007199254740991}",
+                                               9007199254740991LL, NULL));
+    ASSERT_FALSE(cbm_mcp_cancel_request_matches("{\"requestId\":9007199254740991}",
+                                                9007199254740992LL, NULL));
     PASS();
 }
 
@@ -35513,6 +35541,7 @@ SUITE(mcp) {
     RUN_TEST(tree_table_uses_prefix_dictionary_only_when_it_materially_wins);
     RUN_TEST(jsonrpc_parse_tools_call);
     RUN_TEST(jsonrpc_parse_string_id_issue253);
+    RUN_TEST(jsonrpc_parse_large_numeric_id);
     RUN_TEST(jsonrpc_format_response_string_id_issue253);
 
     /* JSON-RPC parsing — edge cases */
