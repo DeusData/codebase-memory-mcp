@@ -1947,6 +1947,7 @@ static const CBMType *cs_eval_member_access_type(CSLSPContext *ctx, TSNode node)
     const char *f_frontier[CS_LSP_PARENT_WALK_MAX];
     int f_count = 0;
     f_frontier[f_count++] = type_qn;
+    size_t module_len = ctx->module_qn ? strlen(ctx->module_qn) : 0;
     for (int fi = 0; fi < f_count; fi++) {
         const CBMRegisteredType *cur = cs_lookup_type_qn(ctx, f_frontier[fi]);
         if (!cur) {
@@ -1965,9 +1966,17 @@ static const CBMType *cs_eval_member_access_type(CSLSPContext *ctx, TSNode node)
                 }
             }
         }
+        bool here = module_len > 0 &&
+                    strncmp(cur->qualified_name, ctx->module_qn, module_len) == 0 &&
+                    cur->qualified_name[module_len] == '.';
         if (cur->embedded_types) {
             for (int e = 0; cur->embedded_types[e] && f_count < CS_LSP_PARENT_WALK_MAX; e++) {
-                const char *parent = cs_resolve_type_name(ctx, cur->embedded_types[e]);
+                /* A base no type is known for stays as written: only in this
+                 * file does the name mean what it means there. */
+                const char *parent = cur->embedded_types[e];
+                if (here && !cs_lookup_type_qn(ctx, parent)) {
+                    parent = cs_resolve_type_name(ctx, parent);
+                }
                 if (!parent) {
                     continue;
                 }

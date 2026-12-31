@@ -44862,6 +44862,61 @@ TEST(pipeline_csharp_return_type_of_the_overload_that_fits) {
     PASS();
 }
 
+static const char *const cs_unknown_base_files[] = {"Aaa.cs", "Holder.cs", "Own.cs",
+                                                    "Sub.cs", "Tool.cs",   "Use.cs"};
+static const char *const cs_unknown_base_contents[] = {
+    ("namespace N.Aaa;\n"
+     "\n"
+     "public class Aaa\n"
+     "{\n"
+     "    public void Refresh() { }\n"
+     "}\n"),
+    ("namespace N.Other;\n"
+     "\n"
+     "public class Holder\n"
+     "{\n"
+     "    public N.T.Tool Inherited;\n"
+     "}\n"),
+    ("namespace N.L;\n"
+     "\n"
+     "public class Own : N.Other.Holder\n"
+     "{\n"
+     "}\n"),
+    ("using Pack;\n"
+     "\n"
+     "namespace N.L;\n"
+     "\n"
+     "public class Sub : Holder\n"
+     "{\n"
+     "}\n"),
+    ("namespace N.T;\n"
+     "\n"
+     "public class Tool\n"
+     "{\n"
+     "    public void Refresh() { }\n"
+     "}\n"),
+    ("using N.L;\n"
+     "using N.Other;\n"
+     "\n"
+     "namespace N.U;\n"
+     "\n"
+     "public class Use\n"
+     "{\n"
+     "    public void Known(Own o) { o.Inherited.Refresh(); }\n"
+     "    public void Unknown(Sub s) { s.Inherited.Refresh(); }\n"
+     "}\n")};
+static const cs_wanted_call_t cs_unknown_base_calls[] = {
+    {"Use.Use.Known", "Tool.Tool.Refresh", true}, {"Use.Use.Unknown", "Tool.Tool.Refresh", false}};
+
+/* Holder of a package: that the calling file reaches a project class Holder says
+ * nothing about Sub's base. */
+TEST(pipeline_csharp_unknown_base_is_not_the_callers_class) {
+    ASSERT_TRUE(cs_calls_on_routes(
+        cs_unknown_base_files, cs_unknown_base_contents, 6, cs_unknown_base_calls,
+        (int)(sizeof(cs_unknown_base_calls) / sizeof(cs_unknown_base_calls[0]))));
+    PASS();
+}
+
 /* C# local functions do not have graph nodes yet. Their calls must stay
  * attributed to the enclosing method, whose definition span contains the call
  * site, instead of falling back to the file node (#2964). */
@@ -62236,6 +62291,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_calls_inside_nested_type_issue2876);
     RUN_TEST(pipeline_csharp_member_of_cross_file_base_issue2876);
     RUN_TEST(pipeline_csharp_member_type_is_read_with_its_files_usings);
+    RUN_TEST(pipeline_csharp_unknown_base_is_not_the_callers_class);
     RUN_TEST(pipeline_csharp_return_type_of_the_overload_that_fits);
     RUN_TEST(pipeline_csharp_only_parameters_are_counted);
     RUN_TEST(pipeline_csharp_alias_of_the_declaring_file_counts);
