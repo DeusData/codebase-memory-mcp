@@ -1576,6 +1576,9 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
      * Go struct or a Python class serves (CBM_PROP_GRPC_SERVES): a re-parsed
      * file's methods get their HANDLES by it (create_grpc_handles).
      *
+     * And the URLs of a JS/TS constant (CBM_PROP_URL_CONSTANTS, #1147): a
+     * re-resolved caller that imports it takes its URL from them.
+     *
      * And the type of a Go field that may hold an HTTP handler: a re-resolved
      * route finds its handler by it (go_handler_field). */
     sqlite3_stmt *stmt = NULL;
@@ -1586,6 +1589,10 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
             " AND instr(properties, '\"http_client\"') > 0"
             " THEN json_object('http_client', json_extract(properties, '$.http_client'),"
             " 'http_base_url', json_extract(properties, '$.http_base_url'))"
+            " WHEN label = 'Variable'"
+            " AND instr(properties, '\"" CBM_PROP_URL_CONSTANTS "\"') > 0"
+            " THEN json_object('" CBM_PROP_URL_CONSTANTS "',"
+            " json_extract(properties, '$." CBM_PROP_URL_CONSTANTS "'))"
             " WHEN instr(properties, '\"param_default_mask\"') > 0"
             " THEN json_object('param_default_mask', json_extract(properties, "
             "'$.param_default_mask'),"

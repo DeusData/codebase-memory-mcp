@@ -17,6 +17,7 @@
 enum { FOLD_BUF = 512, FOLD_MAX_DEPTH = 16, FOLD_MAX_OBJ_DEPTH = 4, FOLD_NAME_BUF = 256 };
 
 static const char k_unknown[] = "{}";
+static const char k_ref_open[] = "{@"; /* "{@NAME.KEY}": CBMCallUrlRef */
 
 bool cbm_url_fold_lang(CBMLanguage lang) {
     return lang == CBM_LANG_PYTHON || lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT ||
@@ -259,12 +260,31 @@ static bool dotted_name(CBMExtractCtx *ctx, TSNode node, char *out, size_t cap, 
     return p && snprintf(out + used, cap - used, ".%s", p) < (int)(cap - used);
 }
 
+/* The first segment of a dotted name is bound by an import of the file. */
+static bool is_imported_name(const CBMExtractCtx *ctx, const char *name) {
+    size_t root = strcspn(name, ".");
+    const CBMImportArray *imports = &ctx->result->imports;
+    for (int i = 0; i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (cbm_import_binds_local(imp) && imp->local_name && strlen(imp->local_name) == root &&
+            memcmp(imp->local_name, name, root) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static const char *fold_reference(CBMExtractCtx *ctx, TSNode node, bool url) {
     char name[FOLD_NAME_BUF];
     if (!dotted_name(ctx, node, name, sizeof(name), 0)) {
         return NULL;
     }
-    return lookup_constant(ctx, name, url);
+    const char *v = lookup_constant(ctx, name, url);
+    if (!v && ctx->fold_import_refs && is_imported_name(ctx, name)) {
+        ctx->fold_import_ref_seen = true;
+        return cbm_arena_sprintf(ctx->arena, "%s%s}", k_ref_open, name);
+    }
+    return v;
 }
 
 /* Type-only wrappers and grouping: `x as const`, `x satisfies T`, `x!`, `(x)`. */
@@ -598,4 +618,131 @@ const char *cbm_url_fold_call_raw(CBMExtractCtx *ctx, TSNode arg) {
     }
     const char *s = fold_node(ctx, arg, 0, false);
     return s && has_literal_text(s) ? s : NULL;
+}
+
+/* --- constants of another module (JS/TS, #1147) ----------------------- */
+
+static bool js_ts_lang(CBMLanguage lang) {
+    return lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX;
+}
+
+const char *cbm_url_fold_import_ref(CBMExtractCtx *ctx, TSNode arg) {
+    if (!js_ts_lang(ctx->language) || ts_node_is_null(arg) || !is_foldable_arg(arg)) {
+        return NULL;
+    }
+    ctx->fold_import_refs = true;
+    ctx->fold_import_ref_seen = false;
+    const char *s = fold_node(ctx, arg, 0, true);
+    ctx->fold_import_refs = false;
+    return ctx->fold_import_ref_seen ? s : NULL;
+}
+
+/* A value worth keeping for the importers: a path, a relative path of two
+ * segments or more, or a web address without a user part. Any other string
+ * (a label, a key, a connection string) stays out of the graph. A space or a
+ * quote would also break the property's plain list. */
+static bool is_url_constant(const char *v) {
+    for (const char *p = v; *p; p++) {
+        if (iscntrl((unsigned char)*p) || strchr(" \"\\", *p)) {
+            return false;
+        }
+    }
+    if (strstr(v, "://")) {
+        return strncmp(v, "http", strlen("http")) == 0 && !strchr(v, '@');
+    }
+    const char *path = at_placeholder(v) ? v + PAIR_LEN : v;
+    return path[0] == '/' ? cbm_url_has_literal_path(path) : relative_path_shaped(path);
+}
+
+/* Entry `i` of the map as a member of the constant `name`: "" for the constant
+ * itself, "KEY" for name.KEY; NULL when it is none or holds no URL. */
+static const char *url_constant_member(const CBMStringConstantMap *map, int i, const char *name,
+                                       const char **value) {
+    size_t len = strlen(name);
+    if (map->is_url_builder[i] || strncmp(map->names[i], name, len) != 0) {
+        return NULL;
+    }
+    const char *member = map->names[i] + len;
+    *value = map->url_values[i] ? map->url_values[i] : map->values[i];
+    if ((*member != '\0' && *member != '.') || strpbrk(member, " =\"\\\t\r\n") || !*value ||
+        !is_url_constant(*value)) {
+        return NULL;
+    }
+    return *member == '.' ? member + SKIP_ONE : member;
+}
+
+static const char *url_constants_of(CBMExtractCtx *ctx, const char *name) {
+    const CBMStringConstantMap *map = &ctx->string_constants;
+    const char *value = NULL;
+    size_t size = 0;
+    for (int i = 0; i < map->count; i++) {
+        const char *member = url_constant_member(map, i, name, &value);
+        size += member ? strlen(member) + strlen(value) + PAIR_LEN : 0; /* '=' and ' ' */
+    }
+    char *list = size ? cbm_arena_alloc(ctx->arena, size) : NULL;
+    size_t at = 0;
+    for (int i = 0; list && i < map->count; i++) {
+        const char *member = url_constant_member(map, i, name, &value);
+        if (member) {
+            at += (size_t)snprintf(list + at, size - at, "%s%s=%s", at ? " " : "", member, value);
+        }
+    }
+    return list;
+}
+
+void cbm_url_fold_export_constants(CBMExtractCtx *ctx) {
+    if (!js_ts_lang(ctx->language) || ctx->string_constants.count == 0) {
+        return;
+    }
+    for (int i = 0; i < ctx->result->defs.count; i++) {
+        CBMDefinition *d = &ctx->result->defs.items[i];
+        if (!d->label || strcmp(d->label, "Variable") != 0 || !d->name || d->parent_class) {
+            continue;
+        }
+        const char *list = url_constants_of(ctx, d->name);
+        if (list) {
+            d->extra_props =
+                cbm_props_with_pair(ctx->arena, d->extra_props, CBM_PROP_URL_CONSTANTS, list);
+        }
+    }
+}
+
+bool cbm_url_fold_resolve_refs(const char *url, cbm_url_constant_fn constant, void *ud, char *out,
+                               size_t out_sz) {
+    fold_buf_t b = {.len = 0, .url = true};
+    b.text[0] = '\0';
+    bool known = false;
+    for (const char *p = url; *p;) {
+        const char *close = strncmp(p, k_ref_open, PAIR_LEN) == 0 ? strchr(p, '}') : NULL;
+        const char *text = close ? p + PAIR_LEN : p;
+        const char *end = close ? close : strstr(p + SKIP_ONE, k_ref_open);
+        size_t len = end ? (size_t)(end - text) : strlen(text);
+        char piece[FOLD_BUF];
+        if (len >= sizeof(piece)) {
+            return false;
+        }
+        memcpy(piece, text, len);
+        piece[len] = '\0';
+        const char *next = text + len + (close ? SKIP_ONE : 0);
+        char value[FOLD_BUF];
+        bool found = close && constant(ud, piece, value, sizeof(value));
+        known = known || found;
+        /* As in finish(): a base is a constant with something after it. */
+        b.base_ref = b.base_ref || (found && p == url && *next);
+        buf_append(&b, !close ? piece : found ? value : k_unknown);
+        p = next;
+    }
+    if (!known || b.overflow) {
+        return false;
+    }
+    /* The path after an unresolvable base, never the base. */
+    bool open = at_placeholder(b.text);
+    const char *s = open ? b.text + PAIR_LEN : b.text;
+    bool web = strstr(s, "://") != NULL;
+    bool absolute = s[0] == '/' ? cbm_url_has_literal_path(s) : web && !open;
+    if (!absolute && (web || !(open || b.base_ref) || !relative_path_shaped(s))) {
+        return false;
+    }
+    int n = snprintf(out, out_sz, "%s%s", absolute ? "" : "/", s);
+    return n > 0 && (size_t)n < out_sz;
 }
