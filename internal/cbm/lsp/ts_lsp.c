@@ -1465,7 +1465,8 @@ static const char *ts_import_export_name(const TSLSPContext *ctx, const char *lo
         return local;
     for (int i = 0; i < ctx->import_alias_count; i++) {
         if (strcmp(ctx->import_alias_locals[i], local) == 0)
-            return ctx->import_alias_exports[i];
+            return strcmp(ctx->import_alias_exports[i], local) == 0 ? local
+                                                                    : ctx->import_alias_exports[i];
     }
     return local;
 }
@@ -4621,6 +4622,7 @@ void ts_lsp_add_import(TSLSPContext *ctx, const char *local_name, const char *mo
     ctx->import_count++;
 }
 
+/* The first alias of a local counts (ts_import_export_name). */
 static void ts_lsp_add_import_alias(TSLSPContext *ctx, const char *local, const char *exported) {
     if ((size_t)ctx->import_alias_count == ctx->import_alias_capacity) {
         /* The arena retains old arrays: grow geometrically so collecting A
@@ -4643,6 +4645,19 @@ static void ts_lsp_add_import_alias(TSLSPContext *ctx, const char *local, const 
     ctx->import_alias_locals[ctx->import_alias_count] = local;
     ctx->import_alias_exports[ctx->import_alias_count] = exported;
     ctx->import_alias_count++;
+}
+
+/* Add the imports that the cross-file pass has resolved. `exports` (nullable) holds
+ * the name of an import in its module where the import statement does not say it. */
+static void ts_lsp_add_imports(TSLSPContext *ctx, const char **names, const char **qns,
+                               const char **exports, int count) {
+    for (int i = 0; names && qns && i < count; i++) {
+        if (!names[i] || !qns[i])
+            continue;
+        ts_lsp_add_import(ctx, names[i], qns[i]);
+        if (exports && exports[i])
+            ts_lsp_add_import_alias(ctx, names[i], exports[i]);
+    }
 }
 
 static void ts_lsp_add_namespace_import(TSLSPContext *ctx, const char *local) {
@@ -6972,7 +6987,7 @@ void cbm_run_ts_lsp_cross_with_registry(CBMArena *arena, const char *source, int
                                         TSTree *cached_tree, CBMResolvedCallArray *out) {
     cbm_run_ts_lsp_cross_with_registry_scoped(
         arena, source, source_len, module_qn, module_qn, js_mode, jsx_mode, dts_mode, reg, defs,
-        def_count, import_names, import_qns, import_count, cached_tree, out);
+        def_count, import_names, import_qns, NULL, import_count, cached_tree, out);
 }
 
 void cbm_run_ts_lsp_cross_with_registry_scoped(CBMArena *arena, const char *source, int source_len,
@@ -6980,8 +6995,8 @@ void cbm_run_ts_lsp_cross_with_registry_scoped(CBMArena *arena, const char *sour
                                                bool js_mode, bool jsx_mode, bool dts_mode,
                                                CBMTypeRegistry *reg, CBMLSPDef *defs, int def_count,
                                                const char **import_names, const char **import_qns,
-                                               int import_count, TSTree *cached_tree,
-                                               CBMResolvedCallArray *out) {
+                                               const char **import_exports, int import_count,
+                                               TSTree *cached_tree, CBMResolvedCallArray *out) {
     if (!arena || !out || !reg)
         return;
 
@@ -7032,11 +7047,7 @@ void cbm_run_ts_lsp_cross_with_registry_scoped(CBMArena *arena, const char *sour
                 out);
     ctx.caller_scope_qn = caller_scope_qn;
     ctx.cross_file_mode = true;
-    for (int i = 0; i < import_count; i++) {
-        if (import_names && import_qns && import_names[i] && import_qns[i]) {
-            ts_lsp_add_import(&ctx, import_names[i], import_qns[i]);
-        }
-    }
+    ts_lsp_add_imports(&ctx, import_names, import_qns, import_exports, import_count);
     ts_lsp_collect_import_aliases(&ctx, root);
 
     ast_sweep_shapes(&ctx, root, &overlay);
@@ -7056,15 +7067,16 @@ void cbm_run_ts_lsp_cross(CBMArena *arena, const char *source, int source_len,
                           const char **import_qns, int import_count, TSTree *cached_tree,
                           CBMResolvedCallArray *out) {
     cbm_run_ts_lsp_cross_scoped(arena, source, source_len, module_qn, module_qn, js_mode, jsx_mode,
-                                dts_mode, defs, def_count, import_names, import_qns, import_count,
-                                cached_tree, out);
+                                dts_mode, defs, def_count, import_names, import_qns, NULL,
+                                import_count, cached_tree, out);
 }
 
 void cbm_run_ts_lsp_cross_scoped(CBMArena *arena, const char *source, int source_len,
                                  const char *module_qn, const char *caller_scope_qn, bool js_mode,
                                  bool jsx_mode, bool dts_mode, CBMLSPDef *defs, int def_count,
                                  const char **import_names, const char **import_qns,
-                                 int import_count, TSTree *cached_tree, CBMResolvedCallArray *out) {
+                                 const char **import_exports, int import_count, TSTree *cached_tree,
+                                 CBMResolvedCallArray *out) {
     if (!arena || !out)
         return;
 
@@ -7268,11 +7280,7 @@ void cbm_run_ts_lsp_cross_scoped(CBMArena *arena, const char *source, int source
     ctx.cross_file_mode = true;
 
     // Add imports early so type passes can resolve imported types.
-    for (int i = 0; i < import_count; i++) {
-        if (import_names && import_qns && import_names[i] && import_qns[i]) {
-            ts_lsp_add_import(&ctx, import_names[i], import_qns[i]);
-        }
-    }
+    ts_lsp_add_imports(&ctx, import_names, import_qns, import_exports, import_count);
     ts_lsp_collect_import_aliases(&ctx, root);
 
     ast_sweep_shapes(&ctx, root, &reg);

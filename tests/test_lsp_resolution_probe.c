@@ -2354,6 +2354,148 @@ TEST(lrp_ts_import_without_a_name_binds_nothing) {
     PASS();
 }
 
+/* A default export is reached under whatever name an import gives it: directly, through
+ * a file that exports it under a name or as its own default, through two of them, and
+ * through one that imports it first. The name says nothing about the definition, so an
+ * element or a call used to end nowhere or at a function that happened to have the
+ * name; decoy.tsx has one of each. `export *` passes no default on. */
+TEST(lrp_ts_default_export_is_reached_under_any_name) {
+    static const LRP_File f[] = {
+        {"src/ui/Pill/index.tsx", "const Pill = () => <span />;\nexport default Pill;\n"},
+        {"src/ui/Card.tsx", "export default function Card() { return <div />; }\n"},
+        {"src/ui/Chip.tsx", "function Chip() { return <i />; }\nexport { Chip as default };\n"},
+        {"src/ui/Tabs.ts", "export default class Tabs { open() { return 1; } }\n"},
+        {"src/ui/parts.ts", "export { default as Inner } from './Pill';\n"},
+        {"src/ui/on.ts", "export { default } from './Card';\n"},
+        {"src/ui/chips.ts", "import C from './Chip';\nexport default C;\n"},
+        {"src/ui/stars.ts", "export * from './Pill';\n"},
+        {"src/ui/index.ts", "import Chip from './Chip';\n"
+                            "export { default as Pill } from './Pill';\n"
+                            "export { default as Tabs } from './Tabs';\n"
+                            "export * from './parts';\n"
+                            "export { Chip };\n"},
+        {"src/decoy.tsx", "export function Pill() { return <b />; }\n"
+                          "export function Tag() { return <b />; }\n"
+                          "export function Chip() { return <b />; }\n"
+                          "export class Tabs { open() { return 2; } }\n"
+                          "export function Badge() { return <b />; }\n"
+                          "export function Mark() { return <b />; }\n"
+                          "export function Front() { return <b />; }\n"
+                          "export function Small() { return <b />; }\n"
+                          "export function None() { return <b />; }\n"},
+        {"src/app.tsx", "import { Pill, Inner as Tag, Chip, Tabs } from './ui';\n"
+                        "import Badge from './ui/Pill';\n"
+                        "import { default as Mark } from './ui/Card';\n"
+                        "import Front from './ui/on';\n"
+                        "import Small from './ui/chips';\n"
+                        "import None from './ui/stars';\n"
+                        "export function viaIndex() { return <Pill />; }\n"
+                        "export function viaTwo() { return <Tag />; }\n"
+                        "export function viaImport() { return <Chip />; }\n"
+                        "export function aClass() { return new Tabs().open(); }\n"
+                        "export function direct() { return <Badge />; }\n"
+                        "export function directCall() { return Badge(); }\n"
+                        "export function byItsName() { return Mark(); }\n"
+                        "export function passedOn() { return <Front />; }\n"
+                        "export function madeDefault() { return Small(); }\n"
+                        "export function viaStar() { return <None />; }\n"},
+    };
+    static const lrp_reach_t rows[] = {
+        {"app.viaIndex", "ui.Pill.Pill", "decoy.Pill", NULL},
+        {"app.viaTwo", "ui.Pill.Pill", "decoy.Tag", NULL},
+        {"app.viaImport", "ui.Chip.Chip", "decoy.Chip", NULL},
+        {"app.aClass", "ui.Tabs.Tabs.open", "decoy.Tabs.open", NULL},
+        {"app.direct", "ui.Pill.Pill", "decoy.Badge", NULL},
+        {"app.directCall", "ui.Pill.Pill", "decoy.Badge", NULL},
+        {"app.byItsName", "ui.Card.Card", "decoy.Mark", NULL},
+        {"app.passedOn", "ui.Card.Card", "decoy.Front", NULL},
+        {"app.madeDefault", "ui.Chip.Chip", "decoy.Small", NULL},
+        {"app.viaStar", NULL, "ui.Pill.Pill", NULL},
+    };
+    ASSERT_EQ(lrp_reach_misses("ts/default", f, (int)(sizeof(f) / sizeof(f[0])), rows,
+                               (int)(sizeof(rows) / sizeof(rows[0]))),
+              0);
+    PASS();
+}
+
+/* An import under another name is the same definition: a base class, an interface, an
+ * object whose functions are called, a hook that gives functions. Directly the name was looked for
+ * in the right file, where nothing has it, and through an index it was looked for in the index:
+ * both ended at a definition elsewhere that has the name, or nowhere. */
+TEST(lrp_ts_import_under_another_name_is_the_definition) {
+    static const LRP_File f[] = {
+        {"src/K.ts", "export class K { own() { return 1; } }\n"},
+        {"src/iface.ts", "export interface Shape { part: string }\n"},
+        {"src/store.ts", "export const store = { load() { return 1; } };\n"},
+        {"src/def.ts", "const kept = { load() { return 2; } };\nexport default kept;\n"},
+        {"src/hooks.ts", "export function refresh() { return 1; }\n"
+                         "export function useStore(): any { return { refresh }; }\n"},
+        {"src/lib/index.ts", "export { K as Base } from '../K';\n"
+                             "export { useStore } from '../hooks';\n"
+                             "export { Shape as Form } from '../iface';\n"
+                             "export { store as goods } from '../store';\n"
+                             "export { default as rest } from '../def';\n"},
+        {"src/decoy.ts", "export class P { own() { return 9; } }\n"
+                         "export class Base { own() { return 9; } }\n"
+                         "export interface I { part: number }\n"
+                         "export interface Form { part: number }\n"
+                         "export const other = { load() { return 9; } };\n"},
+        {"src/app.ts", "import { K as P } from './K';\n"
+                       "import { Shape as I } from './iface';\n"
+                       "import { Base, Form, goods, rest, useStore } from './lib';\n"
+                       "import { useStore as useIt } from './hooks';\n"
+                       "export function hook() { const { refresh } = useStore(); refresh(); }\n"
+                       "export function hook2() { const { refresh } = useIt(); refresh(); }\n"
+                       "export class Kid extends P {}\n"
+                       "export class Kid2 extends Base { run() { return this.own(); } }\n"
+                       "export class Has implements I { part = ''; }\n"
+                       "export class Has2 implements Form { part = ''; }\n"
+                       "export function ofGoods() { return goods.load(); }\n"
+                       "export function ofRest() { return rest.load(); }\n"},
+    };
+    static const lrp_reach_t rows[] = {
+        {"app.Kid", "src.K.K", "decoy.P", "INHERITS"},
+        {"app.Kid2", "src.K.K", "decoy.Base", "INHERITS"},
+        {"app.Has", "src.iface.Shape", "decoy.I", "IMPLEMENTS"},
+        {"app.Has2", "src.iface.Shape", "decoy.Form", "IMPLEMENTS"},
+        {"Kid2.run", "src.K.K.own", "decoy.Base.own", NULL},
+        {"app.ofGoods", "src.store.load", "src.decoy.load", NULL},
+        {"app.ofRest", "src.def.load", "src.decoy.load", NULL},
+        {"app.hook", "src.hooks.refresh", NULL, NULL},
+        {"app.hook2", "src.hooks.refresh", NULL, NULL},
+    };
+    ASSERT_EQ(lrp_reach_misses("ts/other-name", f, (int)(sizeof(f) / sizeof(f[0])), rows,
+                               (int)(sizeof(rows) / sizeof(rows[0]))),
+              0);
+    PASS();
+}
+
+/* `make.ts` exporting make: the module's QN ends in the name that is called, as if it were
+ * the function's own. The call was looked up one level too high; under another name it
+ * had no edge at all. */
+TEST(lrp_ts_function_named_like_its_file) {
+    static const LRP_File f[] = {
+        {"src/make.ts", "export function make(): number { return 1; }\n"},
+        {"src/lib/index.ts", "export { make as fromLib } from '../make';\n"},
+        {"src/decoy.ts", "export function build(): number { return 2; }\n"
+                         "export function other(): number { return 2; }\n"},
+        {"src/app.ts", "import { make, make as build } from './make';\n"
+                       "import { fromLib as other } from './lib';\n"
+                       "export function plain(): number { return make(); }\n"
+                       "export function renamed(): number { return build(); }\n"
+                       "export function viaLib(): number { return other(); }\n"},
+    };
+    static const lrp_reach_t rows[] = {
+        {"app.plain", "src.make.make", NULL, NULL},
+        {"app.renamed", "src.make.make", "decoy.build", NULL},
+        {"app.viaLib", "src.make.make", "decoy.other", NULL},
+    };
+    ASSERT_EQ(lrp_reach_misses("ts/like-its-file", f, (int)(sizeof(f) / sizeof(f[0])), rows,
+                               (int)(sizeof(rows) / sizeof(rows[0]))),
+              0);
+    PASS();
+}
+
 /* ══════════════════════════════════════════════════════════════════════
  * ─── GROUP 7: JAVA (lsp_cross NOT WIRED) ─────────────────────────────
  * ══════════════════════════════════════════════════════════════════════
@@ -3654,6 +3796,9 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_ts_reexport_binds_no_local_name);
     RUN_TEST(lrp_ts_barrel_parallel_resolver);
     RUN_TEST(lrp_ts_import_without_a_name_binds_nothing);
+    RUN_TEST(lrp_ts_default_export_is_reached_under_any_name);
+    RUN_TEST(lrp_ts_import_under_another_name_is_the_definition);
+    RUN_TEST(lrp_ts_function_named_like_its_file);
 
     /* ── Java (lsp_cross NOT WIRED) — S1 GREEN, S2–S8 RED reproductions ── */
     RUN_TEST(lrp_java_s1_crossfile_call);

@@ -3318,16 +3318,20 @@ static bool index_walk_pass_on(void *ud, const char *name, size_t n) {
     return !w->failed;
 }
 
-/* The string property `key` ("\"x\":\"") of an edge. *whole is false when it has
- * an escape, which is not decoded here. */
+/* The string property `key` ("\"x\":\"") of an edge, a string name (`x as "y"`)
+ * without its quotes. *whole is false when it has an escape, which is not
+ * decoded here. */
 static const char *index_walk_prop(const char *props, const char *key, size_t *n, bool *whole) {
     const char *text = strstr(props, key);
     if (!text) {
         return NULL;
     }
     text += strlen(key);
-    *n = strcspn(text, "\"\\");
-    *whole = *whole && text[*n] == '"';
+    const char *quote = strncmp(text, "\\\"", PAIR_LEN) == 0 ? "\\\"" : text[0] == '\'' ? "'" : "";
+    text += strlen(quote);
+    *n = strcspn(text, "'\"\\");
+    const char *end = text + *n;
+    *whole = *whole && strncmp(end, quote, strlen(quote)) == 0 && end[strlen(quote)] == '"';
     return text;
 }
 
@@ -3367,10 +3371,13 @@ static void index_walk_edge(void *ud, const char *path, const char *props) {
         w->failed = true;
         return;
     }
-    if (!whole || (cbm_doclink_ts_imported_name(w->scope, local, local_len, &imported, &len) &&
-                   index_walk_has(w, imported, len))) {
+    bool found = whole && cbm_doclink_ts_imported_name(w->scope, local, local_len, &imported, &len);
+    bool space = found && !imported; /* `import * as Ns`: `Ns.x` can be any of them */
+    if (!whole || space || (found && index_walk_has(w, imported, len))) {
         cbm_ht_set(w->importers, row->rel_path, (void *)row->rel_path);
-        (void)cbm_doclink_ts_public_names(w->scope, local, local_len, index_walk_pass_on, w);
+        if (!space) {
+            (void)cbm_doclink_ts_public_names(w->scope, local, local_len, index_walk_pass_on, w);
+        }
     }
 }
 

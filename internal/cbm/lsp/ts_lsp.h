@@ -164,12 +164,14 @@ void cbm_run_ts_lsp_cross(CBMArena *arena, const char *source, int source_len,
                           const char **import_qns, int import_count, TSTree *cached_tree,
                           CBMResolvedCallArray *out);
 
-// Same with a separate `caller_scope_qn` (see cbm_run_ts_lsp_cross_with_registry_scoped).
+// Same with a separate `caller_scope_qn` and with `import_exports` (see
+// cbm_run_ts_lsp_cross_with_registry_scoped).
 void cbm_run_ts_lsp_cross_scoped(CBMArena *arena, const char *source, int source_len,
                                  const char *module_qn, const char *caller_scope_qn, bool js_mode,
                                  bool jsx_mode, bool dts_mode, CBMLSPDef *defs, int def_count,
                                  const char **import_names, const char **import_qns,
-                                 int import_count, TSTree *cached_tree, CBMResolvedCallArray *out);
+                                 const char **import_exports, int import_count, TSTree *cached_tree,
+                                 CBMResolvedCallArray *out);
 
 // Tier 2: build a project-wide TS/JS/TSX registry ONCE from all defs
 // (filters by lang). Shared READ-ONLY base; per-file overlays chain to
@@ -189,13 +191,15 @@ void cbm_run_ts_lsp_cross_with_registry(CBMArena *arena, const char *source, int
 
 // Same, where `module_qn` (all lookups, matched against def_module_qn) and `caller_scope_qn`
 // (the prefix of the file's function QNs, cbm_fqn_symbol_scope) differ for an index file.
+// `import_exports` (nullable) gives an import's name in its module, NULL for the one that the
+// import statement says.
 void cbm_run_ts_lsp_cross_with_registry_scoped(CBMArena *arena, const char *source, int source_len,
                                                const char *module_qn, const char *caller_scope_qn,
                                                bool js_mode, bool jsx_mode, bool dts_mode,
                                                CBMTypeRegistry *reg, CBMLSPDef *defs, int def_count,
                                                const char **import_names, const char **import_qns,
-                                               int import_count, TSTree *cached_tree,
-                                               CBMResolvedCallArray *out);
+                                               const char **import_exports, int import_count,
+                                               TSTree *cached_tree, CBMResolvedCallArray *out);
 
 // Register the TypeScript / JavaScript stdlib subset (Promise, Array<T>, Map<K,V>, Set<T>,
 // Object, Function, console, JSON) into a registry. v1 is hand-curated; a generator script

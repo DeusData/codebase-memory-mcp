@@ -3566,8 +3566,15 @@ bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const
     if (!dot)
         return true;
     size_t len = (size_t)(dot - res->qualified_name);
-    if (module)
-        return strlen(module) != len || memcmp(res->qualified_name, module, len) != 0;
+    if (module) {
+        /* The producer's module, or the producer: an import through another file, or
+         * under another name, holds the definition (pxc_ts_barrel_value). */
+        size_t n = strlen(module);
+        const char *leaf =
+            n != len && cbm_registry_label_of(r, module) ? strrchr(module, '.') : NULL;
+        n = leaf ? (size_t)(leaf - module) : n;
+        return n != len || memcmp(res->qualified_name, module, len) != 0;
+    }
     return !same_file || !same_module_candidate(r, res->qualified_name, len, producer);
 }
 

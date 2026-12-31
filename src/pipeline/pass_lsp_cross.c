@@ -3120,15 +3120,17 @@ typedef struct {
     int64_t target_id;
     const char *member;
     int64_t def_id; /* 0: no single definition; the import keeps its target */
+    bool own;       /* the target file's own definition, under its own name */
 } pxc_barrel_req_t;
 
 struct CBMTsBarrels {
     CBMArena arena;         /* requests and their keys */
     CBMHashTable *requests; /* "target id\x1fmember" -> pxc_barrel_req_t */
+    CBMHashTable *reached;  /* "import value\x1fmember" -> the definition's QN */
     CBM_DYN_ARRAY(pxc_barrel_req_t *) order;
     CBMHashTable *namespaces; /* the present file's: local name -> the target's node */
-    CBMArena scope_arena; /* lives until the requests are answered */
-    CBMHashTable *scopes; /* rel_path -> the export and import lines of the file's scope */
+    CBMArena scope_arena;     /* lives until the requests are answered */
+    CBMHashTable *scopes;     /* rel_path -> the export and import lines of the file's scope */
 };
 
 /* What a name stands for: the node id of a definition (> 0), or one of these.
@@ -3832,10 +3834,12 @@ CBMTsBarrels *cbm_pxc_ts_barrels_new(void) {
     cbm_arena_init(&b->arena);
     cbm_arena_init(&b->scope_arena);
     b->requests = cbm_ht_create(CBM_SZ_64);
+    b->reached = cbm_ht_create(CBM_SZ_64);
     b->namespaces = cbm_ht_create(CBM_SZ_16);
     b->scopes = cbm_ht_create(CBM_SZ_64);
-    if (!b->requests || !b->namespaces || !b->scopes) {
+    if (!b->requests || !b->reached || !b->namespaces || !b->scopes) {
         cbm_ht_free(b->requests);
+        cbm_ht_free(b->reached);
         cbm_ht_free(b->namespaces);
         cbm_ht_free(b->scopes);
         cbm_arena_destroy(&b->arena);
@@ -3858,6 +3862,7 @@ void cbm_pxc_ts_barrels_free(CBMTsBarrels *b) {
     }
     pxc_ts_barrels_drop_scopes(b);
     cbm_ht_free(b->requests);
+    cbm_ht_free(b->reached);
     cbm_ht_free(b->namespaces);
     cbm_da_free(&b->order);
     cbm_arena_destroy(&b->arena);
@@ -3975,6 +3980,18 @@ void cbm_pxc_ts_barrels_scope(CBMTsBarrels *b, const char *rel_path, const char 
     cbm_ht_set(b->scopes, key, text);
 }
 
+/* Note for the engine (pxc_ts_engine_imports) that an import of `member` whose value is
+ * the QN of `value` means `def`. */
+static void pxc_rx_note(CBMTsBarrels *b, const cbm_gbuf_node_t *value, const char *member,
+                        const cbm_gbuf_node_t *def) {
+    const char *key = value && value->qualified_name && def->qualified_name
+                          ? cbm_arena_sprintf(&b->arena, "%s\x1f%s", value->qualified_name, member)
+                          : NULL;
+    if (key) {
+        cbm_ht_set(b->reached, key, (void *)def->qualified_name);
+    }
+}
+
 /* Answer the requests of `b`. */
 static void pxc_rx_resolve(pxc_rx_ctx_t *c, CBMTsBarrels *b) {
     int *asked =
@@ -4003,13 +4020,17 @@ static void pxc_rx_resolve(pxc_rx_ctx_t *c, CBMTsBarrels *b) {
         if (!q || q->value <= 0) {
             continue;
         }
-        /* A module, or a folder's index file, that exports its own definition
-         * of the member is no barrel for it: the import keeps its target, under
-         * whose QN every reader finds the member. */
+        pxc_barrel_req_t *r = b->order.items[i];
         const cbm_gbuf_node_t *own =
             pxc_defined_symbol(c->gbuf, c->project, c->files.items[q->file].node->file_path,
                                c->names.items[q->name].text);
-        b->order.items[i]->def_id = own && own->id == q->value ? 0 : q->value;
+        r->def_id = q->value;
+        r->own = own && own->id == q->value;
+        const cbm_gbuf_node_t *def = cbm_gbuf_find_by_id(c->gbuf, r->def_id);
+        if (def && !r->own) {
+            pxc_rx_note(b, def, r->member, def);
+            pxc_rx_note(b, cbm_gbuf_find_by_id(c->gbuf, r->target_id), r->member, def);
+        }
     }
 }
 
@@ -4054,13 +4075,17 @@ void cbm_pxc_ts_barrels_publish(CBMTsBarrels *b) {
     g_pxc_ts_barrels = b;
 }
 
-/* The definition the importing file's binding of `local` reaches through the
- * barrel `target`, else NULL; *member is the member the import binds. The
- * walk searches that member (`helper` for `import { helper as format }`),
- * never the local alias. */
+/* The definition that the importing file's binding of `local` stands for at
+ * `target`, else NULL. The search is for the name at the target (`helper` for
+ * `import { helper as format }`), never for the local alias. *member is the name
+ * by which a reader looks for it in the defining module: that one, or for a
+ * default import, which names nothing there, the local name. *own: it is the
+ * target file's own definition; NULL when it has the local name as well, since
+ * the target, a module or a folder's index file, is no barrel for it: every reader
+ * finds it under the target's QN. */
 static const cbm_gbuf_node_t *pxc_ts_barrel_def(const cbm_gbuf_t *gbuf, const CBMFileResult *result,
                                                 const char *local, const cbm_gbuf_node_t *target,
-                                                const char **member) {
+                                                const char **member, bool *own) {
     const CBMTsBarrels *b = g_pxc_ts_barrels;
     if (!b || !result || !local || !target) {
         return NULL;
@@ -4077,18 +4102,30 @@ static const cbm_gbuf_node_t *pxc_ts_barrel_def(const cbm_gbuf_t *gbuf, const CB
         imp = it;
     }
     char key[CBM_SZ_512];
-    *member = pxc_import_member(imp);
-    if (!*member || !pxc_rx_key(key, sizeof(key), target->id, *member)) {
+    const char *asked = pxc_import_member(imp);
+    if (!asked || !pxc_rx_key(key, sizeof(key), target->id, asked)) {
         return NULL;
     }
     const pxc_barrel_req_t *r = (const pxc_barrel_req_t *)cbm_ht_get(b->requests, key);
-    return r && r->def_id ? cbm_gbuf_find_by_id(gbuf, r->def_id) : NULL;
+    if (!r || !r->def_id || (r->own && strcmp(local, asked) == 0)) {
+        return NULL;
+    }
+    *member = strcmp(asked, "default") == 0 ? local : asked;
+    *own = r->own;
+    return cbm_gbuf_find_by_id(gbuf, r->def_id);
+}
+
+/* A definition that stands for itself as an import's value: a function, a class, or a
+ * type under another name, for which no reader looks in its module. */
+static bool pxc_ts_stands_for_itself(const cbm_gbuf_node_t *def, const char *local) {
+    return strcmp(def->label, "Function") == 0 || strcmp(def->label, "Class") == 0 ||
+           (cbm_label_is_type_like(def->label) && def->name && strcmp(def->name, local) != 0);
 }
 
 /* The node an import through a barrel stands for, else NULL (the import
- * keeps its target). A Function or Class answer is the definition itself.
- * Any other answer (a value such as `export const svc = new Service()`, an
- * interface, an enum) binds the module that defines it, as an import from
+ * keeps its target). A Function or Class answer is the definition itself, and so
+ * is a type under another name. Any other answer (a value such as
+ * `export const svc = new Service()`) binds the module that defines it, as an import from
  * that module would, and every reader then takes the member from that module
  * as it does there. That is the same definition only when the answer is
  * defined under the name the import binds: a value renamed on the way
@@ -4099,12 +4136,16 @@ static const cbm_gbuf_node_t *pxc_ts_barrel_value(const cbm_gbuf_t *gbuf,
                                                   const CBMFileResult *result, const char *local,
                                                   const cbm_gbuf_node_t *target) {
     const char *member = NULL;
-    const cbm_gbuf_node_t *def = pxc_ts_barrel_def(gbuf, result, local, target, &member);
+    bool own = false;
+    const cbm_gbuf_node_t *def = pxc_ts_barrel_def(gbuf, result, local, target, &member, &own);
     if (!def || !def->qualified_name || !def->label) {
         return NULL;
     }
-    if (strcmp(def->label, "Function") == 0 || strcmp(def->label, "Class") == 0) {
+    if (pxc_ts_stands_for_itself(def, local)) {
         return def;
+    }
+    if (own) {
+        return NULL;
     }
     const char *dot = strrchr(def->qualified_name, '.');
     if (!dot || dot == def->qualified_name || !member || !def->name ||
@@ -4159,8 +4200,8 @@ static const cbm_gbuf_node_t *pxc_ts_barrel_namespace_def(const cbm_gbuf_t *gbuf
         return NULL;
     }
     const pxc_barrel_req_t *r = (const pxc_barrel_req_t *)cbm_ht_get(b->requests, key);
-    if (!r || !r->def_id) {
-        return NULL;
+    if (!r || !r->def_id || r->own) {
+        return NULL; /* its own: found in the module that the namespace is */
     }
     const cbm_gbuf_node_t *def = cbm_gbuf_find_by_id(gbuf, r->def_id);
     if (!def || !def->qualified_name || !def->label) {
@@ -4188,7 +4229,8 @@ static void pxc_import_map_push_owned(const char **keys, const char **vals, int 
 static void pxc_import_map_add_members(const cbm_gbuf_t *gbuf, const CBMFileResult *result,
                                        const CBMHashTable *namespaces, const char **keys,
                                        const char **vals, int *count, size_t capacity) {
-    CBMHashTable *seen = namespaces && cbm_ht_count(namespaces) > 0 ? cbm_ht_create(CBM_SZ_64) : NULL;
+    CBMHashTable *seen =
+        namespaces && cbm_ht_count(namespaces) > 0 ? cbm_ht_create(CBM_SZ_64) : NULL;
     for (int c = 0; seen && c < result->calls.count && (size_t)*count < capacity; c++) {
         const char *cn = result->calls.items[c].callee_name;
         const char *member = NULL;
@@ -4198,8 +4240,9 @@ static void pxc_import_map_add_members(const cbm_gbuf_t *gbuf, const CBMFileResu
         }
         const cbm_gbuf_node_t *def = pxc_ts_barrel_namespace_def(gbuf, target, member);
         if (def) {
-            pxc_import_map_push_owned(keys, vals, count, cbm_strndup(cn, strlen(cn)),
-                                      cbm_strndup(def->qualified_name, strlen(def->qualified_name)));
+            pxc_import_map_push_owned(
+                keys, vals, count, cbm_strndup(cn, strlen(cn)),
+                cbm_strndup(def->qualified_name, strlen(def->qualified_name)));
         }
     }
     cbm_ht_free(seen);
@@ -5382,6 +5425,51 @@ static const char *pxc_ts_symbol_scope(const pxc_file_t *f, CBMArena *arena) {
     return cbm_fqn_symbol_scope(arena, f->ctx->project_name, f->rel_path);
 }
 
+/* The imports as the engine reads them: a module, and the name there. Where the
+ * search led to a definition in another file, or to a default export, the map's value
+ * (pxc_ts_barrel_value) does not say both. The engine gets the module that defines it,
+ * and in `names` what it is called there; NULL where the import says it. */
+typedef struct {
+    const char **modules;
+    const char **names;
+} pxc_ts_imports_t;
+
+static pxc_ts_imports_t pxc_ts_engine_imports(const pxc_file_t *f, CBMArena *a) {
+    pxc_ts_imports_t out = {.modules = f->imp_vals};
+    const CBMTsBarrels *b = g_pxc_ts_barrels;
+    size_t n = f->imp_count > 0 ? (size_t)f->imp_count : 0;
+    if (!b || !f->result || n == 0 || cbm_ht_count(b->reached) == 0) {
+        return out;
+    }
+    CBMHashTable *at = cbm_ht_create((uint32_t)n);
+    const char **modules = cbm_arena_alloc(a, n * sizeof(*modules));
+    const char **names = cbm_arena_alloc(a, n * sizeof(*names));
+    if (at && modules && names) {
+        for (size_t i = 0; i < n; i++) {
+            modules[i] = f->imp_vals[i];
+            names[i] = NULL;
+            cbm_ht_set(at, f->imp_keys[i], (void *)(uintptr_t)(i + 1));
+        }
+        for (int i = 0; i < f->result->imports.count; i++) {
+            const CBMImport *imp = &f->result->imports.items[i];
+            const char *member = pxc_import_member(imp);
+            size_t k = member && imp->local_name ? (uintptr_t)cbm_ht_get(at, imp->local_name) : 0;
+            const char *qn = k ? f->imp_vals[k - 1] : NULL;
+            const char *key = qn ? cbm_arena_sprintf(a, "%s\x1f%s", qn, member) : NULL;
+            const char *def = key ? cbm_ht_get(b->reached, key) : NULL;
+            const char *dot = def ? strrchr(def, '.') : NULL;
+            const char *module = dot ? cbm_arena_strndup(a, def, (size_t)(dot - def)) : NULL;
+            if (module) {
+                modules[k - 1] = module;
+                names[k - 1] = dot + 1;
+            }
+        }
+        out = (pxc_ts_imports_t){.modules = modules, .names = names};
+    }
+    cbm_ht_free(at);
+    return out;
+}
+
 static bool pxc_ts_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     bool js;
     bool jsx;
@@ -5403,10 +5491,11 @@ static bool pxc_ts_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
             ts_def_count = fc;
         }
     }
+    const pxc_ts_imports_t imports = pxc_ts_engine_imports(f, w->scratch);
     cbm_run_ts_lsp_cross_with_registry_scoped(
         w->scratch, f->source, f->source_len, f->module_qn, pxc_ts_symbol_scope(f, w->scratch), js,
-        jsx, dts, w->reg, ts_defs, ts_def_count, f->imp_keys, f->imp_vals, f->imp_count,
-        f->result->cached_tree, w->out);
+        jsx, dts, w->reg, ts_defs, ts_def_count, f->imp_keys, imports.modules, imports.names,
+        f->imp_count, f->result->cached_tree, w->out);
     cbm_free(CBM_MEM_CLASS_EXTRACT, ts_filtered);
     if (jsx)
         pxc_ts_check_jsx_locals(&f->result->imports, w->out);
@@ -5418,10 +5507,11 @@ static bool pxc_ts_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
     bool jsx;
     bool dts;
     cbm_pxc_ts_modes(f->lang, f->rel_path, &js, &jsx, &dts);
+    const pxc_ts_imports_t imports = pxc_ts_engine_imports(f, w->scratch);
     cbm_run_ts_lsp_cross_scoped(w->scratch, f->source, f->source_len, f->module_qn,
                                 pxc_ts_symbol_scope(f, w->scratch), js, jsx, dts, w->defs,
-                                w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
-                                f->result->cached_tree, w->out);
+                                w->def_count, f->imp_keys, imports.modules, imports.names,
+                                f->imp_count, f->result->cached_tree, w->out);
     if (jsx)
         pxc_ts_check_jsx_locals(&f->result->imports, w->out);
     return true;

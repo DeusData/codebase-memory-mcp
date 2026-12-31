@@ -1119,24 +1119,27 @@ static bool tr_field_is(const char *line, size_t len, int k, const char *text, s
            memcmp(field, text, n) == 0;
 }
 
-/* Give `name` the public name of an export line, without the quotes of
- * `export { x as "y" }`. The default export is left out. */
+/* A string name (`export { x as "y" }`) without its quotes. */
+static void tr_unquote(const char **text, size_t *n) {
+    if (*n >= PAIR_LEN && ((*text)[0] == '"' || (*text)[0] == '\'')) {
+        (*text)++;
+        *n -= PAIR_LEN;
+    }
+}
+
+/* Give `name` the public name of an export line. */
 static bool tr_give_public(const char *line, size_t len, cbm_doclink_name_fn name, void *ud) {
-    static const char dflt[] = "default";
     const char *text = NULL;
     size_t n = 0;
     if (!cbm_doclinks_scope_field(line, len, 1, &text, &n)) {
         return true;
     }
-    if (n >= PAIR_LEN && (text[0] == '"' || text[0] == '\'')) {
-        text++;
-        n -= PAIR_LEN;
-    }
-    return n == 0 || (n == sizeof(dflt) - SKIP_ONE && memcmp(text, dflt, n) == 0) ||
-           name(ud, text, n);
+    tr_unquote(&text, &n);
+    return n == 0 || name(ud, text, n);
 }
 
 bool cbm_doclink_ts_exported_names(const char *scope, cbm_doclink_name_fn name, void *ud) {
+    static const char dflt[] = "default";
     bool module = scope && strstr(scope, "\nM") != NULL;
     const char *at = scope;
     const char *line = NULL;
@@ -1147,8 +1150,12 @@ bool cbm_doclink_ts_exported_names(const char *scope, cbm_doclink_name_fn name, 
         if (kind == 'D') {
             const char *flags = NULL;
             size_t n = 0;
-            own = !module || (cbm_doclinks_scope_field(line, len, PAIR_LEN, &flags, &n) &&
-                              memchr(flags, 'e', n) && !memchr(flags, 'd', n));
+            bool found = cbm_doclinks_scope_field(line, len, PAIR_LEN, &flags, &n);
+            bool by_default = found && memchr(flags, 'd', n);
+            own = !module || (found && memchr(flags, 'e', n) && !by_default);
+            if (by_default && !name(ud, dflt, sizeof(dflt) - SKIP_ONE)) {
+                return false;
+            }
         }
         if (own && !tr_give_public(line, len, name, ud)) {
             return false;
@@ -1160,13 +1167,27 @@ bool cbm_doclink_ts_exported_names(const char *scope, cbm_doclink_name_fn name, 
 bool cbm_doclink_ts_imported_name(const char *scope, const char *local, size_t n,
                                   const char **imported, size_t *imported_len) {
     enum { KIND = 2, IMPORTED = 4 };
+    static const char dflt[] = "default";
     const char *at = scope;
     const char *line = NULL;
     size_t len = 0;
     while (tr_next_line(&at, &line, &len)) {
         if (len && line[0] == 'I' && tr_field_is(line, len, 1, local, n)) {
-            return tr_field_is(line, len, KIND, "n", 1) &&
-                   cbm_doclinks_scope_field(line, len, IMPORTED, imported, imported_len);
+            if (tr_field_is(line, len, KIND, "d", 1)) {
+                *imported = dflt;
+                *imported_len = sizeof(dflt) - SKIP_ONE;
+                return true;
+            }
+            if (tr_field_is(line, len, KIND, "s", 1)) {
+                *imported = NULL;
+                return true;
+            }
+            if (!tr_field_is(line, len, KIND, "n", 1) ||
+                !cbm_doclinks_scope_field(line, len, IMPORTED, imported, imported_len)) {
+                return false;
+            }
+            tr_unquote(imported, imported_len);
+            return true;
         }
     }
     return false;
