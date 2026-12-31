@@ -1831,23 +1831,55 @@ static const CBMType *resolve_member_type(JavaLSPContext *ctx, const CBMType *re
 
 /* ── Method lookup ────────────────────────────────────────────────── */
 
+static bool java_func_takes(const CBMRegisteredFunc *f, int arity);
+
+static int java_func_param_count(const CBMRegisteredFunc *f) {
+    const CBMType *sig = f ? f->signature : NULL;
+    if (!sig || sig->kind != CBM_TYPE_FUNC)
+        return -1;
+    int pc = 0;
+    while (sig->data.func.param_types && sig->data.func.param_types[pc])
+        pc++;
+    return pc;
+}
+
 const CBMRegisteredFunc *java_lookup_method(JavaLSPContext *ctx, const char *class_qn,
                                             const char *method_name, int arg_count) {
     if (!class_qn || !method_name)
         return NULL;
     const char *cur = class_qn;
     const CBMRegisteredFunc *fallback = NULL;
+    const CBMRegisteredFunc *vararg_fallback = NULL;
     for (int hops = 0; hops < JAVA_LSP_MAX_INHERIT_HOPS && cur; hops++) {
-        /* Try arg-count-aware lookup first. */
         const CBMRegisteredFunc *m =
             cbm_registry_lookup_method_by_args(ctx->registry, cur, method_name, arg_count);
-        if (m)
-            return m;
-        /* Otherwise capture any name match as fallback. */
-        if (!fallback) {
-            fallback = cbm_registry_lookup_method(ctx->registry, cur, method_name);
-        }
         const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, cur);
+        if (m) {
+            int pc = java_func_param_count(m);
+            int min = m->min_params >= 0 ? m->min_params : pc;
+            bool project = java_is_project_type(rt);
+            if (arg_count < 0 || (pc >= 0 && project && arg_count >= min && arg_count <= pc))
+                return m;
+            /* An unverified signature cannot displace a nearer varargs match. */
+            if (pc < 0 || !project)
+                return vararg_fallback ? vararg_fallback : m;
+            if (!fallback)
+                fallback = m;
+
+            /* An inherited fixed-arity match beats a nearer varargs match. */
+            if (!vararg_fallback) {
+                CBMMethodIter it;
+                cbm_registry_methods_chain(ctx->registry, cur, method_name, &it);
+                for (int index; (index = cbm_method_iter_next(&it)) >= 0;) {
+                    CBM_LSP_WORK(1);
+                    const CBMRegisteredFunc *g = &it.reg->funcs[index];
+                    if (java_func_takes(g, arg_count)) {
+                        vararg_fallback = g;
+                        break;
+                    }
+                }
+            }
+        }
         if (!rt)
             break;
         if (rt->embedded_types && rt->embedded_types[0]) {
@@ -1856,7 +1888,7 @@ const CBMRegisteredFunc *java_lookup_method(JavaLSPContext *ctx, const char *cla
             cur = NULL;
         }
     }
-    return fallback;
+    return vararg_fallback ? vararg_fallback : fallback;
 }
 
 /* A type declared in the project: the cross registrar and the own-file pass
@@ -2957,15 +2989,11 @@ static void java_emit_unresolved_reference_at(JavaLSPContext *ctx, const char *e
  * `T[]`) takes any count from one less on, as varargs do. A signature the
  * registry does not model takes any count. */
 static bool java_func_takes(const CBMRegisteredFunc *f, int arity) {
-    const CBMType *sig = f ? f->signature : NULL;
-    if (!sig || sig->kind != CBM_TYPE_FUNC) {
+    int pc = java_func_param_count(f);
+    if (pc < 0) {
         return true;
     }
-    int pc = 0;
-    while (sig->data.func.param_types && sig->data.func.param_types[pc]) {
-        pc++;
-    }
-    const CBMType *last = pc > 0 ? sig->data.func.param_types[pc - 1] : NULL;
+    const CBMType *last = pc > 0 ? f->signature->data.func.param_types[pc - 1] : NULL;
     const char *last_name =
         last && last->kind == CBM_TYPE_NAMED ? last->data.named.qualified_name : NULL;
     if (last && (last->kind == CBM_TYPE_SLICE || (last_name && strstr(last_name, "...")) ||
