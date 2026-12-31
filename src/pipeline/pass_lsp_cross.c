@@ -1953,7 +1953,7 @@ static cbm_type_scope_file_t *pxc_file_scope_begin(
  * string-literal forward reference and unwraps `Optional[X]`, `X | None` and
  * `None | X`; anything else with brackets, commas or a real union (generics,
  * Callable, Union[A, B]) names no single receiver type and is dropped. */
-static const char *pxc_py_annotation_type_name(CBMArena *arena, const char *text) {
+const char *cbm_pxc_py_annotation_type_name(CBMArena *arena, const char *text) {
     if (!text) {
         return NULL;
     }
@@ -5070,7 +5070,7 @@ typedef enum {
     PXC_FIELDS_DEFS,
     /* The file's annotated instance fields (CBMFileResult.field_types,
      * #1277), each annotation reduced to the one type it names
-     * (pxc_py_annotation_type_name) and resolved through the same registry,
+     * (cbm_pxc_py_annotation_type_name) and resolved through the same registry,
      * import map, weak-strategy and type-like vetoes as the file's base
      * classes (pxc_resolve_base_qn): a field whose type is not a
      * confidently-known project type is left out rather than guessed. Needs
@@ -6316,8 +6316,9 @@ static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_e
         if (!ft->class_qn || !cbm_ht_get(owners, ft->class_qn)) {
             continue;
         }
-        const char *name = e->field_type_name ? e->field_type_name(arena, ft->type_text)
-                                              : pxc_py_annotation_type_name(arena, ft->type_text);
+        const char *name = e->field_type_name
+                               ? e->field_type_name(arena, ft->type_text)
+                               : cbm_pxc_py_annotation_type_name(arena, ft->type_text);
         const char *qn = name ? pxc_resolve_base_qn(bs, name, module_qn, NULL) : NULL;
         /* Python: a field of another type is declared all the same, "name:". */
         if (!qn && bs->lang == CBM_LANG_PYTHON) {
