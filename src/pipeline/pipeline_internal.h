@@ -2896,8 +2896,16 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      of `map` on it is one of the language and no longer listed as unresolved.
  *      An index built before lists those calls for its unchanged files, so it
  *      rebuilds once on upgrade.
+ *  92: unchanged files read differently: a Ruby class reopened in another
+ *      package root finds the methods of its defining record
+ *      (type_registry.c), a union of unions keeps all its members
+ *      (type_rep.c), a bash file is read past a heredoc that stands before an
+ *      opened block (cbm.c), a Dart typedef is a Type node (extract_defs.c),
+ *      and a long IRIS property parameter ends where its text ends
+ *      (iris_export_xml.c). An index built before lacks these for its
+ *      unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 91 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 92 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
