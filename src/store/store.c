@@ -6894,39 +6894,49 @@ static int file_query(cbm_store_t *s, const char *const *parts, int nparts, cons
     return CBM_STORE_OK;
 }
 
+/* The files with an edge into a target file, up to the list of those and after
+ * it. CROSS JOIN pins nodes-first (see the delta snapshot query: the free
+ * planner walks every project edge instead). */
+#define DEPFILE_BY_EDGE                             \
+    "SELECT DISTINCT src.file_path FROM nodes tgt"  \
+    " CROSS JOIN edges e ON e.target_id = tgt.id"   \
+    " CROSS JOIN nodes src ON e.source_id = src.id" \
+    " WHERE tgt.project = ?1 AND tgt.file_path IN ("
+/* Structural containment is not resolution: a Folder/Project container (whose
+ * file_path is a properties placeholder, not a real file) or a CONTAINS_* edge
+ * says nothing about who consumed the target's definitions, and the closure
+ * planner would otherwise decline on a "dependent" no discovery can ever
+ * produce. */
+#define DEPFILE_BY_EDGE_REST                                  \
+    ") AND src.file_path <> '' AND src.file_path IS NOT NULL" \
+    " AND src.label NOT IN ('Folder','Project')"              \
+    " AND e.type NOT IN ('CONTAINS_FILE','CONTAINS_FOLDER')"
+
 int cbm_store_get_dependent_files(cbm_store_t *s, const char *project,
-                                  const char *const *target_files, int target_count, char ***out,
-                                  int *out_count) {
+                                  const char *const *target_files, int target_count,
+                                  bool registrars, char ***out, int *out_count) {
     static const char *const parts[] = {
-        /* CROSS JOIN pins nodes-first (see the delta snapshot query: the
-         * free planner walks every project edge instead). */
-        "SELECT DISTINCT src.file_path FROM nodes tgt"
-        " CROSS JOIN edges e ON e.target_id = tgt.id"
-        " CROSS JOIN nodes src ON e.source_id = src.id"
-        " WHERE tgt.project = ?1 AND tgt.file_path IN (",
-        /* Structural containment is not resolution: a Folder/Project
-         * container (whose file_path is a properties placeholder, not a real
-         * file) or a CONTAINS_* edge says nothing about who consumed the
-         * target's definitions, and the closure planner would otherwise
-         * decline on a "dependent" no discovery can ever produce. */
-        ") AND src.file_path <> '' AND src.file_path IS NOT NULL"
-        " AND src.label NOT IN ('Folder','Project')"
-        " AND e.type NOT IN ('CONTAINS_FILE','CONTAINS_FOLDER')"
+        DEPFILE_BY_EDGE,
+        DEPFILE_BY_EDGE_REST
         /* The files that register a Route with a handler in the file. A
          * framework may name it in a string ('UserController@show'), and then
          * no edge leads into the handler's file. Each Route is looked at once,
          * and each name by its index: every handler against every registration
-         * of its Route would be quadratic in the handlers of one path. */
+         * of its Route would be quadratic in the handlers of one path. The
+         * plus sign keeps the last list off the index of the files, which the
+         * planner takes for the better one when most files hold one node. */
         " UNION SELECT reg.file_path FROM (SELECT DISTINCT e.target_id AS id FROM nodes h"
         " CROSS JOIN edges e ON e.source_id = h.id"
         " WHERE h.project = ?1 AND e.type = 'HANDLES' AND h.file_path IN (",
         ")) route CROSS JOIN edges e ON e.target_id = route.id AND e.type = 'CALLS'"
         " CROSS JOIN " CBM_SQL_REGISTERED_HANDLERS " name"
         " CROSS JOIN nodes h ON h.project = ?1 AND h.qualified_name = name.value"
-        " CROSS JOIN nodes reg ON reg.id = e.source_id WHERE h.file_path IN (",
+        " CROSS JOIN nodes reg ON reg.id = e.source_id WHERE +h.file_path IN (",
         ")"};
-    return file_query(s, parts, 4, "dependent_files prepare", project, target_files, target_count,
-                      out, out_count);
+    static const char *const by_edge[] = {DEPFILE_BY_EDGE, DEPFILE_BY_EDGE_REST};
+    return file_query(s, registrars ? parts : by_edge, registrars ? 4 : PAIR_LEN,
+                      "dependent_files prepare", project, target_files, target_count, out,
+                      out_count);
 }
 
 int cbm_store_get_variant_partner_files(cbm_store_t *s, const char *project,
