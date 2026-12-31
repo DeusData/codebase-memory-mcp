@@ -158,10 +158,11 @@ typedef struct {
      * declares it and no other module defines this method name on that class.
      * Decided once project-wide by cbm_c_resolve_out_of_line_methods(). */
     const char *cpp_decl_owner_qn;
-    /* C# only: the namespaces the declaring file's using directives name,
-     * '|'-joined ("+N": inside a namespace declaration), on a definition with
-     * bases or fields: both are held as written, and the registrar binds them
-     * in that scope (#2876). One text for all definitions of a file. */
+    /* C# only: what the declaring file's using directives give, '|'-joined: a
+     * namespace "N" or an alias "A=N.T", with a "+" in front inside a namespace
+     * declaration. On a definition with bases or fields: both are held as
+     * written, and the registrar binds them in that scope (#2876). One text for
+     * all definitions of a file. */
     const char *usings;
 } CBMLSPDef;
 

@@ -44711,6 +44711,58 @@ TEST(pipeline_csharp_using_inside_a_namespace_counts) {
     PASS();
 }
 
+static const char *const cs_alias_files[] = {"Alpha.cs", "Shown.cs", "Use.cs", "Zeta.cs"};
+static const char *const cs_alias_contents[] = {
+    ("namespace N.Alpha;\n"
+     "\n"
+     "public class Tool\n"
+     "{\n"
+     "    public void Go() { }\n"
+     "}\n"),
+    ("using Tool = N.Zeta.Tool;\n"
+     "using Same = N.Zeta.Tool;\n"
+     "using N.Alpha;\n"
+     "\n"
+     "namespace N.Mid;\n"
+     "\n"
+     "public class Shown\n"
+     "{\n"
+     "    public Tool Prop { get; set; }\n"
+     "    public Same Other;\n"
+     "}\n"
+     "\n"
+     "public class Kid : Tool\n"
+     "{\n"
+     "}\n"),
+    ("using N.Mid;\n"
+     "\n"
+     "namespace N.U;\n"
+     "\n"
+     "public class Use\n"
+     "{\n"
+     "    public void Member(Shown s) { s.Prop.Go(); }\n"
+     "    public void Named(Shown s) { s.Other.Go(); }\n"
+     "    public void Base(Kid k) { k.Go(); }\n"
+     "}\n"),
+    ("namespace N.Zeta;\n"
+     "\n"
+     "public class Tool\n"
+     "{\n"
+     "    public void Go() { }\n"
+     "}\n")};
+static const cs_wanted_call_t cs_alias_calls[] = {
+    {"Use.Use.Member", "Zeta.Tool.Go", true}, {"Use.Use.Member", "Alpha.Tool.Go", false},
+    {"Use.Use.Named", "Zeta.Tool.Go", true},  {"Use.Use.Named", "Alpha.Tool.Go", false},
+    {"Use.Use.Base", "Zeta.Tool.Go", true},   {"Use.Use.Base", "Alpha.Tool.Go", false}};
+
+/* `using Tool = N.Zeta.Tool;` names the type of a member and a base; a using of
+ * the same file reaches another Tool. */
+TEST(pipeline_csharp_alias_of_the_declaring_file_counts) {
+    ASSERT_TRUE(cs_calls_on_routes(cs_alias_files, cs_alias_contents, 4, cs_alias_calls,
+                                   (int)(sizeof(cs_alias_calls) / sizeof(cs_alias_calls[0]))));
+    PASS();
+}
+
 /* C# local functions do not have graph nodes yet. Their calls must stay
  * attributed to the enclosing method, whose definition span contains the call
  * site, instead of falling back to the file node (#2964). */
@@ -62085,6 +62137,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_calls_inside_nested_type_issue2876);
     RUN_TEST(pipeline_csharp_member_of_cross_file_base_issue2876);
     RUN_TEST(pipeline_csharp_member_type_is_read_with_its_files_usings);
+    RUN_TEST(pipeline_csharp_alias_of_the_declaring_file_counts);
     RUN_TEST(pipeline_csharp_using_inside_a_namespace_counts);
     RUN_TEST(pipeline_csharp_surface_holds_usings_once);
     RUN_TEST(pipeline_csharp_member_goes_before_a_type_of_its_name);

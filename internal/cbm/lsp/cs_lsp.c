@@ -427,19 +427,21 @@ static int cs_append_using_namespaces(const CSLSPContext *ctx, bool in_namespace
     return n;
 }
 
-/* The usings that hold for the whole file or a namespace of it, as
- * CBMLSPDef.usings wants them. */
+/* The namespaces and aliases the file's usings give, as CBMLSPDef.usings wants
+ * them. */
 static const char *cs_usings_text(CBMArena *arena, const CSLSPContext *ctx) {
     size_t cap = 1;
     for (int i = 0; i < ctx->using_count; i++)
-        cap += strlen(ctx->usings[i].target_qn) + 2;
+        cap += strlen(ctx->usings[i].target_qn) + strlen(ctx->usings[i].local_name) + 3;
     char *out = (char *)cbm_arena_alloc(arena, cap);
     size_t len = 0;
     for (int i = 0; out && i < ctx->using_count; i++) {
         const CBMCSUsing *u = &ctx->usings[i];
-        if (u->kind == CBM_CS_USING_NAMESPACE && u->target_qn[0]) {
-            len += (size_t)snprintf(out + len, cap - len, "%s%s%s", len ? "|" : "",
-                                    u->in_namespace ? "+" : "", u->target_qn);
+        bool alias = u->kind == CBM_CS_USING_ALIAS && u->local_name[0];
+        if ((alias || u->kind == CBM_CS_USING_NAMESPACE) && u->target_qn[0]) {
+            len += (size_t)snprintf(out + len, cap - len, "%s%s%s%s%s", len ? "|" : "",
+                                    u->in_namespace ? "+" : "", alias ? u->local_name : "",
+                                    alias ? "=" : "", u->target_qn);
         }
     }
     return len ? out : NULL;
@@ -571,6 +573,35 @@ static const char *cs_resolve_alias_target(CSLSPContext *ctx, const char *target
     return declared ? declared : cbm_arena_strdup(ctx->arena, target);
 }
 
+/* Whether `name`, `A` or `A.Sub`, starts with the A of a `using A = X;` of the
+ * file; `*qn` is then what it names, NULL when that is not known. X may have
+ * type arguments (`using IL = ...List<int>`), the registry has the bare name. */
+static bool cs_resolve_alias(CSLSPContext *ctx, const char *name, const char **qn) {
+    for (int i = 0; i < ctx->using_count; i++) {
+        const CBMCSUsing *u = &ctx->usings[i];
+        if (u->kind != CBM_CS_USING_ALIAS || !u->local_name)
+            continue;
+        size_t alias_len = strlen(u->local_name);
+        if (strncmp(name, u->local_name, alias_len) != 0)
+            continue;
+        if (name[alias_len] == '\0') {
+            *qn = cs_resolve_alias_target(ctx, u->target_qn);
+            return true;
+        }
+        if (name[alias_len] == '.') {
+            /* `Alias.Sub` -> `Target.Sub` */
+            char *target = cs_strip_generic_args(ctx->arena, u->target_qn);
+            const char *try_qn = cbm_arena_sprintf(
+                ctx->arena, "%s%s", target ? target : u->target_qn, name + alias_len);
+            if (cs_lookup_type_qn(ctx, try_qn)) {
+                *qn = try_qn;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static const char *cs_resolve_type_name_plain(CSLSPContext *ctx, const char *raw) {
     if (!raw || !*raw)
         return NULL;
@@ -642,30 +673,10 @@ static const char *cs_resolve_type_name_plain(CSLSPContext *ctx, const char *raw
             return cbm_arena_strdup(ctx->arena, try_qn);
     }
 
-    /* 8. using A = X — substitute. The target may include generic args
-     * (e.g. `using IL = ...List<int>`). The registry stores the bare
-     * type name only, so we strip generic args before returning. */
-    for (int i = 0; i < ctx->using_count; i++) {
-        const CBMCSUsing *u = &ctx->usings[i];
-        if (u->kind != CBM_CS_USING_ALIAS)
-            continue;
-        if (!u->local_name)
-            continue;
-        size_t alias_len = strlen(u->local_name);
-        if (strncmp(bare, u->local_name, alias_len) == 0) {
-            if (bare[alias_len] == '\0') {
-                return cs_resolve_alias_target(ctx, u->target_qn);
-            }
-            if (bare[alias_len] == '.') {
-                /* `Alias.Sub` -> `Target.Sub` */
-                char *target_bare = cs_strip_generic_args(ctx->arena, u->target_qn);
-                const char *base = target_bare ? target_bare : u->target_qn;
-                const char *try_qn = cbm_arena_sprintf(ctx->arena, "%s%s", base, bare + alias_len);
-                if (cs_lookup_type_qn(ctx, try_qn))
-                    return try_qn;
-            }
-        }
-    }
+    /* 8. using A = X — substitute. */
+    const char *aliased = NULL;
+    if (cs_resolve_alias(ctx, bare, &aliased))
+        return aliased;
 
     /* 8b. Declared-namespace binding for project types (#2120): their QNs are
      * path-derived, so steps 5 and 7 cannot hit them; bind by the namespace
@@ -4606,10 +4617,15 @@ static CSLSPContext *cs_file_scope(cs_file_scope_t *s, const CBMTypeRegistry *re
         for (int u = 0; usings && u < n; u++) {
             CBM_LSP_WORK(1);
             bool inner = usings[u][0] == '+';
-            cs_append_using(&s->ctx, (CBMCSUsing){.kind = CBM_CS_USING_NAMESPACE,
-                                                  .local_name = "",
-                                                  .target_qn = usings[u] + inner,
-                                                  .in_namespace = inner});
+            char *target = usings[u] + inner;
+            char *equals = strchr(target, '=');
+            if (equals)
+                *equals = '\0';
+            cs_append_using(
+                &s->ctx, (CBMCSUsing){.kind = equals ? CBM_CS_USING_ALIAS : CBM_CS_USING_NAMESPACE,
+                                      .local_name = equals ? target : "",
+                                      .target_qn = equals ? equals + 1 : target,
+                                      .in_namespace = inner});
         }
     }
     s->ctx.namespace_count = 0;
@@ -4719,6 +4735,9 @@ static const char *cs_resolve_base(CSLSPContext *ctx, const char *type_qn, const
     const CBMRegisteredType *t = cs_lookup_type_qn(ctx, local);
     if (t && (ns && t->namespace_qn ? strcmp(ns, t->namespace_qn) == 0 : ns == t->namespace_qn))
         return local;
+    const char *aliased = NULL;
+    if (cs_resolve_alias(ctx, name, &aliased))
+        return aliased;
     const char *hit = ns ? cs_resolve_by_declared_namespace(ctx, name) : NULL;
     t = hit ? cs_lookup_type_qn(ctx, hit) : NULL;
     return t && t->namespace_qn && !t->namespace_qn[0] && cs_global_name_repeats(ctx, t) ? NULL
