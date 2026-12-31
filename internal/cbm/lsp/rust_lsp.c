@@ -2365,7 +2365,11 @@ const CBMType *rust_eval_expr_type(RustLSPContext *ctx, TSNode node) {
                                                              1);
                                 }
                             }
-                            if (strcmp(mname, "map") == 0 || strcmp(mname, "filter") == 0 ||
+                            if (strcmp(mname, "map") == 0) {
+                                /* The closure makes another item; its type is not known here. */
+                                return cbm_type_template(ctx->arena, "core.iter.Iterator", NULL, 0);
+                            }
+                            if (strcmp(mname, "filter") == 0 ||
                                 strcmp(mname, "take") == 0 || strcmp(mname, "skip") == 0 ||
                                 strcmp(mname, "rev") == 0 || strcmp(mname, "cloned") == 0 ||
                                 strcmp(mname, "copied") == 0 || strcmp(mname, "step_by") == 0 ||

@@ -5598,6 +5598,24 @@ TEST(rustlsp_slice_iterator_item_and_unknown_guard) {
     PASS();
 }
 
+/* map() makes another item: a method of the item after it is not one of the item
+ * before it, and the chain itself goes on. */
+TEST(rustlsp_map_changes_the_item) {
+    CBMFileResult *r =
+        extract_rust("struct Item;\nstruct Label;\n"
+                     "impl Item { fn name(&self) -> Label { Label } fn show(&self) {} }\n"
+                     "impl Label { fn show(&self) {} }\n"
+                     "fn mapped(v: &[Item]) { v.iter().map(|i| i.name()).next().unwrap().show(); }\n"
+                     "fn plain(v: &[Item]) { v.iter().next().unwrap().show(); }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(count_call_with_reason(r, "mapped", "core.iter.Iterator.map", NULL), 1);
+    ASSERT_GTE(count_call_with_reason(r, "mapped", "core.iter.Iterator.next", NULL), 1);
+    ASSERT_EQ(count_resolved(r, "mapped", "Item.show"), 0);
+    ASSERT_GTE(count_resolved(r, "plain", "Item.show"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(rustlsp_gap_bound_iterator_chain_ok) {
     CBMFileResult *r = extract_rust(
         "fn run<T: Clone, I: Iterator<Item = T>>(it: I) -> Vec<T> {\n"
@@ -8207,6 +8225,7 @@ void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_gap_bound_supertrait_method);
     RUN_TEST(rustlsp_slice_array_iterator_chain);
     RUN_TEST(rustlsp_slice_iterator_item_and_unknown_guard);
+    RUN_TEST(rustlsp_map_changes_the_item);
     RUN_TEST(rustlsp_gap_bound_iterator_chain_ok);
     RUN_TEST(rustlsp_gap_bound_assoc_type_call);
     RUN_TEST(rustlsp_gap_bound_generic_struct_method);
