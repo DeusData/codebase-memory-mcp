@@ -1320,6 +1320,20 @@ TEST(java_on_demand_import_is_open) {
     PASS();
 }
 
+/* `import a.b.D as E` binds E to a.b.D: the alias is the local name and is
+ * not part of the path. A plain import beside it keeps its last segment. */
+TEST(kotlin_import_alias_is_local_name) {
+    CBMFileResult *r =
+        do_extract("import a.b.D as E\nimport a.b.C\nfun main() {}\n", CBM_LANG_KOTLIN, "A.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->imports.count, 2);
+    ASSERT_STR_EQ(imp_local_at(r, "a.b.D"), "E");
+    ASSERT_STR_EQ(imp_local_at(r, "a.b.C"), "C");
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * C#: local_name field spot-check
  * ═══════════════════════════════════════════════════════════════════════════ */
@@ -1663,6 +1677,7 @@ SUITE(extraction_imports) {
     RUN_TEST(import_count_rust_exact);
     RUN_TEST(import_count_java_exact);
     RUN_TEST(import_count_kotlin_exact);
+    RUN_TEST(kotlin_import_alias_is_local_name);
     RUN_TEST(import_count_csharp_exact);
 
     /* PHP diagnostic tests */
