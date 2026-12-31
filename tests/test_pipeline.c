@@ -37527,10 +37527,10 @@ static int python_typed_field_scope_case(bool external) {
             if (defs[i].qualified_name &&
                 strcmp(defs[i].qualified_name, "proj.models.Holder") == 0) {
                 holders++;
-                field_ok = external
-                               ? !defs[i].field_defs
-                               : defs[i].field_defs &&
-                                     strcmp(defs[i].field_defs, "field:proj.models.TestCase") == 0;
+                /* "field:" declares the field with no type. */
+                field_ok = defs[i].field_defs &&
+                           strcmp(defs[i].field_defs,
+                                  external ? "field:" : "field:proj.models.TestCase") == 0;
             }
         }
         ok = candidate && holders == 1 && field_ok;
@@ -60537,7 +60537,8 @@ TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound_parallel) {
 
 /* Both routes resolve a Python file's CALLS with the reach of the
  * sequential route's import map. `from pkg import router` names an object
- * pkg/__init__.py makes (`router = ConnectionRouter()`, django.db's router);
+ * pkg/__init__.py makes, like django.db's router (`lazy(ConnectionRouter)`, as the
+ * cross-LSP knows the type of a plain `router = ConnectionRouter()`);
  * the import resolver names the package pkg, so `router.allow_migrate()`
  * finds pkg.utils.ConnectionRouter.allow_migrate under it (import_map_suffix)
  * and not other.ops.Operation.allow_migrate. The parallel route (52 filler
@@ -60558,7 +60559,8 @@ static int py_reach_route_target(bool parallel, const char *caller, const char *
         "pkg/__init__.py",   "pkg/utils.py",   "pkg/sub/__init__.py", "pkg/sub/thing.py",
         "other/__init__.py", "other/ops.py",   "other/thing.py",      "user.py"};
     const char *contents[PY_FILES + PY_FILLERS] = {
-        "from pkg.utils import ConnectionRouter\n\nrouter = ConnectionRouter()\n",
+        "from lib import lazy\nfrom pkg.utils import ConnectionRouter\n\n"
+        "router = lazy(ConnectionRouter)\n",
         "class ConnectionRouter:\n    def allow_migrate(self, db):\n        return True\n",
         "",
         "def run():\n    return 1\n",
@@ -60751,6 +60753,63 @@ static const char *const PY_GROUP_FILES[] = {"pkg/__init__.py", "pkg/canvas.py",
 static const char *const PY_GROUP_CONTENTS[] = {
     PY_GROUP_INIT, PY_GROUP_CANVAS,
     "from pkg import group\n\n\ndef go():\n    return group(1, 2)\n"};
+
+/* `Author.objects.get()`: the class is the project's, but its manager is not (a
+ * Django model). The two classes that have a `get` are neither, so the call has
+ * no target here. A class's own method is still reached. */
+static int py_foreign_class_case(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_pyforeign_XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "shop/__init__.py", "");
+    write_temp_file(tmp, "shop/models.py",
+                    "from django.db import models\n\n\nclass Author(models.Model):\n    pass\n\n\n"
+                    "class Order:\n    @classmethod\n    def create(cls):\n        return 1\n");
+    write_temp_file(tmp, "jobs/__init__.py", "");
+    write_temp_file(tmp, "jobs/queue.py",
+                    "class Queue:\n    def get(self):\n        return 2\n\n\n"
+                    "class Bin:\n    def create(self):\n        return 3\n");
+    write_temp_file(tmp, "tools/__init__.py", "");
+    write_temp_file(tmp, "tools/cache.py", "class Cache:\n    def get(self):\n        return 4\n");
+    write_temp_file(tmp, "shop/views.py",
+                    "from shop.models import Author, Order\n\n\n"
+                    "def guess():\n    return Author.objects.get()\n\n\n"
+                    "def own():\n    return Order.create()\n");
+    py_write_padding(tmp, "foreignpad", parallel);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/foreign.db", tmp);
+    py_workers_pin_t pin = py_pin_workers(parallel);
+    cbm_pipeline_t *p = pin.rc == 0 ? cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL) : NULL;
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    int unpin_rc = py_unpin_workers(parallel, &pin);
+    cbm_store_t *st = run_rc == 0 ? cbm_store_open_path(db_path) : NULL;
+    int guessed = -1;
+    int own = -1;
+    if (st) {
+        const char *project = cbm_pipeline_project_name(p);
+        guessed =
+            py_calls_between(st, project, ".shop.views.guess", ".jobs.queue.Queue.get", NULL) +
+            py_calls_between(st, project, ".shop.views.guess", ".tools.cache.Cache.get", NULL);
+        own = py_calls_between(st, project, ".shop.views.own", ".shop.models.Order.create", NULL);
+        cbm_store_close(st);
+    }
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(pin.rc, 0);
+    ASSERT_EQ(unpin_rc, 0);
+    ASSERT_EQ(run_rc, 0);
+    ASSERT_EQ(guessed, 0);
+    ASSERT_EQ(own, 1);
+    PASS();
+}
+
+TEST(pipeline_python_foreign_class_call_has_no_guess) {
+    return py_foreign_class_case(false);
+}
+
+TEST(pipeline_python_foreign_class_call_has_no_guess_parallel) {
+    return py_foreign_class_case(true);
+}
 
 TEST(pipeline_python_bare_call_skips_method_guess) {
     char seq[256];
@@ -61443,6 +61502,8 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_python_module_callers_sequential);
     RUN_TEST(pipeline_python_module_callers_parallel);
     RUN_TEST(pipeline_python_calls_import_reach_on_both_routes);
+    RUN_TEST(pipeline_python_foreign_class_call_has_no_guess);
+    RUN_TEST(pipeline_python_foreign_class_call_has_no_guess_parallel);
     RUN_TEST(pipeline_python_bare_call_skips_method_guess);
     RUN_TEST(pipeline_python_class_body_call_keeps_sibling_method);
     RUN_TEST(pipeline_python_import_rebinding_same_on_both_routes);

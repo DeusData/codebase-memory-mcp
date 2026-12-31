@@ -36,6 +36,7 @@ enum { REG_MAX_CANDIDATES = 256 };
 #include "foundation/dyn_array.h"
 #include "foundation/mem_core.h"
 #include "foundation/platform.h"
+#include "helpers.h"      /* cbm_is_test_file */
 #include "callable_sig.h" /* cbm_qn_callable_base_len_named: overloads share the name key */
 #include "yyjson/yyjson.h"
 
@@ -1402,6 +1403,12 @@ bool cbm_go_suppress_non_test_to_test(CBMLanguage lang, const char *caller_file,
         return false;
     }
     return go_is_test_file_path(target_file) && !go_is_test_file_path(caller_file);
+}
+
+bool cbm_python_suppress_guess_into_tests(CBMLanguage lang, bool caller_is_test,
+                                          const char *target_file, const char *strategy) {
+    return lang == CBM_LANG_PYTHON && !caller_is_test && target_file && target_file[0] &&
+           weak_short_name_strategy(strategy) && cbm_is_test_file(target_file, lang);
 }
 
 /* Import-binding counterpart of the parameter guard above (#2127). An import
@@ -4742,12 +4749,21 @@ static cbm_resolution_t resolve_name_candidates(const cbm_registry_t *r, const q
                                                           import_count, file_lang, caller_test);
         /* An answer the file's imports do not reach came from the fallback
          * that ranks every candidate: a name-only guess like the exits here,
-         * so on the CALLS path it passes the same receiver gates. */
-        if (gate != GATE_OFF && res.qualified_name && res.qualified_name[0] &&
+         * so on the CALLS path it passes the same receiver gates. Python has no
+         * gate, but its guess passes the check the exit below makes: the
+         * receiver of `Author.objects.create()` names a class, and a `create`
+         * of any other class is not its method. The other languages without a
+         * gate keep the guess: there the check took right links away too
+         * (Kotlin: a nested class inherited through a subclass). */
+        if (res.qualified_name && res.qualified_name[0] &&
             !is_import_reachable(res.qualified_name, import_vals, import_count, file_lang) &&
-            (type_receiver_blind(r, arr, callee_name, res.qualified_name, lang) ||
-             value_receiver_blind(r, arr, callee_name, res.qualified_name, module_qn, import_vals,
-                                  import_count, lang))) {
+            (gate == GATE_OFF
+                 ? lang == CBM_LANG_PYTHON &&
+                       !receiver_chain_admits(r, callee_name, res.qualified_name, lang, false,
+                                              false)
+                 : (type_receiver_blind(r, arr, callee_name, res.qualified_name, lang) ||
+                    value_receiver_blind(r, arr, callee_name, res.qualified_name, module_qn,
+                                         import_vals, import_count, lang)))) {
             return empty_result();
         }
         return res;

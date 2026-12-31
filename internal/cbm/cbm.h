@@ -380,7 +380,10 @@ typedef struct CBMDefTypeFacts {
     /* Go: the type a package-level `var`/`const` declares, or the type its
      * single initializer spells (`T{}` is T, `&T{}` and `new(T)` are *T, a
      * const block's bare spec repeats the previous one's): the Variable's
-     * type in the cross-file LSP (go_lsp.c, package-level values). */
+     * type in the cross-file LSP (go_lsp.c, package-level values).
+     * Python: the annotation of a module's variable, or what the call that makes
+     * its value names, with "()" after it (`cart = Cart()` is "Cart()"), if no
+     * other statement binds the variable (py_lsp.c, py_register_value). */
     const char *value_type;
     /* Go: the types a struct or an interface embeds, '|'-joined as written
      * ("logging.LogHolder|*Base"): the cross-file LSP promotes their members
