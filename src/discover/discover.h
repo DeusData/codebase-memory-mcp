@@ -191,6 +191,10 @@ bool cbm_should_skip_dir(const char *dirname, cbm_index_mode_t mode);
  * .cbmignore negation of the directory, as for the skip list. */
 bool cbm_discover_config_only_dir(const char *dirname);
 
+/* The same by path, with the exceptions named above applied. cbmignore: the
+ * repository's .cbmignore, or NULL. */
+bool cbm_discover_config_only_path(const char *rel_path, const cbm_gitignore_t *cbmignore);
+
 /* Build and configuration languages (Makefile, CMake, YAML, TOML, JSON, INI,
  * Dockerfile): no cross-language call semantics. */
 bool cbm_language_is_build_config(CBMLanguage lang);
@@ -274,7 +278,9 @@ cbm_discover_status_t cbm_discover_count_bounded(const char *repo_path,
  * relative directory paths and *excluded_count_out its length; the caller
  * owns it and must free via cbm_discover_free_excluded(). Pass NULL for
  * excluded_out (and/or excluded_count_out) to discard the list — the internal
- * accumulator is freed in that case (no leak).
+ * accumulator is freed in that case (no leak). On success the list is never
+ * NULL, also when nothing was skipped: for the walkers that take it, NULL means
+ * that no discovery ran (cbm_pipeline_walk_skips_dir).
  * Returns 0 on success, -1 on error. */
 int cbm_discover_ex(const char *repo_path, const cbm_discover_opts_t *opts, cbm_file_info_t **out,
                     int *count, char ***excluded_out, int *excluded_count_out);

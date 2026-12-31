@@ -13,6 +13,7 @@
 #include "graph_buffer/graph_buffer.h"
 #include "store/store.h"
 #include "discover/discover.h"
+#include "discover/discover_policy_internal.h" /* the safety core */
 #include "discover/userconfig.h"
 #include "discover/test_conventions.h"
 #include "git/git_context.h"
@@ -1027,6 +1028,21 @@ static inline int cbm_pipeline_relpath_is_excluded(const char *rel_path, char *c
         }
     }
     return 0;
+}
+
+/* The one rule by which a walker of the repository leaves out a directory. The
+ * list of discovery's exclusions decides: it holds the built-in skips, the
+ * ignore files and every .cbmignore negation. The safety core (.git,
+ * node_modules, worktrees) is left out whatever the list says. NULL: no
+ * discovery ran (a frozen build from a file list), so the built-in names do. */
+static inline bool cbm_pipeline_walk_skips_dir(const char *name, const char *rel_path,
+                                               char *const *excluded_dirs, int excluded_count) {
+    if (cbm_discover_is_safety_core_directory(name)) {
+        return true;
+    }
+    return excluded_dirs
+               ? cbm_pipeline_relpath_is_excluded(rel_path, excluded_dirs, excluded_count) != 0
+               : cbm_should_skip_dir(name, CBM_MODE_FULL);
 }
 
 /* Diagrams (pass_diagrams.c). The DEFINES edge from a Diagram's or a
@@ -2924,8 +2940,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      read (c_sharp/scanner.c, #1801), and a call in a nested Java block has
  *      one record (java_lsp.c). An index built before lacks the first two for
  *      its unchanged files, so it rebuilds once on upgrade.
+ *  95: Perl `use` and `require` lead to the file of the module
+ *      (extract_imports.c, include_path.c, #2949), a Kotlin interface is an
+ *      Interface node (extract_defs.c, #1557), and a method records its
+ *      parameter names (#514). An index built before lacks these for its
+ *      unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 94 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 95 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
