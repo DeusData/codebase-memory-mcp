@@ -97,26 +97,40 @@ TEST(typerep_union_flattens_large_nested) {
 /* `x = C1() if c else x`, line after line: each step adds one alternative to a
  * union of all before it. The members of that union are distinct already, so a
  * step compares the new one with each of them, and no more. */
+static const CBMType *typerep_union_chain(CBMArena *a, int n) {
+    const CBMType *u = cbm_type_builtin(a, "C0");
+    for (int i = 1; i < n; i++) {
+        const CBMType *step[2] = {cbm_type_builtin(a, cbm_arena_sprintf(a, "C%d", i)), u};
+        u = cbm_type_union(a, step, 2);
+    }
+    return u;
+}
+
 TEST(typerep_union_chain_compares_only_the_new_member) {
-    enum { N = 400 };
+    enum { N = 200 };
     CBMArena a;
     cbm_arena_init(&a);
     (void)cbm_lsp_work_take();
-    const CBMType *u = cbm_type_builtin(&a, "C0");
-    for (int i = 1; i < N; i++) {
-        const CBMType *step[2] = {cbm_type_builtin(&a, cbm_arena_sprintf(&a, "C%d", i)), u};
-        u = cbm_type_union(&a, step, 2);
-    }
+    const CBMType *u = typerep_union_chain(&a, N);
     uint64_t work = cbm_lsp_work_take();
     ASSERT(cbm_type_is_union(u));
     ASSERT_EQ(u->data.union_type.count, N);
-    ASSERT_STR_EQ(u->data.union_type.members[0]->data.builtin.name, "C399");
+    ASSERT_STR_EQ(u->data.union_type.members[0]->data.builtin.name, "C199");
     ASSERT_STR_EQ(u->data.union_type.members[N - 1]->data.builtin.name, "C0");
+    ASSERT_NULL(u->data.union_type.members[N]);
     ASSERT_EQ(work, (uint64_t)N * (N - 1) / 2);
 
     /* A member of both is kept once, where it came first. */
     const CBMType *again[2] = {u, cbm_type_builtin(&a, "C7")};
     ASSERT_EQ(cbm_type_union(&a, again, 2)->data.union_type.count, N);
+
+    /* A longer chain keeps the first 256, so its memory grows by the line and
+     * not by the square of the lines. */
+    size_t before = cbm_arena_total(&a);
+    u = typerep_union_chain(&a, 4000);
+    ASSERT_EQ(u->data.union_type.count, 256);
+    ASSERT_STR_EQ(u->data.union_type.members[0]->data.builtin.name, "C3999");
+    ASSERT_LT(cbm_arena_total(&a) - before, (size_t)32 * 1024 * 1024);
     cbm_arena_destroy(&a);
     PASS();
 }

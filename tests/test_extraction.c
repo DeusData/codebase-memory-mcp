@@ -452,6 +452,27 @@ TEST(extract_cpp_namespace_aliases_past_sixteen_boundary) {
     PASS();
 }
 
+/* Each `namespace a = a::b;` would name a longer target than the one before; the
+ * expanded name stops growing at a fixed length. */
+TEST(extract_cpp_self_extending_namespace_alias_stays_short) {
+    enum { N = 2000 };
+    size_t cap = (size_t)N * 20 + 128;
+    char *src = malloc(cap);
+    ASSERT_NOT_NULL(src);
+    size_t pos = 0;
+    for (int i = 0; i < N; i++) {
+        pos += (size_t)snprintf(src + pos, cap - pos, "namespace a = a::b;\n");
+    }
+    (void)snprintf(src + pos, cap - pos, "void f() { a::g(); }\n");
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "a.cpp");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(r->calls.count, 1);
+    ASSERT_LT((int)strlen(r->calls.items[0].callee_name), 1100);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(extract_cpp_scoped_namespace_aliases_retire_and_restore_past_sixteen) {
     enum { SEQ_FUNCS = 24, PAD_ALIASES = 18 };
     size_t cap = 16384;
@@ -25605,6 +25626,7 @@ SUITE(extraction) {
     RUN_TEST(extract_cpp_inc_linkage_and_callback);
     RUN_TEST(extract_cpp_namespace_alias_call_is_named_by_its_target);
     RUN_TEST(extract_cpp_namespace_aliases_past_sixteen_boundary);
+    RUN_TEST(extract_cpp_self_extending_namespace_alias_stays_short);
     RUN_TEST(extract_cpp_scoped_namespace_aliases_retire_and_restore_past_sixteen);
     RUN_TEST(extract_cuda_namespace_aliases_past_sixteen);
     RUN_TEST(extract_cpp_namespace_alias_ignores_comments_and_broken_target);

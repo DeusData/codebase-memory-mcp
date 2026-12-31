@@ -4513,15 +4513,17 @@ static void bash_blank_heredoc_body(char *view, const char *source, const bash_h
     }
 }
 
-/* True when a command follows the heredoc on its own line. */
-static bool bash_command_follows(const char *source, int from, int line_end) {
-    for (int i = from; i < line_end; i++) {
+/* Where the last `|`, `;` or `&&` of a line stands, -1 without one. A command
+ * follows a heredoc on its own line when this lies behind the delimiter; found
+ * once per line, however many heredocs the line opens. */
+static int bash_last_separator(const char *source, int from, int line_end) {
+    for (int i = line_end - SKIP_ONE; i >= from; i--) {
         if (source[i] == '|' || source[i] == ';' ||
             (source[i] == '&' && i + SKIP_ONE < line_end && source[i + SKIP_ONE] == '&')) {
-            return true;
+            return i;
         }
     }
-    return false;
+    return -SKIP_ONE;
 }
 
 /* Bash: tree-sitter-bash reads the rest of a heredoc's line (`cat <<EOF | while
@@ -4534,11 +4536,13 @@ static const char *bash_mask_heredocs(CBMArena *a, const char *source, int sourc
     char *view = NULL;
     int unended = 0;
     int line_end = 0;
+    int separator = -SKIP_ONE; /* the line's last */
     int next = 0; /* where the line after this one, or its next heredoc body, starts */
     for (int i = 0; i + PAIR_LEN < source_len && unended < BASH_HEREDOC_MAX_UNENDED; i++) {
         if (i >= line_end) {
             i = next > i ? next : i;
             line_end = bash_logical_line_end(source, source_len, i);
+            separator = bash_last_separator(source, i, line_end);
             next = line_end + SKIP_ONE;
         }
         if (i + PAIR_LEN >= source_len || source[i] != '<' || source[i + SKIP_ONE] != '<') {
@@ -4559,7 +4563,7 @@ static const char *bash_mask_heredocs(CBMArena *a, const char *source, int sourc
             continue;
         }
         next = h.end;
-        if (!bash_command_follows(source, h.word_end, line_end)) {
+        if (separator < h.word_end) {
             continue;
         }
         if (!view) {

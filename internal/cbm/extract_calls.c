@@ -6806,6 +6806,7 @@ enum {
     NS_ALIAS_LOAD_DEN = 10,
     NS_ALIAS_GROW_FACTOR = 2,
     NS_ALIAS_PENDING_BUF = 24,
+    NS_ALIAS_TARGET_MAX = 1024, /* bytes; longer than any namespace name in real code */
 };
 
 static uint32_t ns_alias_hash_n(const char *s, size_t len) {
@@ -6973,6 +6974,11 @@ static void ns_alias_push(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
     /* Expand target against active aliases before inserting `alias`, so
      * self-shadowing (`namespace a = a::sub;`) reads the outer binding. */
     const char *expanded_target = cbm_ns_alias_expand(state, scratch, target, at);
+    /* `namespace a = a::b;` again and again makes each target longer than the one
+     * before: past the limit the target stays as written. */
+    if (expanded_target && strlen(expanded_target) > NS_ALIAS_TARGET_MAX) {
+        expanded_target = target;
+    }
     if (!cbm_walk_stack_reserve((void **)&state->ns_aliases, &state->ns_alias_capacity,
                                 state->ns_alias_count + SKIP_ONE, sizeof(CBMNsAlias),
                                 state->inline_ns_aliases, "cpp_ns_alias")) {
