@@ -280,6 +280,38 @@ TEST(jlsp_local_field_method) {
     PASS();
 }
 
+TEST(jlsp_this_field_shadowed_by_local) {
+    /* #3709: `this.out` names the field even when a parameter, a for-each
+     * variable or a local of the same name is in scope. */
+    const char *src =
+        "import java.util.List;\n"
+        "public class Main {\n"
+        "  static class Json { String write() { return \"\"; } }\n"
+        "  static class Sink { String write() { return \"\"; } }\n"
+        "  private final Json out = new Json();\n"
+        "  String save(Sink out) { return this.out.write(); }\n"
+        "  String each(List<Sink> sinks) {\n"
+        "    for (Sink out : sinks) { return this.out.write(); }\n"
+        "    return \"\";\n"
+        "  }\n"
+        "  String shadowLocal() { Sink out = new Sink(); return this.out.write(); }\n"
+        "  String bare(Sink out) { return out.write(); }\n"
+        "}\n";
+    CBMFileResult *r = extract_java(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "save", "Json.write"), 0);
+    ASSERT_EQ(find_resolved(r, "save", "Sink.write"), -1);
+    ASSERT_GTE(require_resolved(r, "each", "Json.write"), 0);
+    ASSERT_EQ(find_resolved(r, "each", "Sink.write"), -1);
+    ASSERT_GTE(require_resolved(r, "shadowLocal", "Json.write"), 0);
+    ASSERT_EQ(find_resolved(r, "shadowLocal", "Sink.write"), -1);
+    /* Without `this.`, the parameter still wins. */
+    ASSERT_GTE(require_resolved(r, "bare", "Sink.write"), 0);
+    ASSERT_EQ(find_resolved(r, "bare", "Json.write"), -1);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(jlsp_field_no_this_method) {
     const char *src =
         "public class Main {\n"
@@ -1947,6 +1979,7 @@ void suite_java_lsp(void) {
     RUN_TEST(jlsp_super_method_call);
     RUN_TEST(jlsp_local_field_method);
     RUN_TEST(jlsp_field_no_this_method);
+    RUN_TEST(jlsp_this_field_shadowed_by_local);
 
     /* Constructors */
     RUN_TEST(jlsp_object_creation);
