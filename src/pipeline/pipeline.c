@@ -3189,15 +3189,6 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
     }
     CBM_PROF_END_N("lsp_cross_prepare", "2_surface_rows", t_surfaces, file_count);
     cbm_pxc_reconcile_cpp_namespace_defs(ctx->gbuf, all_defs, def_count);
-    /* Build inverted index: module_qn → defs. The fused resolve_worker
-     * uses this to filter the global all_defs[] down to just the defs
-     * each file actually needs (own_module + imported modules) — the
-     * gopls "package summary" pattern. Drops per-file registry build
-     * cost from O(all_defs) to O(relevant_defs), typically 50-100×
-     * smaller per file. */
-    CBM_PROF_START(t_module_index);
-    module_def_index = all_defs ? cbm_pxc_build_module_def_index(all_defs, def_count) : NULL;
-    CBM_PROF_END_N("lsp_cross_prepare", "3_module_def_index", t_module_index, def_count);
     /* Tier 2 full: pre-build each engine's shared cross-LSP registry (the
      * engine table, pass_lsp_cross.c). Built ONCE here; shared READ-ONLY
      * across all files of that engine's languages during resolve. Per-file
@@ -3225,6 +3216,13 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
             }
         }
     }
+    /* Build inverted index: module_qn → defs after shared registries finish so
+     * project-wide annotations set during registry build (such as C++ out-of-line
+     * cpp_decl_owner_qn from cbm_c_resolve_out_of_line_methods, #3476) are
+     * visible to the filter, matching pipeline_incremental.c. */
+    CBM_PROF_START(t_module_index);
+    module_def_index = all_defs ? cbm_pxc_build_module_def_index(all_defs, def_count) : NULL;
+    CBM_PROF_END_N("lsp_cross_prepare", "3_module_def_index", t_module_index, def_count);
     cbm_log_info("pass.timing", "pass", "lsp_cross_prepare", "elapsed_ms",
                  itoa_buf((int)elapsed_ms(*t)));
     pipeline_phase_mark("lsp_cross_prepare");

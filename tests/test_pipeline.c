@@ -7888,6 +7888,131 @@ TEST(pipeline_cpp_out_of_line_incremental_and_same_named_class_parity_issue3476)
     PASS();
 }
 
+/* #3476 follow-up: a pimpl class (`class Parser::Impl { ... };`) defined in
+ * the `.cpp` file next to `void Parser::ParseQuery()` must not cause `db.Parser`
+ * to be mistaken for a namespace; callers including only the header still bind
+ * `Parser::ParseQuery()` (and not a same-named `Lexer::ParseQuery`) in both
+ * sequential and parallel modes. */
+TEST(pipeline_cpp_out_of_line_pimpl_nested_class_issue3476) {
+    char tmp[256];
+    char db_tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_cpp_pimpl_3476_XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    snprintf(db_tmp, sizeof(db_tmp), "%s/cbm_cpp_pimpl_db_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(db_tmp)) {
+        th_rmtree(tmp);
+        FAIL("db tmpdir");
+    }
+    write_temp_file(tmp, "include/db/parser.hpp",
+                    "#pragma once\n"
+                    "namespace db {\n"
+                    "class Parser {\n"
+                    "    class Impl;\n"
+                    "public:\n"
+                    "    void ParseQuery();\n"
+                    "};\n"
+                    "class Lexer {\n"
+                    "public:\n"
+                    "    void ParseQuery();\n"
+                    "};\n"
+                    "}\n");
+    write_temp_file(tmp, "parser/parser.cpp",
+                    "#include \"../include/db/parser.hpp\"\n"
+                    "namespace db {\n"
+                    "class Parser::Impl {\n"
+                    "public:\n"
+                    "    int state;\n"
+                    "};\n"
+                    "void Parser::ParseQuery() {}\n"
+                    "void Lexer::ParseQuery() {}\n"
+                    "}\n");
+    write_temp_file(tmp, "app/run.cpp",
+                    "#include \"../include/db/parser.hpp\"\n"
+                    "void Run(db::Parser &p) { p.ParseQuery(); }\n");
+    for (int i = 0; i < 60; i++) {
+        char name[64];
+        char body[64];
+        snprintf(name, sizeof(name), "pad/pad_%02d.cpp", i);
+        snprintf(body, sizeof(body), "int pad_%02d() { return %d; }\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    char *old_single = getenv("CBM_INDEX_SINGLE_THREAD");
+    char *saved_single = old_single ? strdup(old_single) : NULL;
+
+    int parser_edges[2] = {0, 0};
+    int lexer_edges[2] = {0, 0};
+    for (int mode = 0; mode < 2; mode++) {
+        if (mode == 0) {
+            cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+        } else {
+            cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+            cbm_setenv("CBM_WORKERS", "4", 1);
+        }
+        char db[512];
+        snprintf(db, sizeof(db), "%s/pimpl_%d.db", db_tmp, mode);
+        cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+        int rc = p ? cbm_pipeline_run(p) : -1;
+        ASSERT_EQ(rc, 0);
+        const char *proj = cbm_pipeline_project_name(p);
+        cbm_store_t *s = cbm_store_open_path(db);
+        ASSERT_NOT_NULL(s);
+        char run_qn[256];
+        snprintf(run_qn, sizeof(run_qn), "%s.app.run.Run", proj);
+        cbm_node_t src = {0};
+        if (cbm_store_find_node_by_qn(s, proj, run_qn, &src) == CBM_STORE_OK) {
+            cbm_edge_t *edges = NULL;
+            int ecount = 0;
+            if (cbm_store_find_edges_by_source(s, src.id, &edges, &ecount) == CBM_STORE_OK) {
+                for (int e = 0; e < ecount; e++) {
+                    if (!edges[e].type || strcmp(edges[e].type, "CALLS") != 0) {
+                        continue;
+                    }
+                    cbm_node_t tgt = {0};
+                    if (cbm_store_find_node_by_id(s, edges[e].target_id, &tgt) == CBM_STORE_OK) {
+                        if (tgt.qualified_name &&
+                            strstr(tgt.qualified_name, "Parser.ParseQuery") != NULL) {
+                            parser_edges[mode]++;
+                        }
+                        if (tgt.qualified_name &&
+                            strstr(tgt.qualified_name, "Lexer.ParseQuery") != NULL) {
+                            lexer_edges[mode]++;
+                        }
+                        cbm_node_free_fields(&tgt);
+                    }
+                }
+                cbm_store_free_edges(edges, ecount);
+            }
+            cbm_node_free_fields(&src);
+        }
+        cbm_store_close(s);
+        cbm_pipeline_free(p);
+    }
+
+    if (saved_workers) {
+        cbm_setenv("CBM_WORKERS", saved_workers, 1);
+        free(saved_workers);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    if (saved_single) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved_single, 1);
+        free(saved_single);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    }
+    th_rmtree(tmp);
+    th_rmtree(db_tmp);
+
+    ASSERT_EQ(parser_edges[0], 1);
+    ASSERT_EQ(lexer_edges[0], 0);
+    ASSERT_EQ(parser_edges[1], 1);
+    ASSERT_EQ(lexer_edges[1], 0);
+    PASS();
+}
+
 /* End-to-end sequential and parallel parity for C++ out-of-line methods
  * defined outside their header's folder (#3476): direct, struct-field,
  * derived-class, and same-class calls all resolve to Parser::ParseQuery rather
@@ -60460,6 +60585,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_cpp_out_of_line_method_outside_header_folder_filter_issue3476);
     RUN_TEST(pipeline_cpp_out_of_line_method_outside_header_folder_seq_par_issue3476);
     RUN_TEST(pipeline_cpp_out_of_line_incremental_and_same_named_class_parity_issue3476);
+    RUN_TEST(pipeline_cpp_out_of_line_pimpl_nested_class_issue3476);
     RUN_TEST(pipeline_call_reference_sequential_parallel_edge_set_parity);
     RUN_TEST(pipeline_complexity_props_independent_of_worker_order);
     RUN_TEST(pipeline_incremental_cross_file_call_reference_matches_fresh_full);
