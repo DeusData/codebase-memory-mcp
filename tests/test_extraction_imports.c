@@ -1300,6 +1300,26 @@ TEST(csharp_local_name_last_segment) {
     PASS();
 }
 
+/* `using X = A.B.C;` binds the alias X, not the last segment C, and a using
+ * directive inside a block-scoped namespace (nested too) is recorded like a
+ * top-level one. */
+TEST(csharp_using_alias_and_namespace_scope) {
+    CBMFileResult *r = do_extract("using A.B;\nusing X = A.B.C;\nusing Y = Foo;\n"
+                                  "namespace N {\n  using H.I;\n"
+                                  "  namespace M { using Z = J.K; }\n  class K {}\n}\n",
+                                  CBM_LANG_CSHARP, "A.cs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->imports.count, 5);
+    ASSERT_STR_EQ(imp_local_at(r, "A.B"), "B");
+    ASSERT_STR_EQ(imp_local_at(r, "A.B.C"), "X");
+    ASSERT_STR_EQ(imp_local_at(r, "Foo"), "Y");
+    ASSERT_STR_EQ(imp_local_at(r, "H.I"), "I");
+    ASSERT_STR_EQ(imp_local_at(r, "J.K"), "Z");
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * ES named imports keep the member their local binds
  * ═══════════════════════════════════════════════════════════════════════════ */
@@ -1598,6 +1618,7 @@ SUITE(extraction_imports) {
     RUN_TEST(java_on_demand_import_is_open);
     RUN_TEST(python_import_list_binds_every_module);
     RUN_TEST(csharp_local_name_last_segment);
+    RUN_TEST(csharp_using_alias_and_namespace_scope);
 
     /* ES named-import member (call resolution spells calls through it) */
     RUN_TEST(es_named_import_member_survives_compaction);

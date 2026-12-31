@@ -4371,49 +4371,59 @@ static void parse_php_imports(CBMExtractCtx *ctx) {
 // generic path-field extractor wrongly returns the alias `F`, so we instead
 // take the LAST qualified_name/identifier (the real namespace/type), and use
 // the `name` field as local_name when present.
-static void parse_csharp_imports(CBMExtractCtx *ctx) {
+static void csharp_record_using(CBMExtractCtx *ctx, TSNode node) {
     CBMArena *a = ctx->arena;
-    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
-    if (!ts_tree_cursor_goto_first_child(&cursor)) {
-        ts_tree_cursor_delete(&cursor);
+    TSNode alias = ts_node_child_by_field_name(node, TS_FIELD("name"));
+    TSNode path_node = node;
+    bool found = false;
+    uint32_t nc = ts_node_named_child_count(node);
+    for (int i = (int)nc - 1; i >= 0; i--) {
+        TSNode c = ts_node_named_child(node, (uint32_t)i);
+        if (!ts_node_is_null(alias) && ts_node_eq(c, alias)) {
+            continue;
+        }
+        const char *ck = ts_node_type(c);
+        if (strcmp(ck, "qualified_name") == 0 || strcmp(ck, "identifier") == 0 ||
+            strcmp(ck, "member_access_expression") == 0 || strcmp(ck, "name") == 0) {
+            path_node = c;
+            found = true;
+            break;
+        }
+    }
+    char *path = found ? cbm_node_text(a, path_node, ctx->source) : NULL;
+    if (!path || !path[0]) {
+        // Fallback to text stripping (handles `using static X;`).
+        if (!try_generic_path_fields(ctx, node)) {
+            generic_import_from_text(ctx, node);
+        }
         return;
     }
-    do {
-        TSNode node = ts_tree_cursor_current_node(&cursor);
-        if (strcmp(ts_node_type(node), "using_directive") != 0) {
-            continue;
-        }
-        // Find the right-most qualified_name / identifier (the namespace/type),
-        // which is the import target even in the alias form `using F = X;`.
-        TSNode path_node = node;
-        bool found = false;
-        uint32_t nc = ts_node_named_child_count(node);
-        for (int i = (int)nc - 1; i >= 0; i--) {
-            TSNode c = ts_node_named_child(node, (uint32_t)i);
-            const char *ck = ts_node_type(c);
-            if (strcmp(ck, "qualified_name") == 0 || strcmp(ck, "identifier") == 0 ||
-                strcmp(ck, "member_access_expression") == 0 || strcmp(ck, "name") == 0) {
-                path_node = c;
-                found = true;
-                break;
+    const char *local =
+        !ts_node_is_null(alias) ? cbm_node_text(a, alias, ctx->source) : path_last(a, path);
+    CBMImport imp = {.local_name = local, .module_path = path};
+    cbm_imports_push(&ctx->result->imports, a, imp);
+}
+
+// Using directives sit at the top level or in a block-scoped namespace's
+// declaration_list (`namespace N { using X; }`), so descend into those.
+static void csharp_walk_usings(CBMExtractCtx *ctx, TSNode parent) {
+    uint32_t nc = ts_node_named_child_count(parent);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode node = ts_node_named_child(parent, i);
+        const char *kind = ts_node_type(node);
+        if (strcmp(kind, "using_directive") == 0) {
+            csharp_record_using(ctx, node);
+        } else if (strcmp(kind, "namespace_declaration") == 0) {
+            TSNode body = ts_node_child_by_field_name(node, TS_FIELD("body"));
+            if (!ts_node_is_null(body)) {
+                csharp_walk_usings(ctx, body);
             }
         }
-        char *path = found ? cbm_node_text(a, path_node, ctx->source) : NULL;
-        if (!path || !path[0]) {
-            // Fallback to text stripping (handles `using static X;`).
-            if (!try_generic_path_fields(ctx, node)) {
-                generic_import_from_text(ctx, node);
-            }
-            continue;
-        }
-        // Alias name, if any.
-        TSNode alias = ts_node_child_by_field_name(node, TS_FIELD("alias"));
-        const char *local =
-            !ts_node_is_null(alias) ? cbm_node_text(a, alias, ctx->source) : path_last(a, path);
-        CBMImport imp = {.local_name = local, .module_path = path};
-        cbm_imports_push(&ctx->result->imports, a, imp);
-    } while (ts_tree_cursor_goto_next_sibling(&cursor));
-    ts_tree_cursor_delete(&cursor);
+    }
+}
+
+static void parse_csharp_imports(CBMExtractCtx *ctx) {
+    csharp_walk_usings(ctx, ctx->root);
 }
 
 // --- VB.NET imports ---
