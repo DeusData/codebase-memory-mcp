@@ -12213,6 +12213,11 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
             }
         }
     }
+    // Kotlin: `interface`, `fun interface` and `sealed interface` parse to
+    // `class_declaration` too, told apart only by the keyword token.
+    if (ctx->language == CBM_LANG_KOTLIN && is_jvm_interface(node)) {
+        label = "Interface";
+    }
     // F#: a `type_definition` that has a primary constructor (`type Foo(...) =`)
     // or an `inherit` clause is an OOP class, not a plain type alias. Label it
     // "Class" so it is registered as a resolvable inheritance target (the graph
