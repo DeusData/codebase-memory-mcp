@@ -1139,6 +1139,17 @@ bool cbm_pipeline_http_client_call_url(const cbm_gbuf_t *gbuf, const char *proje
                                        const char **imp_vals, int imp_count, const CBMCall *call,
                                        char *out, size_t out_sz);
 
+/* #1147: the URL of a JS/TS client call that names constants of other modules
+ * (CBMCallUrlRef), read from those constants' nodes through the file's
+ * imports. Only for an HTTP client, a global fetch or an axios instance: any
+ * other call keeps the arguments the extractor read. Both call resolvers ask
+ * before their service patterns and then see the call with this URL as its
+ * first argument. False when no constant is known. */
+bool cbm_pipeline_imported_call_url(const cbm_gbuf_t *gbuf, const char *project, const char *rel,
+                                    const CBMFileResult *result, int call_index,
+                                    const char **imp_keys, const char **imp_vals, int imp_count,
+                                    char *out, size_t out_sz);
+
 /* Finish a call edge's props: `props` is a CBM_SZ_2K buffer holding `n` bytes
  * of an unclosed JSON object. Appends the call's ,"args":[...] (and, when
  * `with_line`, its ,"line":N), then the closing brace. The one formatter

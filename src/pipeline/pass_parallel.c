@@ -4482,6 +4482,19 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             continue;
         }
 
+        /* A URL over imported constants (#1147): from here on the call has the
+         * URL the constants make. MUST match pass_calls.c, which is done with a
+         * call the LSP bound before it gets here. */
+        CBMCall with_url;
+        char imported_url[CBM_SZ_512];
+        if (!lsp_target && cbm_pipeline_imported_call_url(rc->main_gbuf, rc->project_name, rel,
+                                                          result, c, imp_keys, imp_vals, imp_count,
+                                                          imported_url, sizeof(imported_url))) {
+            with_url = *call;
+            with_url.first_string_arg = imported_url;
+            call = &with_url;
+        }
+
         /* Service-pattern HTTP/ASYNC client call (`requests.get(url)`): the
          * service signal lives in the callee_name. The registry can mis-resolve
          * it to a spurious builtin short-name match (`requests.get` ->

@@ -40,6 +40,7 @@ enum { PC_CSHARP_M_PREFIX_LEN = 2 };
 #include "foundation/str_util.h"
 #include "cbm.h"
 #include "service_patterns.h"
+#include "extract_url_fold.h"
 
 #include "foundation/compat_regex.h"
 
@@ -460,6 +461,123 @@ bool cbm_pipeline_http_client_call_url(const cbm_gbuf_t *gbuf, const char *proje
     }
     int n = snprintf(out, out_sz, "%s%s", base, url);
     return n > 0 && (size_t)n < out_sz;
+}
+
+/* ── #1147: URLs over constants of another module ─────────────────── */
+
+/* The URL that the constant's node `n` keeps for `member` ("" for the constant
+ * itself): one entry of CBM_PROP_URL_CONSTANTS. */
+static bool pc_url_constant(const cbm_gbuf_node_t *n, const char *member, char *out,
+                            size_t out_sz) {
+    static const char key[] = "\"" CBM_PROP_URL_CONSTANTS "\":\"";
+    const char *p = n && n->properties_json ? strstr(n->properties_json, key) : NULL;
+    if (!p) {
+        return false;
+    }
+    p += sizeof(key) - SKIP_ONE;
+    size_t mlen = strlen(member);
+    for (;;) {
+        size_t len = strcspn(p, " \"");
+        if (len > mlen && p[mlen] == '=' && strncmp(p, member, mlen) == 0) {
+            int w =
+                snprintf(out, out_sz, "%.*s", (int)(len - mlen - SKIP_ONE), p + mlen + SKIP_ONE);
+            return w > 0 && (size_t)w < out_sz;
+        }
+        if (p[len] != ' ') {
+            return false;
+        }
+        p += len + SKIP_ONE;
+    }
+}
+
+typedef struct {
+    const cbm_gbuf_t *gbuf;
+    const char *project;
+    const CBMFileResult *result;
+    const char **imp_keys;
+    const char **imp_vals;
+    int imp_count;
+} pc_url_imports_t;
+
+/* cbm_url_constant_fn: `name` is what the importing file writes. A named import
+ * is the constant, a namespace import the module that holds it; what a default
+ * import brings is not recorded. */
+static bool pc_imported_constant(void *ud, const char *name, char *out, size_t out_sz) {
+    const pc_url_imports_t *in = ud;
+    char local[CBM_SZ_256];
+    size_t len = strcspn(name, ".");
+    if (len >= sizeof(local)) {
+        return false;
+    }
+    memcpy(local, name, len);
+    local[len] = '\0';
+    const char *member = name + len + (name[len] ? SKIP_ONE : 0);
+    const cbm_gbuf_node_t *t = NULL;
+    for (int i = 0; i < in->imp_count && !t; i++) {
+        if (in->imp_keys[i] && in->imp_vals[i] && strcmp(in->imp_keys[i], local) == 0) {
+            t = cbm_gbuf_find_named_by_qn(in->gbuf, in->imp_vals[i]);
+        }
+    }
+    bool folder = t && t->label && strcmp(t->label, "Folder") == 0;
+    if (!folder && (!t || !t->label || strcmp(t->label, "Module") != 0)) {
+        return pc_url_constant(t, member, out, out_sz);
+    }
+    /* A folder stands for its index file, whose extension is no part of a QN. */
+    char file[CBM_SZ_1K];
+    int flen = snprintf(file, sizeof(file), "%s%s", t->file_path ? t->file_path : "",
+                        folder ? "/index.ts" : "");
+    if (flen <= 0 || (size_t)flen >= sizeof(file)) {
+        return false;
+    }
+    for (int i = 0; i < in->result->imports.count; i++) {
+        const CBMImport *imp = &in->result->imports.items[i];
+        if (!cbm_import_binds_local(imp) || !imp->local_name ||
+            strcmp(imp->local_name, local) != 0) {
+            continue;
+        }
+        if (imp->is_default) {
+            return false;
+        }
+        const char *constant = imp->member;
+        if (!constant || !constant[0]) {
+            len = strcspn(member, ".");
+            if (len >= sizeof(local)) {
+                return false;
+            }
+            memcpy(local, member, len);
+            local[len] = '\0';
+            member += len + (member[len] ? SKIP_ONE : 0);
+            constant = local;
+        }
+        return pc_url_constant(pc_module_var(in->gbuf, in->project, file, constant), member, out,
+                               out_sz);
+    }
+    return false;
+}
+
+bool cbm_pipeline_imported_call_url(const cbm_gbuf_t *gbuf, const char *project, const char *rel,
+                                    const CBMFileResult *result, int call_index,
+                                    const char **imp_keys, const char **imp_vals, int imp_count,
+                                    char *out, size_t out_sz) {
+    const char *url = cbm_call_url_ref(result, call_index);
+    if (!url) {
+        return false;
+    }
+    const char *callee = result->calls.items[call_index].callee_name;
+    if (cbm_service_pattern_match(callee) != CBM_SVC_HTTP &&
+        !cbm_service_pattern_is_global_fetch(callee)) {
+        const char *dot = strrchr(callee, '.');
+        char recv[CBM_SZ_128];
+        char base[CBM_SZ_256];
+        if (!dot || !pc_is_axios_verb(dot + SKIP_ONE) ||
+            !pc_plain_receiver(callee, dot, recv, sizeof(recv)) ||
+            !pc_receiver_client_base(gbuf, project, rel, result, imp_keys, imp_vals, imp_count,
+                                     recv, base, sizeof(base))) {
+            return false;
+        }
+    }
+    pc_url_imports_t in = {gbuf, project, result, imp_keys, imp_vals, imp_count};
+    return cbm_url_fold_resolve_refs(url, pc_imported_constant, &in, out, out_sz);
 }
 
 /* ── Calls through an import of an external library ─────────────────
@@ -1509,6 +1627,19 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                          imports, imp_keys, imp_count, ctx->registry, ctx->gbuf,
                                          ctx->project_name)) {
         return SKIP_ONE;
+    }
+
+    /* A URL over imported constants (#1147): from here on the call has the URL
+     * the constants make. Behind the steps that find the call by its place in
+     * the file's array. MUST match pass_parallel.c. */
+    CBMCall with_url;
+    char imported_url[CBM_SZ_512];
+    if (cbm_pipeline_imported_call_url(ctx->gbuf, ctx->project_name, rel, result,
+                                       (int)(call - result->calls.items), imp_keys, imp_vals,
+                                       imp_count, imported_url, sizeof(imported_url))) {
+        with_url = *call;
+        with_url.first_string_arg = imported_url;
+        call = &with_url;
     }
 
     /* Service-pattern HTTP/ASYNC client call (`requests.get(url)`): the service

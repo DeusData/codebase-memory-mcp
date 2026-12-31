@@ -33356,6 +33356,207 @@ TEST(pipeline_url_constant_folding_http_calls_issue706_1147) {
     PASS();
 }
 
+/* #1147, imported constants: one index of the fixture below, reduced to the
+ * edge counts the test asserts. */
+enum { IMPORTED_URL_CASES = 14 };
+typedef struct {
+    int run_rc;
+    int http[IMPORTED_URL_CASES]; /* <caller> -HTTP_CALLS-> <route> */
+    int moved;                    /* importedConst after its constant moved */
+    int edited;                   /* importedConst after its own file changed */
+    int none;                     /* HTTP_CALLS of the callers that may have none */
+} ImportedUrlObs;
+
+static const char *const k_imported_url_cases[IMPORTED_URL_CASES][2] = {
+    {"importedConst", "/api/orders/list"},
+    {"importedMember", "/api/games/launch"},
+    {"importedTemplate", "/api/users/me"},
+    {"importedConcat", "/api/orders/list/{}"},
+    {"importedAlias", "/api/orders/list"},
+    {"importedNamespace", "/api/deep"},
+    {"importedBarrel", "/api/orders/list"},
+    {"importedBase", "/v1/items"},
+    {"importedHost", "https://shop.example.com/v1/items"},
+    {"importedIndex", "/idx/items"},
+    {"importedConfig", "/api/orders/list"},
+    {"importedInstance", "/svc/api/orders/list"},
+    {"importedRequire", "/api/orders/list"},
+    {"unknownKey", "/tail"}, /* an unknown base still leaves the path */
+};
+
+static ImportedUrlObs observe_imported_urls(const char *repo, const char *db) {
+    ImportedUrlObs o;
+    memset(&o, 0xff, sizeof(o)); /* -1 everywhere: "not observed" */
+    cbm_pipeline_t *p = cbm_pipeline_new(repo, db, CBM_MODE_FULL);
+    if (!p) {
+        return o;
+    }
+    o.run_rc = cbm_pipeline_run(p);
+    const char *proj = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db);
+    if (s && proj) {
+        for (int i = 0; i < IMPORTED_URL_CASES; i++) {
+            o.http[i] = named_edge_count(s, proj, "HTTP_CALLS", k_imported_url_cases[i][0],
+                                         k_imported_url_cases[i][1]);
+        }
+        o.moved = named_edge_count(s, proj, "HTTP_CALLS", "importedConst", "/api/orders/all");
+        o.edited = named_edge_count(s, proj, "HTTP_CALLS", "importedConst", "/api/orders/all/x");
+        o.none = http_calls_to_route(s, proj, "missingKey", "__route__") +
+                 http_calls_to_route(s, proj, "shadowed", "__route__") +
+                 http_calls_to_route(s, proj, "notUrl", "__route__") +
+                 http_calls_to_route(s, proj, "notHttp", "__route__");
+    }
+    if (s) {
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    return o;
+}
+
+static void write_imported_url_client(const char *tmp, const char *const_arg) {
+    char body[CBM_SZ_4K];
+    snprintf(
+        body, sizeof(body),
+        "import axios from 'axios';\n"
+        "import { API_ENDPOINTS, ORDERS_URL, getApiBaseUrl } from './endpoints';\n"
+        "import { ORDERS_URL as LIST, BASE_PATH, HOST, TITLE } from './endpoints';\n"
+        "import * as all from './endpoints';\n"
+        "import { ORDERS_URL as VIA } from './barrel';\n"
+        "import { INDEX_URL } from './config';\n"
+        "import { http } from './http';\n"
+        "import { track } from './track';\n"
+        "export function importedConst() { return fetch(%s); }\n"
+        "export function importedMember(p: any) {\n"
+        "  return axios.post(API_ENDPOINTS.GAME_LAUNCH_URL, p);\n"
+        "}\n"
+        "export function importedTemplate() {\n"
+        "  return fetch(`${getApiBaseUrl()}/${API_ENDPOINTS.USER}`, { method: 'GET' });\n"
+        "}\n"
+        "export function importedConcat(id: string) { return fetch(ORDERS_URL + '/' + id); }\n"
+        "export function importedAlias() { return fetch(LIST); }\n"
+        "export function importedNamespace() { return fetch(all.API_ENDPOINTS.NESTED.DEEP); }\n"
+        "export function importedBarrel() { return fetch(VIA); }\n"
+        "export function importedBase() { return fetch(`${BASE_PATH}/items`); }\n"
+        "export function importedHost() { return fetch(`${HOST}/v1/items`); }\n"
+        "export function importedIndex() { return fetch(INDEX_URL); }\n"
+        "export function importedConfig() { return axios({ url: ORDERS_URL }); }\n"
+        "export function importedInstance() { return http.get(ORDERS_URL); }\n"
+        "export function unknownKey() { return fetch(`${API_ENDPOINTS.NOPE}/tail`); }\n"
+        "export function missingKey() { return fetch(API_ENDPOINTS.NOPE); }\n"
+        "export function shadowed(ORDERS_URL: string) { return fetch(ORDERS_URL); }\n"
+        "export function notUrl() { return fetch(TITLE); }\n"
+        "export function notHttp() { return track(ORDERS_URL); }\n",
+        const_arg);
+    write_temp_file(tmp, "src/client.ts", body);
+}
+
+static void write_imported_url_endpoints(const char *tmp, const char *orders) {
+    char body[CBM_SZ_2K];
+    snprintf(body, sizeof(body),
+             "const BASE = 'api';\n"
+             "export const API_ENDPOINTS = {\n"
+             "  USER: `${BASE}/users/me`,\n"
+             "  GAME_LAUNCH_URL: `${BASE}/games/launch`,\n"
+             "  NESTED: { DEEP: `/${BASE}/deep` },\n"
+             "} as const;\n"
+             "export const ORDERS_URL = '%s';\n"
+             "export const BASE_PATH = '/v1';\n"
+             "export const HOST = 'https://shop.example.com';\n"
+             "export const TITLE = 'Orders / all';\n"
+             "export const getApiBaseUrl = () => `${proto}://${process.env.API_DOMAIN}/`;\n",
+             orders);
+    write_temp_file(tmp, "src/endpoints.ts", body);
+}
+
+/* #1147: a URL built from constants of ANOTHER module. Both resolvers follow
+ * the import to the constant, an unresolvable part still leaves only the path
+ * after it, and a reindex after the constant's file or the caller's file alone
+ * changed converges with a fresh index. */
+TEST(pipeline_imported_url_constants_http_calls_issue1147) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_imported_url_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_imported_url_endpoints(tmp, "/api/orders/list");
+    write_imported_url_client(tmp, "ORDERS_URL");
+    write_temp_file(tmp, "src/barrel.ts", "export * from './endpoints';\n");
+    write_temp_file(tmp, "src/config/index.ts", "export const INDEX_URL = '/idx/items';\n");
+    write_temp_file(tmp, "src/http.ts",
+                    "import axios from 'axios';\n"
+                    "export const http = axios.create({ baseURL: '/svc' });\n");
+    write_temp_file(tmp, "src/track.ts",
+                    "export function track(label: string) { return label.length; }\n");
+    write_temp_file(tmp, "src/legacy.js",
+                    "const { ORDERS_URL } = require('./endpoints');\n"
+                    "function importedRequire() { return fetch(ORDERS_URL); }\n"
+                    "module.exports = { importedRequire };\n");
+    for (int i = 0; i < 52; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "src/pad_%02d.ts", i);
+        snprintf(body, sizeof(body), "export function urlPad%02d(): number { return %d; }\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    const char *old_single = getenv("CBM_INDEX_SINGLE_THREAD");
+    char *saved_single = old_single ? strdup(old_single) : NULL;
+    char db[4][512];
+    for (int i = 0; i < 4; i++) {
+        snprintf(db[i], sizeof(db[i]), "%s/imported%d.db", tmp, i);
+    }
+
+    cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    ImportedUrlObs seq = observe_imported_urls(tmp, db[0]);
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    cbm_setenv("CBM_WORKERS", "4", 1);
+    ImportedUrlObs par = observe_imported_urls(tmp, db[1]);
+    /* Only the constant moves; its importers are untouched. */
+    write_imported_url_endpoints(tmp, "/api/orders/all");
+    ImportedUrlObs incr = observe_imported_urls(tmp, db[1]);
+    ImportedUrlObs fresh = observe_imported_urls(tmp, db[2]);
+    /* Then only the caller changes. */
+    write_imported_url_client(tmp, "ORDERS_URL + '/x'");
+    ImportedUrlObs incr2 = observe_imported_urls(tmp, db[1]);
+    ImportedUrlObs fresh2 = observe_imported_urls(tmp, db[3]);
+
+    if (saved_workers) {
+        cbm_setenv("CBM_WORKERS", saved_workers, 1);
+        free(saved_workers);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    if (saved_single) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved_single, 1);
+        free(saved_single);
+    }
+    th_rmtree(tmp);
+
+    ASSERT_EQ(seq.run_rc, 0);
+    bool each_once = true;
+    for (int i = 0; i < IMPORTED_URL_CASES; i++) {
+        if (seq.http[i] != 1 || par.http[i] != 1) {
+            printf("  %s: sequential %d, parallel %d\n", k_imported_url_cases[i][0], seq.http[i],
+                   par.http[i]);
+            each_once = false;
+        }
+    }
+    ASSERT_TRUE(each_once);
+    ASSERT_EQ(seq.none, 0);
+    ASSERT_MEM_EQ(&seq, &par, sizeof(seq));
+
+    ASSERT_EQ(fresh.run_rc, 0);
+    ASSERT_EQ(fresh.moved, 1);
+    ASSERT_EQ(fresh.http[0], 0);
+    ASSERT_MEM_EQ(&incr, &fresh, sizeof(fresh));
+    ASSERT_EQ(fresh2.run_rc, 0);
+    ASSERT_EQ(fresh2.edited, 1);
+    ASSERT_EQ(fresh2.moved, 0);
+    ASSERT_MEM_EQ(&incr2, &fresh2, sizeof(fresh2));
+    PASS();
+}
+
 /* Run the same identities through both service resolvers. An import alias is
  * deliberately absent from the callee-name pattern table until resolution. */
 TEST(pipeline_folded_topics_preserve_identity_sequential_parallel) {
@@ -61775,6 +61976,7 @@ SUITE(pipeline_b) {
     RUN_TEST(pipeline_py_http_client_not_route_parallel);
     RUN_TEST(pipeline_rust_struct_field_uses_seed_only_issue3114);
     RUN_TEST(pipeline_url_constant_folding_http_calls_issue706_1147);
+    RUN_TEST(pipeline_imported_url_constants_http_calls_issue1147);
     RUN_TEST(pipeline_folded_topics_preserve_identity_sequential_parallel);
     RUN_TEST(pipeline_relative_folded_wrapper_url_candidates);
     RUN_TEST(pipeline_external_import_binding_controls_sequential_parallel);
