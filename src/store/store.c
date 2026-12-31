@@ -13673,7 +13673,7 @@ static void vs_lex_add(vs_lex_words_t *w, const char *word) {
 }
 
 /* One keyword's words for the word channel: its identifier runs
- * ([A-Za-z0-9_], as search_graph's query mode reads them), lowercased so that
+ * ([A-Za-z0-9_], the ASCII words of search_graph's query mode), lowercased so that
  * FTS5's uppercase operators cannot be spelled. `_` stays inside a run: FTS5
  * tokenizes a bareword itself, so url_for is the phrase "url for". Stopwords
  * are left out when another word of the keyword remains, as on the vector side. */
