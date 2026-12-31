@@ -698,6 +698,7 @@ static const char *cs_resolve_type_name_plain(CSLSPContext *ctx, const char *raw
             const CBMRegisteredType *best = NULL;
             int best_score = -1;
             int best_idx = -1;
+            int found = 0;
             const char *namespace_dotted = cs_namespace_qn(ctx);
             /* Candidates come from the type short-name index, not a scan over
              * every registered type: against the shared Tier-2 registry this
@@ -715,6 +716,10 @@ static const char *cs_resolve_type_name_plain(CSLSPContext *ctx, const char *raw
                 const CBMRegisteredType *cand = &ts_it.reg->types[i];
                 if (!cand->short_name || strcmp(cand->short_name, the_short) != 0)
                     continue;
+                if (found++ > 0 && ctx->only_unique_short_name) {
+                    best = NULL;
+                    break;
+                }
                 int score = 0;
                 if (cand->qualified_name && namespace_dotted && *namespace_dotted) {
                     const char *m = namespace_dotted;
@@ -4694,6 +4699,9 @@ static void cs_register_type_fields(CBMArena *arena, CBMTypeRegistry *reg, const
         }
         CSLSPContext *ctx = cs_file_scope(&scope, reg, d, d->namespace_name);
         ctx->enclosing_class_qn = d->qualified_name;
+        /* Which of two types is meant would be a guess: a `global using` of
+         * another file, or a library's type of that name, is not seen here. */
+        ctx->only_unique_short_name = true;
         int raw_count = 0;
         char **entries = cbm_str_split(ctx->arena, d->field_defs, '|', &raw_count);
         if (!entries || raw_count <= 0) {

@@ -44961,6 +44961,66 @@ TEST(pipeline_csharp_unknown_base_may_have_the_member) {
     PASS();
 }
 
+static const char *const cs_library_files[] = {"Aaa.cs", "Global.cs", "Logger.cs", "Logger2.cs",
+                                               "Svc.cs", "Tool.cs",   "Use.cs"};
+static const char *const cs_library_contents[] = {
+    ("namespace N.Aaa;\n"
+     "\n"
+     "public class Aaa\n"
+     "{\n"
+     "    public void Info() { }\n"
+     "}\n"),
+    ("global using N.Tools;\n"),
+    ("namespace N.Diagnostics;\n"
+     "\n"
+     "public class Logger\n"
+     "{\n"
+     "    public void Info() { }\n"
+     "}\n"),
+    ("namespace N.Trace;\n"
+     "\n"
+     "public class Logger\n"
+     "{\n"
+     "    public void Info() { }\n"
+     "}\n"),
+    ("using Serilog.Core;\n"
+     "\n"
+     "namespace N.Web;\n"
+     "\n"
+     "public class Svc\n"
+     "{\n"
+     "    public Logger Log { get; }\n"
+     "    public Saw Cut { get; }\n"
+     "}\n"),
+    ("namespace N.Tools;\n"
+     "\n"
+     "public class Saw\n"
+     "{\n"
+     "    public void Info() { }\n"
+     "}\n"),
+    ("using N.Web;\n"
+     "\n"
+     "namespace N.U;\n"
+     "\n"
+     "public class Use\n"
+     "{\n"
+     "    public void Library(Svc s) { s.Log.Info(); }\n"
+     "    public void Project(Svc s) { s.Cut.Info(); }\n"
+     "}\n")};
+static const cs_wanted_call_t cs_library_calls[] = {
+    {"Use.Use.Library", "Logger.Logger.Info", false},
+    {"Use.Use.Library", "Logger2.Logger.Info", false},
+    {"Use.Use.Project", "Tool.Saw.Info", true}};
+
+/* Logger comes from Serilog.Core, and two project classes have that name: neither
+ * is meant. A name that the project has once is still found, as with a `global
+ * using` in another file. */
+TEST(pipeline_csharp_member_type_out_of_sight_is_not_guessed) {
+    ASSERT_TRUE(cs_calls_on_routes(cs_library_files, cs_library_contents, 7, cs_library_calls,
+                                   (int)(sizeof(cs_library_calls) / sizeof(cs_library_calls[0]))));
+    PASS();
+}
+
 /* C# local functions do not have graph nodes yet. Their calls must stay
  * attributed to the enclosing method, whose definition span contains the call
  * site, instead of falling back to the file node (#2964). */
@@ -62335,6 +62395,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_calls_inside_nested_type_issue2876);
     RUN_TEST(pipeline_csharp_member_of_cross_file_base_issue2876);
     RUN_TEST(pipeline_csharp_member_type_is_read_with_its_files_usings);
+    RUN_TEST(pipeline_csharp_member_type_out_of_sight_is_not_guessed);
     RUN_TEST(pipeline_csharp_unknown_base_may_have_the_member);
     RUN_TEST(pipeline_csharp_unknown_base_is_not_the_callers_class);
     RUN_TEST(pipeline_csharp_return_type_of_the_overload_that_fits);
