@@ -102,6 +102,17 @@ enum {
     CX_PYEXT_FILES_PER_MOD = 20,
     CX_PYEXT_DEFS_PER_FILE = 120,
     CX_PYEXT_PROBES_PER_FILE = 3,
+    /* One shared TS barrel: per k, this many star-exported modules and as
+     * many importers (each imports a different name through the barrel). */
+    CX_TSBARREL_MODULES_PER_K = 20,
+    /* A chain of TS barrels: per k, this many levels, one importer each. */
+    CX_TSCHAIN_LEVELS_PER_K = 10,
+    /* One TS module that many barrels star-export: per k, this many barrels
+     * and this many functions in the module. */
+    CX_TSSTAR_BARRELS_PER_K = 20,
+    CX_TSSTAR_DEFS_PER_K = 40,
+    /* TS barrels with a barrel of their own: per k, this many, one name each. */
+    CX_TSNEST_PER_K = 20,
 };
 
 /* Linear growth bounds for a 2x input doubling. Fixed structural overhead
@@ -384,6 +395,170 @@ static int cx_build_pyext(const char *root, int k) {
     return 0;
 }
 
+/* Corpus shape #3 — one shared TypeScript barrel. lib/index.ts star-exports
+ * every module, and every importer imports its own name through the barrel:
+ * the barrel grows with k, and so do its importers. Answering each importer
+ * by scanning the barrel's star lines is importers x barrel size (~4 per
+ * doubling); the per-pass barrel registry answers each (barrel, name) once
+ * from a per-barrel index, so its work stays linear. */
+static int cx_build_tsbarrel(const char *root, int k) {
+    char dir[1024];
+    char path[1200];
+    int n = snprintf(dir, sizeof(dir), "%s/tsbarrel/lib", root);
+    if (n < 0 || (size_t)n >= sizeof(dir) || th_mkdir_p(dir) != 0)
+        return -1;
+    int modules = k * CX_TSBARREL_MODULES_PER_K;
+    n = snprintf(path, sizeof(path), "%s/index.ts", dir);
+    if (n < 0 || (size_t)n >= sizeof(path))
+        return -1;
+    FILE *barrel = fopen(path, "w");
+    if (!barrel)
+        return -1;
+    bool written = true;
+    for (int j = 0; written && j < modules; j++)
+        written = fprintf(barrel, "export * from './m%d';\n", j) >= 0;
+    if (fclose(barrel) != 0 || !written)
+        return -1;
+    for (int j = 0; j < modules; j++) {
+        n = snprintf(path, sizeof(path), "%s/m%d.ts", dir, j);
+        if (n < 0 || (size_t)n >= sizeof(path))
+            return -1;
+        FILE *f = fopen(path, "w");
+        if (!f)
+            return -1;
+        written =
+            fprintf(f, "export function barrelFn%d(): number {\n  return %d;\n}\n", j, j) >= 0;
+        if (fclose(f) != 0 || !written)
+            return -1;
+        n = snprintf(path, sizeof(path), "%s/tsbarrel/u%d.ts", root, j);
+        if (n < 0 || (size_t)n >= sizeof(path))
+            return -1;
+        f = fopen(path, "w");
+        if (!f)
+            return -1;
+        written = fprintf(f,
+                          "import { barrelFn%d } from './lib';\n"
+                          "export function useBarrel%d(): number {\n  return barrelFn%d();\n}\n",
+                          j, j, j) >= 0;
+        if (fclose(f) != 0 || !written)
+            return -1;
+    }
+    return 0;
+}
+
+/* Corpus shape #4: a chain of TypeScript barrels entered at every level.
+ * tschain/l0/index.ts star-exports base.ts, each tschain/lI/index.ts
+ * star-exports the level below, and one importer per level imports baseFn
+ * from its own level. Each importer's search passes every level below its
+ * own: answering every importer by its own walk is levels x levels / 2 (~4
+ * per doubling); the barrel registry answers each (barrel, name) state once
+ * per pass, so the chain is walked once and the work stays linear. */
+static int cx_build_tschain(const char *root, int k) {
+    int levels = k * CX_TSCHAIN_LEVELS_PER_K;
+    if (th_write_file(TH_PATH(root, "tschain/l0/base.ts"),
+                      "export function baseFn(): number {\n  return 0;\n}\n") != 0)
+        return -1;
+    for (int i = 0; i < levels; i++) {
+        char rel[128];
+        char body[256];
+        int n = snprintf(rel, sizeof(rel), "tschain/l%d/index.ts", i);
+        int b = i == 0 ? snprintf(body, sizeof(body), "export * from './base';\n")
+                       : snprintf(body, sizeof(body), "export * from '../l%d';\n", i - 1);
+        if (n < 0 || (size_t)n >= sizeof(rel) || b < 0 || (size_t)b >= sizeof(body) ||
+            th_write_file(TH_PATH(root, rel), body) != 0)
+            return -1;
+        n = snprintf(rel, sizeof(rel), "tschain/u%d.ts", i);
+        b = snprintf(body, sizeof(body),
+                     "import { baseFn } from './l%d';\n"
+                     "export function useChain%d(): number {\n  return baseFn();\n}\n",
+                     i, i);
+        if (n < 0 || (size_t)n >= sizeof(rel) || b < 0 || (size_t)b >= sizeof(body) ||
+            th_write_file(TH_PATH(root, rel), body) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* Corpus shape #5: many TypeScript barrels over one module. tsstar/big.ts
+ * defines functions, each tsstar/bI.ts is `export * from './big'`, the index
+ * star-exports every bI, and one importer takes one function through it. A copy
+ * of the module's definitions per barrel is definitions x barrels (~4 per
+ * doubling); looked up by name they cost each barrel one step. */
+static int cx_build_tsstar(const char *root, int k) {
+    char path[1200];
+    if (th_write_file(TH_PATH(root, "tsstar/app.ts"),
+                      "import { starredFn0 } from './index';\n"
+                      "export function useStarred0(): number {\n  return starredFn0();\n}\n") != 0)
+        return -1;
+    int n = snprintf(path, sizeof(path), "%s/tsstar/big.ts", root);
+    if (n < 0 || (size_t)n >= sizeof(path))
+        return -1;
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return -1;
+    bool written = true;
+    for (int j = 0; written && j < k * CX_TSSTAR_DEFS_PER_K; j++)
+        written =
+            fprintf(f, "export function starredFn%d(): number {\n  return %d;\n}\n", j, j) >= 0;
+    if (fclose(f) != 0 || !written)
+        return -1;
+    n = snprintf(path, sizeof(path), "%s/tsstar/index.ts", root);
+    if (n < 0 || (size_t)n >= sizeof(path))
+        return -1;
+    f = fopen(path, "w");
+    if (!f)
+        return -1;
+    for (int i = 0; written && i < k * CX_TSSTAR_BARRELS_PER_K; i++) {
+        char rel[64];
+        snprintf(rel, sizeof(rel), "tsstar/b%d.ts", i);
+        written = fprintf(f, "export * from './b%d';\n", i) >= 0 &&
+                  th_write_file(TH_PATH(root, rel), "export * from './big';\n") == 0;
+    }
+    return fclose(f) == 0 && written ? 0 : -1;
+}
+
+/* Corpus shape #6: nested TypeScript barrels times names, both growing with k.
+ * tsnest/index.ts star-exports every oI/index.ts, that one ../iI, and iI/index.ts
+ * its impl.ts, which defines nestedFnI; app.ts imports all the names. A name is in
+ * one of the nested barrels: something kept or asked for per name and barrel is
+ * ~4 per doubling. */
+static int cx_build_tsnest(const char *root, int k) {
+    const int barrels = k * CX_TSNEST_PER_K;
+    char path[1200];
+    int n = snprintf(path, sizeof(path), "%s/tsnest/index.ts", root);
+    if (n < 0 || (size_t)n >= sizeof(path) ||
+        th_write_file(TH_PATH(root, "tsnest/index.ts"), "") != 0 ||
+        th_write_file(TH_PATH(root, "tsnest/app.ts"), "") != 0)
+        return -1;
+    FILE *index = fopen(path, "w");
+    snprintf(path, sizeof(path), "%s/tsnest/app.ts", root);
+    FILE *app = fopen(path, "w");
+    bool written = index && app;
+    for (int i = 0; written && i < barrels; i++) {
+        char rel[64];
+        char body[128];
+        snprintf(rel, sizeof(rel), "tsnest/o%d/index.ts", i);
+        snprintf(body, sizeof(body), "export * from '../i%d';\n", i);
+        written = th_write_file(TH_PATH(root, rel), body) == 0;
+        snprintf(rel, sizeof(rel), "tsnest/i%d/index.ts", i);
+        written = written && th_write_file(TH_PATH(root, rel), "export * from './impl';\n") == 0;
+        snprintf(rel, sizeof(rel), "tsnest/i%d/impl.ts", i);
+        snprintf(body, sizeof(body), "export function nestedFn%d(): number {\n  return %d;\n}\n", i,
+                 i);
+        written = written && th_write_file(TH_PATH(root, rel), body) == 0 &&
+                  fprintf(index, "export * from './o%d';\n", i) >= 0 &&
+                  fprintf(app,
+                          "import { nestedFn%d } from './index';\n"
+                          "export function useNested%d(): number {\n  return nestedFn%d();\n}\n",
+                          i, i, i) >= 0;
+    }
+    if (index && fclose(index) != 0)
+        written = false;
+    if (app && fclose(app) != 0)
+        written = false;
+    return written ? 0 : -1;
+}
+
 /* ── Metrics ─────────────────────────────────────────────────────────── */
 
 /* Per-pass timing capture: a TEE log sink parses `pass.timing` lines during a
@@ -477,9 +652,81 @@ typedef struct {
     int pyrange_classes;
     int pyrange_peer_classes;
     int pyrange_controls;
+    uint64_t barrel_requests; /* (barrel, name) requests answered */
+    uint64_t barrel_steps;    /* barrel walk work: states, index entries, edges */
+    int tsbarrel_calls;       /* importer calls bound to the defining module */
+    int tschain_calls;        /* chain importer calls bound to the bottom level */
+    int tsstar_calls;         /* the importer's call bound to the starred module */
+    int tsnest_calls;         /* the call of the last nested barrel's name bound */
     int errors;
     double wall_s;
 } CxMetrics;
+
+/* Count the importer calls that bound to the defining module tsbarrel/lib/mJ.ts. */
+static bool cx_tsbarrel_population(cbm_store_t *store, const char *project, CxMetrics *out) {
+    cbm_node_t *nodes = NULL;
+    int count = 0;
+    if (cbm_store_find_nodes_by_label(store, project, "Function", &nodes, &count) != CBM_STORE_OK)
+        return false;
+    for (int i = 0; i < count; i++) {
+        const cbm_node_t *caller = &nodes[i];
+        int j = -1;
+        if (!caller->name || sscanf(caller->name, "useBarrel%d", &j) != 1 || j < 0)
+            continue;
+        char want_name[64];
+        char want_path[96];
+        snprintf(want_name, sizeof(want_name), "barrelFn%d", j);
+        snprintf(want_path, sizeof(want_path), "tsbarrel/lib/m%d.ts", j);
+        cbm_edge_t *edges = NULL;
+        int edge_count = 0;
+        if (cbm_store_find_edges_by_source_type(store, caller->id, "CALLS", &edges, &edge_count) !=
+            CBM_STORE_OK)
+            continue;
+        for (int e = 0; e < edge_count; e++) {
+            cbm_node_t target = {0};
+            if (cbm_store_find_node_by_id(store, edges[e].target_id, &target) == CBM_STORE_OK &&
+                target.name && target.file_path && strcmp(target.name, want_name) == 0 &&
+                strcmp(target.file_path, want_path) == 0)
+                out->tsbarrel_calls++;
+            cbm_node_free_fields(&target);
+        }
+        cbm_store_free_edges(edges, edge_count);
+    }
+    cbm_store_free_nodes(nodes, count);
+    return true;
+}
+
+/* Count the calls of the functions `caller_name` ("useChain%d") that bound to
+ * `name` in the file `path`. */
+static bool cx_calls_to(cbm_store_t *store, const char *project, const char *caller_name,
+                        const char *name, const char *path, int *out) {
+    cbm_node_t *nodes = NULL;
+    int count = 0;
+    if (cbm_store_find_nodes_by_label(store, project, "Function", &nodes, &count) != CBM_STORE_OK)
+        return false;
+    for (int i = 0; i < count; i++) {
+        const cbm_node_t *caller = &nodes[i];
+        int j = -1;
+        if (!caller->name || sscanf(caller->name, caller_name, &j) != 1 || j < 0)
+            continue;
+        cbm_edge_t *edges = NULL;
+        int edge_count = 0;
+        if (cbm_store_find_edges_by_source_type(store, caller->id, "CALLS", &edges, &edge_count) !=
+            CBM_STORE_OK)
+            continue;
+        for (int e = 0; e < edge_count; e++) {
+            cbm_node_t target = {0};
+            if (cbm_store_find_node_by_id(store, edges[e].target_id, &target) == CBM_STORE_OK &&
+                target.name && target.file_path && strcmp(target.name, name) == 0 &&
+                strcmp(target.file_path, path) == 0)
+                (*out)++;
+            cbm_node_free_fields(&target);
+        }
+        cbm_store_free_edges(edges, edge_count);
+    }
+    cbm_store_free_nodes(nodes, count);
+    return true;
+}
 
 /* Count the intended corpus, then prove each use() kept its exact local LSP
  * call. Query errors are failures, never indistinguishable from zero rows. */
@@ -751,8 +998,12 @@ static bool cx_swift_extension_population(cbm_store_t *store, const char *projec
     return ok;
 }
 
-static int cx_run(const char *root, const char *db_path, CxMetrics *out, bool pyext, bool pyrange) {
+static int cx_run(const char *root, const char *db_path, CxMetrics *out, bool pyext, bool pyrange,
+                  bool tsbarrel, bool tschain, bool tsstar, bool tsnest) {
     memset(out, 0, sizeof(*out));
+    uint64_t br0;
+    uint64_t bs0;
+    cbm_pxc_ts_barrel_stats(&br0, &bs0);
 
     uint64_t d0;
     uint64_t b0;
@@ -820,6 +1071,11 @@ static int cx_run(const char *root, const char *db_path, CxMetrics *out, bool py
     out->tf_candidates = atomic_load_explicit(&g_tf_candidates, memory_order_relaxed) - fc0;
     out->dk_hub_edges = atomic_load_explicit(&g_dk_hub_edges, memory_order_relaxed) - dh0;
 
+    uint64_t br1;
+    uint64_t bs1;
+    cbm_pxc_ts_barrel_stats(&br1, &bs1);
+    out->barrel_requests = br1 - br0;
+    out->barrel_steps = bs1 - bs0;
     out->py_probes = atomic_load_explicit(&cbm_py_submodule_probes, memory_order_relaxed) - pp0;
     out->py_probe_visits =
         atomic_load_explicit(&cbm_py_submodule_probe_visits, memory_order_relaxed) - pv0;
@@ -848,7 +1104,14 @@ static int cx_run(const char *root, const char *db_path, CxMetrics *out, bool py
         atomic_load_explicit(&cbm_py_wildcard_invalidation_visits, memory_order_relaxed) - pwv0;
     bool extra_ok = cx_swift_extension_population(s, project, out) &&
                     (!pyext || cx_pyext_population(s, project, out)) &&
-                    (!pyrange || cx_pyrange_population(s, project, out));
+                    (!pyrange || cx_pyrange_population(s, project, out)) &&
+                    (!tsbarrel || cx_tsbarrel_population(s, project, out)) &&
+                    (!tschain || cx_calls_to(s, project, "useChain%d", "baseFn",
+                                             "tschain/l0/base.ts", &out->tschain_calls)) &&
+                    (!tsstar || cx_calls_to(s, project, "useStarred%d", "starredFn0",
+                                            "tsstar/big.ts", &out->tsstar_calls)) &&
+                    (!tsnest || cx_calls_to(s, project, "useNested%d", "nestedFn7",
+                                            "tsnest/i7/impl.ts", &out->tsnest_calls));
     cbm_store_close(s);
     return extra_ok ? 0 : -1;
 }
@@ -892,8 +1155,13 @@ static int cx_measure(CxCorpusBuilder build, const char *prefix_a, const char *p
         bool paths = da >= 0 && (size_t)da < sizeof(db_a) && db >= 0 && (size_t)db < sizeof(db_b);
         bool pyext = build == cx_build_pyext;
         bool pyrange = build == cx_build_pyrange;
-        if (paths && cx_run(root_a, db_a, out_a, pyext, pyrange) == 0 &&
-            cx_run(root_b, db_b, out_b, pyext, pyrange) == 0) {
+        bool tsbarrel = build == cx_build_tsbarrel;
+        bool tschain = build == cx_build_tschain;
+        bool tsstar = build == cx_build_tsstar;
+        bool tsnest = build == cx_build_tsnest;
+        if (paths &&
+            cx_run(root_a, db_a, out_a, pyext, pyrange, tsbarrel, tschain, tsstar, tsnest) == 0 &&
+            cx_run(root_b, db_b, out_b, pyext, pyrange, tsbarrel, tschain, tsstar, tsnest) == 0) {
             rc = 0;
         }
     }
@@ -1099,6 +1367,111 @@ TEST(complexity_shared_package_growth_stays_linear) {
     ASSERT_GT((long long)a->perfile_defs, (long long)CX_MIN_BASE_WORK);
     double defs_r = cx_ratio((double)b->perfile_defs, (double)a->perfile_defs);
     ASSERT_TRUE(defs_r <= CX_RATIO_HI);
+    PASS();
+}
+
+/* One shared TS barrel that grows with k, imported through by importers that
+ * grow with k (shape #3). Every importer must bind to its defining module, and
+ * the barrel walk work must stay linear: answering each importer by scanning
+ * the barrel's star lines would be ~4 per doubling. */
+TEST(complexity_ts_shared_barrel_stays_linear) {
+    CxMetrics a = {0};
+    CxMetrics b = {0};
+    ASSERT_EQ(cx_measure(cx_build_tsbarrel, "cbm_cxbarrel_a", "cbm_cxbarrel_b", &a, &b), 0);
+    const int modules = CX_K_BASE * CX_TSBARREL_MODULES_PER_K;
+    /* both legs take the parallel driver (2 files per module + the barrel) */
+    ASSERT_GT(2 * modules + 1, 50);
+    printf("    barrel requests %llu -> %llu  steps %llu -> %llu  calls %d -> %d\n",
+           (unsigned long long)a.barrel_requests, (unsigned long long)b.barrel_requests,
+           (unsigned long long)a.barrel_steps, (unsigned long long)b.barrel_steps, a.tsbarrel_calls,
+           b.tsbarrel_calls);
+    /* Non-vacuous: every importer bound through the barrel, and the requests
+     * were really answered by the registry. */
+    ASSERT_EQ(a.tsbarrel_calls, modules);
+    ASSERT_EQ(b.tsbarrel_calls, modules * 2);
+    ASSERT_GTE(a.barrel_requests, (uint64_t)modules);
+    ASSERT_GT((long long)a.barrel_steps, (long long)CX_MIN_BASE_WORK);
+    double req_r = cx_ratio((double)b.barrel_requests, (double)a.barrel_requests);
+    double steps_r = cx_ratio((double)b.barrel_steps, (double)a.barrel_steps);
+    printf("    barrel requests ratio %.2f  steps ratio %.2f (linear ~2, importers x barrel ~4)\n",
+           req_r, steps_r);
+    ASSERT_TRUE(req_r >= CX_RATIO_LO && req_r <= CX_RATIO_HI);
+    ASSERT_TRUE(steps_r >= CX_RATIO_LO && steps_r <= CX_RATIO_HI);
+    PASS();
+}
+
+/* A chain of TS barrels that grows with k, entered at every level (shape
+ * #4). Every importer must bind to the definition at the bottom, and the walk
+ * work must stay linear: each importer walking the levels below its own would
+ * be ~4 per doubling. */
+TEST(complexity_ts_barrel_chain_stays_linear) {
+    CxMetrics a = {0};
+    CxMetrics b = {0};
+    ASSERT_EQ(cx_measure(cx_build_tschain, "cbm_cxchain_a", "cbm_cxchain_b", &a, &b), 0);
+    const int levels = CX_K_BASE * CX_TSCHAIN_LEVELS_PER_K;
+    /* both legs take the parallel driver (2 files per level + base.ts) */
+    ASSERT_GT(2 * levels + 1, 50);
+    printf("    chain requests %llu -> %llu  steps %llu -> %llu  calls %d -> %d\n",
+           (unsigned long long)a.barrel_requests, (unsigned long long)b.barrel_requests,
+           (unsigned long long)a.barrel_steps, (unsigned long long)b.barrel_steps, a.tschain_calls,
+           b.tschain_calls);
+    /* Non-vacuous: every importer bound through the whole chain below it, and
+     * the requests were really answered by the registry. */
+    ASSERT_EQ(a.tschain_calls, levels);
+    ASSERT_EQ(b.tschain_calls, levels * 2);
+    ASSERT_GTE(a.barrel_requests, (uint64_t)levels);
+    ASSERT_GT((long long)a.barrel_steps, (long long)CX_MIN_BASE_WORK);
+    double req_r = cx_ratio((double)b.barrel_requests, (double)a.barrel_requests);
+    double steps_r = cx_ratio((double)b.barrel_steps, (double)a.barrel_steps);
+    printf("    chain requests ratio %.2f  steps ratio %.2f (linear ~2, levels x levels ~4)\n",
+           req_r, steps_r);
+    ASSERT_TRUE(req_r >= CX_RATIO_LO && req_r <= CX_RATIO_HI);
+    ASSERT_TRUE(steps_r >= CX_RATIO_LO && steps_r <= CX_RATIO_HI);
+    PASS();
+}
+
+/* Many TS barrels over one module, both growing with k (shape #5), and one
+ * import. The walk visits every barrel and looks one name up in each; a copy of
+ * the module's definitions per barrel would be ~4 per doubling. */
+TEST(complexity_ts_barrels_share_a_star_target) {
+    CxMetrics a = {0};
+    CxMetrics b = {0};
+    ASSERT_EQ(cx_measure(cx_build_tsstar, "cbm_cxstar_a", "cbm_cxstar_b", &a, &b), 0);
+    const int barrels = CX_K_BASE * CX_TSSTAR_BARRELS_PER_K;
+    ASSERT_GT(barrels, 50); /* both legs take the parallel driver */
+    double steps_r = cx_ratio((double)b.barrel_steps, (double)a.barrel_steps);
+    printf("    starred steps %llu -> %llu  ratio %.2f (linear ~2, definitions x barrels ~4)\n",
+           (unsigned long long)a.barrel_steps, (unsigned long long)b.barrel_steps, steps_r);
+    /* Non-vacuous: the call bound through every barrel, and each was visited. */
+    ASSERT_EQ(a.tsstar_calls, 1);
+    ASSERT_EQ(b.tsstar_calls, 1);
+    ASSERT_GTE(a.barrel_steps, (uint64_t)barrels);
+    ASSERT_TRUE(steps_r >= CX_RATIO_LO && steps_r <= CX_RATIO_HI);
+    PASS();
+}
+
+/* Nested TS barrels times names, both growing with k (shape #6). Every name is
+ * asked of the index above all barrels, and only one of them has it: the work
+ * follows the names and the barrels, not their product. */
+TEST(complexity_ts_nested_barrels_times_names_stay_linear) {
+    CxMetrics a = {0};
+    CxMetrics b = {0};
+    ASSERT_EQ(cx_measure(cx_build_tsnest, "cbm_cxnest_a", "cbm_cxnest_b", &a, &b), 0);
+    const int names = CX_K_BASE * CX_TSNEST_PER_K;
+    ASSERT_GT(names, 50); /* both legs take the parallel driver */
+    double req_r = cx_ratio((double)b.barrel_requests, (double)a.barrel_requests);
+    double steps_r = cx_ratio((double)b.barrel_steps, (double)a.barrel_steps);
+    printf("    nested requests %llu -> %llu (%.2f)  steps %llu -> %llu (%.2f; linear ~2, names x "
+           "barrels ~4)\n",
+           (unsigned long long)a.barrel_requests, (unsigned long long)b.barrel_requests, req_r,
+           (unsigned long long)a.barrel_steps, (unsigned long long)b.barrel_steps, steps_r);
+    /* Non-vacuous: every name was asked for, and a call bound three barrels down. */
+    ASSERT_EQ(a.tsnest_calls, 1);
+    ASSERT_EQ(b.tsnest_calls, 1);
+    ASSERT_GTE(a.barrel_requests, (uint64_t)names);
+    ASSERT_GT((long long)a.barrel_steps, (long long)CX_MIN_BASE_WORK);
+    ASSERT_TRUE(req_r >= CX_RATIO_LO && req_r <= CX_RATIO_HI);
+    ASSERT_TRUE(steps_r >= CX_RATIO_LO && steps_r <= CX_RATIO_HI);
     PASS();
 }
 
@@ -2488,6 +2861,10 @@ SUITE(complexity) {
     RUN_TEST(complexity_infra_resolution_is_linear);
     RUN_TEST(complexity_importance_scoring_is_linear);
     RUN_TEST(complexity_shared_package_growth_stays_linear);
+    RUN_TEST(complexity_ts_shared_barrel_stays_linear);
+    RUN_TEST(complexity_ts_barrel_chain_stays_linear);
+    RUN_TEST(complexity_ts_barrels_share_a_star_target);
+    RUN_TEST(complexity_ts_nested_barrels_times_names_stay_linear);
     RUN_TEST(complexity_py_submodule_probe_avoids_registry_scan);
     RUN_TEST(complexity_throughput_report_written);
     RUN_TEST(complexity_csharp_namespace_lookup_is_linear);

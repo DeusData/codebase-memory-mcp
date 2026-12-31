@@ -1568,6 +1568,7 @@ extern void suite_pipeline(void);
 extern void suite_pipeline_d(void);
 extern void suite_pipeline_b(void);
 extern void suite_pipeline_c(void);
+extern void suite_pipeline_e(void);
 extern void suite_pipeline_objectscript_timeout(void);
 extern void suite_pipeline_conventions(void);
 extern void suite_pipeline_frozen(void);
@@ -2507,6 +2508,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(pipeline_d);
     RUN_SELECTED_SUITE(pipeline_b);
     RUN_SELECTED_SUITE(pipeline_c);
+    RUN_SELECTED_SUITE(pipeline_e);
     RUN_SELECTED_SUITE(pipeline_objectscript_timeout);
     RUN_SELECTED_SUITE(pipeline_conventions);
     RUN_SELECTED_SUITE(pipeline_frozen);

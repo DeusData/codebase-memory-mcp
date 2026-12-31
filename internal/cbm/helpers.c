@@ -1322,6 +1322,35 @@ bool cbm_is_loop_node_type(const char *kind) {
     return false;
 }
 
+bool cbm_jvm_other_type(const CBMExtractCtx *ctx, TSNode receiver, const char *scope_qn) {
+    if (ts_node_is_null(receiver)) {
+        return false;
+    }
+    const char *text = ctx->source + ts_node_start_byte(receiver);
+    size_t len = ts_node_end_byte(receiver) - ts_node_start_byte(receiver);
+    size_t last = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)text[i];
+        if (ch == '.') {
+            last = i + 1;
+        } else if (!isalnum(ch) && ch != '_' && ch != '$' && ch < 0x80) {
+            return false; /* a call, an element, a cast */
+        }
+    }
+    if (last == len || !isupper((unsigned char)text[last])) {
+        return false;
+    }
+    size_t name_len = len - last;
+    for (const char *seg = scope_qn; seg; seg = strchr(seg, '.')) {
+        seg += *seg == '.';
+        if (strncmp(seg, text + last, name_len) == 0 &&
+            (seg[name_len] == '.' || seg[name_len] == '\0')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Is `kind` a chained member/subscript access node? Language-agnostic generic
 // set covering the common grammars; used only for the structural "access depth"
 // smell, so unmatched grammars simply report 0 (never wrong, just silent).
