@@ -13,6 +13,7 @@
  *   bulk_crash_recovery           — DB is readable after simulated crash mid-bulk
  */
 #include "test_framework.h"
+#include <store/coverage_detail.h>
 #include <store/store.h>
 #include <foundation/compat.h>
 #include <sqlite3.h>
@@ -418,6 +419,150 @@ TEST(unresolved_candidate_index_tracks_replacement_pruning_and_markers) {
     PASS();
 }
 
+TEST(unresolved_leaf_lookup_pages_from_candidate_index) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    const char *project = "leaf";
+    ASSERT_EQ(cbm_store_upsert_project(s, project, "/tmp/leaf"), CBM_STORE_OK);
+    const char *paths[] = {"a.js", "b.js", "test.js"};
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        ASSERT_EQ(cbm_store_upsert_file_hash(s, project, paths[i], "fixture", 0, 0), CBM_STORE_OK);
+    }
+    cbm_node_t node = {.project = project,
+                       .label = "Function",
+                       .name = "test",
+                       .qualified_name = "leaf.test",
+                       .file_path = "test.js",
+                       .properties_json = "{\"test_role\":\"helper\"}"};
+    ASSERT_GT(cbm_store_upsert_node(s, &node), 0);
+    cbm_coverage_row_t rows[] = {
+        {.rel_path = "a.js",
+         .kind = "unresolved_calls",
+         .detail = "[{\"caller\":\"leaf.a\",\"leaf\":\"target\","
+                   "\"reason\":\"unknown_receiver_type\",\"line\":3,\"start_byte\":10,"
+                   "\"end_byte\":16}]"},
+        {.rel_path = "b.js",
+         .kind = "unresolved_calls",
+         .detail = "[{\"caller\":\"leaf.b\",\"leaf\":\"target\","
+                   "\"reason\":\"method_not_in_registry\",\"line\":8,\"start_byte\":20,"
+                   "\"end_byte\":26}]"},
+        {.rel_path = "test.js",
+         .kind = "unresolved_calls",
+         .detail = "[{\"caller\":\"leaf.test\",\"leaf\":\"target\","
+                   "\"reason\":\"unknown_receiver_type\",\"line\":12}]"},
+    };
+    ASSERT_EQ(cbm_store_coverage_replace(s, project, rows, (int)(sizeof(rows) / sizeof(rows[0]))),
+              CBM_STORE_OK);
+    bool candidate_found = false;
+    ASSERT_EQ(cbm_store_coverage_has_unresolved_candidate(s, project, "target", &candidate_found),
+              CBM_STORE_OK);
+    ASSERT_FALSE(candidate_found);
+
+    cbm_unresolved_call_t *found = NULL;
+    int count = 0;
+    int total = 0;
+    ASSERT_EQ(cbm_store_unresolved_calls_by_leaf(s, project, "target", false, 0, 1, &found, &count,
+                                                 &total),
+              CBM_STORE_OK);
+    ASSERT_EQ(total, 2);
+    ASSERT_EQ(count, 1);
+    ASSERT_STR_EQ(found[0].caller_qn, "leaf.a");
+    cbm_store_unresolved_calls_free(found, count);
+
+    ASSERT_EQ(cbm_store_unresolved_calls_by_leaf(s, project, "target", true, 0, 10, &found, &count,
+                                                 &total),
+              CBM_STORE_OK);
+    ASSERT_EQ(total, 3);
+    ASSERT_EQ(count, 3);
+    cbm_store_unresolved_calls_free(found, count);
+    ASSERT_EQ(cbm_store_unresolved_calls_by_leaf(s, project, "absent", false, 0, 10, &found, &count,
+                                                 &total),
+              CBM_STORE_OK);
+    ASSERT_EQ(total, 0);
+    ASSERT_EQ(count, 0);
+    cbm_store_unresolved_calls_free(found, count);
+    /* Older indexes contain diagnostic rows without the bare-name keys. */
+    ASSERT_EQ(sqlite3_exec(cbm_store_get_db(s), "DELETE FROM index_unresolved_candidates", NULL,
+                           NULL, NULL),
+              SQLITE_OK);
+    ASSERT_EQ(cbm_store_unresolved_calls_by_leaf(s, project, "target", false, 0, 1, &found, &count,
+                                                 &total),
+              CBM_STORE_NOT_FOUND);
+    cbm_store_close(s);
+    PASS();
+}
+
+/* The same lookup over rows in the compact form (store/coverage_detail.h): the
+ * listed sites are found by name, and a name only a dropped site has reports
+ * its file's list as incomplete instead of a definitive zero. */
+TEST(unresolved_leaf_lookup_reads_compact_rows) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    const char *project = "compact";
+    ASSERT_EQ(cbm_store_upsert_project(s, project, "/tmp/compact"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_upsert_file_hash(s, project, "cut.js", "fixture", 0, 0), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_upsert_file_hash(s, project, "whole.js", "fixture", 0, 0), CBM_STORE_OK);
+
+    cbm_unresolved_detail_t *cut = cbm_unresolved_detail_new(CBM_MEM_CLASS_STORE);
+    ASSERT_NOT_NULL(cut);
+    ASSERT_TRUE(cbm_unresolved_detail_add_site(cut, "compact.a", "listed", 10, 16, 0,
+                                               "unknown_receiver_type", 3, "compact.K.listed"));
+    ASSERT_TRUE(cbm_unresolved_detail_add_truncated(cut));
+    ASSERT_TRUE(cbm_unresolved_detail_add_unlisted(cut, "dropped", "compact.K.dropped"));
+    ASSERT_TRUE(cbm_unresolved_detail_mark_complete(cut));
+    cbm_unresolved_detail_t *whole = cbm_unresolved_detail_new(CBM_MEM_CLASS_STORE);
+    ASSERT_NOT_NULL(whole);
+    ASSERT_TRUE(cbm_unresolved_detail_add_site(whole, "compact.b", "other", 20, 26, 0,
+                                               "method_not_in_registry", 8, NULL));
+    char *cut_detail = cbm_unresolved_detail_write(cut, NULL, NULL);
+    char *whole_detail = cbm_unresolved_detail_write(whole, NULL, NULL);
+    ASSERT_NOT_NULL(cut_detail);
+    ASSERT_NOT_NULL(whole_detail);
+    cbm_coverage_row_t rows[] = {
+        {.rel_path = "cut.js", .kind = "unresolved_calls", .detail = cut_detail},
+        {.rel_path = "whole.js", .kind = "unresolved_calls", .detail = whole_detail},
+    };
+    ASSERT_EQ(cbm_store_coverage_replace(s, project, rows, 2), CBM_STORE_OK);
+    cbm_free(CBM_MEM_CLASS_STORE, cut_detail);
+    cbm_free(CBM_MEM_CLASS_STORE, whole_detail);
+    cbm_unresolved_detail_free(cut);
+    cbm_unresolved_detail_free(whole);
+
+    static const struct {
+        const char *leaf;
+        int total;
+        bool incomplete;
+    } want[] = {
+        {"listed", 1, true}, {"dropped", 0, true}, {"other", 1, false}, {"absent", 0, false}};
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        cbm_unresolved_call_t *found = NULL;
+        int count = 0;
+        int total = -1;
+        ASSERT_EQ(cbm_store_unresolved_calls_by_leaf(s, project, want[i].leaf, true, 0, 10, &found,
+                                                     &count, &total),
+                  CBM_STORE_OK);
+        ASSERT_EQ(total, want[i].total);
+        ASSERT_EQ(count, want[i].total);
+        if (i == 0) {
+            ASSERT_STR_EQ(found[0].caller_qn, "compact.a");
+            ASSERT_STR_EQ(found[0].reason, "unknown_receiver_type");
+            ASSERT_EQ(found[0].line, 3);
+            ASSERT_EQ((int)found[0].start_byte, 10);
+            ASSERT_EQ((int)found[0].end_byte, 16);
+        }
+        cbm_store_unresolved_calls_free(found, count);
+        bool incomplete = !want[i].incomplete;
+        ASSERT_EQ(cbm_store_unresolved_leaf_incomplete(s, project, want[i].leaf, &incomplete),
+                  CBM_STORE_OK);
+        ASSERT_EQ(incomplete, want[i].incomplete);
+    }
+    bool any = true;
+    ASSERT_EQ(cbm_store_coverage_has_unresolved_candidate(s, project, "", &any), CBM_STORE_OK);
+    ASSERT_FALSE(any);
+    cbm_store_close(s);
+    PASS();
+}
+
 /* ── Suite ──────────────────────────────────────────────────────── */
 
 SUITE(store_bulk) {
@@ -426,6 +571,8 @@ SUITE(store_bulk) {
     RUN_TEST(coverage_meta_completeness_round_trip_and_failed_replace);
     RUN_TEST(unresolved_coverage_queries_use_file_and_candidate_indexes);
     RUN_TEST(unresolved_candidate_index_tracks_replacement_pruning_and_markers);
+    RUN_TEST(unresolved_leaf_lookup_pages_from_candidate_index);
+    RUN_TEST(unresolved_leaf_lookup_reads_compact_rows);
     RUN_TEST(bulk_pragma_wal_invariant);
     RUN_TEST(bulk_pragma_end_wal_invariant);
 #ifndef _WIN32

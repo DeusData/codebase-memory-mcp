@@ -600,6 +600,8 @@ static const tool_def_t TOOLS[] = {
      "across /; without wildcards, matches a path substring. ASCII case-insensitive.\"},"
      "\"kind\":{\"type\":\"string\",\"description\":\"Resource kind, e.g. Deployment.\"},"
      "\"namespace\":{\"type\":\"string\",\"description\":\"Resource namespace.\"},"
+     "\"exclude_test_callers\":{\"type\":\"boolean\",\"description\":"
+     "\"Ignore links from tests in incoming counts and degree filters.\"},"
      "\"relationship\":{\"type\":\"string\"},\"min_degree\":{\"type\":\"integer\"},"
      "\"max_degree\":{\"type\":\"integer\"},\"exclude_entry_points\":{\"type\":\"boolean\"},"
      "\"min_in_degree\":{\"type\":\"integer\",\"minimum\":0},"
@@ -679,6 +681,9 @@ static const tool_def_t TOOLS[] = {
      "\"type\":\"string\"}},\"risk_labels\":{\"type\":\"boolean\",\"default\":false,"
      "\"description\":\"Add hop-risk labels.\"},\"include_tests\":{\"type\":\"boolean\","
      "\"default\":false},"
+     "\"include_unresolved\":{\"type\":\"boolean\",\"description\":"
+     "\"Page unresolved inbound call sites by bare name.\"},"
+     "\"unresolved_offset\":{\"type\":\"integer\",\"minimum\":0},"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\","
      "\"description\":\"tree chooses smaller complete direct/grouped output; json uses stable "
      "grouped tables.\"},"
@@ -873,7 +878,9 @@ static const tool_def_t TOOLS[] = {
     {"manage_adr", "Outline an ADR by default; get reads it; update replaces it",
      "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},\"mode\":{\"type\":"
      "\"string\",\"enum\":[\"outline\",\"get\",\"update\",\"set_sections\",\"sections\"],"
-     "\"default\":\"outline\",\"description\":\"outline pages headings; get reads; update replaces "
+     "\"default\":\"outline\",\"description\":\"outline pages headings and the repository's own "
+     "ADR "
+     "files (records); get reads; update replaces "
      "the whole document; set_sections rewrites only the named sections and leaves every other "
      "byte untouched (an identical repeated write is byte-identical, so retrying is safe); "
      "sections is legacy.\"},"
@@ -883,6 +890,8 @@ static const tool_def_t TOOLS[] = {
      "\"additionalProperties\":{\"type\":\"string\"}},"
      "\"section_limit\":{\"type\":\"integer\",\"default\":50,\"minimum\":1,\"maximum\":500},"
      "\"section_offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0},"
+     "\"record_limit\":{\"type\":\"integer\",\"default\":50,\"minimum\":1,\"maximum\":500},"
+     "\"record_offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0},"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}},"
      "\"additionalProperties\":false,"
      "\"required\":[\"project\"]}"},
@@ -5913,6 +5922,7 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
         .file_pattern = file_pattern,
         .relationship = relationship,
         .exclude_entry_points = exclude_entry_points,
+        .exclude_test_callers = cbm_mcp_get_bool_arg(args, "exclude_test_callers"),
         .include_connected = include_connected,
         .prefer_definitions = prefer_definitions,
         .limit = limit,
@@ -13643,6 +13653,128 @@ static void trace_recursion_json(yyjson_mut_doc *doc, yyjson_mut_val *root,
     }
 }
 
+/* Same-name diagnostics have their own page. They never become CALLS edges
+ * or advance the cursor for the confirmed traversal. */
+typedef struct {
+    cbm_unresolved_call_t *rows;
+    int count, shown, offset, total;
+    bool requested, unavailable, incomplete;
+} trace_unresolved_t;
+
+static trace_unresolved_t trace_unresolved_load(cbm_store_t *store, const char *project,
+                                                const trace_coverage_scope_t *scope,
+                                                bool includes_calls, const char *args, int limit) {
+    trace_unresolved_t page = {0};
+    if (!scope->do_inbound || !includes_calls ||
+        !cbm_mcp_get_bool_arg(args, "include_unresolved")) {
+        return page;
+    }
+    page.requested = true;
+    page.offset = cbm_mcp_get_int_arg(args, "unresolved_offset", 0);
+    if (page.offset < 0) {
+        page.offset = 0;
+    }
+    page.unavailable = cbm_store_unresolved_calls_by_leaf(
+                           store, project, scope->roots[0].name, scope->include_tests, page.offset,
+                           limit, &page.rows, &page.count, &page.total) != CBM_STORE_OK;
+    /* A file that lists only part of its sites either may call any name (the
+     * empty candidate) or keeps the names of the sites it drops. */
+    bool any_name = false;
+    bool this_name = false;
+    page.incomplete = !trace_coverage_meta_available(store, project) ||
+                      cbm_store_coverage_has_unresolved_candidate(store, project, "", &any_name) !=
+                          CBM_STORE_OK ||
+                      any_name ||
+                      cbm_store_unresolved_leaf_incomplete(store, project, scope->roots[0].name,
+                                                           &this_name) != CBM_STORE_OK ||
+                      this_name;
+    page.shown = page.count;
+    return page;
+}
+
+static bool trace_unresolved_more(const trace_unresolved_t *page, int shown) {
+    return page->offset < page->total && shown < page->total - page->offset;
+}
+
+static void trace_unresolved_tree(cbm_sb_t *sb, const trace_unresolved_t *page, int shown) {
+    if (!page->requested) {
+        return;
+    }
+    if (page->unavailable) {
+        cbm_tree_scalar_bool(sb, "unresolved_callers_unavailable", true);
+        return;
+    }
+    cbm_tree_scalar_int(sb, "unresolved_callers_total", page->total);
+    if (page->incomplete) {
+        cbm_tree_scalar_bool(sb, "unresolved_callers_incomplete", true);
+    }
+    if (shown > 0) {
+        const char *cols[] = {"caller", "file", "line", "start_byte", "end_byte", "reason"};
+        cbm_tree_table_header(sb, "unresolved_callers", shown, cols,
+                              (int)(sizeof(cols) / sizeof(cols[0])));
+        for (int i = 0; i < shown; i++) {
+            const cbm_unresolved_call_t *r = &page->rows[i];
+            cbm_tree_row_begin(sb);
+            cbm_tree_cell_str(sb, r->caller_qn, true);
+            cbm_tree_cell_str(sb, r->rel_path, false);
+            cbm_tree_cell_int(sb, r->line, false);
+            cbm_tree_cell_int(sb, r->start_byte, false);
+            cbm_tree_cell_int(sb, r->end_byte, false);
+            cbm_tree_cell_str(sb, r->reason, false);
+        }
+    }
+    if (trace_unresolved_more(page, shown)) {
+        cbm_tree_scalar_int(sb, "unresolved_callers_next_offset", page->offset + shown);
+        if (shown == 0) {
+            cbm_tree_scalar_bool(sb, "unresolved_callers_requires_higher_budget", true);
+        }
+    }
+}
+
+static void trace_unresolved_json(yyjson_mut_doc *doc, yyjson_mut_val *root,
+                                  const trace_unresolved_t *page, int shown) {
+    if (!page->requested) {
+        return;
+    }
+    if (page->unavailable) {
+        yyjson_mut_obj_add_bool(doc, root, "unresolved_callers_unavailable", true);
+        return;
+    }
+    yyjson_mut_obj_add_int(doc, root, "unresolved_callers_total", page->total);
+    if (page->incomplete) {
+        yyjson_mut_obj_add_bool(doc, root, "unresolved_callers_incomplete", true);
+    }
+    yyjson_mut_val *rows = yyjson_mut_arr(doc);
+    for (int i = 0; i < shown; i++) {
+        const cbm_unresolved_call_t *r = &page->rows[i];
+        yyjson_mut_val *row = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, row, "caller", r->caller_qn);
+        yyjson_mut_obj_add_str(doc, row, "file", r->rel_path);
+        yyjson_mut_obj_add_int(doc, row, "line", r->line);
+        yyjson_mut_obj_add_uint(doc, row, "start_byte", r->start_byte);
+        yyjson_mut_obj_add_uint(doc, row, "end_byte", r->end_byte);
+        yyjson_mut_obj_add_str(doc, row, "reason", r->reason);
+        yyjson_mut_arr_add_val(rows, row);
+    }
+    yyjson_mut_obj_add_val(doc, root, "unresolved_callers", rows);
+    if (trace_unresolved_more(page, shown)) {
+        yyjson_mut_obj_add_int(doc, root, "unresolved_callers_next_offset", page->offset + shown);
+        if (shown == 0) {
+            yyjson_mut_obj_add_bool(doc, root, "unresolved_callers_requires_higher_budget", true);
+        }
+    }
+}
+
+/* Yield speculative rows before dropping confirmed graph data. */
+static bool trace_reduce_optional(trace_unresolved_t *page, bool graph_fields, bool *omitted) {
+    if (page->shown > 0) {
+        page->shown /= PAIR_LEN;
+        return page->shown > 0 || graph_fields;
+    }
+    *omitted = true;
+    return false;
+}
+
 static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
     char *func_name = cbm_mcp_get_string_arg(args, "function_name");
     char *project = get_project_arg(args);
@@ -14061,6 +14193,11 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
     const char *out_relation = unresolved_out ? "unknown" : (tr_out.truncated ? "gte" : "eq");
     const char *in_relation = unresolved_in ? "unknown" : (tr_in.truncated ? "gte" : "eq");
 
+    trace_unresolved_t unresolved = trace_unresolved_load(store, project, &coverage_scope,
+                                                          trace_includes_calls, args, trace_limit);
+    bool graph_fields = emit_optional_fields;
+    emit_optional_fields |= unresolved.shown > 0;
+
 render_trace_output:;
     int rows_left = row_target;
     out_len = requested_out_len < rows_left ? requested_out_len : rows_left;
@@ -14197,6 +14334,7 @@ render_trace_output:;
             }
         }
         trace_remotes_tree(&sb, &remote_in, list_remotes);
+        trace_unresolved_tree(&sb, &unresolved, unresolved.shown);
         if (trace_truncated) {
             cbm_tree_scalar_bool(&sb, "truncated", true);
             cbm_tree_scalar_bool(&sb, "has_more", more_rows);
@@ -14299,6 +14437,7 @@ render_trace_output:;
             }
         }
         trace_remotes_json(doc, root, &remote_in, list_remotes);
+        trace_unresolved_json(doc, root, &unresolved, unresolved.shown);
         if (trace_truncated) {
             yyjson_mut_obj_add_bool(doc, root, "truncated", true);
             yyjson_mut_obj_add_bool(doc, root, "has_more", more_rows);
@@ -14354,8 +14493,8 @@ render_trace_output:;
             goto render_trace_output;
         }
         if (emit_optional_fields) {
-            emit_optional_fields = false;
-            optional_fields_omitted = true;
+            emit_optional_fields =
+                trace_reduce_optional(&unresolved, graph_fields, &optional_fields_omitted);
             goto render_trace_output;
         }
         trace_remotes_t *longer = remote_in.shown > remote_out.shown ? &remote_in : &remote_out;
@@ -14387,6 +14526,7 @@ render_trace_output:;
                     cbm_tree_scalar_str(&floor, "callers_total_relation", in_relation);
                 }
                 trace_remotes_tree(&floor, &remote_in, list_remotes);
+                trace_unresolved_tree(&floor, &unresolved, 0);
                 cbm_tree_scalar_bool(&floor, "has_more", floor_has_more);
                 if (floor_has_more) {
                     cbm_tree_scalar_bool(&floor, "continuation_requires_higher_budget", true);
@@ -14425,6 +14565,7 @@ render_trace_output:;
                     yyjson_mut_obj_add_str(floor_doc, floor, "callers_total_relation", in_relation);
                 }
                 trace_remotes_json(floor_doc, floor, &remote_in, list_remotes);
+                trace_unresolved_json(floor_doc, floor, &unresolved, 0);
                 yyjson_mut_obj_add_bool(floor_doc, floor, "has_more", floor_has_more);
                 if (floor_has_more) {
                     yyjson_mut_obj_add_bool(floor_doc, floor, "continuation_requires_higher_budget",
@@ -14498,6 +14639,7 @@ trace_output_ready:
     free(direction);
     free(mode);
     free(param_name);
+    cbm_store_unresolved_calls_free(unresolved.rows, unresolved.count);
     trace_possibles_free(&possibles);
     trace_possible_callers_free(&possible_callers);
     trace_remotes_free(&remote_in);
@@ -17650,6 +17792,18 @@ static char *sanitize_utf8_lossy(const char *s) {
     return out;
 }
 
+/* Add `text` as valid UTF-8; false (nothing added) when there is no text. */
+static bool add_sanitized_str(yyjson_mut_doc *doc, yyjson_mut_val *obj, const char *key,
+                              const char *text) {
+    char *safe = sanitize_utf8_lossy(text);
+    if (!safe) {
+        return false;
+    }
+    yyjson_mut_obj_add(obj, yyjson_mut_strcpy(doc, key), yyjson_mut_strcpy(doc, safe));
+    free(safe);
+    return true;
+}
+
 /* Build an enriched snippet response for a resolved node. */
 /* Add a string array to a JSON object (no-op if count == 0). */
 static void add_string_array(yyjson_mut_doc *doc, yyjson_mut_val *obj, const char *key,
@@ -18071,6 +18225,148 @@ static const char *snippet_capture_freshness(cbm_mcp_server_t *srv, const cbm_no
     return freshness;
 }
 
+/* Make `candidate` the new *best when it fits the byte budget, else drop it. */
+static bool snippet_keep_if_fits(char **best, char *candidate, size_t byte_budget) {
+    bool fits = candidate && strlen(candidate) <= byte_budget;
+    char *dropped = fits ? *best : candidate;
+    if (fits) {
+        *best = candidate;
+    }
+    free(dropped);
+    return fits;
+}
+
+/* One name defined more than once (Rust #[cfg] twins, #if/#else branches,
+ * build-tagged files) is one node with one body; graph_buffer.c "Definition
+ * variants" keeps every span in its `variants` property. Without the others
+ * the reply passes one branch, possibly the inactive one, off as the whole
+ * implementation (#495). */
+static const char MCP_SNIPPET_DEFINITIONS_NOTE[] =
+    "source shows one of several definitions of this name (cfg or #if branches, platform files, "
+    "overloads, redefinitions), maybe not the active one; a condition is usually on the lines "
+    "above each";
+
+/* List the node's other definitions, without source. Note and list take at most
+ * a quarter of the byte budget, so they never crowd out the node's own source,
+ * and the list ends at MCP_SNIPPET_MAX_DEFINITIONS, since source_mode="full" has
+ * no byte budget and the reply is rendered again for each source added;
+ * definitions_total counts every definition. Returns the rows, or NULL when the
+ * node has a single definition. */
+static yyjson_mut_val *add_other_definitions(yyjson_mut_doc *doc, yyjson_mut_val *root_obj,
+                                             const cbm_node_t *node, size_t byte_budget) {
+    enum { LIST_BUDGET_SHARE = 4, MCP_SNIPPET_MAX_DEFINITIONS = 50 };
+    const char *props = node->properties_json;
+    yyjson_doc *pd =
+        props && strstr(props, "\"variants\"") ? yyjson_read(props, strlen(props), 0) : NULL;
+    yyjson_val *list = pd ? yyjson_obj_get(yyjson_doc_get_root(pd), "variants") : NULL;
+    yyjson_mut_val *rows = yyjson_mut_arr(doc);
+    int others = 0;
+    size_t used = sizeof(MCP_SNIPPET_DEFINITIONS_NOTE);
+    bool note_fits = used <= byte_budget / LIST_BUDGET_SHARE;
+    size_t index = 0;
+    size_t maximum = 0;
+    yyjson_val *span = NULL;
+    yyjson_arr_foreach(list, index, maximum, span) {
+        const char *file = yyjson_get_str(yyjson_obj_get(span, "file_path"));
+        int start = yyjson_get_int(yyjson_obj_get(span, "start_line"));
+        int end = yyjson_get_int(yyjson_obj_get(span, "end_line"));
+        if (!file || start <= 0 || end < start ||
+            (start == node->start_line && end == node->end_line && node->file_path &&
+             strcmp(file, node->file_path) == 0)) {
+            continue;
+        }
+        others++;
+        used += strlen(file) + sizeof("{\"file_path\":\"\",\"start_line\":12345,\"end_line\":12345,"
+                                      "\"source\":\"included\"},");
+        if (others > MCP_SNIPPET_MAX_DEFINITIONS || used > byte_budget / LIST_BUDGET_SHARE) {
+            continue;
+        }
+        yyjson_mut_val *row = yyjson_mut_arr_add_obj(doc, rows);
+        yyjson_mut_obj_add_strcpy(doc, row, "file_path", file);
+        yyjson_mut_obj_add_int(doc, row, "start_line", start);
+        yyjson_mut_obj_add_int(doc, row, "end_line", end);
+        yyjson_mut_obj_add_str(doc, row, "source", "omitted");
+    }
+    yyjson_doc_free(pd);
+    if (others == 0) {
+        return NULL;
+    }
+    yyjson_mut_obj_add_int(doc, root_obj, "definitions_total", others + 1);
+    if (note_fits) {
+        yyjson_mut_obj_add_str(doc, root_obj, "definitions_note", MCP_SNIPPET_DEFINITIONS_NOTE);
+    }
+    if (yyjson_mut_arr_size(rows) > 0) {
+        yyjson_mut_obj_add_val(doc, root_obj, "other_definitions", rows);
+    }
+    return rows;
+}
+
+/* Add the source of the listed definitions, each one whole or not at all, while
+ * it fits the lines and bytes the node's own source left over. They go into
+ * `other_sources` by "path:start-end"; the row's `source` says what happened.
+ * As for the node itself (#2585), a file whose bytes are not the indexed bytes
+ * is not sliced. Takes `payload` and returns the payload to send. */
+static char *fill_other_sources(cbm_mcp_server_t *srv, const cbm_node_t *node,
+                                const char *root_path, yyjson_mut_doc *doc,
+                                yyjson_mut_val *root_obj, yyjson_mut_val *rows, int line_budget,
+                                size_t byte_budget, const char *args, char *payload) {
+    yyjson_mut_val *sources = yyjson_mut_obj(doc);
+    const char *file = NULL; /* the file `captured` holds */
+    cbm_sb_t captured;
+    cbm_sb_init(&captured);
+    bool captured_ok = false;
+    bool verified = false;
+    bool drift = false;
+    size_t index = 0;
+    size_t maximum = 0;
+    yyjson_mut_val *row = NULL;
+    yyjson_mut_arr_foreach(rows, index, maximum, row) {
+        const char *row_file = mut_str(row, "file_path");
+        int start = (int)yyjson_mut_get_int(yyjson_mut_obj_get(row, "start_line"));
+        int end = (int)yyjson_mut_get_int(yyjson_mut_obj_get(row, "end_line"));
+        int lines = end - start + 1;
+        if (!file || strcmp(file, row_file) != 0) {
+            cbm_sb_free(&captured);
+            bool outside = false;
+            const char *freshness =
+                coverage_path_freshness_capture(srv->store, node->project, root_path, row_file,
+                                                &outside, &verified, &captured, &captured_ok);
+            drift = verified && !coverage_freshness_current(freshness, verified);
+            file = row_file;
+        }
+        char key[CBM_SZ_4K];
+        const char *state = "drift";
+        if (!drift) {
+            if (!captured_ok || lines > line_budget) {
+                continue;
+            }
+            char *source = mcp_slice_lines(&captured, start, end);
+            snprintf(key, sizeof(key), "%s:%d-%d", row_file, start, end);
+            bool added = add_sanitized_str(doc, sources, key, source);
+            free(source);
+            if (!added) {
+                continue;
+            }
+            state = verified ? "included" : "included_unverified";
+        }
+        yyjson_mut_obj_put(row, yyjson_mut_str(doc, "source"), yyjson_mut_str(doc, state));
+        (void)yyjson_mut_obj_remove_key(root_obj, "other_sources");
+        if (yyjson_mut_obj_size(sources) > 0) {
+            yyjson_mut_obj_add_val(doc, root_obj, "other_sources", sources);
+        }
+        if (snippet_keep_if_fits(&payload, snippet_render_payload(doc, args), byte_budget)) {
+            line_budget -= drift ? 0 : lines;
+            continue;
+        }
+        if (!drift) {
+            (void)yyjson_mut_obj_remove_key(sources, key);
+        }
+        yyjson_mut_obj_put(row, yyjson_mut_str(doc, "source"), yyjson_mut_str(doc, "omitted"));
+    }
+    cbm_sb_free(&captured);
+    return payload;
+}
+
 static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
                                     const char *match_method, bool include_neighbors,
                                     cbm_node_t *alternatives, int alt_count, const char *args) {
@@ -18290,11 +18586,7 @@ static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
         cbm_store_free_nodes(members, member_count);
     } else if (source) {
         yyjson_mut_obj_add_str(doc, root_obj, "source_mode", "full");
-        char *safe_source = sanitize_utf8_lossy(source);
-        if (safe_source) {
-            yyjson_mut_obj_add_strcpy(doc, root_obj, "source", safe_source);
-            free(safe_source);
-        } else {
+        if (!add_sanitized_str(doc, root_obj, "source", source)) {
             yyjson_mut_obj_add_str(doc, root_obj, "source", "(source not available)");
         }
     } else {
@@ -18355,6 +18647,8 @@ static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
     size_t snippet_byte_budget =
         bounded_default ? (size_t)max_output_tokens * (size_t)MCP_OUTPUT_BYTES_PER_TOKEN_ESTIMATE
                         : (size_t)-1;
+    yyjson_mut_val *other_definitions =
+        add_other_definitions(doc, root_obj, node, snippet_byte_budget);
     bool json_format = mcp_wants_json(args);
     char *payload = snippet_render_payload(doc, args);
 
@@ -18397,14 +18691,11 @@ static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
             int middle = low + (high - low) / 2;
             snippet_set_source_prefix(doc, root_obj, safe_whole_source, middle, start,
                                       original_end);
-            char *candidate = snippet_render_payload(doc, args);
-            if (candidate && strlen(candidate) <= snippet_byte_budget) {
-                free(best_payload);
-                best_payload = candidate;
+            if (snippet_keep_if_fits(&best_payload, snippet_render_payload(doc, args),
+                                     snippet_byte_budget)) {
                 best_lines = middle;
                 low = middle + 1;
             } else {
-                free(candidate);
                 high = middle - 1;
             }
         }
@@ -18418,6 +18709,14 @@ static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
             payload = snippet_render_payload(doc, args);
         }
         free(safe_whole_source);
+    }
+
+    /* A continuation page does not repeat them. */
+    if (other_definitions && payload && !outline && start == original_start) {
+        int line_budget = max_lines > 0 ? max_lines : MCP_SNIPPET_MAX_LINES;
+        payload =
+            fill_other_sources(srv, node, root_path, doc, root_obj, other_definitions,
+                               line_budget - (end - start + 1), snippet_byte_budget, args, payload);
     }
 
     /* Large outlines/neighbor/alternative metadata still obey the default
@@ -25204,6 +25503,103 @@ static void adr_add_outline(yyjson_mut_doc *doc, yyjson_mut_val *root_obj, const
     free(rows);
 }
 
+static int adr_record_cmp(const void *a, const void *b) {
+    const cbm_node_t *x = (const cbm_node_t *)a;
+    const cbm_node_t *y = (const cbm_node_t *)b;
+    int c = strcmp(x->file_path ? x->file_path : "", y->file_path ? y->file_path : "");
+    return c != 0 ? c : strcmp(x->qualified_name, y->qualified_name);
+}
+
+/* The names of the ADR nodes at the far ends of one record's SUPERSEDES edges,
+ * as `key` of `item`. False when the store could not be read. */
+static bool adr_record_add_relation(yyjson_mut_doc *doc, yyjson_mut_val *item, const char *key,
+                                    cbm_store_t *store, int64_t id, bool outgoing,
+                                    const char *fallback) {
+    cbm_edge_t *edges = NULL;
+    int count = 0;
+    int rc = outgoing
+                 ? cbm_store_find_edges_by_source_type(store, id, "SUPERSEDES", &edges, &count)
+                 : cbm_store_find_edges_by_target_type(store, id, "SUPERSEDES", &edges, &count);
+    bool ok = rc == CBM_STORE_OK;
+    yyjson_mut_val *names = yyjson_mut_arr(doc);
+    for (int i = 0; ok && i < count; i++) {
+        cbm_node_t other = {0};
+        int64_t other_id = outgoing ? edges[i].target_id : edges[i].source_id;
+        ok = cbm_store_find_node_by_id(store, other_id, &other) == CBM_STORE_OK;
+        if (ok) {
+            yyjson_mut_arr_add_strcpy(doc, names, other.name);
+            cbm_node_free_fields(&other);
+        }
+    }
+    cbm_store_free_edges(edges, count);
+    if (ok && count == 0 && fallback) {
+        yyjson_mut_arr_add_strcpy(doc, names, fallback);
+    }
+    yyjson_mut_obj_add_val(doc, item, key, names);
+    return ok;
+}
+
+int cbm_mcp_adr_records_add(yyjson_mut_doc *doc, yyjson_mut_val *root, cbm_store_t *store,
+                            const char *project, int offset, int limit) {
+    cbm_node_t *nodes = NULL;
+    int total = 0;
+    if (cbm_store_find_nodes_by_label(store, project, "ADR", &nodes, &total) != CBM_STORE_OK) {
+        yyjson_mut_obj_add_str(doc, root, "records_status", "read_error");
+        return CBM_NOT_FOUND;
+    }
+    if (total == 0) {
+        cbm_store_free_nodes(nodes, total);
+        return 0;
+    }
+    qsort(nodes, (size_t)total, sizeof(*nodes), adr_record_cmp);
+    if (offset < 0) {
+        offset = 0;
+    }
+    if (offset > total) {
+        offset = total;
+    }
+    int returned = total - offset < limit ? total - offset : limit;
+    bool ok = true;
+    yyjson_mut_val *records = yyjson_mut_arr(doc);
+    for (int i = offset; i < offset + returned; i++) {
+        const cbm_node_t *node = &nodes[i];
+        yyjson_doc *props = node->properties_json ? yyjson_read(node->properties_json,
+                                                                strlen(node->properties_json), 0)
+                                                  : NULL;
+        yyjson_val *facts = yyjson_doc_get_root(props);
+        yyjson_mut_val *item = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_strcpy(doc, item, "name", node->name);
+        static const char *const keys[] = {"title", "status"};
+        for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+            const char *value = yyjson_get_str(yyjson_obj_get(facts, keys[k]));
+            if (value) {
+                yyjson_mut_obj_add_strcpy(doc, item, keys[k], value);
+            }
+        }
+        yyjson_mut_obj_add_strcpy(doc, item, "file", node->file_path);
+        ok = adr_record_add_relation(doc, item, "supersedes", store, node->id, true, NULL) && ok;
+        /* "superseded by X" in a record's own text is a fact without an edge */
+        ok = adr_record_add_relation(doc, item, "superseded_by", store, node->id, false,
+                                     yyjson_get_str(yyjson_obj_get(facts, "superseded_by"))) &&
+             ok;
+        yyjson_mut_arr_add_val(records, item);
+        yyjson_doc_free(props);
+    }
+    cbm_store_free_nodes(nodes, total);
+    yyjson_mut_obj_add_val(doc, root, "records", records);
+    yyjson_mut_obj_add_int(doc, root, "records_total", total);
+    yyjson_mut_obj_add_int(doc, root, "records_returned", returned);
+    bool has_more = offset + returned < total;
+    yyjson_mut_obj_add_bool(doc, root, "records_has_more", has_more);
+    if (has_more) {
+        yyjson_mut_obj_add_int(doc, root, "next_record_offset", offset + returned);
+    }
+    if (!ok) {
+        yyjson_mut_obj_add_str(doc, root, "records_status", "relations_incomplete");
+    }
+    return total;
+}
+
 /* Read the legacy file-based ADR (<root>/.codebase-memory/adr.md), used by
  * older versions. Returns a heap buffer (caller frees) or NULL if missing/
  * empty. Kept only to migrate old ADRs into the store (#256). */
@@ -25659,6 +26055,14 @@ static char *handle_manage_adr(cbm_mcp_server_t *srv, const char *args) {
             section_limit = 500;
         }
         adr_add_outline(doc, root_obj, adr_content, section_offset, section_limit);
+        int record_limit = cbm_mcp_get_int_arg(args, "record_limit", 50);
+        if (record_limit < 1) {
+            record_limit = 1;
+        } else if (record_limit > 500) {
+            record_limit = 500;
+        }
+        (void)cbm_mcp_adr_records_add(doc, root_obj, store, project,
+                                      cbm_mcp_get_int_arg(args, "record_offset", 0), record_limit);
     } else { /* get */
         if (adr_content) {
             yyjson_mut_obj_add_strcpy(doc, root_obj, "content", adr_content);
