@@ -76,10 +76,16 @@ bool cbm_graph_mem_bfs(const cbm_graph_mem_t *g, int64_t start, bool inbound,
                        int *count);
 void cbm_graph_mem_hops_free(cbm_graph_mem_hop_t *hops);
 
-/* Number of edges with a type in `mask` ending at (inbound) or leaving
- * (outbound) node `id` — SQL's COUNT(*) over target_id/source_id = id. */
+/* Number of addressable node IDs, including holes. */
+size_t cbm_graph_mem_id_count(const cbm_graph_mem_t *g);
+
+#define CBM_GRAPH_MEM_LOW_BIT 1U
+
+/* Count matching edges ending at (inbound) or leaving (outbound) id.
+ * For incoming edges only, an optional bitset (one bit per addressable ID,
+ * low bit first) excludes edges whose source ID is set. */
 int cbm_graph_mem_degree(const cbm_graph_mem_t *g, int64_t id, bool inbound,
-                         cbm_graph_mem_types_t mask);
+                         cbm_graph_mem_types_t mask, const uint8_t *excluded_sources);
 
 /* Bytes this layer holds (all through the memory core). */
 size_t cbm_graph_mem_bytes(const cbm_graph_mem_t *g);
