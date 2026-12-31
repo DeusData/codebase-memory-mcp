@@ -5015,7 +5015,8 @@ static int index_checkout_write(cbm_store_t *s, const char *project, const char 
  * counts, and its header carries neither a site's keys nor a marker key. A
  * compact row whose header says it lists every candidate and leaf of its file
  * ("all":1, also the dropped sites') needs no marker entry: its marker does not
- * mean "may be any". The form is decided once per row (MATERIALIZED): a
+ * mean "may be any". Its leaves also get a key that says their file's list is
+ * cut (cbm_store_unresolved_leaf_incomplete). The form is decided once per row (MATERIALIZED): a
  * flattened subquery would parse the whole row again for each of its sites.
  * The side table cascades with its authoritative coverage rows. */
 static int coverage_index_unresolved_candidates(cbm_store_t *s, const char *project) {
@@ -5026,7 +5027,8 @@ static int coverage_index_unresolved_candidates(cbm_store_t *s, const char *proj
         "(IFNULL(json_type(n.detail, '$[0].v'), '') = 'integer' AND "
         "json_extract(n.detail, '$[0].v') = 2 AND "
         "IFNULL(json_type(n.detail, '$[0].all'), '') = 'integer' AND "
-        "json_extract(n.detail, '$[0].all') = 1) AS complete "
+        "json_extract(n.detail, '$[0].all') = 1) AS complete, "
+        "IFNULL(json_extract(n.detail, '$[#-1].truncated'), 0) = 1 AS cut "
         "FROM (SELECT c.project AS project, c.rel_path AS rel_path, CASE "
         "WHEN json_valid(c.detail) THEN CASE WHEN json_type(c.detail) = 'array' "
         "THEN c.detail ELSE '[{\"truncated\":true}]' END "
@@ -5039,6 +5041,10 @@ static int coverage_index_unresolved_candidates(cbm_store_t *s, const char *proj
         "SELECT r.project, '@cbm_bare_leaf:' || h.value, r.rel_path "
         "FROM r, json_each(r.detail, '$[0].leaves') h "
         "WHERE r.compact AND h.type = 'text' AND length(h.value) > 0 "
+        "UNION ALL "
+        "SELECT r.project, '@cbm_cut_leaf:' || h.value, r.rel_path "
+        "FROM r, json_each(r.detail, '$[0].leaves') h "
+        "WHERE r.complete AND r.cut AND h.type = 'text' AND length(h.value) > 0 "
         "UNION ALL "
         "SELECT r.project, refs.value, r.rel_path "
         "FROM r, json_each(r.detail) j, "
@@ -5184,43 +5190,6 @@ int cbm_store_unresolved_calls_by_leaf(cbm_store_t *s, const char *project, cons
     }
     *out = rows;
     *count = n;
-    return CBM_STORE_OK;
-}
-
-/* The marker is the last entry of a row in either stored form, so the row is
- * not rebuilt to find it. */
-int cbm_store_unresolved_leaf_incomplete(cbm_store_t *s, const char *project, const char *leaf,
-                                         bool *out) {
-    if (!out) {
-        return CBM_STORE_ERR;
-    }
-    *out = true;
-    if (!s || !s->db || !project || !leaf) {
-        return CBM_STORE_ERR;
-    }
-    static const char sql[] =
-        "SELECT EXISTS (SELECT 1 FROM index_unresolved_candidates idx "
-        "JOIN index_coverage c ON c.project = idx.project AND c.rel_path = idx.rel_path "
-        "AND c.kind = 'unresolved_calls' "
-        "WHERE idx.project = ?1 AND idx.candidate = '@cbm_bare_leaf:' || ?2 "
-        "AND idx.kind = 'unresolved_calls' AND CASE WHEN json_valid(c.detail) "
-        "THEN IFNULL(json_extract(c.detail, '$[#-1].truncated'), 0) ELSE 1 END = 1);";
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
-        store_set_error_sqlite(s, "unresolved leaf completeness prepare");
-        return CBM_STORE_ERR;
-    }
-    bind_text(stmt, SKIP_ONE, project);
-    bind_text(stmt, ST_COL_2, leaf);
-    int rc = sqlite3_step(stmt);
-    if (rc == SQLITE_ROW) {
-        *out = sqlite3_column_int(stmt, 0) != 0;
-    }
-    sqlite3_finalize(stmt);
-    if (rc != SQLITE_ROW) {
-        store_set_error_sqlite(s, "unresolved leaf completeness");
-        return CBM_STORE_ERR;
-    }
     return CBM_STORE_OK;
 }
 
@@ -5558,6 +5527,30 @@ int cbm_store_coverage_get_unresolved_path(cbm_store_t *s, const char *project,
     return coverage_query_rows(s, project, rel_path, sql, out, count);
 }
 
+/* Whether a stored key, `prefix` + `name` or the empty "may be any" one, exists:
+ * one probe of the candidate index, whatever the rows hold. */
+static int unresolved_key_exists(cbm_store_t *s, const char *project, const char *prefix,
+                                 const char *name, bool *out) {
+    static const char sql[] = "SELECT 1 FROM index_unresolved_candidates "
+                              "WHERE project = ?1 AND candidate IN ('', ?2 || ?3) LIMIT 1;";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        store_set_error_sqlite(s, "unresolved candidate lookup prepare");
+        return CBM_STORE_ERR;
+    }
+    bind_text(stmt, SKIP_ONE, project);
+    bind_text(stmt, ST_COL_2, prefix);
+    bind_text(stmt, ST_COL_3, name);
+    int rc = sqlite3_step(stmt);
+    *out = rc == SQLITE_ROW;
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+        store_set_error_sqlite(s, "unresolved candidate lookup");
+        return CBM_STORE_ERR;
+    }
+    return CBM_STORE_OK;
+}
+
 int cbm_store_coverage_has_unresolved_candidate(cbm_store_t *s, const char *project,
                                                 const char *candidate, bool *out) {
     if (!out) {
@@ -5567,23 +5560,21 @@ int cbm_store_coverage_has_unresolved_candidate(cbm_store_t *s, const char *proj
     if (!s || !s->db || !project || !candidate) {
         return CBM_STORE_ERR;
     }
-    static const char sql[] = "SELECT 1 FROM index_unresolved_candidates "
-                              "WHERE project = ?1 AND candidate IN ('', ?2) LIMIT 1;";
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
-        store_set_error_sqlite(s, "unresolved candidate lookup prepare");
+    return unresolved_key_exists(s, project, "", candidate, out);
+}
+
+int cbm_store_unresolved_leaf_incomplete(cbm_store_t *s, const char *project, const char *leaf,
+                                         bool *out) {
+    if (!out) {
         return CBM_STORE_ERR;
     }
-    bind_text(stmt, SKIP_ONE, project);
-    bind_text(stmt, ST_COL_2, candidate);
-    int rc = sqlite3_step(stmt);
-    *out = rc == SQLITE_ROW;
-    sqlite3_finalize(stmt);
-    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
-        store_set_error_sqlite(s, "unresolved candidate lookup");
+    *out = true;
+    if (!s || !s->db || !project || !leaf) {
         return CBM_STORE_ERR;
     }
-    return CBM_STORE_OK;
+    int rc = unresolved_key_exists(s, project, "@cbm_cut_leaf:", leaf, out);
+    *out = *out || rc != CBM_STORE_OK;
+    return rc;
 }
 
 void cbm_store_coverage_meta_clear(cbm_coverage_meta_t *meta) {

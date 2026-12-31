@@ -15173,7 +15173,7 @@ TEST(tool_trace_path_inbound_is_unknown_for_a_dropped_site_without_candidate) {
                                            "WHERE candidate = '@cbm_bare_leaf:save'"),
               1);
     ASSERT_EQ(oversized_row_count(db_path, "SELECT count(*) FROM index_unresolved_candidates "
-                                           "WHERE candidate NOT LIKE '@cbm_bare_leaf:%'"),
+                                           "WHERE candidate NOT LIKE '@cbm_%'"),
               0);
     static const struct {
         const char *name;

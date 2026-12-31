@@ -13531,7 +13531,9 @@ static void trace_coverage_query_file(const char *key, void *value, void *userda
 
 /* A target's callers are inexact when an unresolved site may call it: one that
  * names it as candidate, or one its row dropped that has its bare name. A
- * dropped site may have no candidate at all, and the row does not show it. */
+ * dropped site may have no candidate at all, and the row does not show it. The
+ * bare name is compared as written: a call through an import alias, or in
+ * another case in a language that ignores case, is not found this way. */
 static void trace_coverage_query_candidate(const char *key, void *value, void *userdata) {
     const cbm_node_t *target = value;
     trace_coverage_query_t *query = userdata;
@@ -13685,17 +13687,11 @@ static trace_unresolved_t trace_unresolved_load(cbm_store_t *store, const char *
     page.unavailable = cbm_store_unresolved_calls_by_leaf(
                            store, project, scope->roots[0].name, scope->include_tests, page.offset,
                            limit, &page.rows, &page.count, &page.total) != CBM_STORE_OK;
-    /* A file that lists only part of its sites either may call any name (the
-     * empty candidate) or keeps the names of the sites it drops. */
-    bool any_name = false;
-    bool this_name = false;
+    bool cut = false;
     page.incomplete = !trace_coverage_meta_available(store, project) ||
-                      cbm_store_coverage_has_unresolved_candidate(store, project, "", &any_name) !=
-                          CBM_STORE_OK ||
-                      any_name ||
                       cbm_store_unresolved_leaf_incomplete(store, project, scope->roots[0].name,
-                                                           &this_name) != CBM_STORE_OK ||
-                      this_name;
+                                                           &cut) != CBM_STORE_OK ||
+                      cut;
     page.shown = page.count;
     return page;
 }
