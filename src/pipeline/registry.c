@@ -3511,6 +3511,37 @@ static bool js_unbound_call_names_member(const cbm_registry_t *r, const CBMCall 
     return label && (strcmp(label, "Method") == 0 || strcmp(label, "Field") == 0);
 }
 
+/* `Logger.create()` with the class Logger of the imported module: what the import map
+ * finds beside Logger in that module is no member of it. */
+static bool js_names_neighbour(const cbm_registry_t *r, const CBMCall *call,
+                               const CBMFileResult *file, const cbm_resolution_t *res,
+                               const char **keys, const char **vals, int count) {
+    const char *dot = call->callee_name ? strchr(call->callee_name, '.') : NULL;
+    size_t n = dot ? (size_t)(dot - call->callee_name) : 0;
+    char local[CBM_SZ_256];
+    if (n == 0 || n >= sizeof(local) || strncmp(res->strategy, "import_map", 10) != 0) {
+        return false;
+    }
+    memcpy(local, call->callee_name, n);
+    local[n] = '\0';
+    const char *module = import_map_lookup(local, keys, vals, count);
+    char own[CBM_SZ_512];
+    int len = module ? snprintf(own, sizeof(own), "%s.%s", module, local) : 0;
+    const char *label = len > 0 && (size_t)len < sizeof(own) ? cbm_registry_label_of(r, own) : NULL;
+    if (!label || strcmp(label, "Class") != 0 ||
+        (strncmp(res->qualified_name, own, (size_t)len) == 0 && res->qualified_name[len] == '.')) {
+        return false;
+    }
+    for (int i = 0; i < file->imports.count; i++) {
+        const CBMImport *imp = &file->imports.items[i];
+        if (imp->local_name && strcmp(imp->local_name, local) == 0 && !imp->is_default &&
+            (!imp->member || !imp->member[0])) {
+            return false; /* the module itself, under the name of something in it */
+        }
+    }
+    return true;
+}
+
 /* A file-level match cannot see a shadowing local. A destructured member
  * can keep a name guess only in its producer's own module (#3213). Never
  * veto a semantic answer, such as a method on a typed return value. */
@@ -3522,7 +3553,8 @@ bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const
     if (!js_ts_family(lang) || !res->qualified_name || !res->strategy) {
         return false;
     }
-    if (js_unbound_call_names_member(r, call, res)) {
+    if (js_unbound_call_names_member(r, call, res) ||
+        js_names_neighbour(r, call, file, res, keys, vals, count)) {
         return true;
     }
     if (!index && !call->callee_is_locally_bound) {

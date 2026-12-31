@@ -2263,16 +2263,16 @@ static const CBMRegisteredFunc *ts_lookup_namespace_call(TSLSPContext *ctx, cons
          * imported class. When the binding names a registered class, its
          * member comes first, as the local lookup below does for a class
          * declared in this file, so a free `create` the module also exports
-         * is not taken for it. A namespace import names no type and keeps
-         * module semantics. */
-        const char *class_qn =
-            ts_import_symbol_qn(ctx, import_module, ts_import_export_name(ctx, object_name));
-        if (class_qn && cbm_registry_lookup_type(ctx->registry, class_qn)) {
-            const CBMRegisteredFunc *m =
-                ts_lookup_symbol_for_call(ctx, class_qn, method_name, args);
-            if (m)
-                return m;
-        }
+         * is not taken for it, nor one that it keeps to itself: the member can be a
+         * base's. A namespace import is the module, and an object's functions are
+         * registered as the module's: both look there. So does a function, which has no
+         * members but those set on it (`query.live = live`). */
+        const char *own_qn =
+            ts_is_namespace_import(ctx, object_name)
+                ? NULL
+                : ts_import_symbol_qn(ctx, import_module, ts_import_export_name(ctx, object_name));
+        if (own_qn && cbm_registry_lookup_type(ctx->registry, own_qn))
+            return ts_lookup_symbol_for_call(ctx, own_qn, method_name, args);
         return ts_lookup_symbol_for_call(ctx, import_module, method_name, args);
     }
     /* TypeScript namespaces are module-like lexical scopes. Inside `namespace

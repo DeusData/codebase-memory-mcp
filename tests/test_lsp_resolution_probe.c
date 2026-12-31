@@ -2518,6 +2518,51 @@ TEST(lrp_ts_element_of_a_module_named_like_a_function) {
     PASS();
 }
 
+/* `Logger.create()` with a class Logger asks for a member of Logger. A free `create` in
+ * the same file is none, imported directly or through an index. An object, a namespace
+ * and a function, whose members are set on it, do give the functions of the file. */
+TEST(lrp_ts_member_of_an_import_is_not_its_neighbour) {
+    static const LRP_File f[] = {
+        {"src/base.ts", "export class Base { static create() { return 1; } }\n"},
+        {"src/logger.ts", "import { Base } from './base';\n"
+                          "export class Logger extends Base { static own() { return 1; } }\n"
+                          "function create() { return 2; }\n"
+                          "export function use() { return create(); }\n"},
+        {"src/modal.ts", "export function Modal() { return 1; }\n"
+                         "function confirm() { return 2; }\n"
+                         "Modal.confirm = confirm;\n"},
+        {"src/repo.ts", "export const repo = { find() { return 1; } };\n"},
+        {"src/index.ts", "export { Logger } from './logger';\n"
+                         "export { Modal } from './modal';\n"
+                         "export { repo } from './repo';\n"},
+        {"src/direct.ts", "import { Logger } from './logger';\n"
+                          "import { Modal } from './modal';\n"
+                          "import { repo } from './repo';\n"
+                          "import * as whole from './logger';\n"
+                          "export function a() { return Logger.create(); }\n"
+                          "export function b() { return Modal.confirm(); }\n"
+                          "export function c() { return repo.find(); }\n"
+                          "export function d() { return whole.use(); }\n"
+                          "export function e() { return Logger.own(); }\n"},
+        {"src/through.ts", "import { Logger, Modal, repo } from './index';\n"
+                           "export function a() { return Logger.create(); }\n"
+                           "export function b() { return Modal.confirm(); }\n"
+                           "export function c() { return repo.find(); }\n"
+                           "export function e() { return Logger.own(); }\n"},
+    };
+    static const lrp_reach_t rows[] = {
+        {"direct.a", NULL, "logger.create", NULL},  {"direct.b", "modal.confirm", NULL, NULL},
+        {"direct.c", "src.repo.find", NULL, NULL},  {"direct.d", "logger.use", NULL, NULL},
+        {"direct.e", "Logger.own", NULL, NULL},     {"through.a", NULL, "logger.create", NULL},
+        {"through.b", "modal.confirm", NULL, NULL}, {"through.c", "src.repo.find", NULL, NULL},
+        {"through.e", "Logger.own", NULL, NULL},
+    };
+    ASSERT_EQ(lrp_reach_misses("ts/neighbour", f, (int)(sizeof(f) / sizeof(f[0])), rows,
+                               (int)(sizeof(rows) / sizeof(rows[0]))),
+              0);
+    PASS();
+}
+
 /* ══════════════════════════════════════════════════════════════════════
  * ─── GROUP 7: JAVA (lsp_cross NOT WIRED) ─────────────────────────────
  * ══════════════════════════════════════════════════════════════════════
@@ -3822,6 +3867,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_ts_import_under_another_name_is_the_definition);
     RUN_TEST(lrp_ts_function_named_like_its_file);
     RUN_TEST(lrp_ts_element_of_a_module_named_like_a_function);
+    RUN_TEST(lrp_ts_member_of_an_import_is_not_its_neighbour);
 
     /* ── Java (lsp_cross NOT WIRED) — S1 GREEN, S2–S8 RED reproductions ── */
     RUN_TEST(lrp_java_s1_crossfile_call);
