@@ -147,8 +147,41 @@ def exercise(root, producer, verifier, cases):
     print("Five indexed languages, 30 replays, 20 stale checks, 10 preserved, 5 regressed, 5 blocked")
 
 
+DECORATED = {
+    "deco.py": ("python", "def twice(fn):\n    return lambda x: fn(x) + 1\n\n\n"
+                "@twice\ndef wrapped(x):\n    return x\n\n\n"
+                "@twice  # comment\n\n# another\ndef spaced(x):\n    return x\n\n\n"
+                "def plain(x):\n    return x\n", ["wrapped", "spaced"]),
+    "attr.rs": ("rust", "#[cfg(any())]\npub fn gone(x: i32) -> i32 { x }\n\n"
+                "pub fn plain(x: i32) -> i32 { x }\n", ["gone"]),
+}
+
+
+def refuse_decorated(root, producer):
+    """The indexed span starts below a decorator. Its model must stay open."""
+    cache, repo = root / "db", root / "decorated"
+    repo.mkdir()
+    for file, (_, source, _) in DECORATED.items():
+        (repo / file).write_text(source, encoding="utf-8")
+    invoke(producer, root / "run", cache, dict(repo_path=str(repo), name=repo.name, mode="full"),
+           command="index_repository")
+    requests, expected = [], []
+    for file, (language, _, decorated) in DECORATED.items():
+        for symbol in decorated + ["plain"]:
+            requests.append(("verify", dict(
+                action="check", project=repo.name, file=file, language=language, symbol=symbol,
+                qualified_name=f"{repo.name}.{Path(file).stem}.{symbol}", ensures="result == x")))
+            expected.append("PROVEN" if symbol == "plain" else "UNKNOWN")
+    outcomes = [r["verdict"] for r in tools(producer, requests, cache=cache)]
+    if outcomes != expected:
+        raise AssertionError(("decorated model accepted", list(zip(requests, outcomes))))
+    print("Refused", expected.count("UNKNOWN"), "decorated functions, kept", expected.count("PROVEN"))
+
+
 if __name__ == "__main__":
     p, v = (Path(arg).resolve() for arg in sys.argv[1:])
     for fixtures in (CASES, DECLARATIONS):
         with tempfile.TemporaryDirectory(prefix="idx-", dir="/tmp" if os.name == "posix" else None) as d:
             exercise(Path(d).resolve(), p, v, fixtures)
+    with tempfile.TemporaryDirectory(prefix="idx-", dir="/tmp" if os.name == "posix" else None) as d:
+        refuse_decorated(Path(d).resolve(), p)

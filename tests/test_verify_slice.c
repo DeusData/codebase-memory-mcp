@@ -50,6 +50,41 @@ TEST(model_preserves_whole_lines) {
     PASS();
 }
 
+/* The span starts below a decorator, so the text alone looks undecorated. */
+TEST(model_rejects_decorated_functions) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "p", "."), CBM_STORE_OK);
+    const char *properties[] = {"{\"decorators\":[\"@twice\"]}",
+                                "{\"decorators\":[\"#[cfg(any())]\"]}", "{\"lines\":2}"};
+    const char *names[] = {"p.python", "p.rust", "p.plain"};
+    for (int i = 0; i < 3; i++) {
+        cbm_node_t n = {.project = "p",
+                        .name = "limit",
+                        .qualified_name = names[i],
+                        .label = "Function",
+                        .file_path = "src/demo.c",
+                        .start_line = 2 * i + 2,
+                        .end_line = 2 * i + 2,
+                        .properties_json = properties[i]};
+        ASSERT(cbm_store_upsert_node(s, &n) > 0);
+    }
+    ASSERT_EQ(cbm_store_exec(s, "BEGIN DEFERRED"), CBM_STORE_OK);
+    const char *bytes = "@twice\ndef limit(x): return x\n#[cfg(any())]\n"
+                        "fn limit(x: i32) -> i32 { x }\n\ndef limit(x): return x\n";
+    char *slice = NULL;
+    int line = 0;
+    ASSERT_FALSE(extract(s, "p.python", bytes, &slice, &line));
+    ASSERT_FALSE(extract(s, "p.rust", bytes, &slice, &line));
+    ASSERT(!slice && !line);
+    ASSERT(extract(s, "p.plain", bytes, &slice, &line));
+    ASSERT_EQ(line, 6);
+    cbm_free(CBM_MEM_CLASS_OTHER, slice);
+    ASSERT_EQ(cbm_store_rollback(s), CBM_STORE_OK);
+    cbm_store_close(s);
+    PASS();
+}
+
 TEST(model_rejects_ambiguous_spans_and_extra_declarations) {
     cbm_store_t *s = cbm_store_open_memory();
     ASSERT_NOT_NULL(s);
@@ -80,5 +115,6 @@ TEST(model_rejects_ambiguous_spans_and_extra_declarations) {
 
 SUITE(verify_slice) {
     RUN_TEST(model_preserves_whole_lines);
+    RUN_TEST(model_rejects_decorated_functions);
     RUN_TEST(model_rejects_ambiguous_spans_and_extra_declarations);
 }

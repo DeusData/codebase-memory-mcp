@@ -9,7 +9,11 @@
 #include <stdio.h>
 #include <string.h>
 
-/* Use exact SQLite comparisons, including embedded NULs in stored fields.
+/* The span starts at the declaration. A Python decorator or a Rust attribute
+ * above it can replace, wrap or disable the function, so a decorated symbol
+ * has no isolated model. The indexer records them from its syntax tree.
+ *
+ * Use exact SQLite comparisons, including embedded NULs in stored fields.
  * Avoid materializing the file's other symbols or narrowing corrupt 64-bit
  * line numbers to a different, apparently valid range. */
 static bool span(sqlite3 *db, const char *project, const char *file, const char *symbol,
@@ -18,6 +22,7 @@ static bool span(sqlite3 *db, const char *project, const char *file, const char 
         "SELECT n.start_line,n.end_line FROM main.nodes AS n "
         "WHERE n.project=?1 AND n.file_path=?2 AND n.name=?3 AND n.qualified_name=?4 "
         "AND n.label IN ('Function','Method') "
+        "AND json_type(n.properties,'$.decorators') IS NULL "
         "AND NOT EXISTS (SELECT 1 FROM main.nodes AS other "
         "WHERE other.project=n.project AND other.file_path=n.file_path AND other.id<>n.id "
         "AND other.label IN ('Function','Method') AND other.start_line<=n.end_line "
@@ -97,7 +102,8 @@ bool hv_extract_model(cbm_store_t *store, const char *project, const char *file,
                        "expected a pinned project, file, symbol and qualified name");
     int first = 0, last = 0;
     if (!span(db, project, file, symbol, qn, &first, &last))
-        return refused(reason, reason_size, "missing or ambiguous indexed function span");
+        return refused(reason, reason_size,
+                       "missing, ambiguous or decorated indexed function span");
     char *copy = lines(bytes, first, last);
     if (!copy)
         return refused(reason, reason_size, "function lines unavailable or over budget");

@@ -91,7 +91,8 @@ hv_snapshot hv_capture(cbm_store_t *store, const char *project, const char *file
                 result.start_line = first;
                 memcpy(result.file_digest, hash.sha256, sizeof(result.file_digest));
             } else
-                result = capture_error("unsupported", "cannot isolate exact indexed function span");
+                result = capture_error("unsupported",
+                                       "cannot isolate one undecorated indexed function span");
         }
         if (result.source && cbm_store_generation(store, result.store_generation,
                                                   sizeof(result.store_generation)) == CBM_STORE_OK)
