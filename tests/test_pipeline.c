@@ -50035,6 +50035,135 @@ TEST(incremental_routes_shared_grpc_route_other_edit) {
     PASS();
 }
 
+/* issue #1366: a Route names the file that declares it. Two files register GET
+ * /league/list: the first by path has it. A file of tests has it only when no
+ * other does, a decorated Route is in its handler's file, a mux Route in the
+ * registering file though its handler is in another, and a Route that is only
+ * called has none. */
+#define RFP_LIST "__route__GET__/league/list"
+#define RFP_APP(path)                                               \
+    "const express = require('express');\nconst app = express();\n" \
+    "function list(req, res) {}\napp.get('" path "', list);\n"
+static const rti_edit_t RFP_FILES[] = {
+    {"api/a.js", RFP_APP("/league/none")},
+    {"api/b.js", RFP_APP("/league/list")},
+    {"api/c.js", RFP_APP("/league/list")},
+    {"api/__tests__/a.test.js", RFP_APP("/league/list")},
+    {"api/one.py", "from fastapi import FastAPI\napp = FastAPI()\n\n"
+                   "@app.get(\"/league/one\")\ndef one():\n    return []\n"},
+    {"srv/go.mod", "module x\n\ngo 1.22\n"},
+    {"srv/main.go", "package main\n\nimport \"net/http\"\n\n"
+                    "func main() {\n\thttp.HandleFunc(\"/league/go\", serve)\n}\n"},
+    {"srv/handler.go", "package main\n\nimport \"net/http\"\n\n"
+                       "func serve(w http.ResponseWriter, r *http.Request) {}\n"},
+    {"web/call.py", "import requests\n\ndef load():\n"
+                    "    requests.get(\"/league/list\")\n    requests.get(\"/league/far\")\n"},
+};
+enum { RFP_FILE_COUNT = (int)(sizeof(RFP_FILES) / sizeof(RFP_FILES[0])) };
+
+static int rfp_full_build(bool parallel) {
+    static const char *const want[] = {"Route " RFP_LIST " file=api/b.js lines",
+                                       "Route __route__GET__/league/one file=api/one.py lines",
+                                       "Route __route__ANY__/league/go file=srv/main.go lines",
+                                       "Route __route__GET__/league/far file= lines"};
+    XlangEnvSave env = xlang_env_select(parallel);
+    char tmp[256];
+    char repo[512];
+    char db[512];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rfp_XXXXXX");
+    char *sig = NULL;
+    if (cbm_mkdtemp(tmp)) {
+        snprintf(repo, sizeof(repo), "%s/repo", tmp);
+        snprintf(db, sizeof(db), "%s/full.db", tmp);
+        rti_write_project(repo, parallel ? 60 : 0);
+        rti_apply(repo, RFP_FILES, RFP_FILE_COUNT);
+        sig = fdi_index(repo, db) == 0 ? rti_signature(db, "fdinc") : NULL;
+        th_rmtree(tmp);
+    }
+    int missing = sig ? 0 : -1;
+    for (int i = 0; sig && i < (int)(sizeof(want) / sizeof(want[0])); i++) {
+        if (rti_count_rows(sig, want[i]) != 1) {
+            printf("  missing: %s\n", want[i]);
+            missing++;
+        }
+    }
+    if (missing > 0) {
+        printf("%s", sig);
+    }
+    free(sig);
+    xlang_env_restore(&env);
+    return missing;
+}
+
+TEST(route_names_its_declaring_file_sequential_issue1366) {
+    ASSERT_EQ(rfp_full_build(false), 0);
+    PASS();
+}
+
+TEST(route_names_its_declaring_file_parallel_issue1366) {
+    ASSERT_EQ(rfp_full_build(true), 0);
+    PASS();
+}
+
+/* An update leaves every Route, its file and its edges as a full build does. */
+static int rfp_update_on(int paths, const char *name, const rti_edit_t *edits, int n_edits,
+                         bool present) {
+    /* a deletion may take a full rebuild instead of the closure repair */
+    bool deletes = !edits[0].content;
+    int failed = 0;
+    for (int legacy = 0; legacy < paths; legacy++) {
+        const rti_case_t c = {.name = name,
+                              .extra = RFP_FILES,
+                              .n_extra = RFP_FILE_COUNT,
+                              .edits = edits,
+                              .n_edits = n_edits,
+                              .want_route = legacy    ? CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL
+                                            : deletes ? RTI_ANY_ROUTE
+                                                      : CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                              .base_qn = RFP_LIST,
+                              .after_qn = RFP_LIST,
+                              .after_present = present,
+                              .legacy = legacy != 0};
+        failed += rti_run_case(&c, NULL) != 0;
+    }
+    return failed;
+}
+
+static int rfp_update(const char *name, const rti_edit_t *edits, int n_edits, bool present) {
+    return rfp_update_on(2, name, edits, n_edits, present);
+}
+
+TEST(incremental_route_file_follows_its_declarations_issue1366) {
+    const rti_edit_t owner_gone[] = {{"api/b.js", NULL}};
+    ASSERT_EQ(rfp_update("owner deleted", owner_gone, 1, true), 0);
+    const rti_edit_t owner_edit[] = {{"api/b.js", RFP_APP("/league/other")}};
+    ASSERT_EQ(rfp_update("owner registers another path", owner_edit, 1, true), 0);
+    const rti_edit_t earlier[] = {{"api/a.js", RFP_APP("/league/list")}};
+    ASSERT_EQ(rfp_update("an earlier file registers it too", earlier, 1, true), 0);
+    const rti_edit_t caller[] = {
+        {"web/call.py", "import requests\n\ndef load():\n    requests.get(\"/league/one\")\n"}};
+    ASSERT_EQ(rfp_update("caller edited", caller, 1, true), 0);
+    /* the caller alone keeps the Route, without a file */
+    const rti_edit_t all_gone[] = {
+        {"api/b.js", NULL}, {"api/c.js", NULL}, {"api/__tests__/a.test.js", NULL}};
+    ASSERT_EQ(rfp_update("every declaration deleted", all_gone, 3, false), 0);
+    const rti_edit_t all_edited[] = {{"api/b.js", RFP_APP("/league/x")},
+                                     {"api/c.js", RFP_APP("/league/x")},
+                                     {"api/__tests__/a.test.js", RFP_APP("/league/x")}};
+    ASSERT_EQ(rfp_update("every declaration edited away", all_edited, 3, false), 0);
+    const rti_edit_t decorated_gone[] = {{"api/one.py", NULL}};
+    ASSERT_EQ(rfp_update("decorated handler deleted", decorated_gone, 1, true), 0);
+    const rti_edit_t registrar_gone[] = {{"srv/main.go", NULL}};
+    ASSERT_EQ(rfp_update("registration deleted, handler kept", registrar_gone, 1, true), 0);
+    const rti_edit_t handler_edit[] = {{"srv/handler.go",
+                                        "package main\n\nimport \"net/http\"\n\n// Serves.\n"
+                                        "func serve(w http.ResponseWriter, r *http.Request) {}\n"}};
+    /* closure repair only: the legacy path does not give a parsed handler back
+     * the HANDLES edge that a kept file registers */
+    ASSERT_EQ(rfp_update_on(1, "handler edited, registration kept", handler_edit, 1, true), 0);
+    PASS();
+}
+
 /* Edges of `type` into the node `qn`, optionally only those with `props`. */
 static int grpc_edges_into(const cbm_gbuf_t *gb, const char *type, const char *qn,
                            const char *props) {
@@ -62288,6 +62417,9 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_routes_grpc_proto_comment_edit_legacy);
     RUN_TEST(incremental_routes_shared_grpc_route_owner_edit);
     RUN_TEST(incremental_routes_shared_grpc_route_other_edit);
+    RUN_TEST(route_names_its_declaring_file_sequential_issue1366);
+    RUN_TEST(route_names_its_declaring_file_parallel_issue1366);
+    RUN_TEST(incremental_route_file_follows_its_declarations_issue1366);
     RUN_TEST(grpc_short_route_links_only_to_one_service_issue953);
     RUN_TEST(grpc_routes_of_two_packages_stay_apart_issue953);
     RUN_TEST(rpc_calls_do_not_depend_on_the_worker_count_issue3510);

@@ -159,6 +159,9 @@ int cbm_gbuf_delete_unreferenced(cbm_gbuf_t *gb, const char *label, const char *
  * never makes it. */
 int cbm_gbuf_delete_edgeless(cbm_gbuf_t *gb, const char *label);
 
+/* Set the file of node `id`; nothing else of the node changes. */
+void cbm_gbuf_set_file_path(cbm_gbuf_t *gb, int64_t id, const char *file_path);
+
 /* Bulk-load all nodes and edges for a project from an existing SQLite DB
  * into this graph buffer. Returns 0 on success. */
 int cbm_gbuf_load_from_db(cbm_gbuf_t *gb, const char *db_path, const char *project);
