@@ -5751,11 +5751,25 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
             int meta_rc = CBM_STORE_ERR;
             if (props_ok) {
                 cbm_store_t *wstore = cbm_store_open_path(db_path);
+                if (wstore && cbm_store_begin(wstore) == CBM_STORE_OK) {
+                    /* fast mode takes nothing from the commit history */
+                    meta_rc = cbm_pipeline_get_mode(p) == CBM_MODE_FAST
+                                  ? CBM_STORE_OK
+                                  : cbm_pipeline_githistory_refresh(wstore, project,
+                                                                    cbm_pipeline_repo_path(p));
+                    if (meta_rc == CBM_STORE_OK) {
+                        meta_rc = cbm_store_update_git_context_metadata(
+                            wstore, project, branch_qn, branch_props,
+                            cbm_pipeline_indexed_checkout_sha(p), CBM_SEMANTIC_INPUT_GIT_CONTEXT,
+                            git_sha);
+                    }
+                    if (meta_rc != CBM_STORE_OK) {
+                        (void)cbm_store_rollback(wstore);
+                    } else if (cbm_store_commit(wstore) != CBM_STORE_OK) {
+                        meta_rc = CBM_STORE_ERR;
+                    }
+                }
                 if (wstore) {
-                    meta_rc = cbm_store_update_git_context_metadata(
-                        wstore, project, branch_qn, branch_props,
-                        cbm_pipeline_indexed_checkout_sha(p), CBM_SEMANTIC_INPUT_GIT_CONTEXT,
-                        git_sha);
                     cbm_store_close(wstore);
                 }
             }

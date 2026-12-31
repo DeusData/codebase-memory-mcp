@@ -45372,6 +45372,90 @@ static cbm_file_hash_t *test_heap_rows(const cbm_file_hash_t *src, int n) {
     return dst;
 }
 
+/* What the index takes from the commit history: the change data of the File
+ * nodes and the pairs of files that change together. */
+static bool git_history_rows(const char *db_path, char *out, size_t size) {
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    sqlite3_stmt *stmt = NULL;
+    bool ok = s &&
+              sqlite3_prepare_v2(
+                  cbm_store_get_db(s),
+                  "SELECT group_concat(line, ';') FROM (SELECT file_path || properties AS line "
+                  "FROM nodes WHERE label='File' UNION ALL SELECT a.file_path || b.file_path || "
+                  "e.properties FROM edges e JOIN nodes a ON a.id=e.source_id JOIN nodes b ON "
+                  "b.id=e.target_id WHERE e.type='FILE_CHANGES_WITH' ORDER BY 1);",
+                  -1, &stmt, NULL) == SQLITE_OK &&
+              sqlite3_step(stmt) == SQLITE_ROW;
+    snprintf(out, size, "%s", ok ? (const char *)sqlite3_column_text(stmt, 0) : "");
+    sqlite3_finalize(stmt);
+    cbm_store_close(s);
+    return ok;
+}
+
+/* The commit of a file that is indexed already rebuilds nothing, and yet the
+ * history is the one a new index has: the third commit of a pair of files makes
+ * them files that change together. */
+TEST(pipeline_git_commit_alone_refreshes_the_history) {
+    if (!git_available()) {
+        FAIL("git unavailable");
+    }
+    char tmp[256];
+    char *created = th_mktempdir("cbm_commit_history");
+    ASSERT_NOT_NULL(created);
+    snprintf(tmp, sizeof(tmp), "%s", created);
+    char repo[512];
+    char db_path[512];
+    char fresh_path[512];
+    char cmd[2048];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(db_path, sizeof(db_path), "%s/history.db", tmp);
+    snprintf(fresh_path, sizeof(fresh_path), "%s/fresh.db", tmp);
+    ASSERT_EQ(th_mkdir_p(repo), 0);
+    const char *null_dev = test_null_dev();
+    snprintf(cmd, sizeof(cmd), "git -C \"%s\" init >%s 2>&1", repo, null_dev);
+    ASSERT_EQ(run_cmd(cmd), 0);
+    cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
+    for (int i = 0; i < 3; i++) {
+        char body[64];
+        snprintf(body, sizeof(body), "def one():\n    return %d\n", i);
+        ASSERT_EQ(th_write_file(TH_PATH(repo, "one.py"), body), 0);
+        snprintf(body, sizeof(body), "def two():\n    return %d\n", i);
+        ASSERT_EQ(th_write_file(TH_PATH(repo, "two.py"), body), 0);
+        /* Before the last commit the edit itself is indexed. */
+        for (int run = 0; run < 2; run++) {
+            if (run == 1) {
+                snprintf(cmd, sizeof(cmd),
+                         "git -C \"%s\" add -A >%s 2>&1 && git -C \"%s\" -c user.name=\"CBM Test\" "
+                         "-c user.email=\"cbm@example.invalid\" commit -m \"change\" >%s 2>&1",
+                         repo, null_dev, repo, null_dev);
+                ASSERT_EQ(run_cmd(cmd), 0);
+            }
+            if (i < 2 && !(i == 1 && run == 1)) {
+                continue;
+            }
+            cbm_pipeline_t *p = cbm_pipeline_new(repo, db_path, CBM_MODE_FULL);
+            ASSERT_NOT_NULL(p);
+            ASSERT_EQ(cbm_pipeline_run(p), 0);
+            route = cbm_pipeline_incremental_test_last_route();
+            cbm_pipeline_free(p);
+        }
+    }
+    cbm_pipeline_t *fresh = cbm_pipeline_new(repo, fresh_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(fresh);
+    ASSERT_EQ(cbm_pipeline_run(fresh), 0);
+    cbm_pipeline_free(fresh);
+    char updated[CBM_SZ_4K];
+    char expected[CBM_SZ_4K];
+    bool read = git_history_rows(db_path, updated, sizeof(updated)) &&
+                git_history_rows(fresh_path, expected, sizeof(expected));
+    th_rmtree(tmp);
+    ASSERT_TRUE(read);
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_NOOP);
+    ASSERT_NOT_NULL(strstr(expected, "co_changes"));
+    ASSERT_STR_EQ(updated, expected);
+    PASS();
+}
+
 TEST(pipeline_manifest_git_context_helpers_unit) {
     const char *gk = ".codebase-memory/.semantic-input/git-context-v1";
     cbm_file_hash_t *a = test_heap_rows(
@@ -62478,6 +62562,7 @@ SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(pipeline_git_context_change_refreshes_branch_without_full_rebuild);
     RUN_TEST(pipeline_git_context_mid_build_commit_keeps_run_start_snapshot);
     RUN_TEST(pipeline_manifest_git_context_helpers_unit);
+    RUN_TEST(pipeline_git_commit_alone_refreshes_the_history);
     RUN_TEST(pipeline_global_extension_config_change_forces_full);
     RUN_TEST(pipeline_publication_never_uses_a_predictable_staging_path);
     RUN_TEST(pipeline_stage_names_never_nest);

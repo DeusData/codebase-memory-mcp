@@ -1937,6 +1937,12 @@ typedef struct {
  * Can run on a separate thread while other passes use the gbuf. */
 int cbm_pipeline_githistory_compute(const char *repo_path, cbm_githistory_result_t *result);
 
+/* A commit that changed no file still changes the history: replace what a full
+ * index takes from it, the FILE_CHANGES_WITH edges and the change data of the
+ * File nodes, in a stored index. CBM_STORE_OK, or CBM_STORE_ERR with a part
+ * written: call it in a transaction. */
+int cbm_pipeline_githistory_refresh(cbm_store_t *s, const char *project, const char *repo_path);
+
 /* Apply pre-computed couplings to the graph buffer (main thread only). */
 int cbm_pipeline_githistory_apply(cbm_pipeline_ctx_t *ctx, const cbm_githistory_result_t *result);
 
