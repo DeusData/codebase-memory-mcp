@@ -1625,6 +1625,71 @@ TEST(cslsp_global_namespace_types_are_not_partial_twins) {
     PASS();
 }
 
+/* #2876: the walk named a nested type without the types around it, so the calls
+ * inside it had a caller that is no definition, `this` and its fields had no
+ * type, and a method of the type around it was not in reach. */
+TEST(cslsp_nested_type_keeps_its_outer_type_issue2876) {
+    CBMFileResult *r = extract_cs(
+        "namespace N {\n"
+        "public class Repo { public void Load() { } public Repo Next() { return this; } }\n"
+        "public class Tool { public void Run() { } }\n"
+        "public class Root { public void Rooted() { } }\n"
+        "public class Outer : Root {\n"
+        "    static void Shared() { }\n"
+        "    static void Help() { }\n"
+        "    public class Tool { public void Run() { } }\n"
+        "    public class Inner : Unknown {\n"
+        "        void Blind() { Shared(); }\n"
+        "    }\n"
+        "    public class Mid<T> {\n"
+        "        Repo _repo;\n"
+        "        void Help() { }\n"
+        "        void Do() { Help(); this.Help(); }\n"
+        "        void Out() { Shared(); }\n"
+        "        void OutBase() { Rooted(); }\n"
+        "        void Field() { _repo.Load(); }\n"
+        "        Mid<T> Self() { return this; }\n"
+        "        void Chain() { Self().Help(); }\n"
+        "        void Sibling() { var t = new Tool(); t.Run(); }\n"
+        "        class Leaf { void Go() { Shared(); Drop(); } void Drop() { } }\n"
+        "    }\n"
+        "}\n"
+        "}\n");
+    ASSERT_NOT_NULL(r);
+    static const struct {
+        const char *caller;
+        const char *callee;
+        bool bound;
+    } want[] = {
+        {"Outer.Mid`1.Do", "Outer.Mid`1.Help", true},
+        {"Outer.Mid`1.Do", "Outer.Help", false},
+        {"Outer.Mid`1.Out", "Outer.Shared", true},
+        {"Outer.Mid`1.OutBase", "Root.Rooted", true},
+        {"Outer.Mid`1.Field", "Repo.Load", true},
+        {"Outer.Mid`1.Chain", "Outer.Mid`1.Help", true},
+        {"Outer.Mid`1.Sibling", "Outer.Tool.Run", true},
+        {"Outer.Mid`1.Sibling", "Tool.Run", false},
+        {"Outer.Mid`1.Leaf.Go", "Outer.Shared", true},
+        {"Outer.Mid`1.Leaf.Go", "Outer.Mid`1.Leaf.Drop", true},
+        /* Unknown may have a Shared of its own. */
+        {"Outer.Inner.Blind", "Outer.Shared", false},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        char caller[128];
+        char callee[128];
+        snprintf(caller, sizeof(caller), "test.main.%s", want[i].caller);
+        snprintf(callee, sizeof(callee), "test.main.%s", want[i].callee);
+        if (has_resolved_row(&r->resolved_calls, caller, callee) != want[i].bound) {
+            printf("  %s -> %s expected %d\n", caller, callee, want[i].bound);
+            wrong++;
+        }
+    }
+    cbm_free_result(r);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* The using-directive walk kept its pending nodes in a fixed 256-entry stack
  * and skipped every child it had no room for. A file of 300 namespace blocks
  * left the last block, and the `using static` inside it, unwalked, so the
@@ -1815,6 +1880,7 @@ SUITE(cs_lsp) {
     RUN_TEST(cslsp_ordinary_same_leaf_calls_join_by_exact_site);
     RUN_TEST(cslsp_cyclic_alias_qualifier_terminates);
     RUN_TEST(cslsp_global_namespace_types_are_not_partial_twins);
+    RUN_TEST(cslsp_nested_type_keeps_its_outer_type_issue2876);
     RUN_TEST(cslsp_decl_namespace_global_needs_clean_parse);
     RUN_TEST(cslsp_using_after_many_namespace_blocks);
     RUN_TEST(cslsp_wide_class_keeps_late_field_issue2388);

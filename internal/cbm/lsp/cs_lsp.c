@@ -367,6 +367,17 @@ static const CBMRegisteredType *cs_lookup_type_qn(CSLSPContext *ctx, const char 
     return cbm_registry_lookup_type(ctx->registry, qn);
 }
 
+/* The type whose body declares the type `type_qn` of this file (`Outer` of
+ * `Outer.Inner`), NULL for a top-level type: a type's QN is the file's module,
+ * then the types around it, outermost first. */
+static const char *cs_outer_type_qn(CSLSPContext *ctx, const char *type_qn) {
+    size_t mlen = ctx->module_qn ? strlen(ctx->module_qn) + 1 : 0;
+    const char *dot = type_qn ? strrchr(type_qn, '.') : NULL;
+    return dot && (size_t)(dot - type_qn) > mlen
+               ? cbm_arena_strndup(ctx->arena, type_qn, (size_t)(dot - type_qn))
+               : NULL;
+}
+
 /* Try a candidate QN; if found, return it (interned in arena). */
 static const char *cs_try_type_qn(CSLSPContext *ctx, const char *qn) {
     if (!qn)
@@ -482,7 +493,8 @@ static const char *cs_resolve_by_declared_namespace(CSLSPContext *ctx, const cha
  *   1. predefined alias (int -> System.Int32)
  *   2. type-parameter substitution map
  *   3. exact registry hit
- *   4. nested type / current type (for unqualified inside-class refs)
+ *   4. nested type of the current type or of a type around it (for
+ *      unqualified inside-class refs)
  *   5. each namespace prefix from innermost outward
  *   6. module-prefixed (file-local QN that the unified extractor produced)
  *   7. each `using namespace X` prefix
@@ -546,9 +558,10 @@ static const char *cs_resolve_type_name_plain(CSLSPContext *ctx, const char *raw
     if (cs_lookup_type_qn(ctx, bare))
         return bare;
 
-    /* 4. Inside the current class? Try enclosing class's nested type. */
-    if (ctx->enclosing_class_qn) {
-        const char *try_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->enclosing_class_qn, bare);
+    /* 4. Inside the current class? Try the nested types of the enclosing
+     * classes, innermost first. */
+    for (const char *cls = ctx->enclosing_class_qn; cls; cls = cs_outer_type_qn(ctx, cls)) {
+        const char *try_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", cls, bare);
         if (cs_lookup_type_qn(ctx, try_qn))
             return try_qn;
     }
@@ -873,6 +886,51 @@ const CBMRegisteredFunc *cs_lookup_method(CSLSPContext *ctx, const char *type_qn
         f = cbm_registry_lookup_method(ctx->registry, "System.Object", method_name);
         if (f)
             return f;
+    }
+    return NULL;
+}
+
+/* Whether every ancestor of the type `type_qn` is registered: only then does a
+ * failed cs_lookup_method say that the type has no such member. */
+static bool cs_ancestry_known(CSLSPContext *ctx, const char *type_qn) {
+    const char *seen[CS_LSP_PARENT_WALK_MAX] = {type_qn};
+    int count = 1;
+    for (int at = 0; at < count; at++) {
+        const CBMRegisteredType *t = cs_lookup_type_qn(ctx, seen[at]);
+        if (!t)
+            return false;
+        for (int i = 0; t->embedded_types && t->embedded_types[i]; i++) {
+            int k = 0;
+            while (k < count && strcmp(seen[k], t->embedded_types[i]) != 0)
+                k++;
+            if (k < count)
+                continue;
+            if (count == CS_LSP_PARENT_WALK_MAX)
+                return false;
+            seen[count++] = t->embedded_types[i];
+        }
+    }
+    return true;
+}
+
+/* The method a simple name calls inside the enclosing class: a member of the
+ * class or of its base, else of a type around it (C# 12.8.4: each enclosing
+ * type in turn, innermost first). A nearer type with an ancestor this registry
+ * does not hold may inherit the name from it, so the search stops there.
+ * `own` tells whether the enclosing type itself declares it, or a base. */
+static const CBMRegisteredFunc *cs_lookup_enclosing_method(CSLSPContext *ctx, const char *name,
+                                                           bool *own) {
+    for (const char *cls = ctx->enclosing_class_qn; cls; cls = cs_outer_type_qn(ctx, cls)) {
+        const CBMRegisteredFunc *f = cs_lookup_method(ctx, cls, name);
+        if (!f && cls == ctx->enclosing_class_qn && ctx->enclosing_base_qn)
+            f = cs_lookup_method(ctx, ctx->enclosing_base_qn, name);
+        if (f) {
+            if (own)
+                *own = f->receiver_type && strcmp(f->receiver_type, cls) == 0;
+            return f;
+        }
+        if (!cs_ancestry_known(ctx, cls))
+            return NULL;
     }
     return NULL;
 }
@@ -1563,8 +1621,8 @@ static const CBMType *cs_eval_invocation_type(CSLSPContext *ctx, TSNode call) {
         }
 
         /* Try enclosing class member. */
-        if (ctx->enclosing_class_qn) {
-            const CBMRegisteredFunc *f = cs_lookup_method(ctx, ctx->enclosing_class_qn, bare);
+        {
+            const CBMRegisteredFunc *f = cs_lookup_enclosing_method(ctx, bare, NULL);
             if (f && f->signature && f->signature->kind == CBM_TYPE_FUNC &&
                 f->signature->data.func.return_types && f->signature->data.func.return_types[0]) {
                 return cs_apply_method_type_args(ctx, f, fn,
@@ -1857,16 +1915,9 @@ static const char *cs_resolve_callable_name(CSLSPContext *ctx, const char *name)
         return cbm_scope_lookup_callable(ctx->current_scope, name);
     }
 
-    if (ctx->enclosing_class_qn) {
-        const CBMRegisteredFunc *f = cs_lookup_method(ctx, ctx->enclosing_class_qn, name);
-        if (f && f->qualified_name)
-            return f->qualified_name;
-    }
-    if (ctx->enclosing_base_qn) {
-        const CBMRegisteredFunc *f = cs_lookup_method(ctx, ctx->enclosing_base_qn, name);
-        if (f && f->qualified_name)
-            return f->qualified_name;
-    }
+    const CBMRegisteredFunc *member = cs_lookup_enclosing_method(ctx, name, NULL);
+    if (member && member->qualified_name)
+        return member->qualified_name;
 
     bool using_static_ambiguous = false;
     const CBMRegisteredFunc *using_static =
@@ -2458,31 +2509,17 @@ static void cs_resolve_invocation(CSLSPContext *ctx, TSNode call) {
             return;
         }
 
-        /* Try enclosing class member. cs_lookup_method walks the base chain, so
-         * a bare call may resolve to an INHERITED method. Distinguish, exactly
-         * as the instance-call path does: a method actually declared on the
-         * enclosing class is cs_self_method; one found on a base is
-         * cs_inherited_method. */
-        if (ctx->enclosing_class_qn) {
-            const CBMRegisteredFunc *f = cs_lookup_method(ctx, ctx->enclosing_class_qn, bare);
-            if (f) {
-                bool own =
-                    f->receiver_type && strcmp(f->receiver_type, ctx->enclosing_class_qn) == 0;
-                cs_emit_resolved(ctx, f->qualified_name,
-                                 own ? "cs_self_method" : "cs_inherited_method",
-                                 own ? 0.95f : 0.92f);
-                return;
-            }
-        }
-        /* Try base class chain explicitly (for `base.Foo()` style calls
-         * happen via base_expression handled above; this is for inherited
-         * methods invoked without `this.`). */
-        if (ctx->enclosing_base_qn) {
-            const CBMRegisteredFunc *f = cs_lookup_method(ctx, ctx->enclosing_base_qn, bare);
-            if (f) {
-                cs_emit_resolved(ctx, f->qualified_name, "cs_inherited_method", 0.92f);
-                return;
-            }
+        /* Try a member of the enclosing class, its bases, or a type around it.
+         * The base chain is walked, so a bare call may resolve to an INHERITED
+         * method. Distinguish, exactly as the instance-call path does: a method
+         * actually declared on an enclosing class is cs_self_method; one found
+         * on a base is cs_inherited_method. */
+        bool own = false;
+        const CBMRegisteredFunc *member = cs_lookup_enclosing_method(ctx, bare, &own);
+        if (member) {
+            cs_emit_resolved(ctx, member->qualified_name,
+                             own ? "cs_self_method" : "cs_inherited_method", own ? 0.95f : 0.92f);
+            return;
         }
         /* Try `using static` imports. The directive target is the namespace-
          * qualified name as written ("Demo.MathUtil"), but types register under
@@ -2885,6 +2922,53 @@ static void cs_process_function_like(CSLSPContext *ctx, TSNode node) {
 
 /* ── type declaration processing ────────────────────────────────── */
 
+static bool cs_is_member_type_decl(const char *kind) {
+    return strcmp(kind, "class_declaration") == 0 || strcmp(kind, "struct_declaration") == 0 ||
+           strcmp(kind, "record_declaration") == 0 ||
+           strcmp(kind, "record_struct_declaration") == 0 ||
+           strcmp(kind, "interface_declaration") == 0;
+}
+
+/* The QN the extractor gives the type `decl` declares: the file's module, then
+ * the types around it and its own name, each generic one with its arity
+ * (Outer`1.Inner). NULL when a name is missing. */
+static const char *cs_decl_type_qn(CSLSPContext *ctx, TSNode decl) {
+    const char *qn = NULL;
+    for (TSNode p = decl; !ts_node_is_null(p); p = ts_node_parent(p)) {
+        if (!cs_is_member_type_decl(ts_node_type(p)))
+            continue;
+        TSNode nm = ts_node_child_by_field_name(p, "name", 4);
+        const char *name = ts_node_is_null(nm) ? NULL : cs_node_text(ctx, nm);
+        if (!name)
+            return NULL;
+        const char **tpn = NULL;
+        int tpc = 0;
+        cs_collect_type_params(ctx, p, &tpn, &tpc);
+        if (tpc > 0)
+            name = cbm_arena_sprintf(ctx->arena, "%s`%d", name, tpc);
+        qn = qn ? cbm_arena_sprintf(ctx->arena, "%s.%s", name, qn) : name;
+    }
+    return qn && ctx->module_qn ? cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, qn) : qn;
+}
+
+/* The type whose body holds a member, and its QN. The walks below meet the
+ * members of one type one after another: the last answer is kept. */
+typedef struct {
+    TSNode decl;
+    const char *qn;
+} cs_member_owner_t;
+
+static const char *cs_member_owner_qn(CSLSPContext *ctx, TSNode member, cs_member_owner_t *last) {
+    TSNode p = ts_node_parent(member);
+    while (!ts_node_is_null(p) && !cs_is_member_type_decl(ts_node_type(p)))
+        p = ts_node_parent(p);
+    if (ts_node_is_null(p))
+        return NULL;
+    if (!last->qn || !ts_node_eq(p, last->decl))
+        *last = (cs_member_owner_t){.decl = p, .qn = cs_decl_type_qn(ctx, p)};
+    return last->qn;
+}
+
 static void cs_process_type_decl(CSLSPContext *ctx, TSNode node) {
     const char *kind = ts_node_type(node);
     bool is_class = strcmp(kind, "class_declaration") == 0;
@@ -2912,11 +2996,16 @@ static void cs_process_type_decl(CSLSPContext *ctx, TSNode node) {
     const char **saved_tp = ctx->type_param_names;
     const CBMType **saved_tp_args = ctx->type_param_args;
     int saved_tp_count = ctx->type_param_count;
+    /* A nested type does not inherit the bases of the type around it. */
+    ctx->enclosing_base_qn = NULL;
+    ctx->enclosing_iface_qns = NULL;
 
     /* Compute QN: prefer module-qn-prefixed (matches unified extractor),
-     * even though the C# `namespace` is also tracked for resolution. */
-    if (ctx->module_qn) {
-        ctx->enclosing_class_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, cname);
+     * even though the C# `namespace` is also tracked for resolution. A nested
+     * type's QN goes through the type around it. */
+    const char *scope_qn = saved_class ? saved_class : ctx->module_qn;
+    if (scope_qn) {
+        ctx->enclosing_class_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", scope_qn, cname);
     } else {
         ctx->enclosing_class_qn = cbm_arena_strdup(ctx->arena, cname);
     }
@@ -3534,8 +3623,8 @@ static void cs_collect_class_fields(CSLSPContext *ctx, CBMTypeRegistry *reg, TSN
     bool walking = true;
     stack[top++] = root;
     TSTreeCursor cur = ts_tree_cursor_new(root);
-    /* Maintain enclosing class for each decl we visit. We simply re-derive it
-     * via parent_chain inspection (limited to direct class parent). */
+    /* Maintain enclosing class for each decl we visit. */
+    cs_member_owner_t owner = {0};
     while (walking && top > 0) {
         TSNode n = stack[--top];
         if (ts_node_is_null(n))
@@ -3545,26 +3634,8 @@ static void cs_collect_class_fields(CSLSPContext *ctx, CBMTypeRegistry *reg, TSN
         if (strcmp(k, "field_declaration") == 0 || strcmp(k, "property_declaration") == 0 ||
             strcmp(k, "event_field_declaration") == 0) {
             /* Find enclosing class/struct/record. */
-            TSNode p = ts_node_parent(n);
-            const char *cls_short = NULL;
-            while (!ts_node_is_null(p)) {
-                const char *pk = ts_node_type(p);
-                if (strcmp(pk, "class_declaration") == 0 || strcmp(pk, "struct_declaration") == 0 ||
-                    strcmp(pk, "record_declaration") == 0 ||
-                    strcmp(pk, "record_struct_declaration") == 0 ||
-                    strcmp(pk, "interface_declaration") == 0) {
-                    TSNode nm = ts_node_child_by_field_name(p, "name", 4);
-                    if (!ts_node_is_null(nm)) {
-                        cls_short = cs_node_text(ctx, nm);
-                    }
-                    break;
-                }
-                p = ts_node_parent(p);
-            }
-            if (cls_short) {
-                const char *cls_qn = ctx->module_qn ? cbm_arena_sprintf(ctx->arena, "%s.%s",
-                                                                        ctx->module_qn, cls_short)
-                                                    : cbm_arena_strdup(ctx->arena, cls_short);
+            const char *cls_qn = cs_member_owner_qn(ctx, n, &owner);
+            if (cls_qn) {
                 cs_fields_t *f = cs_fields_get(ctx->arena, tab, cls_qn);
                 if (strcmp(k, "field_declaration") == 0 ||
                     strcmp(k, "event_field_declaration") == 0) {
@@ -3610,14 +3681,9 @@ static void cs_collect_class_fields(CSLSPContext *ctx, CBMTypeRegistry *reg, TSN
         if (strcmp(k, "record_declaration") == 0 || strcmp(k, "record_struct_declaration") == 0 ||
             strcmp(k, "class_declaration") == 0 || strcmp(k, "struct_declaration") == 0) {
             TSNode params = cs_child_named_kind(n, "parameter_list");
-            TSNode nm = ts_node_child_by_field_name(n, "name", 4);
-            if (!ts_node_is_null(params) && !ts_node_is_null(nm)) {
-                char *cls_short = cs_node_text(ctx, nm);
-                if (cls_short) {
-                    const char *cls_qn =
-                        ctx->module_qn
-                            ? cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, cls_short)
-                            : cbm_arena_strdup(ctx->arena, cls_short);
+            if (!ts_node_is_null(params)) {
+                const char *cls_qn = cs_decl_type_qn(ctx, n);
+                if (cls_qn) {
                     cs_fields_t *f = cs_fields_get(ctx->arena, tab, cls_qn);
                     uint32_t pc = ts_node_child_count(params);
                     for (uint32_t i = 0; i < pc; i++) {
@@ -3786,6 +3852,7 @@ static void cs_collect_method_return_types(CSLSPContext *ctx, TSNode root,
     bool walking = true;
     stack[top++] = root;
     TSTreeCursor cur = ts_tree_cursor_new(root);
+    cs_member_owner_t owner = {0};
     while (walking && top > 0) {
         TSNode n = stack[--top];
         if (ts_node_is_null(n))
@@ -3797,28 +3864,8 @@ static void cs_collect_method_return_types(CSLSPContext *ctx, TSNode root,
         bool is_indexer = (strcmp(k, "indexer_declaration") == 0);
         if (is_method || is_property || is_indexer) {
             /* Find enclosing class. */
-            TSNode p = ts_node_parent(n);
-            const char *cls_short = NULL;
-            while (!ts_node_is_null(p)) {
-                const char *pk = ts_node_type(p);
-                if (strcmp(pk, "class_declaration") == 0 || strcmp(pk, "struct_declaration") == 0 ||
-                    strcmp(pk, "record_declaration") == 0 ||
-                    strcmp(pk, "record_struct_declaration") == 0 ||
-                    strcmp(pk, "interface_declaration") == 0) {
-                    TSNode pn = ts_node_child_by_field_name(p, "name", 4);
-                    if (!ts_node_is_null(pn))
-                        cls_short = cs_node_text(ctx, pn);
-                    /* A generic type's QN carries its arity (Box`1). */
-                    const char **tpn = NULL;
-                    int tpc = 0;
-                    cs_collect_type_params(ctx, p, &tpn, &tpc);
-                    if (cls_short && tpc > 0)
-                        cls_short = cbm_arena_sprintf(ctx->arena, "%s`%d", cls_short, tpc);
-                    break;
-                }
-                p = ts_node_parent(p);
-            }
-            if (!cls_short) {
+            const char *cls_qn = cs_member_owner_qn(ctx, n, &owner);
+            if (!cls_qn) {
                 if (ts_node_child_count(n) > 0) {
                     ts_tree_cursor_reset(&cur, n);
                     if (ts_tree_cursor_goto_first_child(&cur)) {
@@ -3835,9 +3882,6 @@ static void cs_collect_method_return_types(CSLSPContext *ctx, TSNode root,
                 }
                 continue;
             }
-            const char *cls_qn =
-                ctx->module_qn ? cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, cls_short)
-                               : cbm_arena_strdup(ctx->arena, cls_short);
             TSNode tnode = ts_node_child_by_field_name(n, "type", 4);
             TSNode nm = ts_node_child_by_field_name(n, "name", 4);
             /* tree-sitter-c-sharp doesn't always set the type field on
