@@ -2924,7 +2924,7 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      read (c_sharp/scanner.c, #1801), and a call in a nested Java block has
  *      one record (java_lsp.c). An index built before lacks the first two for
  *      its unchanged files, so it rebuilds once on upgrade.
- *  95: Python calls: super() reaches a base class of another file and is no guess
+ *  96: Python calls: super() reaches a base class of another file and is no guess
  *      (#3609), a guess by name does not lead into tests or to another class
  *      than the one named (#3592), every elif and else clause is walked with
  *      types (#3591), as is the body of a lambda (#3612), and more values have a
@@ -2935,7 +2935,7 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      registry.c, pass_lsp_cross.c). An index built before holds the old calls
  *      for its unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 95 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 96 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
