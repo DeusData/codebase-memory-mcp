@@ -1403,6 +1403,23 @@ TEST(jlsp_deeply_nested_block) {
     PASS();
 }
 
+TEST(jlsp_nested_blocks_walked_once) {
+    CBMFileResult *r = extract_java("class Main {\n"
+                                    "  void run(String s) {\n"
+                                    "    { { { { String t = s; { { t.trim(); } } } } } }\n"
+                                    "  }\n"
+                                    "}\n");
+    ASSERT_NOT_NULL(r);
+    int n = 0;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        n += rc->callee_qn && strstr(rc->callee_qn, "String.trim") != NULL;
+    }
+    ASSERT_EQ(n, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(jlsp_method_reference_no_crash) {
     const char *src =
         "import java.util.ArrayList;\n"
@@ -2035,6 +2052,7 @@ void suite_java_lsp(void) {
     RUN_TEST(jlsp_arrays_aslist);
     RUN_TEST(jlsp_collections_sort);
     RUN_TEST(jlsp_deeply_nested_block);
+    RUN_TEST(jlsp_nested_blocks_walked_once);
     RUN_TEST(jlsp_method_reference_no_crash);
     RUN_TEST(jlsp_lambda_no_crash);
     RUN_TEST(jlsp_record_call);
