@@ -3151,6 +3151,331 @@ TEST(ei_ts_every_change_that_importers_see_counts) {
     PASS();
 }
 
+/* The edits of one file and whether the update has to see them: the loop the
+ * Python and Rust tests below share with the TypeScript one above. */
+typedef struct {
+    const char *what;
+    const char *before;
+    const char *after;
+    bool seen;
+} EIDeclEdit;
+
+static int ei_declared_edits(const char *lang, const EILangFile *files, int nfiles,
+                             const char *path, const EIDeclEdit *edits, int nedits) {
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, nfiles);
+    if (!store) {
+        return -1;
+    }
+    const char *now = NULL;
+    for (int i = 0; i < nfiles; i++) {
+        if (strcmp(files[i].name, path) == 0) {
+            now = files[i].content;
+        }
+    }
+    int wrong = 0;
+    for (int i = 0; i < nedits && store; i++) {
+        if (!now || strcmp(now, edits[i].before) != 0) {
+            const EILangFile before = {path, edits[i].before};
+            store = ei_rewrite_and_reindex(&lp, store, &before);
+        }
+        const EILangFile after = {path, edits[i].after};
+        store = ei_rewrite_and_reindex(&lp, store, &after);
+        now = edits[i].after;
+        cbm_incremental_closure_plan_t plan = cbm_pipeline_incremental_test_last_closure_plan();
+        bool seen = plan.decline != NULL || plan.surface_changed == 1;
+        if (seen != edits[i].seen || (!seen && plan.files != 1)) {
+            printf("  [%s/seen] %s: %s, surface changed %d, %d files read\n", lang, edits[i].what,
+                   plan.decline ? plan.decline : "repaired", plan.surface_changed, plan.files);
+            wrong++;
+        }
+    }
+    if (!store) {
+        wrong = -1;
+    }
+    ei_cleanup(&lp, store);
+    return wrong;
+}
+
+/* Python: class E has bases and annotations from another file, which a full index
+ * writes as the project's QNs and the update, looking at a.py alone, as
+ * spelled. Every edit that can change what a call in another file reaches has to
+ * count (here: a full index); a body or a comment reads a.py alone. */
+TEST(ei_py_every_change_that_importers_see_counts) {
+#define EI_PYCLASS(imp, deco, bases, field, attr, dep, param, ret, method, body, extra)      \
+    imp "\n\n" deco "\nclass E(" bases "):\n    part: " field "\n    " attr                  \
+        " = 1\n\n    def __init__(self, dep: " dep "):\n        self.dep: " dep " = dep\n\n" \
+        "    def " method "(self, x: " param ") -> " ret ":\n        " body "\n" extra       \
+        "\n\ndef helper(x: Base) -> Base:\n    return x\n\n\nVALUE = 1\n"
+#define EI_PYIMP "from .base import Base, Other, Mixin, deco, other"
+    static const char whole[] = EI_PYCLASS(EI_PYIMP, "@deco", "Base", "Base", "size", "Base",
+                                           "Base", "Base", "go", "return x", "");
+    static const EIDeclEdit edits[] = {
+        {"base class", whole,
+         EI_PYCLASS(EI_PYIMP, "@deco", "Other", "Base", "size", "Base", "Base", "Base", "go",
+                    "return x", ""),
+         true},
+        {"one more base", whole,
+         EI_PYCLASS(EI_PYIMP, "@deco", "Base, Mixin", "Base", "size", "Base", "Base", "Base", "go",
+                    "return x", ""),
+         true},
+        {"decorator", whole,
+         EI_PYCLASS(EI_PYIMP, "@other", "Base", "Base", "size", "Base", "Base", "Base", "go",
+                    "return x", ""),
+         true},
+        {"class field annotation", whole,
+         EI_PYCLASS(EI_PYIMP, "@deco", "Base", "Other", "size", "Base", "Base", "Base", "go",
+                    "return x", ""),
+         true},
+        {"class attribute", whole,
+         EI_PYCLASS(EI_PYIMP, "@deco", "Base", "Base", "width", "Base", "Base", "Base", "go",
+                    "return x", ""),
+         true},
+        {"field annotation in __init__", whole,
+         EI_PYCLASS(EI_PYIMP, "@deco", "Base", "Base", "size", "Other", "Base", "Base", "go",
+                    "return x", ""),
+         true},
+        {"parameter annotation", whole,
+         EI_PYCLASS(EI_PYIMP, "@deco", "Base", "Base", "size", "Base", "Other", "Base", "go",
+                    "return x", ""),
+         true},
+        {"return annotation", whole,
+         EI_PYCLASS(EI_PYIMP, "@deco", "Base", "Base", "size", "Base", "Base", "Other", "go",
+                    "return x", ""),
+         true},
+        {"method name", whole,
+         EI_PYCLASS(EI_PYIMP, "@deco", "Base", "Base", "size", "Base", "Base", "Base", "run",
+                    "return x", ""),
+         true},
+        {"one more method", whole,
+         EI_PYCLASS(EI_PYIMP, "@deco", "Base", "Base", "size", "Base", "Base", "Base", "go",
+                    "return x", "\n    def more(self) -> Base:\n        return self.dep\n"),
+         true},
+        {"import", whole,
+         EI_PYCLASS("from .base import Other as Base, Mixin, deco, other", "@deco", "Base", "Base",
+                    "size", "Base", "Base", "Base", "go", "return x", ""),
+         true},
+        {"field of object gets a class",
+         EI_PYCLASS(EI_PYIMP, "@deco", "Base", "object", "size", "Base", "Base", "Base", "go",
+                    "return x", ""),
+         whole, true},
+        {"method's body", whole,
+         EI_PYCLASS(EI_PYIMP, "@deco", "Base", "Base", "size", "Base", "Base", "Base", "go",
+                    "return self.dep", ""),
+         false},
+        {"comment", whole,
+         EI_PYCLASS(EI_PYIMP "  # the bases", "@deco", "Base", "Base", "size", "Base", "Base",
+                    "Base", "go", "return x", ""),
+         false},
+        {"statement in a body", whole,
+         EI_PYCLASS(EI_PYIMP, "@deco", "Base", "Base", "size", "Base", "Base", "Base", "go",
+                    "y = x\n        return y", ""),
+         false},
+    };
+#undef EI_PYCLASS
+#undef EI_PYIMP
+    static const EILangFile f[] = {
+        {"pkg/__init__.py", ""},
+        {"pkg/base.py", "class Base:\n    def base(self):\n        return self\n\n\n"
+                        "class Other:\n    def other(self):\n        return 2\n\n\n"
+                        "class Mixin:\n    def mix(self):\n        return 3\n\n\n"
+                        "def deco(f):\n    return f\n\n\ndef other(f):\n    return f\n"},
+        {"pkg/a.py", whole},
+        {"pkg/app.py", "from .a import E, helper\n\n\ndef run(e: E):\n    e.go(e.part)\n"
+                       "    return helper(e.dep).base()\n"},
+    };
+    ASSERT_EQ(ei_declared_edits("py", f, (int)(sizeof(f) / sizeof(f[0])), "pkg/a.py", edits,
+                                (int)(sizeof(edits) / sizeof(edits[0]))),
+              0);
+    PASS();
+}
+
+/* Rust: struct E, its impl blocks and functions name types of another module,
+ * which a full index resolves through the `use` line and the update, looking at
+ * a.rs alone, keeps as spelled. */
+TEST(ei_rust_every_change_that_importers_see_counts) {
+#define EI_RSFILE(use, derive, field, fname, trait, param, ret, method, body, extra)            \
+    use "\n\n#[derive(" derive ")]\npub struct E {\n    pub " fname ": " field                  \
+        ",\n}\n\nimpl " trait " for E {\n    fn a(&self) {}\n}\n\nimpl E {\n    pub fn " method \
+        "(&self, x: " param ") -> " ret " {\n        " body "\n    }\n" extra                   \
+        "}\n\npub fn helper(x: Base) -> Base {\n    x\n}\n\npub const VALUE: u32 = 1;\n"
+#define EI_RSUSE "use crate::base::{Base, Other, Shape, Form};"
+    static const char whole[] =
+        EI_RSFILE(EI_RSUSE, "Debug", "Base", "part", "Shape", "Base", "Base", "go", "x", "");
+    static const EIDeclEdit edits[] = {
+        {"field type", whole,
+         EI_RSFILE(EI_RSUSE, "Debug", "Other", "part", "Shape", "Base", "Base", "go", "x", ""),
+         true},
+        {"field name", whole,
+         EI_RSFILE(EI_RSUSE, "Debug", "Base", "piece", "Shape", "Base", "Base", "go", "x", ""),
+         true},
+        {"impl trait", whole,
+         EI_RSFILE(EI_RSUSE, "Debug", "Base", "part", "Form", "Base", "Base", "go", "x", ""), true},
+        {"parameter type", whole,
+         EI_RSFILE(EI_RSUSE, "Debug", "Base", "part", "Shape", "Other", "Base", "go", "x", ""),
+         true},
+        {"return type", whole,
+         EI_RSFILE(EI_RSUSE, "Debug", "Base", "part", "Shape", "Base", "Other", "go", "x", ""),
+         true},
+        {"method name", whole,
+         EI_RSFILE(EI_RSUSE, "Debug", "Base", "part", "Shape", "Base", "Base", "run", "x", ""),
+         true},
+        {"one more method", whole,
+         EI_RSFILE(EI_RSUSE, "Debug", "Base", "part", "Shape", "Base", "Base", "go", "x",
+                   "    pub fn more(&self) -> Other {\n        Other\n    }\n"),
+         true},
+        {"use line", whole,
+         EI_RSFILE("use crate::base::{Other as Base, Shape, Form};", "Debug", "Base", "part",
+                   "Shape", "Base", "Base", "go", "x", ""),
+         true},
+        {"field of u32 gets a type of the project",
+         EI_RSFILE(EI_RSUSE, "Debug", "u32", "part", "Shape", "Base", "Base", "go", "x", ""), whole,
+         true},
+        {"method's body", whole,
+         EI_RSFILE(EI_RSUSE, "Debug", "Base", "part", "Shape", "Base", "Base", "go",
+                   "let y = x;\n        y", ""),
+         false},
+        {"comment", whole,
+         EI_RSFILE(EI_RSUSE " // the types", "Debug", "Base", "part", "Shape", "Base", "Base", "go",
+                   "x", ""),
+         false},
+    };
+#undef EI_RSFILE
+#undef EI_RSUSE
+    static const EILangFile f[] = {
+        {"Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+        {"src/lib.rs", "pub mod base;\npub mod a;\npub mod app;\n"},
+        {"src/base.rs", "pub struct Base;\nimpl Base {\n    pub fn base(&self) -> u32 { 1 }\n}\n"
+                        "pub struct Other;\nimpl Other {\n    pub fn other(&self) -> u32 { 2 }\n}\n"
+                        "pub trait Shape {\n    fn a(&self);\n}\npub trait Form {\n"
+                        "    fn a(&self);\n}\n"},
+        {"src/a.rs", whole},
+        {"src/app.rs", "use crate::a::{helper, E};\n\npub fn run(e: &E) -> u32 {\n"
+                       "    let b = e.go(helper(crate::base::Base));\n    b.base()\n}\n"},
+    };
+    ASSERT_EQ(ei_declared_edits("rust", f, (int)(sizeof(f) / sizeof(f[0])), "src/a.rs", edits,
+                                (int)(sizeof(edits) / sizeof(edits[0]))),
+              0);
+    PASS();
+}
+
+/* An edit that the old rule calls a body edit (a parameter's name, a default
+ * value) stays one: the fingerprint holds no parameter names and no defaults. */
+TEST(ei_py_edits_the_old_rule_passed_stay_body_edits) {
+    static const char whole[] = "def f(x, y=1):\n    return x\n";
+    static const EIDeclEdit edits[] = {
+        {"parameter name", whole, "def f(z, y=1):\n    return z\n", false},
+        {"default value", whole, "def f(x, y=2):\n    return x\n", false},
+        {"comment", whole, "def f(x, y=1):  # a remark\n    return x\n", false},
+        {"parameter annotation", whole, "def f(x: int, y=1):\n    return x\n", true},
+    };
+    static const EILangFile f[] = {
+        {"pkg/__init__.py", ""},
+        {"pkg/util.py", whole},
+        {"pkg/app.py", "from .util import f\n\n\ndef run():\n    return f(1)\n"},
+    };
+    ASSERT_EQ(ei_declared_edits("py-plain", f, (int)(sizeof(f) / sizeof(f[0])), "pkg/util.py",
+                                edits, (int)(sizeof(edits) / sizeof(edits[0]))),
+              0);
+    PASS();
+}
+
+/* What an update hides of a changed Python or Rust file is the list of values
+ * that other files decide (surface_other_files_decide): bases, field types and
+ * identities, and for Rust the types of a signature. Any other value counts:
+ * a row with one of each kind that the writer can give a definition, and a key
+ * that no row has yet. */
+static int ei_every_value_counts(CBMLanguage lang, const char *path, const char *src,
+                                 const char *const *hidden_keys) {
+    CBMFileResult *result = cbm_extract_file(src, (int)strlen(src), lang, "p", path, 0, NULL, NULL);
+    if (!result) {
+        return -1;
+    }
+    static const char *types[] = {"Base"};
+    static const char *decorators[] = {"@deco", NULL};
+    CBMLSPDef defs[] = {{.qualified_name = "p.a.E",
+                         .short_name = "E",
+                         .label = "Class",
+                         .receiver_type = "p.a",
+                         .def_module_qn = "p.a",
+                         .return_types = "Base",
+                         .embedded_types = "Base",
+                         .field_defs = "part:p.base.Base",
+                         .method_names_str = "go",
+                         .signature_param_types = types,
+                         .signature_param_count = 1,
+                         .signature_param_marks = "p",
+                         .lang = lang,
+                         .namespace_name = "n",
+                         .trait_qn = "t",
+                         .decorators = decorators,
+                         .alias_target = "a",
+                         .is_override = true,
+                         .mixin_refs = "i:M",
+                         .type_scope = "Base=p.base.Base",
+                         .supertype_kinds = "e",
+                         .member_rules = "r",
+                         .members_unread = true,
+                         .type_params = "T"}};
+    CBMFileResult *cache[] = {result};
+    char rel[CBM_SZ_64];
+    snprintf(rel, sizeof(rel), "%s", path);
+    const cbm_file_info_t files[] = {{.rel_path = rel, .language = lang}};
+    const int starts[] = {0, 1};
+    cbm_lsp_surface_row_t *rows = NULL;
+    int count = 0;
+    int rc = cbm_lsp_surface_build_rows(NULL, "p", cache, files, 1, defs, starts, &rows, &count);
+    const char *row = rc == 0 && count == 1 ? rows[0].defs_json : NULL;
+    yyjson_doc *doc = row ? yyjson_read(row, strlen(row), 0) : NULL;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *of[] = {root, yyjson_arr_get_first(yyjson_obj_get(root, "lsp"))};
+    int wrong =
+        row && yyjson_obj_get(root, "see") && cbm_lsp_surface_same_declarations(row, row) ? 0 : 1;
+    for (int part = 0; part < 2 && row; part++) {
+        yyjson_obj_iter it = yyjson_obj_iter_with(of[part]);
+        yyjson_val *key = NULL;
+        do {
+            key = yyjson_obj_iter_next(&it);
+            const char *name = key ? yyjson_get_str(key) : "one that no row has yet";
+            bool hidden = false;
+            for (int h = 0; part == 1 && hidden_keys[h]; h++) {
+                hidden = hidden || strcmp(name, hidden_keys[h]) == 0;
+            }
+            char *changed = ei_row_with(row, part == 1, name);
+            if (!changed || cbm_lsp_surface_same_declarations(row, changed) != hidden ||
+                cbm_lsp_surface_same_declarations(changed, row) != hidden) {
+                printf("  [%d/row] %s of the %s: %s\n", (int)lang, name,
+                       part ? "definition" : "row", hidden ? "counts" : "is hidden");
+                wrong++;
+            }
+            free(changed);
+        } while (key);
+    }
+    yyjson_doc_free(doc);
+    cbm_store_free_lsp_surfaces(rows, count);
+    cbm_free_result(result);
+    return wrong;
+}
+
+TEST(ei_py_rust_every_value_of_a_row_counts) {
+    static const char *const py_hidden[] = {"emb", "fd", "ty", NULL};
+    static const char *const rs_hidden[] = {"emb", "fd", "ty", "spt", "ret", NULL};
+    ASSERT_EQ(ei_every_value_counts(CBM_LANG_PYTHON, "a.py",
+                                    "from .base import Base\n\n\nclass E(Base):\n"
+                                    "    part: Base\n\n    def go(self, x: Base) -> Base:\n"
+                                    "        return x\n",
+                                    py_hidden),
+              0);
+    ASSERT_EQ(
+        ei_every_value_counts(CBM_LANG_RUST, "src/a.rs",
+                              "use crate::base::Base;\n\npub struct E {\n    pub part: Base,\n}\n"
+                              "\nimpl E {\n    pub fn go(&self, x: Base) -> Base {\n        x\n"
+                              "    }\n}\n",
+                              rs_hidden),
+        0);
+    PASS();
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * RED REPRODUCTION — Rust
  *
@@ -4943,6 +5268,10 @@ SUITE(edge_imports) {
     RUN_TEST(ei_ts_importers_through_an_index_follow_an_update);
     RUN_TEST(ei_ts_every_value_of_a_row_counts);
     RUN_TEST(ei_ts_every_change_that_importers_see_counts);
+    RUN_TEST(ei_py_every_change_that_importers_see_counts);
+    RUN_TEST(ei_rust_every_change_that_importers_see_counts);
+    RUN_TEST(ei_py_edits_the_old_rule_passed_stay_body_edits);
+    RUN_TEST(ei_py_rust_every_value_of_a_row_counts);
     RUN_TEST(ei_typescript_long_reexport_names_keep_whole_properties);
 
     /* ── RED REPRODUCTIONS — Rust (expected to FAIL until pipeline fixed) ── */

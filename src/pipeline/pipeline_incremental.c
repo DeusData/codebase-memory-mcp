@@ -3544,15 +3544,17 @@ static const char *closure_stem_mark_decline(const char *project, const cbm_file
 }
 
 /* A Python file whose namespace metadata changed, or is unreadable, declines
- * the closure before any hash cutoff: its importers' bindings follow the
- * namespace order. A deleted file passes NULL for fresh_json. */
-static const char *closure_python_namespace_decline(const char *stored_json,
-                                                    const char *fresh_json) {
+ * the closure: its importers' bindings follow the namespace order. Unreadable
+ * metadata declines before any hash cutoff; a change does not when the file
+ * keeps its declarations, since read alone its row lacks what the project
+ * resolved. A deleted file passes NULL for fresh_json. */
+static const char *closure_python_namespace_decline(const char *stored_json, const char *fresh_json,
+                                                    bool same_declarations) {
     int change = cbm_lsp_surface_python_change(stored_json, fresh_json);
     if (change < 0) {
         return "python_namespace_metadata_invalid";
     }
-    return change > 0 ? "python_namespace_changed" : NULL;
+    return change > 0 && !same_declarations ? "python_namespace_changed" : NULL;
 }
 
 /* A changed VB.NET file whose declared-type payload changed (a Field's or
@@ -4382,12 +4384,20 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
             why = "missing_surface_row";
             break;
         }
-        why = closure_python_namespace_decline(stored_row->defs_json, fresh_row->defs_json);
+        /* Same declarations: a body or a comment. A Python file's namespace
+         * facts are part of the row the comparison holds equal, its bases and
+         * field types resolved by the project are not: read alone, its row
+         * differs from the stored one, and only an edit that changes what it
+         * declares counts as a namespace change. */
+        bool same_declarations =
+            strcmp(stored_row->surface_sha, fresh_row->surface_sha) == 0 ||
+            cbm_lsp_surface_same_declarations(stored_row->defs_json, fresh_row->defs_json);
+        why = closure_python_namespace_decline(stored_row->defs_json, fresh_row->defs_json,
+                                               same_declarations);
         if (why) {
             break;
         }
-        if (strcmp(stored_row->surface_sha, fresh_row->surface_sha) == 0 ||
-            cbm_lsp_surface_same_declarations(stored_row->defs_json, fresh_row->defs_json)) {
+        if (same_declarations) {
             /* body edit: the file re-resolves, and of the others only the
              * documents bound to its lines (below) */
             body_targets[body_target_count++] = changed_paths[i];
@@ -4427,7 +4437,7 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
     bool gone_scope_changed = false; /* a deleted file takes its declarations along */
     for (int i = 0; i < n_deleted && !why; i++) {
         const cbm_lsp_surface_row_t *gone = cbm_ht_get(rows_by_path, changed_paths[n_changed + i]);
-        why = closure_python_namespace_decline(gone ? gone->defs_json : NULL, NULL);
+        why = closure_python_namespace_decline(gone ? gone->defs_json : NULL, NULL, false);
         if (why) {
             break;
         }
