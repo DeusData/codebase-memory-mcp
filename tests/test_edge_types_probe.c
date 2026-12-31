@@ -543,6 +543,68 @@ TEST(calls_jsx_from_nested_index_tsx_parallel_issue3407) {
     PASS();
 }
 
+/* #3434: Compound JSX components rendered through namespace imports (`<Ns.Part />`,
+ * `<low.Panel />`) and aliased named barrel imports (`import { Panel as Popover }`).
+ * Each resolved tag must emit a CALLS edge to the target component (following
+ * barrel re-exports and `as` renames) with zero stray USAGE edges onto decoys
+ * or closing tags (`</List.Root>`). Missing members and shadowed locals must
+ * fail closed with neither CALLS nor USAGE. */
+static const EtFile et_tsx_ns_member[] = {
+    {"tooltip/Tooltip.tsx", "export function Root() { return <div />; }\n"},
+    {"tooltip/index.ts", "export { Root } from './Tooltip';\n"},
+    {"list/List.tsx", "export function ListRoot() { return <section />; }\n"},
+    {"list/index.ts", "export { ListRoot as Root } from './List';\n"},
+    {"menu/MenuPanel.tsx", "export function MenuPanel() { return <aside />; }\n"},
+    {"menu/index.ts", "export { MenuPanel as Panel } from './MenuPanel';\n"},
+    {"decoy/Panel.tsx", "export function Panel() { return <span />; }\n"},
+    {"UsesTooltip.tsx", "import * as Tooltip from './tooltip';\n"
+                        "export function UsesTooltip() { return <Tooltip.Root />; }\n"},
+    {"UsesList.tsx", "import * as List from './list';\n"
+                     "export function UsesList() {\n"
+                     "  return <List.Root><span>item</span></List.Root>;\n"
+                     "}\n"},
+    {"UsesDirect.tsx", "import * as Parts from './menu/MenuPanel';\n"
+                       "export function UsesDirect() { return <Parts.MenuPanel />; }\n"},
+    {"UsesLower.tsx", "import * as low from './menu';\n"
+                      "export function UsesLower() { return <low.Panel />; }\n"},
+    {"UsesAlias.tsx", "import { Panel as Popover } from './menu';\n"
+                      "export function UsesAlias() { return <Popover />; }\n"},
+    {"UsesMissing.tsx", "import * as List from './list';\n"
+                        "export function UsesMissing() { return <List.Panel />; }\n"},
+    {"UsesShadow.tsx", "import * as List from './list';\n"
+                       "export function UsesShadow(List: any) { return <List.Root />; }\n"},
+};
+
+static const EtLink et_tsx_ns_member_calls[] = {
+    {"UsesTooltip.tsx", "UsesTooltip", "tooltip/Tooltip.tsx", "Root"},
+    {"UsesList.tsx", "UsesList", "list/List.tsx", "ListRoot"},
+    {"UsesDirect.tsx", "UsesDirect", "menu/MenuPanel.tsx", "MenuPanel"},
+    {"UsesLower.tsx", "UsesLower", "menu/MenuPanel.tsx", "MenuPanel"},
+    {"UsesAlias.tsx", "UsesAlias", "menu/MenuPanel.tsx", "MenuPanel"},
+};
+
+static int et_tsx_ns_member_run(int parallel) {
+    const int nf = (int)(sizeof(et_tsx_ns_member) / sizeof(et_tsx_ns_member[0]));
+    EtProj lp;
+    cbm_store_t *store = parallel ? et_index_parallel(&lp, et_tsx_ns_member, nf)
+                                  : et_index_files(&lp, et_tsx_ns_member, nf);
+    int ok = store != NULL &&
+             et_links_exact(store, lp.project, "CALLS", "Function", et_tsx_ns_member_calls, 5) &&
+             et_links_exact(store, lp.project, "USAGE", NULL, NULL, 0);
+    et_cleanup(&lp, store);
+    return ok;
+}
+
+TEST(calls_jsx_namespace_member_sequential_issue3434) {
+    ASSERT_TRUE(et_tsx_ns_member_run(0));
+    PASS();
+}
+
+TEST(calls_jsx_namespace_member_parallel_issue3434) {
+    ASSERT_TRUE(et_tsx_ns_member_run(1));
+    PASS();
+}
+
 /* ══════════════════════════════════════════════════════════════════
  *  HANDLES — route→handler across web frameworks
  *
@@ -3287,6 +3349,8 @@ SUITE(edge_types_probe) {
     RUN_TEST(calls_jsx_component_via_tsconfig_alias_parallel_issue1085);
     RUN_TEST(calls_jsx_from_nested_index_tsx_sequential_issue3407);
     RUN_TEST(calls_jsx_from_nested_index_tsx_parallel_issue3407);
+    RUN_TEST(calls_jsx_namespace_member_sequential_issue3434);
+    RUN_TEST(calls_jsx_namespace_member_parallel_issue3434);
     RUN_TEST(graphql_route_keyed_by_operation_name_issue598);
     RUN_TEST(graphql_operation_identity_parser_issue598);
     RUN_TEST(handles_flask_python);
