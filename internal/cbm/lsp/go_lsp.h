@@ -159,8 +159,9 @@ typedef struct {
      * Decided once project-wide by cbm_c_resolve_out_of_line_methods(). */
     const char *cpp_decl_owner_qn;
     /* C# only: the namespaces the declaring file's using directives name,
-     * '|'-joined, on a type with bases: embedded_types holds them as written,
-     * and the registrar binds them in that scope (#2876). */
+     * '|'-joined ("+N": inside a namespace declaration), on a definition with
+     * bases or fields: both are held as written, and the registrar binds them
+     * in that scope (#2876). One text for all definitions of a file. */
     const char *usings;
 } CBMLSPDef;
 

@@ -1510,6 +1510,9 @@ typedef struct CBMFileResult {
      * paths of the files it includes to tell such a function from a method
      * (#3474). */
     const char *cpp_namespaces;
+    /* C#: the namespaces the file's using directives name, '|'-joined, each as
+     * CBMLSPDef.usings holds it; NULL if none. */
+    const char *cs_usings;
 
     bool has_error;
     const char *error_msg;

@@ -44624,6 +44624,93 @@ TEST(pipeline_csharp_arguments_have_to_fit) {
     PASS();
 }
 
+/* The usings of a file stand in its stored row once, not with every type. */
+TEST(pipeline_csharp_surface_holds_usings_once) {
+    char tmp[CBM_SZ_512] = "/tmp/cbm_cs_us_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Three.cs",
+                    "using N.Far;\n\nnamespace N\n{\n    using N.Near;\n\n"
+                    "    public class A { int x; }\n    public class B : A { }\n"
+                    "    public class C { A a; }\n    public class D { }\n}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, 0, "cs_us.db", &p);
+    ASSERT_NOT_NULL(s);
+    cbm_lsp_surface_row_t *rows = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_store_get_lsp_surfaces(s, cbm_pipeline_project_name(p), &rows, &count),
+              CBM_STORE_OK);
+    ASSERT_EQ(count, 1);
+    int texts = 0;
+    for (const char *at = rows[0].defs_json; (at = strstr(at, "\"us\":\"System|")) != NULL; at++) {
+        texts++;
+    }
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMLSPDef *defs = NULL;
+    int n = cbm_lsp_surface_defs_from_json(&arena, rows[0].defs_json, &defs);
+    int with = 0;
+    for (int i = 0; i < n; i++) {
+        bool reads = defs[i].embedded_types || defs[i].field_defs;
+        bool named = defs[i].usings && strstr(defs[i].usings, "|N.Far") &&
+                     strstr(defs[i].usings, "|+N.Near");
+        with += reads && named;
+        with -= !reads && defs[i].usings;
+    }
+    cbm_arena_destroy(&arena);
+    cbm_store_free_lsp_surfaces(rows, count);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(texts, 1);
+    ASSERT_EQ(with, 3);
+    PASS();
+}
+
+static const char *const cs_inner_using_files[] = {"Alpha.cs", "Shown.cs", "Use.cs", "Zeta.cs"};
+static const char *const cs_inner_using_contents[] = {
+    ("namespace N.Alpha;\n"
+     "\n"
+     "public class Tool\n"
+     "{\n"
+     "    public void Go() { }\n"
+     "}\n"),
+    ("namespace N.Mid\n"
+     "{\n"
+     "    using N.Zeta;\n"
+     "\n"
+     "    public class Shown { public Tool Prop { get; set; } }\n"
+     "    public class Kid : Tool { }\n"
+     "}\n"),
+    ("using N.Mid;\n"
+     "using N.Alpha;\n"
+     "\n"
+     "namespace N.U;\n"
+     "\n"
+     "public class Use\n"
+     "{\n"
+     "    public void Member(Shown s) { s.Prop.Go(); }\n"
+     "    public void Base(Kid k) { k.Go(); }\n"
+     "}\n"),
+    ("namespace N.Zeta;\n"
+     "\n"
+     "public class Tool\n"
+     "{\n"
+     "    public void Go() { }\n"
+     "}\n")};
+static const cs_wanted_call_t cs_inner_using_calls[] = {{"Use.Use.Member", "Zeta.Tool.Go", true},
+                                                        {"Use.Use.Member", "Alpha.Tool.Go", false},
+                                                        {"Use.Use.Base", "Zeta.Tool.Go", true},
+                                                        {"Use.Use.Base", "Alpha.Tool.Go", false}};
+
+/* `using N.Zeta;` inside the namespace declaration, for a member's type and a
+ * base. */
+TEST(pipeline_csharp_using_inside_a_namespace_counts) {
+    ASSERT_TRUE(
+        cs_calls_on_routes(cs_inner_using_files, cs_inner_using_contents, 4, cs_inner_using_calls,
+                           (int)(sizeof(cs_inner_using_calls) / sizeof(cs_inner_using_calls[0]))));
+    PASS();
+}
+
 /* C# local functions do not have graph nodes yet. Their calls must stay
  * attributed to the enclosing method, whose definition span contains the call
  * site, instead of falling back to the file node (#2964). */
@@ -61998,6 +62085,8 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_calls_inside_nested_type_issue2876);
     RUN_TEST(pipeline_csharp_member_of_cross_file_base_issue2876);
     RUN_TEST(pipeline_csharp_member_type_is_read_with_its_files_usings);
+    RUN_TEST(pipeline_csharp_using_inside_a_namespace_counts);
+    RUN_TEST(pipeline_csharp_surface_holds_usings_once);
     RUN_TEST(pipeline_csharp_member_goes_before_a_type_of_its_name);
     RUN_TEST(pipeline_csharp_arguments_have_to_fit);
     RUN_TEST(pipeline_csharp_call_reaches_every_part_of_a_base);

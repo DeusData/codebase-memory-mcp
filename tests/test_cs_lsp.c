@@ -1961,8 +1961,93 @@ TEST(cslsp_deeply_nested_types_cost_no_cube) {
     PASS();
 }
 
+/* A file's types with their fields, all under the file's many usings: every
+ * definition holds its own copy of their text, as an update has it. */
+static uint64_t cs_usings_work(int types, int usings, size_t *bytes) {
+    CBMArena scratch;
+    CBMArena arena;
+    cbm_arena_init(&scratch);
+    cbm_arena_init(&arena);
+    size_t cap = (size_t)usings * 16 + 1;
+    char *text = cbm_arena_alloc(&scratch, cap);
+    size_t at = 0;
+    for (int u = 0; u < usings; u++) {
+        at += (size_t)snprintf(text + at, cap - at, "%sFar.N%d", u ? "|" : "", u);
+    }
+    CBMLSPDef *defs = cbm_arena_alloc(&scratch, (size_t)types * sizeof(*defs));
+    memset(defs, 0, (size_t)types * sizeof(*defs));
+    for (int i = 0; i < types; i++) {
+        defs[i].qualified_name = cbm_arena_sprintf(&scratch, "p.File.T%d", i);
+        defs[i].short_name = cbm_arena_sprintf(&scratch, "T%d", i);
+        defs[i].label = "Class";
+        defs[i].def_module_qn = cbm_arena_strdup(&scratch, "p.File");
+        defs[i].namespace_name = "N";
+        defs[i].field_defs = "Next:T0";
+        defs[i].embedded_types = i > 0 ? "T0" : NULL;
+        defs[i].usings = usings > 0 ? cbm_arena_strdup(&scratch, text) : NULL;
+        defs[i].lang = CBM_LANG_CSHARP;
+    }
+    (void)cbm_lsp_work_take();
+    CBMTypeRegistry *reg = cbm_cs_build_cross_registry(&arena, defs, types);
+    uint64_t work = cbm_lsp_work_take();
+    const CBMRegisteredType *last =
+        reg ? cbm_registry_lookup_type(reg, defs[types - 1].qualified_name) : NULL;
+    bool bound = last && last->field_types && last->field_types[0]->kind == CBM_TYPE_NAMED &&
+                 strcmp(last->field_types[0]->data.named.qualified_name, "p.File.T0") == 0 &&
+                 last->embedded_types && strcmp(last->embedded_types[0], "p.File.T0") == 0;
+    *bytes = cbm_arena_total(&arena);
+    cbm_arena_destroy(&arena);
+    cbm_arena_destroy(&scratch);
+    return bound ? work : 0;
+}
+
+TEST(cslsp_usings_are_read_once_per_file) {
+    enum { TYPES = 300, USINGS = 400 };
+    size_t bytes[2] = {0, 0};
+    uint64_t none = cs_usings_work(TYPES, 0, &bytes[0]);
+    uint64_t many = cs_usings_work(TYPES, USINGS, &bytes[1]);
+    printf("    work %llu without usings, %llu with %d; registry %zu and %zu bytes\n",
+           (unsigned long long)none, (unsigned long long)many, USINGS, bytes[0], bytes[1]);
+    ASSERT(none > 0);
+    ASSERT(many > 0);
+    /* The fields and the bases, each with a context of their own. */
+    ASSERT(many <= none + (uint64_t)4 * USINGS);
+    ASSERT_EQ(bytes[0], bytes[1]);
+    PASS();
+}
+
+/* A name no type has, asked in a file with many usings and a deep namespace: the
+ * names tried on the way are not kept. */
+TEST(cslsp_type_lookup_builds_names_in_place) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry reg;
+    cbm_registry_init(&reg, &arena);
+    cbm_registry_finalize(&reg);
+    CBMResolvedCallArray out = {0};
+    CSLSPContext ctx;
+    cs_lsp_init(&ctx, &arena, "", 0, &reg, "p.File", &out);
+    for (int i = 0; i < 400; i++) {
+        cs_lsp_add_using(&ctx, CBM_CS_USING_NAMESPACE, "", cbm_arena_sprintf(&arena, "Far.N%d", i),
+                         false);
+    }
+    const char *stack[] = {"One.Two.Three.Four.Five.Six.Seven.Eight.Nine.Ten"};
+    ctx.namespace_stack = stack;
+    ctx.namespace_count = 1;
+    ASSERT_STR_EQ(cs_resolve_type_name(&ctx, "Nowhere"), "Nowhere");
+    size_t before = cbm_arena_total(&arena);
+    ASSERT_STR_EQ(cs_resolve_type_name(&ctx, "Nowhere"), "Nowhere");
+    size_t bytes = cbm_arena_total(&arena) - before;
+    cbm_arena_destroy(&arena);
+    printf("    %zu bytes\n", bytes);
+    ASSERT(bytes < 2048);
+    PASS();
+}
+
 SUITE(cs_lsp) {
     RUN_TEST(cslsp_deeply_nested_types_cost_no_cube);
+    RUN_TEST(cslsp_type_lookup_builds_names_in_place);
+    RUN_TEST(cslsp_usings_are_read_once_per_file);
     RUN_TEST(cslsp_local_method_via_new);
     RUN_TEST(cslsp_method_via_typed_param);
     RUN_TEST(cslsp_static_method);

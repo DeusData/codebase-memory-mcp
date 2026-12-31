@@ -267,8 +267,22 @@ void cs_lsp_init(CSLSPContext *ctx, CBMArena *arena, const char *source, int sou
 
 /* ── using management ───────────────────────────────────────────── */
 
-/* Append a using directive; `in_namespace` marks one declared inside a
- * namespace body (CBMCSUsing.in_namespace). */
+static void cs_append_using(CSLSPContext *ctx, CBMCSUsing u) {
+    if (ctx->using_count >= ctx->using_cap) {
+        int new_cap = ctx->using_cap ? ctx->using_cap * 2 : CS_USING_INITIAL_CAP;
+        CBMCSUsing *nu = (CBMCSUsing *)cbm_arena_alloc(ctx->arena, (size_t)new_cap * sizeof(*nu));
+        if (!nu)
+            return;
+        for (int i = 0; i < ctx->using_count; i++)
+            nu[i] = ctx->usings[i];
+        ctx->usings = nu;
+        ctx->using_cap = new_cap;
+    }
+    ctx->usings[ctx->using_count++] = u;
+}
+
+/* Add a using directive unless it is there; `in_namespace` marks one declared
+ * inside a namespace body (CBMCSUsing.in_namespace). */
 static void cs_add_using_scoped(CSLSPContext *ctx, CBMCSUsingKind kind, const char *local_name,
                                 const char *target_qn, bool is_global, bool in_namespace) {
     if (!target_qn)
@@ -289,22 +303,12 @@ static void cs_add_using_scoped(CSLSPContext *ctx, CBMCSUsingKind kind, const ch
         u->in_namespace = u->in_namespace || in_namespace;
         return;
     }
-    if (ctx->using_count >= ctx->using_cap) {
-        int new_cap = ctx->using_cap ? ctx->using_cap * 2 : CS_USING_INITIAL_CAP;
-        CBMCSUsing *nu = (CBMCSUsing *)cbm_arena_alloc(ctx->arena, (size_t)new_cap * sizeof(*nu));
-        if (!nu)
-            return;
-        for (int i = 0; i < ctx->using_count; i++)
-            nu[i] = ctx->usings[i];
-        ctx->usings = nu;
-        ctx->using_cap = new_cap;
-    }
-    CBMCSUsing *slot = &ctx->usings[ctx->using_count++];
-    slot->kind = kind;
-    slot->local_name = local_name ? cbm_arena_strdup(ctx->arena, local_name) : "";
-    slot->target_qn = cbm_arena_strdup(ctx->arena, target_qn);
-    slot->is_global = is_global;
-    slot->in_namespace = in_namespace;
+    cs_append_using(
+        ctx, (CBMCSUsing){.kind = kind,
+                          .local_name = local_name ? cbm_arena_strdup(ctx->arena, local_name) : "",
+                          .target_qn = cbm_arena_strdup(ctx->arena, target_qn),
+                          .is_global = is_global,
+                          .in_namespace = in_namespace});
 }
 
 void cs_lsp_add_using(CSLSPContext *ctx, CBMCSUsingKind kind, const char *local_name,
@@ -421,6 +425,24 @@ static int cs_append_using_namespaces(const CSLSPContext *ctx, bool in_namespace
             out[n++] = u->target_qn;
     }
     return n;
+}
+
+/* The usings that hold for the whole file or a namespace of it, as
+ * CBMLSPDef.usings wants them. */
+static const char *cs_usings_text(CBMArena *arena, const CSLSPContext *ctx) {
+    size_t cap = 1;
+    for (int i = 0; i < ctx->using_count; i++)
+        cap += strlen(ctx->usings[i].target_qn) + 2;
+    char *out = (char *)cbm_arena_alloc(arena, cap);
+    size_t len = 0;
+    for (int i = 0; out && i < ctx->using_count; i++) {
+        const CBMCSUsing *u = &ctx->usings[i];
+        if (u->kind == CBM_CS_USING_NAMESPACE && u->target_qn[0]) {
+            len += (size_t)snprintf(out + len, cap - len, "%s%s%s", len ? "|" : "",
+                                    u->in_namespace ? "+" : "", u->target_qn);
+        }
+    }
+    return len ? out : NULL;
 }
 
 /* Namespaces through which `qualifier` (the part of a type reference before
@@ -593,26 +615,21 @@ static const char *cs_resolve_type_name_plain(CSLSPContext *ctx, const char *raw
     /* 5. Each namespace prefix from innermost outward. */
     if (ctx->namespace_count > 0) {
         const char *ns = cs_namespace_qn(ctx);
-        for (;;) {
-            if (!ns || !*ns)
-                break;
-            const char *try_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ns, bare);
+        size_t len = strlen(ns);
+        while (len > 0) {
+            const char *try_qn = cs_probe_qn(ctx, ns, len, bare);
             if (cs_lookup_type_qn(ctx, try_qn))
-                return try_qn;
-            const char *dot = strrchr(ns, '.');
-            if (!dot)
-                break;
-            char *trim = cbm_arena_strndup(ctx->arena, ns, (size_t)(dot - ns));
-            ns = trim;
+                return cbm_arena_strdup(ctx->arena, try_qn);
+            while (len > 0 && ns[--len] != '.') {}
         }
     }
 
     /* 6. Module-prefixed (matches what unified extractor produces for file-
      * local types). */
     if (ctx->module_qn && ctx->module_qn[0]) {
-        const char *try_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, bare);
+        const char *try_qn = cs_probe_qn(ctx, ctx->module_qn, strlen(ctx->module_qn), bare);
         if (cs_lookup_type_qn(ctx, try_qn))
-            return try_qn;
+            return cbm_arena_strdup(ctx->arena, try_qn);
     }
 
     /* 7. using namespace X — try X.bare. */
@@ -620,9 +637,9 @@ static const char *cs_resolve_type_name_plain(CSLSPContext *ctx, const char *raw
         const CBMCSUsing *u = &ctx->usings[i];
         if (u->kind != CBM_CS_USING_NAMESPACE)
             continue;
-        const char *try_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", u->target_qn, bare);
+        const char *try_qn = cs_probe_qn(ctx, u->target_qn, strlen(u->target_qn), bare);
         if (cs_lookup_type_qn(ctx, try_qn))
-            return try_qn;
+            return cbm_arena_strdup(ctx->arena, try_qn);
     }
 
     /* 8. using A = X — substitute. The target may include generic args
@@ -4335,6 +4352,7 @@ void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
 
     /* Pass 1: collect imports + namespaces (for type-resolution context). */
     cs_collect_imports(&ctx, root);
+    result->cs_usings = cs_usings_text(arena, &ctx);
 
     /* The counted carrier is authoritative even when count is zero. Install it
      * only after imports are available so textual types use the same local
@@ -4560,6 +4578,45 @@ static bool cs_def_is_type(const CBMLSPDef *d) {
                         strcmp(d->label, "Enum") == 0 || strcmp(d->label, "Type") == 0);
 }
 
+/* What names mean in one file: kept while its definitions are read one after
+ * the other. */
+typedef struct {
+    CBMArena scratch;
+    CSLSPContext ctx;
+    const char *usings;
+} cs_file_scope_t;
+
+static bool cs_same_text(const char *a, const char *b) {
+    return a == b || (a && b && strcmp(a, b) == 0);
+}
+
+/* The context for names that `d` writes, which stands in the namespace `ns`.
+ * What it finds lives until the next file. */
+static CSLSPContext *cs_file_scope(cs_file_scope_t *s, const CBMTypeRegistry *reg,
+                                   const CBMLSPDef *d, const char *ns) {
+    if (!s->ctx.registry || !cs_same_text(s->ctx.module_qn, d->def_module_qn) ||
+        !cs_same_text(s->usings, d->usings)) {
+        cbm_arena_destroy(&s->scratch);
+        cbm_arena_init_lazy(&s->scratch, CS_SCRATCH_ARENA_BLOCK);
+        s->ctx =
+            (CSLSPContext){.arena = &s->scratch, .registry = reg, .module_qn = d->def_module_qn};
+        s->usings = d->usings;
+        int n = 0;
+        char **usings = d->usings ? cbm_str_split(&s->scratch, d->usings, '|', &n) : NULL;
+        for (int u = 0; usings && u < n; u++) {
+            CBM_LSP_WORK(1);
+            bool inner = usings[u][0] == '+';
+            cs_append_using(&s->ctx, (CBMCSUsing){.kind = CBM_CS_USING_NAMESPACE,
+                                                  .local_name = "",
+                                                  .target_qn = usings[u] + inner,
+                                                  .in_namespace = inner});
+        }
+    }
+    s->ctx.namespace_count = 0;
+    cs_namespace_push(&s->ctx, ns);
+    return &s->ctx;
+}
+
 /* Attach cross-file field and property types ("name:type|...") onto each
  * already-registered C# type. Runs after the first cbm_registry_finalize() so
  * type-name resolution uses O(1) hash buckets, with the declaring type's own
@@ -4569,6 +4626,8 @@ static void cs_register_type_fields(CBMArena *arena, CBMTypeRegistry *reg, const
     if (!arena || !reg || !defs || def_count <= 0) {
         return;
     }
+    cs_file_scope_t scope = {0};
+    cbm_arena_init_lazy(&scope.scratch, CS_SCRATCH_ARENA_BLOCK);
     for (int i = 0; i < def_count; i++) {
         const CBMLSPDef *d = &defs[i];
         if (!d->qualified_name || !d->field_defs || !d->field_defs[0] || !cs_def_is_type(d)) {
@@ -4578,8 +4637,10 @@ static void cs_register_type_fields(CBMArena *arena, CBMTypeRegistry *reg, const
         if (!slot || slot->field_names) {
             continue;
         }
+        CSLSPContext *ctx = cs_file_scope(&scope, reg, d, d->namespace_name);
+        ctx->enclosing_class_qn = d->qualified_name;
         int raw_count = 0;
-        char **entries = cbm_str_split(arena, d->field_defs, '|', &raw_count);
+        char **entries = cbm_str_split(ctx->arena, d->field_defs, '|', &raw_count);
         if (!entries || raw_count <= 0) {
             continue;
         }
@@ -4590,20 +4651,6 @@ static void cs_register_type_fields(CBMArena *arena, CBMTypeRegistry *reg, const
         if (!names || !types) {
             continue;
         }
-        CSLSPContext parser_ctx = {0};
-        parser_ctx.arena = arena;
-        parser_ctx.registry = reg;
-        parser_ctx.module_qn = d->def_module_qn;
-        parser_ctx.enclosing_class_qn = d->qualified_name;
-        if (d->namespace_name && d->namespace_name[0]) {
-            cs_namespace_push(&parser_ctx, d->namespace_name);
-        }
-        int using_count = 0;
-        char **usings = d->usings ? cbm_str_split(arena, d->usings, '|', &using_count) : NULL;
-        for (int u = 0; usings && u < using_count; u++) {
-            cs_lsp_add_using(&parser_ctx, CBM_CS_USING_NAMESPACE, "",
-                             cs_normalize_name(arena, usings[u]), false);
-        }
         int kept = 0;
         for (int j = 0; j < raw_count; j++) {
             const char *entry = entries[j];
@@ -4613,13 +4660,18 @@ static void cs_register_type_fields(CBMArena *arena, CBMTypeRegistry *reg, const
             }
             const char *fname = cbm_arena_strndup(arena, entry, (size_t)(colon - entry));
             const char *ftext = colon + 1;
-            const CBMType *own = cs_method_type_param(arena, slot->type_param_names, ftext);
-            const CBMType *ftype = own ? own : cs_parse_return_type_text(&parser_ctx, ftext);
+            const CBMType *ftype = cs_method_type_param(arena, slot->type_param_names, ftext);
+            if (!ftype) {
+                ftype = cs_parse_return_type_text(ctx, ftext);
+                ftype = ftype && ftype->kind == CBM_TYPE_NAMED
+                            ? cbm_type_named(arena, ftype->data.named.qualified_name)
+                            : cbm_type_unknown();
+            }
             if (!fname) {
                 continue;
             }
             names[kept] = fname;
-            types[kept] = ftype ? ftype : cbm_type_unknown();
+            types[kept] = ftype;
             kept++;
         }
         if (kept > 0) {
@@ -4629,6 +4681,7 @@ static void cs_register_type_fields(CBMArena *arena, CBMTypeRegistry *reg, const
             slot->field_types = types;
         }
     }
+    cbm_arena_destroy(&scope.scratch);
 }
 
 /* Whether a second type without a namespace has the simple name of `t`. */
@@ -4679,10 +4732,8 @@ static const char *cs_resolve_base(CSLSPContext *ctx, const char *type_qn, const
  * names no project type stays as written. Runs on a finalized registry. */
 static void cs_resolve_registered_bases(CBMArena *arena, CBMTypeRegistry *reg, int first,
                                         const CBMLSPDef *defs, int def_count) {
-    CBMArena scratch;
-    cbm_arena_init_lazy(&scratch, CS_SCRATCH_ARENA_BLOCK);
-    CSLSPContext ctx = {0};
-    const char *usings = NULL;
+    cs_file_scope_t scope = {0};
+    cbm_arena_init_lazy(&scope.scratch, CS_SCRATCH_ARENA_BLOCK);
     for (int i = 0, t = first; i < def_count && t < reg->type_count; i++) {
         const CBMLSPDef *d = &defs[i];
         if (reg->types[t].qualified_name != d->qualified_name)
@@ -4690,36 +4741,24 @@ static void cs_resolve_registered_bases(CBMArena *arena, CBMTypeRegistry *reg, i
         CBMRegisteredType *slot = &reg->types[t++];
         if (!slot->embedded_types || !d->def_module_qn)
             continue;
-        if (ctx.module_qn != d->def_module_qn || usings != d->usings) {
-            cbm_arena_destroy(&scratch);
-            cbm_arena_init_lazy(&scratch, CS_SCRATCH_ARENA_BLOCK);
-            ctx = (CSLSPContext){.arena = &scratch, .registry = reg, .module_qn = d->def_module_qn};
-            usings = d->usings;
-            int n = 0;
-            char **targets = usings ? cbm_str_split(&scratch, usings, '|', &n) : NULL;
-            for (int u = 0; targets && u < n; u++) {
-                cs_lsp_add_using(&ctx, CBM_CS_USING_NAMESPACE, "",
-                                 cs_normalize_name(&scratch, targets[u]), false);
-            }
-        }
         /* A nested type is in the namespace of the outermost type around it. */
         size_t mlen = strlen(d->def_module_qn);
         const char *ns = slot->namespace_qn;
         if (!ns && strlen(d->qualified_name) > mlen) {
             size_t top = mlen + 1 + strcspn(d->qualified_name + mlen + 1, ".");
+            CSLSPContext *any = cs_file_scope(&scope, reg, d, NULL);
             const CBMRegisteredType *outer =
-                cs_lookup_type_qn(&ctx, cbm_arena_strndup(&scratch, d->qualified_name, top));
+                cs_lookup_type_qn(any, cbm_arena_strndup(any->arena, d->qualified_name, top));
             ns = outer ? outer->namespace_qn : NULL;
         }
-        ctx.namespace_count = 0;
-        cs_namespace_push(&ctx, ns);
+        CSLSPContext *ctx = cs_file_scope(&scope, reg, d, ns);
         for (int b = 0; slot->embedded_types[b]; b++) {
-            const char *qn = cs_resolve_base(&ctx, d->qualified_name, ns, slot->embedded_types[b]);
+            const char *qn = cs_resolve_base(ctx, d->qualified_name, ns, slot->embedded_types[b]);
             if (qn && strcmp(qn, d->qualified_name) != 0)
                 slot->embedded_types[b] = cbm_arena_strdup(arena, qn);
         }
     }
-    cbm_arena_destroy(&scratch);
+    cbm_arena_destroy(&scope.scratch);
 }
 
 CBMTypeRegistry *cbm_cs_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, int def_count) {
