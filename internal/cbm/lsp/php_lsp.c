@@ -997,8 +997,11 @@ const CBMType *php_parse_type_node(PHPLSPContext *ctx, TSNode node) {
     }
     if (strcmp(kind, "union_type") == 0 || strcmp(kind, "intersection_type") == 0 ||
         strcmp(kind, "disjunctive_normal_form_type") == 0) {
-        /* Pick the first concrete (non-null) named member as a heuristic;
-         * full DNF dispatch is Phase 2.5 at best. */
+        /* Pick the first concrete (non-null) member the project defines, so a
+         * vendor type in front (`LazyProxy|Mailer`) does not hide the indexed
+         * one (#3716). With no such member, keep the first concrete one.
+         * Full DNF dispatch is Phase 2.5 at best. */
+        const CBMType *first = NULL;
         uint32_t nc = ts_node_child_count(node);
         for (uint32_t i = 0; i < nc; i++) {
             TSNode c = ts_node_child(node, i);
@@ -1009,10 +1012,16 @@ const CBMType *php_parse_type_node(PHPLSPContext *ctx, TSNode node) {
                 if (t->kind == CBM_TYPE_BUILTIN && strcmp(t->data.builtin.name, "null") == 0) {
                     continue;
                 }
-                return t;
+                if (t->kind == CBM_TYPE_NAMED &&
+                    lookup_type_with_project(ctx, t->data.named.qualified_name)) {
+                    return t;
+                }
+                if (!first) {
+                    first = t;
+                }
             }
         }
-        return cbm_type_unknown();
+        return first ? first : cbm_type_unknown();
     }
     /* Fallback: try to read raw text and treat as a name. */
     char *t = php_node_text(ctx, node);
