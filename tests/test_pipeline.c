@@ -28242,6 +28242,56 @@ TEST(pipeline_python_websocket_decorators_register_routes) {
     PASS();
 }
 
+/* #678, #523: a router's own prefix is part of the Route a client's request must
+ * meet (`/user/login`, not `/login`). The decorator is read twice, as the
+ * handler's route and as a registering call; both name one Route and the bare
+ * path is gone. 60 more files take the parallel path. */
+static int apirouter_prefix_case(int pad) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_router_prefix_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "auth.py",
+                    "from fastapi import APIRouter\n\n"
+                    "router = APIRouter(prefix=\"/user\")\n\n\n"
+                    "@router.post(\"/login\")\n"
+                    "def user_login():\n"
+                    "    return 1\n");
+    for (int i = 0; i < pad; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "pad%d.py", i);
+        write_temp_file(tmp, name, "VALUE = 1\n");
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/prefix.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_nodes_named(s, project, "/user/login"), 1);
+    ASSERT_EQ(count_nodes_named(s, project, "/login"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_python_apirouter_prefix_sequential_issue678) {
+    ASSERT_EQ(apirouter_prefix_case(0), 0);
+    PASS();
+}
+
+TEST(pipeline_python_apirouter_prefix_parallel_issue678) {
+    ASSERT_EQ(apirouter_prefix_case(60), 0);
+    PASS();
+}
+
 /* Python bare-call local-binding suppression, sequential path. The bare-call
  * counterpart of the receiver guard above: `run` is a PARAMETER, so `run()`
  * cannot be the module-level `run` and must not bind SatoriLive.run.
@@ -61624,6 +61674,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_capitalized_axios_import_is_http_client);
     RUN_TEST(pipeline_capitalized_axios_import_is_http_client_sequential);
     RUN_TEST(pipeline_python_websocket_decorators_register_routes);
+    RUN_TEST(pipeline_python_apirouter_prefix_sequential_issue678);
+    RUN_TEST(pipeline_python_apirouter_prefix_parallel_issue678);
     RUN_TEST(pipeline_python_receiver_parallel_suppresses_weak_method_edges);
     RUN_TEST(pipeline_python_bare_local_binding_suppresses_weak_edge);
     RUN_TEST(pipeline_python_bare_local_binding_parallel_suppresses_weak_edge);

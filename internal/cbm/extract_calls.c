@@ -4029,10 +4029,14 @@ static void go_mux_route(CBMExtractCtx *ctx, TSNode node, TSNode args, CBMCall *
 /* Routes registered inside router groups must carry the composed path — the
  * resolve passes only see the flat CBMCall, so the enclosing group chain can
  * only be read here where the AST still exists. Laravel `prefix()->group()`
- * closures (#952) and Go `x.Group("/p")` receivers (#686). Returns the route
- * path to store (unchanged when no group prefix applies). */
+ * closures (#952), Go `x.Group("/p")` receivers (#686) and FastAPI
+ * `APIRouter(prefix="/p")` receivers (#678). Returns the route path to store
+ * (unchanged when no group prefix applies). */
 static const char *route_path_with_group_prefix(CBMExtractCtx *ctx, TSNode node,
                                                 const char *callee_name, const char *path) {
+    if (ctx->language == CBM_LANG_PYTHON) {
+        return cbm_py_router_route_path(ctx->arena, node, ctx->source, path);
+    }
     if (!path || path[0] != '/' || !callee_name ||
         cbm_service_pattern_route_method(callee_name) == NULL) {
         return path;
@@ -7272,7 +7276,8 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
                         call.first_string_arg = laravel_uri;
                     }
                 }
-                /* Laravel prefix()->group() (#952) and Go x.Group("/p") (#686). */
+                /* Laravel prefix()->group() (#952), Go x.Group("/p") (#686) and
+                 * FastAPI APIRouter(prefix="/p") (#678). */
                 call.first_string_arg = route_path_with_group_prefix(ctx, node, call.callee_name,
                                                                      call.first_string_arg);
                 /* A slashless registration's string action would only be
