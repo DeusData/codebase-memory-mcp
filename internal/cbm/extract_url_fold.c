@@ -671,21 +671,33 @@ static const char *url_constant_member(const CBMStringConstantMap *map, int i, c
     return *member == '.' ? member + SKIP_ONE : member;
 }
 
+/* Append `text` at `at` and return the end; the caller has made room for it. */
+static char *append_text(char *at, const char *text) {
+    size_t len = strlen(text);
+    memcpy(at, text, len);
+    return at + len;
+}
+
 static const char *url_constants_of(CBMExtractCtx *ctx, const char *name) {
     const CBMStringConstantMap *map = &ctx->string_constants;
     const char *value = NULL;
     size_t size = 0;
     for (int i = 0; i < map->count; i++) {
         const char *member = url_constant_member(map, i, name, &value);
-        size += member ? strlen(member) + strlen(value) + PAIR_LEN : 0; /* '=' and ' ' */
+        /* '=' and the space or the end behind it */
+        size += member ? strlen(member) + strlen(value) + PAIR_LEN : 0;
     }
     char *list = size ? cbm_arena_alloc(ctx->arena, size) : NULL;
-    size_t at = 0;
+    char *at = list;
     for (int i = 0; list && i < map->count; i++) {
         const char *member = url_constant_member(map, i, name, &value);
         if (member) {
-            at += (size_t)snprintf(list + at, size - at, "%s%s=%s", at ? " " : "", member, value);
+            at = at == list ? at : append_text(at, " ");
+            at = append_text(append_text(append_text(at, member), "="), value);
         }
+    }
+    if (list) {
+        *at = '\0';
     }
     return list;
 }
@@ -707,8 +719,8 @@ void cbm_url_fold_export_constants(CBMExtractCtx *ctx) {
     }
 }
 
-bool cbm_url_fold_resolve_refs(const char *url, cbm_url_constant_fn constant, void *ud, char *out,
-                               size_t out_sz) {
+bool cbm_url_fold_resolve_refs(const char *url, cbm_url_constant_fn constant, const void *ud,
+                               char *out, size_t out_sz) {
     fold_buf_t b = {.len = 0, .url = true};
     b.text[0] = '\0';
     bool known = false;

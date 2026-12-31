@@ -555,7 +555,7 @@ typedef struct {
 /* cbm_url_constant_fn: `name` is what the importing file writes. A named import
  * is the constant, a namespace import the module that holds it; what a default
  * import brings is not recorded. */
-static bool pc_imported_constant(void *ud, const char *name, char *out, size_t out_sz) {
+static bool pc_imported_constant(const void *ud, const char *name, char *out, size_t out_sz) {
     const pc_url_imports_t *in = ud;
     char local[CBM_SZ_256];
     size_t len = strcspn(name, ".");

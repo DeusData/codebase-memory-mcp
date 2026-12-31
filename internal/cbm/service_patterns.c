@@ -937,8 +937,8 @@ static bool opens_with_any(const char *text, const char *const *words) {
  * this.logger, app_log, not blog or catalog. */
 static bool receiver_is_any(const char *recv, size_t len, const char *const *words) {
     for (int i = 0; words[i]; i++) {
-        size_t n = strlen(words[i]);
         if (span_ends_with_ci(recv, len, words[i])) {
+            size_t n = strlen(words[i]);
             char before = len > n ? recv[len - n - 1] : '.';
             if (!((before >= 'a' && before <= 'z') || (before >= 'A' && before <= 'Z'))) {
                 return true;
