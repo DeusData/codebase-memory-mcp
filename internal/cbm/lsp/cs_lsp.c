@@ -898,13 +898,13 @@ static const CBMRegisteredFunc *cs_declared_method(CSLSPContext *ctx, const char
 static void cs_param_shape(CBMRegisteredFunc *rf, const char *marks, int count) {
     /* The extraction stores no more: how many there are is not known. */
     enum { STORED_PARAMS = 31 };
-    if (count >= STORED_PARAMS) {
+    if (count >= STORED_PARAMS || (marks && (marks[0] == '?' || (int)strlen(marks) != count))) {
         rf->min_params = -1;
         return;
     }
     rf->min_params = 0;
     for (int i = 0; i < count; i++) {
-        char mark = marks && (int)strlen(marks) == count ? marks[i] : 'p';
+        char mark = marks ? marks[i] : 'p';
         rf->min_params += mark == 'p';
         rf->flags |= mark == 'v' ? CBM_FUNC_FLAG_VARARG : 0;
     }

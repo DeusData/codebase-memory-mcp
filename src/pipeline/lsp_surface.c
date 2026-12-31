@@ -1424,7 +1424,7 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         add_str_or_null(doc, o, "fd", d->field_defs);
         add_str_or_null(doc, o, "mn", d->method_names_str);
         add_str_array_or_null(doc, o, "spt", d->signature_param_types, d->signature_param_count);
-        /* Kotlin's parameter marks, only where a definition has one: every
+        /* Kotlin's and C#'s parameter marks, only where a definition has one: every
          * other row stays as before. */
         if (d->signature_param_marks) {
             yyjson_mut_obj_add_str(doc, o, "spm", d->signature_param_marks);

@@ -7174,13 +7174,14 @@ static const char **extract_kotlin_signature_params(CBMArena *a, TSNode params, 
 
 /* C#'s mark of one child of a parameter list (CBMDefinition.signature_param_marks):
  * 'v' for the type of a `params` parameter, which stands in the list itself,
- * '\0' for the name behind it, 'd' for a parameter with a default. */
+ * 'd' for a parameter with a default, '\0' for what is no parameter: the name
+ * behind that type, an attribute in front of it, a `#pragma`. */
 static char csharp_param_mark(TSNode params, uint32_t at) {
-    const char *field = ts_node_field_name_for_child(params, at);
-    if (field) {
-        return strcmp(field, "type") == 0 ? 'v' : '\0';
-    }
     TSNode param = ts_node_child(params, at);
+    if (strcmp(ts_node_type(param), "parameter") != 0) {
+        const char *field = ts_node_field_name_for_child(params, at);
+        return field && strcmp(field, "type") == 0 ? 'v' : '\0';
+    }
     uint32_t n = ts_node_child_count(param);
     for (uint32_t i = 0; i < n; i++) {
         if (strcmp(ts_node_type(ts_node_child(param, i)), "=") == 0) {
@@ -7233,6 +7234,15 @@ static const char **extract_signature_param_types(CBMArena *a, TSNode params, co
         }
     }
 
+    /* An `#if` in the list, too, is an error to the parser: how many parameters
+     * the list has is not known. */
+    if (lang == CBM_LANG_CSHARP && ts_node_has_error(params)) {
+        if (*out_count == 0) {
+            types[(*out_count)++] = signature_unknown_type;
+        }
+        marks[0] = '?';
+        any_mark = true;
+    }
     if (*out_count == 0) {
         return NULL;
     }

@@ -44763,6 +44763,59 @@ TEST(pipeline_csharp_alias_of_the_declaring_file_counts) {
     PASS();
 }
 
+static const char *const cs_counted_files[] = {"Low.cs", "Top.cs", "Use.cs"};
+static const char *const cs_counted_contents[] = {
+    ("namespace N;\n"
+     "\n"
+     "public class Low : Top\n"
+     "{\n"
+     "    public void Log(string f, [Some] params object[] args) { }\n"
+     "    public void Go(\n"
+     "#pragma warning disable 1573\n"
+     "        int a) { }\n"
+     "    public void If(int a\n"
+     "#if NET\n"
+     "        , int b\n"
+     "#endif\n"
+     "        ) { }\n"
+     "    public void Two(int a, [Some] int b) { }\n"
+     "}\n"),
+    ("namespace N;\n"
+     "\n"
+     "public class Top\n"
+     "{\n"
+     "    public void Log(string f) { }\n"
+     "    public void Go(int a) { }\n"
+     "    public void If(int a, int b, int c) { }\n"
+     "    public void If(int a) { }\n"
+     "    public void Two(int a) { }\n"
+     "}\n"),
+    ("using N;\n"
+     "\n"
+     "namespace N.U;\n"
+     "\n"
+     "public class Use\n"
+     "{\n"
+     "    public void Attribute(Low l) { l.Log(\"\"); }\n"
+     "    public void Pragma(Low l) { l.Go(1); }\n"
+     "    public void Cut(Low l) { l.If(1); }\n"
+     "    public void Two(Low l) { l.Two(1, 2); }\n"
+     "    public void One(Low l) { l.Two(1); }\n"
+     "}\n")};
+static const cs_wanted_call_t cs_counted_calls[] = {
+    {"Use.Use.Attribute", "Low.Low.Log", true}, {"Use.Use.Attribute", "Top.Top.Log", false},
+    {"Use.Use.Pragma", "Low.Low.Go", true},     {"Use.Use.Cut", "Low.Low.If", true},
+    {"Use.Use.Cut", "Top.Top.If", false},       {"Use.Use.Two", "Low.Low.Two", true},
+    {"Use.Use.One", "Top.Top.Two", true}};
+
+/* An attribute or a `#pragma` in the list is no parameter, and with an `#if` in
+ * it their number is not known: the class's own method stays the target. */
+TEST(pipeline_csharp_only_parameters_are_counted) {
+    ASSERT_TRUE(cs_calls_on_routes(cs_counted_files, cs_counted_contents, 3, cs_counted_calls,
+                                   (int)(sizeof(cs_counted_calls) / sizeof(cs_counted_calls[0]))));
+    PASS();
+}
+
 /* C# local functions do not have graph nodes yet. Their calls must stay
  * attributed to the enclosing method, whose definition span contains the call
  * site, instead of falling back to the file node (#2964). */
@@ -62137,6 +62190,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_calls_inside_nested_type_issue2876);
     RUN_TEST(pipeline_csharp_member_of_cross_file_base_issue2876);
     RUN_TEST(pipeline_csharp_member_type_is_read_with_its_files_usings);
+    RUN_TEST(pipeline_csharp_only_parameters_are_counted);
     RUN_TEST(pipeline_csharp_alias_of_the_declaring_file_counts);
     RUN_TEST(pipeline_csharp_using_inside_a_namespace_counts);
     RUN_TEST(pipeline_csharp_surface_holds_usings_once);
