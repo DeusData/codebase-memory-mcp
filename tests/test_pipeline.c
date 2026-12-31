@@ -40457,6 +40457,84 @@ TEST(incremental_repair_restores_no_edge_between_repaired_chunks) {
     PASS();
 }
 
+static char g_delta_purge_log[8192];
+static atomic_flag g_delta_purge_spin = ATOMIC_FLAG_INIT;
+
+/* Keeps the lines of the closure repair's purge; worker threads log too. */
+static void delta_purge_log_sink(const char *line) {
+    if (!line || (!strstr(line, "msg=delta.purge") && !strstr(line, "msg=delta.snapshot_purge"))) {
+        return;
+    }
+    while (atomic_flag_test_and_set_explicit(&g_delta_purge_spin, memory_order_acquire)) {}
+    size_t used = strlen(g_delta_purge_log);
+    (void)snprintf(g_delta_purge_log + used, sizeof(g_delta_purge_log) - used, "%s\n", line);
+    atomic_flag_clear_explicit(&g_delta_purge_spin, memory_order_release);
+}
+
+static void delta_purge_write(const char *repo, const char *stem, int count, const char *tail) {
+    for (int i = 0; i < count; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "%s_%02d.py", stem, i);
+        snprintf(body, sizeof(body), "def %s_%02d():\n    return %d%s\n", stem, i, i, tail);
+        write_temp_file(repo, name, body);
+    }
+}
+
+/* #1300: the closure repair logged its purge only when it was over, so a stall
+ * in it left no trace. It announces its counts and reports progress per chunk
+ * of paths, at most 20 lines plus the last however many chunks there are. */
+TEST(pipeline_closure_repair_reports_purge_progress_issue1300) {
+    enum { EDITED = 25, FILLER = 65, MAX_LINES = 21 };
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_delta_purge_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char repo[512];
+    char db[512];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(db, sizeof(db), "%s/inc.db", tmp);
+    delta_purge_write(repo, "edited", EDITED, "");
+    delta_purge_write(repo, "filler", FILLER, "");
+    int base_rc = dsi_index(repo, db);
+    delta_purge_write(repo, "edited", EDITED, " + 1");
+
+    CBMLogLevel saved_level = cbm_log_get_level();
+    CBMLogFormat saved_format = cbm_log_get_format();
+    cbm_log_set_level(CBM_LOG_INFO);
+    cbm_log_set_format(CBM_LOG_FORMAT_TEXT);
+    g_delta_purge_log[0] = '\0';
+    cbm_pipeline_incremental_test_reset_faults();
+    cbm_delta_test_set_in_chunk(1); /* one path per chunk: 25 chunks */
+    cbm_log_set_sink_ex(delta_purge_log_sink, CBM_LOG_SINK_TEE);
+    int repair_rc = dsi_index(repo, db);
+    cbm_log_set_sink(NULL);
+    cbm_delta_test_set_in_chunk(0);
+    cbm_log_set_level(saved_level);
+    cbm_log_set_format(saved_format);
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+    th_rmtree(tmp);
+
+    ASSERT_EQ(base_rc, 0);
+    ASSERT_EQ(repair_rc, 0);
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    const char *start = strstr(g_delta_purge_log, "msg=delta.purge.start files=25 deleted=0");
+    const char *first = strstr(g_delta_purge_log, "msg=delta.purge.progress");
+    const char *last = strstr(g_delta_purge_log, "files_done=25 files_total=25");
+    const char *end = strstr(g_delta_purge_log, "msg=delta.snapshot_purge");
+    ASSERT_NOT_NULL(start);
+    ASSERT_NOT_NULL(first);
+    ASSERT_NOT_NULL(last);
+    ASSERT_NOT_NULL(end);
+    ASSERT_TRUE(start < first && first < last && last < end);
+    int lines = 0;
+    for (const char *p = first; p; p = strstr(p + 1, "msg=delta.purge.progress")) {
+        lines++;
+    }
+    ASSERT_GT(lines, 1);
+    ASSERT_LTE(lines, MAX_LINES);
+    PASS();
+}
+
 /* The partner: the imported base is a library the index does not hold
  * (`from libext import Transform`), above the module's own later Transform.
  * The import map has no answer, so the base must stay unknown -- never the
@@ -61482,6 +61560,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_python_annotated_fields_base_work_is_linear);
     RUN_TEST(pipeline_python_old_codec_surface_not_reused);
     RUN_TEST(incremental_repair_restores_no_edge_between_repaired_chunks);
+    RUN_TEST(pipeline_closure_repair_reports_purge_progress_issue1300);
     RUN_TEST(pipeline_python_base_import_not_in_index);
     RUN_TEST(pipeline_python_base_import_not_in_index_parallel);
     RUN_TEST(pipeline_python_base_rebound_in_try_is_a_stated_limit);
