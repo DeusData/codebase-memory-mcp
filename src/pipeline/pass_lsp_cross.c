@@ -2088,8 +2088,8 @@ static const char *pxc_go_mask_field_types(CBMArena *arena, const char *field_de
 }
 
 /* Python: a class's field_defs with each name its body binds (other than its
- * nested definitions) added as `name:` -- an attribute of unknown type the
- * registrar skips (py_split_field_defs keeps typed fields only). The names
+ * nested definitions) added as `name:` -- an attribute of unknown type, which
+ * the registrar keeps as such (py_split_field_defs). The names
  * decide this file's identities (type_scope.h), so they must be part of its
  * stored row, which the incremental planner compares. */
 static const char *pxc_py_add_class_bindings(CBMArena *arena, const char *field_defs,
