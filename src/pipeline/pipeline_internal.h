@@ -2945,8 +2945,18 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      Interface node (extract_defs.c, #1557), and a method records its
  *      parameter names (#514). An index built before lacks these for its
  *      unchanged files, so it rebuilds once on upgrade.
+ *  96: Python calls: super() reaches a base class of another file and is no guess
+ *      (#3609), a guess by name does not lead into tests or to another class
+ *      than the one named (#3592), every elif and else clause is walked with
+ *      types (#3591), as is the body of a lambda (#3612), and more values have a
+ *      type: a parameter written through its module (`models.User`) or with
+ *      dishka's FromDishka (#3593), an imported variable of a module (#3608), a
+ *      result declared as `X | None` (#3610) and an attribute typed by the type
+ *      argument of a library class (#3611) (py_lsp.c, extract_defs.c,
+ *      registry.c, pass_lsp_cross.c). An index built before holds the old calls
+ *      for its unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 95 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 96 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

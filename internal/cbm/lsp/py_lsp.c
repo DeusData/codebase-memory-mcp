@@ -269,13 +269,17 @@ static void py_process_class_in(PyLSPContext *ctx, TSNode class_node, const char
 typedef enum { PY_LOCAL_DEFS_BIND, PY_LOCAL_DEFS_PROCESS } PyLocalDefsMode;
 static void py_visit_local_defs(PyLSPContext *ctx, TSNode block, PyLocalDefsMode mode, int depth);
 
-/* A name looked up in a module namespace: the module's own function or
- * class, or the definition the module re-exports under that name. At most
- * one of func/type is set. */
+/* A name looked up in a module namespace: the module's own function, class or
+ * variable, or what the module re-exports under that name. At most one of
+ * func/type/value is set; value is the type of the variable. */
 typedef struct {
     const CBMRegisteredFunc *func;
     const CBMRegisteredType *type;
+    const CBMType *value;
 } PyModuleMember;
+static const CBMType *py_module_value(PyLSPContext *ctx, const char *module_qn, const char *name);
+static const CBMType *py_value_type(PyLSPContext *ctx, const CBMRegisteredFunc *value);
+static const CBMType *py_func_return_type(PyLSPContext *ctx, const char *func_qn);
 static PyModuleMember py_module_member(PyLSPContext *ctx, const char *module_qn, const char *name);
 
 /* ── Scope mutation wrappers ─────────────────────────────────────────────
@@ -546,6 +550,19 @@ static bool py_qn_has_boundary_suffix(const char *qualified_name, const char *su
     size_t start = qn_len - suffix_len;
     return (start == 0 || qualified_name[start - 1] == '.') &&
            strcmp(qualified_name + start, suffix) == 0;
+}
+
+/* Where `name` stands in a dotted QN, the last time: the length up to its end;
+ * 0 when it does not. */
+static size_t py_qn_segment_end(const char *qualified_name, const char *name) {
+    size_t len = name ? strlen(name) : 0;
+    size_t end = 0;
+    for (const char *at = len ? strstr(qualified_name, name) : NULL; at;
+         at = strstr(at + 1, name)) {
+        if ((at == qualified_name || at[-1] == '.') && (at[len] == '.' || at[len] == '\0'))
+            end = (size_t)(at - qualified_name) + len;
+    }
+    return end;
 }
 
 static char *py_import_node_text_dup(PyLSPContext *ctx, TSNode node) {
@@ -876,6 +893,47 @@ static PyDirectImportKind py_import_kind_from_ast(PyLSPContext *ctx, bool have_r
     return py_import_match_result(&match, qn_io);
 }
 
+/* The first row of `local` whose QN holds it, when all of them hold it in one
+ * place: `import a.b` and `import a.c` bind the package a, whichever of them the
+ * graph kept. -1: none, or they disagree. Asked once per name. */
+static int py_import_root_row(PyLSPContext *ctx, const char *local) {
+    enum { DISAGREE = -1 };
+    int first = py_import_row_first(ctx, local);
+    if (first < 0)
+        return -1;
+    if (ctx->import_root_count != ctx->import_count) {
+        ctx->import_root_count = 0;
+        size_t size = (size_t)ctx->import_count * sizeof(*ctx->import_roots);
+        ctx->import_roots = (int *)cbm_arena_alloc(ctx->arena, size);
+        if (!ctx->import_roots)
+            return -1;
+        memset(ctx->import_roots, 0, size);
+        ctx->import_root_count = ctx->import_count;
+    }
+    int *answer = &ctx->import_roots[first]; /* 0: not asked, row + 1, DISAGREE */
+    if (*answer == 0) {
+        *answer = DISAGREE;
+        size_t root_len = 0;
+        int found = -1;
+        for (int i = first; i >= 0; i = py_import_row_next(ctx, local, i)) {
+            CBM_LSP_WORK(1);
+            const char *qn = ctx->import_source_qns[i];
+            size_t len = py_qn_segment_end(qn, local);
+            if (len == 0)
+                continue;
+            if (found < 0) {
+                found = i;
+                root_len = len;
+            } else if (len != root_len || memcmp(qn, ctx->import_source_qns[found], len) != 0) {
+                return -1;
+            }
+        }
+        if (found >= 0)
+            *answer = found + 1;
+    }
+    return *answer == DISAGREE ? -1 : *answer - 1;
+}
+
 static bool py_import_index_is_from_binding(const PyLSPContext *ctx, int index) {
     if (!ctx || index < 0 || index >= ctx->import_count)
         return false;
@@ -955,6 +1013,8 @@ static void py_classify_imports_for_root(PyLSPContext *ctx, TSNode root) {
     }
 }
 
+static bool py_names_submodule(PyLSPContext *ctx, const char *qn);
+
 /* `from X import Y` names X.Y, which need not be a definition:
  *  - X re-exports Y (`from .fields import *` in X/__init__.py): bind the
  *    definition Y resolves to, and record that canonical QN for the import
@@ -975,19 +1035,26 @@ static const CBMType *py_canonical_named_import(PyLSPContext *ctx, int index, co
         char *module = cbm_arena_strndup(ctx->arena, qn, (size_t)(dot - qn));
         if (module)
             module[cbm_fqn_symbol_scope_len(module)] = '\0';
+        const CBMType *value = module ? py_module_value(ctx, module, dot + 1) : NULL;
+        if (value)
+            return value;
         const char *target = module ? cbm_registry_lookup_export(reg, module, dot + 1) : NULL;
+        const CBMRegisteredFunc *f = target ? cbm_registry_lookup_func(reg, target) : NULL;
+        if (f && (f->flags & CBM_FUNC_FLAG_VALUE)) {
+            value = py_value_type(ctx, f);
+            return value ? value : named;
+        }
         if (target) {
             *qn_io = target;
             ctx->import_module_qns[index] = target;
             return cbm_type_named(ctx->arena, target);
         }
     }
-    if (cbm_registry_is_module(reg, qn))
+    /* a package with an empty __init__.py is known by what lies below it */
+    if (cbm_registry_is_module(reg, qn) || py_names_submodule(ctx, qn))
         return cbm_type_module(ctx->arena, qn);
     return named;
 }
-
-static bool py_names_submodule(PyLSPContext *ctx, const char *qn);
 
 /* The module an unaliased `import a.b` binds its root `a` to. The import's own
  * QN tells where the project holds it (`P.src.a.b` -> `P.src.a`). A root the
@@ -996,13 +1063,8 @@ static bool py_names_submodule(PyLSPContext *ctx, const char *qn);
 static const char *py_unaliased_root(PyLSPContext *ctx, const char *local, const char *qn) {
     if (!ctx->registry || py_names_submodule(ctx, local))
         return local;
-    size_t len = strlen(local);
-    const char *end = NULL;
-    for (const char *at = strstr(qn, local); at; at = strstr(at + 1, local)) {
-        if ((at == qn || at[-1] == '.') && (at[len] == '.' || at[len] == '\0'))
-            end = at + len;
-    }
-    const char *root = end ? cbm_arena_strndup(ctx->arena, qn, (size_t)(end - qn)) : NULL;
+    size_t end = py_qn_segment_end(qn, local);
+    const char *root = end ? cbm_arena_strndup(ctx->arena, qn, end) : NULL;
     bool held =
         root && (cbm_registry_is_module(ctx->registry, root) || py_names_submodule(ctx, root));
     return held ? root : local;
@@ -1428,6 +1490,14 @@ static bool py_ends_with(const char *text, size_t len, const char *suffix) {
     return len >= suffix_len && memcmp(text + len - suffix_len, suffix, suffix_len) == 0;
 }
 
+/* What a name of an annotation is bound to: an import for types only counts. */
+static const CBMType *py_annotation_binding(PyLSPContext *ctx, const char *name) {
+    const CBMType *bound = name ? cbm_scope_lookup(ctx->current_scope, name) : NULL;
+    return name && cbm_type_is_unknown(bound) && ctx->annotation_scope
+               ? cbm_scope_lookup(ctx->annotation_scope, name)
+               : bound;
+}
+
 /* The QN of a gRPC client class, <module>_pb2_grpc.<Service>Stub, or NULL for
  * any other type. protoc's Python plugin writes both names, so they identify
  * the class even when the generated file is not in the project. An annotation
@@ -1442,9 +1512,7 @@ static const char *py_grpc_stub_class(PyLSPContext *ctx, const char *qn) {
     if (memchr(qn, '.', module_len))
         return NULL;
     const char *local = cbm_arena_strndup(ctx->arena, qn, module_len);
-    const CBMType *bound = local ? cbm_scope_lookup(ctx->current_scope, local) : NULL;
-    if (local && cbm_type_is_unknown(bound) && ctx->annotation_scope)
-        bound = cbm_scope_lookup(ctx->annotation_scope, local);
+    const CBMType *bound = py_annotation_binding(ctx, local);
     const char *module = !bound                           ? NULL
                          : bound->kind == CBM_TYPE_NAMED  ? bound->data.named.qualified_name
                          : bound->kind == CBM_TYPE_MODULE ? bound->data.module.module_qn
@@ -1452,6 +1520,330 @@ static const char *py_grpc_stub_class(PyLSPContext *ctx, const char *qn) {
     return module && py_ends_with(module, strlen(module), "_pb2_grpc")
                ? cbm_arena_sprintf(ctx->arena, "%s%s", module, dot)
                : NULL;
+}
+
+/* Whether `name`, the class of an annotation `name[...]`, is imported from
+ * outside the project: from no module of it. A walk that does not know the
+ * project's modules cannot tell. */
+static bool py_names_library_class(PyLSPContext *ctx, const char *name) {
+    if (!cbm_registry_is_module(ctx->registry, ctx->module_qn))
+        return false;
+    const char *dot = strrchr(name, '.');
+    const char *local = dot ? cbm_arena_strndup(ctx->arena, name, (size_t)(dot - name)) : name;
+    const CBMType *bound = py_annotation_binding(ctx, local);
+    if (!bound)
+        return false;
+    const char *qn = NULL;
+    if (dot && bound->kind == CBM_TYPE_MODULE)
+        qn = cbm_arena_sprintf(ctx->arena, "%s%s", bound->data.module.module_qn, dot);
+    else if (!dot && bound->kind == CBM_TYPE_NAMED)
+        qn = bound->data.named.qualified_name;
+    const char *leaf = qn ? strrchr(qn, '.') : NULL;
+    const char *module = leaf ? cbm_arena_strndup(ctx->arena, qn, (size_t)(leaf - qn)) : NULL;
+    return module && !cbm_registry_lookup_type(ctx->registry, qn) &&
+           !cbm_registry_is_module(ctx->registry, module);
+}
+
+/* A class and its bases, each once, the nearest first. */
+typedef struct {
+    const char **qns;
+    int count, cap;
+} PyClassLine;
+
+/* One `<object>.<member>` of a function, or `<name> = <object>` (assigned). */
+typedef struct {
+    uint32_t start, len; /* the object's text */
+    int object;          /* the first row with that text */
+    bool assigned;
+    TSNode target;      /* assigned: the name */
+    const char *member; /* else: the member */
+} PyMemberUse;
+
+/* The member uses of one function, from one walk. */
+struct PyMemberUses {
+    PyMemberUse *items;
+    int count, cap;
+    CBMNameRows objects;   /* length and end of a text -> the rows with a new text */
+    CBMNameRows nodes;     /* object node -> its row */
+    CBMNameRows members;   /* object -> its rows with a new member */
+    CBMNameRows by_member; /* object, member -> that row */
+    CBMNameRows answers;   /* object, class -> 2 * number + whether it fits */
+    int answered;
+};
+
+/* Of one file: the member uses of each function asked about, and the bases of
+ * each class. */
+struct PyMemberTables {
+    struct PyMemberUses **uses;
+    int uses_count, uses_cap;
+    CBMNameRows by_function;
+    PyClassLine *lines;
+    int line_count, line_cap;
+    CBMNameRows by_class;
+};
+
+/* `items` with room for one more; the capacity doubles. NULL when memory ran out. */
+static void *py_with_room(CBMArena *arena, void *items, int count, int *cap, size_t size) {
+    if (count < *cap)
+        return items;
+    int grown_cap = *cap ? *cap * 2 : 16;
+    void *grown = cbm_arena_alloc(arena, (size_t)grown_cap * size);
+    if (!grown)
+        return NULL;
+    if (count)
+        memcpy(grown, items, (size_t)count * size);
+    *cap = grown_cap;
+    return grown;
+}
+
+static struct PyMemberTables *py_member_tables(PyLSPContext *ctx) {
+    if (!ctx->member_tables) {
+        ctx->member_tables =
+            (struct PyMemberTables *)cbm_arena_alloc(ctx->arena, sizeof(struct PyMemberTables));
+        if (ctx->member_tables)
+            memset(ctx->member_tables, 0, sizeof(struct PyMemberTables));
+    }
+    return ctx->member_tables;
+}
+
+/* The bases come level by level, each class once, so a base that many classes
+ * share costs one step. */
+static const PyClassLine *py_class_line(PyLSPContext *ctx, const char *type_qn) {
+    struct PyMemberTables *tables = py_member_tables(ctx);
+    if (!tables)
+        return NULL;
+    int row = cbm_name_rows_lookup(&tables->by_class, NULL, type_qn);
+    if (row >= 0)
+        return &tables->lines[row];
+    PyClassLine line = {0};
+    CBMNameRows seen = {0};
+    line.qns = (const char **)py_with_room(ctx->arena, NULL, 0, &line.cap, sizeof(char *));
+    if (!line.qns || !cbm_name_rows_add(ctx->arena, &seen, NULL, type_qn, 0))
+        return NULL;
+    line.qns[line.count++] = type_qn;
+    int level_end = 1;
+    for (int at = 0, depth = 0; at < line.count; at++) {
+        if (at == level_end) {
+            level_end = line.count;
+            depth++;
+        }
+        if (depth == CBM_LSP_MAX_LOOKUP_DEPTH)
+            break;
+        const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, line.qns[at]);
+        for (int i = 0; rt && rt->embedded_types && rt->embedded_types[i]; i++) {
+            CBM_LSP_WORK(1);
+            const char *base = rt->embedded_types[i];
+            if (cbm_name_rows_lookup(&seen, NULL, base) >= 0)
+                continue;
+            line.qns = (const char **)py_with_room(ctx->arena, line.qns, line.count, &line.cap,
+                                                   sizeof(char *));
+            if (!line.qns || !cbm_name_rows_add(ctx->arena, &seen, NULL, base, line.count))
+                return NULL;
+            line.qns[line.count++] = base;
+        }
+    }
+    PyClassLine *lines = (PyClassLine *)py_with_room(ctx->arena, tables->lines, tables->line_count,
+                                                     &tables->line_cap, sizeof(PyClassLine));
+    if (!lines)
+        return NULL;
+    tables->lines = lines;
+    if (!cbm_name_rows_add(ctx->arena, &tables->by_class, NULL, type_qn, tables->line_count))
+        return NULL;
+    lines[tables->line_count] = line;
+    return &lines[tables->line_count++];
+}
+
+/* Whether the class or a base of it declares the member, a field of any type
+ * included. */
+static bool py_declares_member(PyLSPContext *ctx, const char *type_qn, const char *member) {
+    if (!cbm_registry_lookup_type(ctx->registry, type_qn))
+        return false;
+    if (py_lookup_attribute(ctx, type_qn, member))
+        return true;
+    const PyClassLine *line = py_class_line(ctx, type_qn);
+    for (int at = 0; line && at < line->count; at++) {
+        CBM_LSP_WORK(1);
+        const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, line->qns[at]);
+        for (int i = 0; rt && rt->field_names && rt->field_names[i]; i++) {
+            if (strcmp(rt->field_names[i], member) == 0)
+                return true;
+        }
+    }
+    return false;
+}
+
+/* The scope an object has in the tables. */
+static const void *py_object_scope(int object) {
+    return (const void *)(((uintptr_t)object + 1) << 3);
+}
+
+/* The first row whose object has this text, or -1; *key is the text's end. */
+static int py_object_row(PyLSPContext *ctx, const struct PyMemberUses *uses, uint32_t start,
+                         uint32_t len, const char **key) {
+    enum { KEY_END = 24 };
+    uint32_t skip = len > KEY_END ? len - KEY_END : 0;
+    *key = cbm_arena_strndup(ctx->arena, ctx->source + start + skip, len - skip);
+    int row = *key ? cbm_name_rows_lookup(&uses->objects, (const void *)(uintptr_t)len, *key) : -1;
+    while (row >= 0 &&
+           memcmp(ctx->source + uses->items[row].start, ctx->source + start, len) != 0) {
+        CBM_LSP_WORK(1);
+        row = uses->objects.next[row];
+    }
+    return row;
+}
+
+static bool py_member_use_add(PyLSPContext *ctx, struct PyMemberUses *uses, TSNode object,
+                              TSNode target, bool assigned) {
+    CBM_LSP_WORK(1);
+    int row = uses->count;
+    uint32_t start = ts_node_start_byte(object);
+    uint32_t len = ts_node_end_byte(object) - start;
+    const char *key = NULL;
+    int first = py_object_row(ctx, uses, start, len, &key);
+    const char *member = assigned ? NULL : py_node_text(ctx, target);
+    PyMemberUse *items =
+        (PyMemberUse *)py_with_room(ctx->arena, uses->items, row, &uses->cap, sizeof(PyMemberUse));
+    if (!items || !key || (!assigned && !member))
+        return false;
+    uses->items = items;
+    items[row] = (PyMemberUse){.start = start,
+                               .len = len,
+                               .object = first < 0 ? row : first,
+                               .assigned = assigned,
+                               .target = target,
+                               .member = member};
+    if (!cbm_name_rows_add(ctx->arena, &uses->nodes, object.id, "", row) ||
+        (first < 0 &&
+         !cbm_name_rows_add(ctx->arena, &uses->objects, (const void *)(uintptr_t)len, key, row)))
+        return false;
+    /* An assignment is no member of the object: it is found by its node only. */
+    const void *scope = py_object_scope(items[row].object);
+    if (!assigned && cbm_name_rows_lookup(&uses->by_member, scope, member) < 0 &&
+        (!cbm_name_rows_add(ctx->arena, &uses->by_member, scope, member, row) ||
+         !cbm_name_rows_add(ctx->arena, &uses->members, scope, "", row)))
+        return false;
+    uses->count++;
+    return true;
+}
+
+/* The member uses of the function around `node`, or NULL outside of one. */
+static struct PyMemberUses *py_member_uses(PyLSPContext *ctx, TSNode node) {
+    TSNode func = ctx->func_node;
+    if (ts_node_is_null(func) || ts_node_start_byte(node) < ts_node_start_byte(func) ||
+        ts_node_end_byte(node) > ts_node_end_byte(func)) {
+        func = node; /* before the functions are walked: the fields of a class */
+        while (!ts_node_is_null(func) && strcmp(ts_node_type(func), "function_definition") != 0)
+            func = ts_node_parent(func);
+    }
+    struct PyMemberTables *tables = ts_node_is_null(func) ? NULL : py_member_tables(ctx);
+    if (!tables)
+        return NULL;
+    int known = cbm_name_rows_lookup(&tables->by_function, func.id, "");
+    if (known >= 0)
+        return tables->uses[known];
+    struct PyMemberUses *uses =
+        (struct PyMemberUses *)cbm_arena_alloc(ctx->arena, sizeof(struct PyMemberUses));
+    if (!uses)
+        return NULL;
+    memset(uses, 0, sizeof(*uses));
+    TSTreeCursor cursor = ts_tree_cursor_new(func);
+    bool filed = true;
+    bool down = true;
+    int depth = 0;
+    while (filed) {
+        if (down) {
+            TSNode at = ts_tree_cursor_current_node(&cursor);
+            const char *kind = ts_node_type(at);
+            if (strcmp(kind, "attribute") == 0) {
+                TSNode object = ts_node_child_by_field_name(at, "object", 6);
+                TSNode member = ts_node_child_by_field_name(at, "attribute", 9);
+                if (!ts_node_is_null(object) && !ts_node_is_null(member))
+                    filed = py_member_use_add(ctx, uses, object, member, false);
+            } else if (strcmp(kind, "assignment") == 0) {
+                TSNode left = ts_node_child_by_field_name(at, "left", 4);
+                TSNode right = ts_node_child_by_field_name(at, "right", 5);
+                if (!ts_node_is_null(left) && !ts_node_is_null(right) &&
+                    strcmp(ts_node_type(left), "identifier") == 0 &&
+                    strcmp(ts_node_type(right), "attribute") == 0)
+                    filed = py_member_use_add(ctx, uses, right, left, true);
+            }
+            if (filed && ts_tree_cursor_goto_first_child(&cursor)) {
+                depth++;
+                continue;
+            }
+        }
+        if (ts_tree_cursor_goto_next_sibling(&cursor)) {
+            down = true;
+            continue;
+        }
+        if (depth == 0 || !ts_tree_cursor_goto_parent(&cursor))
+            break;
+        depth--;
+        down = false;
+    }
+    ts_tree_cursor_delete(&cursor);
+    struct PyMemberUses **all = (struct PyMemberUses **)py_with_room(
+        ctx->arena, tables->uses, tables->uses_count, &tables->uses_cap, sizeof(uses));
+    if (!filed || !all)
+        return NULL;
+    tables->uses = all;
+    if (!cbm_name_rows_add(ctx->arena, &tables->by_function, func.id, "", tables->uses_count))
+        return NULL;
+    all[tables->uses_count++] = uses;
+    return uses;
+}
+
+/* Whether every `<object>.<member>` of the function names a member of the class. */
+static bool py_members_all_of(PyLSPContext *ctx, struct PyMemberUses *uses, int object,
+                              const char *class_qn) {
+    const void *scope = py_object_scope(object);
+    CBM_LSP_WORK(1);
+    int known = cbm_name_rows_lookup(&uses->answers, scope, class_qn);
+    if (known >= 0)
+        return known % 2 != 0;
+    bool all = true;
+    for (int row = cbm_name_rows_lookup(&uses->members, scope, ""); row >= 0 && all;
+         row = uses->members.next[row]) {
+        CBM_LSP_WORK(1);
+        all = py_declares_member(ctx, class_qn, uses->items[row].member);
+    }
+    if (cbm_name_rows_add(ctx->arena, &uses->answers, scope, class_qn, 2 * uses->answered + all))
+        uses->answered++;
+    return all;
+}
+
+/* The type of `x.deps` in `x.deps.member` or `deps = x.deps`, x: Library[Deps].
+ * The class of a library is not in the graph, so nothing declares `deps`; its
+ * one type argument is a class of the project, and the attribute is taken for a
+ * value of it only when that class has every member the function uses through
+ * it. */
+static const CBMType *py_type_argument_attribute(PyLSPContext *ctx, TSNode node,
+                                                 const CBMType *receiver) {
+    const CBMType **args = receiver->data.template_type.template_args;
+    if (receiver->data.template_type.arg_count != 1 || !args || !args[0] ||
+        args[0]->kind != CBM_TYPE_NAMED)
+        return NULL;
+    const char *class_qn = args[0]->data.named.qualified_name;
+    size_t project = ctx->module_qn ? strcspn(ctx->module_qn, ".") : 0;
+    if (!class_qn || project == 0 || strncmp(class_qn, ctx->module_qn, project) != 0 ||
+        class_qn[project] != '.' || !cbm_registry_lookup_type(ctx->registry, class_qn))
+        return NULL;
+    struct PyMemberUses *uses = py_member_uses(ctx, node);
+    int row = uses ? cbm_name_rows_lookup(&uses->nodes, node.id, "") : -1;
+    if (row < 0)
+        return NULL;
+    const PyMemberUse *use = &uses->items[row];
+    if (!py_members_all_of(ctx, uses, use->object, class_qn))
+        return NULL;
+    if (use->assigned) {
+        uint32_t start = ts_node_start_byte(use->target);
+        uint32_t len = ts_node_end_byte(use->target) - start;
+        const char *key = NULL;
+        int name = py_object_row(ctx, uses, start, len, &key);
+        if (!key || (name >= 0 && !py_members_all_of(ctx, uses, name, class_qn)))
+            return NULL;
+    }
+    return py_names_library_class(ctx, receiver->data.template_type.template_name) ? args[0] : NULL;
 }
 
 /* The class of a call `<module>.<name>(...)` when that is a gRPC client. */
@@ -1624,6 +2016,34 @@ static const CBMRegisteredFunc *py_lookup_attribute_depth(PyLSPContext *ctx, con
     return NULL;
 }
 
+/* The key of a module's variable in the registry. No name in a source file is
+ * spelled like it, so a lookup of a function never answers a variable. */
+static const char *py_value_qn(CBMArena *arena, const char *module_qn, const char *name) {
+    return cbm_arena_sprintf(arena, "%.*s.<value>.%s", (int)cbm_fqn_symbol_scope_len(module_qn),
+                             module_qn, name);
+}
+
+/* The type of a registered variable, or NULL: a class of the registry, what a
+ * function of it returns, or an annotation that is more than one name. */
+static const CBMType *py_value_type(PyLSPContext *ctx, const CBMRegisteredFunc *value) {
+    const CBMType *type = value->signature->data.func.return_types[0];
+    if (type->kind != CBM_TYPE_NAMED)
+        return type;
+    const char *qn = type->data.named.qualified_name;
+    if (cbm_registry_lookup_type(ctx->registry, qn))
+        return type;
+    if (!cbm_registry_lookup_func(ctx->registry, qn))
+        return NULL;
+    type = py_func_return_type(ctx, qn);
+    return cbm_type_is_unknown(type) ? NULL : type;
+}
+
+static const CBMType *py_module_value(PyLSPContext *ctx, const char *module_qn, const char *name) {
+    const char *qn = py_value_qn(ctx->arena, module_qn, name);
+    const CBMRegisteredFunc *f = qn ? cbm_registry_lookup_func(ctx->registry, qn) : NULL;
+    return f ? py_value_type(ctx, f) : NULL;
+}
+
 static PyModuleMember py_module_member_exact(PyLSPContext *ctx, const char *module_qn,
                                              const char *name) {
     PyModuleMember m = {0};
@@ -1634,6 +2054,9 @@ static PyModuleMember py_module_member_exact(PyLSPContext *ctx, const char *modu
     m.type = qn ? cbm_registry_lookup_type(ctx->registry, qn) : NULL;
     if (m.type)
         return m;
+    m.value = py_module_value(ctx, module_qn, name);
+    if (m.value)
+        return m;
     /* Re-export: `module.name` is bound by the module's imports (the export
      * table the cross registry materialized once, before its seal), keyed by
      * the module symbol scope (a package without its `.__init__`). */
@@ -1643,7 +2066,10 @@ static PyModuleMember py_module_member_exact(PyLSPContext *ctx, const char *modu
     const char *target = scope ? cbm_registry_lookup_export(ctx->registry, scope, name) : NULL;
     if (target) {
         m.func = cbm_registry_lookup_func(ctx->registry, target);
-        if (!m.func)
+        if (m.func && (m.func->flags & CBM_FUNC_FLAG_VALUE)) {
+            m.value = py_value_type(ctx, m.func);
+            m.func = NULL;
+        } else if (!m.func)
             m.type = cbm_registry_lookup_type(ctx->registry, target);
     }
     return m;
@@ -1667,7 +2093,7 @@ static PyModuleMember py_module_member(PyLSPContext *ctx, const char *module_qn,
     if (!ctx || !ctx->registry || !module_qn || !name)
         return none;
     PyModuleMember m = py_module_member_exact(ctx, module_qn, name);
-    if (m.func || m.type || !ctx->file_module_qn)
+    if (m.func || m.type || m.value || !ctx->file_module_qn)
         return m;
     const char *file_mod = ctx->file_module_qn;
     const char *last_dot = strrchr(file_mod, '.');
@@ -1676,7 +2102,7 @@ static PyModuleMember py_module_member(PyLSPContext *ctx, const char *module_qn,
         const char *qual =
             py_qualify_module(ctx, file_mod, (size_t)(last_dot - file_mod), module_qn);
         m = qual ? py_module_member_exact(ctx, qual, name) : none;
-        if (m.func || m.type)
+        if (m.func || m.type || m.value)
             return m;
     }
     if (first_dot && first_dot != last_dot) {
@@ -2146,7 +2572,8 @@ static const CBMType *py_lookup_field_depth(PyLSPContext *ctx, const char *type_
         return NULL;
     if (rt->field_names && rt->field_types) {
         for (int i = 0; rt->field_names[i]; i++) {
-            if (strcmp(rt->field_names[i], field_name) == 0) {
+            if (strcmp(rt->field_names[i], field_name) == 0 &&
+                !cbm_type_is_unknown(rt->field_types[i])) {
                 return rt->field_types[i];
             }
         }
@@ -2623,6 +3050,8 @@ static const CBMType *py_eval_expr_type_uncached(PyLSPContext *ctx, TSNode node)
                 return py_func_return_type(ctx, mm.func->qualified_name);
             if (mm.type)
                 return cbm_type_named(ctx->arena, mm.type->qualified_name);
+            if (mm.value)
+                return mm.value;
             const char *qn = cbm_arena_sprintf(ctx->arena, "%s.%s", mod, attr_name);
             if (qn && cbm_registry_is_module(ctx->registry, qn))
                 return cbm_type_module(ctx->arena, qn);
@@ -2663,6 +3092,9 @@ static const CBMType *py_eval_expr_type_uncached(PyLSPContext *ctx, TSNode node)
             }
             if (f)
                 return py_func_return_type_recv(ctx, f->qualified_name, recv_qn);
+            const CBMType *argument = py_type_argument_attribute(ctx, node, obj_type);
+            if (argument)
+                return argument;
         }
         if (obj_type->kind == CBM_TYPE_UNION) {
             int matches = 0;
@@ -3960,12 +4392,14 @@ static void py_emit_call_for(PyLSPContext *ctx, TSNode call_node) {
                             if (strcmp(attr_name, "__init__") == 0) {
                                 const CBMRegisteredFunc *fi = py_lookup_attribute(
                                     ctx, enclosing->embedded_types[i], attr_name);
-                                const char *init_qn =
-                                    fi ? fi->qualified_name
-                                       : cbm_arena_sprintf(ctx->arena, "%s.__init__",
-                                                           enclosing->embedded_types[i]);
-                                py_emit_resolved_call(ctx, init_qn, "lsp_super_init", 0.90f,
-                                                      call_node);
+                                /* No __init__ here: the base may be of another
+                                 * file, which the walk with every file's classes
+                                 * knows. A name made up from the base's would
+                                 * stand before that answer. */
+                                if (!fi)
+                                    continue;
+                                py_emit_resolved_call(ctx, fi->qualified_name, "lsp_super_init",
+                                                      0.90f, call_node);
                                 return;
                             }
                             const CBMRegisteredFunc *f =
@@ -3977,6 +4411,9 @@ static void py_emit_call_for(PyLSPContext *ctx, TSNode call_node) {
                             }
                         }
                     }
+                    /* Not a method of the class `super` itself: its __init__ would
+                     * stand beside the base's and leave the call undecided. */
+                    return;
                 }
             }
         }
@@ -4271,6 +4708,36 @@ static bool py_block_terminates(TSNode block) {
            strcmp(k, "break_statement") == 0 || strcmp(k, "continue_statement") == 0;
 }
 
+static bool py_is_alternative_clause(TSNode node) {
+    const char *kind = ts_node_type(node);
+    return strcmp(kind, "elif_clause") == 0 || strcmp(kind, "else_clause") == 0;
+}
+
+/* Walk the elif / else clauses of an if_statement behind the first one, which
+ * is the only one the field "alternative" answers. At most one clause runs, so
+ * each gets a scope of its own and never sees what another one binds. The
+ * conditions before it did run: a walrus in them stays bound, in one scope that
+ * grows along the chain (binding them anew for each clause made a chain of
+ * thousands of elif quadratic). */
+static void py_walk_later_alternatives(PyLSPContext *ctx, const PyKids *kids, TSNode first) {
+    CBMScope *saved = ctx->current_scope;
+    CBMScope *conditions = py_scope_push_checked(ctx);
+    ctx->current_scope = conditions;
+    for (uint32_t i = 0; i < kids->n && !ctx->eval_failure; i++) {
+        TSNode clause = py_kid(kids, i);
+        if (!py_is_alternative_clause(clause))
+            continue;
+        if (!ts_node_eq(clause, first)) {
+            ctx->current_scope = py_scope_push_checked(ctx);
+            py_resolve_calls_in(ctx, clause);
+            py_scope_restore(ctx, conditions);
+        }
+        if (strcmp(ts_node_type(clause), "elif_clause") == 0)
+            py_bind_walrus_in(ctx, ts_node_child_by_field_name(clause, "condition", 9));
+    }
+    py_scope_restore(ctx, saved);
+}
+
 /* Walk if_statement: push scope for consequence body when narrowing
  * applies, then recurse. If the consequence terminates (return/raise),
  * apply the negated narrow to the *enclosing* scope so subsequent
@@ -4280,8 +4747,14 @@ static void py_walk_if_statement(PyLSPContext *ctx, TSNode if_node) {
     TSNode body = ts_node_child_by_field_name(if_node, "consequence", 11);
     TSNode alt = ts_node_child_by_field_name(if_node, "alternative", 11);
 
+    PyKids kids = py_kids(ctx->arena, if_node);
+
     py_invalidate_possible_bindings(ctx, body, 0);
-    py_invalidate_possible_bindings(ctx, alt, 0);
+    for (uint32_t i = 0; i < kids.n; i++) {
+        TSNode clause = py_kid(&kids, i);
+        if (py_is_alternative_clause(clause))
+            py_invalidate_possible_bindings(ctx, clause, 0);
+    }
 
     // Walrus bindings in the condition leak into the enclosing scope.
     py_bind_walrus_in(ctx, cond);
@@ -4351,7 +4824,10 @@ static void py_walk_if_statement(PyLSPContext *ctx, TSNode if_node) {
 
     // Alternative branch: include else / elif. Recurse without narrowing —
     // the else branch's narrowing is the negation, which we don't model in v1.
+    // The first clause leaves its bindings in the enclosing scope, so the
+    // later ones are walked before it.
     if (!ts_node_is_null(alt)) {
+        py_walk_later_alternatives(ctx, &kids, alt);
         py_resolve_calls_in(ctx, alt);
     }
 
@@ -4521,6 +4997,57 @@ static void py_resolve_class_comprehension(PyLSPContext *ctx, TSNode node) {
         py_resolve_calls_in(ctx, py_kid(&kids, i));
     ctx->class_body_in_comprehension = saved_comprehension;
     py_scope_restore(ctx, saved_scope);
+}
+
+/* The parameters of a lambda: each hides the name outside, and has the type of
+ * its default (`lambda cart=cart: cart.pay()`) or none. Defaults are evaluated
+ * where the lambda stands, so they are read before the scope is entered. */
+static void py_bind_lambda_params(PyLSPContext *ctx, TSNode params, CBMScope *scope) {
+    CBMScope *outside = ctx->current_scope;
+    PyKids kids = py_kids(ctx->arena, params);
+    for (uint32_t i = 0; i < kids.n && !ctx->eval_failure; i++) {
+        TSNode name = py_kid(&kids, i);
+        const CBMType *type = cbm_type_unknown();
+        if (strcmp(ts_node_type(name), "default_parameter") == 0) {
+            TSNode value = ts_node_child_by_field_name(name, "value", 5);
+            py_resolve_calls_in(ctx, value);
+            type = py_eval_expr_type(ctx, value);
+            name = ts_node_child_by_field_name(name, "name", 4);
+        } else if (strstr(ts_node_type(name), "splat_pattern") &&
+                   ts_node_named_child_count(name) > 0) {
+            name = ts_node_named_child(name, 0);
+        }
+        if (ts_node_is_null(name) || strcmp(ts_node_type(name), "identifier") != 0)
+            continue;
+        char *text = py_node_text(ctx, name);
+        if (!text)
+            continue;
+        py_scope_restore(ctx, scope);
+        py_scope_bind(ctx, text, type);
+        py_scope_restore(ctx, outside);
+    }
+}
+
+/* The body of a lambda, where it stands: its calls belong to the function
+ * around it. It reads the names around it, but in a class body not those of the
+ * class, like a comprehension. */
+static void py_walk_lambda(PyLSPContext *ctx, TSNode node) {
+    CBMScope *saved = ctx->current_scope;
+    bool saved_nested = ctx->class_body_in_comprehension;
+    CBMScope *scope = ctx->class_body_outer_scope && !saved_nested
+                          ? py_class_frame_push(ctx, ctx->class_body_outer_scope)
+                          : py_scope_push_checked(ctx);
+    if (!scope)
+        return;
+    TSNode params = ts_node_child_by_field_name(node, "parameters", 10);
+    if (!ts_node_is_null(params))
+        py_bind_lambda_params(ctx, params, scope);
+    py_scope_restore(ctx, scope);
+    /* What stands inside sees the parameters, a comprehension too. */
+    ctx->class_body_in_comprehension = ctx->class_body_outer_scope != NULL;
+    py_resolve_calls_in(ctx, ts_node_child_by_field_name(node, "body", 4));
+    ctx->class_body_in_comprehension = saved_nested;
+    py_scope_restore(ctx, saved);
 }
 
 static void py_resolve_calls_in_inner(PyLSPContext *ctx, TSNode node) {
@@ -4758,10 +5285,26 @@ static void py_resolve_calls_in_inner(PyLSPContext *ctx, TSNode node) {
         return;
     }
 
+    /* A lambda with a name is walked at each call of the name instead, with the
+     * types of the arguments (py_register_lambda). */
+    if (strcmp(k, "assignment") == 0 && !ctx->class_body_outer_scope) {
+        TSNode left = ts_node_child_by_field_name(node, "left", 4);
+        TSNode right = ts_node_child_by_field_name(node, "right", 5);
+        if (!ts_node_is_null(left) && !ts_node_is_null(right) &&
+            strcmp(ts_node_type(left), "identifier") == 0 &&
+            strcmp(ts_node_type(right), "lambda") == 0)
+            return;
+    }
+
+    if (strcmp(k, "lambda") == 0) {
+        py_walk_lambda(ctx, node);
+        return;
+    }
+
     // Recurse: children. We don't push scope for control-flow blocks
     // here (Python scoping is function-level apart from comprehension /
     // lambda / class), but we do for nested function / class / lambda.
-    if (strcmp(k, "function_definition") == 0 || strcmp(k, "lambda") == 0) {
+    if (strcmp(k, "function_definition") == 0) {
         // These are processed by the top-level pass; skip recursion to
         // avoid double-walking their bodies.
         return;
@@ -4856,6 +5399,38 @@ static const char **py_split_subscript_args(CBMArena *arena, const char *s, int 
     return out;
 }
 
+/* The members of `A | B | None`, split at the bars outside brackets. NULL when
+ * the text has no such bar. */
+static const char **py_split_union(CBMArena *arena, const char *ann, int *out_n) {
+    int bars = 0;
+    int depth = 0;
+    for (const char *p = ann; *p; p++) {
+        depth += (*p == '[' || *p == '(' || *p == '{') - (*p == ']' || *p == ')' || *p == '}');
+        bars += *p == '|' && depth == 0;
+    }
+    const char **out =
+        bars > 0 ? (const char **)cbm_arena_alloc(arena, (size_t)(bars + 2) * sizeof(const char *))
+                 : NULL;
+    *out_n = 0;
+    if (!out)
+        return NULL;
+    const char *start = ann;
+    depth = 0;
+    for (const char *p = ann;; p++) {
+        if (!*p || (*p == '|' && depth == 0)) {
+            char *part = py_trim_ws(arena, start, (size_t)(p - start));
+            if (part && part[0])
+                out[(*out_n)++] = part;
+            if (!*p)
+                break;
+            start = p + 1;
+        }
+        depth += (*p == '[' || *p == '(' || *p == '{') - (*p == ']' || *p == ')' || *p == '}');
+    }
+    out[*out_n] = NULL;
+    return out;
+}
+
 /* The resolved type identities of the cross-file def whose annotations are
  * being parsed (CBMLSPDef.type_scope, resolved once in the scope of the module
  * that wrote them, indexed). Bound by py_register_lsp_defs around one def's
@@ -4874,6 +5449,19 @@ static const CBMType *py_parse_type_text_qn(CBMArena *arena, const char *ann,
             memcpy(unquoted, ann + 1, len - 2);
             unquoted[len - 2] = '\0';
             return py_parse_type_text_qn(arena, unquoted, module_qn);
+        }
+    }
+
+    // `A | B`, before the brackets: `list[A] | list[B]` is no subscript.
+    int member_n = 0;
+    const char **member_strs = py_split_union(arena, ann, &member_n);
+    if (member_strs && member_n >= 2) {
+        const CBMType **members = (const CBMType **)cbm_arena_alloc(
+            arena, (size_t)(member_n + 1) * sizeof(const CBMType *));
+        if (members) {
+            for (int i = 0; i < member_n; i++)
+                members[i] = py_parse_type_text_qn(arena, member_strs[i], module_qn);
+            return cbm_type_union(arena, members, member_n);
         }
     }
 
@@ -4974,42 +5562,6 @@ static const CBMType *py_parse_type_text_qn(CBMArena *arena, const char *ann,
         }
     }
 
-    {
-        int cap = 4;
-        const char **out =
-            (const char **)cbm_arena_alloc(arena, (size_t)(cap + 1) * sizeof(const char *));
-        if (out) {
-            int onum = 0;
-            int d2 = 0;
-            size_t start = 0;
-            bool seen_pipe = false;
-            for (size_t j = 0; j <= len; j++) {
-                char cc = (j < len) ? ann[j] : '|';
-                if (cc == '[' || cc == '(' || cc == '{')
-                    d2++;
-                else if (cc == ']' || cc == ')' || cc == '}')
-                    d2--;
-                else if (cc == '|' && d2 == 0) {
-                    seen_pipe = (j < len);
-                    char *p = py_trim_ws(arena, ann + start, j - start);
-                    if (p && p[0] && onum < cap)
-                        out[onum++] = p;
-                    start = j + 1;
-                }
-            }
-            if (seen_pipe && onum >= 2) {
-                const CBMType **members = (const CBMType **)cbm_arena_alloc(
-                    arena, (size_t)(onum + 1) * sizeof(const CBMType *));
-                if (members) {
-                    for (int j = 0; j < onum; j++) {
-                        members[j] = py_parse_type_text_qn(arena, out[j], module_qn);
-                    }
-                    return cbm_type_union(arena, members, onum);
-                }
-            }
-        }
-    }
-
     static const char *builtins[] = {"int",     "str",       "bool",   "float", "bytes", "None",
                                      "complex", "bytearray", "object", "type",  NULL};
     for (int i = 0; builtins[i]; i++) {
@@ -5080,6 +5632,61 @@ static const CBMType *py_parse_type_text(CBMArena *arena, const char *ann) {
     return py_parse_type_text_qn(arena, ann, NULL);
 }
 
+/* `FromDishka[X]` of the dishka library: the injected parameter is an X. For a
+ * type checker the name is an alias of `Union[T, T]`, but the library is outside
+ * the index, and its text alone does not tell a wrapper from a class of its own
+ * (`Repository[X]`). So the name counts only when it comes from dishka: `qn` is
+ * what the import binds, or the dotted text of the annotation. */
+static bool py_is_dishka_wrapper(const char *qn) {
+    static const char package[] = "dishka.";
+    const char *last = qn ? strrchr(qn, '.') : NULL;
+    if (!last || strcmp(last, ".FromDishka") != 0)
+        return false;
+    for (const char *at = strstr(qn, package); at; at = strstr(at + 1, package)) {
+        if (at == qn || at[-1] == '.')
+            return true;
+    }
+    return false;
+}
+
+/* The class a dotted type names, `models.User`, `shop.models.User` or
+ * `User.Kind`: the first name as it is bound where the type is written, then
+ * member by member. NULL when a step is not known: a library's class. */
+static const CBMType *py_dotted_class(PyLSPContext *ctx, const char *ann) {
+    const char *dot = strchr(ann, '.');
+    if (!dot || dot == ann || !ctx->registry)
+        return NULL;
+    char *first = cbm_arena_strndup(ctx->arena, ann, (size_t)(dot - ann));
+    const CBMType *at = first ? cbm_scope_lookup(ctx->current_scope, first) : NULL;
+    if (first && (!at || cbm_type_is_unknown(at)) && ctx->annotation_scope)
+        at = cbm_scope_lookup(ctx->annotation_scope, first);
+    while (dot && at && (at->kind == CBM_TYPE_MODULE || at->kind == CBM_TYPE_NAMED)) {
+        const char *start = dot + 1;
+        dot = strchr(start, '.');
+        size_t len = dot ? (size_t)(dot - start) : strlen(start);
+        char *name = cbm_arena_strndup(ctx->arena, start, len);
+        if (!name || !name[0])
+            return NULL;
+        bool module = at->kind == CBM_TYPE_MODULE;
+        const char *qn = cbm_arena_sprintf(
+            ctx->arena, "%s.%s", module ? at->data.module.module_qn : at->data.named.qualified_name,
+            name);
+        PyModuleMember member = {0};
+        if (module)
+            member = py_module_member(ctx, at->data.module.module_qn, name);
+        else if (qn)
+            member.type = cbm_registry_lookup_type(ctx->registry, qn);
+        if (member.type)
+            at = cbm_type_named(ctx->arena, member.type->qualified_name);
+        else if (module && qn &&
+                 (cbm_registry_is_module(ctx->registry, qn) || py_names_submodule(ctx, qn)))
+            at = cbm_type_module(ctx->arena, qn);
+        else
+            return NULL;
+    }
+    return !dot && at && at->kind == CBM_TYPE_NAMED ? at : NULL;
+}
+
 /* Resolve a type-annotation text into a CBMType. Tries: scope lookup
  * (for imports / type aliases), module-qualified lookup in the registry,
  * then falls back to a bare NAMED. Strips quoted forward-reference
@@ -5099,6 +5706,19 @@ static const CBMType *py_resolve_annotation(PyLSPContext *ctx, const char *ann) 
             memcpy(unquoted, ann + 1, len - 2);
             unquoted[len - 2] = '\0';
             return py_resolve_annotation(ctx, unquoted);
+        }
+    }
+
+    // `A | B`, before the brackets: `list[A] | list[B]` is no subscript.
+    int member_n = 0;
+    const char **member_strs = py_split_union(ctx->arena, ann, &member_n);
+    if (member_strs && member_n >= 2) {
+        const CBMType **members = (const CBMType **)cbm_arena_alloc(
+            ctx->arena, (size_t)(member_n + 1) * sizeof(const CBMType *));
+        if (members) {
+            for (int i = 0; i < member_n; i++)
+                members[i] = py_resolve_annotation(ctx, member_strs[i]);
+            return cbm_type_union(ctx->arena, members, member_n);
         }
     }
 
@@ -5192,63 +5812,19 @@ static const CBMType *py_resolve_annotation(PyLSPContext *ctx, const char *ann) 
                         }
                     }
                 }
+                if (arg_types && arg_n == 1) {
+                    const CBMType *wrapper = py_annotation_binding(ctx, btrim);
+                    if (py_is_dishka_wrapper(btrim) ||
+                        (wrapper && wrapper->kind == CBM_TYPE_NAMED &&
+                         py_is_dishka_wrapper(wrapper->data.named.qualified_name))) {
+                        return arg_types[0];
+                    }
+                }
                 // Generic containers -> TEMPLATE
                 if (arg_types && arg_n > 0) {
                     return cbm_type_template(ctx->arena, btrim, arg_types, arg_n);
                 }
                 return py_resolve_annotation(ctx, btrim);
-            }
-        }
-    }
-
-    // X | Y top-level union (PEP 604).
-    {
-        int depth = 0;
-        for (size_t i = 0; i < len; i++) {
-            char c = ann[i];
-            if (c == '[' || c == '(' || c == '{')
-                depth++;
-            else if (c == ']' || c == ')' || c == '}')
-                depth--;
-            else if (c == '|' && depth == 0) {
-                int n = 0;
-                const char **parts = py_split_subscript_args(ctx->arena, ann, &n);
-                // py_split splits on commas — manually split on '|' at depth 0
-                (void)parts;
-                (void)n;
-                // Simpler: walk again splitting on '|'.
-                int cap = 4;
-                const char **out = (const char **)cbm_arena_alloc(
-                    ctx->arena, (size_t)(cap + 1) * sizeof(const char *));
-                if (!out)
-                    break;
-                int onum = 0;
-                int d2 = 0;
-                size_t start = 0;
-                for (size_t j = 0; j <= len; j++) {
-                    char cc = (j < len) ? ann[j] : '|';
-                    if (cc == '[' || cc == '(' || cc == '{')
-                        d2++;
-                    else if (cc == ']' || cc == ')' || cc == '}')
-                        d2--;
-                    else if (cc == '|' && d2 == 0) {
-                        char *p = py_trim_ws(ctx->arena, ann + start, j - start);
-                        if (p && p[0] && onum < cap)
-                            out[onum++] = p;
-                        start = j + 1;
-                    }
-                }
-                if (onum >= 2) {
-                    const CBMType **members = (const CBMType **)cbm_arena_alloc(
-                        ctx->arena, (size_t)(onum + 1) * sizeof(const CBMType *));
-                    if (!members)
-                        break;
-                    for (int j = 0; j < onum; j++) {
-                        members[j] = py_resolve_annotation(ctx, out[j]);
-                    }
-                    return cbm_type_union(ctx->arena, members, onum);
-                }
-                break;
             }
         }
     }
@@ -5267,6 +5843,9 @@ static const CBMType *py_resolve_annotation(PyLSPContext *ctx, const char *ann) 
         if (rt)
             return cbm_type_named(ctx->arena, qn);
     }
+    const CBMType *member = py_dotted_class(ctx, ann);
+    if (member)
+        return member;
     // Common builtin names go to BUILTIN.
     static const char *builtins[] = {"int",     "str",       "bool",   "float", "bytes", "None",
                                      "complex", "bytearray", "object", "type",  NULL};
@@ -5456,6 +6035,8 @@ static void py_process_function(PyLSPContext *ctx, TSNode func_node, const char 
         return;
 
     const char *prev_func = ctx->enclosing_func_qn;
+    TSNode prev_func_node = ctx->func_node;
+    ctx->func_node = func_node;
     const char *base_qn = container_qn ? container_qn : ctx->module_qn;
     ctx->enclosing_func_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", base_qn, fname);
 
@@ -5484,6 +6065,7 @@ static void py_process_function(PyLSPContext *ctx, TSNode func_node, const char 
     }
 
     py_scope_restore(ctx, saved);
+    ctx->func_node = prev_func_node;
     ctx->enclosing_func_qn = prev_func;
 }
 
@@ -6281,15 +6863,36 @@ static bool py_replayable_import_kind(PyDirectImportKind kind) {
            kind == PY_FROM_IMPORT;
 }
 
+/* `import a.b`: bind a to the package a, and the names on the way as
+ * py_bind_import_index does for a row. false when the rows of the name do not
+ * tell where a is. */
+static bool py_replay_plain_import(PyLSPContext *ctx, const char *local, const char *path) {
+    int row = py_import_root_row(ctx, local);
+    if (row < 0)
+        return false;
+    const char *held = ctx->import_source_qns[row];
+    char *root = cbm_arena_strndup(ctx->arena, held, py_qn_segment_end(held, local));
+    const char *qn =
+        root ? cbm_arena_sprintf(ctx->arena, "%s%s", root, path + strlen(local)) : NULL;
+    if (!qn)
+        return false;
+    py_scope_bind(ctx, local, cbm_type_module(ctx->arena, py_unaliased_root(ctx, local, root)));
+    py_bind_dotted_prefixes(ctx, qn);
+    return true;
+}
+
 /* Replay one syntactic local-binding occurrence. UNKNOWN is installed first,
  * so missing, conflicting, or project-prefix-ambiguous metadata fails closed.
- * Exactly one canonical target may then upgrade that occurrence. */
+ * Exactly one canonical target may then upgrade that occurrence. `path`: what a
+ * plain `import a.b` names, NULL for another import. */
 static void py_replay_import_local(PyLSPContext *ctx, TSNode stmt, const char *local,
-                                   unsigned char *consumed) {
+                                   const char *path, unsigned char *consumed) {
     if (!ctx || !local || !local[0])
         return;
     py_scope_bind(ctx, local, cbm_type_unknown());
     if (ctx->import_count > 0 && !consumed)
+        return;
+    if (path && py_replay_plain_import(ctx, local, path))
         return;
 
     int chosen = -1;
@@ -6340,10 +6943,12 @@ static void py_replay_import_statement(PyLSPContext *ctx, TSNode stmt, unsigned 
         if (from_import && !ts_node_is_null(module) && ts_node_eq(item, module))
             continue;
         char *local = py_import_item_local_name(ctx, item, from_import);
+        const char *kind = ts_node_type(item);
         if (local) {
-            py_replay_import_local(ctx, stmt, local, consumed);
+            bool plain = !from_import && strcmp(kind, "aliased_import") != 0;
+            const char *path = plain ? py_import_node_text_dup(ctx, item) : NULL;
+            py_replay_import_local(ctx, stmt, local, path, consumed);
         } else {
-            const char *kind = ts_node_type(item);
             if (strcmp(kind, "aliased_import") == 0 || strcmp(kind, "identifier") == 0 ||
                 strcmp(kind, "dotted_name") == 0) {
                 py_disable_callable_value_proof(ctx);
@@ -7695,12 +8300,13 @@ static bool py_register_def(CBMArena *arena, CBMTypeRegistry *reg, CBMDefinition
         py_register_func_decorators(&rf, d->decorators);
 
         const CBMType **ret_types = NULL;
-        // Prefer d->return_type (full text) when it has subscript brackets
+        // Prefer d->return_type (full text) when it has subscript brackets or
+        // is a union: the array form keeps the first word of `Foo | None`
         // — extract_defs.c::extract_return_types strips them in its array
         // form, which loses subscript args like Optional[Foo]. d->return_type
         // is the cbm_node_text of the whole annotation node, which is the
         // form py_parse_type_text_qn expects.
-        bool prefer_full = d->return_type && d->return_type[0] && strchr(d->return_type, '[');
+        bool prefer_full = d->return_type && d->return_type[0] && strpbrk(d->return_type, "[|");
         if (prefer_full) {
             ret_types = (const CBMType **)cbm_arena_alloc(arena, 2 * sizeof(const CBMType *));
             ret_types[0] = py_parse_type_text_qn(arena, d->return_type, module_qn);
@@ -7882,11 +8488,11 @@ static void py_split_field_defs(CBMArena *arena, const char *field_defs, const c
     int kept = 0;
     for (int i = 0; i < n; i++) {
         char *colon = strchr(pairs[i], ':');
-        if (!colon || colon == pairs[i] || !colon[1])
+        if (!colon || colon == pairs[i])
             continue;
         *colon = '\0'; /* pairs[i] is this call's own arena copy */
         names[kept] = pairs[i];
-        types[kept] = cbm_type_named(arena, colon + 1);
+        types[kept] = colon[1] ? cbm_type_named(arena, colon + 1) : cbm_type_unknown();
         kept++;
     }
     if (kept == 0)
@@ -7920,6 +8526,42 @@ static void py_note_known_types(PyKnownTypes *known, const CBMTypeRegistry *reg)
             known->qns = NULL;
         }
     }
+}
+
+/* A module's variable (a Variable def with a declared type, or with the call
+ * that made its value: CBMDefTypeFacts.value_type) under its own key
+ * (py_value_qn), so that a file that imports it knows its type. */
+static void py_register_value(CBMArena *arena, CBMTypeRegistry *reg, const CBMLSPDef *d) {
+    size_t len = strlen(d->return_types);
+    if (!d->def_module_qn || d->receiver_type)
+        return;
+    const char *module =
+        cbm_arena_strndup(arena, d->def_module_qn, cbm_fqn_symbol_scope_len(d->def_module_qn));
+    const cbm_type_scope_index_t *scope = cbm_type_scope_index(arena, d->type_scope);
+    const CBMType *type = NULL;
+    if (len > 2 && strcmp(d->return_types + len - 2, "()") == 0) {
+        const char *callee = cbm_arena_strndup(arena, d->return_types, len - 2);
+        const char *qn = callee ? cbm_type_scope_find(scope, callee, len - 2) : NULL;
+        if (!qn && callee && module && !strchr(callee, '.'))
+            qn = cbm_arena_sprintf(arena, "%s.%s", module, callee);
+        type = qn ? cbm_type_named(arena, qn) : NULL;
+    } else {
+        g_py_type_scope = scope;
+        type = py_parse_type_text_qn(arena, d->return_types, module);
+        g_py_type_scope = NULL;
+    }
+    const CBMType **ret = (const CBMType **)cbm_arena_alloc(arena, 2 * sizeof(*ret));
+    CBMRegisteredFunc rf;
+    memset(&rf, 0, sizeof(rf));
+    rf.qualified_name = py_value_qn(arena, d->def_module_qn, d->short_name);
+    if (!type || cbm_type_is_unknown(type) || !ret || !rf.qualified_name)
+        return;
+    ret[0] = type;
+    ret[1] = NULL;
+    rf.short_name = d->short_name;
+    rf.signature = cbm_type_func(arena, NULL, NULL, ret);
+    rf.flags = CBM_FUNC_FLAG_VALUE;
+    cbm_registry_add_func(reg, rf);
 }
 
 /* Build a registry from CBMLSPDef[] supplied by the caller — covers both
@@ -7967,6 +8609,8 @@ static bool py_register_lsp_defs(CBMArena *arena, CBMArena *idx_arena, CBMTypeRe
         if (!d->qualified_name || !d->short_name || !d->label)
             continue;
 
+        if (d->lang == CBM_LANG_PYTHON && strcmp(d->label, "Variable") == 0 && d->return_types)
+            py_register_value(arena, reg, d);
         if (strcmp(d->label, "Function") == 0 || strcmp(d->label, "Method") == 0) {
             CBMRegisteredFunc rf;
             memset(&rf, 0, sizeof(rf));
@@ -8186,6 +8830,10 @@ static const char *py_ns_resolve(PyNsBuild *b, const char *qn, int depth) {
     if (!dot || dot == qn || depth > PY_NS_MAX_DEPTH)
         return NULL;
     char *scope = cbm_arena_strndup(b->scratch, qn, (size_t)(dot - qn));
+    const char *value = scope ? py_value_qn(b->scratch, scope, dot + 1) : NULL;
+    f = value ? cbm_registry_lookup_func(b->reg, value) : NULL;
+    if (f)
+        return f->qualified_name;
     int m = scope ? py_ns_module_index(b, scope) : -1;
     if (m < 0)
         return NULL;
@@ -8197,6 +8845,7 @@ static const char *py_ns_resolve(PyNsBuild *b, const char *qn, int depth) {
 /* The parent of a dotted scope ("a.b.c" -> "a.b"), or NULL at the root. */
 static char *py_ns_parent(CBMArena *scratch, const char *scope) {
     const char *dot = strrchr(scope, '.');
+    CBM_LSP_WORK(dot ? dot - scope : 0);
     return dot && dot > scope ? cbm_arena_strndup(scratch, scope, (size_t)(dot - scope)) : NULL;
 }
 
@@ -8481,6 +9130,41 @@ static void py_ns_publish(PyNsBuild *b, CBMTypeRegistry *reg) {
     reg->export_count = n;
 }
 
+/* What a base class spelled by one name is, by the imports of the module the
+ * class is in: the class itself where a package re-exports it (`from pkg import
+ * Base`), so that what it declares is inherited. A name of the module's own, or
+ * one that leads outside the project, stays as it is. So does one that seems to
+ * lead to the class itself: `from collections import OrderedDict as _Base` in a
+ * collections.py of the project, for its own `class OrderedDict(_Base)`. */
+static void py_ns_link_bases(PyNsBuild *b, CBMTypeRegistry *reg) {
+    for (int i = 0; i < reg->type_count; i++) {
+        const char **bases = reg->types[i].embedded_types;
+        int module = -1;
+        for (int k = 0; bases && bases[k]; k++) {
+            if (strchr(bases[k], '.'))
+                continue;
+            /* the enclosing names, the nearest first: one copy, cut at each dot */
+            char *scope =
+                module < 0 ? cbm_arena_strdup(b->scratch, reg->types[i].qualified_name) : NULL;
+            size_t at = scope ? strlen(scope) : 0;
+            CBM_LSP_WORK(at);
+            while (module < 0 && at > 1) {
+                if (scope[--at] == '.') {
+                    scope[at] = '\0';
+                    module = py_ns_module_index(b, scope);
+                }
+            }
+            if (module < 0)
+                break;
+            const PyNsSlot *slot = py_ns_find(&b->mods[module].ns, bases[k]);
+            if (slot && slot->name && !slot->own && slot->target &&
+                strcmp(slot->target, reg->types[i].qualified_name) != 0 &&
+                cbm_registry_lookup_type(reg, slot->target))
+                bases[k] = cbm_arena_strdup(reg->arena, slot->target);
+        }
+    }
+}
+
 /* Build reg's module set and export table from defs[]. reg must be
  * finalized and not yet sealed. check_lang: defs[] is mixed-language. */
 static void py_build_module_namespaces(CBMTypeRegistry *reg, CBMLSPDef *defs, int def_count,
@@ -8505,6 +9189,7 @@ static void py_build_module_namespaces(CBMTypeRegistry *reg, CBMLSPDef *defs, in
             for (int m = 0; m < mod_count; m++)
                 py_ns_compute(&b, m, 0);
             py_ns_publish(&b, reg);
+            py_ns_link_bases(&b, reg);
         }
     }
     cbm_ht_free(b.by_suffix);

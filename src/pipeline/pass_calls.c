@@ -1866,6 +1866,13 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
         return calls_emit_route_call(ctx, call, source_node, module_qn, result, imp_keys, imp_vals,
                                      imp_count, route_mount, lang, evidence);
     }
+    /* Python production code is not bound to a test by name alone. Only the
+     * plain CALLS edge goes: an HTTP call keeps its Route. MUST match
+     * pass_parallel.c exactly. */
+    drop_plain_call =
+        drop_plain_call || cbm_python_suppress_guess_into_tests(
+                               lang, cbm_pipeline_caller_is_test(source_node, rel, lang),
+                               target_node->file_path, res.strategy);
     evidence->candidate_qn = target_node->qualified_name;
     evidence->calls_emitted |=
         emit_classified_edge(ctx, call, source_node, target_node, &res, module_qn, result, imp_keys,
