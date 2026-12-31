@@ -44405,6 +44405,60 @@ TEST(pipeline_csharp_method_torn_off_its_class_goes_before_a_base) {
     PASS();
 }
 
+static const char *const cs_parts_files[] = {"Aaa.cs",   "BaseA.cs", "BaseB.cs",
+                                             "Child.cs", "Root.cs",  "Use.cs"};
+static const char *const cs_parts_contents[] = {
+    ("namespace N.Aaa;\n"
+     "\n"
+     "public class Aaa\n"
+     "{\n"
+     "    public void Own() { }\n"
+     "    public void Deep() { }\n"
+     "    public void Up() { }\n"
+     "    public void Get() { }\n"
+     "}\n"),
+    ("namespace N.B;\n"
+     "\n"
+     "public partial class Base\n"
+     "{\n"
+     "}\n"),
+    ("namespace N.B;\n"
+     "\n"
+     "public partial class Base : Root\n"
+     "{\n"
+     "    public void Up() { }\n"
+     "}\n"),
+    ("namespace N.B;\n"
+     "\n"
+     "public class Child : Base\n"
+     "{\n"
+     "}\n"),
+    ("namespace N.B;\n"
+     "\n"
+     "public class Root\n"
+     "{\n"
+     "    public void Deep() { }\n"
+     "}\n"),
+    ("using N.B;\n"
+     "\n"
+     "namespace N.U;\n"
+     "\n"
+     "public class Use\n"
+     "{\n"
+     "    public void InPart(Child c) { c.Up(); }\n"
+     "    public void InPartsBase(Child c) { c.Deep(); }\n"
+     "}\n")};
+static const cs_wanted_call_t cs_parts_calls[] = {{"Use.Use.InPart", "BaseB.Base.Up", true},
+                                                  {"Use.Use.InPartsBase", "Root.Root.Deep", true}};
+
+/* The base is `partial`: a call reaches a method in its other file, and the
+ * base that only the other file names. */
+TEST(pipeline_csharp_call_reaches_every_part_of_a_base) {
+    ASSERT_TRUE(cs_calls_on_routes(cs_parts_files, cs_parts_contents, 6, cs_parts_calls,
+                                   (int)(sizeof(cs_parts_calls) / sizeof(cs_parts_calls[0]))));
+    PASS();
+}
+
 /* C# local functions do not have graph nodes yet. Their calls must stay
  * attributed to the enclosing method, whose definition span contains the call
  * site, instead of falling back to the file node (#2964). */
@@ -61778,6 +61832,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_calls_through_generic_base_bind);
     RUN_TEST(pipeline_csharp_calls_inside_nested_type_issue2876);
     RUN_TEST(pipeline_csharp_member_of_cross_file_base_issue2876);
+    RUN_TEST(pipeline_csharp_call_reaches_every_part_of_a_base);
     RUN_TEST(pipeline_csharp_method_torn_off_its_class_goes_before_a_base);
     RUN_TEST(pipeline_csharp_member_of_cross_file_base_incremental_issue2876);
     RUN_TEST(pipeline_base_with_constructor_inherits_sequential_issue2874);

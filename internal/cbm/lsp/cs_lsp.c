@@ -926,6 +926,15 @@ const CBMRegisteredFunc *cs_lookup_method(CSLSPContext *ctx, const char *type_qn
             cs_frontier_push_plain(ctx, parent, frontier, &frontier_count);
             continue;
         }
+        /* The base's other parts, as the type's own above. */
+        twin_count = cs_namespace_twins(ctx, next, twins, CS_LSP_PARENT_WALK_MAX);
+        for (int k = 0; k < twin_count; k++) {
+            f = cs_declared_method(ctx, twins[k]->qualified_name, method_name);
+            if (f)
+                return f;
+        }
+        for (int k = twin_count - 1; k >= 0; k--)
+            cs_frontier_push_bases(twins[k], frontier, &frontier_count, CS_LSP_PARENT_WALK_MAX);
         cs_frontier_push_bases(next, frontier, &frontier_count, CS_LSP_PARENT_WALK_MAX);
     }
 
