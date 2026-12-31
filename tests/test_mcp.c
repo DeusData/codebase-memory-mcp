@@ -36024,6 +36024,141 @@ TEST(trace_path_data_flow_filters_by_parameter_name_issue3281) {
     PASS();
 }
 
+/* Refs #514: a method records its parameter names as a function does, so
+ * `parameter_name` finds the callers that pass the argument. A C# extension
+ * method records none: `x.SendCs(5, "orders")` passes `s` before the
+ * parentheses, so "orders" must not be reported as `delay`. */
+TEST(trace_path_data_flow_filters_method_by_parameter_name_issue514) {
+    static const char *const files[][2] = {
+        {"publisher.ts", "export class TsPublisher {\n"
+                         "  publishTs(topic: string, delay?: number) { return topic; }\n"
+                         "}\n"
+                         "export function tsDelayed() {\n"
+                         "  const p = new TsPublisher();\n"
+                         "  p.publishTs('t', 501);\n"
+                         "}\n"
+                         "export function tsPlain() {\n"
+                         "  const p = new TsPublisher();\n"
+                         "  p.publishTs('t');\n"
+                         "}\n"},
+        {"publisher.py", "class PyPublisher:\n"
+                         "    def publish_py(self, topic: str, delay=0):\n"
+                         "        return topic\n"
+                         "\n"
+                         "def py_delayed():\n"
+                         "    p = PyPublisher()\n"
+                         "    p.publish_py('t', 502)\n"
+                         "\n"
+                         "def py_plain():\n"
+                         "    p = PyPublisher()\n"
+                         "    p.publish_py('t')\n"},
+        {"publisher.rs", "pub struct RsPublisher;\n"
+                         "impl RsPublisher {\n"
+                         "    pub fn publish_rs(&self, topic: i32, delay: i32) -> i32 { topic }\n"
+                         "}\n"
+                         "pub fn rs_delayed() {\n"
+                         "    let p = RsPublisher;\n"
+                         "    p.publish_rs(1, 503);\n"
+                         "}\n"},
+        {"Publisher.cs",
+         "public class CsPublisher {\n"
+         "  public int PublishCs(string topic, int delay) { return delay; }\n"
+         "}\n"
+         "public static class CsExtensions {\n"
+         "  public static int SendCs(this CsPublisher s, int delay, string topic) {\n"
+         "    return delay;\n"
+         "  }\n"
+         "}\n"
+         "public class CsCaller {\n"
+         "  public void CsDelayed() {\n"
+         "    CsPublisher x = new CsPublisher();\n"
+         "    x.PublishCs(\"t\", 504);\n"
+         "  }\n"
+         "  public void CsExtension() {\n"
+         "    CsPublisher x = new CsPublisher();\n"
+         "    x.SendCs(5, \"orders\");\n"
+         "  }\n"
+         "}\n"},
+    };
+    static const struct {
+        const char *method;
+        const char *with_delay;
+        const char *value;
+        const char *without_delay;
+    } want[] = {
+        {"publishTs", "tsDelayed", "501", "tsPlain"},
+        {"publish_py", "py_delayed", "502", "py_plain"},
+        {"publish_rs", "rs_delayed", "503", NULL},
+        {"PublishCs", "CsDelayed", "504", NULL},
+        {"SendCs", NULL, NULL, "CsExtension"},
+    };
+
+    char cache[CBM_SZ_256];
+    snprintf(cache, sizeof(cache), "/tmp/cbm-i514-cache-XXXXXX");
+    char repo[CBM_SZ_256];
+    snprintf(repo, sizeof(repo), "/tmp/cbm-i514-repo-XXXXXX");
+    if (!cbm_mkdtemp(cache) || !cbm_mkdtemp(repo)) {
+        FAIL("mkdtemp failed");
+    }
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        char path[CBM_SZ_512];
+        snprintf(path, sizeof(path), "%s/%s", repo, files[i][0]);
+        ASSERT_EQ(th_write_file(path, files[i][1]), 0);
+    }
+
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? cbm_strdup(saved_cache) : NULL;
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+    cbm_setenv("CBM_INDEX_SUPERVISOR", "0", 1);
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    char args[CBM_SZ_1K];
+    snprintf(args, sizeof(args), "{\"repo_path\":\"%s\"}", repo);
+    free(cbm_mcp_handle_tool(srv, "index_repository", args));
+    char *project = cbm_project_name_from_path(repo);
+    ASSERT_NOT_NULL(project);
+
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        snprintf(args, sizeof(args),
+                 "{\"project\":\"%s\",\"function_name\":\"%s\",\"direction\":\"inbound\","
+                 "\"mode\":\"data_flow\",\"parameter_name\":\"delay\",\"format\":\"json\"}",
+                 project, want[i].method);
+        char *resp = cbm_mcp_handle_tool(srv, "trace_path", args);
+        char *text = extract_text_content(resp);
+        ASSERT_NOT_NULL(text);
+        yyjson_doc *doc = yyjson_read(text, strlen(text), 0);
+        ASSERT_NOT_NULL(doc);
+        yyjson_val *callers = yyjson_obj_get(yyjson_doc_get_root(doc), "callers");
+        if (want[i].with_delay) {
+            yyjson_val *row = trace_grouped_row_named(callers, want[i].with_delay, NULL);
+            ASSERT_NOT_NULL(row);
+            yyjson_val *passed = yyjson_arr_get(row, 2);
+            ASSERT_EQ(yyjson_arr_size(passed), 1);
+            ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(yyjson_arr_get(passed, 0), "e")),
+                          want[i].value);
+        }
+        if (want[i].without_delay) {
+            ASSERT_NULL(trace_grouped_row_named(callers, want[i].without_delay, NULL));
+        }
+        yyjson_doc_free(doc);
+        free(text);
+        free(resp);
+    }
+
+    free(project);
+    cbm_mcp_server_free(srv);
+    if (saved_cache_copy) {
+        cbm_setenv("CBM_CACHE_DIR", saved_cache_copy, 1);
+        free(saved_cache_copy);
+    } else {
+        cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    th_rmtree(repo);
+    th_rmtree(cache);
+    PASS();
+}
+
 SUITE(mcp) {
     RUN_TEST(tool_check_index_coverage_parse_gap_precedes_unresolved_calls);
     RUN_TEST(index_repository_async_and_status_refused_without_daemon_issue2144);
@@ -36571,6 +36706,7 @@ SUITE(mcp) {
     RUN_TEST(search_code_matches_stay_inside_project_root);
     RUN_TEST(search_code_drops_walker_hits_that_resolve_outside_root);
     RUN_TEST(trace_path_data_flow_filters_by_parameter_name_issue3281);
+    RUN_TEST(trace_path_data_flow_filters_method_by_parameter_name_issue514);
 }
 
 /* Subprocess, fork, supervisor, recovery, and deadline-sensitive MCP tests.
