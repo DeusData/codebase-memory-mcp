@@ -1641,7 +1641,7 @@ TEST(lrp_ts_barrel_explicit_export_wins_over_star) {
         {"import { evil as safe } from './evil';\nexport { safe };\n", "evil.evil"},
         {"import { safe } from './evil';\nexport { safe };\n", "evil.safe"},
         {"import { evil } from './evil';\nexport { evil as safe };\n", "evil.evil"},
-        {"import dflt from './evil';\nexport { dflt as safe };\n", NULL},
+        {"import dflt from './evil';\nexport { dflt as safe };\n", "evil.dflt"},
         /* both statements share one IMPORTS edge */
         {"import { safe } from './evil';\nexport { safe } from './evil';\n", "evil.safe"},
         {"import { evil as safe } from './evil';\nexport { evil as safe } from './evil';\n",
