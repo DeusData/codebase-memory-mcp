@@ -373,7 +373,7 @@ To isolate a function in a larger file, supply its exact `qualified_name` from `
 }
 ~~~
 
-This yields `subject: model`. The selected span must be unique and non-overlapping. Surrounding declarations are excluded. The containing file may be up to 4 MiB. The selected span, whole-function source or lifecycle model must fit 64 KiB.
+This yields `subject: model`. The selected span must be unique and non-overlapping. Surrounding declarations are excluded. A function with a Python decorator or a Rust attribute stays `UNKNOWN`, because either can replace, wrap or disable it. The containing file may be up to 4 MiB. The selected span, whole-function source or lifecycle model must fit 64 KiB.
 
 ## Use a versioned contract
 
@@ -463,7 +463,11 @@ Choose an existing `project`, one exact `edge_type` and any required qualified n
 | `direct` | `to`, `via` | Every represented incoming edge to the target starts at the approved node |
 | `acyclic` | None | A strict rank increase on each edge excludes directed cycles |
 
-The projection includes every stored edge of the selected type, including heuristic resolutions. Empty edge sets, absent endpoints and a `direct` target with no incoming edge yield `UNKNOWN`. A counterexample includes up to 64 path nodes in the preview. Limits are one million project nodes, four million selected edges and a 64 MiB name pool. Certificates can reach their size limit first.
+The projection includes every stored edge of the selected type, including heuristic resolutions. Empty edge sets, absent endpoints and a `direct` target with no incoming edge yield `UNKNOWN`.
+
+A decisive result reports what the index run recorded about itself under `coverage`. `recording_status` and `unresolved_calls_complete` describe the recording. `files_with_gaps` counts files by gap kind, such as `parse_partial` or `unresolved_calls`. Read it before you treat a missing path as a fact about the source. An empty list does not prove that the graph is complete, because a call can be missing without a recorded gap.
+
+A counterexample includes up to 64 path nodes in the preview. Limits are one million project nodes, four million selected edges and a 64 MiB name pool. Certificates can reach their size limit first.
 
 ### Select groups of endpoints
 
@@ -683,6 +687,8 @@ For a blocked row, follow `blocked_by` to the first ineligible direct provider i
 Read `scorecard.changes` to distinguish a broken guarantee from its downstream effects. It counts the final `change` label of each requested claim exactly once. For example, `{"regressed":1,"dependency_blocked":2,"preserved":1}` means one previously proven claim now has a counterexample, two other claims depend on an ineligible result, and one proof still holds. Only observed labels appear. Missing baseline claims are counted separately in `removed`.
 
 Compare `replay_attempts` to `replay_successes`. A stale certificate can trigger a fresh proof. `dependency_invalidations` counts each otherwise reusable claim skipped because a direct or transitive dependency changed. `policy_drift` takes precedence over `assumption_drift`. `removed` counts missing requirements and `evidence_bytes` counts stored proof and witness bytes. The ledger conservatively flags edited contract text, even if a separate substitution check proves compatibility.
+
+Every decisive row repeats the `subject`, `scope` and `assumption` of its claim. Graph rows add `coverage`. These fields do not change `eligible` or the exit code, so a gate that depends on complete source must check `coverage` itself.
 
 ## Native proof reference
 

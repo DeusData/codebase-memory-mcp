@@ -11,6 +11,7 @@
 #include <yyjson/yyjson.h>
 
 #include "foundation/mem_core.h"
+#include <stdio.h>
 #include <string.h>
 
 enum {
@@ -46,8 +47,23 @@ typedef struct {
     uint32_t name_offset;
 } vertex;
 
+/* What the index run recorded about its own completeness. Kinds beyond the
+ * fixed list are counted in more. Absence of rows is not completeness. */
+enum { COVERAGE_KINDS = 16, COVERAGE_NAME = 48 };
+typedef struct {
+    char kind[COVERAGE_NAME];
+    int64_t files;
+} coverage_gap;
+typedef struct {
+    char recording[COVERAGE_NAME];
+    bool calls_complete, more;
+    unsigned count;
+    coverage_gap gaps[COVERAGE_KINDS];
+} coverage_state;
+
 typedef struct {
     hv_projection g;
+    coverage_state coverage;
     graph_args args;
     scope_spec scope;
     hv_graph_work work;
@@ -71,6 +87,7 @@ typedef struct hv_projection_data {
     vertex *nodes;
     char *names;
     hv_arc *arcs;
+    coverage_state coverage;
 } projection_data;
 
 bool hv_graph_release(hv_graph_batch *batch) {
@@ -493,6 +510,41 @@ static bool read_projection(sqlite3 *db, graph_run *r, sqlite3_stmt *anchor) {
     return read_rows(db, r, false) && read_rows(db, r, true);
 }
 
+/* Read under the same pinned snapshot as the edges. A store without coverage
+ * tables leaves the state unavailable, which the response reports. */
+static bool read_coverage(cbm_store_t *s, graph_run *r) {
+    coverage_state *c = &r->coverage;
+    snprintf(c->recording, sizeof(c->recording), "unavailable");
+    cbm_coverage_meta_t meta = {0};
+    int rc = cbm_store_coverage_meta_get(s, r->project, &meta);
+    if (rc == CBM_STORE_OK && meta.recording_status) {
+        snprintf(c->recording, sizeof(c->recording), "%s", meta.recording_status);
+        c->calls_complete = meta.coverage_version >= CBM_UNRESOLVED_CALL_COVERAGE_VERSION &&
+                            meta.unresolved_calls_complete;
+    }
+    cbm_store_coverage_meta_clear(&meta);
+    sqlite3_stmt *st = NULL;
+    if (!prepare(cbm_store_get_db(s), r,
+                 "SELECT kind,count(DISTINCT rel_path) FROM main.index_coverage "
+                 "WHERE project=?1 GROUP BY kind ORDER BY kind",
+                 &st)) {
+        sqlite3_finalize(st);
+        snprintf(c->recording, sizeof(c->recording), "unavailable");
+        return true;
+    }
+    int step;
+    while ((step = sqlite3_step(st)) == SQLITE_ROW) {
+        const char *kind = (const char *)sqlite3_column_text(st, 0);
+        if (!kind || c->count == COVERAGE_KINDS || strlen(kind) >= COVERAGE_NAME) {
+            c->more = true;
+            continue;
+        }
+        snprintf(c->gaps[c->count].kind, COVERAGE_NAME, "%s", kind);
+        c->gaps[c->count++].files = sqlite3_column_int64(st, 1);
+    }
+    return sqlite3_finalize(st) == SQLITE_OK && step == SQLITE_DONE;
+}
+
 static bool resolve_endpoints(graph_run *r) {
     r->g.from = r->g.to = r->g.via = UINT32_MAX;
     if (r->args.from || r->args.to || r->args.via)
@@ -531,6 +583,7 @@ static bool snapshot(cbm_store_t *s, graph_run *r, hv_graph_batch *batch) {
         r->g.n = p->n;
         r->g.m = p->m;
         r->g.arcs = p->arcs;
+        r->coverage = p->coverage;
         return true;
     }
     if (!hv_graph_release(batch))
@@ -547,7 +600,7 @@ static bool snapshot(cbm_store_t *s, graph_run *r, hv_graph_batch *batch) {
         cbm_store_generation(s, r->generation, sizeof(r->generation)) == CBM_STORE_OK &&
         (!r->args.expected_generation || !strcmp(r->generation, r->args.expected_generation) ||
          fail(r, "stale", "Store generation changed since discovery")) &&
-        read_projection(db, r, anchor);
+        read_projection(db, r, anchor) && read_coverage(s, r);
     if (ok && batch) {
         batch->loads++;
         p = cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*p));
@@ -562,6 +615,7 @@ static bool snapshot(cbm_store_t *s, graph_run *r, hv_graph_batch *batch) {
             p->n = r->g.n;
             p->m = r->g.m;
             p->arcs = r->g.arcs;
+            p->coverage = r->coverage;
             return true;
         }
     }
@@ -672,6 +726,18 @@ static bool describe_scope(yyjson_mut_doc *d, yyjson_mut_val *o, const graph_run
            yyjson_mut_obj_add_uint(d, work, "checker_edge_visits", r->work.checker_edges);
 }
 
+static bool describe_coverage(yyjson_mut_doc *d, yyjson_mut_val *o, const coverage_state *c) {
+    yyjson_mut_val *v = yyjson_mut_obj_add_obj(d, o, "coverage");
+    if (!v || !yyjson_mut_obj_add_str(d, v, "recording_status", c->recording) ||
+        !yyjson_mut_obj_add_bool(d, v, "unresolved_calls_complete", c->calls_complete))
+        return false;
+    yyjson_mut_val *gaps = yyjson_mut_obj_add_obj(d, v, "files_with_gaps");
+    for (unsigned i = 0; gaps && i < c->count; i++)
+        if (!yyjson_mut_obj_add_int(d, gaps, c->gaps[i].kind, c->gaps[i].files))
+            return false;
+    return gaps && (!c->more || yyjson_mut_obj_add_bool(d, v, "more_kinds", true));
+}
+
 static bool describe(yyjson_mut_doc *doc, yyjson_mut_val *o, const graph_run *r) {
     graph_args a = r->args;
     if (!yyjson_mut_obj_add_str(doc, o, "project", r->project) ||
@@ -686,7 +752,7 @@ static bool describe(yyjson_mut_doc *doc, yyjson_mut_val *o, const graph_run *r)
         !yyjson_mut_obj_add_bool(doc, o, "replay", a.certificate != NULL) ||
         !yyjson_mut_obj_add_str(doc, o, "certificate", r->certificate))
         return false;
-    return describe_scope(doc, o, r) &&
+    return describe_coverage(doc, o, &r->coverage) && describe_scope(doc, o, r) &&
            (!a.from || yyjson_mut_obj_add_str(doc, o, "from", a.from)) &&
            (!a.to || yyjson_mut_obj_add_str(doc, o, "to", a.to)) &&
            (!a.via || yyjson_mut_obj_add_str(doc, o, "via", a.via));

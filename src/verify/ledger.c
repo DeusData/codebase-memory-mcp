@@ -585,6 +585,22 @@ static bool record_result(batch *b, const evaluation *e, yyjson_val *o) {
            (!eq(e->verdict, "UNKNOWN") || tally(b, s->unknown_by_status, e->status));
 }
 
+/* A decisive row must carry the limits of its claim. An eligible proof over a
+ * graph with recorded gaps must not read like a statement about the source. */
+static bool row_limits(batch *b, yyjson_mut_val *row, yyjson_val *o) {
+    static const char *const keys[] = {"subject", "scope", "assumption"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++) {
+        const char *value = str(o, keys[i]);
+        if (value && !yyjson_mut_obj_add_strcpy(b->out, row, keys[i], value))
+            return false;
+    }
+    yyjson_val *coverage = yyjson_obj_get(o, "coverage");
+    if (!coverage)
+        return true;
+    yyjson_mut_val *copy = yyjson_val_mut_copy(b->out, coverage);
+    return copy && yyjson_mut_obj_add_val(b->out, row, "coverage", copy);
+}
+
 static bool report(batch *b, claim *c, evaluation *e, yyjson_val *o) {
     bool proven = eq(e->verdict, "PROVEN"), refuted = eq(e->verdict, "DISPROVEN");
     if (e->drift)
@@ -626,7 +642,8 @@ static bool report(batch *b, claim *c, evaluation *e, yyjson_val *o) {
              yyjson_mut_obj_add_str(b->out, row, "root_blocker", c->root_blocker))) &&
            (!reason || yyjson_mut_obj_add_strcpy(b->out, row, "reason", reason)) &&
            (!str(o, "binding") ||
-            yyjson_mut_obj_add_strcpy(b->out, row, "binding", str(o, "binding")));
+            yyjson_mut_obj_add_strcpy(b->out, row, "binding", str(o, "binding"))) &&
+           (eq(e->verdict, "UNKNOWN") || row_limits(b, row, o));
 }
 
 /* A projection of live evaluations only. Never infer proof authority from a

@@ -474,6 +474,71 @@ error:
     return NULL;
 }
 
+/* An eligible graph proof must show the recorded gaps of its index in every
+ * row, including rows served from a shared projection. */
+TEST(verify_ledger_rows_show_limits) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "p", "."), CBM_STORE_OK);
+    int64_t ids[2];
+    const char *names[] = {"A", "B"};
+    for (int i = 0; i < 2; i++) {
+        cbm_node_t n = {
+            .project = "p", .name = names[i], .qualified_name = names[i], .label = "Function"};
+        ids[i] = cbm_store_upsert_node(s, &n);
+        ASSERT(ids[i] > 0);
+    }
+    cbm_edge_t edge = {.project = "p", .source_id = ids[0], .target_id = ids[1], .type = "CALLS"};
+    ASSERT(cbm_store_insert_edge(s, &edge) > 0);
+#define NO_PATH(id)                                                                 \
+    "{\"id\":\"" id "\",\"request\":{\"action\":\"check\",\"edge_type\":\"CALLS\"," \
+    "\"rule\":\"no_path\",\"from\":\"B\",\"to\":\"A\"}}"
+    const char *manifest = "{\"run\":\"gaps\",\"claims\":[" NO_PATH("one") "," NO_PATH("two") "]}";
+#undef NO_PATH
+    const char *error = NULL;
+    char *raw = hv_live_batch(s, "p", manifest, NULL, NULL, &error);
+    ASSERT(raw && strstr(raw, "\"recording_status\":\"unavailable\""));
+    cbm_free(CBM_MEM_CLASS_OTHER, raw);
+
+    ASSERT_EQ(cbm_store_upsert_file_hash(s, "p", "broken.py", "x", 0, 1), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_upsert_file_hash(s, "p", "calls.py", "x", 0, 1), CBM_STORE_OK);
+    cbm_coverage_row_t rows[] = {
+        {.rel_path = "broken.py", .kind = "parse_partial", .detail = "2-4"},
+        {.rel_path = "calls.py", .kind = "unresolved_calls", .detail = "[]"}};
+    cbm_coverage_meta_t meta = {.project = "p",
+                                .generation = "g",
+                                .index_mode = "full",
+                                .recorded_at = "g",
+                                .recording_status = "complete",
+                                .hash_records_complete = true,
+                                .unresolved_calls_complete = true,
+                                .coverage_version = CBM_UNRESOLVED_CALL_COVERAGE_VERSION};
+    ASSERT_EQ(cbm_store_coverage_replace_ex(s, "p", rows, 2, &meta), CBM_STORE_OK);
+    raw = hv_live_batch(s, "p", manifest, NULL, NULL, &error);
+    yyjson_doc *doc = raw ? yyjson_read(raw, strlen(raw), 0) : NULL;
+    yyjson_val *claims = yyjson_obj_get(yyjson_doc_get_root(doc), "claims");
+    ASSERT_EQ(yyjson_arr_size(claims), 2);
+    size_t i, count;
+    yyjson_val *row;
+    yyjson_arr_foreach(claims, i, count, row) {
+        ASSERT(yyjson_equals_str(yyjson_obj_get(row, "verdict"), "PROVEN"));
+        ASSERT(yyjson_equals_str(yyjson_obj_get(row, "subject"), "graph"));
+        const char *scope = yyjson_get_str(yyjson_obj_get(row, "scope"));
+        ASSERT(scope && strstr(scope, "source completeness unknown"));
+        yyjson_val *coverage = yyjson_obj_get(row, "coverage");
+        ASSERT(yyjson_equals_str(yyjson_obj_get(coverage, "recording_status"), "complete"));
+        ASSERT(yyjson_get_bool(yyjson_obj_get(coverage, "unresolved_calls_complete")));
+        yyjson_val *gaps = yyjson_obj_get(coverage, "files_with_gaps");
+        ASSERT_EQ(yyjson_get_int(yyjson_obj_get(gaps, "parse_partial")), 1);
+        ASSERT_EQ(yyjson_get_int(yyjson_obj_get(gaps, "unresolved_calls")), 1);
+    }
+    yyjson_doc_free(doc);
+    cbm_free(CBM_MEM_CLASS_OTHER, raw);
+    cbm_store_close(s);
+    ASSERT(selected(NULL, BASE, NULL, 0, "\"assumption\":\"C11"));
+    PASS();
+}
+
 TEST(verify_ledger_revision_comparison) {
     char base[512], candidate[512];
     cbm_store_t *before = revision_graph("previous", true, base, sizeof(base));
@@ -810,6 +875,7 @@ SUITE(verify_ledger) {
     RUN_TEST(verify_ledger_ephemeral_limits);
     RUN_TEST(verify_ledger_live_overlay);
     RUN_TEST(verify_ledger_overlay_unknown);
+    RUN_TEST(verify_ledger_rows_show_limits);
     RUN_TEST(verify_ledger_export_pages);
     RUN_TEST(verify_ledger_atomic_and_bounded);
     RUN_TEST(verify_ledger_foreign_db);
