@@ -25615,6 +25615,51 @@ TEST(axios_baseurl_constants_in_file_order_issue3366) {
     PASS();
 }
 
+/* The work for N clients that name N constants, each made of the one before it, and of a
+ * long text that many constants name. */
+static uint64_t axios_base_url_work(int n) {
+    enum { LINE = 128, LONG = 4000 };
+    size_t cap = (size_t)n * LINE * 3 + LONG + LINE;
+    char *src = malloc(cap);
+    if (!src) {
+        return 0;
+    }
+    size_t at =
+        (size_t)snprintf(src, cap, "import axios from 'axios';\nconst c0 = '/v';\nconst big = '/");
+    memset(src + at, 'x', LONG);
+    at += LONG;
+    at += (size_t)snprintf(src + at, cap - at, "';\n");
+    for (int i = 1; i <= n; i++) {
+        at += (size_t)snprintf(src + at, cap - at,
+                               "const c%d = c%d;\nconst b%d = big + '';\n"
+                               "export const k%d = axios.create({ baseURL: c%d });\n",
+                               i, i - 1, i, i, i);
+    }
+    uint64_t before = cbm_extract_test_js_base_url_work();
+    CBMFileResult *r = extract(src, CBM_LANG_TYPESCRIPT, "t", "src/many.ts");
+    uint64_t work = cbm_extract_test_js_base_url_work() - before;
+    char last[32];
+    snprintf(last, sizeof(last), "k%d", n);
+    const char *url = axios_base_url_of(r, last);
+    bool ok = url && strcmp(url, "/v") == 0;
+    cbm_free_result(r);
+    free(src);
+    return ok ? work : 0;
+}
+
+/* Twice the clients and constants are twice the work: each constant is worked out once,
+ * and a text that is too long for a base URL is not read at all. */
+TEST(axios_baseurl_constants_are_read_once) {
+    uint64_t one = axios_base_url_work(200);
+    uint64_t two = axios_base_url_work(400);
+    printf("  [base url] work %llu, twice the file %llu\n", (unsigned long long)one,
+           (unsigned long long)two);
+    ASSERT_GT(one, 200);
+    ASSERT_LT(two, one * 5 / 2);
+    ASSERT_LT(one, 200 * 20);
+    PASS();
+}
+
 /* #3366: static baseURL resolution for axios.create({ baseURL: ... }). */
 TEST(axios_baseurl_static_expressions_issue3366) {
     const char *src =
@@ -25684,6 +25729,7 @@ SUITE(extraction) {
     RUN_TEST(go_constant_carries_its_grpc_service_issue3537);
     RUN_TEST(axios_baseurl_static_expressions_issue3366);
     RUN_TEST(axios_baseurl_constants_in_file_order_issue3366);
+    RUN_TEST(axios_baseurl_constants_are_read_once);
 #ifdef _WIN32
     RUN_TEST(extraction_marker_round_trips_non_ascii_environment_path);
 #endif

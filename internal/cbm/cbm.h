@@ -2153,6 +2153,8 @@ void cbm_extract_test_scope_reentry_fail_after(int successful_pushes);
 /* Work of building Go structs' embedded-type texts (field-list entries
  * visited plus spelling bytes): the growth test counts it at three sizes. */
 uint64_t cbm_extract_test_go_embedded_work(void);
+// Bytes and pieces read for the base URLs of axios clients (extract_defs.c).
+uint64_t cbm_extract_test_js_base_url_work(void);
 /* Mark every definition with one of these short names, or whose qualified name
  * ends in an entry that has a '.' (at a '.' boundary), CBM_PROP_TYPED_ONLY as
  * extraction ends, in any language (NULL-terminated list, borrowed until reset

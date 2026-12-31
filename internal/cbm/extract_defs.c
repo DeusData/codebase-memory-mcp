@@ -14471,12 +14471,34 @@ enum {
     JS_MIN_DYNAMIC_SUFFIX_LEN = 2
 };
 
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+static _Atomic uint64_t g_js_base_url_work;
+uint64_t cbm_extract_test_js_base_url_work(void) {
+    return atomic_load_explicit(&g_js_base_url_work, memory_order_relaxed);
+}
+#define JS_BASE_URL_WORK(n) \
+    atomic_fetch_add_explicit(&g_js_base_url_work, (uint64_t)(n), memory_order_relaxed)
+#else
+#define JS_BASE_URL_WORK(n) ((void)0)
+#endif
+
+/* The text of a node that can be part of a base URL; NULL for a longer one. */
+static char *js_base_url_text(CBMArena *a, TSNode node, const char *source) {
+    uint32_t len = ts_node_end_byte(node) - ts_node_start_byte(node);
+    JS_BASE_URL_WORK(SKIP_ONE);
+    if (len >= JS_BASE_URL_MAX_LEN + PAIR_LEN) {
+        return NULL;
+    }
+    JS_BASE_URL_WORK(len);
+    return cbm_node_text(a, node, source);
+}
+
 /* Unquote a plain JS/TS string literal (no escapes or embedded double quotes). */
 static const char *js_plain_string_text(CBMArena *a, TSNode node, const char *source) {
     if (ts_node_is_null(node) || strcmp(ts_node_type(node), "string") != 0) {
         return NULL;
     }
-    char *text = cbm_node_text(a, node, source);
+    char *text = js_base_url_text(a, node, source);
     size_t len = text ? strlen(text) : 0;
     if (len < PAIR_LEN || strchr(text, '\\') != NULL) {
         return NULL;
@@ -14590,7 +14612,7 @@ static const char *js_template_pieces(CBMArena *a, const CBMHashTable *consts, T
             return NULL;
         }
         if (strcmp(ck, "string_fragment") == 0) {
-            char *frag = cbm_node_text(a, child, source);
+            char *frag = js_base_url_text(a, child, source);
             if (!frag || strchr(frag, '\\') != NULL || strchr(frag, '"') != NULL) {
                 return NULL;
             }
