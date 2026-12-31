@@ -810,6 +810,21 @@ static uint64_t sig_fold_submodules(uint64_t h, FILE *fp, const project_state_t 
     }
     return h;
 }
+
+/* The submodule config belongs to the repository root, not necessarily the
+ * watched monorepo sub-directory. Skip only a proven absent file: inspection
+ * errors and unusual path types retain the old probe rather than risking a
+ * missed dirty submodule. */
+static bool git_submodule_probe_needed(const project_state_t *state) {
+    char path[CBM_SZ_4K];
+    int written =
+        snprintf(path, sizeof(path), "%s/%s.gitmodules", state->root_path, state->repo_cdup);
+    if (written <= 0 || (size_t)written >= sizeof(path)) {
+        return true;
+    }
+    cbm_path_info_t info;
+    return watcher_path_info(path, &info) != CBM_PATH_INFO_ABSENT;
+}
 #endif
 
 /* Signature of the current dirty state: FNV-1a over the entries of
@@ -920,22 +935,25 @@ static watcher_git_status_t git_dirty_signature(cbm_watcher_t *w, project_state_
      * $displaypath set to the submodule's path. The path is printed as a token
      * of its own and joined onto the entries by sig_fold_submodules, so paths
      * and file names are read back exactly as git reports them. */
-    const char *submodule_argv[] = {
-        "git",
-        "--no-optional-locks",
-        "-C",
-        state->root_path,
-        "submodule",
-        "foreach",
-        "--quiet",
-        "--recursive",
-        "printf '%s\\0' \"$displaypath\"; "
-        "git status --porcelain -uall -z 2>/dev/null; "
-        "printf '\\0'",
-        NULL,
-    };
-    watcher_git_status_t submodule_status =
-        watcher_git_run(w, state, submodule_argv, WATCHER_GIT_OUTPUT_MAX, &output);
+    watcher_git_status_t submodule_status = WATCHER_GIT_COMMAND_FAILED;
+    if (git_submodule_probe_needed(state)) {
+        const char *submodule_argv[] = {
+            "git",
+            "--no-optional-locks",
+            "-C",
+            state->root_path,
+            "submodule",
+            "foreach",
+            "--quiet",
+            "--recursive",
+            "printf '%s\\0' \"$displaypath\"; "
+            "git status --porcelain -uall -z 2>/dev/null; "
+            "printf '\\0'",
+            NULL,
+        };
+        submodule_status =
+            watcher_git_run(w, state, submodule_argv, WATCHER_GIT_OUTPUT_MAX, &output);
+    }
     if (submodule_status == WATCHER_GIT_OK) {
         fp = cbm_fopen(output.path, "rb");
         if (!fp) {
