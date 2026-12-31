@@ -1788,9 +1788,19 @@ static const CBMType *cs_eval_invocation_type(CSLSPContext *ctx, TSNode call) {
         if (!type_qn)
             return cbm_type_unknown();
 
+        int outer_args = ctx->call_args;
+        ctx->call_args = cs_count_args(ts_node_child_by_field_name(call, "arguments", 9)) + 1;
         const CBMRegisteredFunc *f = cs_lookup_method(ctx, type_qn, bare_name);
+        ctx->call_args = outer_args;
         if (!f)
             f = cs_lookup_extension(ctx, type_qn, bare_name);
+        /* None fits, and no base is unknown: what the parse has of the
+         * parameters is then not all. */
+        if (!f && cs_ancestry_known(ctx, type_qn)) {
+            ctx->call_args = 0;
+            f = cs_lookup_method(ctx, type_qn, bare_name);
+            ctx->call_args = outer_args;
+        }
         if (!f || !f->signature)
             return cbm_type_unknown();
         if (f->signature->kind == CBM_TYPE_FUNC && f->signature->data.func.return_types &&

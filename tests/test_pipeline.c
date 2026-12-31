@@ -44816,6 +44816,52 @@ TEST(pipeline_csharp_only_parameters_are_counted) {
     PASS();
 }
 
+static const char *const cs_ret_files[] = {"Kinds.cs", "Low.cs", "Top.cs", "Use.cs"};
+static const char *const cs_ret_contents[] = {
+    ("namespace N;\n"
+     "\n"
+     "public class A\n"
+     "{\n"
+     "    public void Run() { }\n"
+     "}\n"
+     "\n"
+     "public class B\n"
+     "{\n"
+     "    public void Run() { }\n"
+     "}\n"),
+    ("namespace N;\n"
+     "\n"
+     "public class Low : Top\n"
+     "{\n"
+     "    public A Go(int a) { return null; }\n"
+     "}\n"),
+    ("namespace N;\n"
+     "\n"
+     "public class Top\n"
+     "{\n"
+     "    public B Go(int a, int b) { return null; }\n"
+     "}\n"),
+    ("using N;\n"
+     "\n"
+     "namespace N.U;\n"
+     "\n"
+     "public class Use\n"
+     "{\n"
+     "    public void One(Low low) { low.Go(1).Run(); }\n"
+     "    public void Two(Low low) { low.Go(1, 2).Run(); }\n"
+     "}\n")};
+static const cs_wanted_call_t cs_ret_calls[] = {{"Use.Use.One", "Kinds.A.Run", true},
+                                                {"Use.Use.Two", "Kinds.B.Run", true},
+                                                {"Use.Use.Two", "Kinds.A.Run", false}};
+
+/* `low.Go(1, 2).Run()`: Low's own Go takes one argument, so it is Top's Go and
+ * the class that one returns. */
+TEST(pipeline_csharp_return_type_of_the_overload_that_fits) {
+    ASSERT_TRUE(cs_calls_on_routes(cs_ret_files, cs_ret_contents, 4, cs_ret_calls,
+                                   (int)(sizeof(cs_ret_calls) / sizeof(cs_ret_calls[0]))));
+    PASS();
+}
+
 /* C# local functions do not have graph nodes yet. Their calls must stay
  * attributed to the enclosing method, whose definition span contains the call
  * site, instead of falling back to the file node (#2964). */
@@ -62190,6 +62236,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_calls_inside_nested_type_issue2876);
     RUN_TEST(pipeline_csharp_member_of_cross_file_base_issue2876);
     RUN_TEST(pipeline_csharp_member_type_is_read_with_its_files_usings);
+    RUN_TEST(pipeline_csharp_return_type_of_the_overload_that_fits);
     RUN_TEST(pipeline_csharp_only_parameters_are_counted);
     RUN_TEST(pipeline_csharp_alias_of_the_declaring_file_counts);
     RUN_TEST(pipeline_csharp_using_inside_a_namespace_counts);
