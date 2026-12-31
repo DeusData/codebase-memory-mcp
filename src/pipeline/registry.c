@@ -1975,6 +1975,18 @@ static bool cpp_template_names_function(const char *name, size_t len) {
     return false;
 }
 
+/* Behind the `>` that closes the `<` at `p`, NULL without one. */
+static const char *cpp_template_end(const char *p) {
+    int depth = 0;
+    for (; *p; p++) {
+        depth += *p == '<';
+        if (*p == '>' && --depth == 0) {
+            return p + 1;
+        }
+    }
+    return NULL;
+}
+
 bool cbm_cpp_field_type_callable(const char *type_text) {
     if (!type_text || !type_text[0]) {
         return true;
@@ -2013,7 +2025,10 @@ bool cbm_cpp_field_type_callable(const char *type_text) {
             }
         }
         if (p[n] == '<') {
-            return cpp_template_names_function(p, n);
+            /* `Traits<int>::Callback` is a plain name again, and of a text that was
+             * cut off nobody knows how it goes on. */
+            const char *q = cpp_template_end(p + n);
+            return !q || strstr(q, "::") || cpp_template_names_function(p, n);
         }
         for (size_t i = 0; i < sizeof(numbers) / sizeof(numbers[0]); i++) {
             if (strlen(numbers[i]) == n && strncmp(p, numbers[i], n) == 0) {

@@ -703,7 +703,7 @@ bool cbm_suppress_bare_field_ref(CBMLanguage lang, bool is_member_access, const 
  * `Array1D<double>`. `grid(i)` on such a member reads an element through
  * operator(), as VB indexing does; it does not call the member. True for a
  * function pointer, for `std::function<...>` and its kin, and for a plain type
- * name, which may be a typedef of either. Pure; unit-tested in
+ * name, `Traits<T>::Callback` among them, which may be a typedef of either. Pure; unit-tested in
  * test_registry.c. */
 bool cbm_cpp_field_type_callable(const char *type_text);
 

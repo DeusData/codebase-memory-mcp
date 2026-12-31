@@ -2749,6 +2749,11 @@ TEST(cpp_field_type_says_whether_it_can_be_called) {
     ASSERT_TRUE(cbm_cpp_field_type_callable("std::function<void(int)>"));
     ASSERT_TRUE(cbm_cpp_field_type_callable("llvm::function_ref<bool(int)>"));
     ASSERT_TRUE(cbm_cpp_field_type_callable("folly::Function<void()>"));
+    /* A name behind the arguments is a plain name, and so is a text cut off. */
+    ASSERT_TRUE(cbm_cpp_field_type_callable("Traits<int>::Callback"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable("const Traits<std::pair<int, int>>::Callback &"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable("Array1D<std::pair<int"));
+    ASSERT_FALSE(cbm_cpp_field_type_callable("Array1D<std::pair<int, a::b>>"));
     /* A plain name may be a typedef of a function type. */
     ASSERT_TRUE(cbm_cpp_field_type_callable("close_cb"));
     ASSERT_TRUE(cbm_cpp_field_type_callable("interval_t"));
