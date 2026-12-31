@@ -1556,6 +1556,11 @@ typedef struct CBMFileResult {
      * unified-extractor defs stay). Set by cbm_extract_file_ex, honoured by
      * cbm_pxc_dispatch_file -- one site for every language. */
     bool lsp_skipped;
+    /* The per-file walk met a member name with no object in front of it (`total` or
+     * `Base::total` in a C++ method, `Deck { total }` in Rust) whose type, or a base
+     * of it, is declared in another file: only the cross-file resolve can say whose
+     * member it is. */
+    bool open_member_names;
     /* The unified walk stopped at its CPU budget: defs/calls/usages found up
      * to that point are kept, the rest of the file is not walked. Implies
      * lsp_skipped. */

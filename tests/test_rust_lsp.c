@@ -7664,7 +7664,65 @@ TEST(rustlsp_followup_b_pathological_no_hang) {
     cbm_free_result(r); PASS();
 }
 
+#include "lsp/lsp_work.h"
+
+static int rust_field_rows(const CBMFileResult *r, const char *target) {
+    int n = 0;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *row = &r->resolved_calls.items[i];
+        n += row->kind == CBM_RESOLVED_FIELD_REFERENCE && strstr(row->callee_qn, target);
+    }
+    return n;
+}
+
+/* The object of every link of `s.p.p.p.x` is the link before it: the chain is
+ * read once, from its object outwards. */
+TEST(rustlsp_field_chain_is_read_once) {
+    enum { SHORT = 100, TIMES = 4, CAP = 4096 };
+    uint64_t work[2];
+    int rows[2];
+    for (int i = 0; i < 2; i++) {
+        char src[CAP];
+        int pos = snprintf(src, sizeof(src),
+                           "struct S { p: Box<S>, x: i32 }\nfn f(s: &S) -> i32 {\n    s");
+        for (int k = 0; k < (i ? SHORT * TIMES : SHORT); k++) {
+            pos += snprintf(src + pos, sizeof(src) - (size_t)pos, ".p");
+        }
+        (void)snprintf(src + pos, sizeof(src) - (size_t)pos, ".x\n}\n");
+        (void)cbm_lsp_work_take();
+        CBMFileResult *r = extract_rust(src);
+        work[i] = cbm_lsp_work_take();
+        ASSERT_NOT_NULL(r);
+        rows[i] = rust_field_rows(r, "S.p");
+        cbm_free_result(r);
+    }
+    printf("    field_chain: %d links work=%llu, %d links work=%llu\n", SHORT,
+           (unsigned long long)work[0], SHORT * TIMES, (unsigned long long)work[1]);
+    ASSERT_EQ(rows[0], SHORT);
+    ASSERT_EQ(rows[1], SHORT * TIMES);
+    ASSERT_LT(work[1], work[0] * (TIMES + 2));
+    PASS();
+}
+
+/* A pattern names its fields once, however often the match around it is evaluated. */
+TEST(rustlsp_pattern_fields_are_published_once) {
+    CBMFileResult *r = extract_rust("struct P { a: Q }\nstruct Q { b: R }\nstruct R { c: i32 }\n"
+                                    "fn f(v: P) -> i32 {\n"
+                                    "    (match v {\n        P { a } => a,\n    }).b.c\n}\n");
+    ASSERT_NOT_NULL(r);
+    int a = rust_field_rows(r, "P.a");
+    int b = rust_field_rows(r, "Q.b");
+    int c = rust_field_rows(r, "R.c");
+    cbm_free_result(r);
+    ASSERT_EQ(a, 1);
+    ASSERT_EQ(b, 1);
+    ASSERT_EQ(c, 1);
+    PASS();
+}
+
 void suite_rust_lsp(void) {
+    RUN_TEST(rustlsp_field_chain_is_read_once);
+    RUN_TEST(rustlsp_pattern_fields_are_published_once);
     /* Free function dispatch */
     RUN_TEST(rustlsp_free_function_call);
     RUN_TEST(rustlsp_two_free_functions);

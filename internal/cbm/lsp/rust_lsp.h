@@ -267,7 +267,13 @@ typedef struct {
      * re-invocations have no distinct source site to attribute. Reset at each
      * top-level invocation so distinct source sites keep their attribution. */
     CBMNegMemo macro_memo;
+    /* The access whose field is being looked up: rust_lookup_field publishes the
+     * owner it finds there. Null: the lookup only asks for a type. */
     TSNode field_site;
+    /* > 0 while an expression is evaluated: its patterns bind names but publish
+     * nothing, the walk comes to them itself. */
+    int evaluating;
+    bool open_member_names; /* see CBMFileResult.open_member_names */
 } RustLSPContext;
 
 /* Initialise an empty context for processing one file. */

@@ -5393,12 +5393,16 @@ static void resolve_capture_coverage(const resolve_ctx_t *rc, const char *rel,
  * header is known only to the cross-file pass. A member access that still has
  * no owner is therefore a request for that pass, exactly like an unqualified
  * call site -- without it a file with no pending call would keep none of its
- * edges onto header-declared fields. */
+ * edges onto header-declared fields. A name without an object leaves no such
+ * mark in the records, so the walk says it itself (open_member_names). */
 static bool pp_has_unowned_c_member(const CBMFileResult *result, CBMLanguage lang,
                                     const char *rel) {
     bool by_owner = cbm_c_member_rule_file(lang, rel);
     if (!by_owner && lang != CBM_LANG_CPP && lang != CBM_LANG_RUST) {
         return false;
+    }
+    if (result->open_member_names) {
+        return true;
     }
     int call_count = by_owner ? result->calls.count : 0;
     cbm_pipeline_lsp_field_index_t field_index = {0};

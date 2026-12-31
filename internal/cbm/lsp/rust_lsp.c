@@ -66,6 +66,10 @@ static void rust_collect_bounds_from_text(RustLSPContext *ctx, const char *text)
 static void rust_record_type_param_bound(RustLSPContext *ctx, const char *param_name,
                                          const char *trait_qn);
 static void rust_bind_pattern(RustLSPContext *ctx, TSNode pattern, const CBMType *type);
+static const CBMType *rust_eval_field_step(RustLSPContext *ctx, const CBMType *recv, TSNode field);
+
+static const TSNode RUST_NO_NODE = {{0, 0, 0, 0}, NULL, NULL};
+
 static const CBMType *rust_deref_step(RustLSPContext *ctx, const CBMType *t);
 
 void rust_lsp_init(RustLSPContext *ctx, CBMArena *arena, const char *source, int source_len,
@@ -2040,30 +2044,7 @@ const CBMType *rust_eval_expr_type(RustLSPContext *ctx, TSNode node) {
         if (ts_node_is_null(value) || ts_node_is_null(field)) {
             return cbm_type_unknown();
         }
-        const CBMType *recv = rust_eval_expr_type(ctx, value);
-        const char *fk = ts_node_type(field);
-        if (strcmp(fk, "integer_literal") == 0) {
-            /* Tuple field access. */
-            if (recv) {
-                const CBMType *base = recv;
-                while (base && base->kind == CBM_TYPE_REFERENCE) {
-                    base = base->data.reference.elem;
-                }
-                if (base && base->kind == CBM_TYPE_TUPLE) {
-                    char *idx_text = rust_node_text(ctx, field);
-                    int idx = atoi(idx_text);
-                    if (idx >= 0 && idx < base->data.tuple.count) {
-                        return base->data.tuple.elems[idx];
-                    }
-                }
-            }
-            return cbm_type_unknown();
-        }
-        char *fname = rust_node_text(ctx, field);
-        if (!fname) {
-            return cbm_type_unknown();
-        }
-        return rust_eval_member_access(ctx, recv, fname, true);
+        return rust_eval_field_step(ctx, rust_eval_expr_type(ctx, value), field);
     }
 
     /* call_expression: any callable invocation. */
@@ -2728,8 +2709,10 @@ const CBMType *rust_eval_expr_type(RustLSPContext *ctx, TSNode node) {
                     continue;
                 CBMScope *saved = ctx->current_scope;
                 ctx->current_scope = cbm_scope_push(ctx->arena, ctx->current_scope);
+                ctx->evaluating++;
                 if (!ts_node_is_null(pat))
                     rust_bind_pattern(ctx, pat, scrutinee);
+                ctx->evaluating--;
                 const CBMType *arm_type = rust_eval_expr_type(ctx, v);
                 ctx->current_scope = saved;
                 if (!arm_type || cbm_type_is_unknown(arm_type))
@@ -2826,6 +2809,25 @@ const CBMType *rust_eval_expr_typed(RustLSPContext *ctx, TSNode node, const CBMT
         return expected; /* refine NAMED → TEMPLATE with args */
     }
     return synth;
+}
+
+/* `recv.field`: a tuple's element or the named field. */
+static const CBMType *rust_eval_field_step(RustLSPContext *ctx, const CBMType *recv, TSNode field) {
+    CBM_LSP_WORK(1);
+    if (strcmp(ts_node_type(field), "integer_literal") != 0) {
+        return rust_eval_member_access(ctx, recv, rust_node_text(ctx, field), true);
+    }
+    while (recv && recv->kind == CBM_TYPE_REFERENCE) {
+        recv = recv->data.reference.elem;
+    }
+    if (recv && recv->kind == CBM_TYPE_TUPLE) {
+        const char *text = rust_node_text(ctx, field);
+        int idx = text ? atoi(text) : -1;
+        if (idx >= 0 && idx < recv->data.tuple.count) {
+            return recv->data.tuple.elems[idx];
+        }
+    }
+    return cbm_type_unknown();
 }
 
 /* Member access type: returns the CBMType for `recv.field_or_method`.
@@ -4407,6 +4409,27 @@ static void rust_resolve_macro_arg_exprs(RustLSPContext *ctx, TSNode invocation,
  * 9. Statement / pattern binding
  * ════════════════════════════════════════════════════════════════════ */
 
+/* The type of the field that a struct literal or pattern of the type `type_qn`
+ * names at `site`, with the owner published (rust_lookup_field). A type of
+ * another file of the project is asked for in the cross-file resolve. */
+static const CBMType *rust_named_field(RustLSPContext *ctx, const char *type_qn, const char *name,
+                                       TSNode site) {
+    const size_t root = ctx->module_qn ? strcspn(ctx->module_qn, ".") : 0;
+    if (!type_qn || (!cbm_registry_lookup_type(ctx->registry, type_qn) &&
+                     strncmp(type_qn, ctx->module_qn ? ctx->module_qn : "", root) == 0)) {
+        ctx->open_member_names = true;
+    }
+    if (!type_qn) {
+        return cbm_type_unknown();
+    }
+    if (ctx->evaluating == 0) {
+        ctx->field_site = site;
+    }
+    const CBMType *type = rust_lookup_field(ctx, type_qn, name, 0);
+    ctx->field_site = RUST_NO_NODE;
+    return type ? type : cbm_type_unknown();
+}
+
 /* Recursively bind every identifier inside a pattern node to the given
  * fallback type. Handles tuple_pattern, struct_pattern, tuple_struct_pattern,
  * ref_pattern, mut_pattern, captured_pattern, identifier. */
@@ -4508,12 +4531,7 @@ static void rust_bind_pattern(RustLSPContext *ctx, TSNode pattern, const CBMType
                 char *fname = rust_node_text(ctx, name_node);
                 if (!fname)
                     continue;
-                ctx->field_site = name_node;
-                const CBMType *ft =
-                    type_qn ? rust_lookup_field(ctx, type_qn, fname, 0) : cbm_type_unknown();
-                ctx->field_site = (TSNode){0};
-                if (!ft)
-                    ft = cbm_type_unknown();
+                const CBMType *ft = rust_named_field(ctx, type_qn, fname, name_node);
                 if (!ts_node_is_null(pat_node)) {
                     rust_bind_pattern(ctx, pat_node, ft);
                 } else {
@@ -4523,11 +4541,8 @@ static void rust_bind_pattern(RustLSPContext *ctx, TSNode pattern, const CBMType
                        strcmp(fk, "identifier") == 0) {
                 char *fname = rust_node_text(ctx, fp);
                 if (fname && strcmp(fname, "_") != 0) {
-                    ctx->field_site = fp;
-                    const CBMType *ft =
-                        type_qn ? rust_lookup_field(ctx, type_qn, fname, 0) : cbm_type_unknown();
-                    ctx->field_site = (TSNode){0};
-                    cbm_scope_bind(ctx->current_scope, fname, ft ? ft : cbm_type_unknown());
+                    cbm_scope_bind(ctx->current_scope, fname,
+                                   rust_named_field(ctx, type_qn, fname, fp));
                 }
             }
         }
@@ -5516,8 +5531,6 @@ static void rust_bind_for_pattern(RustLSPContext *ctx, TSNode node) {
 
 static void rust_resolve_calls_in_node(RustLSPContext *ctx, TSNode node);
 
-static const TSNode RUST_NO_NODE = {{0, 0, 0, 0}, NULL, NULL};
-
 /* The children of `node` but `skip_a` and `skip_b`, in order. */
 static void rust_resolve_children_except(RustLSPContext *ctx, TSNode node, TSNode skip_a,
                                          TSNode skip_b) {
@@ -5575,6 +5588,37 @@ static void rust_resolve_condition(RustLSPContext *ctx, TSNode cond) {
     rust_resolve_calls_in_node(ctx, cond);
 }
 
+/* `a.b.c`: the owner of every field of the chain, from its object outwards, so that
+ * no part is evaluated twice; then the object itself. */
+static void rust_resolve_field_chain(RustLSPContext *ctx, TSNode node) {
+    int count = 0;
+    TSNode object = node;
+    while (!ts_node_is_null(object) && strcmp(ts_node_type(object), "field_expression") == 0) {
+        object = ts_node_child_by_field_name(object, "value", 5);
+        count++;
+    }
+    TSNode *links = cbm_arena_alloc(ctx->arena, (size_t)count * sizeof(*links));
+    if (!links || ts_node_is_null(object)) {
+        return;
+    }
+    TSNode link = node;
+    for (int i = count - 1; i >= 0; i--) {
+        links[i] = link;
+        link = ts_node_child_by_field_name(link, "value", 5);
+    }
+    const CBMType *type = rust_eval_expr_type(ctx, object);
+    for (int i = 0; i < count; i++) {
+        TSNode field = ts_node_child_by_field_name(links[i], "field", 5);
+        if (ts_node_is_null(field)) {
+            break;
+        }
+        ctx->field_site = links[i];
+        type = rust_eval_field_step(ctx, type, field);
+        ctx->field_site = RUST_NO_NODE;
+    }
+    rust_resolve_calls_in_node(ctx, object);
+}
+
 /* Walk every node in a function body, recording calls and refining scope
  * for control-flow constructs that bind variables. */
 #define CBM_RUST_EVAL_STEP_CAP 200000 /* per-file budget */
@@ -5596,19 +5640,16 @@ static void rust_resolve_calls_in_node(RustLSPContext *ctx, TSNode node) {
     /* Bind variables introduced by this statement. */
     rust_process_statement(ctx, node);
 
-    TSNode field = ts_node_child_by_field_name(node, "field", 5);
-    if (strcmp(kind, "field_expression") == 0 && !ts_node_is_null(field)) {
-        const CBMType *object =
-            rust_eval_expr_type(ctx, ts_node_child_by_field_name(node, "value", 5));
-        ctx->field_site = node;
-        rust_eval_member_access(ctx, object, rust_node_text(ctx, field), true);
-        ctx->field_site = (TSNode){0};
-    } else if (strcmp(kind, "struct_expression") == 0) {
+    if (strcmp(kind, "field_expression") == 0) {
+        rust_resolve_field_chain(ctx, node);
+        return;
+    }
+    if (strcmp(kind, "struct_expression") == 0) {
         const CBMType *type = rust_eval_expr_type(ctx, node);
         TSNode body = ts_node_child_by_field_name(node, "body", 4);
-        uint32_t count = type && type->kind == CBM_TYPE_NAMED && !ts_node_is_null(body)
-                             ? ts_node_named_child_count(body)
-                             : 0;
+        const char *type_qn =
+            type && type->kind == CBM_TYPE_NAMED ? type->data.named.qualified_name : NULL;
+        uint32_t count = ts_node_is_null(body) ? 0 : ts_node_named_child_count(body);
         for (uint32_t i = 0; i < count; i++) {
             TSNode item = ts_node_named_child(body, i);
             TSNode name = strcmp(ts_node_type(item), "shorthand_field_initializer") == 0
@@ -5617,9 +5658,7 @@ static void rust_resolve_calls_in_node(RustLSPContext *ctx, TSNode node) {
             if (ts_node_is_null(name)) {
                 continue;
             }
-            ctx->field_site = name;
-            rust_lookup_field(ctx, type->data.named.qualified_name, rust_node_text(ctx, name), 0);
-            ctx->field_site = (TSNode){0};
+            (void)rust_named_field(ctx, type_qn, rust_node_text(ctx, name), name);
         }
     }
 
@@ -7444,6 +7483,7 @@ void cbm_run_rust_lsp_with_manifest(CBMArena *arena, CBMFileResult *result, cons
     }
 
     rust_lsp_process_file(&ctx, root);
+    result->open_member_names = result->open_member_names || ctx.open_member_names;
     rust_copy_resolved_calls(arena, &work_arena, &local_resolved, &result->resolved_calls);
     cbm_arena_destroy(&work_arena);
 }
