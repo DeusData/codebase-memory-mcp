@@ -45252,6 +45252,45 @@ TEST(pipeline_csharp_unknown_base_in_its_own_file) {
     PASS();
 }
 
+static const char *const cs_own_args_files[] = {"Low.cs", "Top.cs"};
+static const char *const cs_own_args_contents[] = {("namespace N;\n"
+                                                    "\n"
+                                                    "public class Low : Top\n"
+                                                    "{\n"
+                                                    "    public void Go(int a) { }\n"
+                                                    "    public void Two(int a) { }\n"
+                                                    "    public void Two(int a, int b) { }\n"
+                                                    "    public void OfBase() { this.Go(1, 2); }\n"
+                                                    "    public void Own() { this.Go(1); }\n"
+                                                    "    public void Second() { this.Two(1, 2); }\n"
+                                                    "}\n"
+                                                    "\n"
+                                                    "public class User\n"
+                                                    "{\n"
+                                                    "    public void Other(Low l) { l.Go(1, 2); }\n"
+                                                    "}\n"),
+                                                   ("namespace N;\n"
+                                                    "\n"
+                                                    "public class Top\n"
+                                                    "{\n"
+                                                    "    public void Go(int a, int b) { }\n"
+                                                    "    public void Two(int a, int b) { }\n"
+                                                    "}\n")};
+static const cs_wanted_call_t cs_own_args_calls[] = {
+    {"Low.Low.OfBase", "Top.Top.Go", true},  {"Low.User.Other", "Top.Top.Go", true},
+    {"Low.Low.OfBase", "Low.Low.Go", false}, {"Low.User.Other", "Low.Low.Go", false},
+    {"Low.Low.Own", "Low.Low.Go", true},     {"Low.Low.Second", "Low.Low.Two", true},
+    {"Low.Low.Second", "Top.Top.Two", false}};
+
+/* The caller stands in the file of the class: `this.Go(1, 2)` is the base's, and
+ * the second overload is a target, too. */
+TEST(pipeline_csharp_arguments_have_to_fit_in_the_own_file) {
+    ASSERT_TRUE(
+        cs_calls_on_routes(cs_own_args_files, cs_own_args_contents, 2, cs_own_args_calls,
+                           (int)(sizeof(cs_own_args_calls) / sizeof(cs_own_args_calls[0]))));
+    PASS();
+}
+
 /* C# local functions do not have graph nodes yet. Their calls must stay
  * attributed to the enclosing method, whose definition span contains the call
  * site, instead of falling back to the file node (#2964). */
@@ -62755,6 +62794,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_calls_inside_nested_type_issue2876);
     RUN_TEST(pipeline_csharp_member_of_cross_file_base_issue2876);
     RUN_TEST(pipeline_csharp_member_type_is_read_with_its_files_usings);
+    RUN_TEST(pipeline_csharp_arguments_have_to_fit_in_the_own_file);
     RUN_TEST(pipeline_csharp_unknown_base_in_its_own_file);
     RUN_TEST(pipeline_csharp_an_interface_gives_no_member);
     RUN_TEST(pipeline_csharp_member_type_out_of_sight_is_not_guessed);

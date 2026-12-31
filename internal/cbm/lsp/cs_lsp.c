@@ -4346,6 +4346,7 @@ void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
     cs_register_seed(&reg, arena);
 
     const char *module_qn = result->module_qn;
+    int first_func = reg.func_count;
 
     /* Phase B: register types + functions from this file's defs. */
     for (int i = 0; i < result->defs.count; i++) {
@@ -4392,7 +4393,6 @@ void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
             memset(&rf, 0, sizeof(rf));
             rf.qualified_name = d->qualified_name;
             rf.short_name = d->name;
-            rf.min_params = -1;
             if (strcmp(d->label, "Method") == 0 && d->parent_class) {
                 rf.receiver_type = d->parent_class;
             }
@@ -4433,31 +4433,27 @@ void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
     cs_collect_imports(&ctx, root);
     result->cs_usings = cs_usings_text(arena, &ctx);
 
-    /* The counted carrier is authoritative even when count is zero. Install it
-     * only after imports are available so textual types use the same local
-     * resolution context as declared returns. A truly absent carrier keeps the
-     * legacy zero-parameter behavior. */
-    for (int i = 0; i < result->defs.count; i++) {
+    /* The parameters of every function, overloads too: the functions stand in the
+     * registry in the order of their definitions. Only now, since the types in
+     * them are read with the imports, like declared returns. */
+    int row = first_func;
+    for (int i = 0; i < result->defs.count && row < reg.func_count; i++) {
         CBMDefinition *d = &result->defs.items[i];
-        if (!d->qualified_name || !d->label ||
-            (strcmp(d->label, "Function") != 0 && strcmp(d->label, "Method") != 0) ||
-            (!d->signature_param_types && d->signature_param_count <= 0)) {
+        if (!d->qualified_name || !d->name || !d->label ||
+            (strcmp(d->label, "Function") != 0 && strcmp(d->label, "Method") != 0)) {
+            continue;
+        }
+        CBMRegisteredFunc *f = &reg.funcs[row++];
+        cs_param_shape(f, d->signature_param_marks, d->signature_param_count);
+        if ((!d->signature_param_types && d->signature_param_count <= 0) || !f->signature ||
+            f->signature->kind != CBM_TYPE_FUNC) {
             continue;
         }
         const CBMType **param_types = cbm_type_materialize_signature_params(
             arena, d->signature_param_types, d->signature_param_count,
             cs_signature_param_type_adapter, &ctx);
-        int first = cs_first_func_row(&reg, &func_rows, &scratch, func_qns, d->qualified_name);
-        for (int j = first >= 0 ? first : reg.func_count; j < reg.func_count; j++) {
-            if (strcmp(reg.funcs[j].qualified_name, d->qualified_name) != 0)
-                continue;
-            const CBMType **return_types = NULL;
-            if (reg.funcs[j].signature && reg.funcs[j].signature->kind == CBM_TYPE_FUNC) {
-                return_types = reg.funcs[j].signature->data.func.return_types;
-            }
-            reg.funcs[j].signature = cbm_type_func(arena, NULL, param_types, return_types);
-            break;
-        }
+        f->signature =
+            cbm_type_func(arena, NULL, param_types, f->signature->data.func.return_types);
     }
 
     /* Now refine return types of registered funcs using ctx (which has using
