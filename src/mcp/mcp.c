@@ -18241,12 +18241,14 @@ static const char MCP_SNIPPET_DEFINITIONS_NOTE[] =
     "above each";
 
 /* List the node's other definitions, without source. Note and list take at most
- * a quarter of the byte budget, so they never crowd out the node's own source;
+ * a quarter of the byte budget, so they never crowd out the node's own source,
+ * and the list ends at MCP_SNIPPET_MAX_DEFINITIONS, since source_mode="full" has
+ * no byte budget and the reply is rendered again for each source added;
  * definitions_total counts every definition. Returns the rows, or NULL when the
  * node has a single definition. */
 static yyjson_mut_val *add_other_definitions(yyjson_mut_doc *doc, yyjson_mut_val *root_obj,
                                              const cbm_node_t *node, size_t byte_budget) {
-    enum { LIST_BUDGET_SHARE = 4 };
+    enum { LIST_BUDGET_SHARE = 4, MCP_SNIPPET_MAX_DEFINITIONS = 50 };
     const char *props = node->properties_json;
     yyjson_doc *pd =
         props && strstr(props, "\"variants\"") ? yyjson_read(props, strlen(props), 0) : NULL;
@@ -18270,7 +18272,7 @@ static yyjson_mut_val *add_other_definitions(yyjson_mut_doc *doc, yyjson_mut_val
         others++;
         used += strlen(file) + sizeof("{\"file_path\":\"\",\"start_line\":12345,\"end_line\":12345,"
                                       "\"source\":\"included\"},");
-        if (used > byte_budget / LIST_BUDGET_SHARE) {
+        if (others > MCP_SNIPPET_MAX_DEFINITIONS || used > byte_budget / LIST_BUDGET_SHARE) {
             continue;
         }
         yyjson_mut_val *row = yyjson_mut_arr_add_obj(doc, rows);

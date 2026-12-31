@@ -5243,6 +5243,15 @@ TEST(tool_get_code_snippet_bounds_other_definitions_issue495) {
         free(inner);
     }
 
+    /* source_mode "full" has no token budget; the list is still limited. */
+    inner = snippet_json_2791(srv, project, "p495.many", ",\"source_mode\":\"full\"", &doc);
+    root = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(root);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root, "definitions_total")), 400);
+    ASSERT_EQ(yyjson_arr_size(yyjson_obj_get(root, "other_definitions")), 50);
+    yyjson_doc_free(doc);
+    free(inner);
+
     cbm_mcp_server_free(srv);
     th_rmtree(tmp);
     PASS();
