@@ -2250,6 +2250,110 @@ TEST(lrp_ts_barrel_parallel_resolver) {
     PASS();
 }
 
+/* The one call or element of `caller`: an edge to `right`, none to `wrong`; a NULL is not
+ * asked for. `base` instead: the edge of a class to what it extends or implements, which
+ * only the parallel route draws through the imports. */
+typedef struct {
+    const char *caller;
+    const char *right;
+    const char *wrong;
+    const char *base; /* NULL, INHERITS or IMPLEMENTS */
+} lrp_reach_t;
+
+/* The rows that do not hold, printed. The files are indexed as they are, and with 60
+ * more and four workers, so that the parallel resolver reads its shared registry. -1: no
+ * index. */
+static int lrp_reach_misses(const char *what, const LRP_File *files, int count,
+                            const lrp_reach_t *rows, int row_count) {
+    enum { PAD = 60, MAXF = PAD + 32 };
+    LRP_File all[MAXF];
+    char names[PAD][32];
+    if (count > MAXF - PAD) {
+        return -1;
+    }
+    memcpy(all, files, (size_t)count * sizeof(*files));
+    for (int i = 0; i < PAD; i++) {
+        snprintf(names[i], sizeof(names[i]), "src/pad/p%d.ts", i);
+        all[count + i] = (LRP_File){names[i], "export const pad = 1;\n"};
+    }
+    int misses = 0;
+    for (int padded = 0; padded < 2; padded++) {
+        const char *old = getenv("CBM_WORKERS");
+        char *saved = old ? strdup(old) : NULL;
+        if (padded) {
+            cbm_setenv("CBM_WORKERS", "4", 1);
+        }
+        LRP_Proj lp;
+        cbm_store_t *store = lrp_index(&lp, all, padded ? count + PAD : count);
+        saved ? cbm_setenv("CBM_WORKERS", saved, 1) : cbm_unsetenv("CBM_WORKERS");
+        free(saved);
+        if (!store) {
+            return -1;
+        }
+        for (int i = 0; i < row_count; i++) {
+            const lrp_reach_t *r = &rows[i];
+            const char *type = r->base ? r->base : "CALLS";
+            if (r->base && !padded) {
+                continue;
+            }
+            int right =
+                r->right ? lrp_exact_edge_by_qn_suffix(store, lp.project, type, r->caller, r->right)
+                         : 1;
+            int wrong =
+                r->wrong ? lrp_exact_edge_by_qn_suffix(store, lp.project, type, r->caller, r->wrong)
+                         : 0;
+            if (right != 1 || wrong != 0) {
+                printf("  [%s] padded=%d %s: right=%d wrong=%d\n", what, padded, r->caller, right,
+                       wrong);
+                misses++;
+            }
+        }
+        lrp_cleanup(&lp, store);
+    }
+    return misses;
+}
+
+/* `import './x/safe'` runs a file and binds no name. Its IMPORTS edge carries the path's
+ * last segment for one, and a call of `safe` took it: before the import that does bind
+ * the name, before the file's own function, and for a value of any type. A CommonJS
+ * `require('./x/old')` whose value nobody takes is the same. The file counts as imported
+ * all the same: a script's functions are reached through nothing else. */
+TEST(lrp_ts_import_without_a_name_binds_nothing) {
+    static const LRP_File f[] = {
+        {"src/x/safe.ts", "export function safe() { return 'x'; }\n"
+                          "export function go() { return 'g'; }\n"},
+        {"src/b.ts", "export function safe() { return 'b'; }\n"},
+        {"src/x/old.js", "exports.old = function old() { return 'x'; };\n"},
+        {"src/c.js", "exports.old = function old() { return 'c'; };\n"},
+        {"src/x/globals.js", "function shared() { return 'x'; }\n"},
+        {"src/y/globals.js", "function shared() { return 'y'; }\n"},
+        {"src/first.ts", "import './x/safe';\nimport { safe } from './b';\n"
+                         "export function first() { return safe(); }\n"},
+        {"src/last.ts", "import { safe } from './b';\nimport './x/safe';\n"
+                        "export function last() { return safe(); }\n"},
+        {"src/own.ts", "import './x/safe';\nfunction safe() { return 'own'; }\n"
+                       "export function own() { return safe(); }\n"},
+        {"src/value.ts", "import './x/safe';\ndeclare const safe: any;\n"
+                         "export function value() { return safe.go(); }\n"},
+        {"src/older.js", "require('./x/old');\nconst { old } = require('./c');\n"
+                         "function older() { return old(); }\nmodule.exports = older;\n"},
+        {"src/script.ts", "import './x/globals';\n"
+                          "export function script() { return shared(); }\n"},
+    };
+    static const lrp_reach_t rows[] = {
+        {"first.first", "src.b.safe", "x.safe.safe", NULL},
+        {"last.last", "src.b.safe", "x.safe.safe", NULL},
+        {"own.own", "src.own.safe", "x.safe.safe", NULL},
+        {"value.value", NULL, "x.safe.go", NULL},
+        {"older.older", "src.c.old", "x.old.old", NULL},
+        {"script.script", "x.globals.shared", "y.globals.shared", NULL},
+    };
+    ASSERT_EQ(lrp_reach_misses("ts/no-name", f, (int)(sizeof(f) / sizeof(f[0])), rows,
+                               (int)(sizeof(rows) / sizeof(rows[0]))),
+              0);
+    PASS();
+}
+
 /* ══════════════════════════════════════════════════════════════════════
  * ─── GROUP 7: JAVA (lsp_cross NOT WIRED) ─────────────────────────────
  * ══════════════════════════════════════════════════════════════════════
@@ -3549,6 +3653,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_ts_barrel_long_rename_chain_binds_definition);
     RUN_TEST(lrp_ts_reexport_binds_no_local_name);
     RUN_TEST(lrp_ts_barrel_parallel_resolver);
+    RUN_TEST(lrp_ts_import_without_a_name_binds_nothing);
 
     /* ── Java (lsp_cross NOT WIRED) — S1 GREEN, S2–S8 RED reproductions ── */
     RUN_TEST(lrp_java_s1_crossfile_call);

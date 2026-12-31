@@ -4449,6 +4449,9 @@ int cbm_pxc_build_calls_import_map(const cbm_gbuf_t *gbuf, const cbm_python_pack
                                      out_vals, out_count);
 }
 
+/* Before the name of an import that binds none: no source text has it. */
+enum { PXC_IMPORT_NO_NAME = '\x1f' };
+
 /* calls_reach (Python and Kotlin): the values of cbm_pxc_build_calls_import_map. */
 static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const cbm_python_packages_t *packages,
                                      const char *project_name, const char *rel_path,
@@ -4533,11 +4536,15 @@ static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const cbm_python_pa
         size_t n = (size_t)(end - start);
         if (last_binds && pxc_import_map_has_span(keys, count, start, n))
             continue;
-        char *local = (char *)malloc(n + 1);
+        /* `import './x/safe'` binds no name, so its made-up one answers for none
+         * (PXC_IMPORT_NO_NAME). The file it loads still counts as imported. */
+        bool no_name = strstr(e->properties_json, CBM_IMPORT_PROP_STAND_IN) != NULL;
+        char *local = (char *)malloc(n + (no_name ? 1 : 0) + 1);
         if (!local)
             continue;
-        memcpy(local, start, n);
-        local[n] = '\0';
+        local[0] = PXC_IMPORT_NO_NAME;
+        memcpy(local + (no_name ? 1 : 0), start, n);
+        local[n + (no_name ? 1 : 0)] = '\0';
         /* An annotation-only import (#1277) binds no CALLS name: it gets no value. */
         const CBMImportArray *imports = result ? &result->imports : NULL;
         bool binds = include_type_only ||
