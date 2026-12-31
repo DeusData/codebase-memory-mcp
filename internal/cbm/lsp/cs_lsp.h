@@ -68,6 +68,15 @@ typedef struct {
     bool in_namespace;
 } CBMCSUsing;
 
+/* A type the file declares: its bytes, the row of the type around it (-1: none)
+ * and its QN. */
+typedef struct {
+    uint32_t start;
+    uint32_t end;
+    int outer;
+    const char *qn;
+} cs_type_decl_t;
+
 /* CSLSPContext — per-file type-evaluation state. */
 typedef struct {
     CBMArena *arena;
@@ -75,6 +84,14 @@ typedef struct {
     int source_len;
     const CBMTypeRegistry *registry;
     CBMScope *current_scope;
+
+    /* A name being looked up (cs_probe_qn). */
+    char *probe;
+    size_t probe_cap;
+    /* The types the file declares, in the order they stand; listed when first
+     * asked for (cs_type_qn_at). */
+    cs_type_decl_t *type_decls;
+    int type_decl_count;
 
     /* Namespace stack (innermost first). C# allows nested + file-scoped. */
     const char **namespace_stack;

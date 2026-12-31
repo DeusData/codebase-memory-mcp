@@ -27,6 +27,7 @@
 #include "cbm.h"
 #include "../src/pipeline/lsp_resolve.h"
 #include "lsp/cs_lsp.h"
+#include "lsp/lsp_work.h"
 #include <string.h>
 
 /* ── Helpers ───────────────────────────────────────────────────── */
@@ -1925,7 +1926,43 @@ TEST(cslsp_wide_class_keeps_late_return_type_issue2388) {
 
 /* ── Suite ─────────────────────────────────────────────────── */
 
+/* Types nested `depth` deep, each with a call of the outermost one's method: the
+ * counted lookups. */
+static uint64_t cs_nested_work(int depth) {
+    size_t cap = (size_t)depth * 80 + 256;
+    char *src = malloc(cap);
+    if (!src)
+        return 0;
+    size_t at = (size_t)snprintf(src, cap, "class Outer {\nstatic void Shared() { }\n");
+    for (int i = 0; i < depth; i++) {
+        int n = snprintf(src + at, cap - at, "class I%d { void M() { Shared(); }\n", i);
+        at += (size_t)n;
+    }
+    memset(src + at, '}', (size_t)depth + 1);
+    src[at + (size_t)depth + 1] = '\0';
+    (void)cbm_lsp_work_take();
+    CBMFileResult *r = extract_cs(src);
+    uint64_t work = cbm_lsp_work_take();
+    free(src);
+    bool found = r && find_resolved(r, "M", "Outer.Shared") >= 0;
+    cbm_free_result(r);
+    return found ? work : 0;
+}
+
+/* A walk outward asks a few times per type around the call: about two lookups
+ * for each pair of nested types. With the single file's registry searched from
+ * its start each time it was 800 for each pair. */
+TEST(cslsp_deeply_nested_types_cost_no_cube) {
+    enum { DEPTH = 200 };
+    uint64_t work = cs_nested_work(DEPTH);
+    printf("    work %llu\n", (unsigned long long)work);
+    ASSERT(work > 0);
+    ASSERT(work < (uint64_t)DEPTH * DEPTH * 10);
+    PASS();
+}
+
 SUITE(cs_lsp) {
+    RUN_TEST(cslsp_deeply_nested_types_cost_no_cube);
     RUN_TEST(cslsp_local_method_via_new);
     RUN_TEST(cslsp_method_via_typed_param);
     RUN_TEST(cslsp_static_method);

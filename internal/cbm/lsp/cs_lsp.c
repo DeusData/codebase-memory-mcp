@@ -367,15 +367,35 @@ static const CBMRegisteredType *cs_lookup_type_qn(CSLSPContext *ctx, const char 
     return cbm_registry_lookup_type(ctx->registry, qn);
 }
 
-/* The type whose body declares the type `type_qn` of this file (`Outer` of
- * `Outer.Inner`), NULL for a top-level type: a type's QN is the file's module,
- * then the types around it, outermost first. */
-static const char *cs_outer_type_qn(CSLSPContext *ctx, const char *type_qn) {
+/* The length of the QN of the type around the one that the first `len` bytes of
+ * `type_qn` name (`Outer` of `Outer.Inner`), 0 for a top-level type: a type's QN
+ * is the file's module, then the types around it, outermost first. */
+static size_t cs_outer_type_len(const CSLSPContext *ctx, const char *type_qn, size_t len) {
     size_t mlen = ctx->module_qn ? strlen(ctx->module_qn) + 1 : 0;
-    const char *dot = type_qn ? strrchr(type_qn, '.') : NULL;
-    return dot && (size_t)(dot - type_qn) > mlen
-               ? cbm_arena_strndup(ctx->arena, type_qn, (size_t)(dot - type_qn))
-               : NULL;
+    while (len > 0 && type_qn[len - 1] != '.') {
+        len--;
+    }
+    return len > mlen + 1 ? len - 1 : 0;
+}
+
+/* "<first len bytes of scope>.<name>" for a lookup, in a buffer the next call
+ * overwrites: a walk outward asks for one name per type, and a copy of each
+ * would fill the arena with the names around a deeply nested type. */
+static const char *cs_probe_qn(CSLSPContext *ctx, const char *scope, size_t len, const char *name) {
+    size_t name_len = strlen(name);
+    size_t need = len + name_len + 2;
+    if (need > ctx->probe_cap) {
+        char *grown = (char *)cbm_arena_alloc(ctx->arena, need * 2);
+        if (!grown) {
+            return "";
+        }
+        ctx->probe = grown;
+        ctx->probe_cap = need * 2;
+    }
+    memmove(ctx->probe, scope, len); /* the scope may be the last probe */
+    ctx->probe[len] = '.';
+    memcpy(ctx->probe + len + 1, name, name_len + 1);
+    return ctx->probe;
 }
 
 /* Try a candidate QN; if found, return it (interned in arena). */
@@ -560,10 +580,11 @@ static const char *cs_resolve_type_name_plain(CSLSPContext *ctx, const char *raw
 
     /* 4. Inside the current class? Try the nested types of the enclosing
      * classes, innermost first. */
-    for (const char *cls = ctx->enclosing_class_qn; cls; cls = cs_outer_type_qn(ctx, cls)) {
-        const char *try_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", cls, bare);
+    const char *cls = ctx->enclosing_class_qn;
+    for (size_t len = cls ? strlen(cls) : 0; len > 0; len = cs_outer_type_len(ctx, cls, len)) {
+        const char *try_qn = cs_probe_qn(ctx, cls, len, bare);
         if (cs_lookup_type_qn(ctx, try_qn))
-            return try_qn;
+            return cbm_arena_strdup(ctx->arena, try_qn);
     }
 
     /* 5. Each namespace prefix from innermost outward. */
@@ -927,9 +948,13 @@ static bool cs_ancestry_known(CSLSPContext *ctx, const char *type_qn) {
  * `own` tells whether the enclosing type itself declares it, or a base. */
 static const CBMRegisteredFunc *cs_lookup_enclosing_method(CSLSPContext *ctx, const char *name,
                                                            bool *own) {
-    for (const char *cls = ctx->enclosing_class_qn; cls; cls = cs_outer_type_qn(ctx, cls)) {
+    char *cls =
+        ctx->enclosing_class_qn ? cbm_arena_strdup(ctx->arena, ctx->enclosing_class_qn) : NULL;
+    size_t full = cls ? strlen(cls) : 0;
+    for (size_t len = full; len > 0; len = cs_outer_type_len(ctx, cls, len)) {
+        cls[len] = '\0';
         const CBMRegisteredFunc *f = cs_lookup_method(ctx, cls, name);
-        if (!f && cls == ctx->enclosing_class_qn && ctx->enclosing_base_qn)
+        if (!f && len == full && ctx->enclosing_base_qn)
             f = cs_lookup_method(ctx, ctx->enclosing_base_qn, name);
         if (f) {
             if (own)
@@ -2936,44 +2961,75 @@ static bool cs_is_member_type_decl(const char *kind) {
            strcmp(kind, "interface_declaration") == 0;
 }
 
-/* The QN the extractor gives the type `decl` declares: the file's module, then
- * the types around it and its own name, each generic one with its arity
- * (Outer`1.Inner). NULL when a name is missing. */
-static const char *cs_decl_type_qn(CSLSPContext *ctx, TSNode decl) {
-    const char *qn = NULL;
-    for (TSNode p = decl; !ts_node_is_null(p); p = ts_node_parent(p)) {
-        if (!cs_is_member_type_decl(ts_node_type(p)))
+/* List the types the file declares, in the order they stand, with the QN the
+ * extractor gives each: the file's module, the types around it and its own name,
+ * a generic one with its arity (Outer`1.Inner). NULL when a name is missing. */
+static void cs_list_type_decls(CSLSPContext *ctx, TSNode root) {
+    int cap = 0;
+    TSTreeCursor cur = ts_tree_cursor_new(root);
+    bool more = true;
+    while (more) {
+        TSNode n = ts_tree_cursor_current_node(&cur);
+        if (ts_node_is_named(n) && cs_is_member_type_decl(ts_node_type(n))) {
+            if (ctx->type_decl_count == cap) {
+                int grown_cap = cap ? cap * 2 : 16;
+                cs_type_decl_t *grown = (cs_type_decl_t *)cbm_arena_alloc(
+                    ctx->arena, (size_t)grown_cap * sizeof(*grown));
+                if (!grown)
+                    break;
+                if (cap)
+                    memcpy(grown, ctx->type_decls, (size_t)cap * sizeof(*grown));
+                ctx->type_decls = grown;
+                cap = grown_cap;
+            }
+            int outer = ctx->type_decl_count - 1;
+            while (outer >= 0 && ctx->type_decls[outer].end < ts_node_end_byte(n))
+                outer = ctx->type_decls[outer].outer;
+            TSNode nm = ts_node_child_by_field_name(n, "name", 4);
+            const char *name = ts_node_is_null(nm) ? NULL : cs_node_text(ctx, nm);
+            const char **tpn = NULL;
+            int tpc = 0;
+            cs_collect_type_params(ctx, n, &tpn, &tpc);
+            if (name && tpc > 0)
+                name = cbm_arena_sprintf(ctx->arena, "%s`%d", name, tpc);
+            const char *scope = outer >= 0 ? ctx->type_decls[outer].qn : ctx->module_qn;
+            if (name && scope)
+                name = cbm_arena_sprintf(ctx->arena, "%s.%s", scope, name);
+            else if (outer >= 0)
+                name = NULL;
+            ctx->type_decls[ctx->type_decl_count++] =
+                (cs_type_decl_t){.start = ts_node_start_byte(n),
+                                 .end = ts_node_end_byte(n),
+                                 .outer = outer,
+                                 .qn = name};
+        }
+        if (ts_tree_cursor_goto_first_child(&cur))
             continue;
-        TSNode nm = ts_node_child_by_field_name(p, "name", 4);
-        const char *name = ts_node_is_null(nm) ? NULL : cs_node_text(ctx, nm);
-        if (!name)
-            return NULL;
-        const char **tpn = NULL;
-        int tpc = 0;
-        cs_collect_type_params(ctx, p, &tpn, &tpc);
-        if (tpc > 0)
-            name = cbm_arena_sprintf(ctx->arena, "%s`%d", name, tpc);
-        qn = qn ? cbm_arena_sprintf(ctx->arena, "%s.%s", name, qn) : name;
+        while (more && !ts_tree_cursor_goto_next_sibling(&cur))
+            more = ts_tree_cursor_goto_parent(&cur);
     }
-    return qn && ctx->module_qn ? cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, qn) : qn;
+    ts_tree_cursor_delete(&cur);
 }
 
-/* The type whose body holds a member, and its QN. The walks below meet the
- * members of one type one after another: the last answer is kept. */
-typedef struct {
-    TSNode decl;
-    const char *qn;
-} cs_member_owner_t;
-
-static const char *cs_member_owner_qn(CSLSPContext *ctx, TSNode member, cs_member_owner_t *last) {
-    TSNode p = ts_node_parent(member);
-    while (!ts_node_is_null(p) && !cs_is_member_type_decl(ts_node_type(p)))
-        p = ts_node_parent(p);
-    if (ts_node_is_null(p))
-        return NULL;
-    if (!last->qn || !ts_node_eq(p, last->decl))
-        *last = (cs_member_owner_t){.decl = p, .qn = cs_decl_type_qn(ctx, p)};
-    return last->qn;
+/* The QN of the type `node` declares, or of the one whose body holds the member
+ * `node`. NULL when there is none, or a name is missing. */
+static const char *cs_type_qn_at(CSLSPContext *ctx, TSNode node) {
+    if (!ctx->type_decls)
+        cs_list_type_decls(ctx, ts_tree_root_node(node.tree));
+    uint32_t start = ts_node_start_byte(node);
+    int lo = 0;
+    int hi = ctx->type_decl_count;
+    while (lo < hi) { /* the last type that starts at or before the node */
+        int mid = lo + (hi - lo) / 2;
+        if (ctx->type_decls[mid].start <= start)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    int at = lo - 1;
+    while (at >= 0 && ctx->type_decls[at].end < ts_node_end_byte(node))
+        at = ctx->type_decls[at].outer;
+    return at >= 0 ? ctx->type_decls[at].qn : NULL;
 }
 
 static void cs_process_type_decl(CSLSPContext *ctx, TSNode node) {
@@ -3630,8 +3686,6 @@ static void cs_collect_class_fields(CSLSPContext *ctx, CBMTypeRegistry *reg, TSN
     bool walking = true;
     stack[top++] = root;
     TSTreeCursor cur = ts_tree_cursor_new(root);
-    /* Maintain enclosing class for each decl we visit. */
-    cs_member_owner_t owner = {0};
     while (walking && top > 0) {
         TSNode n = stack[--top];
         if (ts_node_is_null(n))
@@ -3641,7 +3695,7 @@ static void cs_collect_class_fields(CSLSPContext *ctx, CBMTypeRegistry *reg, TSN
         if (strcmp(k, "field_declaration") == 0 || strcmp(k, "property_declaration") == 0 ||
             strcmp(k, "event_field_declaration") == 0) {
             /* Find enclosing class/struct/record. */
-            const char *cls_qn = cs_member_owner_qn(ctx, n, &owner);
+            const char *cls_qn = cs_type_qn_at(ctx, n);
             if (cls_qn) {
                 cs_fields_t *f = cs_fields_get(ctx->arena, tab, cls_qn);
                 if (strcmp(k, "field_declaration") == 0 ||
@@ -3689,7 +3743,7 @@ static void cs_collect_class_fields(CSLSPContext *ctx, CBMTypeRegistry *reg, TSN
             strcmp(k, "class_declaration") == 0 || strcmp(k, "struct_declaration") == 0) {
             TSNode params = cs_child_named_kind(n, "parameter_list");
             if (!ts_node_is_null(params)) {
-                const char *cls_qn = cs_decl_type_qn(ctx, n);
+                const char *cls_qn = cs_type_qn_at(ctx, n);
                 if (cls_qn) {
                     cs_fields_t *f = cs_fields_get(ctx->arena, tab, cls_qn);
                     uint32_t pc = ts_node_child_count(params);
@@ -3859,7 +3913,6 @@ static void cs_collect_method_return_types(CSLSPContext *ctx, TSNode root,
     bool walking = true;
     stack[top++] = root;
     TSTreeCursor cur = ts_tree_cursor_new(root);
-    cs_member_owner_t owner = {0};
     while (walking && top > 0) {
         TSNode n = stack[--top];
         if (ts_node_is_null(n))
@@ -3871,7 +3924,7 @@ static void cs_collect_method_return_types(CSLSPContext *ctx, TSNode root,
         bool is_indexer = (strcmp(k, "indexer_declaration") == 0);
         if (is_method || is_property || is_indexer) {
             /* Find enclosing class. */
-            const char *cls_qn = cs_member_owner_qn(ctx, n, &owner);
+            const char *cls_qn = cs_type_qn_at(ctx, n);
             if (!cls_qn) {
                 if (ts_node_child_count(n) > 0) {
                     ts_tree_cursor_reset(&cur, n);
@@ -4224,6 +4277,8 @@ void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
     ctx.namespace_count = 0;
     /* Restore implicit `using System;`. */
 
+    /* Every call asks this registry once per type and base: with its index. */
+    cbm_registry_finalize(&reg);
     cs_lsp_process_file(&ctx, root);
 
     if (ctx.debug) {
@@ -4449,16 +4504,13 @@ static bool cs_global_name_repeats(CSLSPContext *ctx, const CBMRegisteredType *t
 static const char *cs_resolve_base(CSLSPContext *ctx, const char *type_qn, const char *ns,
                                    const char *raw) {
     const char *name = cs_normalize_name(ctx->arena, raw);
-    size_t mlen = strlen(ctx->module_qn);
     if (!name)
         return NULL;
-    for (const char *dot = strrchr(type_qn, '.'); dot && (size_t)(dot - type_qn) > mlen;) {
-        const char *outer = cbm_arena_strndup(ctx->arena, type_qn, (size_t)(dot - type_qn));
-        const char *hit = cs_try_type_qn(ctx, cbm_arena_sprintf(ctx->arena, "%s.%s", outer, name));
-        if (hit)
-            return hit;
-        type_qn = outer;
-        dot = strrchr(type_qn, '.');
+    for (size_t len = cs_outer_type_len(ctx, type_qn, strlen(type_qn)); len > 0;
+         len = cs_outer_type_len(ctx, type_qn, len)) {
+        const char *hit = cs_probe_qn(ctx, type_qn, len, name);
+        if (cs_lookup_type_qn(ctx, hit))
+            return cbm_arena_strdup(ctx->arena, hit);
     }
     const char *local = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, name);
     const CBMRegisteredType *t = cs_lookup_type_qn(ctx, local);
