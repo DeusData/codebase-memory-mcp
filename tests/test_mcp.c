@@ -3200,6 +3200,30 @@ TEST(tool_search_graph_basic) {
 static cbm_mcp_server_t *setup_snippet_server(char *tmp_dir, size_t tmp_sz);
 static void cleanup_snippet_dir(const char *tmp_dir);
 
+TEST(tool_search_graph_invalid_in_degree) {
+    char tmp[256];
+    cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+    static const char *const requests[] = {
+        "{\"project\":\"test-project\",\"min_in_degree\":-1}",
+        "{\"project\":\"test-project\",\"max_in_degree\":0.5}",
+        "{\"project\":\"test-project\",\"max_in_degree\":4294967296}",
+        "{\"project\":\"test-project\",\"min_in_degree\":2,\"max_in_degree\":1}",
+        "{\"project\":\"test-project\",\"query\":\"Run\",\"max_in_degree\":0}",
+    };
+    bool rejected = true;
+    for (size_t i = 0; i < sizeof(requests) / sizeof(requests[0]); i++) {
+        char *response = cbm_mcp_handle_tool(srv, "search_graph", requests[i]);
+        rejected = rejected && response && strstr(response, "\"isError\":true") &&
+                   strstr(response, "degree");
+        free(response);
+    }
+    cbm_mcp_server_free(srv);
+    cleanup_snippet_dir(tmp);
+    ASSERT_TRUE(rejected);
+    PASS();
+}
+
 /* A real Function/name match can disappear under any additional structural
  * filter. The diagnostic must not turn that absence into a claim about the
  * label or spelling. Exercise the same graph through both response encodings. */
@@ -3235,6 +3259,11 @@ TEST(tool_search_graph_empty_hint_describes_combined_filters_issue1366) {
          false},
         {"\"label\":\"Function\",\"name_pattern\":\"^entry$\",\"max_degree\":0", 0, filtered_hint,
          false},
+        /* entry calls target. Only entry has no incoming links. */
+        {"\"max_in_degree\":0", 1, NULL, false},
+        {"\"min_degree\":1,\"min_in_degree\":0,\"max_in_degree\":0", 1, NULL, false},
+        {"\"name_pattern\":\"^entry$\",\"min_in_degree\":1", 0, filtered_hint, false},
+        {"\"name_pattern\":\"^target$\",\"max_in_degree\":0", 0, filtered_hint, false},
         {"\"label\":\"Function\",\"name_pattern\":\"^entry$\","
          "\"exclude_entry_points\":true",
          0, filtered_hint, false},
@@ -35595,6 +35624,7 @@ SUITE(mcp) {
     RUN_TEST(tool_get_file_outline_validates_json_path_limit_and_cancel_issue469);
     RUN_TEST(tool_search_graph_basic);
     RUN_TEST(tool_search_graph_empty_hint_describes_combined_filters_issue1366);
+    RUN_TEST(tool_search_graph_invalid_in_degree);
     RUN_TEST(tool_search_graph_semantic_only_skips_structural_results_issue1295);
     RUN_TEST(tool_search_graph_grouped_dotless_qn_round_trips);
     RUN_TEST(tool_swift_overload_presentation_issue2061);
