@@ -5511,8 +5511,9 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
             if (!git_sha || !branch_qn ||
                 cbm_pipeline_branch_git_props_json(p, branch_props, sizeof(branch_props)) <= 0 ||
                 cbm_store_update_git_context_metadata(
-                    staging, project, branch_qn, branch_props, cbm_pipeline_indexed_checkout_sha(p),
-                    CBM_SEMANTIC_INPUT_GIT_CONTEXT, git_sha) != CBM_STORE_OK) {
+                    staging, project, branch_qn, cbm_pipeline_branch_git_name(p), branch_props,
+                    cbm_pipeline_indexed_checkout_sha(p), CBM_SEMANTIC_INPUT_GIT_CONTEXT,
+                    git_sha) != CBM_STORE_OK) {
                 goto out;
             }
         }
@@ -5759,9 +5760,9 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
                                                                     cbm_pipeline_repo_path(p));
                     if (meta_rc == CBM_STORE_OK) {
                         meta_rc = cbm_store_update_git_context_metadata(
-                            wstore, project, branch_qn, branch_props,
-                            cbm_pipeline_indexed_checkout_sha(p), CBM_SEMANTIC_INPUT_GIT_CONTEXT,
-                            git_sha);
+                            wstore, project, branch_qn, cbm_pipeline_branch_git_name(p),
+                            branch_props, cbm_pipeline_indexed_checkout_sha(p),
+                            CBM_SEMANTIC_INPUT_GIT_CONTEXT, git_sha);
                     }
                     if (meta_rc != CBM_STORE_OK) {
                         (void)cbm_store_rollback(wstore);

@@ -1931,6 +1931,8 @@ typedef struct {
      * NULL when the history pass had no commits to analyse. */
     cbm_file_temporal_t *file_temporal;
     int file_temporal_count;
+    /* The history could not be read, or not all of it. */
+    bool failed;
 } cbm_githistory_result_t;
 
 /* Compute change couplings without touching the graph buffer.
@@ -1939,7 +1941,8 @@ int cbm_pipeline_githistory_compute(const char *repo_path, cbm_githistory_result
 
 /* A commit that changed no file still changes the history: replace what a full
  * index takes from it, the FILE_CHANGES_WITH edges and the change data of the
- * File nodes, in a stored index. CBM_STORE_OK, or CBM_STORE_ERR with a part
+ * File nodes, in a stored index. When git cannot read the history, the stored
+ * one stays and the log says so. CBM_STORE_OK, or CBM_STORE_ERR with a part
  * written: call it in a transaction. */
 int cbm_pipeline_githistory_refresh(cbm_store_t *s, const char *project, const char *repo_path);
 
@@ -3241,6 +3244,7 @@ cbm_index_resource_violation_t *cbm_pipeline_resource_violation(cbm_pipeline_t *
 /* Borrowed checkout identity captured and validated for this pipeline run. */
 const char *cbm_pipeline_indexed_checkout_sha(const cbm_pipeline_t *p);
 const char *cbm_pipeline_branch_git_qn(const cbm_pipeline_t *p);
+const char *cbm_pipeline_branch_git_name(const cbm_pipeline_t *p);
 int cbm_pipeline_branch_git_props_json(const cbm_pipeline_t *p, char *buf, int buf_size);
 int cbm_pipeline_upsert_branch_git_node(cbm_pipeline_t *p, cbm_gbuf_t *gbuf);
 atomic_int *cbm_pipeline_cancelled_ptr(cbm_pipeline_t *p);

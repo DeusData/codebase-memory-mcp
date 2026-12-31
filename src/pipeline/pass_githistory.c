@@ -109,9 +109,11 @@ static void commit_free(commit_t *c) {
 
 /* ── git log parsing (popen "git log") ────────────────────────────── */
 
-static int parse_git_log(const char *repo_path, commit_t **out, int *out_count) {
+/* *complete: git ended without an error, so the commits are all there are. */
+static int parse_git_log(const char *repo_path, commit_t **out, int *out_count, bool *complete) {
     *out = NULL;
     *out_count = 0;
+    *complete = false;
 
     if (!cbm_validate_shell_path_arg(repo_path)) {
         return CBM_NOT_FOUND;
@@ -184,7 +186,7 @@ static int parse_git_log(const char *repo_path, commit_t **out, int *out_count) 
         commit_free(&current);
     }
 
-    cbm_pclose(fp);
+    *complete = cbm_pclose(fp) == 0;
     *out = commits;
     *out_count = count;
     return 0;
@@ -356,10 +358,13 @@ int cbm_pipeline_githistory_compute(const char *repo_path, cbm_githistory_result
     result->commit_count = 0;
     result->file_temporal = NULL;
     result->file_temporal_count = 0;
+    result->failed = false;
 
     commit_t *commits = NULL;
     int commit_count = 0;
-    int rc = parse_git_log(repo_path, &commits, &commit_count);
+    bool complete = false;
+    int rc = parse_git_log(repo_path, &commits, &commit_count, &complete);
+    result->failed = !complete;
     if (rc != 0 || commit_count == 0) {
         free(commits);
         return 0;
@@ -370,6 +375,7 @@ int cbm_pipeline_githistory_compute(const char *repo_path, cbm_githistory_result
     /* Convert to testable format */
     cbm_commit_files_t *cf = calloc((size_t)commit_count, sizeof(cbm_commit_files_t));
     if (!cf) {
+        result->failed = true;
         for (int c = 0; c < commit_count; c++) {
             commit_free(&commits[c]);
         }
@@ -392,6 +398,7 @@ int cbm_pipeline_githistory_compute(const char *repo_path, cbm_githistory_result
     cbm_file_temporal_t *ft_arr =
         calloc(MAX_FILE_TEMPORAL, sizeof(cbm_file_temporal_t)); /* defined reads
         even under the analyzer's cross-iteration view of the index map */
+    result->failed = result->failed || !ft_arr;
     if (ft_arr) {
         int ft_count = 0;
         CBMHashTable *file_idx = cbm_ht_create(CBM_SZ_1K);
@@ -609,9 +616,16 @@ int cbm_pipeline_githistory_refresh(cbm_store_t *s, const char *project, const c
     cbm_node_t *nodes = NULL;
     int count = 0;
     CBMHashTable *files = NULL;
-    bool ok = cbm_pipeline_githistory_compute(repo_path, &result) == 0 &&
-              cbm_store_find_nodes_by_label(s, project, "File", &nodes, &count) == CBM_STORE_OK &&
-              (files = cbm_ht_create((uint32_t)count + CBM_SZ_64)) != NULL;
+    bool ok = cbm_pipeline_githistory_compute(repo_path, &result) == 0;
+    if (ok && result.failed) {
+        /* No answer is not "no history". */
+        cbm_log_warn("githistory.refresh", "reason", "git_log_failed", "kept", "stored history");
+        free(result.couplings);
+        free(result.file_temporal);
+        return CBM_STORE_OK;
+    }
+    ok = ok && cbm_store_find_nodes_by_label(s, project, "File", &nodes, &count) == CBM_STORE_OK &&
+         (files = cbm_ht_create((uint32_t)count + CBM_SZ_64)) != NULL;
     for (int i = 0; ok && i < count; i++) {
         if (nodes[i].file_path) {
             cbm_ht_set(files, nodes[i].file_path, &nodes[i]);

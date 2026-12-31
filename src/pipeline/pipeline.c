@@ -1691,6 +1691,10 @@ const char *cbm_pipeline_branch_git_qn(const cbm_pipeline_t *p) {
     return p ? p->branch_qn : NULL;
 }
 
+const char *cbm_pipeline_branch_git_name(const cbm_pipeline_t *p) {
+    return p && p->git_ctx.branch ? p->git_ctx.branch : "working-tree";
+}
+
 int cbm_pipeline_branch_git_props_json(const cbm_pipeline_t *p, char *buf, int buf_size) {
     return (p && buf) ? cbm_git_context_props_json(&p->git_ctx, buf, buf_size) : 0;
 }
@@ -1703,9 +1707,8 @@ int cbm_pipeline_upsert_branch_git_node(cbm_pipeline_t *p, cbm_gbuf_t *gbuf) {
     if (cbm_git_context_props_json(&p->git_ctx, branch_props, sizeof(branch_props)) <= 0) {
         return 0;
     }
-    const char *branch_name = p->git_ctx.branch ? p->git_ctx.branch : "working-tree";
-    return cbm_gbuf_upsert_node(gbuf, "Branch", branch_name, p->branch_qn, NULL, 0, 0,
-                                branch_props) > 0
+    return cbm_gbuf_upsert_node(gbuf, "Branch", cbm_pipeline_branch_git_name(p), p->branch_qn, NULL,
+                                0, 0, branch_props) > 0
                ? 1
                : 0;
 }

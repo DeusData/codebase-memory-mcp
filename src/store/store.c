@@ -4965,12 +4965,13 @@ static int index_checkout_write(cbm_store_t *s, const char *project, const char 
 }
 
 int cbm_store_update_git_context_metadata(cbm_store_t *s, const char *project,
-                                          const char *branch_qn, const char *branch_props_json,
+                                          const char *branch_qn, const char *branch_name,
+                                          const char *branch_props_json,
                                           const char *indexed_checkout_sha,
                                           const char *manifest_rel_path,
                                           const char *manifest_sha256) {
-    if (!s || !s->db || !project || !branch_qn || !branch_props_json || !manifest_rel_path ||
-        !manifest_sha256) {
+    if (!s || !s->db || !project || !branch_qn || !branch_name || !branch_props_json ||
+        !manifest_rel_path || !manifest_sha256) {
         return CBM_STORE_ERR;
     }
     sqlite3_stmt *probe = NULL;
@@ -4999,8 +5000,8 @@ int cbm_store_update_git_context_metadata(cbm_store_t *s, const char *project,
 
     sqlite3_stmt *upd = NULL;
     if (sqlite3_prepare_v2(s->db,
-                           "UPDATE nodes SET properties=?1 WHERE project=?2 AND label='Branch' "
-                           "AND qualified_name=?3;",
+                           "UPDATE nodes SET properties=?1, name=?4 WHERE project=?2 AND "
+                           "label='Branch' AND qualified_name=?3;",
                            CBM_NOT_FOUND, &upd, NULL) != SQLITE_OK) {
         store_set_error_sqlite(s, "git context branch update prepare");
         goto done;
@@ -5008,6 +5009,7 @@ int cbm_store_update_git_context_metadata(cbm_store_t *s, const char *project,
     bind_text(upd, SKIP_ONE, branch_props_json);
     bind_text(upd, ST_COL_2, project);
     bind_text(upd, ST_COL_3, branch_qn);
+    bind_text(upd, ST_COL_4, branch_name);
     if (sqlite3_step(upd) != SQLITE_DONE) {
         store_set_error_sqlite(s, "git context branch update");
         goto done;

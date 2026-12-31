@@ -45415,6 +45415,7 @@ TEST(pipeline_git_commit_alone_refreshes_the_history) {
     snprintf(cmd, sizeof(cmd), "git -C \"%s\" init >%s 2>&1", repo, null_dev);
     ASSERT_EQ(run_cmd(cmd), 0);
     cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
+    char project[256] = "";
     for (int i = 0; i < 3; i++) {
         char body[64];
         snprintf(body, sizeof(body), "def one():\n    return %d\n", i);
@@ -45437,6 +45438,7 @@ TEST(pipeline_git_commit_alone_refreshes_the_history) {
             ASSERT_NOT_NULL(p);
             ASSERT_EQ(cbm_pipeline_run(p), 0);
             route = cbm_pipeline_incremental_test_last_route();
+            snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(p));
             cbm_pipeline_free(p);
         }
     }
@@ -45446,13 +45448,75 @@ TEST(pipeline_git_commit_alone_refreshes_the_history) {
     cbm_pipeline_free(fresh);
     char updated[CBM_SZ_4K];
     char expected[CBM_SZ_4K];
+    char kept[CBM_SZ_4K];
     bool read = git_history_rows(db_path, updated, sizeof(updated)) &&
                 git_history_rows(fresh_path, expected, sizeof(expected));
+    /* A git log that fails takes nothing away. */
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    int failed_rc = s ? cbm_pipeline_githistory_refresh(s, project, TH_PATH(tmp, "missing")) : -1;
+    cbm_store_close(s);
+    read = read && git_history_rows(db_path, kept, sizeof(kept));
     th_rmtree(tmp);
     ASSERT_TRUE(read);
     ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_NOOP);
     ASSERT_NOT_NULL(strstr(expected, "co_changes"));
     ASSERT_STR_EQ(updated, expected);
+    ASSERT_EQ(failed_rc, CBM_STORE_OK);
+    ASSERT_STR_EQ(kept, expected);
+    PASS();
+}
+
+/* `feat/x` and `feat-x` share one Branch node: a switch between them at the same
+ * content rebuilds nothing, and the node has the name of the branch in use. */
+TEST(pipeline_git_branch_of_the_same_slug_takes_its_name) {
+    if (!git_available()) {
+        FAIL("git unavailable");
+    }
+    char tmp[256];
+    char *created = th_mktempdir("cbm_branch_name");
+    ASSERT_NOT_NULL(created);
+    snprintf(tmp, sizeof(tmp), "%s", created);
+    char repo[512];
+    char db_path[512];
+    char cmd[2048];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(db_path, sizeof(db_path), "%s/branch.db", tmp);
+    ASSERT_EQ(th_mkdir_p(repo), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(repo, "one.py"), "def one():\n    return 1\n"), 0);
+    const char *null_dev = test_null_dev();
+    snprintf(cmd, sizeof(cmd),
+             "git -C \"%s\" init >%s 2>&1 && git -C \"%s\" add -A >%s 2>&1 && "
+             "git -C \"%s\" -c user.name=\"CBM Test\" -c user.email=\"cbm@example.invalid\" "
+             "commit -m \"one\" >%s 2>&1",
+             repo, null_dev, repo, null_dev, repo, null_dev);
+    ASSERT_EQ(run_cmd(cmd), 0);
+    static const char *const branches[] = {"feat/x", "feat-x"};
+    char name[2][64] = {"", ""};
+    int count[2] = {0, 0};
+    cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
+    for (int i = 0; i < 2; i++) {
+        snprintf(cmd, sizeof(cmd), "git -C \"%s\" checkout -b %s >%s 2>&1", repo, branches[i],
+                 null_dev);
+        ASSERT_EQ(run_cmd(cmd), 0);
+        cbm_pipeline_t *p = cbm_pipeline_new(repo, db_path, CBM_MODE_FULL);
+        ASSERT_NOT_NULL(p);
+        ASSERT_EQ(cbm_pipeline_run(p), 0);
+        route = cbm_pipeline_incremental_test_last_route();
+        cbm_store_t *s = cbm_store_open_path(db_path);
+        cbm_node_t *nodes = NULL;
+        if (s && cbm_store_find_nodes_by_label(s, cbm_pipeline_project_name(p), "Branch", &nodes,
+                                               &count[i]) == CBM_STORE_OK &&
+            count[i] == 1) {
+            snprintf(name[i], sizeof(name[i]), "%s", nodes[0].name);
+        }
+        cbm_store_free_nodes(nodes, count[i]);
+        cbm_store_close(s);
+        cbm_pipeline_free(p);
+    }
+    th_rmtree(tmp);
+    ASSERT_STR_EQ(name[0], "feat/x");
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_NOOP);
+    ASSERT_STR_EQ(name[1], "feat-x");
     PASS();
 }
 
@@ -62563,6 +62627,7 @@ SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(pipeline_git_context_mid_build_commit_keeps_run_start_snapshot);
     RUN_TEST(pipeline_manifest_git_context_helpers_unit);
     RUN_TEST(pipeline_git_commit_alone_refreshes_the_history);
+    RUN_TEST(pipeline_git_branch_of_the_same_slug_takes_its_name);
     RUN_TEST(pipeline_global_extension_config_change_forces_full);
     RUN_TEST(pipeline_publication_never_uses_a_predictable_staging_path);
     RUN_TEST(pipeline_stage_names_never_nest);
