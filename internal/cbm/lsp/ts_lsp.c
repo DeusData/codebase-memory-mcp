@@ -3692,8 +3692,11 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
     const CBMRegisteredFunc *f =
         module ? cbm_registry_lookup_symbol(ctx->registry, module, member) : NULL;
     if (!f && imported && module && !ts_is_namespace_import(ctx, tag_name)) {
-        /* Barrel re-export maps the import directly to the target definition QN. */
-        f = cbm_registry_lookup_func(ctx->registry, module);
+        /* The import can hold the definition itself. A module's QN can be that of a
+         * function too, in the index of its folder: only the name tells them apart. */
+        const char *leaf = strrchr(module, '.');
+        f = leaf && strcmp(leaf + 1, member) == 0 ? cbm_registry_lookup_func(ctx->registry, module)
+                                                  : NULL;
     }
     if (!f) {
         ts_emit_unresolved_call_at(ctx, tag_name, "jsx_component_not_in_registry", tag);

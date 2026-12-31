@@ -2496,6 +2496,28 @@ TEST(lrp_ts_function_named_like_its_file) {
     PASS();
 }
 
+/* `ui/Card.tsx` and the function Card of `ui/index.tsx` have one QN. An element of the
+ * file that is no function there is not that function. */
+TEST(lrp_ts_element_of_a_module_named_like_a_function) {
+    static const LRP_File f[] = {
+        {"src/ui/index.tsx", "export function Card() { return <b />; }\n"},
+        {"src/ui/Card.tsx", "import { memo } from 'react';\n"
+                            "export const Panel = memo(() => <b />);\n"
+                            "export function Real() { return <i />; }\n"},
+        {"src/app.tsx", "import { Panel, Real as Shown } from './ui/Card';\n"
+                        "export function panel() { return <Panel />; }\n"
+                        "export function shown() { return <Shown />; }\n"},
+    };
+    static const lrp_reach_t rows[] = {
+        {"app.panel", NULL, "ui.Card", NULL},
+        {"app.shown", "ui.Card.Real", "ui.Card", NULL},
+    };
+    ASSERT_EQ(lrp_reach_misses("ts/module-qn", f, (int)(sizeof(f) / sizeof(f[0])), rows,
+                               (int)(sizeof(rows) / sizeof(rows[0]))),
+              0);
+    PASS();
+}
+
 /* ══════════════════════════════════════════════════════════════════════
  * ─── GROUP 7: JAVA (lsp_cross NOT WIRED) ─────────────────────────────
  * ══════════════════════════════════════════════════════════════════════
@@ -3799,6 +3821,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_ts_default_export_is_reached_under_any_name);
     RUN_TEST(lrp_ts_import_under_another_name_is_the_definition);
     RUN_TEST(lrp_ts_function_named_like_its_file);
+    RUN_TEST(lrp_ts_element_of_a_module_named_like_a_function);
 
     /* ── Java (lsp_cross NOT WIRED) — S1 GREEN, S2–S8 RED reproductions ── */
     RUN_TEST(lrp_java_s1_crossfile_call);
