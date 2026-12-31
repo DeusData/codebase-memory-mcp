@@ -3939,6 +3939,7 @@ void cbm_pxc_ts_barrels_request_namespace_calls(CBMTsBarrels *b, const CBMFileRe
         return;
     }
     for (int i = 0; i < result->calls.count; i++) {
+        pxc_barrel_step();
         const char *member = NULL;
         const cbm_gbuf_node_t *target =
             pxc_namespace_call(b->namespaces, result->calls.items[i].callee_name, &member);
@@ -4232,6 +4233,7 @@ static void pxc_import_map_add_members(const cbm_gbuf_t *gbuf, const CBMFileResu
     CBMHashTable *seen =
         namespaces && cbm_ht_count(namespaces) > 0 ? cbm_ht_create(CBM_SZ_64) : NULL;
     for (int c = 0; seen && c < result->calls.count && (size_t)*count < capacity; c++) {
+        pxc_barrel_step();
         const char *cn = result->calls.items[c].callee_name;
         const char *member = NULL;
         const cbm_gbuf_node_t *target = pxc_namespace_call(namespaces, cn, &member);

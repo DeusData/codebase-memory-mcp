@@ -446,6 +446,39 @@ static int cx_build_tsbarrel(const char *root, int k) {
     return 0;
 }
 
+/* One file with many namespace imports of one index and a call through each. Looking all
+ * calls through for every import is imports x calls (~4 per doubling). */
+enum { CX_TSSPACES_PER_K = 60 };
+static int cx_build_tsspaces(const char *root, int k) {
+    char path[1200];
+    int spaces = k * CX_TSSPACES_PER_K;
+    size_t cap = (size_t)spaces * 96 + 256;
+    char *text = malloc(cap);
+    if (!text) {
+        return -1;
+    }
+    size_t at = 0;
+    for (int j = 0; j < spaces; j++) {
+        at += (size_t)snprintf(text + at, cap - at, "import * as N%d from './lib';\n", j);
+    }
+    at += (size_t)snprintf(text + at, cap - at, "export function useAll(): void {\n");
+    for (int j = 0; j < spaces; j++) {
+        at += (size_t)snprintf(text + at, cap - at, "  N%d.shown();\n", j);
+    }
+    (void)snprintf(text + at, cap - at, "}\n");
+    bool ok = true;
+    const char *files[][2] = {
+        {"tsspaces/lib/impl.ts", "export function inner(): number {\n  return 1;\n}\n"},
+        {"tsspaces/lib/index.ts", "export { inner as shown } from './impl';\n"},
+        {"tsspaces/all.ts", text}};
+    for (int i = 0; ok && i < 3; i++) {
+        snprintf(path, sizeof(path), "%s/%s", root, files[i][0]);
+        ok = th_write_file(path, files[i][1]) == 0;
+    }
+    free(text);
+    return ok ? 0 : -1;
+}
+
 /* Corpus shape #4: a chain of TypeScript barrels entered at every level.
  * tschain/l0/index.ts star-exports base.ts, each tschain/lI/index.ts
  * star-exports the level below, and one importer per level imports baseFn
@@ -1397,6 +1430,20 @@ TEST(complexity_ts_shared_barrel_stays_linear) {
            req_r, steps_r);
     ASSERT_TRUE(req_r >= CX_RATIO_LO && req_r <= CX_RATIO_HI);
     ASSERT_TRUE(steps_r >= CX_RATIO_LO && steps_r <= CX_RATIO_HI);
+    PASS();
+}
+
+TEST(complexity_ts_namespace_members_take_one_walk) {
+    CxMetrics a = {0};
+    CxMetrics b = {0};
+    ASSERT_EQ(cx_measure(cx_build_tsspaces, "cbm_cxspaces_a", "cbm_cxspaces_b", &a, &b), 0);
+    double ratio = cx_ratio((double)b.barrel_steps, (double)a.barrel_steps);
+    printf(
+        "    namespace members: steps %llu -> %llu, ratio %.2f (linear ~2, imports x calls ~4)\n",
+        (unsigned long long)a.barrel_steps, (unsigned long long)b.barrel_steps, ratio);
+    /* every call is looked at, and no more than a few times */
+    ASSERT_GTE(a.barrel_steps, (uint64_t)(CX_K_BASE * CX_TSSPACES_PER_K));
+    ASSERT_TRUE(ratio <= CX_RATIO_HI);
     PASS();
 }
 
@@ -2955,6 +3002,7 @@ SUITE(complexity) {
     RUN_TEST(complexity_importance_scoring_is_linear);
     RUN_TEST(complexity_shared_package_growth_stays_linear);
     RUN_TEST(complexity_ts_shared_barrel_stays_linear);
+    RUN_TEST(complexity_ts_namespace_members_take_one_walk);
     RUN_TEST(complexity_ts_barrel_chain_stays_linear);
     RUN_TEST(complexity_ts_barrels_share_a_star_target);
     RUN_TEST(complexity_ts_nested_barrels_times_names_stay_linear);

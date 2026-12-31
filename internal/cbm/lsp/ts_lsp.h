@@ -43,6 +43,7 @@ typedef struct {
     const char **import_alias_exports;
     int import_alias_count;
     size_t import_alias_capacity;
+    CBMNameRows import_alias_rows; // import_alias_locals by name
 
     // Namespace imports (`import * as M from "./m"`): the local bindings that
     // name the module itself rather than one of its exports. The import table

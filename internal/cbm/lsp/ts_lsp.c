@@ -1460,15 +1460,13 @@ static bool ts_scope_has_binding(const CBMScope *scope, const char *name) {
 /* The member an import binding names in its module: the exported name of a
  * renamed named import (`foo` for `import { foo as bar }`, #2297), else the
  * binding itself. Callers have already matched `local` to an import binding. */
-static const char *ts_import_export_name(const TSLSPContext *ctx, const char *local) {
+static const char *ts_import_export_name(TSLSPContext *ctx, const char *local) {
     if (!ctx || !local)
         return local;
-    for (int i = 0; i < ctx->import_alias_count; i++) {
-        if (strcmp(ctx->import_alias_locals[i], local) == 0)
-            return strcmp(ctx->import_alias_exports[i], local) == 0 ? local
-                                                                    : ctx->import_alias_exports[i];
-    }
-    return local;
+    int row = cbm_name_rows_first(&ctx->import_alias_rows, ctx->arena, ctx->import_alias_locals,
+                                  ctx->import_alias_count, local);
+    const char *exported = row >= 0 ? ctx->import_alias_exports[row] : local;
+    return strcmp(exported, local) == 0 ? local : exported;
 }
 
 /* True when `local` is bound by a namespace import (`import * as local`). */
