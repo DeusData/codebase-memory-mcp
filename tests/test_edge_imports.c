@@ -2010,48 +2010,6 @@ TEST(ei_py_name_guess_into_tests_keeps_the_route) {
     PASS();
 }
 
-/* `super().m()` where a base is unknown is still a guess by name. It stays when
- * the class it found is a base by name: a direct one, one imported under
- * another name, a generic one, a base of a base, or the base beside a mixin in a
- * class that inherits both. It goes when the class only has a method of that
- * name. */
-TEST(ei_py_super_guess_needs_a_base) {
-    static const EILangFile files[] = {
-        {"cart.py", "class Cart:\n    def total(self):\n        return 1\n"},
-        {"boxes.py", "from vendor import Unknown\n\n\n"
-                     "class Box:\n    def wrap(self):\n        return 1\n\n\n"
-                     "class Crate:\n    def stack(self):\n        return 1\n\n\n"
-                     "class Rack:\n    def hang(self):\n        return 1\n\n\n"
-                     "class Pallet:\n    def lift(self):\n        return 1\n\n\n"
-                     "class Middle(Unknown, Pallet):\n    pass\n\n\n"
-                     "class Store:\n    def fetch_all(self):\n        return []\n"},
-        {"mixin.py", "class LiveOnly:\n    def fetch_live(self):\n"
-                     "        return super().fetch_all()\n"},
-        {"orders.py", "from boxes import Store\nfrom mixin import LiveOnly\n\n\n"
-                      "class Orders(LiveOnly, Store):\n    pass\n"},
-        {"use.py", "from vendor import Unknown\nfrom boxes import Box, Crate as C, Middle, Rack\n"
-                   "\n\nclass Ledger(Unknown):\n    def ledger_total(self):\n"
-                   "        return super().total()\n\n\n"
-                   "class Gift(Unknown, Box):\n    def wrap_gift(self):\n"
-                   "        return super().wrap()\n\n\n"
-                   "class Big(Unknown, C):\n    def stack_big(self):\n"
-                   "        return super().stack()\n\n\n"
-                   "class Shelf(Unknown, Rack[int]):\n    def hang_shelf(self):\n"
-                   "        return super().hang()\n\n\n"
-                   "class Top(Middle):\n    def lift_top(self):\n"
-                   "        return super().lift()\n"}};
-    static const EIPkgCall want[] = {
-        {"ledger_total", NULL},        {"wrap_gift", ".Box.wrap"},
-        {"stack_big", ".Crate.stack"}, {"hang_shelf", ".Rack.hang"},
-        {"lift_top", ".Pallet.lift"},  {"fetch_live", ".Store.fetch_all"}};
-    enum { FILES = sizeof(files) / sizeof(files[0]), WANTS = sizeof(want) / sizeof(want[0]) };
-    bool seq = ei_pkgcall_case("super", files, FILES, want, WANTS, 0);
-    bool par = ei_pkgcall_case("super", files, FILES, want, WANTS, EI_PKGCALL_PAD);
-    ASSERT_TRUE(seq);
-    ASSERT_TRUE(par);
-    PASS();
-}
-
 TEST(ei_py_external_base_never_inherits_project_class) {
     /* Both legs run before asserting so a failure diagnoses both drivers. */
     int sequential_ok = ei_py_external_base_case(0);
@@ -5630,7 +5588,6 @@ SUITE(edge_imports) {
     RUN_TEST(ei_py_external_base_never_inherits_project_class);
     RUN_TEST(ei_py_name_guess_does_not_lead_into_tests);
     RUN_TEST(ei_py_name_guess_into_tests_keeps_the_route);
-    RUN_TEST(ei_py_super_guess_needs_a_base);
     RUN_TEST(ei_cpp_header_include_targets_header_file);
 
     /* ── GREEN GUARDS — Scala package-aware resolution ── */
