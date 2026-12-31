@@ -66,6 +66,8 @@ extern const TSLanguage *tree_sitter_c_sharp(void);
 static void cs_resolve_calls_in_node(CSLSPContext *ctx, TSNode node);
 static void cs_process_function_like(CSLSPContext *ctx, TSNode node);
 static void cs_process_type_decl(CSLSPContext *ctx, TSNode node);
+static int cs_namespace_twins(CSLSPContext *ctx, const CBMRegisteredType *t,
+                              const CBMRegisteredType **out, int cap);
 static const CBMType *cs_eval_invocation_type(CSLSPContext *ctx, TSNode call);
 static const CBMType *cs_eval_member_access_type(CSLSPContext *ctx, TSNode node);
 static const CBMType *cs_eval_object_creation_type(CSLSPContext *ctx, TSNode node);
@@ -1468,6 +1470,86 @@ const CBMType *cs_eval_expr_type(CSLSPContext *ctx, TSNode node) {
     return result ? result : cbm_type_unknown();
 }
 
+/* ── variables and members ──────────────────────────────────────── */
+
+/* The type of the member `name` of `type_qn`: its own, one another part of the
+ * type declares, then one of its bases. NULL when none has it. */
+static const CBMType *cs_type_member(CSLSPContext *ctx, const char *type_qn, const char *name) {
+    const char *walk[CS_LSP_PARENT_WALK_MAX] = {type_qn};
+    int count = 1;
+    for (int at = 0; at < count; at++) {
+        const CBMRegisteredType *parts[CS_LSP_PARENT_WALK_MAX + 1] = {
+            cs_lookup_type_qn(ctx, walk[at])};
+        if (!parts[0]) {
+            continue;
+        }
+        int n = 1 + cs_namespace_twins(ctx, parts[0], parts + 1, CS_LSP_PARENT_WALK_MAX);
+        for (int p = 0; p < n; p++) {
+            for (int i = 0; parts[p]->field_names && parts[p]->field_names[i]; i++) {
+                if (strcmp(parts[p]->field_names[i], name) == 0) {
+                    return parts[p]->field_types && parts[p]->field_types[i]
+                               ? parts[p]->field_types[i]
+                               : cbm_type_unknown();
+                }
+            }
+        }
+        for (int p = 0; p < n; p++) {
+            const char **bases = parts[p]->embedded_types;
+            for (int i = 0; bases && bases[i] && count < CS_LSP_PARENT_WALK_MAX; i++) {
+                bool seen = false;
+                for (int w = 0; w < count && !seen; w++) {
+                    seen = strcmp(walk[w], bases[i]) == 0;
+                }
+                if (!seen) {
+                    walk[count++] = bases[i];
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+/* The type of the simple name `name` as a variable or a member, in the order
+ * C# looks one up: the function's own names, then for each type around it the
+ * types nested in it and its members with those it inherits. NULL when none of
+ * them has the name; the type of one that has it may still be unknown. */
+static const CBMType *cs_variable_type(CSLSPContext *ctx, const char *name) {
+    const CBMType *local = cbm_scope_lookup(ctx->current_scope, name);
+    if (local && local->kind != CBM_TYPE_UNKNOWN) {
+        return local;
+    }
+    if (cbm_scope_contains(ctx->current_scope, name)) {
+        return cbm_type_unknown();
+    }
+    char *cls =
+        ctx->enclosing_class_qn ? cbm_arena_strdup(ctx->arena, ctx->enclosing_class_qn) : NULL;
+    for (size_t len = cls ? strlen(cls) : 0; len > 0; len = cs_outer_type_len(ctx, cls, len)) {
+        cls[len] = '\0';
+        if (cs_lookup_type_qn(ctx, cs_probe_qn(ctx, cls, len, name))) {
+            return NULL;
+        }
+        const CBMType *member = cs_type_member(ctx, cls, name);
+        if (member) {
+            return member;
+        }
+    }
+    return NULL;
+}
+
+/* Whether the receiver `text` (`x`, `x.y`) starts with a variable or a member
+ * whose type is known. C# reads a simple name as one of these before it reads
+ * it as a type: `Library.Get()` calls through the property Library, though a
+ * class Library exists. */
+static bool cs_starts_with_variable(CSLSPContext *ctx, const char *text) {
+    size_t len = strcspn(text, ".");
+    if (len == 0 || strcspn(text, "()<>[]?:! \t\r\n\"") < len) {
+        return false;
+    }
+    const char *head = cbm_arena_strndup(ctx->arena, text, len);
+    const CBMType *t = head ? cs_variable_type(ctx, head) : NULL;
+    return t && t->kind != CBM_TYPE_UNKNOWN;
+}
+
 /* ── identifier resolution ──────────────────────────────────────── */
 
 static const CBMType *cs_eval_identifier_type(CSLSPContext *ctx, TSNode node) {
@@ -1475,26 +1557,9 @@ static const CBMType *cs_eval_identifier_type(CSLSPContext *ctx, TSNode node) {
     if (!name)
         return cbm_type_unknown();
 
-    /* Local / parameter scope. cbm_scope_lookup returns cbm_type_unknown()
-     * (a non-NULL singleton) when the name isn't bound, so we need to
-     * check the kind, not just the pointer. */
-    const CBMType *bound = cbm_scope_lookup(ctx->current_scope, name);
-    if (bound && bound->kind != CBM_TYPE_UNKNOWN)
-        return bound;
-
-    /* Implicit `this` member. Try to find a field on the enclosing class. */
-    if (ctx->enclosing_class_qn) {
-        const CBMRegisteredType *rt = cs_lookup_type_qn(ctx, ctx->enclosing_class_qn);
-        if (rt && rt->field_names) {
-            for (int i = 0; rt->field_names[i]; i++) {
-                if (strcmp(rt->field_names[i], name) == 0) {
-                    if (rt->field_types && rt->field_types[i])
-                        return rt->field_types[i];
-                    return cbm_type_unknown();
-                }
-            }
-        }
-    }
+    const CBMType *variable = cs_variable_type(ctx, name);
+    if (variable)
+        return variable;
 
     /* Predefined alias: e.g. `int.Parse(...)` — but that's parsed as a
      * predefined_type, not identifier. Still: handle bare type names. */
@@ -1741,7 +1806,7 @@ static const CBMType *cs_eval_member_access_type(CSLSPContext *ctx, TSNode node)
 
     /* If obj is a type identifier → static member access */
     char *obj_text = cs_node_text(ctx, obj);
-    if (obj_text) {
+    if (obj_text && !cs_starts_with_variable(ctx, obj_text)) {
         const char *type_qn = cs_resolve_type_name(ctx, obj_text);
         if (type_qn && cs_lookup_type_qn(ctx, type_qn)) {
             const CBMRegisteredType *rt = cs_lookup_type_qn(ctx, type_qn);
@@ -2502,7 +2567,7 @@ static void cs_resolve_invocation(CSLSPContext *ctx, TSNode call) {
 
         /* Static member call: receiver is a type identifier. */
         char *recv_text = ts_node_is_null(recv) ? NULL : cs_node_text(ctx, recv);
-        if (recv_text) {
+        if (recv_text && !cs_starts_with_variable(ctx, recv_text)) {
             const char *type_qn = cs_resolve_type_name(ctx, recv_text);
             if (type_qn && cs_lookup_type_qn(ctx, type_qn)) {
                 const CBMRegisteredFunc *f = cs_lookup_method(ctx, type_qn, bare);

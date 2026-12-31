@@ -44459,6 +44459,87 @@ TEST(pipeline_csharp_call_reaches_every_part_of_a_base) {
     PASS();
 }
 
+static const char *const cs_member_files[] = {"Aaa.cs",   "Base.cs",  "ILib.cs", "Lib.cs",
+                                              "PartA.cs", "PartB.cs", "Use.cs",  "Nest.cs"};
+static const char *const cs_member_contents[] = {
+    ("namespace N.Aaa;\n"
+     "\n"
+     "public class Aaa\n"
+     "{\n"
+     "    public void Own() { }\n"
+     "    public void Deep() { }\n"
+     "    public void Up() { }\n"
+     "    public void Get() { }\n"
+     "}\n"),
+    ("namespace N.B;\n"
+     "\n"
+     "public class Base\n"
+     "{\n"
+     "    protected ILib _lib;\n"
+     "    public static ILib Lib { get; set; }\n"
+     "}\n"),
+    ("namespace N.B;\n"
+     "\n"
+     "public interface ILib\n"
+     "{\n"
+     "    void Get();\n"
+     "}\n"),
+    ("namespace N.B;\n"
+     "\n"
+     "public class Lib\n"
+     "{\n"
+     "    public static void Get() { }\n"
+     "}\n"),
+    ("namespace N.B;\n"
+     "\n"
+     "public partial class Part\n"
+     "{\n"
+     "    private ILib _mine;\n"
+     "}\n"),
+    ("namespace N.B;\n"
+     "\n"
+     "public partial class Part\n"
+     "{\n"
+     "    public void OtherPart() { _mine.Get(); }\n"
+     "}\n"),
+    ("namespace N.B;\n"
+     "\n"
+     "public class Use : Base\n"
+     "{\n"
+     "    public void Inherited() { _lib.Get(); }\n"
+     "    public void Named() { Lib.Get(); }\n"
+     "    public void Hidden(N.Aaa.Aaa Lib) { Lib.Get(); }\n"
+     "}\n"
+     "\n"
+     "public class Free\n"
+     "{\n"
+     "    public void TheType() { Lib.Get(); }\n"
+     "}\n"),
+    ("namespace N.B;\n"
+     "\n"
+     "public class Nest : Base\n"
+     "{\n"
+     "    public class Lib { public static void Get() { } }\n"
+     "    public void Nested() { Lib.Get(); }\n"
+     "}\n")};
+static const cs_wanted_call_t cs_member_calls[] = {{"Use.Use.Inherited", "ILib.ILib.Get", true},
+                                                   {"Use.Use.Named", "ILib.ILib.Get", true},
+                                                   {"Use.Use.Named", "Lib.Lib.Get", false},
+                                                   {"Use.Use.Hidden", "Aaa.Aaa.Get", true},
+                                                   {"PartB.Part.OtherPart", "ILib.ILib.Get", true},
+                                                   {"Nest.Nest.Nested", "Nest.Nest.Lib.Get", true},
+                                                   {"Nest.Nest.Nested", "ILib.ILib.Get", false},
+                                                   {"Use.Free.TheType", "Lib.Lib.Get", true}};
+
+/* `Lib.Get()` with a member Lib and a class Lib: C# takes the member first, also
+ * one of a base or of another part. A parameter, and a type nested in the class,
+ * go before a member the class inherits. */
+TEST(pipeline_csharp_member_goes_before_a_type_of_its_name) {
+    ASSERT_TRUE(cs_calls_on_routes(cs_member_files, cs_member_contents, 8, cs_member_calls,
+                                   (int)(sizeof(cs_member_calls) / sizeof(cs_member_calls[0]))));
+    PASS();
+}
+
 /* C# local functions do not have graph nodes yet. Their calls must stay
  * attributed to the enclosing method, whose definition span contains the call
  * site, instead of falling back to the file node (#2964). */
@@ -61832,6 +61913,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_calls_through_generic_base_bind);
     RUN_TEST(pipeline_csharp_calls_inside_nested_type_issue2876);
     RUN_TEST(pipeline_csharp_member_of_cross_file_base_issue2876);
+    RUN_TEST(pipeline_csharp_member_goes_before_a_type_of_its_name);
     RUN_TEST(pipeline_csharp_call_reaches_every_part_of_a_base);
     RUN_TEST(pipeline_csharp_method_torn_off_its_class_goes_before_a_base);
     RUN_TEST(pipeline_csharp_member_of_cross_file_base_incremental_issue2876);
