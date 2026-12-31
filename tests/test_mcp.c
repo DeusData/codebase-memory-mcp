@@ -7861,6 +7861,51 @@ TEST(tool_query_graph_basic) {
     PASS();
 }
 
+TEST(tool_query_graph_rejects_unwind_issue1192) {
+    cbm_mcp_server_t *srv = setup_mcp_with_data();
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    cbm_mcp_server_set_project(srv, "test");
+    ASSERT_EQ(cbm_store_upsert_project(store, "test", "/tmp/test"), CBM_STORE_OK);
+    cbm_node_t node = {.project = "test",
+                       .label = "Function",
+                       .name = "main",
+                       .qualified_name = "test.main",
+                       .file_path = "main.py"};
+    ASSERT_GT(cbm_store_upsert_node(store, &node), 0);
+
+    char *resp = cbm_mcp_handle_tool(
+        srv, "query_graph",
+        "{\"project\":\"test\",\"query\":\"UNWIND [1,2,3] AS x MATCH (f:Function) "
+        "WHERE f.name = 'main' RETURN f.name\"}");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_NOT_NULL(strstr(resp, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(resp, "unsupported Cypher feature: UNWIND clause"));
+    free(resp);
+
+    /* The same match still works with UNWIND in comments, strings and longer identifiers. */
+    resp = cbm_mcp_handle_tool(
+        srv, "query_graph",
+        "{\"project\":\"test\",\"format\":\"json\",\"query\":\"/* UNWIND */ "
+        "MATCH (unwind_fn:Function) WHERE unwind_fn.name = 'main' AND unwind_fn.name <> 'UNWIND' "
+        "RETURN unwind_fn.name AS unwinding // UNWIND\"}");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_NULL(strstr(resp, "\"isError\":true"));
+    char *inner = extract_text_content(resp);
+    ASSERT_NOT_NULL(inner);
+    yyjson_doc *doc = yyjson_read(inner, strlen(inner), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *rows = yyjson_obj_get(yyjson_doc_get_root(doc), "rows");
+    ASSERT_EQ(yyjson_arr_size(rows), 1);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_arr_get_first(yyjson_arr_get_first(rows))), "main");
+    yyjson_doc_free(doc);
+    free(inner);
+    free(resp);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 TEST(tool_query_graph_default_budget_is_truthful_and_expandable) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
     ASSERT_NOT_NULL(srv);
@@ -35415,6 +35460,7 @@ SUITE(mcp) {
     RUN_TEST(tool_search_graph_budget_preserves_long_values_and_continuation);
     RUN_TEST(mcp_resource_discovery_methods_return_empty_lists);
     RUN_TEST(tool_query_graph_basic);
+    RUN_TEST(tool_query_graph_rejects_unwind_issue1192);
     RUN_TEST(tool_query_graph_default_budget_is_truthful_and_expandable);
     RUN_TEST(tool_query_graph_cursor_is_lossless_and_snapshot_bound);
     RUN_TEST(tool_query_graph_budget_bounds_first_row_and_json_escaping);
