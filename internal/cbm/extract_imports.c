@@ -4153,6 +4153,24 @@ static void parse_dart_imports(CBMExtractCtx *ctx) {
 // only scanned root children for "import", missing the container -> 0 imports.
 // Descend into `imports` (and accept a root-level `import`) and reuse the generic
 // path extractors, which pick up the "module" field.
+//
+// `import qualified Data.Map as M` binds M, not Map: the `alias` field is the
+// local name of the module.
+static void haskell_record_import(CBMExtractCtx *ctx, TSNode node) {
+    TSNode module = ts_node_child_by_field_name(node, TS_FIELD("module"));
+    TSNode alias = ts_node_child_by_field_name(node, TS_FIELD("alias"));
+    if (ts_node_is_null(module) || ts_node_is_null(alias)) {
+        extract_one_import_header(ctx, node);
+        return;
+    }
+    char *path = cbm_node_text(ctx->arena, module, ctx->source);
+    char *local = cbm_node_text(ctx->arena, alias, ctx->source);
+    if (path && path[0] && local && local[0]) {
+        CBMImport imp = {.local_name = local, .module_path = path};
+        cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+    }
+}
+
 static void parse_haskell_imports(CBMExtractCtx *ctx) {
     TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
     if (!ts_tree_cursor_goto_first_child(&cursor)) {
@@ -4163,13 +4181,13 @@ static void parse_haskell_imports(CBMExtractCtx *ctx) {
         TSNode node = ts_tree_cursor_current_node(&cursor);
         const char *kind = ts_node_type(node);
         if (strcmp(kind, "import") == 0) {
-            extract_one_import_header(ctx, node);
+            haskell_record_import(ctx, node);
         } else if (strcmp(kind, "imports") == 0) {
             uint32_t nc = ts_node_child_count(node);
             for (uint32_t j = 0; j < nc; j++) {
                 TSNode child = ts_node_child(node, j);
                 if (strcmp(ts_node_type(child), "import") == 0) {
-                    extract_one_import_header(ctx, child);
+                    haskell_record_import(ctx, child);
                 }
             }
         }

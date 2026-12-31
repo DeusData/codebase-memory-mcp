@@ -1647,6 +1647,25 @@ TEST(js_amd_dependency_receiver_flag) {
     PASS();
 }
 
+/* `import qualified Data.Map as M` (and `import Data.Set as S`) binds the
+ * alias, not the module's last segment; an import without one keeps it. */
+TEST(haskell_import_alias_is_local_name) {
+    CBMFileResult *r = do_extract("module Main where\n"
+                                  "import qualified Data.Map as M\n"
+                                  "import Data.Set as S\n"
+                                  "import Data.List (sort)\n"
+                                  "main = pure ()\n",
+                                  CBM_LANG_HASKELL, "Main.hs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->imports.count, 3);
+    ASSERT_STR_EQ(imp_local_at(r, "Data.Map"), "M");
+    ASSERT_STR_EQ(imp_local_at(r, "Data.Set"), "S");
+    ASSERT_STR_EQ(imp_local_at(r, "Data.List"), "List");
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * SUITE declaration — do NOT register in test_main.c; the main workstream will
  * ═══════════════════════════════════════════════════════════════════════════ */
@@ -1704,4 +1723,5 @@ SUITE(extraction_imports) {
     RUN_TEST(js_import_local_name_synthesized);
     RUN_TEST(js_require_pattern_refused_shapes_bind_no_members);
     RUN_TEST(js_amd_dependency_receiver_flag);
+    RUN_TEST(haskell_import_alias_is_local_name);
 }
