@@ -45203,6 +45203,55 @@ TEST(pipeline_csharp_an_interface_gives_no_member) {
     PASS();
 }
 
+static const char *const cs_own_file_files[] = {"Aaa.cs", "Holder.cs", "Sub.cs", "Tool.cs"};
+static const char *const cs_own_file_contents[] = {
+    ("namespace N.Aaa;\n"
+     "\n"
+     "public class Aaa\n"
+     "{\n"
+     "    public void Refresh() { }\n"
+     "}\n"),
+    ("namespace N.Other;\n"
+     "\n"
+     "public class Holder\n"
+     "{\n"
+     "    public N.T.Tool Inherited;\n"
+     "}\n"),
+    ("using Pack;\n"
+     "\n"
+     "namespace N.L;\n"
+     "\n"
+     "public class Sub : Holder\n"
+     "{\n"
+     "    public void Unknown() { this.Inherited.Refresh(); }\n"
+     "}\n"
+     "\n"
+     "public class Low : Near.Top\n"
+     "{\n"
+     "    public void Known() { this.Above.Refresh(); }\n"
+     "}\n"
+     "\n"
+     "public class Near\n"
+     "{\n"
+     "    public class Top { public N.T.Tool Above; }\n"
+     "}\n"),
+    ("namespace N.T;\n"
+     "\n"
+     "public class Tool\n"
+     "{\n"
+     "    public void Refresh() { }\n"
+     "}\n")};
+static const cs_wanted_call_t cs_own_file_calls[] = {
+    {"Sub.Low.Known", "Tool.Tool.Refresh", true}, {"Sub.Sub.Unknown", "Tool.Tool.Refresh", false}};
+
+/* `class Sub : Holder` with Holder from a package, and the call inside Sub. */
+TEST(pipeline_csharp_unknown_base_in_its_own_file) {
+    ASSERT_TRUE(
+        cs_calls_on_routes(cs_own_file_files, cs_own_file_contents, 4, cs_own_file_calls,
+                           (int)(sizeof(cs_own_file_calls) / sizeof(cs_own_file_calls[0]))));
+    PASS();
+}
+
 /* C# local functions do not have graph nodes yet. Their calls must stay
  * attributed to the enclosing method, whose definition span contains the call
  * site, instead of falling back to the file node (#2964). */
@@ -62706,6 +62755,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_calls_inside_nested_type_issue2876);
     RUN_TEST(pipeline_csharp_member_of_cross_file_base_issue2876);
     RUN_TEST(pipeline_csharp_member_type_is_read_with_its_files_usings);
+    RUN_TEST(pipeline_csharp_unknown_base_in_its_own_file);
     RUN_TEST(pipeline_csharp_an_interface_gives_no_member);
     RUN_TEST(pipeline_csharp_member_type_out_of_sight_is_not_guessed);
     RUN_TEST(pipeline_csharp_unknown_base_may_have_the_member);

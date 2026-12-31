@@ -125,6 +125,8 @@ typedef struct {
      * alias never names another alias, so a target spelling its own alias
      * cannot recurse. */
     bool in_alias_target;
+    /* The registry has the types of this file only, their bases as written. */
+    bool single_file;
     /* A type that no namespace in sight has may be the project's only one of
      * that simple name, not the nearest of several (cs_resolve_type_name). */
     bool only_unique_short_name;
