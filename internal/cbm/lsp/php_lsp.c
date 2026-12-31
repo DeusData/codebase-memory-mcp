@@ -3947,8 +3947,25 @@ static void extract_promoted_param(PHPLSPContext *ctx, TSNode param, php_class_f
     add_field(out, ctx->arena, n, ptype);
 }
 
+/* An assignment to `$this->name` in a constructor, `type` the class it creates
+ * or unknown. A name that gets anything but one class stays without a type. */
+static void add_created_field(PHPLSPContext *ctx, php_class_fields_t *created, const char *name,
+                              const CBMType *type) {
+    for (int i = 0; i < created->count; i++) {
+        if (strcmp(created->field_names[i], name) != 0)
+            continue;
+        const CBMType *had = created->field_types[i];
+        if (had->kind != CBM_TYPE_NAMED || type->kind != CBM_TYPE_NAMED ||
+            strcmp(had->data.named.qualified_name, type->data.named.qualified_name) != 0)
+            created->field_types[i] = cbm_type_unknown();
+        return;
+    }
+    add_field(created, ctx->arena, name, type);
+}
+
 /* Look at __construct: any `$this->X = $param;` where $param is a typed
- * parameter contributes a field type for X. */
+ * parameter contributes a field type for X, and so does `$this->X = new Y();`
+ * when no parameter does and every assignment to X there creates the same class. */
 static void extract_ctor_assignments(PHPLSPContext *ctx, TSNode ctor_method,
                                      php_class_fields_t *out) {
     TSNode params = ts_node_child_by_field_name(ctor_method, "parameters", 10);
@@ -3994,10 +4011,9 @@ static void extract_ctor_assignments(PHPLSPContext *ctx, TSNode ctor_method,
             pc++;
         }
     }
-    if (pc == 0)
-        return;
 
-    /* Walk the body, looking for `$this->X = $name;` patterns. */
+    /* Walk the body, looking for `$this->X = $name;` and `$this->X = new Y();`. */
+    php_class_fields_t created = {0};
     TSNode body = ts_node_child_by_field_name(ctor_method, "body", 4);
     if (ts_node_is_null(body))
         return;
@@ -4012,20 +4028,28 @@ static void extract_ctor_assignments(PHPLSPContext *ctx, TSNode ctor_method,
         if (ts_node_is_null(n))
             continue;
         const char *k = ts_node_type(n);
+        if (strcmp(k, "declaration_list") == 0)
+            continue; /* an anonymous class: its $this is another object */
         if (strcmp(k, "assignment_expression") == 0) {
             TSNode lhs = ts_node_child_by_field_name(n, "left", 4);
             TSNode rhs = ts_node_child_by_field_name(n, "right", 5);
+            bool is_new = node_is(rhs, "object_creation_expression");
             if (!ts_node_is_null(lhs) && !ts_node_is_null(rhs) &&
-                strcmp(ts_node_type(lhs), "member_access_expression") == 0 &&
-                strcmp(ts_node_type(rhs), "variable_name") == 0) {
+                strcmp(ts_node_type(lhs), "member_access_expression") == 0) {
                 /* lhs = $this->X */
                 TSNode obj = ts_node_child_by_field_name(lhs, "object", 6);
                 TSNode fname = ts_node_child_by_field_name(lhs, "name", 4);
                 if (!ts_node_is_null(obj) && !ts_node_is_null(fname)) {
                     char *ot = php_node_text(ctx, obj);
                     char *fn = php_node_text(ctx, fname);
-                    char *rt = php_node_text(ctx, rhs);
-                    if (ot && fn && rt && (ot[0] == '$') && strcmp(ot + 1, "this") == 0) {
+                    bool on_this = ot && fn && strcmp(ot, "$this") == 0;
+                    if (on_this) {
+                        add_created_field(ctx, &created, fn,
+                                          is_new ? eval_object_creation_type(ctx, rhs)
+                                                 : cbm_type_unknown());
+                    }
+                    char *rt = node_is(rhs, "variable_name") ? php_node_text(ctx, rhs) : NULL;
+                    if (on_this && rt) {
                         const char *rname = (rt[0] == '$') ? rt + 1 : rt;
                         for (int i = 0; i < pc; i++) {
                             if (strcmp(names[i], rname) == 0) {
@@ -4049,6 +4073,10 @@ static void extract_ctor_assignments(PHPLSPContext *ctx, TSNode ctor_method,
         }
     }
     cbm_walk_stack_release(stack, inline_stack);
+    for (int i = 0; i < created.count; i++) {
+        if (created.field_types[i]->kind != CBM_TYPE_UNKNOWN)
+            add_field(out, ctx->arena, created.field_names[i], created.field_types[i]);
+    }
 }
 
 /* Parse a class-level docblock for @property / @method tags and register

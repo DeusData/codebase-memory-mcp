@@ -2878,6 +2878,15 @@ bool cbm_pipeline_emit_grpc_stub(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source
     return true;
 }
 
+/* Whether a language engine resolved the call by its receiver's type. PHP's
+ * php_method_dynamic is not among them: its target is __call, not the rpc. */
+static bool grpc_strategy_is_typed(const char *strategy) {
+    return strategy && (strncmp(strategy, "lsp_", strlen("lsp_")) == 0 ||
+                        strcmp(strategy, "php_method_typed") == 0 ||
+                        strcmp(strategy, "php_method_inherited") == 0 ||
+                        strcmp(strategy, "php_external_receiver") == 0);
+}
+
 /* Emit GRPC_CALLS edge via gRPC Route node. */
 static void emit_grpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, const CBMCall *call,
                            const cbm_resolution_t *res, const cbm_gbuf_t *main_gbuf) {
@@ -2887,7 +2896,7 @@ static void emit_grpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, cons
      * h.cartClient.GetCart resolves to "...CartServiceClient.GetCart". A target
      * found by its name alone may be another client's method, so there the text
      * of the call goes first (e.g., "pb.NewCartServiceClient.GetCart"). */
-    bool typed = res->strategy && strncmp(res->strategy, "lsp_", strlen("lsp_")) == 0;
+    bool typed = grpc_strategy_is_typed(res->strategy);
     const char *first = typed ? res->qualified_name : call->callee_name;
     const char *second = typed ? call->callee_name : res->qualified_name;
     if (!extract_grpc_service_method(first, service, sizeof(service), method, sizeof(method)) &&
