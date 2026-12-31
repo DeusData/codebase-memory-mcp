@@ -94,7 +94,7 @@ typedef struct {
     const char* method_names_str; // "|"-separated method names for interfaces (e.g. "Get|Put|Delete")
     const char **signature_param_types; // borrowed ordered parameter type texts; "?" means unknown
     int signature_param_count;          // number of positional entries above
-    /* Kotlin: borrowed marks, one per entry above ('p' plain, 'd' default,
+    /* Kotlin, C#: borrowed marks, one per entry above ('p' plain, 'd' default,
      * 'v' vararg; CBMDefinition.signature_param_marks); NULL: all plain. */
     const char *signature_param_marks;
     bool is_interface;

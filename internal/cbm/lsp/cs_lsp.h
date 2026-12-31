@@ -92,6 +92,9 @@ typedef struct {
      * asked for (cs_type_qn_at). */
     cs_type_decl_t *type_decls;
     int type_decl_count;
+    /* The arguments of the call being resolved, plus one; 0 when no call is. A
+     * method that cannot take that many is not its target (cs_method_of). */
+    int call_args;
 
     /* Namespace stack (innermost first). C# allows nested + file-scoped. */
     const char **namespace_stack;

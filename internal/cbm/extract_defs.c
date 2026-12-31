@@ -7172,6 +7172,24 @@ static const char **extract_kotlin_signature_params(CBMArena *a, TSNode params, 
     return result;
 }
 
+/* C#'s mark of one child of a parameter list (CBMDefinition.signature_param_marks):
+ * 'v' for the type of a `params` parameter, which stands in the list itself,
+ * '\0' for the name behind it, 'd' for a parameter with a default. */
+static char csharp_param_mark(TSNode params, uint32_t at) {
+    const char *field = ts_node_field_name_for_child(params, at);
+    if (field) {
+        return strcmp(field, "type") == 0 ? 'v' : '\0';
+    }
+    TSNode param = ts_node_child(params, at);
+    uint32_t n = ts_node_child_count(param);
+    for (uint32_t i = 0; i < n; i++) {
+        if (strcmp(ts_node_type(ts_node_child(param, i)), "=") == 0) {
+            return 'd';
+        }
+    }
+    return 'p';
+}
+
 static const char **extract_signature_param_types(CBMArena *a, TSNode params, const char *source,
                                                   CBMLanguage lang, bool method, int *out_count,
                                                   const char **out_marks) {
@@ -7187,6 +7205,8 @@ static const char **extract_signature_param_types(CBMArena *a, TSNode params, co
     }
 
     const char *types[MAX_PARAMS];
+    char marks[MAX_PARAMS];
+    bool any_mark = false;
     uint32_t nc = ts_node_child_count(params);
     for (uint32_t i = 0; i < nc && *out_count < MAX_PARAMS_MINUS_1; i++) {
         TSNode param = ts_node_child(params, i);
@@ -7198,10 +7218,17 @@ static const char **extract_signature_param_types(CBMArena *a, TSNode params, co
             continue;
         }
 
-        char *type_text = resolve_signature_param_type_text(a, param, source, lang);
+        char mark = lang == CBM_LANG_CSHARP ? csharp_param_mark(params, i) : 'p';
+        if (mark == '\0') {
+            continue;
+        }
+        any_mark = any_mark || mark != 'p';
+        char *type_text = mark == 'v' ? cbm_node_text(a, param, source)
+                                      : resolve_signature_param_type_text(a, param, source, lang);
         const char *entry = type_text && type_text[0] ? type_text : signature_unknown_type;
         int multiplicity = signature_param_multiplicity(param, lang);
         for (int n = 0; n < multiplicity && *out_count < MAX_PARAMS_MINUS_1; n++) {
+            marks[*out_count] = mark;
             types[(*out_count)++] = entry;
         }
     }
@@ -7219,6 +7246,9 @@ static const char **extract_signature_param_types(CBMArena *a, TSNode params, co
         result[i] = types[i];
     }
     result[*out_count] = NULL;
+    if (any_mark && out_marks) {
+        *out_marks = cbm_arena_strndup(a, marks, (size_t)*out_count);
+    }
     return result;
 }
 

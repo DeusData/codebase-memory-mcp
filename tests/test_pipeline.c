@@ -44582,6 +44582,48 @@ TEST(pipeline_csharp_member_type_is_read_with_its_files_usings) {
     PASS();
 }
 
+/* A method that cannot take a call's arguments is not its target: the call is
+ * a base's. A default may be left out, `params` takes any number, and of a
+ * very long parameter list the end is not known. */
+#define CS_TEN(x) x "0" x "1" x "2" x "3" x "4" x "5" x "6" x "7" x "8" x "9"
+static const char *const cs_args_files[] = {"Low.cs", "Top.cs", "Use.cs"};
+static const char *const cs_args_contents[] = {
+    /* Low.cs */
+    "namespace N;\n\npublic class Low : Mid\n{\n    public void Go(int a) { }\n"
+    "    public void Opt(int a, int b = 2) { }\n"
+    "    public void Many(string s, params int[] xs) { }\n    public void Two() { }\n"
+    "    public void Two(int a) { }\n    public void Wide(int z" CS_TEN(", int a") CS_TEN(", int b")
+        CS_TEN(", int c") CS_TEN(", int d") ") { }\n}\n",
+    /* Top.cs: the bases could take each call that is the class's own, too; Mid's
+     * Go takes none of them */
+    "namespace N;\n\npublic class Mid : Top\n{\n    public void Go(int a, int b, int c) { }\n}\n\n"
+    "public class Top\n{\n    public void Go(int a, int b) { }\n    public void Opt() { }\n"
+    "    public void Opt(int a) { }\n    public void Many() { }\n    public void Many(string s) { "
+    "}\n"
+    "    public void Many(string s, int a, int b, int c) { }\n    public void Two(int a) { }\n}\n",
+    /* Use.cs */
+    "namespace N;\n\npublic class Use\n{\n    private Low _low;\n"
+    "    public void Fits() { _low.Go(1); }\n    public void OfBase() { _low.Go(1, 2); }\n"
+    "    public void Default() { _low.Opt(1); }\n    public void NoDefault() { _low.Opt(); }\n"
+    "    public void Params() { _low.Many(\"\", 1, 2, 3); }\n"
+    "    public void NoParams() { _low.Many(\"\"); }\n    public void TooFew() { _low.Many(); }\n"
+    "    public void Second() { _low.Two(1); }\n    public void Wide() { _low.Wide(0" CS_TEN(", 1")
+        CS_TEN(", 2") CS_TEN(", 3") CS_TEN(", 4") "); }\n}\n"};
+
+static const cs_wanted_call_t cs_args_calls[] = {
+    {"Use.Use.Fits", "Low.Low.Go", true},     {"Use.Use.OfBase", "Top.Top.Go", true},
+    {"Use.Use.OfBase", "Low.Low.Go", false},  {"Use.Use.OfBase", "Top.Mid.Go", false},
+    {"Use.Use.Default", "Low.Low.Opt", true}, {"Use.Use.NoDefault", "Top.Top.Opt", true},
+    {"Use.Use.Params", "Low.Low.Many", true}, {"Use.Use.NoParams", "Low.Low.Many", true},
+    {"Use.Use.TooFew", "Top.Top.Many", true}, {"Use.Use.TooFew", "Low.Low.Many", false},
+    {"Use.Use.Second", "Low.Low.Two", true},  {"Use.Use.Wide", "Low.Low.Wide", true}};
+
+TEST(pipeline_csharp_arguments_have_to_fit) {
+    ASSERT_TRUE(cs_calls_on_routes(cs_args_files, cs_args_contents, 3, cs_args_calls,
+                                   (int)(sizeof(cs_args_calls) / sizeof(cs_args_calls[0]))));
+    PASS();
+}
+
 /* C# local functions do not have graph nodes yet. Their calls must stay
  * attributed to the enclosing method, whose definition span contains the call
  * site, instead of falling back to the file node (#2964). */
@@ -61957,6 +61999,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_member_of_cross_file_base_issue2876);
     RUN_TEST(pipeline_csharp_member_type_is_read_with_its_files_usings);
     RUN_TEST(pipeline_csharp_member_goes_before_a_type_of_its_name);
+    RUN_TEST(pipeline_csharp_arguments_have_to_fit);
     RUN_TEST(pipeline_csharp_call_reaches_every_part_of_a_base);
     RUN_TEST(pipeline_csharp_method_torn_off_its_class_goes_before_a_base);
     RUN_TEST(pipeline_csharp_member_of_cross_file_base_incremental_issue2876);

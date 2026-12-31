@@ -3569,9 +3569,10 @@ static bool closure_vb_types_decline(const char *rel_path, const char *stored_js
     return cbm_lsp_surface_key_changed(stored_json, fresh_json, "vb") != 0;
 }
 
-/* The next definition from `at` on with fields or properties. */
+/* The next definition from `at` on with fields or properties, or with a
+ * parameter a call may leave out. */
 static const CBMLSPDef *closure_next_csharp_type(const CBMLSPDef *defs, int count, int *at) {
-    while (*at < count && !defs[*at].field_defs) {
+    while (*at < count && !defs[*at].field_defs && !defs[*at].signature_param_marks) {
         (*at)++;
     }
     return *at < count ? &defs[(*at)++] : NULL;
@@ -3583,7 +3584,8 @@ static bool closure_same_text(const char *a, const char *b) {
 
 /* The same for C#: a call can go through a member without an edge into the file
  * that writes its type: `Maker.Make().Prop.Go()` names neither the class of
- * Prop nor its type. */
+ * Prop nor its type. And `Maker.Make().Go(1)` goes to the base's Go until the
+ * class's own one can take a single argument. */
 static bool closure_csharp_types_decline(const char *rel_path, const char *stored_json,
                                          const char *fresh_json) {
     size_t n = strlen(rel_path);
@@ -3607,7 +3609,8 @@ static bool closure_csharp_types_decline(const char *rel_path, const char *store
             break;
         }
         same = closure_same_text(was->qualified_name, is->qualified_name) &&
-               closure_same_text(was->field_defs, is->field_defs);
+               closure_same_text(was->field_defs, is->field_defs) &&
+               closure_same_text(was->signature_param_marks, is->signature_param_marks);
     }
     cbm_arena_destroy(&a);
     return !same;

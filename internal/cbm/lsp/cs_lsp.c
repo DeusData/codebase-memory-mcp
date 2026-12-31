@@ -64,6 +64,7 @@ extern const TSLanguage *tree_sitter_c_sharp(void);
 /* ── forward decls ──────────────────────────────────────────────── */
 
 static void cs_resolve_calls_in_node(CSLSPContext *ctx, TSNode node);
+static int cs_count_args(TSNode args_node);
 static void cs_process_function_like(CSLSPContext *ctx, TSNode node);
 static void cs_process_type_decl(CSLSPContext *ctx, TSNode node);
 static int cs_namespace_twins(CSLSPContext *ctx, const CBMRegisteredType *t,
@@ -864,13 +865,60 @@ static const CBMRegisteredFunc *cs_declared_method(CSLSPContext *ctx, const char
     return f;
 }
 
+/* The parameters a call must pass, and whether one is `params`
+ * (CBMDefinition.signature_param_marks). */
+static void cs_param_shape(CBMRegisteredFunc *rf, const char *marks, int count) {
+    /* The extraction stores no more: how many there are is not known. */
+    enum { STORED_PARAMS = 31 };
+    if (count >= STORED_PARAMS) {
+        rf->min_params = -1;
+        return;
+    }
+    rf->min_params = 0;
+    for (int i = 0; i < count; i++) {
+        char mark = marks && (int)strlen(marks) == count ? marks[i] : 'p';
+        rf->min_params += mark == 'p';
+        rf->flags |= mark == 'v' ? CBM_FUNC_FLAG_VARARG : 0;
+    }
+}
+
+static bool cs_takes(const CBMRegisteredFunc *f, int args) {
+    int count = 0;
+    const CBMType *signature = f->signature;
+    while (signature && signature->kind == CBM_TYPE_FUNC && signature->data.func.param_types &&
+           signature->data.func.param_types[count]) {
+        count++;
+    }
+    return f->min_params < 0 ||
+           (args >= f->min_params && (args <= count || (f->flags & CBM_FUNC_FLAG_VARARG) != 0));
+}
+
+/* cs_declared_method, while a call is resolved one that can take its arguments;
+ * none when no overload can: the call is then a base's, or an extension's. */
+static const CBMRegisteredFunc *cs_method_of(CSLSPContext *ctx, const char *type_qn,
+                                             const char *method_name) {
+    enum { OVERLOADS = 32 };
+    const CBMRegisteredFunc *f = cs_declared_method(ctx, type_qn, method_name);
+    if (!f || ctx->call_args == 0 || cs_takes(f, ctx->call_args - 1)) {
+        return f;
+    }
+    const CBMRegisteredFunc *all[OVERLOADS];
+    int n = cbm_registry_lookup_funcs(ctx->registry, f->qualified_name, all, OVERLOADS);
+    for (int i = 0; i < n && i < OVERLOADS; i++) {
+        if (cs_takes(all[i], ctx->call_args - 1)) {
+            return all[i];
+        }
+    }
+    return n > OVERLOADS ? f : NULL;
+}
+
 /* Look up a method on a type, walking inheritance chain. */
 const CBMRegisteredFunc *cs_lookup_method(CSLSPContext *ctx, const char *type_qn,
                                           const char *method_name) {
     if (!type_qn || !method_name)
         return NULL;
 
-    const CBMRegisteredFunc *f = cs_declared_method(ctx, type_qn, method_name);
+    const CBMRegisteredFunc *f = cs_method_of(ctx, type_qn, method_name);
     if (f)
         return f;
 
@@ -885,7 +933,7 @@ const CBMRegisteredFunc *cs_lookup_method(CSLSPContext *ctx, const char *type_qn
     const CBMRegisteredType *twins[CS_LSP_PARENT_WALK_MAX] = {0};
     int twin_count = cs_namespace_twins(ctx, t, twins, CS_LSP_PARENT_WALK_MAX);
     for (int k = 0; k < twin_count; k++) {
-        f = cs_declared_method(ctx, twins[k]->qualified_name, method_name);
+        f = cs_method_of(ctx, twins[k]->qualified_name, method_name);
         if (f)
             return f;
     }
@@ -919,7 +967,7 @@ const CBMRegisteredFunc *cs_lookup_method(CSLSPContext *ctx, const char *type_qn
             continue;
         visited[visited_count++] = parent;
 
-        f = cs_declared_method(ctx, parent, method_name);
+        f = cs_method_of(ctx, parent, method_name);
         if (f)
             return f;
 
@@ -931,7 +979,7 @@ const CBMRegisteredFunc *cs_lookup_method(CSLSPContext *ctx, const char *type_qn
         /* The base's other parts, as the type's own above. */
         twin_count = cs_namespace_twins(ctx, next, twins, CS_LSP_PARENT_WALK_MAX);
         for (int k = 0; k < twin_count; k++) {
-            f = cs_declared_method(ctx, twins[k]->qualified_name, method_name);
+            f = cs_method_of(ctx, twins[k]->qualified_name, method_name);
             if (f)
                 return f;
         }
@@ -2595,7 +2643,9 @@ static void cs_resolve_invocation(CSLSPContext *ctx, TSNode call) {
         }
         if (!type_qn)
             return;
+        ctx->call_args = cs_count_args(ts_node_child_by_field_name(call, "arguments", 9)) + 1;
         const CBMRegisteredFunc *f = cs_lookup_method(ctx, type_qn, bare);
+        ctx->call_args = 0;
         if (f) {
             const char *strategy = (f->receiver_type && strcmp(f->receiver_type, type_qn) == 0)
                                        ? "cs_method_typed"
@@ -4466,7 +4516,7 @@ static void cs_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, CBMLSPDe
             memset(&rf, 0, sizeof(rf));
             rf.qualified_name = d->qualified_name;
             rf.short_name = d->short_name;
-            rf.min_params = -1;
+            cs_param_shape(&rf, d->signature_param_marks, d->signature_param_count);
             if (strcmp(d->label, "Method") == 0 && d->receiver_type) {
                 rf.receiver_type = d->receiver_type;
             }

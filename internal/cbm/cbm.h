@@ -241,9 +241,9 @@ typedef struct {
     const char **param_types;           // NULL-terminated array (NULL if none)
     const char **signature_param_types; // ordered internal signature types; "?" means unknown
     int signature_param_count;          // number of entries in signature_param_types
-    /* Kotlin: one mark per signature_param_types entry, 'p' a plain parameter,
-     * 'd' one with a default value, 'v' a vararg; NULL when every entry is
-     * plain (and for every other language). */
+    /* Kotlin and C#: one mark per signature_param_types entry, 'p' a plain
+     * parameter, 'd' one with a default value, 'v' a vararg (C# `params`);
+     * NULL when every entry is plain (and for every other language). */
     const char *signature_param_marks;
     const char **return_types; // NULL-terminated array (NULL if none)
     const char *route_path;    // HTTP route path from decorator (e.g., "/api/users") or NULL

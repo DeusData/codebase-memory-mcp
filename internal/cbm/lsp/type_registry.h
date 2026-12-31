@@ -29,7 +29,7 @@ typedef enum {
      * and a bare `V` of another file have its declared type: the signature's
      * single result. Never a call target. */
     CBM_FUNC_FLAG_VALUE = 1 << 11,
-    /* Kotlin only: one parameter is a vararg, so a call may pass more
+    /* Kotlin and C#: one parameter is a vararg, so a call may pass more
      * arguments than the declared count (or one fewer). */
     CBM_FUNC_FLAG_VARARG = 1 << 12,
     /* Kotlin only: declared with the `override` modifier

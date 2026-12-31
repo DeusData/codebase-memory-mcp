@@ -865,6 +865,50 @@ TEST(update_repair_csharp_member_type_parallel) {
     PASS();
 }
 
+/* ── C#: a parameter gets a default, or becomes `params`: a call that names
+ *    neither class goes to the derived one's method from now on. Maker is the
+ *    first file of the namespace, which `using N.L` links to ──── */
+#define UR_CS_LOW(two, many)                                                          \
+    "namespace N.L;\n\npublic class Low : N.T.Top\n{\n    public void Go(int a, " two \
+    ") { }\n    public void Many(int a, " many ") { }\n}\n"
+static const ur_file_t cs_param_files[] = {
+    {"a/Maker.cs", "namespace N.L;\n\npublic class Maker\n{\n"
+                   "    public static Low Make() { return null; }\n}\n"},
+    {"l/Low.cs", UR_CS_LOW("int b, int c = 3", "int[] b")},
+    {"t/Top.cs", "namespace N.T;\n\npublic class Top\n{\n    public void Go(int a) { }\n"
+                 "    public void Many(int a) { }\n}\n"},
+    {"u/Via.cs", "using N.L;\n\nnamespace N.Use;\n\npublic class Via\n{\n"
+                 "    public void Call() { Maker.Make().Go(1); Maker.Make().Many(1); }\n}\n"}};
+#define UR_CS_PARAM_CALL(target) "CALLS urinc.u.Via.Via.Call>urinc." target "\n"
+static const char *const cs_default_wanted[] = {UR_CS_PARAM_CALL("l.Low.Low.Go"),
+                                                UR_CS_PARAM_CALL("t.Top.Top.Many"), NULL};
+static const char *const cs_params_wanted[] = {UR_CS_PARAM_CALL("l.Low.Low.Many"),
+                                               UR_CS_PARAM_CALL("t.Top.Top.Go"), NULL};
+#define UR_CS_PARAM_CASE(edited, wanted)                            \
+    {cs_param_files,                                                \
+     UR_COUNT(cs_param_files),                                      \
+     "l/Low.cs",                                                    \
+     edited,                                                        \
+     "pad/Pad%d.cs",                                                \
+     "namespace P%d;\n\npublic class Pad\n{\n    int v = %d;\n}\n", \
+     true,                                                          \
+     wanted,                                                        \
+     20}
+static const ur_case_t cs_default_case =
+    UR_CS_PARAM_CASE(UR_CS_LOW("int b = 2, int c = 3", "int[] b"), cs_default_wanted);
+static const ur_case_t cs_params_case =
+    UR_CS_PARAM_CASE(UR_CS_LOW("int b, int c = 3", "params int[] b"), cs_params_wanted);
+
+TEST(update_repair_csharp_parameters) {
+    ASSERT_TRUE(ur_case_run(&cs_default_case, false) && ur_case_run(&cs_params_case, false));
+    PASS();
+}
+
+TEST(update_repair_csharp_parameters_parallel) {
+    ASSERT_TRUE(ur_case_run(&cs_default_case, true) && ur_case_run(&cs_params_case, true));
+    PASS();
+}
+
 /* ── Python: no edit found that takes the repair route (removals,
  *    re-typed definitions and body edits rebuild in full), so the graph is
  *    compared whatever the route ─────────────────────────────────── */
@@ -1041,6 +1085,8 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_java_generated_class_parallel);
     RUN_TEST(update_repair_csharp_member_type);
     RUN_TEST(update_repair_csharp_member_type_parallel);
+    RUN_TEST(update_repair_csharp_parameters);
+    RUN_TEST(update_repair_csharp_parameters_parallel);
     RUN_TEST(update_repair_python);
     RUN_TEST(update_repair_python_parallel);
 }
