@@ -17470,6 +17470,48 @@ TEST(search_code_multi_word) {
     PASS();
 }
 
+/* #1155: a phrase with one word too many returned zero results and nothing that
+ * said why. The words must all be on one line, in the given order; the answer
+ * must say so and name semantic_query. A hit, a single word and a regex get no
+ * phrase hint. */
+TEST(search_code_phrase_without_match_explains_word_order_issue1155) {
+    char tmp[512];
+    cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+
+    static const struct {
+        const char *args;
+        bool hinted;
+    } cases[] = {
+        {"\"pattern\":\"HandleRequest error nowhere\"", true},
+        {"\"pattern\":\"HandleRequest error nowhere\",\"format\":\"json\"", true},
+        {"\"pattern\":\"HandleRequest error nowhere\",\"mode\":\"files\"", true},
+        {"\"pattern\":\"error HandleRequest\"", true},
+        {"\"pattern\":\"HandleRequest error\"", false},
+        {"\"pattern\":\"HandleRequest error\",\"format\":\"json\"", false},
+        {"\"pattern\":\"DefinitelyAbsentSymbol\"", false},
+        {"\"pattern\":\" DefinitelyAbsentSymbol \"", false},
+        {"\"pattern\":\"HandleRequest error nowhere\",\"regex\":true", false},
+    };
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char args[CBM_SZ_512];
+        snprintf(args, sizeof(args), "{\"project\":\"test-project\",%s}", cases[i].args);
+        char *resp = cbm_mcp_handle_tool(srv, "search_code", args);
+        bool explained = resp && strstr(resp, "in this order") && strstr(resp, "semantic_query");
+        if (!resp || strstr(resp, "\"isError\":true") || explained != cases[i].hinted) {
+            fprintf(stderr, "%s: %s\n", cases[i].args, resp ? resp : "(null)");
+            ok = false;
+        }
+        free(resp);
+    }
+
+    cleanup_snippet_dir(tmp);
+    cbm_mcp_server_free(srv);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 TEST(search_code_tab_separated_words) {
     char tmp[512];
     cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
@@ -35737,6 +35779,7 @@ SUITE(mcp) {
     RUN_TEST(tool_search_code_no_project);
     RUN_TEST(search_code_early_errors_release_path_filter_regex);
     RUN_TEST(search_code_multi_word);
+    RUN_TEST(search_code_phrase_without_match_explains_word_order_issue1155);
     RUN_TEST(search_code_tab_separated_words);
     RUN_TEST(search_code_full_preserves_utf8_source);
     RUN_TEST(search_code_raw_match_preserves_utf8_content);
