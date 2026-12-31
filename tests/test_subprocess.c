@@ -1294,6 +1294,8 @@ TEST(subprocess_windows_job_object_cancellation_quiesces_descendant_tree) {
     char script[4096];
     int script_length = snprintf(
         script, sizeof(script),
+        /* Imported by name: the implicit lookup scans every installed module. */
+        "Import-Module Microsoft.PowerShell.Management,Microsoft.PowerShell.Utility; "
         "$child=Start-Process powershell.exe "
         "-ArgumentList '-NoProfile','-Command','while ($true) { Start-Sleep -Milliseconds 100 }' "
         "-WindowStyle Hidden -PassThru; Set-Content -Encoding ASCII -LiteralPath '%s' "
@@ -1313,7 +1315,8 @@ TEST(subprocess_windows_job_object_cancellation_quiesces_descendant_tree) {
 
     DWORD root_pid = 0;
     DWORD grandchild_pid = 0;
-    uint64_t ready_deadline = cbm_now_ms() + 3000U;
+    /* A safety net: the loop ends when the PIDs are written or the root exits. */
+    uint64_t ready_deadline = cbm_now_ms() + 120000U;
     bool ready = false;
     while (cbm_now_ms() < ready_deadline) {
         FILE *pid_file = fopen(pid_path, "r");

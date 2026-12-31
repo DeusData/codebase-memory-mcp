@@ -20775,7 +20775,9 @@ TEST(search_code_scoped_scan_skips_non_regular_indexed_paths) {
 TEST(search_code_windows_scan_pins_utf8_output) {
 #ifdef _WIN32
     static const char prelude[] =
-        "powershell -Command \"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; ";
+        "powershell -Command \"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+        /* Before any other command: the lookup of the first one is what is slow. */
+        "Import-Module Microsoft.PowerShell.Management,Microsoft.PowerShell.Utility; ";
     char command[CBM_SZ_4K];
     struct {
         bool scoped;
