@@ -18783,8 +18783,8 @@ bool cbm_search_code_windows_path_matches_prefilter(const char *path, const char
 /* The built-in modules are imported by name because the first command PowerShell
  * has to look up otherwise scans every module on PSModulePath: 41 to 57 s on a
  * machine carrying the Az modules, past the scan deadline, against 1.2 s. */
-#define CBM_PS_UTF8_PRELUDE                                                                        \
-    "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "                                     \
+#define CBM_PS_UTF8_PRELUDE                                    \
+    "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " \
     "Import-Module Microsoft.PowerShell.Management,Microsoft.PowerShell.Utility; "
 
 void cbm_search_code_build_grep_cmd(char *cmd, size_t cmd_sz, bool use_regex, bool scoped,
