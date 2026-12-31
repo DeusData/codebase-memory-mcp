@@ -45125,6 +45125,79 @@ TEST(pipeline_csharp_member_type_out_of_sight_is_not_guessed) {
     PASS();
 }
 
+static const char *const cs_faces_files[] = {"Aaa.cs", "Outer.cs", "Tool.cs"};
+static const char *const cs_faces_contents[] = {
+    ("namespace N.Aaa;\n"
+     "\n"
+     "public class Aaa\n"
+     "{\n"
+     "    public void Go() { }\n"
+     "    public void Shared() { }\n"
+     "}\n"),
+    ("using N.T;\n"
+     "using Pack;\n"
+     "\n"
+     "namespace N.L;\n"
+     "\n"
+     "public class Outer\n"
+     "{\n"
+     "    static Tool Item;\n"
+     "    static void Shared() { }\n"
+     "    class Own { }\n"
+     "    interface IOwn : IDisposable { }\n"
+     "\n"
+     "    class Face : IDisposable\n"
+     "    {\n"
+     "        public void Face() { Item.Go(); }\n"
+     "        public void FaceBare() { Shared(); }\n"
+     "    }\n"
+     "    class Two : Own, Pack.IOther<int>, IDisposable\n"
+     "    {\n"
+     "        public void Two() { Item.Go(); }\n"
+     "        public void TwoBare() { Shared(); }\n"
+     "    }\n"
+     "    class Known : IOwn\n"
+     "    {\n"
+     "        public void Known() { Item.Go(); }\n"
+     "        public void KnownBare() { Shared(); }\n"
+     "    }\n"
+     "    struct Value : IEquatable<int>\n"
+     "    {\n"
+     "        public void Value() { Item.Go(); }\n"
+     "        public void ValueBare() { Shared(); }\n"
+     "    }\n"
+     "    class Far : IntBase\n"
+     "    {\n"
+     "        public void Far() { Item.Go(); }\n"
+     "        public void FarBare() { Shared(); }\n"
+     "    }\n"
+     "}\n"),
+    ("namespace N.T;\n"
+     "\n"
+     "public class Tool\n"
+     "{\n"
+     "    public void Go() { }\n"
+     "}\n")};
+static const cs_wanted_call_t cs_faces_calls[] = {
+    {"Outer.Outer.Face.Face", "Tool.Tool.Go", true},
+    {"Outer.Outer.Face.FaceBare", "Outer.Outer.Shared", true},
+    {"Outer.Outer.Two.Two", "Tool.Tool.Go", true},
+    {"Outer.Outer.Two.TwoBare", "Outer.Outer.Shared", true},
+    {"Outer.Outer.Known.Known", "Tool.Tool.Go", true},
+    {"Outer.Outer.Known.KnownBare", "Outer.Outer.Shared", true},
+    {"Outer.Outer.Value.Value", "Tool.Tool.Go", true},
+    {"Outer.Outer.Value.ValueBare", "Outer.Outer.Shared", true},
+    {"Outer.Outer.Far.Far", "Tool.Tool.Go", false}};
+
+/* A nested type whose base is a library's interface, or which names interfaces
+ * after its base class: the members of the class around it are still meant. Only
+ * an unknown base class may have them. */
+TEST(pipeline_csharp_an_interface_gives_no_member) {
+    ASSERT_TRUE(cs_calls_on_routes(cs_faces_files, cs_faces_contents, 3, cs_faces_calls,
+                                   (int)(sizeof(cs_faces_calls) / sizeof(cs_faces_calls[0]))));
+    PASS();
+}
+
 /* C# local functions do not have graph nodes yet. Their calls must stay
  * attributed to the enclosing method, whose definition span contains the call
  * site, instead of falling back to the file node (#2964). */
@@ -62628,6 +62701,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_calls_inside_nested_type_issue2876);
     RUN_TEST(pipeline_csharp_member_of_cross_file_base_issue2876);
     RUN_TEST(pipeline_csharp_member_type_is_read_with_its_files_usings);
+    RUN_TEST(pipeline_csharp_an_interface_gives_no_member);
     RUN_TEST(pipeline_csharp_member_type_out_of_sight_is_not_guessed);
     RUN_TEST(pipeline_csharp_unknown_base_may_have_the_member);
     RUN_TEST(pipeline_csharp_unknown_base_is_not_the_callers_class);

@@ -1044,6 +1044,28 @@ const CBMRegisteredFunc *cs_lookup_method(CSLSPContext *ctx, const char *type_qn
     return NULL;
 }
 
+/* Whether the base `at` of the type `t` may have members that a simple name in
+ * `t` reaches. Only a class has, and that is the first base of a class. One that
+ * is not registered is taken for an interface when it is named like one
+ * (IDisposable), and those of a struct all are. An interface reaches the members of all its bases.
+ */
+static bool cs_base_has_members(CSLSPContext *ctx, const CBMRegisteredType *t, int at) {
+    if (t->is_interface)
+        return true;
+    if (at > 0)
+        return false;
+    const char *base = t->embedded_types[at];
+    const CBMRegisteredType *known = cs_lookup_type_qn(ctx, base);
+    if (known)
+        return !known->is_interface;
+    const char *name = base;
+    for (const char *p = base; *p && *p != '`' && *p != '<'; p++) {
+        if (*p == '.')
+            name = p + 1;
+    }
+    return !(name[0] == 'I' && name[1] >= 'A' && name[1] <= 'Z');
+}
+
 /* Whether every ancestor of the type `type_qn` is registered: only then does a
  * failed cs_lookup_method say that the type has no such member. */
 static bool cs_ancestry_known(CSLSPContext *ctx, const char *type_qn) {
@@ -1054,6 +1076,8 @@ static bool cs_ancestry_known(CSLSPContext *ctx, const char *type_qn) {
         if (!t)
             return false;
         for (int i = 0; t->embedded_types && t->embedded_types[i]; i++) {
+            if (!cs_base_has_members(ctx, t, i))
+                continue;
             int k = 0;
             while (k < count && strcmp(seen[k], t->embedded_types[i]) != 0)
                 k++;
