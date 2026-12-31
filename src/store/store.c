@@ -13983,6 +13983,25 @@ static int vs_tests_last(cbm_store_t *s, vs_cand_t *cands, int n, int upto,
     return rc;
 }
 
+/* Empty searches have no candidate buffer to partition or advance. Break
+ * ties within each group, including equal scores promoted into the top K. */
+static int vs_rank_tests_last(cbm_store_t *s, vs_cand_t *cands, int total, int requested,
+                              cbm_node_test_fn tests_last) {
+    if (total == 0) {
+        return CBM_STORE_OK;
+    }
+    int ncode = 0;
+    int nwalked = 0;
+    int rc = vs_tests_last(s, cands, total, requested, tests_last, &ncode, &nwalked);
+    if (rc == CBM_STORE_OK) {
+        rc = vs_break_ties(s, cands, ncode, requested, NULL, 0);
+    }
+    if (rc == CBM_STORE_OK && ncode < requested) {
+        rc = vs_break_ties(s, cands + ncode, nwalked - ncode, requested - ncode, NULL, 0);
+    }
+    return rc;
+}
+
 /* Display fields for the first `count` ranked candidates. */
 static int vs_materialize(cbm_store_t *s, const vs_cand_t *cands, int count,
                           cbm_vector_result_t **out) {
@@ -14092,17 +14111,7 @@ int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **ke
         rc = vs_rank(&cands, nvec, lex, nlex, &total);
     }
     if (rc == CBM_STORE_OK && tests_last) {
-        /* Ties are ordered within each group: tests leaving the top can bring
-         * up a run of equal scores that lay below it. */
-        int ncode = 0;
-        int nwalked = 0;
-        rc = vs_tests_last(s, cands, total, requested, tests_last, &ncode, &nwalked);
-        if (rc == CBM_STORE_OK) {
-            rc = vs_break_ties(s, cands, ncode, requested, NULL, 0);
-        }
-        if (rc == CBM_STORE_OK && ncode < requested) {
-            rc = vs_break_ties(s, cands + ncode, nwalked - ncode, requested - ncode, NULL, 0);
-        }
+        rc = vs_rank_tests_last(s, cands, total, requested, tests_last);
     } else if (rc == CBM_STORE_OK && nlex > 0) {
         rc = vs_break_ties(s, cands, total, requested, NULL, 0);
     }

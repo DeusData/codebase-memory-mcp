@@ -7482,6 +7482,17 @@ TEST(tool_search_graph_semantic_tests_come_last_issue2783) {
     cbm_mcp_server_set_project(srv, project);
     int64_t ids[4];
     ASSERT_EQ(mcp_test_tests_last_fixture(store, project, ids), 0);
+    /* No keyword vector or lexical match. The tests-last pass has no
+     * candidate buffer to partition in this case (#3657). */
+    const char *missing[] = {"absentword"};
+    cbm_vector_result_t *empty = NULL;
+    int empty_count = -1;
+    ASSERT_EQ(cbm_store_vector_search(store, project, missing, 1, 10, mcp_test_is_test_node, &empty,
+                                      &empty_count, NULL),
+              CBM_STORE_OK);
+    ASSERT_EQ(empty_count, 0);
+    ASSERT_NULL(empty);
+
     char qns[8][64];
     char hint[CBM_SZ_1K];
 
