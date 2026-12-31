@@ -125,6 +125,11 @@ typedef struct {
     int lambda_count;
     int lambda_cap;
 
+    // The function being walked, and the members it uses through its attributes
+    // (py_member_uses).
+    TSNode func_node;
+    struct PyMemberUses *member_uses;
+
     // Dict-literal-as-dispatch-table tracking.
     CBMDictLiteralEntry *dict_literals;
     int dict_literal_count;

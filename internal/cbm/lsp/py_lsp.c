@@ -1516,6 +1516,228 @@ static const char *py_grpc_stub_class(PyLSPContext *ctx, const char *qn) {
                : NULL;
 }
 
+/* Whether `name`, the class of an annotation `name[...]`, is imported from
+ * outside the project: from no module of it. A walk that does not know the
+ * project's modules cannot tell. */
+static bool py_names_library_class(PyLSPContext *ctx, const char *name) {
+    if (!cbm_registry_is_module(ctx->registry, ctx->module_qn))
+        return false;
+    const char *dot = strrchr(name, '.');
+    const char *local = dot ? cbm_arena_strndup(ctx->arena, name, (size_t)(dot - name)) : name;
+    const CBMType *bound = local ? cbm_scope_lookup(ctx->current_scope, local) : NULL;
+    if (local && cbm_type_is_unknown(bound) && ctx->annotation_scope)
+        bound = cbm_scope_lookup(ctx->annotation_scope, local);
+    if (!bound)
+        return false;
+    const char *qn = NULL;
+    if (dot && bound->kind == CBM_TYPE_MODULE)
+        qn = cbm_arena_sprintf(ctx->arena, "%s%s", bound->data.module.module_qn, dot);
+    else if (!dot && bound->kind == CBM_TYPE_NAMED)
+        qn = bound->data.named.qualified_name;
+    const char *leaf = qn ? strrchr(qn, '.') : NULL;
+    const char *module = leaf ? cbm_arena_strndup(ctx->arena, qn, (size_t)(leaf - qn)) : NULL;
+    return module && !cbm_registry_lookup_type(ctx->registry, qn) &&
+           !cbm_registry_is_module(ctx->registry, module);
+}
+
+/* Whether the class or a base of it declares the member, a field of any type
+ * included. */
+static bool py_declares_member(PyLSPContext *ctx, const char *type_qn, const char *member,
+                               int depth) {
+    const CBMRegisteredType *rt =
+        depth > CBM_LSP_MAX_LOOKUP_DEPTH ? NULL : cbm_registry_lookup_type(ctx->registry, type_qn);
+    if (!rt)
+        return false;
+    if (depth == 0 && py_lookup_attribute(ctx, type_qn, member))
+        return true;
+    for (int i = 0; rt->field_names && rt->field_names[i]; i++) {
+        if (strcmp(rt->field_names[i], member) == 0)
+            return true;
+    }
+    for (int i = 0; rt->embedded_types && rt->embedded_types[i]; i++) {
+        if (py_declares_member(ctx, rt->embedded_types[i], member, depth + 1))
+            return true;
+    }
+    return false;
+}
+
+/* One `<object>.<member>` of a function, or `<name> = <object>` (assigned). */
+typedef struct {
+    uint32_t start, len; /* the object's text */
+    TSNode member;       /* the member, or the name assigned to */
+    bool assigned;
+    /* On the first row of an object: the last class asked about, and the answer. */
+    const char *asked;
+    bool fits;
+} PyMemberUse;
+
+/* The member uses of one function, from one walk: by object text (keyed by its
+ * length and its end, compared in full), and by the object's node. */
+struct PyMemberUses {
+    TSNode func;
+    PyMemberUse *items;
+    int count, cap;
+    CBMNameRows by_text, by_node;
+};
+
+static const char *py_use_key(PyLSPContext *ctx, uint32_t start, uint32_t len) {
+    enum { KEY_END = 24 };
+    uint32_t skip = len > KEY_END ? len - KEY_END : 0;
+    return cbm_arena_strndup(ctx->arena, ctx->source + start + skip, len - skip);
+}
+
+static bool py_member_use_add(PyLSPContext *ctx, struct PyMemberUses *uses, TSNode object,
+                              TSNode member, bool assigned) {
+    if (uses->count == uses->cap) {
+        int cap = uses->cap ? uses->cap * 2 : 64;
+        PyMemberUse *grown =
+            (PyMemberUse *)cbm_arena_alloc(ctx->arena, (size_t)cap * sizeof(PyMemberUse));
+        if (!grown)
+            return false;
+        if (uses->count)
+            memcpy(grown, uses->items, (size_t)uses->count * sizeof(PyMemberUse));
+        uses->items = grown;
+        uses->cap = cap;
+    }
+    uint32_t start = ts_node_start_byte(object);
+    uint32_t len = ts_node_end_byte(object) - start;
+    int row = uses->count;
+    uses->items[row] =
+        (PyMemberUse){.start = start, .len = len, .member = member, .assigned = assigned};
+    CBM_LSP_WORK(1);
+    if (!cbm_name_rows_add(ctx->arena, &uses->by_node, object.id, "", row))
+        return false;
+    /* An assignment is no member of the object: it is found by its node only. */
+    const char *key = assigned ? "" : py_use_key(ctx, start, len);
+    const void *scope = assigned ? (const void *)uses : (const void *)(uintptr_t)len;
+    if (!key || !cbm_name_rows_add(ctx->arena, &uses->by_text, scope, key, row))
+        return false;
+    uses->count++;
+    return true;
+}
+
+/* The member uses of the function around `node`, or NULL outside of one. */
+static struct PyMemberUses *py_member_uses(PyLSPContext *ctx, TSNode node) {
+    TSNode func = ctx->func_node;
+    if (ts_node_is_null(func) || ts_node_start_byte(node) < ts_node_start_byte(func) ||
+        ts_node_end_byte(node) > ts_node_end_byte(func)) {
+        func = node; /* before the functions are walked: the fields of a class */
+        while (!ts_node_is_null(func) && strcmp(ts_node_type(func), "function_definition") != 0)
+            func = ts_node_parent(func);
+    }
+    if (ts_node_is_null(func))
+        return NULL;
+    if (ctx->member_uses && ts_node_eq(ctx->member_uses->func, func))
+        return ctx->member_uses;
+    ctx->member_uses = NULL;
+    struct PyMemberUses *uses =
+        (struct PyMemberUses *)cbm_arena_alloc(ctx->arena, sizeof(struct PyMemberUses));
+    if (!uses)
+        return NULL;
+    memset(uses, 0, sizeof(*uses));
+    uses->func = func;
+    TSTreeCursor cursor = ts_tree_cursor_new(func);
+    bool filed = true;
+    bool down = true;
+    int depth = 0;
+    while (filed) {
+        if (down) {
+            TSNode at = ts_tree_cursor_current_node(&cursor);
+            const char *kind = ts_node_type(at);
+            if (strcmp(kind, "attribute") == 0) {
+                TSNode object = ts_node_child_by_field_name(at, "object", 6);
+                TSNode member = ts_node_child_by_field_name(at, "attribute", 9);
+                if (!ts_node_is_null(object) && !ts_node_is_null(member))
+                    filed = py_member_use_add(ctx, uses, object, member, false);
+            } else if (strcmp(kind, "assignment") == 0) {
+                TSNode left = ts_node_child_by_field_name(at, "left", 4);
+                TSNode right = ts_node_child_by_field_name(at, "right", 5);
+                if (!ts_node_is_null(left) && !ts_node_is_null(right) &&
+                    strcmp(ts_node_type(left), "identifier") == 0 &&
+                    strcmp(ts_node_type(right), "attribute") == 0)
+                    filed = py_member_use_add(ctx, uses, right, left, true);
+            }
+            if (filed && ts_tree_cursor_goto_first_child(&cursor)) {
+                depth++;
+                continue;
+            }
+        }
+        if (ts_tree_cursor_goto_next_sibling(&cursor)) {
+            down = true;
+            continue;
+        }
+        if (depth == 0 || !ts_tree_cursor_goto_parent(&cursor))
+            break;
+        depth--;
+        down = false;
+    }
+    ts_tree_cursor_delete(&cursor);
+    ctx->member_uses = filed ? uses : NULL;
+    return ctx->member_uses;
+}
+
+/* Whether every `<object>.<member>` of the function names a member of the class;
+ * the object is given by its text. */
+static bool py_members_all_of(PyLSPContext *ctx, struct PyMemberUses *uses, uint32_t start,
+                              uint32_t len, const char *class_qn) {
+    const char *key = py_use_key(ctx, start, len);
+    if (!key)
+        return false;
+    PyMemberUse *first = NULL;
+    bool all = true;
+    for (int row = cbm_name_rows_lookup(&uses->by_text, (const void *)(uintptr_t)len, key);
+         row >= 0 && all; row = uses->by_text.next[row]) {
+        CBM_LSP_WORK(1);
+        PyMemberUse *use = &uses->items[row];
+        if (memcmp(ctx->source + use->start, ctx->source + start, len) != 0)
+            continue;
+        if (!first) {
+            first = use;
+            if (use->asked && strcmp(use->asked, class_qn) == 0)
+                return use->fits;
+        }
+        const char *member = py_node_text(ctx, use->member);
+        all = member && py_declares_member(ctx, class_qn, member, 0);
+    }
+    if (first) {
+        first->asked = class_qn;
+        first->fits = all;
+    }
+    return all;
+}
+
+/* The type of `x.deps` in `x.deps.member` or `deps = x.deps`, x: Library[Deps].
+ * The class of a library is not in the graph, so nothing declares `deps`; its
+ * one type argument is a class of the project, and the attribute is taken for a
+ * value of it only when that class has every member the function uses through
+ * it. */
+static const CBMType *py_type_argument_attribute(PyLSPContext *ctx, TSNode node,
+                                                 const CBMType *receiver) {
+    const CBMType **args = receiver->data.template_type.template_args;
+    if (receiver->data.template_type.arg_count != 1 || !args || !args[0] ||
+        args[0]->kind != CBM_TYPE_NAMED)
+        return NULL;
+    const char *class_qn = args[0]->data.named.qualified_name;
+    size_t project = ctx->module_qn ? strcspn(ctx->module_qn, ".") : 0;
+    if (!class_qn || project == 0 || strncmp(class_qn, ctx->module_qn, project) != 0 ||
+        class_qn[project] != '.' || !cbm_registry_lookup_type(ctx->registry, class_qn))
+        return NULL;
+    struct PyMemberUses *uses = py_member_uses(ctx, node);
+    int row = uses ? cbm_name_rows_lookup(&uses->by_node, node.id, "") : -1;
+    if (row < 0)
+        return NULL;
+    const PyMemberUse *use = &uses->items[row];
+    if (!py_members_all_of(ctx, uses, use->start, use->len, class_qn))
+        return NULL;
+    if (use->assigned) {
+        uint32_t start = ts_node_start_byte(use->member);
+        uint32_t len = ts_node_end_byte(use->member) - start;
+        if (!py_members_all_of(ctx, uses, start, len, class_qn))
+            return NULL;
+    }
+    return py_names_library_class(ctx, receiver->data.template_type.template_name) ? args[0] : NULL;
+}
+
 /* The class of a call `<module>.<name>(...)` when that is a gRPC client. */
 static const CBMType *py_grpc_stub_made_by(PyLSPContext *ctx, const char *module,
                                            const char *name) {
@@ -2242,7 +2464,8 @@ static const CBMType *py_lookup_field_depth(PyLSPContext *ctx, const char *type_
         return NULL;
     if (rt->field_names && rt->field_types) {
         for (int i = 0; rt->field_names[i]; i++) {
-            if (strcmp(rt->field_names[i], field_name) == 0) {
+            if (strcmp(rt->field_names[i], field_name) == 0 &&
+                !cbm_type_is_unknown(rt->field_types[i])) {
                 return rt->field_types[i];
             }
         }
@@ -2761,6 +2984,9 @@ static const CBMType *py_eval_expr_type_uncached(PyLSPContext *ctx, TSNode node)
             }
             if (f)
                 return py_func_return_type_recv(ctx, f->qualified_name, recv_qn);
+            const CBMType *argument = py_type_argument_attribute(ctx, node, obj_type);
+            if (argument)
+                return argument;
         }
         if (obj_type->kind == CBM_TYPE_UNION) {
             int matches = 0;
@@ -5634,6 +5860,8 @@ static void py_process_function(PyLSPContext *ctx, TSNode func_node, const char 
         return;
 
     const char *prev_func = ctx->enclosing_func_qn;
+    TSNode prev_func_node = ctx->func_node;
+    ctx->func_node = func_node;
     const char *base_qn = container_qn ? container_qn : ctx->module_qn;
     ctx->enclosing_func_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", base_qn, fname);
 
@@ -5662,6 +5890,7 @@ static void py_process_function(PyLSPContext *ctx, TSNode func_node, const char 
     }
 
     py_scope_restore(ctx, saved);
+    ctx->func_node = prev_func_node;
     ctx->enclosing_func_qn = prev_func;
 }
 
@@ -8084,11 +8313,11 @@ static void py_split_field_defs(CBMArena *arena, const char *field_defs, const c
     int kept = 0;
     for (int i = 0; i < n; i++) {
         char *colon = strchr(pairs[i], ':');
-        if (!colon || colon == pairs[i] || !colon[1])
+        if (!colon || colon == pairs[i])
             continue;
         *colon = '\0'; /* pairs[i] is this call's own arena copy */
         names[kept] = pairs[i];
-        types[kept] = cbm_type_named(arena, colon + 1);
+        types[kept] = colon[1] ? cbm_type_named(arena, colon + 1) : cbm_type_unknown();
         kept++;
     }
     if (kept == 0)

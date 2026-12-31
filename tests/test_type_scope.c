@@ -1500,6 +1500,45 @@ TEST(type_scope_python_rebound_module_variables) {
     return ts_twins("pyreb", py_rebound_files, CBM_LANG_PYTHON, py_rebound_check);
 }
 
+/* Python: `ctx.deps` of a library's `Context[Deps]` is a Deps when Deps has
+ * every member the function uses through it; `ctx.session` has one it lacks, and
+ * the attribute of a class of the project is what that class says. */
+static const ts_file_t py_libgen_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/deps.py", "class Store:\n    def load(self, limit=0):\n        return 1\n\n\n"
+                    "class Deps:\n    store: Store\n    limit: int = 0\n\n    def close(self):\n   "
+                    "     return 1\n"},
+    {"pkg/own.py", "class Own[T]:\n    def __init__(self, other):\n        self.other = other\n"},
+    {"pkg/app.py",
+     "import lib\nfrom lib import Context\nfrom pkg.deps import Deps\n"
+     "from pkg.own import Own\n\n\n"
+     "def by_field(ctx: Context[Deps]):\n    return ctx.deps.store.load(ctx.deps.limit)\n\n\n"
+     "def by_name(ctx: Context[Deps]):\n    deps = ctx.deps\n"
+     "    return deps.store.load()\n\n\n"
+     "def by_other_name(ctx: Context[Deps]):\n    session = ctx.session\n"
+     "    session.commit()\n    session.close()\n\n\n"
+     "def by_method(ctx: lib.Context[Deps]):\n    return ctx.deps.close()\n\n\n"
+     "def by_other(ctx: Context[Deps]):\n    ctx.session.commit()\n"
+     "    ctx.session.close()\n\n\n"
+     "def by_own(ctx: Own[Deps]):\n    ctx.other.close()\n"},
+    {NULL, NULL}};
+
+static int py_libgen_check(cbm_store_t *s, const char *project, const char *label) {
+    int field = ts_calls_to(s, project, "by_field", "pkg.deps.Store.load", TS_LSP);
+    int method = ts_calls_to(s, project, "by_method", "pkg.deps.Deps.close", TS_LSP);
+    int name = ts_calls_to(s, project, "by_name", "pkg.deps.Store.load", TS_LSP);
+    int other = ts_calls_to(s, project, "by_other", "pkg.deps.Deps.close", TS_LSP) +
+                ts_calls_to(s, project, "by_other_name", "pkg.deps.Deps.close", TS_LSP);
+    int own = ts_calls_to(s, project, "by_own", "pkg.deps.Deps.close", TS_LSP);
+    printf("  python type argument (%s): field=%d method=%d name=%d other=%d own=%d\n", label,
+           field, method, name, other, own);
+    return !(field == 1 && method == 1 && name == 1 && other == 0 && own == 0);
+}
+
+TEST(type_scope_python_library_type_argument) {
+    return ts_twins("pylibgen", py_libgen_files, CBM_LANG_PYTHON, py_libgen_check);
+}
+
 /* Finding 3: `def cfg(self) -> Config` in a class with a nested `Config`
  * names Model.Config, never the module-level Config. */
 static const ts_file_t py_nested_files[] = {
@@ -3424,6 +3463,7 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_python_base_of_its_own_name);
     RUN_TEST(type_scope_python_module_variables);
     RUN_TEST(type_scope_python_rebound_module_variables);
+    RUN_TEST(type_scope_python_library_type_argument);
     RUN_TEST(type_scope_python_nested_class_is_not_the_module_class);
     RUN_TEST(type_scope_python_class_body_bindings_shadow_the_module);
     RUN_TEST(type_scope_python_class_and_module_of_one_qn);

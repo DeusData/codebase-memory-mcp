@@ -2514,6 +2514,23 @@ TEST(complexity_python_pass_imports_of_one_package_are_linear) {
     ASSERT_TRUE(def >= CX_RATIO_LO && def <= CX_RATIO_HI);
     PASS();
 }
+/* `x.a.run()` with x: Library[Cart] asks what else the function uses through x.a:
+ * one walk per function files that, whatever the attributes and their order. */
+static const char *cx_line_py_type_argument(char *out, size_t cap, int i) {
+    snprintf(out, cap, "    x.a.run()\n    y.b.run()\n    d%d = x.a\n    d%d.run()\n", i, i);
+    return out;
+}
+TEST(complexity_python_pass_type_argument_uses_are_linear) {
+    uint64_t base = 0;
+    double ratio = cx_pass_ratio(CBM_LANG_PYTHON, "argument.py",
+                                 "from lib import Library\n\n\nclass Cart:\n    def run(self):\n"
+                                 "        return 1\n\n\n"
+                                 "def f(x: Library[Cart], y: Library[Cart]):\n",
+                                 cx_line_py_type_argument, "", &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES * 8);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
 /* One statement can hold them all: generated SDK packages re-export thousands of names. */
 TEST(complexity_python_pass_wide_from_import_is_linear) {
     uint64_t base = 0;
@@ -2962,6 +2979,7 @@ SUITE(complexity) {
 SUITE(complexity_b) {
     RUN_TEST(complexity_python_pass_elif_chain_is_linear);
     RUN_TEST(complexity_python_pass_imports_of_one_package_are_linear);
+    RUN_TEST(complexity_python_pass_type_argument_uses_are_linear);
     RUN_TEST(complexity_python_pass_wide_from_import_is_linear);
     RUN_TEST(complexity_go_import_uses_are_linear);
     RUN_TEST(complexity_go_pass_registration_is_linear);
