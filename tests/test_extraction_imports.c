@@ -1280,6 +1280,22 @@ TEST(go_major_module_import_uses_package_segment) {
     PASS();
 }
 
+/* A package can be named `v2` itself: the file then writes `v2.X` and never the
+ * folder's name. A variable named v3 beside a used `store` says nothing. */
+TEST(go_major_module_import_named_by_its_version) {
+    CBMFileResult *r = do_extract("package main\nimport (\n"
+                                  "    \"m/api/v2\"\n"
+                                  "    \"m/store/v3\"\n"
+                                  ")\nfunc f(v3 T) { v2.Open(); v3.Close(); store.Open() }\n",
+                                  CBM_LANG_GO, "a.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(r->imports.count, 2);
+    ASSERT_STR_EQ(imp_local_at(r, "m/api/v2"), "v2");
+    ASSERT_STR_EQ(imp_local_at(r, "m/store/v3"), "store");
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Explicit names, blank/dot imports, and non-version suffixes must not be
  * rewritten by the semantic-import fallback. */
 TEST(go_major_module_import_preserves_explicit_names) {
@@ -1705,6 +1721,7 @@ SUITE(extraction_imports) {
 
     /* Local-name field spot-checks */
     RUN_TEST(go_major_module_import_uses_package_segment);
+    RUN_TEST(go_major_module_import_named_by_its_version);
     RUN_TEST(go_major_module_import_preserves_explicit_names);
     RUN_TEST(rust_local_name_last_segment);
     RUN_TEST(java_local_name_last_segment);

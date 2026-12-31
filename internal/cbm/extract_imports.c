@@ -144,12 +144,42 @@ static const char *python_join_from_import(CBMArena *a, const char *module, cons
 // --- Go imports ---
 // import_declaration -> import_spec_list -> import_spec -> (name, path)
 
+/* The packages a Go file writes a name of, `store` for `store.Open`: one entry
+ * each. An exported name starts with a capital letter. */
+static CBMHashTable *go_written_packages(const CBMExtractCtx *ctx) {
+    CBMHashTable *written = cbm_ht_create(CBM_SZ_64);
+    const char *src = ctx->source;
+    for (int i = 1; written && i + SKIP_ONE < ctx->source_len; i++) {
+        if (src[i] != '.' || src[i + SKIP_ONE] < 'A' || src[i + SKIP_ONE] > 'Z') {
+            continue;
+        }
+        int start = i;
+        while (start > 0 &&
+               (isalnum((unsigned char)src[start - SKIP_ONE]) || src[start - SKIP_ONE] == '_')) {
+            start--;
+        }
+        if (start == i || (start > 0 && src[start - SKIP_ONE] == '.')) {
+            continue;
+        }
+        const char *name = cbm_arena_strndup(ctx->arena, src + start, (size_t)(i - start));
+        if (name && !cbm_ht_get(written, name)) {
+            cbm_ht_set(written, name, (void *)name);
+        }
+    }
+    return written;
+}
+
 /* A semantic-import version suffix (`/v2`, `/v3`, ...) versions the module;
  * it is not the package identifier used by Go source. Prefer the preceding
  * path component when it is a plausible package identifier. This is the same
  * conventional fallback used when the target package clause is unavailable;
- * an explicit import name remains authoritative in parse_go_import_spec. */
-static const char *go_import_local_name(CBMArena *a, const char *path) {
+ * an explicit import name remains authoritative in parse_go_import_spec.
+ * A package can be named `v2` as well (`k8s.io/api/autoscaling/v2`). Go refuses
+ * an import the file does not use, so a file that writes `v2.X` and never
+ * `autoscaling.X` says so. *written is read once per file, when first asked. */
+static const char *go_import_local_name(CBMExtractCtx *ctx, const char *path,
+                                        CBMHashTable **written) {
+    CBMArena *a = ctx->arena;
     const char *slash = strrchr(path, '/');
     if (slash && slash > path && slash[1] == 'v' && slash[2] >= '2' && slash[2] <= '9') {
         const char *end = slash + 2;
@@ -168,7 +198,14 @@ static const char *go_import_local_name(CBMArena *a, const char *path) {
                         (*p >= '0' && *p <= '9') || *p == '_';
             }
             if (valid) {
-                return cbm_arena_strndup(a, parent, (size_t)(slash - parent));
+                const char *name = cbm_arena_strndup(a, parent, (size_t)(slash - parent));
+                if (!*written) {
+                    *written = go_written_packages(ctx);
+                }
+                bool named_by_version = *written && name &&
+                                        cbm_ht_get(*written, slash + SKIP_ONE) &&
+                                        !cbm_ht_get(*written, name);
+                return named_by_version ? path_last(a, path) : name;
             }
         }
     }
@@ -176,7 +213,7 @@ static const char *go_import_local_name(CBMArena *a, const char *path) {
 }
 
 // Parse a single Go import_spec node.
-static void parse_go_import_spec(CBMExtractCtx *ctx, TSNode spec) {
+static void parse_go_import_spec(CBMExtractCtx *ctx, TSNode spec, CBMHashTable **written) {
     CBMArena *a = ctx->arena;
     TSNode path_node = ts_node_child_by_field_name(spec, TS_FIELD("path"));
     if (ts_node_is_null(path_node)) {
@@ -202,7 +239,7 @@ static void parse_go_import_spec(CBMExtractCtx *ctx, TSNode spec) {
 
     TSNode name_node = ts_node_child_by_field_name(spec, TS_FIELD("name"));
     const char *local_name = !ts_node_is_null(name_node) ? cbm_node_text(a, name_node, ctx->source)
-                                                         : go_import_local_name(a, path);
+                                                         : go_import_local_name(ctx, path, written);
 
     CBMImport imp = {.local_name = local_name, .module_path = path};
     cbm_imports_push(&ctx->result->imports, a, imp);
@@ -214,6 +251,7 @@ static void parse_go_imports(CBMExtractCtx *ctx) {
         ts_tree_cursor_delete(&cursor);
         return;
     }
+    CBMHashTable *written = NULL;
     do {
         TSNode decl = ts_tree_cursor_current_node(&cursor);
         if (strcmp(ts_node_type(decl), "import_declaration") != 0) {
@@ -225,18 +263,19 @@ static void parse_go_imports(CBMExtractCtx *ctx) {
             TSNode child = ts_node_child(decl, j);
             const char *ck = ts_node_type(child);
             if (strcmp(ck, "import_spec") == 0) {
-                parse_go_import_spec(ctx, child);
+                parse_go_import_spec(ctx, child, &written);
             } else if (strcmp(ck, "import_spec_list") == 0) {
                 uint32_t sc = ts_node_child_count(child);
                 for (uint32_t k = 0; k < sc; k++) {
                     TSNode spec = ts_node_child(child, k);
                     if (strcmp(ts_node_type(spec), "import_spec") == 0) {
-                        parse_go_import_spec(ctx, spec);
+                        parse_go_import_spec(ctx, spec, &written);
                     }
                 }
             }
         }
     } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    cbm_ht_free(written);
     ts_tree_cursor_delete(&cursor);
 }
 
