@@ -28,6 +28,8 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include "lsp/lsp_work.h"
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
 
@@ -515,6 +517,56 @@ TEST(jlsp_inherited_overload_arity) {
         ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, cases[i].strategy);
     }
     cbm_free_result(r);
+    PASS();
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* A class chain of JLSP_HOP_LEVELS levels, each with JLSP_HOP_OVERLOADS
+ * one-parameter overloads of m, and `calls` zero-argument calls d.m() on the
+ * deepest class: no overload takes the count, so the lookup looks at every
+ * level (#3714). Returns the work of one extraction. */
+enum { JLSP_HOP_LEVELS = 8, JLSP_HOP_OVERLOADS = 40 };
+static uint64_t jlsp_hop_work(int calls) {
+    size_t cap = 64 * 1024;
+    char *src = malloc(cap);
+    size_t at = 0;
+    for (int i = 0; i < JLSP_HOP_OVERLOADS; i++)
+        at += (size_t)snprintf(src + at, cap - at, "class T%d {}\n", i);
+    for (int lv = 0; lv < JLSP_HOP_LEVELS; lv++) {
+        at += (size_t)snprintf(src + at, cap - at,
+                               lv ? "class L%d extends L%d {\n" : "class L%d {\n", lv, lv - 1);
+        for (int i = 0; i < JLSP_HOP_OVERLOADS; i++)
+            at += (size_t)snprintf(src + at, cap - at, "  void m(T%d a) {}\n", i);
+        at += (size_t)snprintf(src + at, cap - at, "}\n");
+    }
+    at += (size_t)snprintf(src + at, cap - at, "class Use {\n  void use(L%d d) {\n",
+                           JLSP_HOP_LEVELS - 1);
+    for (int i = 0; i < calls; i++)
+        at += (size_t)snprintf(src + at, cap - at, "    d.m();\n");
+    snprintf(src + at, cap - at, "  }\n}\n");
+    (void)cbm_lsp_work_take();
+    CBMFileResult *r = extract_java(src);
+    uint64_t work = cbm_lsp_work_take();
+    if (r)
+        cbm_free_result(r);
+    free(src);
+    return work;
+}
+#endif
+
+/* The lookup of #3714 may look at every overload of every level; a file pays
+ * that once per (class, name, count), not once per call. */
+TEST(jlsp_inherited_lookup_once_per_file) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    uint64_t few = jlsp_hop_work(20);
+    uint64_t many = jlsp_hop_work(40);
+    uint64_t per_call = (many - few) / 20;
+    printf("  [hop work] 20 calls %llu, 40 calls %llu, per call %llu, hierarchy %d\n",
+           (unsigned long long)few, (unsigned long long)many, (unsigned long long)per_call,
+           JLSP_HOP_LEVELS * JLSP_HOP_OVERLOADS);
+    ASSERT_TRUE(many >= few);
+    ASSERT_TRUE(per_call < (uint64_t)(JLSP_HOP_LEVELS * JLSP_HOP_OVERLOADS / 2));
+#endif
     PASS();
 }
 
@@ -2219,6 +2271,7 @@ void suite_java_lsp(void) {
     RUN_TEST(jlsp_inherited_method);
     RUN_TEST(jlsp_inherited_overload_arity);
     RUN_TEST(jlsp_inherited_fixed_before_array);
+    RUN_TEST(jlsp_inherited_lookup_once_per_file);
     RUN_TEST(jlsp_local_override_and_varargs);
     RUN_TEST(jlsp_project_varargs_before_seed);
     RUN_TEST(jlsp_inherited_through_chain);

@@ -1844,10 +1844,9 @@ static int java_func_param_count(const CBMRegisteredFunc *f) {
     return pc;
 }
 
-const CBMRegisteredFunc *java_lookup_method(JavaLSPContext *ctx, const char *class_qn,
-                                            const char *method_name, int arg_count) {
-    if (!class_qn || !method_name)
-        return NULL;
+static const CBMRegisteredFunc *java_lookup_method_compute(JavaLSPContext *ctx,
+                                                           const char *class_qn,
+                                                           const char *method_name, int arg_count) {
     const char *cur = class_qn;
     const CBMRegisteredFunc *fallback = NULL;
     const CBMRegisteredFunc *vararg_fallback = NULL;
@@ -1890,6 +1889,48 @@ const CBMRegisteredFunc *java_lookup_method(JavaLSPContext *ctx, const char *cla
         }
     }
     return vararg_fallback ? vararg_fallback : fallback;
+}
+
+/* java_lookup_method_compute once per (class, method name, argument count) in
+ * a file. It may look at every overload of every level of the hierarchy, so a
+ * file of many calls into a deep class chain of many overloads paid that walk
+ * per call. Kept in inherit_memo, whose keys of java_inherited_unique start
+ * with a class name, never with '\x1e': made once the registry is complete,
+ * dropped when it grows (the answer is a function of the registry and the
+ * key). */
+const CBMRegisteredFunc *java_lookup_method(JavaLSPContext *ctx, const char *class_qn,
+                                            const char *method_name, int arg_count) {
+    static const char no_answer; /* the memo's value for "no answer" */
+    if (!class_qn || !method_name)
+        return NULL;
+    char key[JAVA_LSP_BUF];
+    int n = -1;
+    if (ctx->step0_ready) {
+        n = snprintf(key, sizeof(key), "\x1e%s\x1f%s\x1f%d", class_qn, method_name, arg_count);
+    }
+    if (n <= 0 || (size_t)n >= sizeof(key)) {
+        return java_lookup_method_compute(ctx, class_qn, method_name, arg_count);
+    }
+    int size = ctx->registry->type_count + ctx->registry->func_count;
+    if (ctx->inherit_memo && ctx->inherit_memo_types != size) {
+        cbm_ht_free(ctx->inherit_memo);
+        ctx->inherit_memo = NULL;
+    }
+    if (!ctx->inherit_memo) {
+        ctx->inherit_memo = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, 64);
+        ctx->inherit_memo_types = size;
+    }
+    CBM_LSP_WORK(1);
+    const void *hit = ctx->inherit_memo ? cbm_ht_get(ctx->inherit_memo, key) : NULL;
+    if (hit) {
+        return hit == (const void *)&no_answer ? NULL : (const CBMRegisteredFunc *)hit;
+    }
+    const CBMRegisteredFunc *m = java_lookup_method_compute(ctx, class_qn, method_name, arg_count);
+    const char *k = cbm_arena_strdup(ctx->arena, key);
+    if (k && ctx->inherit_memo) {
+        cbm_ht_set(ctx->inherit_memo, k, m ? (void *)m : (void *)&no_answer);
+    }
+    return m;
 }
 
 /* A type declared in the project: the cross registrar and the own-file pass
