@@ -202,6 +202,12 @@ static char *resolve_lhs_write_name(CBMExtractCtx *ctx, TSNode left, bool *is_me
     return NULL;
 }
 
+/* Java and Kotlin: a write to `X.f`, a member of another type. */
+static bool writes_other_type(CBMExtractCtx *ctx, TSNode left, const char *scope_qn) {
+    return (ctx->language == CBM_LANG_JAVA || ctx->language == CBM_LANG_KOTLIN) &&
+           cbm_jvm_other_type(ctx, ts_node_child_by_field_name(left, TS_FIELD("object")), scope_qn);
+}
+
 // Resolve the write target of a node in an assignment_node_types set.  For a
 // plain assignment the target is the "left" field (or first child).  For an
 // increment/decrement unary expression (`x++`, `++x`, C#
@@ -273,6 +279,7 @@ static void try_emit_assignment_write(CBMExtractCtx *ctx, TSNode node, const cha
         rw.is_write = true;
         rw.enclosing_func_qn = func_qn;
         rw.is_member_access = is_member;
+        rw.of_other_type = is_member && writes_other_type(ctx, left, func_qn);
         rw.site_start_byte = ts_node_start_byte(left);
         /* VB.NET member-access LHS: keep the receiver text for the Field
          * guard (see CBMVbMemberRef.receiver), and its declared type when the file
@@ -379,6 +386,8 @@ void handle_readwrites(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                 rw.is_write = true;
                 rw.enclosing_func_qn = state->enclosing_func_qn;
                 rw.is_member_access = is_member;
+                rw.of_other_type =
+                    is_member && writes_other_type(ctx, left, state->enclosing_func_qn);
                 rw.site_start_byte = ts_node_start_byte(left);
                 /* VB.NET member-access LHS: keep the receiver text for the
                  * Field guard (see CBMVbMemberRef.receiver), and its declared type

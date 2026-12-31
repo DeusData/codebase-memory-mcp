@@ -101,9 +101,10 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
         for (int i = 0; i < result->imports.count; i++) {
             const CBMImport *imp = &result->imports.items[i];
             /* A def's own import (#2285) binds no file-wide name: the parallel
-             * driver's map (cbm_import_binds_runtime_name) skips it as well. */
+             * driver's map (cbm_import_binds_runtime_name) skips it as well.
+             * Nor does a re-export (`export { x } from './m'`). */
             if (!imp->local_name || !imp->local_name[0] || !imp->module_path ||
-                imp->function_scope) {
+                imp->function_scope || !cbm_import_binds_local(imp)) {
                 continue;
             }
             char *target_qn = cbm_pipeline_fqn_module(ctx->project_name, imp->module_path);
@@ -151,7 +152,7 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
     for (int i = 0; i < edge_count; i++) {
         const cbm_gbuf_edge_t *e = edges[i];
         const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(ctx->gbuf, e->target_id);
-        if (!target || !e->properties_json) {
+        if (!target || !e->properties_json || strstr(e->properties_json, "\"reexport\":\"")) {
             continue;
         }
 
@@ -695,6 +696,14 @@ static const cbm_gbuf_node_t *sem_resolve_base(const cbm_pipeline_ctx_t *ctx,
     const char *name = def->base_classes[b];
     if (cbm_pipeline_php_vendor_bound(scope->php_vendor, name)) {
         return NULL;
+    }
+    /* `class Item extends Base` beside a class Base, both inside Outer. */
+    if (scope->lang == CBM_LANG_JAVA || scope->lang == CBM_LANG_KOTLIN) {
+        const char *nested =
+            cbm_registry_nested_type(ctx->registry, name, def->qualified_name, scope->module_qn);
+        if (nested) {
+            return cbm_gbuf_find_by_qn(ctx->gbuf, nested);
+        }
     }
     /* A fully named PHP base (#3124) or Java import (#1233) may have no
      * project target. Never replace it with a short-name guess. */

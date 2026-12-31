@@ -51,6 +51,7 @@
 #include <store/store.h>
 #include <pipeline/pipeline.h>
 #include <pipeline/pipeline_internal.h>
+#include <pipeline/lsp_surface.h>
 #include <foundation/log.h>
 
 #include <string.h>
@@ -58,6 +59,7 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include "yyjson/yyjson.h"
 
 /* ── Harness (mirrors test_lang_contract.c) ─────────────────────────────── */
 
@@ -684,6 +686,98 @@ TEST(ei_typescript_dotted_alias_import_targets_source_module) {
 
     ASSERT_TRUE(saw_import);
     ASSERT_TRUE(target_ok);
+    PASS();
+}
+
+/* An alias import that spells out `/index` keeps the `index` segment (the
+ * alias branch of cbm_pipeline_resolve_module reads no extension there). It
+ * must still reach lib/index.ts, not the lib Folder or a same-named node
+ * elsewhere. */
+TEST(ei_typescript_alias_import_spelling_index_targets_index_module) {
+    static const char *index_path = "src/lib/index.ts";
+    static const EILangFile f[] = {
+        {"tsconfig.json",
+         "{\"compilerOptions\":{\"baseUrl\":\"./\",\"paths\":{\"@app/*\":[\"src/*\"]}}}\n"},
+        {"src/lib/index.ts", "export function libFn(): number {\n"
+                             "  return 1;\n"
+                             "}\n"},
+        {"src/other/index.ts", "export function libFn(): number {\n"
+                               "  return 2;\n"
+                               "}\n"},
+        {"src/app.ts", "import { libFn } from \"@app/lib/index\";\n"
+                       "export function run(): number {\n"
+                       "  return libFn();\n"
+                       "}\n"},
+    };
+
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+
+    int64_t app_id = ei_node_id_for_file_label(store, lp.project, "src/app.ts", "File");
+    ASSERT_GT(app_id, 0);
+
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    ASSERT_EQ(cbm_store_find_edges_by_source_type(store, app_id, "IMPORTS", &edges, &edge_count),
+              CBM_STORE_OK);
+
+    bool saw_import = false;
+    bool target_ok = false;
+    for (int i = 0; i < edge_count; i++) {
+        const char *props = edges[i].properties_json ? edges[i].properties_json : "";
+        if (!strstr(props, "\"local_name\":\"libFn\"")) {
+            continue;
+        }
+        cbm_node_t *target = (cbm_node_t *)calloc(1, sizeof(cbm_node_t));
+        ASSERT_NOT_NULL(target);
+        ASSERT_EQ(cbm_store_find_node_by_id(store, edges[i].target_id, target), CBM_STORE_OK);
+        saw_import = true;
+        target_ok = target->file_path && strcmp(target->file_path, index_path) == 0;
+        cbm_store_free_nodes(target, 1);
+    }
+    cbm_store_free_edges(edges, edge_count);
+    ei_cleanup(&lp, store);
+
+    ASSERT_TRUE(saw_import);
+    ASSERT_TRUE(target_ok);
+    PASS();
+}
+
+/* `export * as ns from './m'` keeps the module dependency: one IMPORTS edge
+ * from the barrel, named `ns`, of the namespace kind (no name of m is walked
+ * through it), also with a comment between the words. */
+TEST(ei_typescript_namespace_reexport_keeps_imports_edge) {
+    static const EILangFile f[] = {
+        {"src/m.ts", "export function one(): number {\n"
+                     "  return 1;\n"
+                     "}\n"},
+        {"src/barrel.ts", "export * as ns from './m';\n"
+                          "export * as /* c */ other from './m';\n"},
+    };
+
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+
+    int64_t barrel_id = ei_node_id_for_file_label(store, lp.project, "src/barrel.ts", "File");
+    ASSERT_GT(barrel_id, 0);
+
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    ASSERT_EQ(cbm_store_find_edges_by_source_type(store, barrel_id, "IMPORTS", &edges, &edge_count),
+              CBM_STORE_OK);
+    int named = 0;
+    for (int i = 0; i < edge_count; i++) {
+        const char *props = edges[i].properties_json ? edges[i].properties_json : "";
+        bool ns = strstr(props, "\"local_name\":\"ns\"") != NULL;
+        bool other = strstr(props, "\"local_name\":\"other\"") != NULL;
+        named += (ns || other) && strstr(props, "\"reexport\":\"namespace\"") ? 1 : 0;
+    }
+    cbm_store_free_edges(edges, edge_count);
+    ei_cleanup(&lp, store);
+
+    ASSERT_EQ(named, 2);
     PASS();
 }
 
@@ -1535,6 +1629,115 @@ TEST(ei_py_package_call_which_package) {
     PASS();
 }
 
+/* A package that runs code after its imports keeps them, as long as nothing in
+ * it can take the name away. `helper` has a fallback, `private` is not in the
+ * __all__ of the module the star names, `pick` is chosen by a branch: all three
+ * stay unknown, and the method of that name is no answer. So does `Tone`: the
+ * second star brings it, the block may replace it. `High` is appended to the
+ * __all__ of its module: which names that exports is not known, so a star takes
+ * every public one. */
+#define EI_SETTLED_CORE                                                       \
+    "class Group:\n    def command(self):\n        return 1\n\n"               \
+    "    def helper(self):\n        return 2\n\n"                             \
+    "    def private(self):\n        return 3\n\n"                            \
+    "    def pick(self):\n        return 4\n"
+#define EI_SETTLED_INIT                                                       \
+    "import logging\nimport sys\n\nfrom .api import command\n"                 \
+    "from .shapes import *\nfrom .more import *\nfrom .extra import *\n"        \
+    "from .slow import helper\n\n"                                           \
+    "try:\n    from .fast import helper, Tone\nexcept ImportError:\n    pass\n\n" \
+    "if sys.version_info >= (3, 11):\n    from .fast import pick\n"           \
+    "else:\n    from .slow import pick\n\n"                                   \
+    "logger = logging.getLogger(__name__)\n"
+#define EI_SETTLED_APP                                                       \
+    "import pkg\nfrom pkg import command as imported\n\n\n"                   \
+    "def whole():\n    pkg.command()\n\n\ndef by_name():\n    imported()\n\n\n" \
+    "def made():\n    shape = pkg.Shape()\n    shape.area()\n\n\n"             \
+    "def overruled():\n    tone = pkg.Tone()\n    tone.ring()\n\n\n"           \
+    "def appended():\n    high = pkg.High()\n    high.climb()\n\n\n"           \
+    "def fallback():\n    pkg.helper()\n\n\n"                                 \
+    "def not_exported():\n    pkg.private()\n\n\n"                            \
+    "def by_version():\n    pkg.pick()\n"
+/* clang-format off */
+#define EI_SETTLED_PACKAGE(init)                                                            \
+    {"src/pkg/__init__.py", init},                                                          \
+    {"src/pkg/api.py", "from .deco import command\n\n\nclass Error(Exception):\n    pass\n"}, \
+    {"src/pkg/core.py", EI_SETTLED_CORE},                                                   \
+    {"src/pkg/deco.py", "def command():\n    return 1\n"},                                  \
+    {"src/pkg/fast.py", "from outside.fast import helper, pick, Tone\n"},                   \
+    {"src/pkg/slow.py", "from outside.slow import helper, pick\n"},                         \
+    {"src/pkg/shapes.py", "from .deco import command as private\n\n__all__ = [\"Shape\"]\n" \
+                          "\n\nclass Shape(Exception):\n    def area(self):\n        return 1\n"}, \
+    {"src/pkg/more.py", "__all__ = [\"Tone\"]\n\n\nclass Tone(Exception):\n"                \
+                        "    def ring(self):\n        return 1\n"},                         \
+    {"src/pkg/extra.py", "__all__ = [\"Low\"]\n\n\nclass Low(Exception):\n    pass\n\n\n"    \
+                         "class High(Low):\n    def climb(self):\n        return 1\n\n\n"      \
+                         "__all__.append(\"High\")\n"},                                       \
+    {"tests/app.py", EI_SETTLED_APP}
+/* clang-format on */
+static const EIPkgCall EI_SETTLED_WANT[] = {
+    {"whole", ".pkg.deco.command"}, {"by_name", ".pkg.deco.command"},
+    {"fallback", NULL},             {"not_exported", NULL},
+    {"by_version", NULL},
+};
+enum { EI_SETTLED_WANTS = sizeof(EI_SETTLED_WANT) / sizeof(EI_SETTLED_WANT[0]) };
+
+/* Whether `caller` reaches the method of the object it made: its class is known. */
+static bool ei_settled_typed(cbm_store_t *store, const char *project, const char *caller,
+                             const char *method) {
+    int hits = 0;
+    (void)ei_pkgcall_edges(store, project, caller, method, &hits);
+    return hits == 1;
+}
+
+static bool ei_settled_shape(cbm_store_t *store, const char *project) {
+    return ei_settled_typed(store, project, "made", ".pkg.shapes.Shape.area");
+}
+
+TEST(ei_py_package_call_after_an_effect) {
+    static const EILangFile files[] = {EI_SETTLED_PACKAGE(EI_SETTLED_INIT)};
+    enum { FILES = sizeof(files) / sizeof(files[0]) };
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, FILES);
+    bool typed = store && ei_settled_shape(store, lp.project);
+    bool overruled =
+        store && ei_settled_typed(store, lp.project, "overruled", ".pkg.more.Tone.ring");
+    bool appended =
+        store && ei_settled_typed(store, lp.project, "appended", ".pkg.extra.High.climb");
+    ei_cleanup(&lp, store);
+    bool seq = ei_pkgcall_case("effect", files, FILES, EI_SETTLED_WANT, EI_SETTLED_WANTS, 0);
+    bool par = ei_pkgcall_case("effect", files, FILES, EI_SETTLED_WANT, EI_SETTLED_WANTS,
+                               EI_PKGCALL_PAD);
+    ASSERT_TRUE(typed);
+    ASSERT_FALSE(overruled);
+    ASSERT_TRUE(appended);
+    ASSERT_TRUE(seq);
+    ASSERT_TRUE(par);
+    PASS();
+}
+
+/* An edit of the package that may rebind the name takes the answer away from a
+ * file that did not change, and the edit back gives it again. */
+TEST(ei_py_package_call_unsettled_by_an_edit) {
+    static const EILangFile files[] = {EI_SETTLED_PACKAGE(EI_SETTLED_INIT)};
+    static const EILangFile open = {"src/pkg/__init__.py",
+                                    EI_SETTLED_INIT "globals()['command'] = None\n"};
+    static const EILangFile back = {"src/pkg/__init__.py", EI_SETTLED_INIT};
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, sizeof(files) / sizeof(files[0]));
+    ASSERT_NOT_NULL(store);
+    ASSERT_TRUE(ei_pkgcall_right(store, lp.project, "new", 0, EI_SETTLED_WANT, EI_SETTLED_WANTS));
+    store = ei_rewrite_and_reindex(&lp, store, &open);
+    ASSERT_NOT_NULL(store);
+    ASSERT_FALSE(ei_settled_shape(store, lp.project)); /* a guess may still find command */
+    store = ei_rewrite_and_reindex(&lp, store, &back);
+    ASSERT_NOT_NULL(store);
+    ASSERT_TRUE(ei_pkgcall_right(store, lp.project, "back", 0, EI_SETTLED_WANT, EI_SETTLED_WANTS));
+    ASSERT_TRUE(ei_settled_shape(store, lp.project));
+    ei_cleanup(&lp, store);
+    PASS();
+}
+
 /* The table those imports are looked up in: the package of the name that shares
  * the most leading directories with the importing file, none when two share
  * equally many. A folder whose name sorts around the slash (`src-old`,
@@ -1892,6 +2095,410 @@ TEST(ei_java_import_ignores_scala_package_prefix) {
     ASSERT_EQ(edge_count, 0);
     cbm_store_free_edges(edges, edge_count);
     ei_cleanup(&lp, store);
+    PASS();
+}
+
+/* A Java or Kotlin import names a declaration by its package: the edge goes to
+ * the file declaring the name, whatever the file is called, and not to the
+ * first file of the package. A package or a name nobody in the project
+ * declares gives no edge, though a class of the same name exists; a .proto
+ * declares the package its classes are generated into. One importer per line;
+ * `pad` above MIN_FILES_FOR_PARALLEL(50) takes the parallel route. */
+static int ei_declared_import_case(int pad) {
+    static const struct {
+        const char *dir; /* the importer's */
+        const char *ext;
+        const char *line;
+        const char *file; /* NULL: no edge */
+    } rows[] = {
+        {"app", "java", "import com.x.dto.Beta;", "dto/Beta.java"},
+        {"app", "java", "import com.x.dto.Gamma;", "dto/Beta.java"},
+        {"app", "java", "import com.x.dto.Alpha.Inner;", "dto/Alpha.java"},
+        {"app", "java", "import static com.x.dto.Beta.size;", "dto/Beta.java"},
+        {"app", "java", "import static com.x.dto.Beta.*;", "dto/Beta.java"},
+        {"app", "java", "import com.x.dto.*;", "dto/Alpha.java"},
+        {"app", "java", "import com.x.dto.Generated;", NULL},
+        {"app", "java", "import org.lib.Beta;", NULL},
+        {"two/app", "java", "import com.x.near.Twin;", "two/near/Twin.java"},
+        {"app", "java", "import com.x.near.Twin;", "one/near/Twin.java"},
+        {"app", "kt", "import com.x.kt.helper", "kt/Names.kt"},
+        {"app", "kt", "import com.x.kt.over", "kt/Names.kt"},
+        {"app", "kt", "import com.x.kt.LIMIT", "kt/Names.kt"},
+        {"app", "kt", "import com.x.kt.Shape as S", "kt/Names.kt"},
+        {"app", "kt", "import com.x.kt.*", "kt/Aaa.kt"},
+        {"app", "kt", "import org.lib.helper", NULL},
+        /* a comment behind the import, blanks around `as` */
+        {"app", "kt", "import com.x.kt.helper // why", "kt/Names.kt"},
+        {"app", "kt", "import com.x.kt.Shape /* why */", "kt/Names.kt"},
+        {"app", "kt", "import com.x.kt.*   // all", "kt/Aaa.kt"},
+        {"app", "kt", "import com.x.kt.helper   as\th", "kt/Names.kt"},
+        {"app", "kt", "import com.x.kt.*\n\n/** Doc. */\nabstract", "kt/Aaa.kt"},
+        /* the class that holds a Kotlin file's functions for Java */
+        {"app", "java", "import com.x.kt.NamesKt;", "kt/Names.kt"},
+        {"app", "java", "import static com.x.kt.NamesKt.helper;", "kt/Names.kt"},
+        {"app", "java", "import com.x.g.Gr;", "groovy/Gr.groovy"},
+        {"app", "kt", "import com.x.g.Gr", "groovy/Gr.groovy"},
+        {"app", "groovy", "import com.x.g.Gr", "groovy/Gr.groovy"},
+        /* classes generated from a .proto; its own package without the option */
+        {"app", "java", "import com.x.proto.Order;", "proto/order.proto"},
+        {"app", "java", "import com.x.proto.OrderSvcGrpc;", "proto/order.proto"},
+        {"app", "java", "import com.x.proto.*;", "proto/order.proto"},
+        {"app", "java", "import com.x.inv.InvProto.Invoice;", "proto/inv.proto"},
+        {"app", "java", "import com.x.inv.Payment;", "proto/pay.proto"},
+        {"app", "java", "import com.x.inv.Unclear;", NULL},
+        {"app", "java", "import x.y.Order;", NULL},
+        {"app", "java", "import own.pkg.Plain;", "proto/plain.proto"},
+        /* a package Kotlin files declare too: the names of the .proto, no more */
+        {"app", "java", "import com.x.kt.Mixed;", "proto/mixed.proto"},
+        {"app", "java", "import com.x.kt.Gone;", NULL},
+    };
+    enum { ROWS = sizeof(rows) / sizeof(rows[0]), FIXED = 13, MOST = FIXED + ROWS + 64 };
+    static char names[MOST][48];
+    static char bodies[MOST][256];
+    EILangFile f[MOST];
+    int n = 0;
+    f[n++] = (EILangFile){"dto/Alpha.java",
+                          "package com.x.dto;\n\npublic class Alpha {\n    public static class Inner "
+                          "{}\n}\n"};
+    f[n++] = (EILangFile){"dto/Beta.java",
+                          "package com.x.dto;\n\npublic class Beta {\n    public static int size() "
+                          "{\n        return 2;\n    }\n}\n\nclass Gamma {}\n"};
+    f[n++] = (EILangFile){"one/near/Twin.java", "package com.x.near;\n\npublic class Twin {}\n"};
+    f[n++] = (EILangFile){"two/near/Twin.java", "package com.x.near;\n\npublic class Twin {}\n"};
+    f[n++] = (EILangFile){"kt/Aaa.kt", "package com.x.kt\n\nfun first(): Int = 1\n"};
+    f[n++] = (EILangFile){"kt/Names.kt",
+                          "package com.x.kt\n\nval LIMIT = 3\n\nclass Shape\n\nfun helper(): Int = 1\n"
+                          "\nfun over(a: Int): Int = a\n\nfun over(a: String): Int = 2\n"};
+    f[n++] = (EILangFile){"groovy/Aaa.groovy", "package com.x.g\n\nclass Aaa {\n}\n"};
+    f[n++] = (EILangFile){"groovy/Gr.groovy", "package com.x.g\n\nclass Gr {\n}\n"};
+    f[n++] =
+        (EILangFile){"proto/inv.proto",
+                     "syntax = \"proto3\";\npackage x.z;\noption java_package = \"com.x.inv\";\n"
+                     "option java_outer_classname = \"InvProto\";\nmessage Invoice {\n"
+                     "  int32 id = 1;\n}\n"};
+    f[n++] = (EILangFile){"proto/mixed.proto",
+                          "syntax = \"proto3\";\noption java_package = \"com.x.kt\";\n"
+                          "message Mixed {\n  int32 id = 1;\n}\n"};
+    f[n++] = (EILangFile){"proto/order.proto",
+                          "syntax = \"proto3\";\npackage x.y;\noption java_package = "
+                          "\"com.x.proto\";\nmessage Order {\n  int32 id = 1;\n}\n"
+                          "service OrderSvc {\n  rpc Get(Order) returns (Order);\n}\n"};
+    f[n++] =
+        (EILangFile){"proto/pay.proto", "syntax = \"proto3\";\noption java_package = 'com.x.inv';\n"
+                                        "message Payment {\n  int32 id = 1;\n}\n"};
+    f[n++] = (EILangFile){"proto/plain.proto", "syntax = \"proto3\";\npackage own.pkg;\n"
+                                               "message Plain {\n  int32 id = 1;\n}\n"};
+    for (int i = 0; i < ROWS; i++, n++) {
+        snprintf(names[n], sizeof(names[n]), "%s/Use%02d.%s", rows[i].dir, i, rows[i].ext);
+        snprintf(bodies[n], sizeof(bodies[n]),
+                 strcmp(rows[i].ext, "kt") != 0
+                     ? "package com.x.app;\n\n%s\n\npublic class Use%02d {}\n"
+                     : "package com.x.app\n\n%s\n\nclass Use%02d\n",
+                 rows[i].line, i);
+        f[n] = (EILangFile){names[n], bodies[n]};
+    }
+    for (int i = 0; i < pad; i++, n++) {
+        snprintf(names[n], sizeof(names[n]), "pad/fill_%02d.c", i);
+        f[n] = (EILangFile){names[n], "int filler;\n"};
+    }
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, n);
+    int ok = store != NULL;
+    for (int i = 0; store && i < ROWS; i++) {
+        int64_t source = ei_node_id_for_file_label(store, lp.project, names[FIXED + i], "File");
+        cbm_edge_t *edges = NULL;
+        int count = -1;
+        cbm_node_t target = {0};
+        if (source > 0) {
+            (void)cbm_store_find_edges_by_source_type(store, source, "IMPORTS", &edges, &count);
+        }
+        if (count == 1) {
+            (void)cbm_store_find_node_by_id(store, edges[0].target_id, &target);
+        }
+        const char *got = count == 1 && target.file_path ? target.file_path : "none";
+        if (count != (rows[i].file ? 1 : 0) || strcmp(got, rows[i].file ? rows[i].file : "none")) {
+            fprintf(stderr, "  [declared-import pad=%d] %s/ %s: %d edges, %s (want %s)\n", pad,
+                    rows[i].dir, rows[i].line, count, got, rows[i].file ? rows[i].file : "none");
+            ok = 0;
+        }
+        cbm_node_free_fields(&target);
+        cbm_store_free_edges(edges, count > 0 ? count : 0);
+    }
+    ei_cleanup(&lp, store);
+    return ok;
+}
+
+TEST(ei_declared_import_targets_the_declaring_file) {
+    ASSERT_TRUE(ei_declared_import_case(0));
+    PASS();
+}
+
+TEST(ei_declared_import_targets_the_declaring_file_parallel) {
+    ASSERT_TRUE(ei_declared_import_case(60));
+    PASS();
+}
+
+/* Two classes named Zed, each with a nested class that has pick(). The call's
+ * receiver has no known type, so the import decides which pick() is meant: the
+ * imported Zed's, not that of the other Zed, which comes first by path. */
+static int ei_java_import_decides_call_case(int pad) {
+    enum { FIXED = 3, MOST = FIXED + 64 };
+    static char names[MOST][32];
+    EILangFile f[MOST];
+    int n = 0;
+    f[n++] = (EILangFile){"alt/Zed.java",
+                          "package com.x.alt;\n\npublic class Zed {\n    public static class Part {\n"
+                          "        public int pick() {\n            return 1;\n        }\n    }\n}\n"};
+    f[n++] = (EILangFile){"dto/Zed.java",
+                          "package com.x.dto;\n\npublic class Zed {\n    public static class Part {\n"
+                          "        public int pick() {\n            return 2;\n        }\n    }\n}\n"};
+    f[n++] = (EILangFile){"use/Main.java", "package com.x.use;\n\nimport com.x.dto.Zed;\n\n"
+                                           "public class Main {\n    int go(Missing thing) {\n"
+                                           "        return thing.pick();\n    }\n}\n"};
+    for (int i = 0; i < pad; i++, n++) {
+        snprintf(names[n], sizeof(names[n]), "pad/fill_%02d.c", i);
+        f[n] = (EILangFile){names[n], "int filler;\n"};
+    }
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, n);
+    int wanted =
+        store ? ei_file_to_file_edges(store, lp.project, "use/Main.java", "dto/Zed.java", "CALLS")
+              : -1;
+    int other =
+        store ? ei_file_to_file_edges(store, lp.project, "use/Main.java", "alt/Zed.java", "CALLS")
+              : -1;
+    ei_cleanup(&lp, store);
+    if (wanted != 1 || other != 0) {
+        fprintf(stderr, "  [java-import-call pad=%d] CALLS into dto/Zed.java %d, alt/Zed.java %d\n",
+                pad, wanted, other);
+    }
+    return wanted == 1 && other == 0;
+}
+
+TEST(ei_java_import_decides_among_same_named_calls) {
+    ASSERT_TRUE(ei_java_import_decides_call_case(0));
+    PASS();
+}
+
+TEST(ei_java_import_decides_among_same_named_calls_parallel) {
+    ASSERT_TRUE(ei_java_import_decides_call_case(60));
+    PASS();
+}
+
+/* One edge an indexed table project must have, or must not have (`absent`).
+ * QNs without the project name. */
+typedef struct {
+    const char *type;
+    const char *source;
+    const char *target;
+    bool absent;
+} EIEdgeRow;
+
+static bool ei_has_edge(cbm_store_t *store, const char *project, const EIEdgeRow *row) {
+    char qn[2][256];
+    snprintf(qn[0], sizeof(qn[0]), "%s.%s", project, row->source);
+    snprintf(qn[1], sizeof(qn[1]), "%s.%s", project, row->target);
+    cbm_node_t source = {0};
+    cbm_edge_t *edges = NULL;
+    int count = 0;
+    bool found = false;
+    if (cbm_store_find_node_by_qn(store, project, qn[0], &source) == CBM_STORE_OK &&
+        cbm_store_find_edges_by_source_type(store, source.id, row->type, &edges, &count) ==
+            CBM_STORE_OK) {
+        for (int i = 0; i < count && !found; i++) {
+            cbm_node_t target = {0};
+            found = cbm_store_find_node_by_id(store, edges[i].target_id, &target) == CBM_STORE_OK &&
+                    target.qualified_name && strcmp(target.qualified_name, qn[1]) == 0;
+            cbm_node_free_fields(&target);
+        }
+        cbm_store_free_edges(edges, count);
+    }
+    cbm_node_free_fields(&source);
+    return found;
+}
+
+/* Index `files` (with `pad` files more: above MIN_FILES_FOR_PARALLEL(50) the
+ * parallel route) and check every row. */
+static int ei_edge_table(const char *name, const EILangFile *files, int file_count,
+                         const EIEdgeRow *rows, int row_count, int pad) {
+    enum { MOST = 96 };
+    static char names[MOST][32];
+    EILangFile f[MOST];
+    int n = 0;
+    for (; n < file_count; n++) {
+        f[n] = files[n];
+    }
+    for (int i = 0; i < pad && n < MOST; i++, n++) {
+        snprintf(names[n], sizeof(names[n]), "pad/fill_%02d.c", i);
+        f[n] = (EILangFile){names[n], "int filler;\n"};
+    }
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, n);
+    int ok = store != NULL;
+    for (int i = 0; store && i < row_count; i++) {
+        if (ei_has_edge(store, lp.project, &rows[i]) == rows[i].absent) {
+            fprintf(stderr, "  [%s pad=%d] %s %s -> %s is %s\n", name, pad, rows[i].type,
+                    rows[i].source, rows[i].target, rows[i].absent ? "there" : "missing");
+            ok = 0;
+        }
+    }
+    ei_cleanup(&lp, store);
+    return ok;
+}
+#define EI_COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+/* A Java or Kotlin class body reads a name as a member of the class first, then
+ * of its bases and of the classes around it, before the members of a class its
+ * file imports. `B.MAX` is B's all the same. The base is a class nested beside
+ * it before one of that name in another file. */
+static const EILangFile ei_own_files[] = {
+    {"a/A.java",
+     "package com.x.a;\n\nimport com.x.b.B;\nimport com.x.b.Extra;\n\n"
+     "public class A extends Base {\n  private int count;\n  static final int MAX = 1;\n"
+     "  A(int c, B b) { this.count = c; }\n  int bare() { return count; }\n"
+     "  int inherited() { return total; }\n  boolean equal(A o) { return o.count == 1; }\n"
+     "  int limit() { return B.MAX; }\n  int ownLimit() { return A.MAX; }\n"
+     "  int call() { return helper(); }\n  int helper() { return 1; }\n"
+     "  class In { int outer() { return count; } }\n  static int lim;\n"
+     "  void set() { B.lim = 3; }\n  void own() { A.lim = 3; }\n}\n"},
+    {"a/Base.java", "package com.x.a;\n\nclass Base {\n  protected int total;\n}\n"},
+    {"b/B.java", "package com.x.b;\n\npublic class B {\n  private int count;\n"
+                 "  static final int MAX = 2;\n  int b() { return count; }\n"
+                 "  public int helper() { return 2; }\n  public static int lim;\n}\n"},
+    {"b/Extra.java", "package com.x.b;\n\npublic class Extra {\n  public int total;\n"
+                     "  public boolean open;\n}\n"},
+    /* the accessor of a field of the same name */
+    {"a/Gate.java", "package com.x.a;\n\nimport com.x.b.Extra;\n\nclass Gate {\n"
+                    "  private boolean open;\n  boolean open() { return open; }\n}\n"},
+    /* a method is no value, a class of the name of a library's is no base */
+    {"a/Meth.java", "package com.x.a;\n\nimport com.x.b.Extra;\n\nclass Meth {\n"
+                    "  int total() { return 0; }\n  int use(Extra e) { return e.total; }\n}\n"},
+    {"a/Lib.java", "package com.x.a;\n\nimport com.x.b.Extra;\nimport org.lib.Ext;\n\n"
+                   "class Lib extends Ext {\n  int use(Extra e) { return e.total; }\n}\n"},
+    {"z/Ext.java", "package com.x.z;\n\npublic class Ext {\n  int total;\n}\n"},
+    {"k/K.kt",
+     "package com.x.k\n\nimport com.x.b.B\n\nclass K(b: B) {\n  fun run(): Int = helper()\n"
+     "  fun helper(): Int = 1\n}\n"},
+    {"k/Conf.kt", "package com.x.k\n\nclass Conf(val a: Int) {\n  constructor() : this(1)\n"
+                  "  fun copy() = Conf(2)\n  fun grow(n: Int) = grow(n, 1)\n}\n\n"
+                  "fun grow(n: Int, m: Int) = n + m\n"},
+    {"k/Eng.kt", "package com.x.e\n\nclass Eng {\n  fun lint(code: Int) = code\n}\n"},
+    {"k/Nest.kt", "package com.x.k\n\nimport com.x.e.Eng\n\nclass Nest(val e: Eng) {\n"
+                  "  inner class In {\n    fun first() = lint(1)\n  }\n"
+                  "  private fun lint(code: Int) = 1\n}\n"},
+    /* two files with classes of the same names inside */
+    {"n/First.java", "package com.x.n;\n\npublic class First {\n  static class Base { int size; }\n"
+                     "  static class Item extends Base { int of() { return size; } }\n}\n"},
+    {"n/Second.java",
+     "package com.x.n;\n\npublic class Second {\n  static class Base { int size; }\n"
+     "  static class Item extends Base { int of() { return size; } }\n}\n"},
+};
+static const EIEdgeRow ei_own_rows[] = {
+    {"WRITES", "a.A.A", "a.A.count", false},
+    {"WRITES", "a.A.A", "b.B.count", true},
+    {"USAGE", "a.A.bare", "a.A.count", false},
+    {"USAGE", "a.A.bare", "b.B.count", true},
+    {"USAGE", "a.A.inherited", "a.Base.total", false},
+    {"USAGE", "a.A.inherited", "b.Extra.total", true},
+    {"USAGE", "a.A.equal", "a.A.count", false},
+    {"USAGE", "a.A.limit", "b.B.MAX", false},
+    {"USAGE", "a.A.limit", "a.A.MAX", true},
+    {"USAGE", "a.A.ownLimit", "a.A.MAX", false},
+    {"USAGE", "a.A.In.outer", "a.A.count", false},
+    {"USAGE", "b.B.b", "b.B.count", false},
+    {"CALLS", "a.A.call", "a.A.helper", false},
+    {"CALLS", "a.A.call", "b.B.helper", true},
+    {"WRITES", "a.A.set", "b.B.lim", false},
+    {"WRITES", "a.A.set", "a.A.lim", true},
+    {"WRITES", "a.A.own", "a.A.lim", false},
+    {"USAGE", "a.Gate.open", "a.Gate.open#field", false},
+    {"USAGE", "a.Gate.open", "b.Extra.open", true},
+    {"USAGE", "a.Meth.use", "b.Extra.total", false},
+    {"USAGE", "a.Lib.use", "b.Extra.total", false},
+    {"USAGE", "a.Lib.use", "z.Ext.total", true},
+    {"CALLS", "k.K.K.run", "k.K.K.helper", false},
+    {"CALLS", "k.Conf.Conf.copy", "k.Conf.Conf", false},
+    {"CALLS", "k.Conf.Conf.copy", "k.Conf.Conf.Conf", true},
+    {"CALLS", "k.Conf.Conf.grow", "k.Conf.grow", false},
+    {"CALLS", "k.Nest.kt.__file__", "k.Nest.Nest.lint", false},
+    {"CALLS", "k.Nest.kt.__file__", "k.Eng.Eng.lint", true},
+    {"INHERITS", "n.First.Item", "n.First.Base", false},
+    {"INHERITS", "n.Second.Item", "n.Second.Base", false},
+    {"INHERITS", "n.Second.Item", "n.First.Base", true},
+    {"USAGE", "n.Second.Item.of", "n.Second.Base.size", false},
+};
+
+TEST(ei_own_members_go_before_imported_ones) {
+    ASSERT_TRUE(ei_edge_table("own-member", ei_own_files, EI_COUNT(ei_own_files), ei_own_rows,
+                              EI_COUNT(ei_own_rows), 0));
+    PASS();
+}
+
+TEST(ei_own_members_go_before_imported_ones_parallel) {
+    ASSERT_TRUE(ei_edge_table("own-member", ei_own_files, EI_COUNT(ei_own_files), ei_own_rows,
+                              EI_COUNT(ei_own_rows), 60));
+    PASS();
+}
+
+/* An imported class says nothing about one whose name only starts like it:
+ * with Order imported, OrderItem is no nearer than Cart of the caller's own
+ * package. */
+static const EILangFile ei_prefix_files[] = {
+    {"p/Order.java",
+     "package com.p;\n\npublic class Order {\n  public int id() { return 1; }\n}\n"},
+    {"p/OrderItem.java", "package com.p;\n\npublic class OrderItem {\n  int cnt;\n"
+                         "  public int total() { return 1; }\n}\n"},
+    {"r/Cart.java", "package com.r;\n\npublic class Cart {\n  int cnt;\n"
+                    "  public int total() { return 1; }\n}\n"},
+    {"r/Use.java", "package com.r;\n\nimport com.p.Order;\n\npublic class Use {\n"
+                   "  int go(Unknown u) { return u.total() + u.cnt; }\n}\n"},
+};
+static const EIEdgeRow ei_prefix_rows[] = {
+    {"CALLS", "r.Use.go", "r.Cart.total", false},
+    {"CALLS", "r.Use.go", "p.OrderItem.total", true},
+    {"USAGE", "r.Use.go", "r.Cart.cnt", false},
+    {"USAGE", "r.Use.go", "p.OrderItem.cnt", true},
+};
+
+TEST(ei_import_reaches_whole_names) {
+    ASSERT_TRUE(ei_edge_table("prefix", ei_prefix_files, EI_COUNT(ei_prefix_files), ei_prefix_rows,
+                              EI_COUNT(ei_prefix_rows), 0));
+    PASS();
+}
+
+TEST(ei_import_reaches_whole_names_parallel) {
+    ASSERT_TRUE(ei_edge_table("prefix", ei_prefix_files, EI_COUNT(ei_prefix_files), ei_prefix_rows,
+                              EI_COUNT(ei_prefix_rows), 60));
+    PASS();
+}
+
+/* Kotlin, one worker or a small project: of two functions or objects of one
+ * name the imported one is called, also through `pkg.*`. Inside `x.apply { }`
+ * a bare name is a member of x before it is one of the class around. */
+static const EILangFile ei_kotlin_files[] = {
+    {"k/One.kt", "package com.x.k1\n\nfun shared() = 1\n\nobject Reg {\n  fun reg() = 1\n}\n"},
+    {"k/Two.kt", "package com.x.k2\n\nfun shared() = 2\n\nobject Reg {\n  fun reg() = 2\n}\n"},
+    {"u/Name.kt", "package com.x.u\n\nimport com.x.k2.shared\n\nfun byName() = shared()\n"},
+    {"u/Object.kt", "package com.x.u\n\nimport com.x.k2.Reg\n\nfun byObject() = Reg.reg()\n"},
+    {"u/Package.kt", "package com.x.u\n\nimport com.x.k2.*\n\nfun byPackage() = shared()\n"},
+    {"u/Other.kt", "package com.x.u\n\nimport com.x.k1.*\n\nfun other() = shared()\n"},
+    {"k/Eng.kt", "package com.x.e\n\nclass Eng {\n  fun lint(code: Int) = code\n}\n"},
+    {"u/Scope.kt", "package com.x.u\n\nimport com.x.e.Eng\n\nclass Scope {\n"
+                   "  fun inside(e: Eng) { e.apply { lint(1) } }\n"
+                   "  private fun lint(code: Int) = 1\n}\n"},
+};
+static const EIEdgeRow ei_kotlin_rows[] = {
+    {"CALLS", "u.Name.byName", "k.Two.shared", false},
+    {"CALLS", "u.Object.byObject", "k.Two.Reg.reg", false},
+    {"CALLS", "u.Package.byPackage", "k.Two.shared", false},
+    {"CALLS", "u.Other.other", "k.One.shared", false},
+    {"CALLS", "u.Scope.Scope.inside", "k.Eng.Eng.lint", false},
+    {"CALLS", "u.Scope.Scope.inside", "u.Scope.Scope.lint", true},
+};
+
+TEST(ei_kotlin_calls_follow_the_import) {
+    ASSERT_TRUE(ei_edge_table("kotlin-import", ei_kotlin_files, EI_COUNT(ei_kotlin_files),
+                              ei_kotlin_rows, EI_COUNT(ei_kotlin_rows), 0));
     PASS();
 }
 
@@ -2329,6 +2936,817 @@ TEST(ei_py_installed_http_client_is_no_project_class) {
     bool par = ei_pkgcall_case("installed", files, FILES, want, WANTS, EI_PKGCALL_PAD);
     ASSERT_TRUE(seq);
     ASSERT_TRUE(par);
+    PASS();
+}
+
+/* Rewrite every file of `files` and index the same repository again, closing
+ * `store` first: one update holds all of them. Returns the reopened store. */
+static cbm_store_t *ei_rewrite_files_and_reindex(EILangProj *lp, cbm_store_t *store,
+                                                 const EILangFile *files, int nfiles) {
+    cbm_store_close(store);
+    for (int i = 0; i < nfiles; i++) {
+        if (th_write_file(TH_PATH(lp->tmpdir, files[i].name), files[i].content) != 0) {
+            return NULL;
+        }
+    }
+    char args[700];
+    snprintf(args, sizeof(args), "{\"repo_path\":\"%s\"}", lp->tmpdir);
+    char *resp = cbm_mcp_handle_tool(lp->srv, "index_repository", args);
+    free(resp);
+    return cbm_store_open_path(lp->dbpath);
+}
+
+static bool ei_ends_with(const char *s, const char *suffix) {
+    size_t n = s ? strlen(s) : 0;
+    size_t m = strlen(suffix);
+    return n >= m && strcmp(s + n - m, suffix) == 0;
+}
+
+/* One call of the barrel fixture below: the caller, the QN suffix of the
+ * definition its import names through the barrels, and that of a decoy with
+ * the same public name. */
+typedef struct {
+    const char *caller;
+    const char *def;
+    const char *decoy;
+} ei_barrel_call_t;
+
+/* How many of `c->caller`'s CALLS reach the definition and how many the
+ * decoy; the strategy of the last edge onto the definition goes to
+ * `strategy`. False when the store cannot be read. */
+static bool ei_barrel_call_read(cbm_store_t *store, const char *project, const ei_barrel_call_t *c,
+                                int *right, int *decoy, char *strategy, size_t strategy_sz) {
+    *right = 0;
+    *decoy = 0;
+    strategy[0] = '\0';
+    cbm_node_t *callers = NULL;
+    int caller_count = 0;
+    if (cbm_store_find_nodes_by_name(store, project, c->caller, &callers, &caller_count) !=
+        CBM_STORE_OK) {
+        return false;
+    }
+    bool ok = true;
+    for (int i = 0; ok && i < caller_count; i++) {
+        cbm_edge_t *calls = NULL;
+        int call_count = 0;
+        if (cbm_store_find_edges_by_source_type(store, callers[i].id, "CALLS", &calls,
+                                                &call_count) != CBM_STORE_OK) {
+            ok = false;
+            break;
+        }
+        for (int j = 0; j < call_count; j++) {
+            cbm_node_t target = {0};
+            if (cbm_store_find_node_by_id(store, calls[j].target_id, &target) != CBM_STORE_OK) {
+                continue;
+            }
+            if (ei_ends_with(target.qualified_name, c->def)) {
+                (*right)++;
+                const char *props = calls[j].properties_json ? calls[j].properties_json : "";
+                const char *st = strstr(props, "\"strategy\":\"");
+                const char *from = st ? st + strlen("\"strategy\":\"") : NULL;
+                const char *end = from ? strchr(from, '"') : NULL;
+                snprintf(strategy, strategy_sz, "%.*s", end ? (int)(end - from) : 0,
+                         from ? from : "");
+            } else if (ei_ends_with(target.qualified_name, c->decoy)) {
+                (*decoy)++;
+            }
+            cbm_node_free_fields(&target);
+        }
+        cbm_store_free_edges(calls, call_count);
+    }
+    cbm_store_free_nodes(callers, caller_count);
+    return ok;
+}
+
+/* The IMPORTS edge of `export { from as to } from './impl'` holds both names.
+ * With two names of `len` characters: whether its properties are the whole
+ * text, and how many calls through the barrel reach the definition. */
+enum { EI_LONG_CAP = 2048 };
+static bool ei_long_reexport_read(size_t len, int *whole, int *right) {
+    char from[EI_LONG_CAP];
+    char to[EI_LONG_CAP];
+    char impl[EI_LONG_CAP];
+    char barrel[EI_LONG_CAP];
+    char app[EI_LONG_CAP];
+    char want[EI_LONG_CAP];
+    memset(from, 'f', len);
+    memset(to, 't', len);
+    from[len] = '\0';
+    to[len] = '\0';
+    snprintf(impl, sizeof(impl), "export function %s(): number { return 1; }\n", from);
+    snprintf(barrel, sizeof(barrel), "export { %s as %s } from './impl';\n", from, to);
+    snprintf(app, sizeof(app),
+             "import { %s } from './lib';\n"
+             "export function run(): number { return %s(); }\n",
+             to, to);
+    snprintf(want, sizeof(want),
+             "{\"local_name\":\"%s\",\"reexport\":\"named\",\"imported\":\"%s\"}", to, from);
+    const EILangFile f[] = {
+        {"src/lib/impl.ts", impl},
+        {"src/lib/index.ts", barrel},
+        {"src/app.ts", app},
+    };
+
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    if (!store) {
+        return false;
+    }
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    int64_t barrel_id = ei_node_id_for_file_label(store, lp.project, "src/lib/index.ts", "File");
+    bool ok = barrel_id > 0 && cbm_store_find_edges_by_source_type(
+                                   store, barrel_id, "IMPORTS", &edges, &edge_count) ==
+                                   CBM_STORE_OK;
+    *whole = 0;
+    for (int i = 0; ok && i < edge_count; i++) {
+        *whole += edges[i].properties_json && strcmp(edges[i].properties_json, want) == 0 ? 1 : 0;
+    }
+    cbm_store_free_edges(edges, edge_count);
+    ei_barrel_call_t call = {"run", from, "none"};
+    int decoy = 0;
+    char strategy[64];
+    ok = ok && ei_barrel_call_read(store, lp.project, &call, right, &decoy, strategy,
+                                   sizeof(strategy));
+    ei_cleanup(&lp, store);
+    return ok;
+}
+
+/* Two long names (generated API clients have them) must still give whole
+ * properties, never a cut text that is no JSON, and at a length names do reach
+ * the call finds the definition. At 900 characters the imported name is not asked
+ * for (cbm_pxc_ts_barrels_request: its key would not fit), so the call has no
+ * edge to the definition today. */
+TEST(ei_typescript_long_reexport_names_keep_whole_properties) {
+    int whole = 0;
+    int right = 0;
+    ASSERT_TRUE(ei_long_reexport_read(150, &whole, &right));
+    ASSERT_EQ(whole, 1);
+    ASSERT_EQ(right, 1);
+    ASSERT_TRUE(ei_long_reexport_read(900, &whole, &right));
+    ASSERT_EQ(whole, 1);
+    ASSERT_EQ(right, 0);
+    PASS();
+}
+
+/* A barrel import keeps its target across an incremental update. The closure
+ * repair resolves a re-parsed importer against proxies of the unchanged
+ * files' nodes, which carry no edges, so its barrel walk found no re-export of
+ * an unchanged barrel, and the import fell to the name fallback: onto a decoy
+ * of the same public name here. It reads those edges from the store now
+ * (cbm_delta_barrel_store_new): a named re-export; a named one into a star
+ * barrel over a plain module, whose definitions are stored too; and a named
+ * one into a file the same update re-parses, whose edge the purge removed and
+ * the inbound snapshot keeps. Every call must reach the same definition with
+ * the same strategy as in the full index, on the closure route and on the
+ * legacy route, each proven by the route probe. Every re-export renames, so
+ * the TypeScript resolver's own `export *` chase cannot bind a call, and no
+ * barrel sits in a folder above its definitions. */
+TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
+    static const EILangFile f[] = {
+        {"src/lib/impl.ts", "export function helper(): number { return 1; }\n"},
+        {"src/lib/stars.ts", "export function viaStar(): number { return 2; }\n"},
+        {"src/lib/late.ts", "export function lateFn(): number { return 3; }\n"},
+        {"src/mid/index.ts", "export * from '../lib/stars';\n"},
+        {"src/api/index.ts", "export { helper as apiHelper } from '../lib/impl';\n"
+                             "export { viaStar as apiStar } from '../mid';\n"
+                             "export { lateFn as apiLate } from '../lib/late';\n"},
+        {"src/other/decoy.ts", "export function apiHelper(): number { return 7; }\n"
+                               "export function apiStar(): number { return 8; }\n"
+                               "export function apiLate(): number { return 9; }\n"},
+        {"src/app/main.ts", "import { apiHelper, apiStar, apiLate } from '../api';\n"
+                            "export function useHelper(): number { return apiHelper(); }\n"
+                            "export function useStar(): number { return apiStar(); }\n"
+                            "export function useLate(): number { return apiLate(); }\n"},
+    };
+    /* Body-only edits, of the importer and of the module behind the last
+     * re-export (a new definition name would decline the closure route). */
+    static const EILangFile edit1[] = {
+        {"src/app/main.ts", "import { apiHelper, apiStar, apiLate } from '../api';\n"
+                            "export function useHelper(): number { return apiHelper() * 1; }\n"
+                            "export function useStar(): number { return apiStar() * 1; }\n"
+                            "export function useLate(): number { return apiLate() * 1; }\n"},
+        {"src/lib/late.ts", "export function lateFn(): number { return 3 + 1; }\n"},
+    };
+    static const EILangFile edit2[] = {
+        {"src/app/main.ts", "import { apiHelper, apiStar, apiLate } from '../api';\n"
+                            "export function useHelper(): number { return apiHelper() * 2; }\n"
+                            "export function useStar(): number { return apiStar() * 2; }\n"
+                            "export function useLate(): number { return apiLate() * 2; }\n"},
+        {"src/lib/late.ts", "export function lateFn(): number { return 3 + 2; }\n"},
+    };
+    static const ei_barrel_call_t calls[] = {
+        {"useHelper", "lib.impl.helper", "other.decoy.apiHelper"},
+        {"useStar", "lib.stars.viaStar", "other.decoy.apiStar"},
+        {"useLate", "lib.late.lateFn", "other.decoy.apiLate"},
+    };
+    enum { EI_BARREL_CALLS = (int)(sizeof(calls) / sizeof(calls[0])) };
+    char full[EI_BARREL_CALLS][64];
+
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    /* The full index binds every call through its barrels: else nothing is
+     * tested below. */
+    for (int i = 0; i < EI_BARREL_CALLS; i++) {
+        int right = 0;
+        int decoy = 0;
+        ASSERT_TRUE(ei_barrel_call_read(store, lp.project, &calls[i], &right, &decoy, full[i],
+                                        sizeof(full[i])));
+        printf("  [ts/barrel-incr] full %s: def=%d decoy=%d strategy=%s\n", calls[i].caller, right,
+               decoy, full[i]);
+        ASSERT_EQ(right, 1);
+        ASSERT_EQ(decoy, 0);
+        ASSERT_TRUE(full[i][0] != '\0');
+    }
+
+    for (int round = 0; round < 2; round++) {
+        bool legacy = round == 1;
+        if (legacy) {
+            cbm_pipeline_incremental_test_force_legacy_partial_once();
+        }
+        store = ei_rewrite_files_and_reindex(&lp, store, legacy ? edit2 : edit1, 2);
+        ASSERT_NOT_NULL(store);
+        ASSERT_EQ((int)cbm_pipeline_incremental_test_last_route(),
+                  legacy ? (int)CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL
+                         : (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        for (int i = 0; i < EI_BARREL_CALLS; i++) {
+            int right = 0;
+            int decoy = 0;
+            char strategy[64];
+            ASSERT_TRUE(ei_barrel_call_read(store, lp.project, &calls[i], &right, &decoy, strategy,
+                                            sizeof(strategy)));
+            printf("  [ts/barrel-incr] %s %s: def=%d decoy=%d strategy=%s\n",
+                   legacy ? "legacy" : "closure", calls[i].caller, right, decoy, strategy);
+            ASSERT_EQ(right, 1);
+            ASSERT_EQ(decoy, 0);
+            ASSERT_STR_EQ(strategy, full[i]);
+        }
+    }
+
+    ei_cleanup(&lp, store);
+    PASS();
+}
+
+/* What a barrel exports explicitly stays what it was across an update that does
+ * not re-parse the barrel: the search reads its export lines from the stored
+ * scope and its imports from the stored edges. `lateSafe`'s import ends in a
+ * file the same update re-parses, so that edge is in the inbound snapshot only;
+ * `ext` comes from a package that is not indexed. good.ts, which the barrel
+ * star-exports, defines all three. */
+TEST(ei_ts_explicit_export_update_keeps_targets) {
+    static const EILangFile f[] = {
+        {"src/evil.ts", "export function evil(): number { return 3; }\n"},
+        {"src/late.ts", "export function lateFn(): number { return 4; }\n"},
+        {"src/good.ts", "export function safe(): number { return 1; }\n"
+                        "export function lateSafe(): number { return 1; }\n"
+                        "export function ext(): number { return 1; }\n"},
+        {"src/api/index.ts", "import { evil as safe } from '../evil';\n"
+                             "import { lateFn as lateSafe } from '../late';\n"
+                             "export { safe, lateSafe };\n"
+                             "export { ext } from 'lodash';\n"
+                             "export * from '../good';\n"},
+        {"src/app/decoy.ts", "export function safe(): number { return 9; }\n"
+                             "export function lateSafe(): number { return 9; }\n"
+                             "export function ext(): number { return 9; }\n"},
+        {"src/app/main.ts", "import { safe, lateSafe, ext } from '../api';\n"
+                            "export function useSafe(): number { return safe(); }\n"
+                            "export function useLate(): number { return lateSafe(); }\n"
+                            "export function useExt(): number { return ext(); }\n"},
+    };
+    static const EILangFile edit1[] = {
+        {"src/app/main.ts", "import { safe, lateSafe, ext } from '../api';\n"
+                            "export function useSafe(): number { return safe() * 1; }\n"
+                            "export function useLate(): number { return lateSafe() * 1; }\n"
+                            "export function useExt(): number { return ext() * 1; }\n"},
+        {"src/late.ts", "export function lateFn(): number { return 4 + 1; }\n"},
+    };
+    static const EILangFile edit2[] = {
+        {"src/app/main.ts", "import { safe, lateSafe, ext } from '../api';\n"
+                            "export function useSafe(): number { return safe() * 2; }\n"
+                            "export function useLate(): number { return lateSafe() * 2; }\n"
+                            "export function useExt(): number { return ext() * 2; }\n"},
+        {"src/late.ts", "export function lateFn(): number { return 4 + 2; }\n"},
+    };
+    static const ei_barrel_call_t calls[] = {
+        {"useSafe", "src.evil.evil", "src.good.safe"},
+        {"useLate", "src.late.lateFn", "src.good.lateSafe"},
+        {"useExt", "src.app.decoy.ext", "src.good.ext"}, /* the name guess */
+    };
+    static const cbm_incremental_route_t routes[] = {CBM_INCREMENTAL_ROUTE_NONE,
+                                                     CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                                                     CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL};
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    for (int round = 0; round < 3; round++) {
+        if (round == 2) {
+            cbm_pipeline_incremental_test_force_legacy_partial_once();
+        }
+        if (round > 0) {
+            store = ei_rewrite_files_and_reindex(&lp, store, round == 1 ? edit1 : edit2, 2);
+            ASSERT_EQ((int)cbm_pipeline_incremental_test_last_route(), (int)routes[round]);
+        }
+        ASSERT_NOT_NULL(store);
+        for (int i = 0; i < (int)(sizeof(calls) / sizeof(calls[0])); i++) {
+            int right = 0;
+            int star = 0;
+            char strategy[64];
+            ASSERT_TRUE(ei_barrel_call_read(store, lp.project, &calls[i], &right, &star, strategy,
+                                            sizeof(strategy)));
+            printf("  [ts/explicit-update] round %d %s: right=%d star=%d strategy=%s\n", round,
+                   calls[i].caller, right, star, strategy);
+            ASSERT_EQ(right, 1);
+            ASSERT_EQ(star, 0);
+        }
+    }
+    ei_cleanup(&lp, store);
+    PASS();
+}
+
+/* An update and a full index give an import the same answer, also when the file
+ * it leads to has neither a star line nor an import: p.ts exports a function
+ * under another name, in one line of its own. */
+TEST(ei_ts_export_under_another_name_full_equals_update) {
+    static const EILangFile f[] = {
+        {"src/p.ts", "function mine(): number { return 5; }\nexport { mine as safe };\n"},
+        {"src/decoy.ts", "export function safe(): number { return 9; }\n"},
+        {"src/main.ts", "import { safe } from './p';\n"
+                        "export function useSafe(): number { return safe(); }\n"},
+    };
+    static const EILangFile edit = {"src/main.ts",
+                                    "import { safe } from './p';\n"
+                                    "export function useSafe(): number { return safe() * 1; }\n"};
+    static const ei_barrel_call_t call = {"useSafe", "src.p.mine", "src.decoy.safe"};
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    for (int round = 0; round < 2; round++) {
+        if (round > 0) {
+            store = ei_rewrite_and_reindex(&lp, store, &edit);
+            ASSERT_EQ((int)cbm_pipeline_incremental_test_last_route(),
+                      (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        }
+        ASSERT_NOT_NULL(store);
+        int right = 0;
+        int decoy = 0;
+        char strategy[64];
+        ASSERT_TRUE(ei_barrel_call_read(store, lp.project, &call, &right, &decoy, strategy,
+                                        sizeof(strategy)));
+        printf("  [ts/other-name] round %d: right=%d decoy=%d strategy=%s\n", round, right, decoy,
+               strategy);
+        ASSERT_EQ(right, 1);
+        ASSERT_EQ(decoy, 0);
+    }
+    ei_cleanup(&lp, store);
+    PASS();
+}
+
+/* A file that imports through an index has its edge into the index, not into the
+ * file that defines the name. When that file's declarations change, an update
+ * reads it again all the same, as if it had imported the file directly: a class
+ * that it uses as a type gets another base (`run1`, and through a second index
+ * `run2`), a value turns into a function (`run3`, under two other names), one of two
+ * functions of the same name goes, so that the other one is meant (`run4`, and
+ * `run5` with a file without an import or export line, and `run7` through a name
+ * that the first index gets back from the second). Another body alone reads
+ * the edited file only, and app6.ts, which imports another name from the same
+ * index, is left alone. */
+TEST(ei_ts_importers_through_an_index_follow_an_update) {
+#define EI_BASE "import { Base, Other } from './base';\n"
+    static const EILangFile f[] = {
+        {"src/base.ts", "export class Base { go(): number { return 1; } }\n"
+                        "export class Other { go(): number { return 2; } }\n"},
+        {"src/a.ts", EI_BASE "export class E extends Base { own(): number { return 3; } }\n"},
+        {"src/v.ts", "export const mine = 1;\n"},
+        {"src/one.ts", "export function dup(): number { return 1; }\n"
+                       "export function bare(): number { return 1; }\n"},
+        {"src/two.ts", "export function dup(): number { return 2; }\n"
+                       "export function rest(): number { return 2; }\n"},
+        {"src/plain.js", "function bare() { return 6; }\nfunction last() { return 6; }\n"},
+        {"src/lib/index.ts", "export * from '../a';\n"
+                             "export * from '../one';\n"
+                             "export * from '../two';\n"
+                             "export * from '../plain.js';\n"
+                             "export { mine as safe } from '../v';\n"
+                             "export { ring } from '../top';\n"},
+        {"src/top/index.ts", "import { E, safe } from '../lib';\n"
+                             "export { E, safe as sure };\n"
+                             "export { dup, dup as ring } from '../lib';\n"},
+        {"src/app1.ts", "import { E } from './lib';\n"
+                        "export function run1(e: E): number { return e.go(); }\n"},
+        {"src/app2.ts", "import { E } from './top';\n"
+                        "export function run2(e: E): number { return e.go(); }\n"},
+        {"src/app3.ts", "import { sure as s } from './top';\n"
+                        "export function run3(): number { return s(); }\n"},
+        {"src/app4.ts", "import { dup } from './top';\n"
+                        "export function run4(): number { return dup(); }\n"},
+        {"src/app5.ts", "import { bare } from './lib';\n"
+                        "export function run5(): number { return bare(); }\n"},
+        {"src/app6.ts", "import { rest } from './lib';\n"
+                        "export function run6(): number { return rest(); }\n"},
+        {"src/app7.ts", "import { ring } from './lib';\n"
+                        "export function run7(): number { return ring(); }\n"},
+    };
+    enum { EI_RUNS = 7 };
+    static const struct {
+        EILangFile file;
+        int read; /* files read again */
+        const char *def[EI_RUNS];
+    } edits[] = {
+        {{"src/one.ts", "export function dup(): number { return 7; }\n"
+                        "export function bare(): number { return 1; }\n"},
+         1,
+         {"src.base.Base.go", "src.base.Base.go", NULL, NULL, NULL, "src.two.rest", NULL}},
+        /* also in a class with a base from another file */
+        {{"src/a.ts", EI_BASE "export class E extends Base { own(): number { return 4; } }\n"},
+         1,
+         {"src.base.Base.go", "src.base.Base.go", NULL, NULL, NULL, "src.two.rest", NULL}},
+        /* a.ts, both indexes, app1.ts, app2.ts */
+        {{"src/a.ts", EI_BASE "export class E extends Other { own(): number { return 4; } }\n"},
+         5,
+         {"src.base.Other.go", "src.base.Other.go", NULL, NULL, NULL, "src.two.rest", NULL}},
+        /* v.ts, both indexes, app3.ts */
+        {{"src/v.ts", "export function mine(): number { return 1; }\n"},
+         4,
+         {"src.base.Other.go", "src.base.Other.go", "src.v.mine", NULL, NULL, "src.two.rest",
+          NULL}},
+        /* two.ts, the index, app4.ts, app7.ts, and app6.ts for `rest` */
+        {{"src/two.ts", "export function rest(): number { return 2; }\n"},
+         5,
+         {"src.base.Other.go", "src.base.Other.go", "src.v.mine", "src.one.dup", NULL,
+          "src.two.rest", "src.one.dup"}},
+        /* plain.js, the index, app5.ts */
+        {{"src/plain.js", "function last() { return 6; }\n"},
+         3,
+         {"src.base.Other.go", "src.base.Other.go", "src.v.mine", "src.one.dup", "src.one.bare",
+          "src.two.rest", "src.one.dup"}},
+    };
+#undef EI_BASE
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    for (int i = 0; i < (int)(sizeof(edits) / sizeof(edits[0])); i++) {
+        store = ei_rewrite_and_reindex(&lp, store, &edits[i].file);
+        ASSERT_NOT_NULL(store);
+        cbm_incremental_closure_plan_t plan = cbm_pipeline_incremental_test_last_closure_plan();
+        printf("  [ts/index-importers] edit %d of %s: route %d, %d files read\n", i,
+               edits[i].file.name, (int)cbm_pipeline_incremental_test_last_route(), plan.files);
+        for (int c = 0; c < EI_RUNS; c++) {
+            char caller[8];
+            char strategy[64];
+            int right = 0;
+            int decoy = 0;
+            snprintf(caller, sizeof(caller), "run%d", c + 1);
+            const char *def = edits[i].def[c];
+            ei_barrel_call_t call = {caller, def ? def : "none", "none"};
+            ASSERT_TRUE(ei_barrel_call_read(store, lp.project, &call, &right, &decoy, strategy,
+                                            sizeof(strategy)));
+            if (def && (right != 1 || strcmp(strategy, "suffix_match") == 0)) {
+                printf("  %s: %d calls to %s, strategy %s\n", caller, right, def, strategy);
+                right = 0;
+            }
+            ASSERT_EQ(right, def ? 1 : 0);
+        }
+        ASSERT_EQ((int)cbm_pipeline_incremental_test_last_route(),
+                  (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        ASSERT_EQ(plan.files, edits[i].read);
+    }
+    ei_cleanup(&lp, store);
+    PASS();
+}
+
+/* A row in which `key` has another value: of the row itself, or of its first
+ * definition. A key that it does not have is added; without a key, the first
+ * definition is there twice. */
+static char *ei_row_with(const char *row, bool of_def, const char *key) {
+    yyjson_doc *read = yyjson_read(row, strlen(row), 0);
+    yyjson_mut_doc *doc = read ? yyjson_doc_mut_copy(read, NULL) : NULL;
+    yyjson_mut_val *root = yyjson_mut_doc_get_root(doc);
+    yyjson_mut_val *defs = yyjson_mut_obj_get(root, "lsp");
+    yyjson_mut_val *def = yyjson_mut_arr_get_first(defs);
+    bool done = key ? yyjson_mut_obj_put(of_def ? def : root, yyjson_mut_strcpy(doc, key),
+                                         yyjson_mut_str(doc, "changed"))
+                    : yyjson_mut_arr_append(defs, yyjson_mut_val_mut_copy(doc, def));
+    char *out = done ? yyjson_mut_write(doc, 0, NULL) : NULL;
+    yyjson_mut_doc_free(doc);
+    yyjson_doc_free(read);
+    return out;
+}
+
+/* What an update hides of a changed file is a list of two values: the bases and
+ * the field types of a definition, for which the row has a number. Any other
+ * value counts, whatever the writer writes: this row has one of each kind that a
+ * JS/TS row can have, and a key that no row has yet. The base address of an
+ * axios client was missing from the list of keys that this replaced. */
+TEST(ei_ts_every_value_of_a_row_counts) {
+    static const char src[] = "import axios from 'axios';\n"
+                              "import { Base } from './base';\n"
+                              "export const api = axios.create({ baseURL: '/v1' });\n"
+                              "export class E extends Base { part: Base; go(x: Base) {} }\n";
+    CBMFileResult *result = cbm_extract_file(src, (int)sizeof(src) - 1, CBM_LANG_TYPESCRIPT, "p",
+                                             "src/a.ts", 0, NULL, NULL);
+    ASSERT_NOT_NULL(result);
+    static const char *types[] = {"Base"};
+    static const char *decorators[] = {"@deco", NULL};
+    CBMLSPDef defs[] = {{.qualified_name = "p.src.a.E",
+                         .short_name = "E",
+                         .label = "Class",
+                         .receiver_type = "p.src.a",
+                         .def_module_qn = "p.src.a",
+                         .return_types = "Base",
+                         .embedded_types = "Base",
+                         .field_defs = "part:p.src.base.Base",
+                         .method_names_str = "go",
+                         .signature_param_types = types,
+                         .signature_param_count = 1,
+                         .signature_param_marks = "p",
+                         .lang = CBM_LANG_TYPESCRIPT,
+                         .namespace_name = "n",
+                         .trait_qn = "t",
+                         .decorators = decorators,
+                         .alias_target = "a",
+                         .is_override = true,
+                         .mixin_refs = "i:M",
+                         .type_scope = "Base=p.src.base.Base",
+                         .supertype_kinds = "e",
+                         .member_rules = "r",
+                         .members_unread = true,
+                         .type_params = "T"}};
+    CBMFileResult *cache[] = {result};
+    const cbm_file_info_t files[] = {{.rel_path = "src/a.ts", .language = CBM_LANG_TYPESCRIPT}};
+    const int starts[] = {0, 1};
+    cbm_lsp_surface_row_t *rows = NULL;
+    int count = 0;
+    int rc = cbm_lsp_surface_build_rows(NULL, "p", cache, files, 1, defs, starts, &rows, &count);
+    const char *row = rc == 0 && count == 1 ? rows[0].defs_json : NULL;
+    yyjson_doc *doc = row ? yyjson_read(row, strlen(row), 0) : NULL;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *of[] = {root, yyjson_arr_get_first(yyjson_obj_get(root, "lsp"))};
+    bool whole = yyjson_obj_get(root, "http") && yyjson_obj_get(root, "dl") &&
+                 yyjson_obj_get(root, "see") && yyjson_obj_size(of[1]) > 25 &&
+                 cbm_lsp_surface_same_declarations(row, row);
+    char *twice = row ? ei_row_with(row, true, NULL) : NULL;
+    bool number = twice && !cbm_lsp_surface_same_declarations(row, twice) &&
+                  !cbm_lsp_surface_same_declarations(twice, row);
+    free(twice);
+    int wrong = 0;
+    for (int part = 0; part < 2; part++) {
+        yyjson_obj_iter it = yyjson_obj_iter_with(of[part]);
+        yyjson_val *key = NULL;
+        do {
+            key = yyjson_obj_iter_next(&it);
+            const char *name = key ? yyjson_get_str(key) : "one that no row has yet";
+            bool hidden = part == 1 && (strcmp(name, "emb") == 0 || strcmp(name, "fd") == 0);
+            char *changed = row ? ei_row_with(row, part == 1, name) : NULL;
+            if (!changed || cbm_lsp_surface_same_declarations(row, changed) != hidden ||
+                cbm_lsp_surface_same_declarations(changed, row) != hidden) {
+                printf("  [ts/row] %s of the %s: %s\n", name, part ? "definition" : "row",
+                       hidden ? "counts" : "is hidden");
+                wrong++;
+            }
+            free(changed);
+        } while (key);
+    }
+    yyjson_doc_free(doc);
+    cbm_store_free_lsp_surfaces(rows, count);
+    cbm_free_result(result);
+    ASSERT_TRUE(whole);
+    ASSERT_TRUE(number);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* A full index finds the class behind a field's type in more ways than the imports
+ * of the file show. Each time the type goes from User to Order, or comes to be
+ * Order: a call through the field in another file has to follow, imported directly
+ * or through an index, as in a full index of the same text. */
+TEST(ei_ts_field_types_follow_an_update_however_they_are_found) {
+#define EI_TWO \
+    "export class User { hit() { return 1; } }\nexport class Order { hit() { return 2; } }\n"
+    static const struct {
+        const char *what;
+        const char *more; /* src/more.ts */
+        const char *head; /* of src/d.ts */
+        const char *before;
+        const char *after;
+    } shapes[] = {
+        {"import = require", "", "import user = require('./user');\n", "user.User", "user.Order"},
+        {"import type = require", "", "import type user = require('./user');\n", "user.User",
+         "user.Order"},
+        {"export as namespace", EI_TWO "export as namespace more;\n", "", "more.User",
+         "more.Order"},
+        {"declare global",
+         "import * as m from './user';\n"
+         "declare global { namespace App {\n"
+         "  class User extends m.User {}\n  class Order extends m.Order {}\n} }\n",
+         "", "App.User", "App.Order"},
+        {"namespace of a script file", "namespace Api {\n" EI_TWO "}\n", "", "Api.User",
+         "Api.Order"},
+        {"no type before", "namespace Api {\n" EI_TWO "}\n", "", "string", "Api.Order"},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
+        for (int index = 0; index < 2; index++) {
+            char text[2][256];
+            for (int k = 0; k < 2; k++) {
+                snprintf(text[k], sizeof(text[k]), "%sexport class H { svc: %s = null as any; }\n",
+                         shapes[i].head, k ? shapes[i].after : shapes[i].before);
+            }
+            EILangFile f[] = {
+                {"src/user.ts", EI_TWO},
+                {"src/other.ts", EI_TWO},
+                {"src/more.ts", shapes[i].more},
+                {"src/d.ts", text[0]},
+                {"src/lib.ts", "export * from './d';\n"},
+                {"src/app.ts", index ? "import { H } from './lib';\n"
+                                       "export function run(h: H) { return h.svc.hit(); }\n"
+                                     : "import { H } from './d';\n"
+                                       "export function run(h: H) { return h.svc.hit(); }\n"},
+            };
+            const int count = (int)(sizeof(f) / sizeof(f[0]));
+            static const ei_barrel_call_t call = {"run", "Order.hit", "User.hit"};
+            int right[2] = {0};
+            int stale[2] = {0};
+            char strategy[64];
+            for (int full = 0; full < 2; full++) {
+                f[3].content = text[full];
+                EILangProj lp;
+                cbm_store_t *store = ei_index_files(&lp, f, count);
+                if (!full) {
+                    const EILangFile edit = {"src/d.ts", text[1]};
+                    store = ei_rewrite_and_reindex(&lp, store, &edit);
+                }
+                bool read = store && ei_barrel_call_read(store, lp.project, &call, &right[full],
+                                                         &stale[full], strategy, sizeof(strategy));
+                ei_cleanup(&lp, store);
+                ASSERT_TRUE(read);
+            }
+            if (right[0] != 1 || stale[0] != 0 || right[1] != 1 || stale[1] != 0) {
+                printf("  [ts/field-type] %s, %s: update %d right %d stale, full %d and %d\n",
+                       shapes[i].what, index ? "index" : "direct", right[0], stale[0], right[1],
+                       stale[1]);
+                wrong++;
+            }
+        }
+    }
+#undef EI_TWO
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* The update compares the row of the edited file with the stored one, to tell an
+ * edit that importers see from one of a body or a comment. An edit of each kind:
+ * every one that can change what a call in another file reaches has to count.
+ * Class E has a base and types from another file, which the update does not know
+ * when it looks at a.ts. */
+TEST(ei_ts_every_change_that_importers_see_counts) {
+#define EI_CLASS(deco, exp, base, impl, field, made, getter, param, ret, dep, body)              \
+    "import { Base, Other, Shape, Form } from './base';\n" deco "\n" exp "class E extends " base \
+    " implements " impl " {\n  part: " field ";\n  static made: " made ";\n  " getter            \
+    " { return null!; }\n  constructor(private readonly dep: " dep                               \
+    ") { super(); }\n  go(x: " param "): " ret " { " body " }\n}\n"
+#define EI_PLAIN(text) "import { Base, Other, Shape, Form } from './base';\n" text "\n"
+    static const char whole[] = EI_CLASS("@deco()", "export ", "Base", "Shape", "Base", "Base",
+                                         "get size(): Base", "Base", "Base", "Base", "return x;");
+    static const struct {
+        const char *what;
+        const char *before;
+        const char *after;
+        bool seen;
+    } edits[] = {
+        {"base class", whole,
+         EI_CLASS("@deco()", "export ", "Other", "Shape", "Base", "Base", "get size(): Base",
+                  "Base", "Base", "Base", "return x;"),
+         true},
+        {"interface", whole,
+         EI_CLASS("@deco()", "export ", "Base", "Form", "Base", "Base", "get size(): Base", "Base",
+                  "Base", "Base", "return x;"),
+         true},
+        {"field type", whole,
+         EI_CLASS("@deco()", "export ", "Base", "Shape", "Other", "Base", "get size(): Base",
+                  "Base", "Base", "Base", "return x;"),
+         true},
+        {"static field type", whole,
+         EI_CLASS("@deco()", "export ", "Base", "Shape", "Base", "Other", "get size(): Base",
+                  "Base", "Base", "Base", "return x;"),
+         true},
+        {"getter's type", whole,
+         EI_CLASS("@deco()", "export ", "Base", "Shape", "Base", "Base", "get size(): Other",
+                  "Base", "Base", "Base", "return x;"),
+         true},
+        {"getter to method", whole,
+         EI_CLASS("@deco()", "export ", "Base", "Shape", "Base", "Base", "size(): Base", "Base",
+                  "Base", "Base", "return x;"),
+         true},
+        {"parameter type", whole,
+         EI_CLASS("@deco()", "export ", "Base", "Shape", "Base", "Base", "get size(): Base",
+                  "Other", "Base", "Base", "return x;"),
+         true},
+        {"return type", whole,
+         EI_CLASS("@deco()", "export ", "Base", "Shape", "Base", "Base", "get size(): Base", "Base",
+                  "Other", "Base", "return x;"),
+         true},
+        {"field in the constructor", whole,
+         EI_CLASS("@deco()", "export ", "Base", "Shape", "Base", "Base", "get size(): Base", "Base",
+                  "Base", "Other", "return x;"),
+         true},
+        {"decorator", whole,
+         EI_CLASS("@other()", "export ", "Base", "Shape", "Base", "Base", "get size(): Base",
+                  "Base", "Base", "Base", "return x;"),
+         true},
+        {"not exported", whole,
+         EI_CLASS("@deco()", "", "Base", "Shape", "Base", "Base", "get size(): Base", "Base",
+                  "Base", "Base", "return x;"),
+         true},
+        {"interface field", EI_PLAIN("export interface E { part: Base }"),
+         EI_PLAIN("export interface E { part: Other }"), true},
+        {"interface base", EI_PLAIN("export interface E extends Shape { a: number }"),
+         EI_PLAIN("export interface E extends Form { a: number }"), true},
+        {"function's type", EI_PLAIN("export function E(x: Base): Base { return x; }"),
+         EI_PLAIN("export function E(x: Base): Other { return x; }"), true},
+        {"value to function", EI_PLAIN("export const E = 1;"),
+         EI_PLAIN("export function E() { return 1; }"), true},
+        {"interface to class", EI_PLAIN("export interface E { a: number }"),
+         EI_PLAIN("export class E { a: number }"), true},
+        {"field of any gets a class", EI_PLAIN("export interface E { part: any }"),
+         EI_PLAIN("export interface E { part: Base }"), true},
+        {"field type of the file's own",
+         EI_PLAIN("class P {}\nclass Q {}\nexport interface E { part: P; base: Base }"),
+         EI_PLAIN("class P {}\nclass Q {}\nexport interface E { part: Q; base: Base }"), true},
+        {"field's name", EI_PLAIN("export interface E { part: Base }"),
+         EI_PLAIN("export interface E { whole: Base }"), true},
+        {"field in another class",
+         EI_PLAIN("export class E { part: Base = null!; }\nexport class F {}"),
+         EI_PLAIN("export class E {}\nexport class F { part: Base = null!; }"), true},
+        {"field type that nothing here declares",
+         EI_PLAIN("export interface E { part: models.Base }"),
+         EI_PLAIN("export interface E { part: models.Other }"), true},
+        {"field type of a namespace",
+         EI_PLAIN("import * as ns from './base';\nexport interface E { part: ns.Base }"),
+         EI_PLAIN("import * as ns from './base';\nexport interface E { part: ns.Other }"), true},
+        {"base address of requests",
+         EI_PLAIN("import axios from 'axios';\n"
+                  "export const E = axios.create({ baseURL: '/v1' });"),
+         EI_PLAIN("import axios from 'axios';\n"
+                  "export const E = axios.create({ baseURL: '/v2' });"),
+         true},
+        {"one of two overloads",
+         EI_PLAIN("export function E(x: Base): Base;\nexport function E(x: Other): Other;\n"
+                  "export function E(x: any) { return x; }"),
+         EI_PLAIN("export function E(x: Base): Base;\nexport function E(x: any) { return x; }"),
+         true},
+        {"method's body", whole,
+         EI_CLASS("@deco()", "export ", "Base", "Shape", "Base", "Base", "get size(): Base", "Base",
+                  "Base", "Base", "return this.dep;"),
+         false},
+        {"comment", whole,
+         EI_CLASS("@deco()", "/* c */ export ", "Base", "Shape", "Base", "Base", "get size(): Base",
+                  "Base", "Base", "Base", "return x;"),
+         false},
+        {"function's body", EI_PLAIN("export function E(x: Base): Base { return x; }"),
+         EI_PLAIN("export function E(x: Base): Base { return x.base(); }"), false},
+        {"value", EI_PLAIN("export const E = 1;"), EI_PLAIN("export const E = 2;"), false},
+        {"parameter's name",
+         EI_PLAIN("export class E extends Base { go(a: number) { return 1; } }"),
+         EI_PLAIN("export class E extends Base { go(b: number) { return 1; } }"), false},
+        {"default value", EI_PLAIN("export function E(a: number) { return 1; }"),
+         EI_PLAIN("export function E(a: number = 1) { return 1; }"), false},
+        {"fields of built-in types", EI_PLAIN("export interface E { part: Base; a: string }"),
+         EI_PLAIN("export interface E { part: Base; a?: any; b: number; c: null }"), false},
+    };
+#undef EI_CLASS
+#undef EI_PLAIN
+    static const EILangFile f[] = {
+        {"src/base.ts", "export class Base { base(): Base { return this; } }\n"
+                        "export class Other { other(): number { return 2; } }\n"
+                        "export interface Shape { a: number }\n"
+                        "export interface Form { b: number }\n"},
+        {"src/a.ts", whole},
+        {"src/lib.ts", "export * from './a';\n"},
+        {"src/app.ts", "import { E } from './lib';\n"
+                       "export function run(e: E) { return e; }\n"},
+    };
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    const char *now = whole;
+    int wrong = 0;
+    for (int i = 0; i < (int)(sizeof(edits) / sizeof(edits[0])); i++) {
+        if (strcmp(now, edits[i].before) != 0) {
+            const EILangFile before = {"src/a.ts", edits[i].before};
+            store = ei_rewrite_and_reindex(&lp, store, &before);
+        }
+        const EILangFile after = {"src/a.ts", edits[i].after};
+        store = ei_rewrite_and_reindex(&lp, store, &after);
+        ASSERT_NOT_NULL(store);
+        now = edits[i].after;
+        cbm_incremental_closure_plan_t plan = cbm_pipeline_incremental_test_last_closure_plan();
+        bool seen = plan.decline != NULL || plan.surface_changed == 1;
+        if (seen != edits[i].seen || (!seen && plan.files != 1)) {
+            printf("  [ts/seen] %s: %s, surface changed %d, %d files read\n", edits[i].what,
+                   plan.decline ? plan.decline : "repaired", plan.surface_changed, plan.files);
+            wrong++;
+        }
+    }
+    ei_cleanup(&lp, store);
+    ASSERT_EQ(wrong, 0);
     PASS();
 }
 
@@ -4069,6 +5487,8 @@ SUITE(edge_imports) {
     RUN_TEST(ei_typescript_named_relative_import);
     RUN_TEST(ei_typescript_dotted_relative_import_targets_source_module_issue1682);
     RUN_TEST(ei_typescript_dotted_alias_import_targets_source_module);
+    RUN_TEST(ei_typescript_alias_import_spelling_index_targets_index_module);
+    RUN_TEST(ei_typescript_namespace_reexport_keeps_imports_edge);
     RUN_TEST(ei_typescript_alias_import_non_js_file_targets_its_module);
     RUN_TEST(ei_typescript_alias_import_spelled_ext_on_dotted_name);
 #ifndef _WIN32
@@ -4098,6 +5518,8 @@ SUITE(edge_imports) {
     RUN_TEST(ei_py_package_call_at_repository_root);
     RUN_TEST(ei_py_package_call_declared_package);
     RUN_TEST(ei_py_package_call_which_package);
+    RUN_TEST(ei_py_package_call_after_an_effect);
+    RUN_TEST(ei_py_package_call_unsettled_by_an_edit);
     RUN_TEST(ei_py_top_package_lookup);
     RUN_TEST(ei_py_package_call_after_an_update);
     RUN_TEST(ei_py_http_library_calls_its_own_client);
@@ -4110,12 +5532,29 @@ SUITE(edge_imports) {
     RUN_TEST(ei_java_import_ignores_scala_package_prefix);
     RUN_TEST(ei_scala_imports_java_class_from_mixed_package);
     RUN_TEST(ei_java_import_of_mixed_package_binds_java_file);
+    RUN_TEST(ei_declared_import_targets_the_declaring_file);
+    RUN_TEST(ei_declared_import_targets_the_declaring_file_parallel);
+    RUN_TEST(ei_java_import_decides_among_same_named_calls);
+    RUN_TEST(ei_java_import_decides_among_same_named_calls_parallel);
+    RUN_TEST(ei_own_members_go_before_imported_ones);
+    RUN_TEST(ei_own_members_go_before_imported_ones_parallel);
+    RUN_TEST(ei_import_reaches_whole_names);
+    RUN_TEST(ei_import_reaches_whole_names_parallel);
+    RUN_TEST(ei_kotlin_calls_follow_the_import);
     RUN_TEST(ei_scala_split_package_same_name_top_level_is_ambiguous);
     RUN_TEST(ei_scala_import_ignores_nested_same_name);
     RUN_TEST(ei_scala_unresolvable_member_import_yields_no_owner_edge);
     RUN_TEST(ei_scala_chained_package_clauses_resolve);
     RUN_TEST(ei_scala_import_ignores_java_nested_type_of_same_name);
     RUN_TEST(ei_scala_incremental_reindex_keeps_imports_into_unchanged_packages);
+    RUN_TEST(ei_ts_barrel_incremental_reindex_keeps_targets);
+    RUN_TEST(ei_ts_explicit_export_update_keeps_targets);
+    RUN_TEST(ei_ts_export_under_another_name_full_equals_update);
+    RUN_TEST(ei_ts_importers_through_an_index_follow_an_update);
+    RUN_TEST(ei_ts_every_value_of_a_row_counts);
+    RUN_TEST(ei_ts_field_types_follow_an_update_however_they_are_found);
+    RUN_TEST(ei_ts_every_change_that_importers_see_counts);
+    RUN_TEST(ei_typescript_long_reexport_names_keep_whole_properties);
 
     /* ── RED REPRODUCTIONS — Rust (expected to FAIL until pipeline fixed) ── */
     RUN_TEST(ei_rust_mod_plus_use);
