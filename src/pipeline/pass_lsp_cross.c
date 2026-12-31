@@ -3197,7 +3197,7 @@ typedef struct {
  * questions; nothing is kept per name and file. */
 typedef struct {
     const cbm_gbuf_t *gbuf;
-    const cbm_pipeline_ctx_t *ctx;
+    cbm_pipeline_ctx_t *ctx;
     const char *project;
     CBMHashTable *scopes;        /* this run's (CBMTsBarrels) */
     CBMHashTable *stored_scopes; /* an update's, of the files it does not re-parse */
@@ -3453,46 +3453,21 @@ static const pxc_ts_rec_t *pxc_rx_record(const pxc_rx_reading_t *r, char kind, c
     return rec && rec->kind == kind && strcmp(rec->field[0], text) == 0 ? rec : NULL;
 }
 
-/* The `type` edges out of node id, in c->arena: the graph's, then on a
- * closure repair the stored ones its graph lacks (ctx->ts_barrel_store). The
- * union is exact: a repair's graph holds the edges of the files it re-parses,
- * which the store no longer has, and the store those of every other file. 0
- * when there are none, or on a failure (c->failed is set). */
-static int pxc_rx_edges(pxc_rx_ctx_t *c, int64_t id, const char *type, const CBMStoredEdge **out) {
-    *out = NULL;
-    const cbm_gbuf_edge_t **edges = NULL;
-    int count = 0;
-    if (cbm_gbuf_find_edges_by_source_type(c->gbuf, id, type, &edges, &count) != 0) {
-        count = 0;
-    }
-    const CBMTsBarrelStore *store = c->ctx->ts_barrel_store;
-    const CBMStoredEdge *stored = NULL;
-    int stored_count = 0;
-    if (store && store->edges) {
-        stored_count = store->edges(store->ud, id, type, &c->arena, &stored);
-        if (stored_count < 0) {
-            c->failed = true;
-            return 0;
-        }
-    }
-    if (count + stored_count == 0) {
-        return 0;
-    }
-    CBMStoredEdge *all = (CBMStoredEdge *)cbm_arena_alloc(
-        &c->arena, (size_t)(count + stored_count) * sizeof(CBMStoredEdge));
-    if (!all) {
+/* The IMPORTS edges out of a file. An update's graph lacks those of the files that
+ * it does not re-parse, so they are loaded first, as stand-ins that the search
+ * takes out again. 0 on a failure too (c->failed is set). */
+static int pxc_rx_edges(pxc_rx_ctx_t *c, int64_t file_id, const cbm_gbuf_edge_t ***out) {
+    static const char *const types[] = {"IMPORTS", NULL};
+    cbm_pipeline_ctx_t *ctx = c->ctx;
+    if (ctx->load_standin_edges &&
+        ctx->load_standin_edges(ctx->standin_ud, ctx->gbuf, types, &file_id, SKIP_ONE) < 0) {
+        ctx->standin_failed = true;
         c->failed = true;
         return 0;
     }
-    for (int i = 0; i < count; i++) {
-        all[i] = (CBMStoredEdge){.target_id = edges[i]->target_id,
-                                 .properties_json = edges[i]->properties_json};
-    }
-    for (int i = 0; i < stored_count; i++) {
-        all[count + i] = stored[i];
-    }
-    *out = all;
-    return count + stored_count;
+    int count = 0;
+    return cbm_gbuf_find_edges_by_source_type(c->gbuf, file_id, types[0], out, &count) == 0 ? count
+                                                                                            : 0;
 }
 
 static int pxc_rx_cmp_bind(const void *a, const void *b) {
@@ -3534,9 +3509,8 @@ static const cbm_gbuf_node_t *pxc_rx_bound(const pxc_rx_reading_t *r, const char
  * to. An import that binds no name (`import './x'`) carries the path's last
  * segment for one: it is left out. Returns whether the file re-exports anything. */
 static bool pxc_rx_read_edges(pxc_rx_ctx_t *c, pxc_rx_reading_t *r) {
-    const CBMStoredEdge *edges = NULL;
-    const cbm_gbuf_node_t *node = c->files.items[r->file].node;
-    int count = pxc_rx_edges(c, node->id, "IMPORTS", &edges);
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = pxc_rx_edges(c, c->files.items[r->file].node->id, &edges);
     if (count == 0) {
         return false;
     }
@@ -3548,8 +3522,8 @@ static bool pxc_rx_read_edges(pxc_rx_ctx_t *c, pxc_rx_reading_t *r) {
     bool passes = false;
     for (int i = 0; i < count; i++) {
         pxc_barrel_step();
-        const char *props = edges[i].properties_json;
-        const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(c->gbuf, edges[i].target_id);
+        const char *props = edges[i]->properties_json;
+        const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(c->gbuf, edges[i]->target_id);
         if (!target || !props || strstr(props, CBM_IMPORT_PROP_STAND_IN)) {
             continue;
         }
@@ -4033,7 +4007,7 @@ static void pxc_rx_resolve(pxc_rx_ctx_t *c, CBMTsBarrels *b) {
     }
 }
 
-void cbm_pxc_ts_barrels_resolve(CBMTsBarrels *b, const cbm_pipeline_ctx_t *ctx) {
+void cbm_pxc_ts_barrels_resolve(CBMTsBarrels *b, cbm_pipeline_ctx_t *ctx) {
     if (!b || !b->scopes || !ctx || !ctx->gbuf) {
         return;
     }
@@ -4058,7 +4032,8 @@ void cbm_pxc_ts_barrels_resolve(CBMTsBarrels *b, const cbm_pipeline_ctx_t *ctx) 
     cbm_da_free(&c.work);
     cbm_da_free(&c.due);
     cbm_arena_destroy(&c.arena);
-    pxc_ts_barrels_drop_scopes(b); /* only the search reads them */
+    pxc_ts_barrels_drop_scopes(b);          /* only the search reads them */
+    cbm_gbuf_drop_standin_edges(ctx->gbuf); /* and these */
 }
 
 /* The published registry: set by the IMPORTS passes before resolve starts,

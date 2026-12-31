@@ -914,8 +914,8 @@ TEST(update_repair_standin_edges_are_not_written) {
     int64_t fresh =
         cbm_gbuf_upsert_node(gb, "Class", "Derived", "urstandin.dep.Derived", "dep.cc", 1, 3, "{}");
     ASSERT_TRUE(fresh > max_db_id);
-    ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, base_id, other_id, "INHERITS") > 0);
-    ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, fresh, base_id, "DEFINES_METHOD") > 0);
+    ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, base_id, other_id, "INHERITS", "{}") > 0);
+    ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, fresh, base_id, "DEFINES_METHOD", "{}") > 0);
     ASSERT_EQ(cbm_gbuf_standin_edge_count(gb), 2);
     ASSERT_TRUE(cbm_gbuf_insert_edge(gb, fresh, base_id, "INHERITS", "{}") > 0);
     ASSERT_EQ(cbm_delta_patch(store, proj, gb, max_db_id, NULL, 0), 0);
@@ -951,14 +951,14 @@ TEST(update_repair_real_edge_unmarks_standin) {
     const cbm_gbuf_edge_t **edges = NULL;
     int n = 0;
     /* stand-in first, then the real edge */
-    ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, a, b, "INHERITS") > 0);
+    ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, a, b, "INHERITS", "{}") > 0);
     ASSERT_TRUE(cbm_gbuf_insert_edge(gb, a, b, "INHERITS", "{}") > 0);
     cbm_gbuf_find_edges_by_source_type(gb, a, "INHERITS", &edges, &n);
     ASSERT_EQ(n, 1);
     ASSERT_FALSE(cbm_gbuf_edge_is_standin(gb, edges[0]));
     /* the real edge first, then a stand-in */
     ASSERT_TRUE(cbm_gbuf_insert_edge(gb, c, b, "INHERITS", "{}") > 0);
-    ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, c, b, "INHERITS") > 0);
+    ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, c, b, "INHERITS", "{}") > 0);
     cbm_gbuf_find_edges_by_source_type(gb, c, "INHERITS", &edges, &n);
     ASSERT_EQ(n, 1);
     ASSERT_FALSE(cbm_gbuf_edge_is_standin(gb, edges[0]));
@@ -967,9 +967,41 @@ TEST(update_repair_real_edge_unmarks_standin) {
     PASS();
 }
 
+/* The search behind the imports takes its stand-ins out when it is done: every one of
+ * them and nothing else, and the same edge can stand in again, with its properties. */
+TEST(update_repair_dropped_standins_leave_real_edges) {
+    static const char named[] = "{\"local_name\":\"x\"}";
+    cbm_gbuf_t *gb = cbm_gbuf_new("p", "/repo");
+    ASSERT_NOT_NULL(gb);
+    int64_t a = cbm_gbuf_upsert_node(gb, "File", "a", "p.a", "a.ts", 1, 1, "{}");
+    int64_t b = cbm_gbuf_upsert_node(gb, "File", "b", "p.b", "b.ts", 1, 1, "{}");
+    int64_t c = cbm_gbuf_upsert_node(gb, "File", "c", "p.c", "c.ts", 1, 1, "{}");
+    int64_t real = cbm_gbuf_insert_edge(gb, a, b, "IMPORTS", named);
+    ASSERT_TRUE(real > 0);
+    for (int round = 0; round < 2; round++) {
+        ASSERT_EQ(cbm_gbuf_insert_standin_edge(gb, a, b, "IMPORTS", named), real);
+        ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, a, c, "IMPORTS", named) > 0);
+        ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, c, b, "IMPORTS", named) > 0);
+        const cbm_gbuf_edge_t **edges = NULL;
+        int count = 0;
+        ASSERT_EQ(cbm_gbuf_find_edges_by_source_type(gb, c, "IMPORTS", &edges, &count), 0);
+        ASSERT_EQ(count, 1);
+        ASSERT_STR_EQ(edges[0]->properties_json, named);
+        cbm_gbuf_drop_standin_edges(gb);
+        ASSERT_EQ(cbm_gbuf_standin_edge_count(gb), 0);
+        ASSERT_EQ(cbm_gbuf_edge_count(gb), 1);
+        ASSERT_EQ(cbm_gbuf_find_edges_by_source_type(gb, a, "IMPORTS", &edges, &count), 0);
+        ASSERT_EQ(count, 1);
+        ASSERT_EQ(edges[0]->id, real);
+    }
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
 SUITE(update_repair) {
     RUN_TEST(update_repair_standin_edges_are_not_written);
     RUN_TEST(update_repair_real_edge_unmarks_standin);
+    RUN_TEST(update_repair_dropped_standins_leave_real_edges);
     RUN_TEST(update_repair_failed_standin_load_rebuilds);
     RUN_TEST(update_repair_failed_standin_load_rebuilds_parallel);
     RUN_TEST(update_repair_cpp);

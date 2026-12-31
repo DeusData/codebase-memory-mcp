@@ -2778,12 +2778,12 @@ void cbm_gbuf_note_handler(cbm_gbuf_t *gb, int64_t source_id, int64_t route_id,
 }
 
 int64_t cbm_gbuf_insert_standin_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
-                                     const char *type) {
+                                     const char *type, const char *properties_json) {
     if (!gb) {
         return 0;
     }
     int before = gb->edges.count;
-    int64_t id = gbuf_insert_edge(gb, source_id, target_id, type, "{}", true);
+    int64_t id = gbuf_insert_edge(gb, source_id, target_id, type, properties_json, true);
     if (id <= 0 || gb->edges.count == before) {
         return id; /* failed, or the buffer held this edge already: not a stand-in */
     }
@@ -2940,6 +2940,18 @@ int cbm_gbuf_delete_edges_from_label(cbm_gbuf_t *gb, const char *type, const cha
     }
     gbuf_type_label_t tl = {type, label};
     return gbuf_delete_edges_if(gb, gbuf_edge_from_label, &tl);
+}
+
+static bool gbuf_edge_stands_in(const cbm_gbuf_t *gb, const cbm_gbuf_edge_t *e, const void *ud) {
+    (void)ud;
+    return cbm_gbuf_edge_is_standin(gb, e);
+}
+
+void cbm_gbuf_drop_standin_edges(cbm_gbuf_t *gb) {
+    if (cbm_gbuf_standin_edge_count(gb) > 0) {
+        (void)gbuf_delete_edges_if(gb, gbuf_edge_stands_in, NULL);
+        gb->standin_edge_ids.count = 0;
+    }
 }
 
 static int gbuf_ptr_cmp(const void *k, const void *v) {

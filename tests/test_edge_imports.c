@@ -3333,8 +3333,8 @@ TEST(ei_typescript_long_reexport_names_keep_whole_properties) {
  * repair resolves a re-parsed importer against proxies of the unchanged
  * files' nodes, which carry no edges, so its barrel walk found no re-export of
  * an unchanged barrel, and the import fell to the name fallback: onto a decoy
- * of the same public name here. It reads those edges from the store now
- * (cbm_delta_barrel_store_new): a named re-export; a named one into a star
+ * of the same public name here. It loads those edges as stand-ins now
+ * (cbm_delta_load_standin_edges): a named re-export; a named one into a star
  * barrel over a plain module, whose definitions are stored too; and a named
  * one into a file the same update re-parses, whose edge the purge removed and
  * the inbound snapshot keeps. Every call must reach the same definition with
