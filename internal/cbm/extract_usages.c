@@ -4064,6 +4064,24 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
         (!ts_node_is_null(state->callee_expr) && ts_node_eq(node, state->callee_expr)) ||
         (!ts_node_is_null(state->callee_leaf) && ts_node_eq(node, state->callee_leaf));
     if (exact_callee) {
+        if (state->invocation_kind == CBM_INVOCATION_ELEMENT &&
+            ts_node_eq(node, state->callee_leaf)) {
+            /* `Part` of `<Ns.Part />`: a use where the resolver knows its definition,
+             * and never one by its name. */
+            CBMUsage usage = {.ref_name = reference_name(ctx, node),
+                              .enclosing_func_qn = state->enclosing_func_qn,
+                              .lexical_scope_id = usage_lexical_scope_id_for_node(ctx, state, node),
+                              .site_start_byte = ts_node_start_byte(node),
+                              .site_end_byte = ts_node_end_byte(node),
+                              .kind = CBM_USAGE_VALUE,
+                              .may_be_call_reference = true,
+                              .semantic_reference_blocked = true,
+                              .semantic_reference_local_shadow = true};
+            if (usage.ref_name && usage.ref_name[0]) {
+                cbm_usages_push(&ctx->result->usages, ctx->arena, usage);
+            }
+            return;
+        }
         if (reference_node && state->invocation_kind == CBM_INVOCATION_CALLABLE_REFERENCE) {
             char *name = reference_name(ctx, node);
             if (name && name[0] && !cbm_is_keyword(name, ctx->language)) {

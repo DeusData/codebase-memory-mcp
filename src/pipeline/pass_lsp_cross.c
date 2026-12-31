@@ -4207,7 +4207,7 @@ static const cbm_gbuf_node_t *pxc_ts_barrel_namespace_def(const cbm_gbuf_t *gbuf
     if (!def || !def->qualified_name || !def->label) {
         return NULL;
     }
-    return (strcmp(def->label, "Function") == 0 || strcmp(def->label, "Class") == 0) ? def : NULL;
+    return def;
 }
 
 static void pxc_import_map_push_owned(const char **keys, const char **vals, int *count, char *key,
@@ -4224,7 +4224,7 @@ static void pxc_import_map_push_owned(const char **keys, const char **vals, int 
 
 /* JS/TS namespace imports through barrels: materialize dotted
  * `"<Ns>.<Member>" -> def->qualified_name` entries so the TS resolver
- * and def filter see renamed and star re-exported components/functions
+ * and def filter see renamed and star re-exported components, functions and objects
  * without disturbing the bare `<Ns> -> <module>` entry. */
 static void pxc_import_map_add_members(const cbm_gbuf_t *gbuf, const CBMFileResult *result,
                                        const CBMHashTable *namespaces, const char **keys,

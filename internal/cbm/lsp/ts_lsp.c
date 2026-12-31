@@ -3650,6 +3650,16 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
                 }
                 if (is_import || ts_is_namespace_import(ctx, on)) {
                     ts_emit_unresolved_call_at(ctx, tag_name, "jsx_component_not_in_registry", tag);
+                    /* An object, as wrappers give one (`Root = forwardRef(...)`), cannot be
+                     * called: the element uses it. The graph knows whether it is there. */
+                    const char *module = ts_import_module_for_local(ctx, on, NULL);
+                    const char *part = dotted_target ? dotted_target
+                                       : module && ts_is_namespace_import(ctx, on)
+                                           ? cbm_arena_sprintf(ctx->arena, "%s.%s", module, mname)
+                                           : NULL;
+                    if (ctx->cross_file_mode) /* the per-file run knows no module's QN */
+                        ts_emit_resolved_reference_reason(ctx, part, "lsp_ts_jsx_part", 0.95f,
+                                                          mname, prop);
                     return;
                 }
             }

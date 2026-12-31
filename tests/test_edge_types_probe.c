@@ -605,6 +605,59 @@ TEST(calls_jsx_namespace_member_parallel_issue3434) {
     PASS();
 }
 
+/* `<Dialog.Root />` with an object Root: the element uses the definition that the
+ * namespace names, directly, through an index and renamed by one, and never another
+ * Root. A name that is not there, a package and a parameter have no use. */
+static int et_tsx_part_run(int parallel) {
+    static const EtFile files[] = {
+        {"dialog.tsx", "import { forwardRef } from 'react';\n"
+                       "export const Root = forwardRef(() => <b />);\n"
+                       "export function Plain() { return <i />; }\n"},
+        {"tabs.tsx", "import { forwardRef } from 'react';\n"
+                     "export const Root = forwardRef(() => <b />);\n"
+                     "export const Only = forwardRef(() => <b />);\n"},
+        {"kit/index.ts", "export { Root as Frame, Only } from '../tabs';\n"},
+        {"Direct.tsx", "import * as Dialog from './dialog';\n"
+                       "export function Direct() { return <Dialog.Root><i /></Dialog.Root>; }\n"},
+        {"Calls.tsx", "import * as Dialog from './dialog';\n"
+                      "export function Calls() { return <Dialog.Plain />; }\n"},
+        {"Through.tsx", "import * as Kit from './kit';\n"
+                        "export function Through() { return <Kit.Only />; }\n"},
+        {"Renamed.tsx", "import * as Kit from './kit';\n"
+                        "export function Renamed() { return <Kit.Frame />; }\n"},
+        {"Gone.tsx", "import * as Dialog from './dialog';\n"
+                     "export function Gone() { return <Dialog.Only />; }\n"},
+        {"Package.tsx", "import * as Dialog from '@radix-ui/react-dialog';\n"
+                        "export function Package() { return <Dialog.Only />; }\n"},
+        {"Hidden.tsx", "import * as Kit from './kit';\n"
+                       "export function Hidden(Kit: any) { return <Kit.Only />; }\n"},
+    };
+    static const EtLink uses[] = {
+        {"Direct.tsx", "Direct", "dialog.tsx", "Root"},
+        {"Through.tsx", "Through", "tabs.tsx", "Only"},
+        {"Renamed.tsx", "Renamed", "tabs.tsx", "Root"},
+    };
+    static const EtLink calls[] = {{"Calls.tsx", "Calls", "dialog.tsx", "Plain"}};
+    const int n = (int)(sizeof(files) / sizeof(files[0]));
+    EtProj lp;
+    cbm_store_t *store =
+        parallel ? et_index_parallel(&lp, files, n) : et_index_files(&lp, files, n);
+    int ok = et_links_exact(store, lp.project, "USAGE", NULL, uses, 3);
+    ok = et_links_exact(store, lp.project, "CALLS", NULL, calls, 1) && ok;
+    et_cleanup(&lp, store);
+    return ok;
+}
+
+TEST(usage_jsx_part_of_a_namespace_sequential) {
+    ASSERT_TRUE(et_tsx_part_run(0));
+    PASS();
+}
+
+TEST(usage_jsx_part_of_a_namespace_parallel) {
+    ASSERT_TRUE(et_tsx_part_run(1));
+    PASS();
+}
+
 /* A bare element names what it uses. Where that is an object, as wrappers give one, no
  * call can be drawn, and the use stays. */
 TEST(usage_jsx_bare_element_without_a_call) {
@@ -3375,6 +3428,8 @@ SUITE(edge_types_probe) {
     RUN_TEST(calls_jsx_from_nested_index_tsx_parallel_issue3407);
     RUN_TEST(calls_jsx_namespace_member_sequential_issue3434);
     RUN_TEST(calls_jsx_namespace_member_parallel_issue3434);
+    RUN_TEST(usage_jsx_part_of_a_namespace_sequential);
+    RUN_TEST(usage_jsx_part_of_a_namespace_parallel);
     RUN_TEST(usage_jsx_bare_element_without_a_call);
     RUN_TEST(graphql_route_keyed_by_operation_name_issue598);
     RUN_TEST(graphql_operation_identity_parser_issue598);
