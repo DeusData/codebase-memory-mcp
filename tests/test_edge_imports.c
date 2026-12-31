@@ -2024,6 +2024,77 @@ TEST(ei_py_external_base_never_inherits_project_class) {
     PASS();
 }
 
+/* Several headers end with the text of an #include. `pads` more files take the
+ * parallel route. */
+static int ei_c_include_copies_case(int pads) {
+    static const EILangFile base[] = {
+        /* quoted: the file beside the includer; angled: the include path above it */
+        {"src/config.h", "#define OUTER 1\n"},
+        {"src/app/config.h", "#define INNER 1\n"},
+        {"src/util/time.h", "int outer_time(void);\n"},
+        {"src/app/util/time.h", "int inner_time(void);\n"},
+        {"src/app/quoted.c", "#include \"config.h\"\n"},
+        {"src/app/quoted_path.c", "#include \"util/time.h\"\n"},
+        {"src/app/angled.c", "#include <config.h>\n"},
+        {"src/app/angled_path.c", "#include <util/time.h>\n"},
+        /* an include path above the file goes before one that lies aside, however
+         * many folders that one shares with the file */
+        {"src/check.h", "int check(void);\n"},
+        {"src/app/mock/check.h", "int mock_check(void);\n"},
+        {"src/app/above.c", "#include <check.h>\n"},
+        /* fewest folders aside: include/ before ext/php/ */
+        {"include/rpc/buf.h", "int buf(void);\n"},
+        {"src/ext/php/rpc/buf.h", "int php_buf(void);\n"},
+        {"src/core/lib/aside.c", "#include <rpc/buf.h>\n"},
+        /* equally many aside: the one sharing most folders with the file */
+        {"include/asm/io.h", "int io(void);\n"},
+        {"arch/alpha/include/asm/io.h", "int alpha_io(void);\n"},
+        {"arch/x86/include/asm/io.h", "int x86_io(void);\n"},
+        {"arch/x86/kernel/near.c", "#include <asm/io.h>\n"},
+        /* nothing tells the two apart: the smaller path */
+        {"two/include/tie.h", "int two(void);\n"},
+        {"one/include/tie.h", "int one(void);\n"},
+        {"far/tie.c", "#include <tie.h>\n"},
+        /* the whole path as written: data/clock.h is no a/clock.h */
+        {"data/clock.h", "int data_clock(void);\n"},
+        {"lib/deep/a/clock.h", "int clock(void);\n"},
+        {"whole.c", "#include \"a/clock.h\"\n"},
+        {"data/alone.h", "int alone(void);\n"},
+        {"none.c", "#include \"a/alone.h\"\n"},
+    };
+    static const EIFileEdgeExpect want[] = {
+        {"src/app/quoted.c", "src/app/config.h"},
+        {"src/app/quoted_path.c", "src/app/util/time.h"},
+        {"src/app/angled.c", "src/config.h"},
+        {"src/app/angled_path.c", "src/util/time.h"},
+        {"src/app/above.c", "src/check.h"},
+        {"src/core/lib/aside.c", "include/rpc/buf.h"},
+        {"arch/x86/kernel/near.c", "arch/x86/include/asm/io.h"},
+        {"far/tie.c", "one/include/tie.h"},
+        {"whole.c", "lib/deep/a/clock.h"},
+    };
+    enum { BASE = sizeof(base) / sizeof(base[0]), WANT = sizeof(want) / sizeof(want[0]) };
+    static EILangFile files[BASE + 60];
+    static char names[60][32];
+    memcpy(files, base, sizeof(base));
+    for (int i = 0; i < pads; i++) {
+        snprintf(names[i], sizeof(names[i]), "pad/pad_%d.c", i);
+        files[BASE + i] = (EILangFile){names[i], "int pad;\n"};
+    }
+    return ei_file_edges_match(files, BASE + pads, want, WANT, WANT, "File");
+}
+
+/* Which of several headers of one name an #include takes: as a compiler, the one
+ * beside the file when it is quoted; else the one whose include path is the most
+ * likely, judged by where it lies. */
+TEST(ei_c_include_takes_the_likely_copy) {
+    int sequential_ok = ei_c_include_copies_case(0);
+    int parallel_ok = ei_c_include_copies_case(60);
+    ASSERT_TRUE(sequential_ok);
+    ASSERT_TRUE(parallel_ok);
+    PASS();
+}
+
 /* C++: header include should resolve to the header file node, not the same-stem
  * source node. Also exercises angle-bracket include resolution. */
 TEST(ei_cpp_header_include_targets_header_file) {
@@ -5892,6 +5963,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_py_name_guess_does_not_lead_into_tests);
     RUN_TEST(ei_py_name_guess_into_tests_keeps_the_route);
     RUN_TEST(ei_cpp_header_include_targets_header_file);
+    RUN_TEST(ei_c_include_takes_the_likely_copy);
 
     /* ── GREEN GUARDS — Scala package-aware resolution ── */
     RUN_TEST(ei_scala_package_imports_ignore_physical_layout);

@@ -2464,68 +2464,95 @@ static bool node_in_php_file(const cbm_gbuf_node_t *n) {
     return n && n->file_path && cbm_language_for_filename(path_leaf(n->file_path)) == CBM_LANG_PHP;
 }
 
-static bool is_c_family_source(const char *source_rel) {
-    if (!source_rel || !source_rel[0]) {
-        return false;
-    }
-    static const char *exts[] = {".c", ".cc", ".cpp", ".cxx", ".c++",
-                                 ".h", ".hh", ".hpp", ".hxx", NULL};
-    for (const char **ext = exts; *ext; ext++) {
-        size_t path_len = strlen(source_rel);
-        size_t ext_len = strlen(*ext);
-        if (path_len > ext_len && strcmp(source_rel + path_len - ext_len, *ext) == 0) {
-            return true;
-        }
-    }
-    return false;
+/* The languages whose #include is resolved here. CUDA's is not read as one yet
+ * (extract_imports.c). */
+static bool is_c_family(CBMLanguage lang) {
+    return lang == CBM_LANG_C || lang == CBM_LANG_CPP;
 }
 
-/* Directory depth of a repo-relative path: how many directories sit above it. */
-static int include_path_depth(const char *path) {
-    int depth = 0;
-    for (const char *p = path; *p; p++) {
-        if (*p == '/' || *p == '\\') {
-            depth++;
-        }
+/* A header an #include may name, seen from the including file. Its path without
+ * the include's text is the include path it implies (`src/test/util/` for
+ * `<time.h>` and src/test/util/time.h). */
+typedef struct {
+    const cbm_gbuf_node_t *node;
+    int shared; /* leading folders of that include path that hold the including file too */
+    int aside;  /* the folders after those: 0 when the include path is above the file */
+} include_target_t;
+
+static include_target_t include_target(const cbm_gbuf_node_t *node, size_t include_len,
+                                       const char *source_rel) {
+    include_target_t t = {.node = node};
+    const char *path = node->file_path;
+    const char *end = path + (strlen(path) - include_len);
+    const char *p = path;
+    for (const char *s = source_rel; p < end && *p == *s; p++, s++) {
+        t.shared += *p == '/';
     }
-    return depth;
+    while (p > path && p[-1] != '/') {
+        p--;
+    }
+    for (; p < end; p++) {
+        t.aside += *p == '/';
+    }
+    return t;
 }
 
-/* Total order among nodes whose file path ends with the include path. The
- * by-name hits arrive in node-registration order, which under parallel
- * extraction is the workers' merge order and differs run to run; taking the
- * first hit made `#include <linux/device.h>` target include/linux/device.h in
- * one index of the kernel and tools/virtio/linux/device.h in the next (5,821
- * IMPORTS edges moved, and every CALLS edge resolved through those files'
- * import maps moved with them). The include names a file, so a File node
- * outranks a symbol declared in it; among files the least nested path wins
- * (include/ over tools/virtio/), then the smaller path, then the smaller QN
- * — a function of the candidate set alone (O9). */
-static bool include_target_outranks(const cbm_gbuf_node_t *cand, const cbm_gbuf_node_t *best) {
-    if (!best) {
+/* Which of two headers an #include means when both end with its text. We do not
+ * know the include paths a build declares, but they lie above the file or beside
+ * its way up (`src`, `lib/include`), rarely further off. So the header whose
+ * include path is fewest folders aside wins. Of several above the file it is the
+ * outermost: bitcoin's src/test/x.cpp means src/util/time.h with <util/time.h>,
+ * not src/test/util/time.h, the kernel's include/uapi means include/. Of several
+ * aside it is the one sharing the most folders with the file: a file below
+ * arch/x86 means arch/x86/include/asm/io.h, not alpha's. Then the smaller path.
+ *
+ * The by-name hits arrive in node-registration order, which under parallel
+ * extraction is the workers' merge order and differs run to run, so the order is
+ * total: a function of the candidate set alone (O9). The include names a file, so
+ * a File node outranks a symbol declared in it. */
+static bool include_target_outranks(const include_target_t *cand, const include_target_t *best) {
+    if (!best->node) {
         return true;
     }
-    bool cand_file = strcmp(cand->label, "File") == 0;
-    bool best_file = strcmp(best->label, "File") == 0;
+    bool cand_file = strcmp(cand->node->label, "File") == 0;
+    bool best_file = strcmp(best->node->label, "File") == 0;
     if (cand_file != best_file) {
         return cand_file;
     }
-    int cd = include_path_depth(cand->file_path);
-    int bd = include_path_depth(best->file_path);
-    if (cd != bd) {
-        return cd < bd;
+    if (cand->aside != best->aside) {
+        return cand->aside < best->aside;
     }
-    int by_path = strcmp(cand->file_path, best->file_path);
+    if (cand->shared != best->shared) {
+        return (cand->shared < best->shared) == (cand->aside == 0);
+    }
+    int by_path = strcmp(cand->node->file_path, best->node->file_path);
     if (by_path != 0) {
         return by_path < 0;
     }
-    return cand->qualified_name && best->qualified_name &&
-           strcmp(cand->qualified_name, best->qualified_name) < 0;
+    return cand->node->qualified_name && best->node->qualified_name &&
+           strcmp(cand->node->qualified_name, best->node->qualified_name) < 0;
 }
 
-static const cbm_gbuf_node_t *resolve_exact_file_node(const cbm_pipeline_ctx_t *ctx,
-                                                      const char *file_path,
-                                                      const char *source_file_qn) {
+/* Two headers whose place says the same: only the order of their paths tells which
+ * one include_target_outranks takes. */
+static bool include_targets_tie(const include_target_t *a, const include_target_t *b) {
+    return a->node && b->node && strcmp(a->node->label, "File") == 0 &&
+           strcmp(b->node->label, "File") == 0 && a->aside == b->aside && a->shared == b->shared &&
+           strcmp(a->node->file_path, b->node->file_path) != 0;
+}
+
+/* `path` is `include` or ends with "/" + `include`. */
+static bool path_ends_with_include(const char *path, const char *include) {
+    size_t len = strlen(path);
+    size_t include_len = strlen(include);
+    return len >= include_len && strcmp(path + (len - include_len), include) == 0 &&
+           (len == include_len || path[len - include_len - SKIP_ONE] == '/');
+}
+
+/* `copies`: how many headers the include may equally well mean. */
+static const cbm_gbuf_node_t *resolve_include_path(const cbm_pipeline_ctx_t *ctx,
+                                                   const char *source_rel, const char *file_path,
+                                                   const char *source_file_qn, int *copies) {
     if (!ctx || !file_path || !file_path[0]) {
         return NULL;
     }
@@ -2542,8 +2569,8 @@ static const cbm_gbuf_node_t *resolve_exact_file_node(const cbm_pipeline_ctx_t *
         *last_dot = '\0';
     }
 
-    const char *names[2] = {stem[0] ? stem : NULL, leaf};
-    const cbm_gbuf_node_t *best = NULL;
+    const char *names[2] = {stem[0] && strcmp(stem, leaf) != 0 ? stem : NULL, leaf};
+    include_target_t best = {0};
     for (int ni = 0; ni < 2; ni++) {
         const char *name = names[ni];
         if (!name || !name[0]) {
@@ -2562,9 +2589,8 @@ static const cbm_gbuf_node_t *resolve_exact_file_node(const cbm_pipeline_ctx_t *
                 continue;
             }
 
-            /* Tie-breaker: Ensure the candidate's actual file_path ends with the
-             * specific include path requested (e.g., 'a/util.h' instead of just 'util.h'). */
-            if (!ends_with(cand->file_path, file_path)) {
+            /* The whole path as written: 'a/util.h' is neither util.h nor data/util.h. */
+            if (!path_ends_with_include(cand->file_path, file_path)) {
                 continue;
             }
 
@@ -2575,50 +2601,51 @@ static const cbm_gbuf_node_t *resolve_exact_file_node(const cbm_pipeline_ctx_t *
                 strcmp(cand->qualified_name, source_file_qn) == 0) {
                 continue;
             }
-            if (include_target_outranks(cand, best)) {
-                best = cand;
+            include_target_t target = include_target(cand, strlen(file_path), source_rel);
+            bool tie = include_targets_tie(&target, &best);
+            if (include_target_outranks(&target, &best)) {
+                best = target;
+                *copies = tie ? *copies : 1;
             }
+            *copies += tie;
         }
     }
-    return best;
+    return best.node;
 }
 
+/* Join a path from the source file's directory without allocating it. */
+static bool join_source_dir(const char *source_rel, const char *path, char *out, size_t cap) {
+    char dir[CBM_SZ_4K];
+    const char *slash = strrchr(source_rel, '/');
+    size_t len = slash ? (size_t)(slash - source_rel) : 0;
+    if (len >= sizeof(dir)) {
+        return false;
+    }
+    memcpy(dir, source_rel, len);
+    dir[len] = '\0';
+    return cbm_repo_rel_join(dir, path, out, cap);
+}
+
+/* The header an #include names: a quoted one is looked for beside the including
+ * file first, as every compiler does, then, like an angled one, on the include
+ * paths, which the path of each header of that name tells (include_target). */
 static const cbm_gbuf_node_t *resolve_header_include(const cbm_pipeline_ctx_t *ctx,
                                                      const char *source_rel,
                                                      const char *source_file_qn,
-                                                     const char *module_path) {
-    if (!is_c_family_source(source_rel)) {
-        return NULL;
-    }
-
-    const char *base = module_path;
-    if (base[0] == '.' && base[1] == '/') {
-        base += 2;
-    }
-
-    const cbm_gbuf_node_t *exact = resolve_exact_file_node(ctx, base, source_file_qn);
-    if (exact) {
-        return exact;
-    }
-
-    if (source_rel && source_rel[0]) {
-        char *dir = path_dirname(source_rel);
-        if (dir) {
-            char candidate[PKGMAP_PATH_BUF];
-            if (dir[0]) {
-                snprintf(candidate, sizeof(candidate), "%s/%s", dir, base);
-            } else {
-                snprintf(candidate, sizeof(candidate), "%s", base);
-            }
-            free(dir);
-            exact = resolve_exact_file_node(ctx, candidate, source_file_qn);
-            if (exact) {
-                return exact;
-            }
+                                                     const CBMImport *imp, int *copies) {
+    char beside[PKGMAP_PATH_BUF];
+    if (!imp->angled && join_source_dir(source_rel, imp->module_path, beside, sizeof(beside))) {
+        const cbm_gbuf_node_t *file = cbm_pipeline_file_node(ctx->gbuf, ctx->project_name, beside);
+        if (file && file->file_path && strcmp(file->file_path, beside) == 0 &&
+            (!source_file_qn || strcmp(file->qualified_name, source_file_qn) != 0)) {
+            return file;
         }
     }
-
-    return NULL;
+    const char *include = imp->module_path;
+    if (include[0] == '.' && include[1] == '/') {
+        include += PAIR_LEN;
+    }
+    return resolve_include_path(ctx, source_rel, include, source_file_qn, copies);
 }
 
 static bool explicit_relative_path(const char *p) {
@@ -2710,19 +2737,6 @@ static const cbm_gbuf_node_t *resolve_sibling_file(const cbm_pipeline_ctx_t *ctx
     }
     free(dir);
     return found;
-}
-
-/* Join a path from the source file's directory without allocating it. */
-static bool join_source_dir(const char *source_rel, const char *path, char *out, size_t cap) {
-    char dir[CBM_SZ_4K];
-    const char *slash = strrchr(source_rel, '/');
-    size_t len = slash ? (size_t)(slash - source_rel) : 0;
-    if (len >= sizeof(dir)) {
-        return false;
-    }
-    memcpy(dir, source_rel, len);
-    dir[len] = '\0';
-    return cbm_repo_rel_join(dir, path, out, cap);
 }
 
 /* Explicit relative imports (`./x`, `../x`) require the source path to fit. */
@@ -4575,6 +4589,16 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
                                                         CBMLanguage language, const CBMImport *imp,
                                                         CBMHashTable *namespace_map,
                                                         const cbm_scala_index_t *scala_index) {
+    int copies = 1;
+    return cbm_pipeline_resolve_import_target(ctx, source_rel, source_file_qn, language, imp,
+                                              namespace_map, scala_index, &copies);
+}
+
+const cbm_gbuf_node_t *cbm_pipeline_resolve_import_target(
+    const cbm_pipeline_ctx_t *ctx, const char *source_rel, const char *source_file_qn,
+    CBMLanguage language, const CBMImport *imp, CBMHashTable *namespace_map,
+    const cbm_scala_index_t *scala_index, int *copies) {
+    *copies = 1;
     if (!ctx || !imp || !imp->module_path) {
         return NULL;
     }
@@ -4601,14 +4625,13 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
 
     /* Prefer exact header-file nodes for C/C++ includes so same-stem source or
      * module nodes do not steal the edge target. */
-    const cbm_gbuf_node_t *header_target =
-        resolve_header_include(ctx, source_rel, source_file_qn, imp->module_path);
-    if (header_target) {
-        return header_target;
-    }
-    if (is_c_family_source(source_rel)) {
+    if (is_c_family(src_lang)) {
         const cbm_gbuf_node_t *t =
-            resolve_import_strategies(ctx, source_rel, source_file_qn, imp, namespace_map, src_lang,
+            resolve_header_include(ctx, source_rel, source_file_qn, imp, copies);
+        if (t) {
+            return t;
+        }
+        t = resolve_import_strategies(ctx, source_rel, source_file_qn, imp, namespace_map, src_lang,
                                       false, language, scala_index);
         return t && t->label && strcmp(t->label, "File") == 0 ? t : NULL;
     }
@@ -4661,8 +4684,8 @@ static int import_props_put(char *buf, int cap, int n, const char *text) {
     return n + len;
 }
 
-static void import_props_write(char *buf, size_t size, const CBMImport *imp, const char *local,
-                               const char *member) {
+static void import_props_write(char *buf, size_t size, const CBMImport *imp, int copies,
+                               const char *local, const char *member) {
     int cap = (int)size;
     int n = import_props_put(buf, cap, 0, "{\"local_name\":\"");
     n += cbm_json_escape(buf + n, cap - n, local);
@@ -4674,20 +4697,27 @@ static void import_props_write(char *buf, size_t size, const CBMImport *imp, con
     } else if (imp->reexport == CBM_REEXPORT_NAMESPACE) {
         n = import_props_put(buf, cap, n, "\",\"reexport\":\"namespace");
     }
+    if (copies > 1) {
+        char tied[CBM_SZ_64];
+        snprintf(tied, sizeof(tied), "\",\"candidates\":%d}", copies);
+        (void)import_props_put(buf, cap, n, tied);
+        return;
+    }
     bool stand_in = imp->local_name_synthesized && imp->reexport == CBM_REEXPORT_NONE;
     (void)import_props_put(buf, cap, n, stand_in ? "\"," CBM_IMPORT_PROP_STAND_IN "}" : "\"}");
 }
 
 void cbm_pipeline_insert_import_edge(const cbm_pipeline_ctx_t *ctx, const char *rel,
-                                     const CBMImport *imp, const cbm_gbuf_node_t *source,
-                                     const cbm_gbuf_node_t *target, struct CBMTsBarrels *barrels) {
+                                     const CBMImport *imp, int copies,
+                                     const cbm_gbuf_node_t *source, const cbm_gbuf_node_t *target,
+                                     struct CBMTsBarrels *barrels) {
     const char *local = imp->local_name ? imp->local_name : "";
     const char *member = imp->reexport == CBM_REEXPORT_NAMED && imp->member ? imp->member : "";
     size_t size = import_props_size(local, member);
     char small[CBM_SZ_1K];
     char *props = size <= sizeof(small) ? small : (char *)cbm_alloc(CBM_MEM_CLASS_OTHER, size);
     if (props) {
-        import_props_write(props, size, imp, local, member);
+        import_props_write(props, size, imp, copies, local, member);
     }
     /* Out of memory: the dependency alone, without its names. */
     cbm_gbuf_insert_edge(ctx->gbuf, source->id, target->id, "IMPORTS", props ? props : "{}");

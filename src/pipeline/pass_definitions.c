@@ -998,10 +998,11 @@ static int create_import_edges_for_file(cbm_pipeline_ctx_t *ctx, const CBMFileRe
             if (!imp->module_path) {
                 continue;
             }
-            const cbm_gbuf_node_t *target = cbm_pipeline_resolve_import_node(
-                ctx, rel, file_qn, language, imp, namespace_map, scala_index);
+            int copies = 1;
+            const cbm_gbuf_node_t *target = cbm_pipeline_resolve_import_target(
+                ctx, rel, file_qn, language, imp, namespace_map, scala_index, &copies);
             if (target && target->id != source_node->id) {
-                cbm_pipeline_insert_import_edge(ctx, rel, imp, source_node, target, barrels);
+                cbm_pipeline_insert_import_edge(ctx, rel, imp, copies, source_node, target, barrels);
                 count++;
             }
         }
