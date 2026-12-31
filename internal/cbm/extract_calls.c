@@ -7150,6 +7150,10 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
                                 cbm_walk_amd_dependency_binds(ctx, state, js_receiver_root(obj));
                         }
                     }
+                } else if (!ts_node_is_null(fn) && strcmp(ts_node_type(fn), "identifier") == 0) {
+                    /* Until the bindings of the file say otherwise
+                     * (flag_js_locally_bound_callees). */
+                    call.js_callee_unbound = true;
                 }
             }
             // Go receiver-aware guard (same direction as the TS/JS flag above).

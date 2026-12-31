@@ -3499,6 +3499,18 @@ static bool js_module_matches(const char *rel, const char *path, const char *tar
            !strcmp(tail, ".mjs") || !strcmp(tail, ".tsx") || !strcmp(tail, ".jsx");
 }
 
+/* A bare `describe()` whose name nothing in the file binds is a global. It
+ * never names a member: that takes a receiver, or a binding that holds the
+ * member (`const { take } = api`). So no name guess stands on one (#1355). */
+static bool js_unbound_call_names_member(const cbm_registry_t *r, const CBMCall *call,
+                                         const cbm_resolution_t *res) {
+    if (!call->js_callee_unbound || !weak_short_name_strategy(res->strategy)) {
+        return false;
+    }
+    const char *label = cbm_registry_label_of(r, res->qualified_name);
+    return label && (strcmp(label, "Method") == 0 || strcmp(label, "Field") == 0);
+}
+
 /* A file-level match cannot see a shadowing local. A destructured member
  * can keep a name guess only in its producer's own module (#3213). Never
  * veto a semantic answer, such as a method on a typed return value. */
@@ -3507,8 +3519,13 @@ bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const
                                 const cbm_resolution_t *res, const char **keys, const char **vals,
                                 int count) {
     int index = call->js_producer_call;
-    if ((!index && !call->callee_is_locally_bound) || !js_ts_family(lang) || !res->qualified_name ||
-        !res->strategy) {
+    if (!js_ts_family(lang) || !res->qualified_name || !res->strategy) {
+        return false;
+    }
+    if (js_unbound_call_names_member(r, call, res)) {
+        return true;
+    }
+    if (!index && !call->callee_is_locally_bound) {
         return false;
     }
     bool same_file = strcmp(res->strategy, "same_module") == 0;

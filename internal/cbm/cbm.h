@@ -636,7 +636,10 @@ typedef struct {
      * unlabelled; entry 0 is always unlabelled). More closures than
      * CBM_MAX_TRAILING_CLOSURES sets `trailing_closure_truncated`, and the
      * overload matcher then fails closed rather than guessing a partial set. */
-    uint8_t trailing_closure_count;
+    uint8_t trailing_closure_count : 7; /* <= CBM_MAX_TRAILING_CLOSURES */
+    /* JS family only: the call is written `name()` and no scope around it binds
+     * `name`: no parameter, local, import or destructured member. Default false. */
+    bool js_callee_unbound : 1;
     bool trailing_closure_truncated : 1;
     /* Dart only (false for every other language): the record's name is no
      * callee written bare. Dart records a call for a selector that follows an
