@@ -3681,7 +3681,7 @@ void cbm_pipeline_lsp_index_free(cbm_pipeline_lsp_index_t *idx) {
     }
 }
 
-/* PHP's check for a receiver typed as a class the index does not hold
+/* PHP's check for an unknown or unindexed receiver
  * (cbm_pipeline_php_receiver_type_unindexed): the first row of the file that
  * is this call's decides. A call's rows share its key (caller, leaf, span and
  * origin, or caller, leaf and origin for a row without a span), and a key
@@ -3693,23 +3693,23 @@ bool cbm_pipeline_lsp_index_php_receiver_unindexed(const cbm_pipeline_lsp_index_
                                                    const CBMCall *call,
                                                    const cbm_registry_t *registry) {
     if (!arr || !call || !call->enclosing_func_qn || !call->callee_name) {
-        return false;
+        return call && call->is_method;
     }
     bool scan = !idx || !idx->php_complete;
     if (!scan) {
         if (idx->php_rows == 0) {
-            return false; /* the file has no such row */
+            return call->is_method; /* the file has no such row */
         }
         const CBMResolvedCall *first = NULL;
         bool site_present =
             cbm_pipeline_source_site_present(call->site_start_byte, call->site_end_byte);
         if (!site_present &&
             !cbm_pipeline_source_site_legacy(call->site_start_byte, call->site_end_byte)) {
-            return false; /* a partial or reversed span ranks no row */
+            return call->is_method; /* a partial or reversed span ranks no row */
         }
         const char *leaf = cbm_lsp_bare_segment(call->callee_name);
         if (!leaf) {
-            return false; /* no leaf to match a row's */
+            return call->is_method; /* no leaf to match a row's */
         }
         atomic_fetch_add_explicit(&g_lsp_index_lookups, 1, memory_order_relaxed);
         if (site_present && idx->php_exact) {
@@ -3737,7 +3737,8 @@ bool cbm_pipeline_lsp_index_php_receiver_unindexed(const cbm_pipeline_lsp_index_
             }
         }
         if (!scan) {
-            return first ? cbm_pipeline_php_unindexed_row_verdict(first, registry) : false;
+            return first ? cbm_pipeline_php_unindexed_row_verdict(first, registry)
+                         : call->is_method;
         }
     }
     atomic_fetch_add_explicit(&g_lsp_linear_fallback_rows, (uint64_t)arr->count,
@@ -5289,7 +5290,8 @@ static bool pp_row_without_c_site(CBMLanguage lang, const CBMResolvedCall *resol
             strcmp(resolved->strategy, "lsp_destructor") == 0);
 }
 
-static int pp_qualified_lsp_site_count(const CBMFileResult *result, CBMLanguage lang) {
+static int pp_qualified_lsp_site_count(const CBMFileResult *result, CBMLanguage lang,
+                                       const cbm_gbuf_t *gbuf) {
     int count = 0;
     for (int i = 0; i < result->resolved_calls.count; i++) {
         const CBMResolvedCall *resolved = &result->resolved_calls.items[i];
@@ -5300,6 +5302,14 @@ static int pp_qualified_lsp_site_count(const CBMFileResult *result, CBMLanguage 
              resolved->kind == CBM_RESOLVED_CALL_REFERENCE) &&
             resolved->caller_qn && resolved->callee_qn &&
             resolved->confidence >= CBM_LSP_CONFIDENCE_FLOOR) {
+            /* A per-file PHP row whose target is not in the project graph (e.g.
+             * a seeded framework type matched by short name, like
+             * Psr.Log.LoggerInterface) still needs the cross-file pass so a
+             * project type of the same name or external-import classification
+             * can supersede it, matching the sequential pipeline. */
+            if (lang == CBM_LANG_PHP && gbuf && !cbm_gbuf_find_by_qn(gbuf, resolved->callee_qn)) {
+                continue;
+            }
             count++;
         }
     }
@@ -5521,7 +5531,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
              (rc->pctx && cbm_rust_scope_has_reexports(rc->pctx->rust_scope)));
         int call_reference_sites = pp_call_reference_site_count(result, lang);
         int semantic_sites = result->calls.count + call_reference_sites;
-        int qualified_lsp_sites = pp_qualified_lsp_site_count(result, lang);
+        int qualified_lsp_sites = pp_qualified_lsp_site_count(result, lang, rc->main_gbuf);
         bool pending_lsp_site = pp_has_pending_lsp_site(result);
         bool unowned_c_member = pp_has_unowned_c_member(result, lang, rel);
         bool cross_lsp_eligible =

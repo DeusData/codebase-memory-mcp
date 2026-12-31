@@ -427,10 +427,11 @@ static inline bool cbm_pipeline_invocation_leaf_matches(const CBMResolvedCall *r
            call_leaf && strcmp(cbm_lsp_bare_segment(resolved->reason), call_leaf) == 0;
 }
 
-/* #606: a sub-floor `php_method_typed_unindexed` row still proves the receiver
- * is not a project class, so a weak short-name fallback must not bind it. A
- * project class with the same simple name keeps the fallback, since the PHP
- * LSP does not follow every cross-file type.
+/* #606: at the weak short-name fallback, a PHP instance call on anything
+ * except $this needs receiver evidence. With no row, is_method marks the
+ * calls to suppress. A sub-floor php_method_typed_unindexed row can still
+ * name a project class, since the PHP LSP does not follow every cross-file
+ * type. Keep the fallback in that case.
  *
  * The check is three questions, asked by the scan below and by the per-file
  * index (cbm_pipeline_lsp_index_php_receiver_unindexed) in the same words. */
@@ -477,7 +478,7 @@ static inline bool cbm_pipeline_php_receiver_type_unindexed(const CBMResolvedCal
                                                             const CBMCall *call,
                                                             const cbm_registry_t *registry) {
     if (!arr || !call || !call->enclosing_func_qn || !call->callee_name) {
-        return false;
+        return call && call->is_method;
     }
     atomic_fetch_add_explicit(&g_lsp_scan_rows, (uint64_t)arr->count, memory_order_relaxed);
     for (int i = 0; i < arr->count; i++) {
@@ -486,7 +487,7 @@ static inline bool cbm_pipeline_php_receiver_type_unindexed(const CBMResolvedCal
             return cbm_pipeline_php_unindexed_row_verdict(rc, registry);
         }
     }
-    return false;
+    return call->is_method;
 }
 
 /* The matcher's row tests, asked by its scan below and by the per-file index

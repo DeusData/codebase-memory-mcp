@@ -14944,12 +14944,36 @@ TEST(extract_rust_multiline_generic_member_chain_every_site) {
     PASS();
 }
 
-/* Languages OUTSIDE the is_method flag set (Perl, Python, TS/JS/TSX and Go set
- * it) must be unaffected: a Rust method call never sets is_method. */
+TEST(extract_php_member_call_flags_is_method) {
+    CBMFileResult *r = extract("<?php\nclass Service { function run($storage) {\n"
+                               "    $storage->load(); $storage?->save();\n"
+                               "    $this->logStorage()->fetch(); $this->loader->read();\n"
+                               "    helper(); Repo::create();\n"
+                               "} }\n",
+                               CBM_LANG_PHP, "t", "Service.php");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const struct {
+        const char *name;
+        bool flagged;
+    } cases[] = {{"$storage.load", true},
+                 {"$storage.save", true},
+                 {"$this->logStorage().fetch", true},
+                 {"$this->loader.read", true},
+                 {"$this.logStorage", false},
+                 {"helper", false},
+                 {"create", false}};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const CBMCall *call = find_call_by_callee(r, cases[i].name);
+        ASSERT_NOT_NULL(call);
+        ASSERT_EQ(call->is_method, cases[i].flagged);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A language outside the receiver-aware flag set stays unaffected. */
 TEST(extract_flag_exempt_method_call_not_flagged_is_method) {
-    /* Rust is flag-exempt: only Perl, Python, TS/JS and Go set is_method.
-     * Guards the blast radius of the receiver-aware flags for every other
-     * language. */
     CBMFileResult *r = extract("fn run(o: Obj) {\n"
                                "    o.commit();\n"
                                "    helper();\n"
@@ -25071,6 +25095,7 @@ SUITE(extraction) {
     RUN_TEST(extract_python_bare_call_flags_locally_bound_callee);
     RUN_TEST(extract_tsx_bare_call_flags_locally_bound_callee);
     RUN_TEST(extract_python_bare_call_flag_is_depth_independent);
+    RUN_TEST(extract_php_member_call_flags_is_method);
     RUN_TEST(extract_go_selector_call_flags_is_method);
     RUN_TEST(extract_go_method_receiver_qualified_qn);
     RUN_TEST(extract_templ_method_qn_matches_call_scope);

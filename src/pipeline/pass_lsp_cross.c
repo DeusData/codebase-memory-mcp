@@ -4610,6 +4610,16 @@ static bool pxc_is_py_external(const CBMResolvedCall *rc) {
     return rc->strategy && strcmp(rc->strategy, "py_external_receiver") == 0;
 }
 
+/* A row emitted by the PHP type resolver (php_lsp.c). */
+static bool pxc_is_php_row(const CBMResolvedCall *rc) {
+    return rc->strategy && strncmp(rc->strategy, "php_", 4) == 0;
+}
+
+/* A cross-file PHP answer at or above the join's confidence floor. */
+static bool pxc_is_php_confident(const CBMResolvedCall *rc) {
+    return pxc_is_php_row(rc) && rc->confidence >= CBM_LSP_CONFIDENCE_FLOOR;
+}
+
 static char *pxc_occurrence_key(CBMArena *keys, const CBMResolvedCall *rc) {
     return cbm_arena_sprintf(keys, "%u\x1f%s\x1f%u:%u\x1f%u", (unsigned)rc->kind, rc->caller_qn,
                              rc->site_start_byte, rc->site_end_byte, (unsigned)rc->source_origin);
@@ -4635,6 +4645,13 @@ static char *pxc_occurrence_key(CBMArena *keys, const CBMResolvedCall *rc) {
  * `httpx.Client()` for the installed library's, as it does not see the package.
  * The cross pass sees it and answers `client.get(url)` with the project's method;
  * that row, or the external one again, is then the only evidence.
+ *
+ * In PHP, the per-file pass does not see other project files either, so a
+ * project type whose short name collides with a seeded library type (e.g. a
+ * project `LoggerInterface` against `Psr.Log.LoggerInterface`) resolves to the
+ * seeded type per-file and to the project's type cross-file. Dropping the
+ * stale per-file PHP row when the cross pass emits a confident PHP answer at
+ * the same occurrence avoids an artificial ambiguity tombstone at the call join.
  *
  * Drops the rows of `dst_calls` that `stale` accepts at an occurrence where
  * `src_out` has a row that `evidence` accepts. One hash pass per side keeps this
@@ -4717,6 +4734,7 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
     pxc_drop_superseded(&keys, dst_calls, src_out, pxc_is_kt_any_placeholder, pxc_is_not_kt_any);
     pxc_drop_superseded(&keys, dst_calls, src_out, pxc_is_any_row, pxc_is_reexport);
     pxc_drop_superseded(&keys, dst_calls, src_out, pxc_is_py_external, pxc_is_any_row);
+    pxc_drop_superseded(&keys, dst_calls, src_out, pxc_is_php_row, pxc_is_php_confident);
 
     for (int i = 0; i < dst_calls->count; i++) {
         const CBMResolvedCall *rc = &dst_calls->items[i];

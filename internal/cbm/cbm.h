@@ -587,7 +587,8 @@ typedef struct {
     int16_t arg_count;                   // captured arguments (<= CBM_MAX_CALL_ARGS)
     uint8_t source_origin;               // CBMSourceOrigin; avoid a 4-byte Windows enum bitfield
     bool is_method : 1;                  // method/member call with an UNRESOLVED receiver. Perl:
-                                         // arrow/method call ($obj->m). TS/JS/TSX: member call
+                                         // arrow/method call ($obj->m). PHP: -> or ?-> on
+                                         // anything except $this itself. TS/JS/TSX: member call
                                          // x.foo() whose receiver is not this/super. Python:
                                          // x.foo() where x is not self/cls/super() and is not
                                          // rooted in an imported name. Read by the weak-member
