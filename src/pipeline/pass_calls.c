@@ -1091,8 +1091,8 @@ static const cbm_gbuf_node_t *calls_field_target(
         /* An arrow call was already bound this way by registry resolution. */
         if (!arrow_bound) {
             target_node = cbm_pipeline_c_member_call_resolve(
-                lsp_calls, field_index, ctx->gbuf, ctx->registry, ctx->project_name,
-                call->enclosing_func_qn, call->callee_name, cbm_c_member_rule_file(lang, rel), res);
+                lsp_calls, field_index, ctx->gbuf, ctx->registry, ctx->project_name, call,
+                cbm_c_member_rule_file(lang, rel), res);
         }
         if (!target_node || source_node->id == target_node->id) {
             return NULL;
@@ -1618,8 +1618,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
     if ((!res.qualified_name || res.qualified_name[0] == '\0') &&
         cbm_c_arrow_member_call(lang, call->callee_name)) {
         arrow_bound = cbm_pipeline_c_member_call_resolve(
-                          lsp_calls, field_index, ctx->gbuf, ctx->registry, ctx->project_name,
-                          call->enclosing_func_qn, call->callee_name,
+                          lsp_calls, field_index, ctx->gbuf, ctx->registry, ctx->project_name, call,
                           cbm_c_member_rule_file(lang, rel), &res) != NULL;
     }
     /* The LSP answer named the caller itself and was set aside for the name

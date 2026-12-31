@@ -1137,19 +1137,21 @@ static inline const CBMResolvedCall *cbm_pipeline_find_lsp_reference(
 
 /* What orders the rows of one (caller, member name). C++ and Rust publish a row
  * per access, and a function may touch one field thousands of times: a lookup
- * goes straight to the rows of its access, or from one target to the next. */
+ * goes straight to the rows of its access. */
 enum {
-    CBM_FIELD_BY_TARGET = 0,
-    CBM_FIELD_BY_START,
+    CBM_FIELD_BY_START = 0, /* then the longest access first: `a.x.x` before `a.x` */
     CBM_FIELD_BY_END,
     CBM_FIELD_ORDERS,
 };
 
 /* FIELD_REFERENCE rows sorted by (caller, member name), then in each of the
- * orders above. A failed allocation makes the lookups scan the source array
- * instead, so no typed edge is ever lost to an index. */
+ * orders above, then by target. A failed allocation makes the lookups scan the
+ * source array instead, so no typed edge is ever lost to an index. */
 typedef struct {
     const CBMResolvedCall **rows[CBM_FIELD_ORDERS];
+    /* At the first of the rows of a (caller, member name), ordered by end: a row of
+     * the only owner (cbm_pipeline_lsp_only_owner), or NULL. */
+    const CBMResolvedCall **only;
     int count;
 } cbm_pipeline_lsp_field_index_t;
 
@@ -1164,39 +1166,45 @@ static inline int cbm_pipeline_lsp_field_key_cmp(const CBMResolvedCall *row, con
     return by_caller != 0 ? by_caller : strcmp(cbm_lsp_bare_segment(row->callee_qn), member);
 }
 
-static inline int cbm_pipeline_lsp_field_target_cmp(const void *left_ptr, const void *right_ptr) {
+/* Whether an object stands in front of the member (`a.x`, not a bare `x`); a row
+ * without a position has one. */
+static inline bool cbm_pipeline_lsp_field_of_object(const CBMResolvedCall *row) {
+    return row->site_end_byte - row->site_start_byte !=
+           strlen(cbm_lsp_bare_segment(row->callee_qn));
+}
+
+/* Where a row stands in an order: < 0 before the access [start, end). */
+static inline int cbm_pipeline_lsp_field_site_cmp(const CBMResolvedCall *row, int order,
+                                                  uint32_t start, uint32_t end) {
+    if (order == CBM_FIELD_BY_START && row->site_start_byte != start) {
+        return row->site_start_byte < start ? -1 : 1;
+    }
+    if (row->site_end_byte == end) {
+        return 0;
+    }
+    return (row->site_end_byte < end) == (order == CBM_FIELD_BY_END) ? -1 : 1;
+}
+
+static inline int cbm_pipeline_lsp_field_row_cmp(const void *left_ptr, const void *right_ptr,
+                                                 int order) {
     const CBMResolvedCall *left = *(const CBMResolvedCall *const *)left_ptr;
     const CBMResolvedCall *right = *(const CBMResolvedCall *const *)right_ptr;
     int by_key = cbm_pipeline_lsp_field_key_cmp(left, right->caller_qn,
                                                 cbm_lsp_bare_segment(right->callee_qn));
-    return by_key != 0 ? by_key : strcmp(left->callee_qn, right->callee_qn);
-}
-
-static inline uint32_t cbm_pipeline_lsp_field_site(const CBMResolvedCall *row, int order) {
-    return order == CBM_FIELD_BY_START ? row->site_start_byte
-           : order == CBM_FIELD_BY_END ? row->site_end_byte
-                                       : 0;
-}
-
-static inline int cbm_pipeline_lsp_field_site_cmp(const void *left_ptr, const void *right_ptr,
-                                                  int order) {
-    const CBMResolvedCall *left = *(const CBMResolvedCall *const *)left_ptr;
-    const CBMResolvedCall *right = *(const CBMResolvedCall *const *)right_ptr;
-    int by_key = cbm_pipeline_lsp_field_key_cmp(left, right->caller_qn,
-                                                cbm_lsp_bare_segment(right->callee_qn));
-    uint32_t a = cbm_pipeline_lsp_field_site(left, order);
-    uint32_t b = cbm_pipeline_lsp_field_site(right, order);
-    return by_key != 0 ? by_key
-           : a != b    ? (a > b) - (a < b)
-                       : strcmp(left->callee_qn, right->callee_qn);
+    int by_site = by_key != 0 ? 0
+                              : cbm_pipeline_lsp_field_site_cmp(left, order, right->site_start_byte,
+                                                                right->site_end_byte);
+    return by_key != 0    ? by_key
+           : by_site != 0 ? by_site
+                          : strcmp(left->callee_qn, right->callee_qn);
 }
 
 static inline int cbm_pipeline_lsp_field_start_cmp(const void *left_ptr, const void *right_ptr) {
-    return cbm_pipeline_lsp_field_site_cmp(left_ptr, right_ptr, CBM_FIELD_BY_START);
+    return cbm_pipeline_lsp_field_row_cmp(left_ptr, right_ptr, CBM_FIELD_BY_START);
 }
 
 static inline int cbm_pipeline_lsp_field_end_cmp(const void *left_ptr, const void *right_ptr) {
-    return cbm_pipeline_lsp_field_site_cmp(left_ptr, right_ptr, CBM_FIELD_BY_END);
+    return cbm_pipeline_lsp_field_row_cmp(left_ptr, right_ptr, CBM_FIELD_BY_END);
 }
 
 /* False means only allocation failure; lookups then take the linear path. */
@@ -1213,7 +1221,7 @@ static inline bool cbm_pipeline_lsp_field_index_build(const CBMResolvedCallArray
         return true;
     }
     const CBMResolvedCall **rows = (const CBMResolvedCall **)cbm_alloc(
-        CBM_MEM_CLASS_EXTRACT, (size_t)field_count * CBM_FIELD_ORDERS * sizeof(*rows));
+        CBM_MEM_CLASS_EXTRACT, (size_t)field_count * (CBM_FIELD_ORDERS + 1) * sizeof(*rows));
     if (!rows) {
         return false;
     }
@@ -1223,15 +1231,29 @@ static inline bool cbm_pipeline_lsp_field_index_build(const CBMResolvedCallArray
             rows[next++] = &arr->items[i];
         }
     }
-    static int (*const order_cmp[CBM_FIELD_ORDERS])(const void *, const void *) = {
-        cbm_pipeline_lsp_field_target_cmp, cbm_pipeline_lsp_field_start_cmp,
-        cbm_pipeline_lsp_field_end_cmp};
-    for (int order = 0; order < CBM_FIELD_ORDERS; order++) {
-        index->rows[order] = rows + ((size_t)order * (size_t)field_count);
-        if (order > 0) {
-            memcpy(index->rows[order], rows, (size_t)field_count * sizeof(*rows));
+    index->rows[CBM_FIELD_BY_START] = rows;
+    index->rows[CBM_FIELD_BY_END] = rows + field_count;
+    memcpy(index->rows[CBM_FIELD_BY_END], rows, (size_t)field_count * sizeof(*rows));
+    qsort(index->rows[CBM_FIELD_BY_START], (size_t)field_count, sizeof(*rows),
+          cbm_pipeline_lsp_field_start_cmp);
+    qsort(index->rows[CBM_FIELD_BY_END], (size_t)field_count, sizeof(*rows),
+          cbm_pipeline_lsp_field_end_cmp);
+    index->only = rows + ((size_t)CBM_FIELD_ORDERS * (size_t)field_count);
+    bool several = false;
+    for (int i = 0, first = 0; i < field_count; i++) {
+        const CBMResolvedCall *row = index->rows[CBM_FIELD_BY_END][i];
+        index->only[i] = NULL;
+        if (cbm_pipeline_lsp_field_key_cmp(index->rows[CBM_FIELD_BY_END][first], row->caller_qn,
+                                           cbm_lsp_bare_segment(row->callee_qn)) != 0) {
+            first = i;
+            several = false;
         }
-        qsort(index->rows[order], (size_t)field_count, sizeof(*rows), order_cmp[order]);
+        if (several || !cbm_pipeline_lsp_field_of_object(row)) {
+            continue;
+        }
+        const CBMResolvedCall *only = index->only[first];
+        several = only && strcmp(only->callee_qn, row->callee_qn) != 0;
+        index->only[first] = several ? NULL : only ? only : row;
     }
     index->count = field_count;
     return true;
@@ -1242,16 +1264,16 @@ static inline void cbm_pipeline_lsp_field_index_free(cbm_pipeline_lsp_field_inde
     *index = (cbm_pipeline_lsp_field_index_t){0};
 }
 
-/* Walks the owner rows of one (function, member name): those of the access that
- * starts or ends at `site`, or, for CBM_FIELD_BY_TARGET, each owner once. `index`
- * NULL selects the linear scan over `arr`. */
+/* Walks the owner rows of one access of (function, member name), each owner once.
+ * `index` NULL selects the linear scan over `arr`. */
 typedef struct {
     const cbm_pipeline_lsp_field_index_t *index;
     const CBMResolvedCallArray *arr;
     const char *caller_qn;
     const char *member;
     int order;
-    uint32_t site;
+    uint32_t start; /* CBM_FIELD_BY_START only */
+    uint32_t end;
     int next;
 } cbm_pipeline_lsp_field_cursor_t;
 
@@ -1260,16 +1282,15 @@ typedef struct {
 static inline int cbm_pipeline_lsp_field_cursor_cmp(const cbm_pipeline_lsp_field_cursor_t *cursor,
                                                     const CBMResolvedCall *row, const char *after) {
     int by_key = cbm_pipeline_lsp_field_key_cmp(row, cursor->caller_qn, cursor->member);
-    uint32_t site = cbm_pipeline_lsp_field_site(row, cursor->order);
-    if (by_key != 0 || site != cursor->site) {
-        return by_key != 0 ? by_key : (site > cursor->site) - (site < cursor->site);
+    if (by_key == 0) {
+        by_key = cbm_pipeline_lsp_field_site_cmp(row, cursor->order, cursor->start, cursor->end);
     }
-    return after && strcmp(row->callee_qn, after) <= 0 ? -1 : 0;
+    return by_key == 0 && after && strcmp(row->callee_qn, after) <= 0 ? -1 : by_key;
 }
 
 /* The first row at or after `cursor->next` that is not before the ones asked for. */
-static inline void cbm_pipeline_lsp_field_seek(cbm_pipeline_lsp_field_cursor_t *cursor,
-                                               const char *after) {
+static inline const CBMResolvedCall *cbm_pipeline_lsp_field_seek(
+    cbm_pipeline_lsp_field_cursor_t *cursor, const char *after) {
     int low = cursor->next;
     int high = cursor->index->count;
     while (low < high) {
@@ -1282,24 +1303,56 @@ static inline void cbm_pipeline_lsp_field_seek(cbm_pipeline_lsp_field_cursor_t *
         }
     }
     cursor->next = low;
+    return low < cursor->index->count ? cursor->index->rows[cursor->order][low] : NULL;
 }
 
-static inline cbm_pipeline_lsp_field_cursor_t cbm_pipeline_lsp_field_cursor_at(
-    const CBMResolvedCallArray *arr, const cbm_pipeline_lsp_field_index_t *index,
-    const char *caller_qn, const char *member, int order, uint32_t site) {
-    /* An access without a recorded position asks for every owner. */
-    cbm_pipeline_lsp_field_cursor_t cursor = {
-        index, arr, caller_qn, member, site > 0 ? order : CBM_FIELD_BY_TARGET, site, 0};
-    if (index && caller_qn && member) {
-        cbm_pipeline_lsp_field_seek(&cursor, NULL);
+/* Whether the member has a row for the access. By start it is the longest one that
+ * ends at `end` or before, and the cursor takes the end of that one. */
+static inline bool cbm_pipeline_lsp_field_find(cbm_pipeline_lsp_field_cursor_t *cursor) {
+    const CBMResolvedCall *found = NULL;
+    cursor->next = 0;
+    if (cursor->index) {
+        found = cbm_pipeline_lsp_field_seek(cursor, NULL);
+        if (found &&
+            cbm_pipeline_lsp_field_key_cmp(found, cursor->caller_qn, cursor->member) != 0) {
+            found = NULL;
+        }
     }
-    return cursor;
+    for (int i = 0; !cursor->index && cursor->arr && i < cursor->arr->count; i++) {
+        const CBMResolvedCall *row = &cursor->arr->items[i];
+        if (cbm_pipeline_lsp_field_row_usable(row) &&
+            cbm_pipeline_lsp_field_cursor_cmp(cursor, row, NULL) >= 0 &&
+            cbm_pipeline_lsp_field_key_cmp(row, cursor->caller_qn, cursor->member) == 0 &&
+            (!found || cbm_pipeline_lsp_field_site_cmp(row, cursor->order, found->site_start_byte,
+                                                       found->site_end_byte) < 0)) {
+            found = row;
+        }
+    }
+    if (!found || (cursor->order == CBM_FIELD_BY_START ? found->site_start_byte != cursor->start
+                                                       : found->site_end_byte != cursor->end)) {
+        return false;
+    }
+    cursor->end = found->site_end_byte;
+    return true;
 }
 
+/* The owners of the access that starts at `start` and ends at `end` or before
+ * (CBM_FIELD_BY_START), or that ends at `end`. C publishes its rows without a
+ * position, one for each owner in the function: without a row for the access the
+ * cursor walks those. */
 static inline cbm_pipeline_lsp_field_cursor_t cbm_pipeline_lsp_field_cursor(
     const CBMResolvedCallArray *arr, const cbm_pipeline_lsp_field_index_t *index,
-    const char *caller_qn, const char *member) {
-    return cbm_pipeline_lsp_field_cursor_at(arr, index, caller_qn, member, CBM_FIELD_BY_TARGET, 0);
+    const char *caller_qn, const char *member, int order, uint32_t start, uint32_t end) {
+    cbm_pipeline_lsp_field_cursor_t cursor = {index, arr, caller_qn, member, order, start, end, 0};
+    if (caller_qn && member && !cbm_pipeline_lsp_field_find(&cursor)) {
+        cursor.start = 0;
+        cursor.end = 0;
+        (void)cbm_pipeline_lsp_field_find(&cursor);
+    }
+    if (!index) {
+        cursor.next = 0;
+    }
+    return cursor;
 }
 
 static inline const CBMResolvedCall *cbm_pipeline_lsp_field_next(
@@ -1314,7 +1367,7 @@ static inline const CBMResolvedCall *cbm_pipeline_lsp_field_next(
         if (!row || cbm_pipeline_lsp_field_cursor_cmp(cursor, row, NULL) != 0) {
             return NULL;
         }
-        cbm_pipeline_lsp_field_seek(cursor, row->callee_qn);
+        (void)cbm_pipeline_lsp_field_seek(cursor, row->callee_qn);
         return row;
     }
     while (cursor->arr && cursor->next < cursor->arr->count) {
@@ -1325,6 +1378,67 @@ static inline const CBMResolvedCall *cbm_pipeline_lsp_field_next(
         }
     }
     return NULL;
+}
+
+/* The row that stands in for an access whose object the walk could not tell (in a
+ * constructor's initializer, behind a macro): all objects with such a member in the
+ * function that it could tell have one type. NULL without one. */
+static inline const CBMResolvedCall *cbm_pipeline_lsp_only_owner(
+    const CBMResolvedCallArray *arr, const cbm_pipeline_lsp_field_index_t *index,
+    const char *caller_qn, const char *member) {
+    if (!caller_qn || !member) {
+        return NULL;
+    }
+    if (index) {
+        cbm_pipeline_lsp_field_cursor_t cursor = {index, arr, caller_qn, member, CBM_FIELD_BY_END,
+                                                  0,     0,   0};
+        const CBMResolvedCall *row = cbm_pipeline_lsp_field_seek(&cursor, NULL);
+        return row && cbm_pipeline_lsp_field_key_cmp(row, caller_qn, member) == 0
+                   ? index->only[cursor.next]
+                   : NULL;
+    }
+    const CBMResolvedCall *only = NULL;
+    for (int i = 0; arr && i < arr->count; i++) {
+        const CBMResolvedCall *row = &arr->items[i];
+        if (!cbm_pipeline_lsp_field_row_usable(row) || !cbm_pipeline_lsp_field_of_object(row) ||
+            cbm_pipeline_lsp_field_key_cmp(row, caller_qn, member) != 0) {
+            continue;
+        }
+        if (only && strcmp(only->callee_qn, row->callee_qn) != 0) {
+            return NULL;
+        }
+        only = row;
+    }
+    return only;
+}
+
+/* The owners of a read of `ref_name` that ends at `site_end`: the token of the
+ * member is the end of the access. */
+static inline cbm_pipeline_lsp_field_cursor_t cbm_pipeline_lsp_usage_owners(
+    const CBMResolvedCallArray *arr, const cbm_pipeline_lsp_field_index_t *index,
+    const CBMUsage *usage) {
+    return cbm_pipeline_lsp_field_cursor(arr, index, usage->enclosing_func_qn, usage->ref_name,
+                                         CBM_FIELD_BY_END, 0, usage->site_end_byte);
+}
+
+/* The owners of a write: of the accesses that start where the target starts the
+ * longest one is the target, `a.x.x = 1` writes the outer x alone. */
+static inline cbm_pipeline_lsp_field_cursor_t cbm_pipeline_lsp_rw_owners(
+    const CBMResolvedCallArray *arr, const cbm_pipeline_lsp_field_index_t *index,
+    const CBMReadWrite *rw) {
+    return cbm_pipeline_lsp_field_cursor(arr, index, rw->enclosing_func_qn, rw->var_name,
+                                         CBM_FIELD_BY_START, rw->site_start_byte, UINT32_MAX);
+}
+
+/* The owners of the member a call goes through: `o.cb(1).cb(2)` is two calls with
+ * one start, and each ends behind its own `cb`. */
+static inline cbm_pipeline_lsp_field_cursor_t cbm_pipeline_lsp_call_owners(
+    const CBMResolvedCallArray *arr, const cbm_pipeline_lsp_field_index_t *index,
+    const CBMCall *call) {
+    return cbm_pipeline_lsp_field_cursor(
+        arr, index, call->enclosing_func_qn, cbm_lsp_bare_segment(call->callee_name),
+        CBM_FIELD_BY_START, call->site_start_byte,
+        call->site_end_byte > 0 ? call->site_end_byte : UINT32_MAX);
 }
 
 /* The graph node of an owner row, or NULL when the owner is not a project
@@ -1344,21 +1458,23 @@ static inline const cbm_gbuf_node_t *cbm_pipeline_lsp_field_node(const cbm_gbuf_
 }
 
 /* The Field a C/C++ member call (`cb.close(ctx)`) lands on, decided by the
- * type of its object: among the owner rows of (enclosing function, member
- * name) that name a project Field, the one with the smallest QN, so the
- * sequential scan and the sorted index agree. *typed says whether the LSP
+ * type of its object: among the owner rows of the call (cbm_pipeline_lsp_call_owners)
+ * that name a project Field, the one with the smallest QN, so the sequential scan
+ * and the sorted index agree. *typed says whether the LSP
  * typed the object at all; NULL with *typed set means "typed, and no project
  * Field is meant", NULL without it means the caller may try the member name. */
 static inline const cbm_gbuf_node_t *cbm_pipeline_c_member_call_field(
     const CBMResolvedCallArray *arr, const cbm_pipeline_lsp_field_index_t *index,
-    const cbm_gbuf_t *gbuf, const char *project_name, const char *enclosing_func_qn,
-    const char *callee_text, bool *typed) {
-    cbm_pipeline_lsp_field_cursor_t owners = cbm_pipeline_lsp_field_cursor(
-        arr, index, enclosing_func_qn, cbm_lsp_bare_segment(callee_text));
+    const cbm_gbuf_t *gbuf, const char *project_name, const CBMCall *call, bool *typed) {
+    cbm_pipeline_lsp_field_cursor_t owners = cbm_pipeline_lsp_call_owners(arr, index, call);
     const cbm_gbuf_node_t *best = NULL;
-    const CBMResolvedCall *owner;
+    const CBMResolvedCall *owner = cbm_pipeline_lsp_field_next(&owners);
+    if (!owner) {
+        owner = cbm_pipeline_lsp_only_owner(arr, index, call->enclosing_func_qn,
+                                            cbm_lsp_bare_segment(call->callee_name));
+    }
     *typed = false;
-    while ((owner = cbm_pipeline_lsp_field_next(&owners)) != NULL) {
+    for (; owner; owner = cbm_pipeline_lsp_field_next(&owners)) {
         *typed = true;
         const cbm_gbuf_node_t *field = cbm_pipeline_lsp_field_node(gbuf, project_name, owner);
         if (field && (!best || strcmp(field->qualified_name, best->qualified_name) < 0)) {
@@ -1404,14 +1520,13 @@ static inline bool cbm_cpp_field_node_callable(const cbm_gbuf_node_t *field) {
 static inline const cbm_gbuf_node_t *cbm_pipeline_c_member_call_resolve(
     const CBMResolvedCallArray *arr, const cbm_pipeline_lsp_field_index_t *index,
     const cbm_gbuf_t *gbuf, const cbm_registry_t *registry, const char *project_name,
-    const char *enclosing_func_qn, const char *callee_text, bool allow_unique_name,
-    cbm_resolution_t *res) {
+    const CBMCall *call, bool allow_unique_name, cbm_resolution_t *res) {
     bool typed = false;
-    const cbm_gbuf_node_t *field = cbm_pipeline_c_member_call_field(
-        arr, index, gbuf, project_name, enclosing_func_qn, callee_text, &typed);
+    const cbm_gbuf_node_t *field =
+        cbm_pipeline_c_member_call_field(arr, index, gbuf, project_name, call, &typed);
     if (!field && !typed && allow_unique_name) {
         const char *only =
-            cbm_registry_unique_field_qn(registry, cbm_lsp_bare_segment(callee_text));
+            cbm_registry_unique_field_qn(registry, cbm_lsp_bare_segment(call->callee_name));
         field = only ? cbm_gbuf_find_by_qn(gbuf, only) : NULL;
     }
     if (field) {
