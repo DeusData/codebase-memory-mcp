@@ -15283,6 +15283,9 @@ static bool build_index_success_response(cbm_mcp_server_t *srv, yyjson_mut_doc *
     int nodes = 0;
     int edges = 0;
     bool degraded = false;
+    /* Every write path records exp_nodes as exactly the rows it publishes, so
+     * any difference is a fault, not only one below the ratio (#1174). */
+    bool mismatch = false;
 
     if (!store) {
         degraded = true;
@@ -15293,7 +15296,7 @@ static bool build_index_success_response(cbm_mcp_server_t *srv, yyjson_mut_doc *
             degraded = true;
             nodes = 0;
             edges = edges >= 0 ? edges : 0;
-        } else if (cbm_dump_verify_is_degraded(exp_nodes, nodes, ratio, min_floor)) {
+        } else if (ratio > 0.0 && exp_nodes >= 0 && nodes != exp_nodes) {
             (void)cbm_store_checkpoint(store);
             int nodes2 = cbm_store_count_nodes(store, project_name);
             int edges2 = cbm_store_count_edges(store, project_name);
@@ -15304,6 +15307,7 @@ static bool build_index_success_response(cbm_mcp_server_t *srv, yyjson_mut_doc *
                 edges = edges2;
             }
             degraded = cbm_dump_verify_is_degraded(exp_nodes, nodes, ratio, min_floor);
+            mismatch = !degraded && nodes != exp_nodes;
         }
     }
 
@@ -15332,6 +15336,19 @@ static bool build_index_success_response(cbm_mcp_server_t *srv, yyjson_mut_doc *
                 "hard-killed sibling process. Re-run index_repository(repo_path=...) to rebuild.");
             cbm_log_warn("dump.verify", "expected_nodes", exp_buf, "persisted_nodes", got_buf);
         }
+    } else if (mismatch) {
+        char exp_buf[MCP_FIELD_SIZE];
+        char got_buf[MCP_FIELD_SIZE];
+        snprintf(exp_buf, sizeof(exp_buf), "%d", exp_nodes);
+        snprintf(got_buf, sizeof(got_buf), "%d", nodes);
+        yyjson_mut_obj_add_str(doc, root, "warning",
+                               "Node count mismatch: the stored graph does not hold the "
+                               "expected_nodes this run wrote, so symbols may be missing or stale. "
+                               "To rebuild it, run delete_project (this also deletes its ADR; "
+                               "export it with manage_adr first if you want to keep it), then "
+                               "index_repository(repo_path=...).");
+        cbm_log_warn("dump.verify", "reason", "count_mismatch", "expected_nodes", exp_buf,
+                     "persisted_nodes", got_buf);
     }
 
     bool adr_exists = project_has_adr(store, project_name, repo_path);
