@@ -45066,7 +45066,7 @@ TEST(pipeline_csharp_unknown_base_may_have_the_member) {
 }
 
 static const char *const cs_library_files[] = {"Aaa.cs", "Global.cs", "Logger.cs", "Logger2.cs",
-                                               "Svc.cs", "Tool.cs",   "Use.cs"};
+                                               "Svc.cs", "Tool.cs",   "Tool2.cs",  "Use.cs"};
 static const char *const cs_library_contents[] = {
     ("namespace N.Aaa;\n"
      "\n"
@@ -45098,9 +45098,14 @@ static const char *const cs_library_contents[] = {
      "}\n"),
     ("namespace N.Tools;\n"
      "\n"
-     "public class Saw\n"
+     "public partial class Saw\n"
      "{\n"
      "    public void Info() { }\n"
+     "}\n"),
+    ("namespace N.Tools;\n"
+     "\n"
+     "public partial class Saw\n"
+     "{\n"
      "}\n"),
     ("using N.Web;\n"
      "\n"
@@ -45116,11 +45121,11 @@ static const cs_wanted_call_t cs_library_calls[] = {
     {"Use.Use.Library", "Logger2.Logger.Info", false},
     {"Use.Use.Project", "Tool.Saw.Info", true}};
 
-/* Logger comes from Serilog.Core, and two project classes have that name: neither
- * is meant. A name that the project has once is still found, as with a `global
- * using` in another file. */
+/* The parts of a `partial` class are one class. Logger comes from Serilog.Core, and two project
+ * classes have that name: neither is meant. A name that the project has once is still found, as
+ * with a `global using` in another file. */
 TEST(pipeline_csharp_member_type_out_of_sight_is_not_guessed) {
-    ASSERT_TRUE(cs_calls_on_routes(cs_library_files, cs_library_contents, 7, cs_library_calls,
+    ASSERT_TRUE(cs_calls_on_routes(cs_library_files, cs_library_contents, 8, cs_library_calls,
                                    (int)(sizeof(cs_library_calls) / sizeof(cs_library_calls[0]))));
     PASS();
 }

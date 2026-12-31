@@ -698,7 +698,6 @@ static const char *cs_resolve_type_name_plain(CSLSPContext *ctx, const char *raw
             const CBMRegisteredType *best = NULL;
             int best_score = -1;
             int best_idx = -1;
-            int found = 0;
             const char *namespace_dotted = cs_namespace_qn(ctx);
             /* Candidates come from the type short-name index, not a scan over
              * every registered type: against the shared Tier-2 registry this
@@ -716,7 +715,11 @@ static const char *cs_resolve_type_name_plain(CSLSPContext *ctx, const char *raw
                 const CBMRegisteredType *cand = &ts_it.reg->types[i];
                 if (!cand->short_name || strcmp(cand->short_name, the_short) != 0)
                     continue;
-                if (found++ > 0 && ctx->only_unique_short_name) {
+                /* The parts of one `partial` type are one. */
+                bool part = best && best->namespace_qn && best->namespace_qn[0] &&
+                            cand->namespace_qn &&
+                            strcmp(best->namespace_qn, cand->namespace_qn) == 0;
+                if (best && !part && ctx->only_unique_short_name) {
                     best = NULL;
                     break;
                 }
