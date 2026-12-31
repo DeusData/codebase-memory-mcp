@@ -1602,7 +1602,10 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
      * file's methods get their HANDLES by it (create_grpc_handles).
      *
      * And the type of a Go field that may hold an HTTP handler: a re-resolved
-     * route finds its handler by it (go_handler_field). */
+     * route finds its handler by it (go_handler_field).
+     *
+     * And the type of a C++ field: `grid(i)` in a re-resolved file reads an array
+     * member and calls a function pointer (cbm_cpp_field_node_callable). */
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(
             db,
@@ -1642,6 +1645,12 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
             " WHEN label = 'Field' AND file_path LIKE '%.go'"
             " AND (instr(properties, '\"return_type\":\"http.Handler') > 0"
             " OR instr(properties, 'http.ResponseWriter') > 0)"
+            " THEN json_object('return_type', json_extract(properties, '$.return_type'))"
+            " WHEN label = 'Field' AND (file_path LIKE '%.h' OR file_path LIKE '%.hh'"
+            " OR file_path LIKE '%.h__' OR file_path LIKE '%.cc' OR file_path LIKE '%.c__'"
+            " OR file_path LIKE '%.cppm' OR file_path LIKE '%.ccm' OR file_path LIKE '%.i__'"
+            " OR file_path LIKE '%.cu' OR file_path LIKE '%.cuh')"
+            " AND instr(properties, '\"return_type\"') > 0"
             " THEN json_object('return_type', json_extract(properties, '$.return_type')) END,"
             " start_line, end_line,"
             " CASE WHEN label IN ('Method','Variable')"

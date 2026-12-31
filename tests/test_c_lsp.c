@@ -18016,7 +18016,8 @@ TEST(clsp_qualified_type_annotations_skip_dead_registry_lookup) {
     printf("    qualified_types (N=%d): work=%llu real=%d\n", N, (unsigned long long)work,
            resolved);
     ASSERT_EQ(resolved, 2 * N);
-    ASSERT_LT(work, (uint64_t)20000);
+    /* 43 steps for each function; the lookup would add three. */
+    ASSERT_LT(work, (uint64_t)22000);
     cbm_free_result(r);
     PASS();
 }

@@ -503,6 +503,40 @@ TEST(update_repair_go_sibling_import_parallel) {
     PASS();
 }
 
+/* ── C++: a re-resolved file reads an array member and calls a function
+ *    pointer of a kept header; only the declared types tell the two apart ── */
+
+static const ur_file_t cpp_field_files[] = {
+    {"grid.hpp", "#pragma once\ntemplate <class T> struct Grid { T& operator()(int i); };\n"
+                 "struct Plan { Grid<double> cells; void (*notify)(int); };\n"},
+    {"box.hpp", "#pragma once\n#include \"grid.hpp\"\nstruct Box { Plan plan; int rest; };\n"},
+    {"use.cpp", "#include \"box.hpp\"\ndouble read(Plan* p) { return p->cells(3); }\n"
+                "void tell(Plan& p) { p.notify(1); }\nint left(Box& b) { return b.rest; }\n"},
+};
+static const char *const cpp_field_wanted[] = {"USAGE urinc.use.read>urinc.grid.Plan.cells\n",
+                                               "CALLS urinc.use.tell>urinc.grid.Plan.notify\n",
+                                               NULL};
+static const ur_case_t cpp_field_case = {
+    cpp_field_files,
+    UR_COUNT(cpp_field_files),
+    "box.hpp",
+    "#pragma once\n#include \"grid.hpp\"\nstruct Box { Plan plan; long rest; };\n",
+    "pad%d.cpp",
+    "int pad%d() { return %d; }\n",
+    false,
+    cpp_field_wanted,
+    0};
+
+TEST(update_repair_cpp_member_types) {
+    ASSERT_TRUE(ur_case_run(&cpp_field_case, false));
+    PASS();
+}
+
+TEST(update_repair_cpp_member_types_parallel) {
+    ASSERT_TRUE(ur_case_run(&cpp_field_case, true));
+    PASS();
+}
+
 /* ── Rust: a trait implementation over a kept default (a removal falls
  *    back to a full rebuild in Rust, a re-typed definition repairs) ── */
 
@@ -974,6 +1008,8 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_failed_standin_load_rebuilds_parallel);
     RUN_TEST(update_repair_cpp);
     RUN_TEST(update_repair_cpp_parallel);
+    RUN_TEST(update_repair_cpp_member_types);
+    RUN_TEST(update_repair_cpp_member_types_parallel);
     RUN_TEST(update_repair_java);
     RUN_TEST(update_repair_java_parallel);
     RUN_TEST(update_repair_csharp);

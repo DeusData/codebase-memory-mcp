@@ -1135,11 +1135,21 @@ static inline const CBMResolvedCall *cbm_pipeline_find_lsp_reference(
  * resolvers join them by enclosing function and member name, which is exactly
  * the granularity of the function -> Field edge they emit. */
 
-/* FIELD_REFERENCE rows sorted by (caller, member name, target). A NULL `rows`
- * with a nonzero source array means the allocation failed and lookups scan the
- * array instead, so no typed edge is ever lost to an index. */
+/* What orders the rows of one (caller, member name). C++ and Rust publish a row
+ * per access, and a function may touch one field thousands of times: a lookup
+ * goes straight to the rows of its access, or from one target to the next. */
+enum {
+    CBM_FIELD_BY_TARGET = 0,
+    CBM_FIELD_BY_START,
+    CBM_FIELD_BY_END,
+    CBM_FIELD_ORDERS,
+};
+
+/* FIELD_REFERENCE rows sorted by (caller, member name), then in each of the
+ * orders above. A failed allocation makes the lookups scan the source array
+ * instead, so no typed edge is ever lost to an index. */
 typedef struct {
-    const CBMResolvedCall **rows;
+    const CBMResolvedCall **rows[CBM_FIELD_ORDERS];
     int count;
 } cbm_pipeline_lsp_field_index_t;
 
@@ -1154,7 +1164,7 @@ static inline int cbm_pipeline_lsp_field_key_cmp(const CBMResolvedCall *row, con
     return by_caller != 0 ? by_caller : strcmp(cbm_lsp_bare_segment(row->callee_qn), member);
 }
 
-static inline int cbm_pipeline_lsp_field_row_cmp(const void *left_ptr, const void *right_ptr) {
+static inline int cbm_pipeline_lsp_field_target_cmp(const void *left_ptr, const void *right_ptr) {
     const CBMResolvedCall *left = *(const CBMResolvedCall *const *)left_ptr;
     const CBMResolvedCall *right = *(const CBMResolvedCall *const *)right_ptr;
     int by_key = cbm_pipeline_lsp_field_key_cmp(left, right->caller_qn,
@@ -1162,11 +1172,37 @@ static inline int cbm_pipeline_lsp_field_row_cmp(const void *left_ptr, const voi
     return by_key != 0 ? by_key : strcmp(left->callee_qn, right->callee_qn);
 }
 
+static inline uint32_t cbm_pipeline_lsp_field_site(const CBMResolvedCall *row, int order) {
+    return order == CBM_FIELD_BY_START ? row->site_start_byte
+           : order == CBM_FIELD_BY_END ? row->site_end_byte
+                                       : 0;
+}
+
+static inline int cbm_pipeline_lsp_field_site_cmp(const void *left_ptr, const void *right_ptr,
+                                                  int order) {
+    const CBMResolvedCall *left = *(const CBMResolvedCall *const *)left_ptr;
+    const CBMResolvedCall *right = *(const CBMResolvedCall *const *)right_ptr;
+    int by_key = cbm_pipeline_lsp_field_key_cmp(left, right->caller_qn,
+                                                cbm_lsp_bare_segment(right->callee_qn));
+    uint32_t a = cbm_pipeline_lsp_field_site(left, order);
+    uint32_t b = cbm_pipeline_lsp_field_site(right, order);
+    return by_key != 0 ? by_key
+           : a != b    ? (a > b) - (a < b)
+                       : strcmp(left->callee_qn, right->callee_qn);
+}
+
+static inline int cbm_pipeline_lsp_field_start_cmp(const void *left_ptr, const void *right_ptr) {
+    return cbm_pipeline_lsp_field_site_cmp(left_ptr, right_ptr, CBM_FIELD_BY_START);
+}
+
+static inline int cbm_pipeline_lsp_field_end_cmp(const void *left_ptr, const void *right_ptr) {
+    return cbm_pipeline_lsp_field_site_cmp(left_ptr, right_ptr, CBM_FIELD_BY_END);
+}
+
 /* False means only allocation failure; lookups then take the linear path. */
 static inline bool cbm_pipeline_lsp_field_index_build(const CBMResolvedCallArray *arr,
                                                       cbm_pipeline_lsp_field_index_t *index) {
-    index->rows = NULL;
-    index->count = 0;
+    *index = (cbm_pipeline_lsp_field_index_t){0};
     int field_count = 0;
     for (int i = 0; arr && i < arr->count; i++) {
         if (cbm_pipeline_lsp_field_row_usable(&arr->items[i])) {
@@ -1177,7 +1213,7 @@ static inline bool cbm_pipeline_lsp_field_index_build(const CBMResolvedCallArray
         return true;
     }
     const CBMResolvedCall **rows = (const CBMResolvedCall **)cbm_alloc(
-        CBM_MEM_CLASS_EXTRACT, (size_t)field_count * sizeof(*rows));
+        CBM_MEM_CLASS_EXTRACT, (size_t)field_count * CBM_FIELD_ORDERS * sizeof(*rows));
     if (!rows) {
         return false;
     }
@@ -1187,48 +1223,83 @@ static inline bool cbm_pipeline_lsp_field_index_build(const CBMResolvedCallArray
             rows[next++] = &arr->items[i];
         }
     }
-    qsort(rows, (size_t)field_count, sizeof(*rows), cbm_pipeline_lsp_field_row_cmp);
-    index->rows = rows;
+    static int (*const order_cmp[CBM_FIELD_ORDERS])(const void *, const void *) = {
+        cbm_pipeline_lsp_field_target_cmp, cbm_pipeline_lsp_field_start_cmp,
+        cbm_pipeline_lsp_field_end_cmp};
+    for (int order = 0; order < CBM_FIELD_ORDERS; order++) {
+        index->rows[order] = rows + ((size_t)order * (size_t)field_count);
+        if (order > 0) {
+            memcpy(index->rows[order], rows, (size_t)field_count * sizeof(*rows));
+        }
+        qsort(index->rows[order], (size_t)field_count, sizeof(*rows), order_cmp[order]);
+    }
     index->count = field_count;
     return true;
 }
 
 static inline void cbm_pipeline_lsp_field_index_free(cbm_pipeline_lsp_field_index_t *index) {
-    cbm_free(CBM_MEM_CLASS_EXTRACT, (void *)index->rows);
-    index->rows = NULL;
-    index->count = 0;
+    cbm_free(CBM_MEM_CLASS_EXTRACT, (void *)index->rows[0]); /* one block for all orders */
+    *index = (cbm_pipeline_lsp_field_index_t){0};
 }
 
-/* Walks the owner rows of one (function, member name). `index` NULL selects
- * the linear scan over `arr`. */
+/* Walks the owner rows of one (function, member name): those of the access that
+ * starts or ends at `site`, or, for CBM_FIELD_BY_TARGET, each owner once. `index`
+ * NULL selects the linear scan over `arr`. */
 typedef struct {
     const cbm_pipeline_lsp_field_index_t *index;
     const CBMResolvedCallArray *arr;
     const char *caller_qn;
     const char *member;
+    int order;
+    uint32_t site;
     int next;
-    uint32_t site_start_byte;
-    uint32_t site_end_byte;
 } cbm_pipeline_lsp_field_cursor_t;
+
+/* Where `row` stands to the rows the cursor asks for; `after` counts the rows of
+ * that owner as passed. */
+static inline int cbm_pipeline_lsp_field_cursor_cmp(const cbm_pipeline_lsp_field_cursor_t *cursor,
+                                                    const CBMResolvedCall *row, const char *after) {
+    int by_key = cbm_pipeline_lsp_field_key_cmp(row, cursor->caller_qn, cursor->member);
+    uint32_t site = cbm_pipeline_lsp_field_site(row, cursor->order);
+    if (by_key != 0 || site != cursor->site) {
+        return by_key != 0 ? by_key : (site > cursor->site) - (site < cursor->site);
+    }
+    return after && strcmp(row->callee_qn, after) <= 0 ? -1 : 0;
+}
+
+/* The first row at or after `cursor->next` that is not before the ones asked for. */
+static inline void cbm_pipeline_lsp_field_seek(cbm_pipeline_lsp_field_cursor_t *cursor,
+                                               const char *after) {
+    int low = cursor->next;
+    int high = cursor->index->count;
+    while (low < high) {
+        int middle = low + ((high - low) / 2);
+        if (cbm_pipeline_lsp_field_cursor_cmp(cursor, cursor->index->rows[cursor->order][middle],
+                                              after) < 0) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    cursor->next = low;
+}
+
+static inline cbm_pipeline_lsp_field_cursor_t cbm_pipeline_lsp_field_cursor_at(
+    const CBMResolvedCallArray *arr, const cbm_pipeline_lsp_field_index_t *index,
+    const char *caller_qn, const char *member, int order, uint32_t site) {
+    /* An access without a recorded position asks for every owner. */
+    cbm_pipeline_lsp_field_cursor_t cursor = {
+        index, arr, caller_qn, member, site > 0 ? order : CBM_FIELD_BY_TARGET, site, 0};
+    if (index && caller_qn && member) {
+        cbm_pipeline_lsp_field_seek(&cursor, NULL);
+    }
+    return cursor;
+}
 
 static inline cbm_pipeline_lsp_field_cursor_t cbm_pipeline_lsp_field_cursor(
     const CBMResolvedCallArray *arr, const cbm_pipeline_lsp_field_index_t *index,
     const char *caller_qn, const char *member) {
-    cbm_pipeline_lsp_field_cursor_t cursor = {index, arr, caller_qn, member, 0, 0, 0};
-    if (index && caller_qn && member) {
-        int low = 0;
-        int high = index->count;
-        while (low < high) {
-            int middle = low + (high - low) / 2;
-            if (cbm_pipeline_lsp_field_key_cmp(index->rows[middle], caller_qn, member) < 0) {
-                low = middle + 1;
-            } else {
-                high = middle;
-            }
-        }
-        cursor.next = low;
-    }
-    return cursor;
+    return cbm_pipeline_lsp_field_cursor_at(arr, index, caller_qn, member, CBM_FIELD_BY_TARGET, 0);
 }
 
 static inline const CBMResolvedCall *cbm_pipeline_lsp_field_next(
@@ -1236,19 +1307,20 @@ static inline const CBMResolvedCall *cbm_pipeline_lsp_field_next(
     if (!cursor->caller_qn || !cursor->member) {
         return NULL;
     }
-    int count = cursor->index ? cursor->index->count : cursor->arr ? cursor->arr->count : 0;
-    while (cursor->next < count) {
-        const CBMResolvedCall *row =
-            cursor->index ? cursor->index->rows[cursor->next] : &cursor->arr->items[cursor->next];
-        bool named = cbm_pipeline_lsp_field_row_usable(row) &&
-                     cbm_pipeline_lsp_field_key_cmp(row, cursor->caller_qn, cursor->member) == 0;
-        if (cursor->index && !named) {
+    if (cursor->index) {
+        const CBMResolvedCall *row = cursor->next < cursor->index->count
+                                         ? cursor->index->rows[cursor->order][cursor->next]
+                                         : NULL;
+        if (!row || cbm_pipeline_lsp_field_cursor_cmp(cursor, row, NULL) != 0) {
             return NULL;
         }
-        cursor->next++;
-        if (named &&
-            (!cursor->site_start_byte || row->site_start_byte == cursor->site_start_byte) &&
-            (!cursor->site_end_byte || row->site_end_byte == cursor->site_end_byte)) {
+        cbm_pipeline_lsp_field_seek(cursor, row->callee_qn);
+        return row;
+    }
+    while (cursor->arr && cursor->next < cursor->arr->count) {
+        const CBMResolvedCall *row = &cursor->arr->items[cursor->next++];
+        if (cbm_pipeline_lsp_field_row_usable(row) &&
+            cbm_pipeline_lsp_field_cursor_cmp(cursor, row, NULL) == 0) {
             return row;
         }
     }
