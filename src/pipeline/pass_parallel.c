@@ -4526,6 +4526,9 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         cbm_svc_kind_t csvc;
         const char *svc_name = cbm_pipeline_service_name(call, lsp_target ? NULL : lsp,
                                                          !lsp_target && rust_external, &csvc);
+        csvc = cbm_pipeline_java_http_kind(lang, call, lsp, lsp_target, &lsp_index,
+                                           &result->resolved_calls, rc->main_gbuf, rc->project_name,
+                                           csvc);
         if (csvc == CBM_SVC_HTTP || csvc == CBM_SVC_ASYNC) {
             const char *cu = call->first_string_arg;
             bool chas_url = cu && cu[0] != '\0' &&
@@ -4535,10 +4538,10 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                 cbm_resolution_t svc_res = {.qualified_name = svc_name,
                                             .confidence = PP_HALF_CONF,
                                             .strategy = "service_pattern"};
-                site_evidence->calls_emitted |= emit_service_edge(
-                    ws->local_edge_buf, source_node, source_node, call, &svc_res, module_qn,
-                    rc->project_name, result, rc->registry, rc->main_gbuf, imp_keys, imp_vals,
-                    imp_count, false, route_mount, lang);
+                /* The receiver may be known only by type (#2668). Reclassifying
+                 * the spelling in emit_service_edge would lose that evidence. */
+                emit_http_async_service_edge(ws->local_edge_buf, source_node, call, &svc_res, csvc,
+                                             cu);
                 continue;
             }
         }

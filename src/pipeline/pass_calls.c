@@ -429,6 +429,59 @@ static bool pc_plain_receiver(const char *callee, const char *dot, char *recv, s
     return true;
 }
 
+/* #2668. Extraction knows the request shape and its URL. Only the Java
+ * resolver knows which type the receiver denotes here, including a shadowed
+ * field or a local declared with var. Keep the call's spelling on the edge. */
+cbm_svc_kind_t cbm_pipeline_java_http_kind(CBMLanguage lang, const CBMCall *call,
+                                           const CBMResolvedCall *lsp,
+                                           const cbm_gbuf_node_t *target,
+                                           const cbm_pipeline_lsp_index_t *idx,
+                                           const CBMResolvedCallArray *arr, const cbm_gbuf_t *gbuf,
+                                           const char *project, cbm_svc_kind_t fallback) {
+    if (lang != CBM_LANG_JAVA || !call->http_method || !call->first_string_arg ||
+        !call->callee_name || target) {
+        return fallback;
+    }
+    if (cbm_pipeline_java_external_target(lang, lsp)) {
+        const char *qn = lsp->callee_qn;
+        if (strcmp(qn, "okhttp3.OkHttpClient.newCall") == 0 ||
+            cbm_str_starts_with(qn, "org.springframework.web.client.RestTemplate.") ||
+            cbm_str_starts_with(qn, "org.springframework.web.client.RestOperations.")) {
+            return CBM_SVC_HTTP;
+        }
+        /* A variable named httpClient may be a Lookup. Its type wins. */
+        return CBM_SVC_NONE;
+    }
+
+    /* A jar gives us no return signature for builder.build(). Match the
+     * inner call at its exact span: Java's callee is the verbatim receiver
+     * followed by '.' and the method name (extract_callee_from_fields).
+     * Never infer an HTTP client from an arbitrary build() or a namesake. */
+    const char *dot = strrchr(call->callee_name, '.');
+    size_t len = dot ? (size_t)(dot - call->callee_name) : 0;
+    if (lsp || len == 0 || dot[-SKIP_ONE] != ')' || strcmp(dot, ".newCall") == 0 ||
+        call->site_end_byte <= call->site_start_byte ||
+        len >= call->site_end_byte - call->site_start_byte) {
+        return fallback;
+    }
+    CBMCall build = {
+        .callee_name = "build",
+        .enclosing_func_qn = call->enclosing_func_qn,
+        .site_start_byte = call->site_start_byte,
+        .site_end_byte = call->site_start_byte + (uint32_t)len,
+        .source_origin = call->source_origin,
+        .requires_lsp_resolution = true,
+    };
+    const CBMResolvedCall *owner =
+        cbm_pipeline_lsp_index_find(idx, arr, &build, true, gbuf, project);
+    if (cbm_pipeline_java_external_target(lang, owner) &&
+        (cbm_str_ends_with(owner->callee_qn, "HttpClientBuilder.build") ||
+         cbm_str_ends_with(owner->callee_qn, "RestTemplateBuilder.build"))) {
+        return CBM_SVC_HTTP;
+    }
+    return fallback;
+}
+
 bool cbm_pipeline_http_client_call_url(const cbm_gbuf_t *gbuf, const char *project, const char *rel,
                                        const CBMFileResult *result, const char **imp_keys,
                                        const char **imp_vals, int imp_count, const CBMCall *call,
@@ -1161,7 +1214,8 @@ static int calls_emit_unresolved_service(cbm_pipeline_ctx_t *ctx, const CBMCall 
                                          const CBMFileResult *result, const char **imp_keys,
                                          const char **imp_vals, int imp_count,
                                          const char *route_mount, CBMLanguage lang,
-                                         bool rust_external, CBMCallEvidence *evidence) {
+                                         bool rust_external, cbm_svc_kind_t svc,
+                                         CBMCallEvidence *evidence) {
     /* Proven non-HTTP Rust external targets (std/seeded crates like HashMap::get)
      * are not route registrations; this assumes no router crate is seeded in
      * rust_crates_seed.c. MUST match pass_parallel.c. */
@@ -1169,7 +1223,8 @@ static int calls_emit_unresolved_service(cbm_pipeline_ctx_t *ctx, const CBMCall 
                                                 imp_vals, imp_count, route_mount, lang, evidence)) {
         return SKIP_ONE;
     }
-    cbm_svc_kind_t svc = cbm_service_pattern_match(call->callee_name);
+    /* Reuse the receiver-aware verdict. The spelling alone can contradict
+     * the external type the resolver proved at this call (#2668). */
     if (svc == CBM_SVC_NONE && cbm_service_pattern_is_global_fetch(call->callee_name)) {
         svc = CBM_SVC_HTTP;
     }
@@ -1679,6 +1734,8 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                                          call->callee_name, imp_keys, imp_count);
     cbm_svc_kind_t csvc;
     const char *svc_name = cbm_pipeline_service_name(call, lsp, rust_external, &csvc);
+    csvc = cbm_pipeline_java_http_kind(lang, call, lsp, NULL, lsp_index, lsp_calls, ctx->gbuf,
+                                       ctx->project_name, csvc);
     cbm_resolution_t svc_res = {.qualified_name = svc_name,
                                 .confidence = PC_SVC_PATTERN_CONF,
                                 .strategy = "service_pattern",
@@ -1799,7 +1856,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
          * sequential path minted zero Route nodes for such files. */
         if (calls_emit_unresolved_service(ctx, call, source_node, module_qn, result, imp_keys,
                                           imp_vals, imp_count, route_mount, lang, rust_external,
-                                          evidence)) {
+                                          csvc, evidence)) {
             return SKIP_ONE;
         }
         /* An unresolved route verb that registers nothing may still name a URL

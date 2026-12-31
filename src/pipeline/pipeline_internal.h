@@ -3381,6 +3381,14 @@ const CBMResolvedCall *cbm_pipeline_lsp_index_find(const cbm_pipeline_lsp_index_
                                                    const CBMCall *call, bool allow_tail,
                                                    const cbm_gbuf_t *gbuf,
                                                    const char *project_name);
+/* Refine the service classification with the Java receiver at this exact
+ * call site. Leave the spelling-based classification for untyped calls. */
+cbm_svc_kind_t cbm_pipeline_java_http_kind(CBMLanguage lang, const CBMCall *call,
+                                           const CBMResolvedCall *lsp,
+                                           const cbm_gbuf_node_t *target,
+                                           const cbm_pipeline_lsp_index_t *idx,
+                                           const CBMResolvedCallArray *arr, const cbm_gbuf_t *gbuf,
+                                           const char *project, cbm_svc_kind_t fallback);
 /* cbm_pipeline_php_receiver_type_unindexed's answer, from the index where the
  * index holds it and from that scan where it may not. */
 bool cbm_pipeline_lsp_index_php_receiver_unindexed(const cbm_pipeline_lsp_index_t *idx,
