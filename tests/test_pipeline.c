@@ -44917,6 +44917,50 @@ TEST(pipeline_csharp_unknown_base_is_not_the_callers_class) {
     PASS();
 }
 
+static const char *const cs_nearer_files[] = {"Aaa.cs", "Outer.cs", "Tool.cs"};
+static const char *const cs_nearer_contents[] = {("namespace N.Aaa;\n"
+                                                  "\n"
+                                                  "public class Aaa\n"
+                                                  "{\n"
+                                                  "    public void Go() { }\n"
+                                                  "}\n"),
+                                                 ("using N.T;\n"
+                                                  "using Pack;\n"
+                                                  "\n"
+                                                  "namespace N.L;\n"
+                                                  "\n"
+                                                  "public class Outer\n"
+                                                  "{\n"
+                                                  "    static Tool Item;\n"
+                                                  "\n"
+                                                  "    public class Inner : PackageBase\n"
+                                                  "    {\n"
+                                                  "        public void Unknown() { Item.Go(); }\n"
+                                                  "    }\n"
+                                                  "\n"
+                                                  "    public class Plain\n"
+                                                  "    {\n"
+                                                  "        public void Known() { Item.Go(); }\n"
+                                                  "    }\n"
+                                                  "}\n"),
+                                                 ("namespace N.T;\n"
+                                                  "\n"
+                                                  "public class Tool\n"
+                                                  "{\n"
+                                                  "    public void Go() { }\n"
+                                                  "}\n")};
+static const cs_wanted_call_t cs_nearer_calls[] = {
+    {"Outer.Outer.Plain.Known", "Tool.Tool.Go", true},
+    {"Outer.Outer.Inner.Unknown", "Tool.Tool.Go", false}};
+
+/* Inner's base is not known: `Item` may be a member of it, and is then not the
+ * one of the class around. */
+TEST(pipeline_csharp_unknown_base_may_have_the_member) {
+    ASSERT_TRUE(cs_calls_on_routes(cs_nearer_files, cs_nearer_contents, 3, cs_nearer_calls,
+                                   (int)(sizeof(cs_nearer_calls) / sizeof(cs_nearer_calls[0]))));
+    PASS();
+}
+
 /* C# local functions do not have graph nodes yet. Their calls must stay
  * attributed to the enclosing method, whose definition span contains the call
  * site, instead of falling back to the file node (#2964). */
@@ -62291,6 +62335,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_calls_inside_nested_type_issue2876);
     RUN_TEST(pipeline_csharp_member_of_cross_file_base_issue2876);
     RUN_TEST(pipeline_csharp_member_type_is_read_with_its_files_usings);
+    RUN_TEST(pipeline_csharp_unknown_base_may_have_the_member);
     RUN_TEST(pipeline_csharp_unknown_base_is_not_the_callers_class);
     RUN_TEST(pipeline_csharp_return_type_of_the_overload_that_fits);
     RUN_TEST(pipeline_csharp_only_parameters_are_counted);

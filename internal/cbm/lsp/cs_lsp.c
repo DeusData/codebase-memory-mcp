@@ -1622,6 +1622,10 @@ static const CBMType *cs_variable_type(CSLSPContext *ctx, const char *name) {
         if (member) {
             return member;
         }
+        /* A base that is not known may have a member of that name. */
+        if (!cs_ancestry_known(ctx, cls)) {
+            return NULL;
+        }
     }
     return NULL;
 }
