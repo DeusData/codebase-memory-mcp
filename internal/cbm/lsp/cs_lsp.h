@@ -89,9 +89,10 @@ typedef struct {
     char *probe;
     size_t probe_cap;
     /* The types the file declares, in the order they stand; listed when first
-     * asked for (cs_type_qn_at). */
+     * asked for (cs_type_qn_at), also when there are none. */
     cs_type_decl_t *type_decls;
     int type_decl_count;
+    bool type_decls_listed;
     /* The arguments of the call being resolved, plus one; 0 when no call is. A
      * method that cannot take that many is not its target (cs_method_of). */
     int call_args;

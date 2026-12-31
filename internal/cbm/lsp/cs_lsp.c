@@ -3138,9 +3138,11 @@ static bool cs_is_member_type_decl(const char *kind) {
  * a generic one with its arity (Outer`1.Inner). NULL when a name is missing. */
 static void cs_list_type_decls(CSLSPContext *ctx, TSNode root) {
     int cap = 0;
+    ctx->type_decls_listed = true;
     TSTreeCursor cur = ts_tree_cursor_new(root);
     bool more = true;
     while (more) {
+        CBM_LSP_WORK(1);
         TSNode n = ts_tree_cursor_current_node(&cur);
         if (ts_node_is_named(n) && cs_is_member_type_decl(ts_node_type(n))) {
             if (ctx->type_decl_count == cap) {
@@ -3186,7 +3188,7 @@ static void cs_list_type_decls(CSLSPContext *ctx, TSNode root) {
 /* The QN of the type `node` declares, or of the one whose body holds the member
  * `node`. NULL when there is none, or a name is missing. */
 static const char *cs_type_qn_at(CSLSPContext *ctx, TSNode node) {
-    if (!ctx->type_decls)
+    if (!ctx->type_decls_listed)
         cs_list_type_decls(ctx, ts_tree_root_node(node.tree));
     uint32_t start = ts_node_start_byte(node);
     int lo = 0;

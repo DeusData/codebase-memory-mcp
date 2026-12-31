@@ -2044,8 +2044,33 @@ TEST(cslsp_type_lookup_builds_names_in_place) {
     PASS();
 }
 
+/* A class whose last brace is missing: the parse has its members, but no class
+ * around them. That none is there is asked once, not again for every member. */
+TEST(cslsp_unfinished_class_is_walked_once) {
+    enum { MEMBERS = 1000 };
+    size_t cap = (size_t)MEMBERS * 48 + 64;
+    char *src = malloc(cap);
+    ASSERT_NOT_NULL(src);
+    size_t at = (size_t)snprintf(src, cap, "class A {\n");
+    for (int i = 0; i < MEMBERS; i++) {
+        at += (size_t)snprintf(src + at, cap - at, "void M%d() { }\nint P%d { get; }\n", i, i);
+    }
+    (void)cbm_lsp_work_take();
+    CBMFileResult *r = extract_cs(src);
+    uint64_t work = cbm_lsp_work_take();
+    free(src);
+    bool walked = r != NULL;
+    cbm_free_result(r);
+    printf("    work %llu\n", (unsigned long long)work);
+    ASSERT_TRUE(walked);
+    ASSERT(work > MEMBERS);
+    ASSERT(work < (uint64_t)MEMBERS * 100);
+    PASS();
+}
+
 SUITE(cs_lsp) {
     RUN_TEST(cslsp_deeply_nested_types_cost_no_cube);
+    RUN_TEST(cslsp_unfinished_class_is_walked_once);
     RUN_TEST(cslsp_type_lookup_builds_names_in_place);
     RUN_TEST(cslsp_usings_are_read_once_per_file);
     RUN_TEST(cslsp_local_method_via_new);
