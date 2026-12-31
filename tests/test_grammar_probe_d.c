@@ -1904,6 +1904,157 @@ TEST(probe_fortran_free_form_in_upper_f) {
     PASS();
 }
 
+/* VB.NET: `level(i)` reads the local array, whatever the case it is written in. */
+TEST(probe_vbnet_local_array_is_no_call) {
+    const GpdFile files[] = {
+        {"m.vb",
+         "Public Module M\n"
+         "    Public Function level(x As Integer) As Integer\n"
+         "        Return x\n"
+         "    End Function\n"
+         "    Public Function reads(i As Integer) As Integer\n"
+         "        Dim level() As Integer = {1, 2, 3}\n"
+         "        Return Level(i)\n"
+         "    End Function\n"
+         "    Public Function takes(level() As Integer) As Integer\n"
+         "        Return level(0)\n"
+         "    End Function\n"
+         "    Public Function calls(x As Integer) As Integer\n"
+         "        Return level(x)\n"
+         "    End Function\n"
+         "End Module\n"},
+    };
+    const GpdCall calls[] = {
+        {"reads", ".level", 0},
+        {"takes", ".level", 0},
+        {"calls", ".level", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* MATLAB: a variable is indexed as a function is called. */
+TEST(probe_matlab_local_array_is_no_call) {
+    const GpdFile files[] = {
+        {"m.m",
+         "function y = calls(x)\n"
+         "    y = level(x);\n"
+         "end\n"
+         "function y = reads(i)\n"
+         "    level = [1 2 3];\n"
+         "    y = level(i);\n"
+         "end\n"
+         "function y = takes(level)\n"
+         "    y = level(1);\n"
+         "end\n"
+         "function y = level(x)\n"
+         "    y = x + 1;\n"
+         "end\n"},
+    };
+    const GpdCall calls[] = {
+        {"reads", ".level", 0},
+        {"takes", ".level", 0},
+        {"calls", ".level", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Scala: `level(i)` on a val is an apply of the val; a local def is a function. */
+TEST(probe_scala_local_value_is_no_call) {
+    const GpdFile files[] = {
+        {"Lib.scala",
+         "package app\n"
+         "object Lib {\n"
+         "  def level(x: Int): Int = {\n"
+         "    x + 1\n"
+         "  }\n"
+         "}\n"},
+        {"Main.scala",
+         "package app\n"
+         "import app.Lib._\n"
+         "object Main {\n"
+         "  def reads(i: Int): Int = {\n"
+         "    val level = Array(1, 2, 3)\n"
+         "    level(i)\n"
+         "  }\n"
+         "  def calls(x: Int): Int = {\n"
+         "    level(x)\n"
+         "  }\n"
+         "}\n"},
+    };
+    const GpdCall calls[] = {
+        {"reads", ".level", 0},
+        {"calls", ".level", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Ada: an array component and a function call are written alike. */
+TEST(probe_ada_local_array_is_no_call) {
+    const GpdFile files[] = {
+        {"m.adb",
+         "package body M is\n"
+         "   function level (x : Integer) return Integer is\n"
+         "   begin\n"
+         "      return x + 1;\n"
+         "   end level;\n"
+         "   function reads (i : Integer) return Integer is\n"
+         "      level : array (1 .. 3) of Integer := (1, 2, 3);\n"
+         "   begin\n"
+         "      return level (i);\n"
+         "   end reads;\n"
+         "   function calls (x : Integer) return Integer is\n"
+         "   begin\n"
+         "      return level (x);\n"
+         "   end calls;\n"
+         "end M;\n"},
+    };
+    const GpdCall calls[] = {
+        {"reads", ".level", 0},
+        {"calls", ".level", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Fortran: a declaration with dimensions makes an array. One without them may state the
+ * type of an external function, which `level(i)` then calls. */
+TEST(probe_fortran_local_array_is_no_call) {
+    const GpdFile files[] = {
+        {"m.f90",
+         "integer function level(x)\n"
+         "    integer, intent(in) :: x\n"
+         "    level = x + 1\n"
+         "end function level\n"
+         "integer function reads(i)\n"
+         "    integer, intent(in) :: i\n"
+         "    integer :: LEVEL(3)\n"
+         "    LEVEL = 1\n"
+         "    reads = level(i)\n"
+         "end function reads\n"
+         "integer function attribute(i)\n"
+         "    integer, intent(in) :: i\n"
+         "    integer, dimension(3) :: level\n"
+         "    level = 1\n"
+         "    attribute = level(i)\n"
+         "end function attribute\n"
+         "integer function typed(i)\n"
+         "    integer, intent(in) :: i\n"
+         "    integer :: level\n"
+         "    typed = level(i)\n"
+         "end function typed\n"},
+    };
+    const GpdCall calls[] = {
+        {"reads", ".level", 0},
+        {"attribute", ".level", 0},
+        {"typed", ".level", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
 SUITE(grammar_probe_d) {
     /* Agda (.agda) */
     RUN_TEST(probe_agda_function);
@@ -2032,4 +2183,10 @@ SUITE(grammar_probe_d) {
 
     RUN_TEST(probe_fortran_fixed_form);
     RUN_TEST(probe_fortran_free_form_in_upper_f);
+
+    RUN_TEST(probe_vbnet_local_array_is_no_call);
+    RUN_TEST(probe_matlab_local_array_is_no_call);
+    RUN_TEST(probe_scala_local_value_is_no_call);
+    RUN_TEST(probe_ada_local_array_is_no_call);
+    RUN_TEST(probe_fortran_local_array_is_no_call);
 }

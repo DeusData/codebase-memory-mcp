@@ -221,6 +221,14 @@ typedef enum {
     CBM_LANG_COUNT
 } CBMLanguage;
 
+/* Languages that write an element read and a call alike, `name(i)`. A name that
+ * a local variable or a parameter binds is indexed there, never called, so a
+ * call record of it names no definition of the project. */
+static inline bool cbm_lang_indexes_with_parens(CBMLanguage lang) {
+    return lang == CBM_LANG_VB6 || lang == CBM_LANG_VISUALBASIC || lang == CBM_LANG_FORTRAN ||
+           lang == CBM_LANG_MATLAB || lang == CBM_LANG_ADA || lang == CBM_LANG_SCALA;
+}
+
 // --- Extraction result structs ---
 
 typedef struct {

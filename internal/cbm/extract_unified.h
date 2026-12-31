@@ -135,6 +135,8 @@ typedef struct {
      * (`const [open, setOpen] = useState()`). No project definition carries
      * the name through this binding, so a bare call of it cannot be placed by
      * short name. Before `name`, it sits in the padding after active_end. */
+    bool names_local_value; // languages that index with `name(i)`: a variable or a parameter
+    bool names_definition;  // a function, a class or an import of that name
     bool names_no_definition;
     bool js_local_target : 1;
     bool js_loader : 1;
