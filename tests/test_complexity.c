@@ -2624,6 +2624,48 @@ TEST(complexity_python_nested_class_base_lookup_is_linear) {
     ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
     PASS();
 }
+/* Many imports of one package that the project does not hold: the file's import
+ * map asks once what they bind. */
+static const char *cx_line_py_outside_package(char *out, size_t cap, int i) {
+    snprintf(out, cap, "import google.part_%d\n", i);
+    return out;
+}
+static uint64_t cx_py_import_map_steps(int lines, int *count) {
+    char *source = cx_lines_text("", cx_line_py_outside_package, "", lines);
+    CBMFileResult *result = source ? cbm_extract_file(source, (int)strlen(source), CBM_LANG_PYTHON,
+                                                      "proj", "use.py", 0, NULL, NULL)
+                                   : NULL;
+    cbm_gbuf_t *gbuf = cbm_gbuf_new("proj", "/unused");
+    const char **keys = NULL;
+    const char **vals = NULL;
+    uint64_t steps = 0;
+    *count = -1;
+    if (result && gbuf && result->imports.count == lines) {
+        (void)cbm_lsp_work_take();
+        cbm_pxc_build_import_map_ex(gbuf, NULL, "proj", "use.py", CBM_LANG_PYTHON, result, true,
+                                    &keys, &vals, count);
+        steps = cbm_lsp_work_take();
+        cbm_pxc_free_import_map(keys, vals, *count);
+    }
+    cbm_gbuf_free(gbuf);
+    if (result)
+        cbm_free_result(result);
+    free(source);
+    return steps;
+}
+TEST(complexity_python_import_map_of_one_outside_package_is_linear) {
+    int counts[2];
+    uint64_t first = cx_py_import_map_steps(CX_BINDING_LINES, &counts[0]);
+    uint64_t second = cx_py_import_map_steps(CX_BINDING_LINES * 2, &counts[1]);
+    double ratio = cx_ratio((double)second, (double)first);
+    printf("    import map: steps %llu -> %llu (ratio %.2f)\n", (unsigned long long)first,
+           (unsigned long long)second, ratio);
+    ASSERT_EQ(counts[0], 0);
+    ASSERT_EQ(counts[1], 0);
+    ASSERT_GTE(first, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
 /* One statement can hold them all: generated SDK packages re-export thousands of names. */
 TEST(complexity_python_pass_wide_from_import_is_linear) {
     uint64_t base = 0;
@@ -3107,6 +3149,7 @@ SUITE(complexity_b) {
     RUN_TEST(complexity_python_pass_lambda_of_another_function_is_linear);
     RUN_TEST(complexity_python_pass_shared_bases_are_asked_once);
     RUN_TEST(complexity_python_nested_class_base_lookup_is_linear);
+    RUN_TEST(complexity_python_import_map_of_one_outside_package_is_linear);
     RUN_TEST(complexity_python_pass_wide_from_import_is_linear);
     RUN_TEST(complexity_go_import_uses_are_linear);
     RUN_TEST(complexity_go_pass_registration_is_linear);
