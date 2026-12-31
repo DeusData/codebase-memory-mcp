@@ -62,6 +62,7 @@ static void process_field_decl(JavaLSPContext *ctx, TSNode node);
 static void process_local_var_decl(JavaLSPContext *ctx, TSNode node);
 static void process_enhanced_for(JavaLSPContext *ctx, TSNode node);
 static void process_block(JavaLSPContext *ctx, TSNode node);
+static void java_walk_cond(JavaLSPContext *ctx, TSNode e, bool when, bool calls);
 static void java_emit_resolved(JavaLSPContext *ctx, const char *callee_qn, const char *strategy,
                                float confidence);
 static void java_emit_unresolved(JavaLSPContext *ctx, const char *expr_text, const char *reason);
@@ -2164,12 +2165,19 @@ static const CBMType *eval_cast(JavaLSPContext *ctx, TSNode node) {
 }
 
 static const CBMType *eval_ternary(JavaLSPContext *ctx, TSNode node) {
+    TSNode cond = ts_node_child_by_field_name(node, "condition", 9);
     TSNode then_n = ts_node_child_by_field_name(node, "consequence", 11);
     TSNode else_n = ts_node_child_by_field_name(node, "alternative", 11);
+    CBMScope *saved = ctx->current_scope;
+    java_walk_cond(ctx, cond, true, false);
     const CBMType *t = java_eval_expr_type(ctx, then_n);
+    ctx->current_scope = saved;
     if (t && !cbm_type_is_unknown(t))
         return t;
-    return java_eval_expr_type(ctx, else_n);
+    java_walk_cond(ctx, cond, false, false);
+    t = java_eval_expr_type(ctx, else_n);
+    ctx->current_scope = saved;
+    return t;
 }
 
 static bool is_string_concat(JavaLSPContext *ctx, TSNode node) {
@@ -2384,14 +2392,157 @@ static void process_enhanced_for(JavaLSPContext *ctx, TSNode node) {
     cbm_scope_bind(ctx->current_scope, vname, t ? t : cbm_type_unknown());
 }
 
+/* ── Pattern variables ────────────────────────────────────────────── */
+
+/* Each variable gets its own frame, so restoring the scope drops it. A `var`
+ * component stays unbound: record components are not in the registry. */
+static void java_bind_pattern_var(JavaLSPContext *ctx, TSNode type, TSNode name) {
+    char *tn = ts_node_is_null(type) ? NULL : java_node_text(ctx, type);
+    char *vn = ts_node_is_null(name) ? NULL : java_node_text(ctx, name);
+    if (!tn || !vn || strcmp(tn, "var") == 0)
+        return;
+    const CBMType *t = java_parse_type_node(ctx, type);
+    ctx->current_scope = cbm_scope_push(ctx->arena, ctx->current_scope);
+    cbm_scope_bind(ctx->current_scope, vn, t);
+}
+
+/* `Dog d` or `Pair(Dog a, Pair(Cat b, _))`. */
+static void java_bind_pattern(JavaLSPContext *ctx, TSNode pat) {
+    if (ts_node_is_null(pat) || ctx->walk_depth >= JAVA_LSP_MAX_WALK_DEPTH)
+        return;
+    const char *kind = ts_node_type(pat);
+    uint32_t n = ts_node_named_child_count(pat);
+    if (strcmp(kind, "type_pattern") == 0 || strcmp(kind, "record_pattern_component") == 0) {
+        if (n > 1)
+            java_bind_pattern_var(ctx, ts_node_named_child(pat, n - 2),
+                                  ts_node_named_child(pat, n - 1));
+        return;
+    }
+    ctx->walk_depth++;
+    for (uint32_t i = 0; i < n; i++)
+        java_bind_pattern(ctx, ts_node_named_child(pat, i));
+    ctx->walk_depth--;
+}
+
+/* '&' for `&&`, '|' for `||`, '!' for `!`, else 0. */
+static char java_logic_op(TSNode e) {
+    TSNode op = ts_node_child_by_field_name(e, "operator", 8);
+    const char *s = ts_node_is_null(op) ? "" : ts_node_type(op);
+    return strcmp(s, "&&") == 0 || strcmp(s, "||") == 0 || strcmp(s, "!") == 0 ? s[0] : 0;
+}
+
+/* Walk a condition or a switch label. The variables it introduces when it is
+ * `when` stay in scope (JLS 6.3.1). Without `calls` it only binds them: the
+ * calls of a condition are emitted once. */
+static void java_walk_cond(JavaLSPContext *ctx, TSNode e, bool when, bool calls) {
+    if (ts_node_is_null(e) || ctx->walk_depth >= JAVA_LSP_MAX_WALK_DEPTH)
+        return;
+    const char *kind = ts_node_type(e);
+    char op = java_logic_op(e);
+    if (!op && strcmp(kind, "parenthesized_expression") != 0 && strcmp(kind, "guard") != 0 &&
+        strcmp(kind, "switch_label") != 0) {
+        if (calls)
+            java_resolve_calls_in_node(ctx, e);
+        if (when && strcmp(kind, "pattern") == 0) {
+            java_bind_pattern(ctx, e);
+        } else if (when && strcmp(kind, "instanceof_expression") == 0) {
+            java_bind_pattern_var(ctx, ts_node_child_by_field_name(e, "right", 5),
+                                  ts_node_child_by_field_name(e, "name", 4));
+            java_bind_pattern(ctx, ts_node_child_by_field_name(e, "pattern", 7));
+        }
+        return;
+    }
+
+    /* b runs in `a && b` when a is true, in `a || b` when a is false. Only that
+     * outcome of the whole introduces anything. */
+    bool pair = op == '&' || op == '|';
+    bool in = pair ? op == '&' : when != (op == '!');
+    if (pair && in != when && !calls)
+        return;
+    CBMScope *saved = ctx->current_scope;
+    ctx->walk_depth++;
+    uint32_t n = ts_node_named_child_count(e);
+    for (uint32_t i = 0; i < n; i++)
+        java_walk_cond(ctx, ts_node_named_child(e, i), in, calls);
+    ctx->walk_depth--;
+    if (pair && in != when)
+        ctx->current_scope = saved;
+}
+
+/* Can control run off the end of `s`? A loop, `switch` or `try` counts as yes. */
+static bool java_completes(TSNode s, int depth) {
+    while (!ts_node_is_null(s) && depth < JAVA_LSP_MAX_WALK_DEPTH) {
+        const char *kind = ts_node_type(s);
+        if (strcmp(kind, "block") == 0) {
+            uint32_t n = ts_node_named_child_count(s);
+            TSNode last = {0};
+            while (n > 0 && (ts_node_is_null(last) || ts_node_is_extra(last)))
+                last = ts_node_named_child(s, --n);
+            s = last;
+        } else if (strcmp(kind, "if_statement") == 0) {
+            TSNode alt = ts_node_child_by_field_name(s, "alternative", 11);
+            if (ts_node_is_null(alt) ||
+                java_completes(ts_node_child_by_field_name(s, "consequence", 11), depth + 1))
+                return true;
+            s = alt;
+        } else {
+            return strcmp(kind, "return_statement") != 0 && strcmp(kind, "throw_statement") != 0 &&
+                   strcmp(kind, "break_statement") != 0 &&
+                   strcmp(kind, "continue_statement") != 0 && strcmp(kind, "yield_statement") != 0;
+        }
+    }
+    return true;
+}
+
+/* Keep what an `if` hands to the statements behind it, like d in
+ * `if (!(o instanceof Dog d)) return;` (JLS 6.3.2.2). */
+static void java_bind_after_if(JavaLSPContext *ctx, TSNode node) {
+    if (strcmp(ts_node_type(node), "if_statement") != 0)
+        return;
+    TSNode cond = ts_node_child_by_field_name(node, "condition", 9);
+    for (int when = 0; when < 2; when++) {
+        TSNode other = ts_node_child_by_field_name(node, when ? "alternative" : "consequence", 11);
+        CBMScope *saved = ctx->current_scope;
+        java_walk_cond(ctx, cond, when, false);
+        if (ctx->current_scope != saved && java_completes(other, 0))
+            ctx->current_scope = saved;
+    }
+}
+
+/* Walk an `if`, `?:`, loop or switch arm. Its pattern variables end with it. */
+static void java_walk_scoped(JavaLSPContext *ctx, TSNode node) {
+    CBMScope *saved = ctx->current_scope;
+    TSNode cond = ts_node_child_by_field_name(node, "condition", 9);
+    TSNode alt = ts_node_child_by_field_name(node, "alternative", 11);
+    uint32_t n = ts_node_named_child_count(node);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode c = ts_node_named_child(node, i);
+        if (ts_node_eq(c, cond) || strcmp(ts_node_type(c), "switch_label") == 0) {
+            java_walk_cond(ctx, c, true, true);
+            continue;
+        }
+        if (ts_node_eq(c, alt)) {
+            ctx->current_scope = saved;
+            java_walk_cond(ctx, cond, false, false);
+        }
+        java_resolve_calls_in_node(ctx, c);
+        if (ts_node_is_null(cond)) /* a switch arm is a list of statements */
+            java_bind_after_if(ctx, c);
+    }
+    ctx->current_scope = saved;
+}
+
 static void process_block(JavaLSPContext *ctx, TSNode node) {
     CBMScope *saved = ctx->current_scope;
     ctx->current_scope = cbm_scope_push(ctx->arena, saved);
     uint32_t n = ts_node_named_child_count(node);
     /* The call walk binds the statement itself. Binding it here as well walked a
      * nested block twice, so 2^depth times in all. */
-    for (uint32_t i = 0; i < n; i++)
-        java_resolve_calls_in_node(ctx, ts_node_named_child(node, i));
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode c = ts_node_named_child(node, i);
+        java_resolve_calls_in_node(ctx, c);
+        java_bind_after_if(ctx, c);
+    }
     ctx->current_scope = saved;
 }
 
@@ -4224,6 +4375,20 @@ static void java_resolve_calls_in_node_inner(JavaLSPContext *ctx, TSNode node) {
     /* Don't double-walk blocks (process_block handles its own scope). */
     if (strcmp(kind, "block") == 0)
         return;
+
+    if (strcmp(kind, "if_statement") == 0 || strcmp(kind, "ternary_expression") == 0 ||
+        strcmp(kind, "while_statement") == 0 || strcmp(kind, "for_statement") == 0 ||
+        strcmp(kind, "do_statement") == 0 || strcmp(kind, "enhanced_for_statement") == 0 ||
+        strcmp(kind, "switch_rule") == 0 || strcmp(kind, "switch_block_statement_group") == 0) {
+        java_walk_scoped(ctx, node);
+        return;
+    }
+    if (strcmp(kind, "binary_expression") == 0 && java_logic_op(node)) {
+        CBMScope *saved = ctx->current_scope;
+        java_walk_cond(ctx, node, true, true);
+        ctx->current_scope = saved;
+        return;
+    }
 
     uint32_t n = ts_node_named_child_count(node);
     for (uint32_t i = 0; i < n; i++) {

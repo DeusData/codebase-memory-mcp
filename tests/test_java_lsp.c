@@ -760,6 +760,125 @@ TEST(jlsp_array_length_field) {
     PASS();
 }
 
+/* ── Pattern variables (JLS 6.3) ─────────────────────────────────── */
+
+/* The field is also called d: a call that must not see the pattern variable
+ * reaches Cat, one that must see it reaches Dog. */
+#define JLSP_PATTERN_SRC(methods)                                                      \
+    "class Dog { boolean ok() { return true; } String speak() { return \"Dog\"; } }\n" \
+    "class Cat { boolean ok() { return true; } String speak() { return \"Cat\"; } }\n" \
+    "record Pair(Object a, Object b) {}\n"                                             \
+    "public class Main {\n"                                                            \
+    "  Cat d = new Cat();\n" methods "}\n"
+
+/* Number of `speak` calls in `caller` if all of them reach `cls`, else -1. */
+static int jlsp_speaks(const CBMFileResult *r, const char *caller, const char *cls) {
+    int hits = 0;
+    size_t n = strlen(cls);
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        const char *from = rc->caller_qn ? strrchr(rc->caller_qn, '.') : NULL;
+        const char *to = rc->callee_qn ? strstr(rc->callee_qn, ".speak") : NULL;
+        if (!from || strcmp(from + 1, caller) != 0 || !to || rc->confidence < 0.5f)
+            continue;
+        if ((size_t)(to - rc->callee_qn) < n || strncmp(to - n, cls, n) != 0) {
+            printf("\n  %s: %s\n", caller, rc->callee_qn);
+            return -1;
+        }
+        hits++;
+    }
+    return hits;
+}
+
+TEST(jlsp_pattern_in_scope) {
+    CBMFileResult *r = extract_java(JLSP_PATTERN_SRC(
+        "  String then(Object o) { if (o instanceof Dog d) return d.speak(); return null; }\n"
+        "  String els(Object o) { if (!(o instanceof final Dog d)) return null;\n"
+        "    else return d.speak(); }\n"
+        "  boolean and(Object o) { return o instanceof Dog d && d.ok() && d.speak() != null; }\n"
+        "  boolean or(Object o) { return !(o instanceof Dog d) || d.speak() == null; }\n"
+        "  String cond(Object o) { return o instanceof Dog d ? d.speak() : null; }\n"
+        "  int infer(Object o) { var s = o instanceof Dog d ? d.speak() : null;\n"
+        "    return s.length(); }\n"
+        "  void loop(Object o) { while (o instanceof Dog d) o = d.speak(); }\n"
+        "  void step(Object o) { for (; o instanceof Dog d; d.speak()) o = d.speak(); }\n"
+        "  void rec(Object o) { if (o instanceof Pair(Cat c, Pair(Dog d, var x))) d.speak(); }\n"));
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(jlsp_speaks(r, "then", "Dog"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "els", "Dog"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "and", "Dog"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "or", "Dog"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "cond", "Dog"), 1);
+    ASSERT_GTE(require_resolved(r, "infer", "String.length"), 0);
+    ASSERT_EQ(jlsp_speaks(r, "loop", "Dog"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "step", "Dog"), 2);
+    ASSERT_EQ(jlsp_speaks(r, "rec", "Dog"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(jlsp_pattern_after_guard) {
+    CBMFileResult *r = extract_java(JLSP_PATTERN_SRC(
+        "  String ret(Object o) { if (!(o instanceof Dog d)) { return null; /* no */ }\n"
+        "    return d.speak(); }\n"
+        "  String thrown(Object o) { if (o == null || !(o instanceof Dog d)) {\n"
+        "    if (o == null) return null; else throw new RuntimeException(); }\n"
+        "    return d.speak(); }\n"
+        "  void next(Object[] a) { for (Object o : a) {\n"
+        "    if (!(o instanceof Dog d)) continue;\n"
+        "    d.speak(); } }\n"
+        "  String other(Object o) { if (o instanceof Dog d) d.ok(); else return null;\n"
+        "    return d.speak(); }\n"));
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(jlsp_speaks(r, "ret", "Dog"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "thrown", "Dog"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "next", "Dog"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "other", "Dog"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(jlsp_pattern_switch) {
+    CBMFileResult *r = extract_java(
+        JLSP_PATTERN_SRC("  String rule(Object o) { return switch (o) {\n"
+                         "    case Dog d when d.speak() != null -> d.speak();\n"
+                         "    case Pair(Dog d, _) -> { yield d.speak(); }\n"
+                         "    default -> null; }; }\n"
+                         "  void group(Object o) { switch (o) {\n"
+                         "    case Dog d: d.speak(); break;\n"
+                         "    case Pair p: if (!(p.a() instanceof Dog d)) break; d.speak();\n"
+                         "    default: } }\n"
+                         "  String rest(Object o) { return switch (o) {\n"
+                         "    case Dog d -> null;\n"
+                         "    default -> d.speak(); }; }\n"));
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(jlsp_speaks(r, "rule", "Dog"), 3);
+    ASSERT_EQ(jlsp_speaks(r, "group", "Dog"), 2);
+    ASSERT_EQ(jlsp_speaks(r, "rest", "Cat"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(jlsp_pattern_out_of_scope) {
+    CBMFileResult *r = extract_java(JLSP_PATTERN_SRC(
+        "  String after(Object o) { if (o instanceof Dog d) d.ok(); return d.speak(); }\n"
+        "  void els(Object o) { if (o instanceof Dog d) return; else d.speak(); }\n"
+        "  void expr(Object o) { boolean b = o instanceof Dog d && d.ok(); d.speak(); }\n"
+        "  void or(Object o) { if (o instanceof Dog d || d.speak() == null) d.speak(); }\n"
+        "  void loop(Object o) { while (o instanceof Dog d) o = null; d.speak(); }\n"
+        "  void bare(Object[] a) { for (Object o : a) if (!(o instanceof Dog d)) continue;\n"
+        "    d.speak(); }\n"));
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(jlsp_speaks(r, "after", "Cat"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "els", "Cat"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "expr", "Cat"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "or", "Cat"), 2);
+    ASSERT_EQ(jlsp_speaks(r, "loop", "Cat"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "bare", "Cat"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── Category 10: Optional / Streams / lambdas ───────────────────── */
 
 TEST(jlsp_optional_chain) {
@@ -2119,6 +2238,12 @@ void suite_java_lsp(void) {
     RUN_TEST(jlsp_ternary);
     RUN_TEST(jlsp_array_index);
     RUN_TEST(jlsp_array_length_field);
+
+    /* Pattern variables */
+    RUN_TEST(jlsp_pattern_in_scope);
+    RUN_TEST(jlsp_pattern_after_guard);
+    RUN_TEST(jlsp_pattern_switch);
+    RUN_TEST(jlsp_pattern_out_of_scope);
 
     /* Optional / Streams / lambdas */
     RUN_TEST(jlsp_optional_chain);
