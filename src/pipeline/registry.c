@@ -36,6 +36,7 @@ enum { REG_MAX_CANDIDATES = 256 };
 #include "foundation/dyn_array.h"
 #include "foundation/mem_core.h"
 #include "foundation/platform.h"
+#include "helpers.h"      /* cbm_is_test_file */
 #include "callable_sig.h" /* cbm_qn_callable_base_len_named: overloads share the name key */
 #include "yyjson/yyjson.h"
 
@@ -1402,6 +1403,12 @@ bool cbm_go_suppress_non_test_to_test(CBMLanguage lang, const char *caller_file,
         return false;
     }
     return go_is_test_file_path(target_file) && !go_is_test_file_path(caller_file);
+}
+
+bool cbm_python_suppress_guess_into_tests(CBMLanguage lang, bool caller_is_test,
+                                          const char *target_file, const char *strategy) {
+    return lang == CBM_LANG_PYTHON && !caller_is_test && target_file && target_file[0] &&
+           weak_short_name_strategy(strategy) && cbm_is_test_file(target_file, lang);
 }
 
 /* Import-binding counterpart of the parameter guard above (#2127). An import

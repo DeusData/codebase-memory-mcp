@@ -1453,7 +1453,7 @@ typedef struct {
     const char *target;
 } EIPkgCall;
 
-/* CALLS edges out of the Function `caller`; how many of them end on a node whose
+/* CALLS edges out of the Function or Method `caller`; how many of them end on a node whose
  * QN ends with `suffix` in *to_suffix. -1 when the function is missing. */
 static int ei_pkgcall_edges(cbm_store_t *store, const char *project, const char *caller,
                             const char *suffix, int *to_suffix) {
@@ -1465,7 +1465,8 @@ static int ei_pkgcall_edges(cbm_store_t *store, const char *project, const char 
     }
     int64_t id = 0;
     for (int i = 0; i < count; i++) {
-        if (nodes[i].label && strcmp(nodes[i].label, "Function") == 0) {
+        if (nodes[i].label && (strcmp(nodes[i].label, "Function") == 0 ||
+                               (id == 0 && strcmp(nodes[i].label, "Method") == 0))) {
             id = nodes[i].id;
         }
     }
@@ -1947,6 +1948,66 @@ static int ei_py_external_base_case(int pad) {
     }
     ei_cleanup(&lp, store);
     return ok;
+}
+
+/* A guess by name alone from production code never means a test: `sessions()` is
+ * a local variable, `self.clock` some object with the fake's method name. A test
+ * may still be bound that way, an import of test code is no guess, and a guess
+ * onto production code stays. */
+TEST(ei_py_name_guess_does_not_lead_into_tests) {
+    static const EILangFile files[] = {
+        {"shop/db.py", "from vendor import make_sessions\n\n\n"
+                       "def open_session(engine):\n    sessions = make_sessions(engine)\n"
+                       "    return sessions()\n"},
+        {"shop/monitor.py", "class Monitor:\n    def __init__(self, clock, codec):\n"
+                            "        self.clock = clock\n        self.codec = codec\n\n"
+                            "    def tick(self):\n        return self.clock.current_tick()\n\n"
+                            "    def pack(self):\n        return self.codec.encode_order()\n"},
+        {"shop/codec.py", "class Codec:\n    def encode_order(self):\n        return b''\n"},
+        {"scripts/seed.py", "from tests.factories import make_order\n\n\n"
+                            "def seed():\n    return make_order()\n"},
+        {"tests/__init__.py", ""},
+        {"tests/factories.py", "def make_order():\n    return {}\n"},
+        {"tests/test_db.py", "def sessions():\n    return None\n"},
+        {"tests/test_clock.py",
+         "class FakeClock:\n    def current_tick(self):\n        return 1\n"},
+        {"tests/test_other.py", "class Case:\n    def check_tick(self):\n"
+                                "        return self.clock.current_tick()\n"}};
+    static const EIPkgCall want[] = {{"open_session", NULL},
+                                     {"tick", NULL},
+                                     {"pack", ".Codec.encode_order"},
+                                     {"seed", ".tests.factories.make_order"},
+                                     {"check_tick", ".FakeClock.current_tick"}};
+    enum { FILES = sizeof(files) / sizeof(files[0]), WANTS = sizeof(want) / sizeof(want[0]) };
+    bool seq = ei_pkgcall_case("into tests", files, FILES, want, WANTS, 0);
+    bool par = ei_pkgcall_case("into tests", files, FILES, want, WANTS, EI_PKGCALL_PAD);
+    ASSERT_TRUE(seq);
+    ASSERT_TRUE(par);
+    PASS();
+}
+
+/* The refused guess takes only its CALLS edge: a request built by an outside
+ * library still names its Route. The parallel route alone reads a URL that is
+ * not the first argument. */
+TEST(ei_py_name_guess_into_tests_keeps_the_route) {
+    static char names[EI_PKGCALL_PAD][32];
+    static const EIPkgCall want[] = {{"build_request", NULL}};
+    EILangFile f[EI_PKGCALL_PAD + 2] = {
+        {"sdk/auth.py",
+         "import httpx2\n\n\nclass Exchange:\n    def build_request(self):\n"
+         "        return httpx2.Request(\"POST\", f\"{self.base_url}/v1/oauth2/token\")\n"},
+        {"tests/test_catalog.py", "class Request:\n    pass\n"}};
+    for (int i = 0; i < EI_PKGCALL_PAD; i++) {
+        snprintf(names[i], sizeof(names[i]), "pad/mod_%02d.py", i);
+        f[i + 2] = (EILangFile){names[i], "def filler():\n    return 0\n"};
+    }
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, EI_PKGCALL_PAD + 2);
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ(cbm_store_count_edges_by_type(store, lp.project, "HTTP_CALLS"), 1);
+    ASSERT_TRUE(ei_pkgcall_right(store, lp.project, "route", EI_PKGCALL_PAD, want, 1));
+    ei_cleanup(&lp, store);
+    PASS();
 }
 
 TEST(ei_py_external_base_never_inherits_project_class) {
@@ -5525,6 +5586,8 @@ SUITE(edge_imports) {
     RUN_TEST(ei_py_http_library_calls_its_own_client);
     RUN_TEST(ei_py_installed_http_client_is_no_project_class);
     RUN_TEST(ei_py_external_base_never_inherits_project_class);
+    RUN_TEST(ei_py_name_guess_does_not_lead_into_tests);
+    RUN_TEST(ei_py_name_guess_into_tests_keeps_the_route);
     RUN_TEST(ei_cpp_header_include_targets_header_file);
 
     /* ── GREEN GUARDS — Scala package-aware resolution ── */
