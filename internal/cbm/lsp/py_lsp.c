@@ -8845,6 +8845,7 @@ static const char *py_ns_resolve(PyNsBuild *b, const char *qn, int depth) {
 /* The parent of a dotted scope ("a.b.c" -> "a.b"), or NULL at the root. */
 static char *py_ns_parent(CBMArena *scratch, const char *scope) {
     const char *dot = strrchr(scope, '.');
+    CBM_LSP_WORK(dot ? dot - scope : 0);
     return dot && dot > scope ? cbm_arena_strndup(scratch, scope, (size_t)(dot - scope)) : NULL;
 }
 
@@ -9142,10 +9143,17 @@ static void py_ns_link_bases(PyNsBuild *b, CBMTypeRegistry *reg) {
         for (int k = 0; bases && bases[k]; k++) {
             if (strchr(bases[k], '.'))
                 continue;
+            /* the enclosing names, the nearest first: one copy, cut at each dot */
             char *scope =
-                module < 0 ? py_ns_parent(b->scratch, reg->types[i].qualified_name) : NULL;
-            while (scope && (module = py_ns_module_index(b, scope)) < 0)
-                scope = py_ns_parent(b->scratch, scope);
+                module < 0 ? cbm_arena_strdup(b->scratch, reg->types[i].qualified_name) : NULL;
+            size_t at = scope ? strlen(scope) : 0;
+            CBM_LSP_WORK(at);
+            while (module < 0 && at > 1) {
+                if (scope[--at] == '.') {
+                    scope[at] = '\0';
+                    module = py_ns_module_index(b, scope);
+                }
+            }
             if (module < 0)
                 break;
             const PyNsSlot *slot = py_ns_find(&b->mods[module].ns, bases[k]);

@@ -2588,6 +2588,42 @@ TEST(complexity_python_pass_shared_bases_are_asked_once) {
     ASSERT_LTE(second, first * 8);
     PASS();
 }
+/* A class nested in n others: its module is found from one copy of its name. */
+static uint64_t cx_py_nested_base_steps(int depth) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    size_t room = (size_t)depth * 4 + 32;
+    char *qn = cbm_arena_alloc(&arena, room);
+    if (!qn) {
+        cbm_arena_destroy(&arena);
+        return 0;
+    }
+    size_t length = (size_t)snprintf(qn, room, "proj.mod");
+    for (int i = 0; i < depth; i++)
+        length += (size_t)snprintf(qn + length, room - length, ".Nst");
+    CBMLSPDef def = {0};
+    def.qualified_name = qn;
+    def.short_name = "Nst";
+    def.label = "Class";
+    def.def_module_qn = "proj.mod";
+    def.embedded_types = "Unknown";
+    def.lang = CBM_LANG_PYTHON;
+    (void)cbm_lsp_work_take();
+    CBMTypeRegistry *reg = cbm_py_build_cross_registry(&arena, &def, 1);
+    uint64_t steps = cbm_lsp_work_take();
+    cbm_arena_destroy(&arena);
+    return reg ? steps : 0;
+}
+TEST(complexity_python_nested_class_base_lookup_is_linear) {
+    uint64_t first = cx_py_nested_base_steps(CX_BINDING_LINES);
+    uint64_t second = cx_py_nested_base_steps(CX_BINDING_LINES * 2);
+    double ratio = cx_ratio((double)second, (double)first);
+    printf("    nested class: steps %llu -> %llu (ratio %.2f)\n", (unsigned long long)first,
+           (unsigned long long)second, ratio);
+    ASSERT_GTE(first, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
 /* One statement can hold them all: generated SDK packages re-export thousands of names. */
 TEST(complexity_python_pass_wide_from_import_is_linear) {
     uint64_t base = 0;
@@ -3070,6 +3106,7 @@ SUITE(complexity_b) {
     RUN_TEST(complexity_python_pass_type_argument_answers_are_kept);
     RUN_TEST(complexity_python_pass_lambda_of_another_function_is_linear);
     RUN_TEST(complexity_python_pass_shared_bases_are_asked_once);
+    RUN_TEST(complexity_python_nested_class_base_lookup_is_linear);
     RUN_TEST(complexity_python_pass_wide_from_import_is_linear);
     RUN_TEST(complexity_go_import_uses_are_linear);
     RUN_TEST(complexity_go_pass_registration_is_linear);
