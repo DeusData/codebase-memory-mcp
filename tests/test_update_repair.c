@@ -830,6 +830,41 @@ TEST(update_repair_java_generated_class_parallel) {
     PASS();
 }
 
+/* ── C#: the type of a member changes in one file, and a call elsewhere goes
+ *    through that member. `Via` names neither the class of Prop nor its type,
+ *    and a class nearer to it has a member of that name. ────────── */
+#define UR_CS_TOOL(ns) "namespace N." ns ";\n\npublic class Tool\n{\n    public void Go() { }\n}\n"
+#define UR_CS_SHOWN(ns) \
+    "namespace N.Mid;\n\npublic class Shown\n{\n    public N." ns ".Tool Prop { get; set; }\n}\n"
+#define UR_CS_CASE(files, name, edited, wanted)                                              \
+    {files,  UR_COUNT(files), name,                                                          \
+     edited, "pad/Pad%d.cs",  "namespace P%d;\n\npublic class Pad\n{\n    int v = %d;\n}\n", \
+     true,   wanted,          20}
+static const ur_file_t cs_via_files[] = {
+    {"a/Alpha.cs", UR_CS_TOOL("Alpha")},
+    {"a/Zeta.cs", UR_CS_TOOL("Zeta")},
+    {"m/Maker.cs", "namespace N.Mid;\n\npublic class Maker\n{\n"
+                   "    public static Shown Make() { return null; }\n}\n"},
+    {"m/Shown.cs", UR_CS_SHOWN("Zeta")},
+    {"u/Near.cs",
+     "namespace N.Use;\n\npublic class Near\n{\n    public int Prop { get; set; }\n}\n"},
+    {"u/Via.cs", "using N.Mid;\n\nnamespace N.Use;\n\npublic class Via\n{\n"
+                 "    public void Call() { Maker.Make().Prop.Go(); }\n}\n"}};
+static const char *const cs_via_wanted[] = {"CALLS urinc.u.Via.Via.Call>urinc.a.Alpha.Tool.Go\n",
+                                            NULL};
+static const ur_case_t cs_via_case =
+    UR_CS_CASE(cs_via_files, "m/Shown.cs", UR_CS_SHOWN("Alpha"), cs_via_wanted);
+
+TEST(update_repair_csharp_member_type) {
+    ASSERT_TRUE(ur_case_run(&cs_via_case, false));
+    PASS();
+}
+
+TEST(update_repair_csharp_member_type_parallel) {
+    ASSERT_TRUE(ur_case_run(&cs_via_case, true));
+    PASS();
+}
+
 /* ── Python: no edit found that takes the repair route (removals,
  *    re-typed definitions and body edits rebuild in full), so the graph is
  *    compared whatever the route ─────────────────────────────────── */
@@ -1004,6 +1039,8 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_package_of_another_language_parallel);
     RUN_TEST(update_repair_java_generated_class);
     RUN_TEST(update_repair_java_generated_class_parallel);
+    RUN_TEST(update_repair_csharp_member_type);
+    RUN_TEST(update_repair_csharp_member_type_parallel);
     RUN_TEST(update_repair_python);
     RUN_TEST(update_repair_python_parallel);
 }
