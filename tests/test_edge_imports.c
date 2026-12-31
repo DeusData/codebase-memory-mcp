@@ -3722,6 +3722,27 @@ TEST(ei_ts_default_exports_follow_an_update) {
     PASS();
 }
 
+/* `lib.foo()` after `const lib = require('./lib')`, where two files behind the index have a
+ * foo: when the first loses it, an update calls the second, as a full index does. */
+TEST(ei_js_require_of_an_index_follows_an_update) {
+    static const EILangFile f[] = {
+        {"src/lib/index.ts", "export * from './a';\nexport * from './b';\n"},
+        {"src/lib/a.ts", "export function foo() { return 1; }\n"
+                         "export function rest() { return 1; }\n"},
+        {"src/lib/b.ts", "export function foo() { return 2; }\n"},
+        {"src/app.js", "const lib = require('./lib');\n"
+                       "function run1() { return lib.foo(); }\n"
+                       "module.exports = run1;\n"},
+    };
+    static const ei_follow_t edits[] = {
+        /* a.ts, the index, app.js */
+        {{"src/lib/a.ts", "export function rest() { return 1; }\n"}, 3, {"src.lib.b.foo"}},
+    };
+    ASSERT_TRUE(
+        ei_updates_follow("js/require-index", f, (int)(sizeof(f) / sizeof(f[0])), edits, 1));
+    PASS();
+}
+
 /* A row in which `key` has another value: of the row itself, or of its first
  * definition. A key that it does not have is added; without a key, the first
  * definition is there twice. */
@@ -5866,6 +5887,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_ts_export_under_another_name_full_equals_update);
     RUN_TEST(ei_ts_importers_through_an_index_follow_an_update);
     RUN_TEST(ei_ts_default_exports_follow_an_update);
+    RUN_TEST(ei_js_require_of_an_index_follows_an_update);
     RUN_TEST(ei_ts_every_value_of_a_row_counts);
     RUN_TEST(ei_ts_field_types_follow_an_update_however_they_are_found);
     RUN_TEST(ei_ts_every_change_that_importers_see_counts);
