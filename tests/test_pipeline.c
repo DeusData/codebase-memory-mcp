@@ -12537,7 +12537,8 @@ TEST(pipeline_closure_repair_body_edit_converges_with_fresh_full) {
 /* #3412: follow a renamed default across a star and an explicit default
  * through a second barrel. Editing any link must preserve the same targets. */
 static int check_default_barrel(bool parallel) {
-    char tmp[] = "/tmp/cbm_default_barrel_XXXXXX";
+    char tmp[256]; /* on Windows the real path is written back, and is longer */
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_default_barrel_XXXXXX");
     ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
     const char *files[][2] = {
         {"Screen.tsx",
