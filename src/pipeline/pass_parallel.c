@@ -3700,7 +3700,8 @@ void cbm_pipeline_lsp_index_free(cbm_pipeline_lsp_index_t *idx) {
 bool cbm_pipeline_lsp_index_php_receiver_unindexed(const cbm_pipeline_lsp_index_t *idx,
                                                    const CBMResolvedCallArray *arr,
                                                    const CBMCall *call,
-                                                   const cbm_registry_t *registry) {
+                                                   const cbm_registry_t *registry,
+                                                   const cbm_gbuf_t *gbuf) {
     if (!arr || !call || !call->enclosing_func_qn || !call->callee_name) {
         return false;
     }
@@ -3746,12 +3747,12 @@ bool cbm_pipeline_lsp_index_php_receiver_unindexed(const cbm_pipeline_lsp_index_
             }
         }
         if (!scan) {
-            return first ? cbm_pipeline_php_unindexed_row_verdict(first, registry) : false;
+            return first ? cbm_pipeline_php_unindexed_row_verdict(first, registry, gbuf) : false;
         }
     }
     atomic_fetch_add_explicit(&g_lsp_linear_fallback_rows, (uint64_t)arr->count,
                               memory_order_relaxed);
-    return cbm_pipeline_php_receiver_type_unindexed(arr, call, registry);
+    return cbm_pipeline_php_receiver_type_unindexed(arr, call, registry, gbuf);
 }
 
 /* Splits the package off the QN an engine row gives the call: the callee without
@@ -4454,7 +4455,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             /* MUST match pass_calls.c exactly. */
             (lang == CBM_LANG_PHP && cbm_suppress_weak_member_match(true, true, res.strategy) &&
              cbm_pipeline_lsp_index_php_receiver_unindexed(&lsp_index, &result->resolved_calls,
-                                                           call, rc->registry)) ||
+                                                           call, rc->registry, rc->main_gbuf)) ||
             /* Same-module bound-receiver suppression (#1128) - see pass_calls.c;
              * the language list is inside the helper, so the two cannot drift. */
             cbm_suppress_same_module_bound_receiver(
