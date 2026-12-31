@@ -1975,6 +1975,60 @@ static void inject_legacy_after_exact_render_ambiguity(CBMFileResult **result_ca
     }
 }
 
+TEST(parallel_lsp_field_rows_by_position_and_owner) {
+    enum { ACCESSES = 300, WIDTH = 10 };
+    static CBMResolvedCall rows[ACCESSES + 2];
+    for (int i = 0; i < ACCESSES; i++) {
+        /* `a.x.x`: two accesses that start together and end apart */
+        rows[i] = (CBMResolvedCall){.caller_qn = "p.f",
+                                    .callee_qn = i % 2 ? "p.A.x" : "p.B.x",
+                                    .confidence = 0.95F,
+                                    .kind = CBM_RESOLVED_FIELD_REFERENCE,
+                                    .site_start_byte = (uint32_t)(((i / 2) + 1) * WIDTH),
+                                    .site_end_byte = (uint32_t)(((i / 2) + 1) * WIDTH + 3 + i % 2)};
+    }
+    rows[ACCESSES] = rows[0];
+    rows[ACCESSES].callee_qn = "p.A.y";
+    rows[ACCESSES + 1] = rows[0];
+    rows[ACCESSES + 1].caller_qn = "p.g";
+    CBMResolvedCallArray arr = {.items = rows, .count = ACCESSES + 2};
+    cbm_pipeline_lsp_field_index_t index = {0};
+    ASSERT_TRUE(cbm_pipeline_lsp_field_index_build(&arr, &index));
+    int wrong = 0;
+    for (int i = 0; i < ACCESSES; i++) {
+        for (int linear = 0; linear < 2; linear++) {
+            cbm_pipeline_lsp_field_cursor_t at_end = cbm_pipeline_lsp_field_cursor_at(
+                &arr, linear ? NULL : &index, "p.f", "x", CBM_FIELD_BY_END, rows[i].site_end_byte);
+            const CBMResolvedCall *row = cbm_pipeline_lsp_field_next(&at_end);
+            wrong += !row || strcmp(row->callee_qn, rows[i].callee_qn) != 0 ||
+                     cbm_pipeline_lsp_field_next(&at_end) != NULL;
+            cbm_pipeline_lsp_field_cursor_t at_start =
+                cbm_pipeline_lsp_field_cursor_at(&arr, linear ? NULL : &index, "p.f", "x",
+                                                 CBM_FIELD_BY_START, rows[i].site_start_byte);
+            int found = 0;
+            while (cbm_pipeline_lsp_field_next(&at_start)) {
+                found++;
+            }
+            wrong += found != 2;
+        }
+    }
+    cbm_pipeline_lsp_field_cursor_t owners =
+        cbm_pipeline_lsp_field_cursor(&arr, &index, "p.f", "x");
+    const CBMResolvedCall *first = cbm_pipeline_lsp_field_next(&owners);
+    const CBMResolvedCall *second = cbm_pipeline_lsp_field_next(&owners);
+    const CBMResolvedCall *third = cbm_pipeline_lsp_field_next(&owners);
+    cbm_pipeline_lsp_field_cursor_t none =
+        cbm_pipeline_lsp_field_cursor_at(&arr, &index, "p.f", "x", CBM_FIELD_BY_END, 5);
+    const CBMResolvedCall *nothing = cbm_pipeline_lsp_field_next(&none);
+    cbm_pipeline_lsp_field_index_free(&index);
+    ASSERT_EQ(wrong, 0);
+    ASSERT_TRUE(first && strcmp(first->callee_qn, "p.A.x") == 0);
+    ASSERT_TRUE(second && strcmp(second->callee_qn, "p.B.x") == 0);
+    ASSERT_NULL(third);
+    ASSERT_NULL(nothing);
+    PASS();
+}
+
 TEST(parallel_lsp_index_exact_ambiguity_does_not_fall_through_to_legacy) {
     char tmpdir[256];
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_lsp_ambiguous_legacy_XXXXXX");
@@ -7724,6 +7778,7 @@ SUITE(parallel) {
     RUN_TEST(parallel_python_lsp_override_emits_lsp_strategy_edges);
     RUN_TEST(parallel_lsp_index_exact_site_beats_legacy_record_in_graph);
     RUN_TEST(parallel_lsp_index_distinct_exact_targets_fail_closed_in_graph);
+    RUN_TEST(parallel_lsp_field_rows_by_position_and_owner);
     RUN_TEST(parallel_lsp_index_exact_ambiguity_does_not_fall_through_to_legacy);
     RUN_TEST(parallel_lsp_long_exact_key_never_yields_legacy_target);
     RUN_TEST(parallel_lsp_exact_index_handles_repeated_synthetic_occurrences_without_linear_scan);

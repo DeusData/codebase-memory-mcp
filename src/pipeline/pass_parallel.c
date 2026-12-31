@@ -4777,10 +4777,11 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
             cbm_c_member_binds_by_owner(cbm_c_member_rule_file(lang, rel), usage->is_member_access);
         if (usage->kind == CBM_USAGE_VALUE &&
             (by_owner || lang == CBM_LANG_CPP || lang == CBM_LANG_RUST)) {
-            cbm_pipeline_lsp_field_cursor_t owners = cbm_pipeline_lsp_field_cursor(
+            cbm_pipeline_lsp_field_cursor_t owners = cbm_pipeline_lsp_field_cursor_at(
                 &result->resolved_calls, field_index_ready ? &field_index : NULL,
-                usage->enclosing_func_qn, usage->ref_name);
-            owners.site_end_byte = by_owner ? 0 : usage->site_end_byte;
+                usage->enclosing_func_qn, usage->ref_name,
+                by_owner ? CBM_FIELD_BY_TARGET : CBM_FIELD_BY_END,
+                by_owner ? 0 : usage->site_end_byte);
             char member_esc[CBM_SZ_256];
             cbm_json_escape(member_esc, sizeof(member_esc), usage->ref_name);
             char member_props[CBM_SZ_512];
@@ -5053,10 +5054,11 @@ static void resolve_file_rw(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFi
         bool by_owner =
             cbm_c_member_binds_by_owner(cbm_c_member_rule_file(lang, rel), rw->is_member_access);
         if (by_owner || lang == CBM_LANG_CPP || (lang == CBM_LANG_RUST && rw->is_member_access)) {
-            cbm_pipeline_lsp_field_cursor_t owners = cbm_pipeline_lsp_field_cursor(
+            cbm_pipeline_lsp_field_cursor_t owners = cbm_pipeline_lsp_field_cursor_at(
                 &result->resolved_calls, field_index_ready ? &field_index : NULL,
-                rw->enclosing_func_qn, rw->var_name);
-            owners.site_start_byte = by_owner ? 0 : rw->site_start_byte;
+                rw->enclosing_func_qn, rw->var_name,
+                by_owner ? CBM_FIELD_BY_TARGET : CBM_FIELD_BY_START,
+                by_owner ? 0 : rw->site_start_byte);
             const char *member_edge = rw->is_write ? "WRITES" : "READS";
             const CBMResolvedCall *owner;
             bool typed = false;
@@ -5405,10 +5407,10 @@ static bool pp_has_unowned_c_member(const CBMFileResult *result, CBMLanguage lan
         if (usage->kind != CBM_USAGE_VALUE || !usage->is_member_access || !usage->ref_name) {
             continue;
         }
-        cbm_pipeline_lsp_field_cursor_t owners =
-            cbm_pipeline_lsp_field_cursor(&result->resolved_calls, ready ? &field_index : NULL,
-                                          usage->enclosing_func_qn, usage->ref_name);
-        owners.site_end_byte = by_owner ? 0 : usage->site_end_byte;
+        cbm_pipeline_lsp_field_cursor_t owners = cbm_pipeline_lsp_field_cursor_at(
+            &result->resolved_calls, ready ? &field_index : NULL, usage->enclosing_func_qn,
+            usage->ref_name, by_owner ? CBM_FIELD_BY_TARGET : CBM_FIELD_BY_END,
+            by_owner ? 0 : usage->site_end_byte);
         unowned = cbm_pipeline_lsp_field_next(&owners) == NULL;
     }
     for (int i = 0; i < result->rw.count && !unowned; i++) {
@@ -5416,10 +5418,10 @@ static bool pp_has_unowned_c_member(const CBMFileResult *result, CBMLanguage lan
         if (!rw->is_member_access || !rw->var_name) {
             continue;
         }
-        cbm_pipeline_lsp_field_cursor_t owners =
-            cbm_pipeline_lsp_field_cursor(&result->resolved_calls, ready ? &field_index : NULL,
-                                          rw->enclosing_func_qn, rw->var_name);
-        owners.site_start_byte = by_owner ? 0 : rw->site_start_byte;
+        cbm_pipeline_lsp_field_cursor_t owners = cbm_pipeline_lsp_field_cursor_at(
+            &result->resolved_calls, ready ? &field_index : NULL, rw->enclosing_func_qn,
+            rw->var_name, by_owner ? CBM_FIELD_BY_TARGET : CBM_FIELD_BY_START,
+            by_owner ? 0 : rw->site_start_byte);
         unowned = cbm_pipeline_lsp_field_next(&owners) == NULL;
     }
     for (int i = 0; i < call_count && !unowned; i++) {
