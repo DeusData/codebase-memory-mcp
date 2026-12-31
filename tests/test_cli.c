@@ -23567,6 +23567,58 @@ TEST(cli_clients_selector_filters_registry_installs_issue1798) {
     PASS();
 }
 
+/* #1182: `update --help` and `install --help` answered "unknown option" and
+ * failed. Both must print their usage, succeed and change nothing, wherever the
+ * flag stands on the line. */
+TEST(cli_update_and_install_help_print_usage_issue1182) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-command-help-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+    char *old_home = NULL;
+    char *old_cache = NULL;
+    cli_activation_save_env(&old_home, &old_cache);
+    cbm_setenv("HOME", tmpdir, 1);
+    char cache_dir[512];
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", tmpdir);
+    cbm_setenv("CBM_CACHE_DIR", cache_dir, 1);
+    char bin_dir[512];
+    snprintf(bin_dir, sizeof(bin_dir), "%s/.local/bin", tmpdir);
+
+    char *long_argv[] = {"--yes", "--help"};
+    char *short_argv[] = {"-h", "--yes"};
+    int update_long = cbm_cmd_update(2, long_argv);
+    int update_short = cbm_cmd_update(2, short_argv);
+    int install_long = cbm_cmd_install(2, long_argv);
+    int install_short = cbm_cmd_install(2, short_argv);
+    bool untouched = access(bin_dir, F_OK) != 0 && access(cache_dir, F_OK) != 0;
+
+    bool usage_shown = true;
+#ifndef _WIN32
+    cli_fd_capture_t capture;
+    cli_fd_capture_begin(&capture, stdout, STDOUT_FILENO);
+    (void)cbm_cmd_update(2, long_argv);
+    char *update_text = cli_fd_capture_end(&capture);
+    cli_fd_capture_begin(&capture, stdout, STDOUT_FILENO);
+    (void)cbm_cmd_install(2, long_argv);
+    char *install_text = cli_fd_capture_end(&capture);
+    usage_shown = update_text && strstr(update_text, "Usage: codebase-memory-mcp update") &&
+                  install_text && strstr(install_text, "Usage: codebase-memory-mcp install");
+    free(update_text);
+    free(install_text);
+#endif
+    cli_activation_restore_env(old_home, old_cache);
+    test_rmdir_r(tmpdir);
+
+    ASSERT_EQ(update_long, 0);
+    ASSERT_EQ(update_short, 0);
+    ASSERT_EQ(install_long, 0);
+    ASSERT_EQ(install_short, 0);
+    ASSERT_TRUE(untouched);
+    ASSERT_TRUE(usage_shown);
+    PASS();
+}
+
 TEST(cli_update_accepts_retired_variant_flags_issue1544) {
     char *ui_argv[] = {"--dry-run", "--ui", "--yes"};
     char *standard_argv[] = {"--dry-run", "--standard", "--yes"};
@@ -24264,6 +24316,7 @@ SUITE(cli) {
     RUN_TEST(cli_install_managed_binary_keeps_a_different_existing_binary_issue2722);
     RUN_TEST(cli_clients_selector_vocabulary_is_complete_and_strict_issue1558);
     RUN_TEST(cli_clients_selector_filters_registry_installs_issue1798);
+    RUN_TEST(cli_update_and_install_help_print_usage_issue1182);
     RUN_TEST(cli_update_accepts_retired_variant_flags_issue1544);
     RUN_TEST(cli_update_agent_configs_finish_before_guard_release);
     RUN_TEST(cli_update_names_the_failing_staging_step_and_os_error);
