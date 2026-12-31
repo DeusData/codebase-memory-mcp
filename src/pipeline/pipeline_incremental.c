@@ -25,12 +25,14 @@ enum { INCR_RING_BUF = 4, INCR_RING_MASK = 3, INCR_TS_BUF = 24 };
 #include "cbm.h"
 #include "helpers.h" /* cbm_fqn_module */
 #include "pipeline/doc_links.h"
+#include "pipeline/rust_scope.h"
 #include "pipeline/scope_closure.h"
 #include "pipeline/site_bind.h"
 #include "store/store.h"
 #include "graph_buffer/graph_buffer.h"
 #include "discover/discover.h"
 #include "foundation/log.h"
+#include "foundation/dyn_array.h"
 #include "foundation/hash_table.h"
 #include "foundation/mem_core.h"
 #include "foundation/compat.h"
@@ -484,8 +486,7 @@ static int semantic_manifest_control_entry(semantic_manifest_builder_t *builder,
     if (info.is_symlink)
         return 0;
     if (info.is_directory) {
-        if (cbm_should_skip_dir(name, CBM_MODE_FULL) ||
-            cbm_pipeline_relpath_is_excluded(rel_path, excluded_dirs, excluded_count))
+        if (cbm_pipeline_walk_skips_dir(name, rel_path, excluded_dirs, excluded_count))
             return 0;
         return semantic_manifest_walk_controls(builder, project, abs_path, rel_path, depth + 1,
                                                excluded_dirs, excluded_count);
@@ -1223,12 +1224,7 @@ static void free_mode_skipped(cbm_file_hash_t *ms, int count) {
  *   - A target whose qualified_name no longer exists (symbol deleted or
  *     renamed by the edit) is dropped — matching full-reindex semantics. */
 
-typedef struct {
-    char *source_qn;
-    char *target_qn;
-    char *type;
-    char *props;
-} cbm_saved_edge_t;
+typedef cbm_delta_saved_edge_t cbm_saved_edge_t; /* read by the barrel walk too */
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -1244,10 +1240,14 @@ typedef struct {
  * edge a full reindex would not produce:
  *   - SIMILAR_TO / SEMANTICALLY_RELATED: rebuilt wholesale by the incremental
  *     post-passes (similarity / semantic_edges) over a drifting corpus.
- *   - FILE_CHANGES_WITH (git-history coupling) and DATA_FLOWS (route data flow):
- *     produced only by full-pipeline post-passes (githistory / route_nodes)
- *     that do NOT run during incremental; they remain a known incremental
- *     limitation rather than something to restore stale.
+ *   - FILE_CHANGES_WITH (git-history coupling): produced only by the
+ *     full-pipeline githistory pass, which does NOT run during incremental;
+ *     it remains a known incremental limitation rather than something to
+ *     restore stale.
+ *   - DATA_FLOWS (route data flow): made again after the repair for every
+ *     pair with an end in a re-parsed file (cbm_delta_data_flows,
+ *     cbm_pipeline_route_data_flows_scoped), from the Routes as they are
+ *     now; a restored copy could contradict that.
  * Every other edge type IS safe to re-link, by one of two routes that both
  * match a full reindex: edges re-emitted by the per-file resolution passes that
  * run incrementally (CALLS, CALL_REFERENCE, USAGE, DEFINES, DEFINES_METHOD, INHERITS,
@@ -1432,6 +1432,17 @@ typedef struct {
     const char *project;        /* bounds Python function-local detection per file */
 } registry_seed_t;
 
+/* The graph's registry symbols, file by file in discovery order. */
+typedef struct {
+    CBMHashTable *file_by_path; /* rel_path -> (index in the file list + 1) */
+    int file_count;
+    const cbm_gbuf_node_t **nodes;
+    int *files; /* per node its file's index; file_count for a path of no file */
+    int count;
+    int cap;
+    bool failed;
+} seed_order_t;
+
 static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
     registry_seed_t *seed = (registry_seed_t *)userdata;
     if (!incr_label_is_registry_symbol(node->label)) {
@@ -1489,8 +1500,98 @@ static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
     }
 }
 
+/* The staging store a repair reads stand-in edges from (ctx.load_standin_edges). */
+typedef struct {
+    cbm_store_t *store;
+    const char *project;
+    const cbm_delta_saved_edge_t *snapshot; /* edges the purge took into the closure */
+    int snapshot_count;
+} incr_standin_src_t;
+
+static int incr_load_standin_edges(const void *ud, cbm_gbuf_t *gb, const int64_t *node_ids,
+                                   int count) {
+    const incr_standin_src_t *src = (const incr_standin_src_t *)ud;
+    if (!src) {
+        return -1;
+    }
+    int stored = cbm_delta_load_standin_edges(src->store, src->project, gb, node_ids, count);
+    int inbound = stored < 0 ? -1
+                             : cbm_delta_load_standin_snapshot_edges(
+                                   src->snapshot, src->snapshot_count, gb, node_ids, count);
+    return inbound < 0 ? -1 : stored + inbound;
+}
+
+static void seed_order_visitor(const cbm_gbuf_node_t *node, void *userdata) {
+    seed_order_t *order = userdata;
+    if (order->failed || !incr_label_is_registry_symbol(node->label)) {
+        return;
+    }
+    if (order->count == order->cap) {
+        int cap = order->cap ? order->cap * PAIR_LEN : CBM_SZ_1K;
+        const cbm_gbuf_node_t **nodes =
+            cbm_realloc(CBM_MEM_CLASS_OTHER, order->nodes, (size_t)cap * sizeof(*order->nodes));
+        order->nodes = nodes ? nodes : order->nodes;
+        int *files =
+            cbm_realloc(CBM_MEM_CLASS_OTHER, order->files, (size_t)cap * sizeof(*order->files));
+        order->files = files ? files : order->files;
+        if (!nodes || !files) {
+            order->failed = true;
+            return;
+        }
+        order->cap = cap;
+    }
+    uintptr_t at =
+        node->file_path ? (uintptr_t)cbm_ht_get(order->file_by_path, node->file_path) : 0;
+    order->nodes[order->count] = node;
+    order->files[order->count++] = at ? (int)(at - SKIP_ONE) : order->file_count;
+}
+
+/* Register the graph's symbols as a full index does: file by file in the order
+ * of the discovered list, and within a file as they were defined, which is the
+ * order of their ids. The stored order will not do: a full index numbers its
+ * nodes from several workers at once, so it differs from run to run. false when
+ * memory ran out; nothing is registered then. */
+static bool registry_seed_by_file(registry_seed_t *seed, const cbm_gbuf_t *gbuf,
+                                  const cbm_file_info_t *files, int file_count) {
+    seed_order_t order = {.file_by_path = cbm_ht_create((size_t)file_count * PAIR_LEN),
+                          .file_count = file_count};
+    for (int i = 0; order.file_by_path && i < file_count; i++) {
+        if (files[i].rel_path) {
+            cbm_ht_set(order.file_by_path, files[i].rel_path, (void *)((uintptr_t)i + SKIP_ONE));
+        }
+    }
+    order.failed = !order.file_by_path;
+    cbm_gbuf_foreach_node(gbuf, seed_order_visitor, &order);
+    /* start[f] is where the symbols of file f begin once sorted. */
+    int *start = cbm_calloc(CBM_MEM_CLASS_OTHER, ((size_t)file_count + PAIR_LEN) * sizeof(*start));
+    const cbm_gbuf_node_t **sorted =
+        cbm_alloc(CBM_MEM_CLASS_OTHER, ((size_t)order.count + SKIP_ONE) * sizeof(*sorted));
+    bool ok = !order.failed && start && sorted;
+    if (ok) {
+        for (int i = 0; i < order.count; i++) {
+            start[order.files[i] + SKIP_ONE]++;
+        }
+        for (int f = 0; f < file_count; f++) {
+            start[f + SKIP_ONE] += start[f];
+        }
+        for (int i = 0; i < order.count; i++) {
+            sorted[start[order.files[i]]++] = order.nodes[i];
+        }
+        for (int i = 0; i < order.count; i++) {
+            registry_visitor(sorted[i], seed);
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, sorted);
+    cbm_free(CBM_MEM_CLASS_OTHER, start);
+    cbm_free(CBM_MEM_CLASS_OTHER, order.files);
+    cbm_free(CBM_MEM_CLASS_OTHER, order.nodes);
+    cbm_ht_free(order.file_by_path);
+    return ok;
+}
+
 /* Seed the registry from every registry symbol in the graph buffer, with
- * languages taken from the discovered files (see registry_visitor). */
+ * languages taken from the discovered files (see registry_visitor). The
+ * definitions of the re-parsed files join in the same order later. */
 static void registry_seed_from_gbuf(cbm_registry_t *registry, const cbm_gbuf_t *gbuf,
                                     const char *project, const cbm_file_info_t *files,
                                     int file_count) {
@@ -1506,7 +1607,11 @@ static void registry_seed_from_gbuf(cbm_registry_t *registry, const cbm_gbuf_t *
             }
         }
     }
-    cbm_gbuf_foreach_node(gbuf, registry_visitor, &seed);
+    if (registry_seed_by_file(&seed, gbuf, files, file_count)) {
+        cbm_registry_keep_path_order(registry, gbuf);
+    } else {
+        cbm_gbuf_foreach_node(gbuf, registry_visitor, &seed);
+    }
     if (seed.lang_by_path) {
         cbm_ht_free(seed.lang_by_path);
     }
@@ -1530,7 +1635,9 @@ static void free_incremental_result_cache(CBMFileResult **cache, int count) {
  * recomputed; a surface change pulls in exactly the files with edges into
  * it. Per-file extraction is a pure function of file content, so an
  * unchanged dependent can never be surface-changed in turn — the closure is
- * structurally depth-1 and needs no fixpoint. The one part of a stored row
+ * structurally depth-1 and needs no fixpoint. The exception is the C++
+ * include graph, which is followed to its end (closure_add_cpp_includers).
+ * The one part of a stored row
  * that is not file content, its declared-type identities (type_scope.h), is
  * kept out of the hash and stays valid because the plan declines whenever the
  * type definitions they depend on change (cbm_lsp_surface_identity_decline).
@@ -1548,6 +1655,10 @@ enum {
      * always worth attempting; the percentage governs at scale, where it is
      * the honest signal that a rebuild costs less than a repair. */
     CLOSURE_BUDGET_FLOOR_FILES = 8,
+    /* The share of the files the C++ include graph may pull in, above the same
+     * floor: repairing the includers of a header, 14.5% of a 12,918-file
+     * project, took longer than its full build (#3474). */
+    CLOSURE_CPP_INCLUDERS_PERCENT = 10,
     /* Variant partners of partners: real chains are one step (a header and
      * its source, a set of Go build-tagged files); a longer one declines. */
     CLOSURE_VARIANT_ROUNDS_MAX = 8,
@@ -1593,12 +1704,18 @@ typedef struct {
      * the files the repair does not re-extract. */
     cbm_doc_link_row_t *doc_rows;
     int doc_row_count;
+    /* The previous generation's C++ include edges; none when no file opens a
+     * C++ namespace. */
+    CBMArena include_arena;
+    const cbm_cpp_include_t *includes;
+    int include_count;
 } closure_plan_t;
 
 static void closure_plan_free(closure_plan_t *plan) {
     free(plan->files);
     cbm_store_free_lsp_surfaces(plan->stored_rows, plan->stored_count);
     cbm_store_free_doc_links(plan->doc_rows, plan->doc_row_count);
+    cbm_arena_destroy(&plan->include_arena);
     memset(plan, 0, sizeof(*plan));
 }
 
@@ -1966,6 +2083,23 @@ static void legacy_doc_free(legacy_doc_t *d) {
     memset(d, 0, sizeof(*d));
 }
 
+/* The shared cross-LSP registries of the engines whose languages the closure
+ * re-resolves, built over every definition (the kept files' surfaces and the
+ * closure's fresh ones), as the full pipeline builds them. */
+static void closure_build_registries(CBMArena *arena, const cbm_file_info_t *files, int count,
+                                     CBMLSPDef *defs, int def_count, CBMCrossLspRegistries *out) {
+    int engines = cbm_pxc_engine_count();
+    for (int engine = 0; engine < engines; engine++) {
+        bool wanted = false;
+        for (int i = 0; i < count && !wanted; i++) {
+            wanted = cbm_pxc_engine_of_lang(files[i].language) == engine;
+        }
+        if (wanted) {
+            (void)cbm_pxc_build_engine_registry(engine, arena, defs, def_count, out);
+        }
+    }
+}
+
 /* Run parallel or sequential extract+resolve for changed files. Any failure
  * aborts before persistence: the caller discards this in-memory graph and
  * preserves the old on-disk database and its retryable hashes. */
@@ -2019,6 +2153,7 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
         }
         cbm_pipeline_sync_next_id(ctx->gbuf, &shared_ids);
 
+        cbm_rust_scope_begin(ctx, changed_files, ci, cache);
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
         rc = cbm_build_registry_from_cache(ctx, changed_files, ci, cache);
         if (rc == 0) {
@@ -2027,6 +2162,7 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
         cbm_log_info("pass.timing", "pass", "incr_registry", "elapsed_ms",
                      itoa_buf((int)elapsed_ms(t)));
         if (rc != 0) {
+            cbm_rust_scope_end(ctx);
             free_incremental_result_cache(cache, ci);
             return rc;
         }
@@ -2126,24 +2262,16 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
                     memcpy(all_defs + closure->base_def_count, fresh_defs,
                            (size_t)fresh_count * sizeof(CBMLSPDef));
                 }
+                cbm_pxc_reconcile_cpp_namespace_defs(ctx->gbuf, all_defs, all_def_count);
+                /* Every closure resolves against the shared registries a full
+                 * build uses: a per-file view holds only the file's own
+                 * module and imports, so a member typed through a sibling
+                 * file's import (etcd: s.read.X in v3_server.go, the field
+                 * and its import in server.go) found no type. Only the
+                 * engines of the closure's languages are built. */
+                closure_build_registries(&closure->arena, changed_files, ci, all_defs,
+                                         all_def_count, &cross_registries);
                 module_def_index = cbm_pxc_build_module_def_index(all_defs, all_def_count);
-                /* Tier-2 shared registries are an amortization: the full
-                 * pipeline pays one build over all defs to make 85k per-file
-                 * resolves O(1). A floor-sized closure resolves a handful of
-                 * files, so the build (minutes-scale over multi-million-def
-                 * corpora) can never pay for itself — the per-file fallback
-                 * path, filtered through module_def_index, is the SAME
-                 * pre-Tier-2 resolution code the full pipeline still uses
-                 * for languages without a shared registry, so convergence
-                 * is unaffected; only the amortization strategy changes.
-                 * Ruby's fallback (cbm_run_ruby_lsp_cross) is exempt from the
-                 * def filter and so rebuilds the whole project table for each
-                 * changed Ruby file: at most CLOSURE_BUDGET_FLOOR_FILES
-                 * builds here, which is bounded and left as is. */
-                if (ci > CLOSURE_BUDGET_FLOOR_FILES) {
-                    cbm_pxc_build_cross_registries(&closure->arena, all_defs, all_def_count,
-                                                   &cross_registries);
-                }
             } else {
                 all_def_count = 0;
             }
@@ -2179,6 +2307,7 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
                 }
                 goto cross_resolve_cleanup;
             }
+            cbm_pxc_reconcile_cpp_namespace_defs(ctx->gbuf, all_defs, all_def_count);
             module_def_index = cbm_pxc_build_module_def_index(all_defs, all_def_count);
         }
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
@@ -2191,6 +2320,7 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
     cross_resolve_cleanup:
         cbm_pipeline_site_scope_free(ctx->site_scope);
         ctx->site_scope = NULL;
+        cbm_rust_scope_end(ctx);
         if (module_def_index) {
             cbm_pxc_free_module_def_index(module_def_index);
         }
@@ -2200,18 +2330,18 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
         cbm_log_info("pass.timing", "pass", "incr_resolve", "elapsed_ms",
                      itoa_buf((int)elapsed_ms(t)));
         cbm_pipeline_sync_next_id(ctx->gbuf, &shared_ids);
-        /* FastAPI Depends() edges of the re-parsed files, as both full builds
-         * emit them after resolve (pass_calls.c, pipeline.c). The repair
-         * purged every edge out of these files, so without this step an edit
-         * dropped their Depends edges until the next full build. Edges out of
-         * the other files are not touched, and those into the re-parsed files
-         * come back with the inbound snapshot (sources outside the repaired
-         * set only), so no edge is doubled; a Depends the edit removed is
-         * simply not emitted again. Non-Python files cost one language check. */
+        /* The post-resolve step's calls slot for the re-parsed files, as both
+         * full builds run it after resolve (pass_calls.c, pipeline.c): FastAPI
+         * Depends() edges. The repair purged every edge out of these files, so
+         * without this step an edit dropped them until the next full build.
+         * Edges out of the other files are not touched, and those into the
+         * re-parsed files come back with the inbound snapshot (sources outside
+         * the repaired set only), so no edge is doubled; an edge the edit
+         * removed is simply not emitted again. */
         if (rc == 0) {
             CBMFileResult **prior_cache = ctx->result_cache;
             ctx->result_cache = cache;
-            cbm_pipeline_pass_fastapi_depends(ctx, changed_files, ci);
+            cbm_pipeline_post_resolve_calls(ctx, changed_files, ci);
             ctx->result_cache = prior_cache;
         }
         free_incremental_result_cache(cache, ci);
@@ -2278,6 +2408,7 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
         /* the definitions pass built the shared layer's scope */
         cbm_pipeline_site_scope_free(ctx->site_scope);
         ctx->site_scope = NULL;
+        cbm_rust_scope_end(ctx);
         if (owns_cache) {
             free_incremental_result_cache(cache, ci);
             ctx->result_cache = prior_cache;
@@ -2345,6 +2476,24 @@ static int run_postpasses(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_file
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     rc = cbm_pipeline_pass_doclinks(ctx);
     cbm_log_info("pass.timing", "pass", "incr_doclinks", "elapsed_ms",
+                 itoa_buf((int)elapsed_ms(t)));
+    if (rc < 0 || cbm_pipeline_check_cancel(ctx)) {
+        return rc < 0 ? rc : CBM_NOT_FOUND;
+    }
+
+    /* The post-resolve step's routes slot for the re-parsed files, where the
+     * full build's route pass runs it: the gRPC and SvelteKit Routes and
+     * HANDLES those files decide. The repair purged their old rows (a gRPC
+     * Route lives in its .proto file; a file-less SvelteKit Route loses its
+     * HANDLES and is dropped after the patch if nothing re-attaches), so
+     * without this an edit lost them until the next full build. A re-created
+     * Route whose QN is still on disk maps onto that row (cbm_delta_patch).
+     * An update that only deletes files has no list (NULL, 0): nothing to
+     * make. Out of memory fails the repair over to a full rebuild, as the
+     * passes above do. */
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    rc = cbm_pipeline_post_resolve_routes(ctx->gbuf, changed_files, ci);
+    cbm_log_info("pass.timing", "pass", "incr_post_resolve_routes", "elapsed_ms",
                  itoa_buf((int)elapsed_ms(t)));
     if (rc < 0 || cbm_pipeline_check_cancel(ctx)) {
         return rc < 0 ? rc : CBM_NOT_FOUND;
@@ -2553,6 +2702,7 @@ static int closure_probe_surfaces(cbm_pipeline_t *p, const char *project,
     cbm_pipeline_set_pkgmap(NULL);
     cbm_pipeline_namespace_map_free(cbm_pipeline_get_nsmap());
     cbm_pipeline_set_nsmap(NULL);
+    cbm_pxc_ts_barrels_publish(NULL);
     cbm_path_alias_collection_free(aliases);
     cbm_gbuf_free(probe_gbuf);
     return rc;
@@ -2634,11 +2784,16 @@ static bool closure_path_listed(char **paths, int count, const char *path) {
  * them, with a DEFINES edge from every file that writes a variant.
  * Re-parsing one of those files alone rebuilds the node without the others'
  * spans and outbound edges, or leaves a changed partner's stale span behind;
- * so every file of such a node joins the closure, to a fixpoint. `paths` is
- * the delta (changed, then deleted from index n_changed on); `dependents`
- * already joined. A deleted partner is in the delta already; any other
- * partner outside the discovery declines, as a dependent would. Returns the
- * decline reason, or NULL.
+ * so every file of such a node joins the closure, to a fixpoint. So do the
+ * other files that write edges onto a node this repair re-creates: the
+ * header of a source sharing its Module node (its file-scope references hang
+ * on it), the files holding methods of a re-created type (the method's file
+ * makes the DEFINES_METHOD edge), and the files with a trait implementation
+ * of it (a Rust `impl` makes the type's IMPLEMENTS edge). `paths` is the
+ * delta (changed, then deleted from index n_changed on); `dependents` already
+ * joined. A deleted partner is in the delta already; any other partner
+ * outside the discovery declines, as a dependent would. Returns the decline
+ * reason, or NULL.
  * C-family platform files (foo_win.c / foo_posix.c) are no partners: each
  * definition is its own node with its own path QN, and the `variant_key` that
  * relates them is a function of the definition's own path, name and linkage,
@@ -3130,6 +3285,145 @@ static const char *closure_ansible_dependent_decline(cbm_store_t *store, const c
     return NULL;
 }
 
+/* ── Importers through an index file ──
+ *
+ * A file that imports a definition directly has its IMPORTS edge into the
+ * defining file, so it is read again whenever that file's declarations change. A
+ * file that imports it through an index (`export * from './a'`) has the edge into
+ * the index. A call may still lead from it into the changed file, but need not:
+ * a call on a parameter whose class is declared there ends at the class's base,
+ * a value that was no function got no call, and a name that two files behind the
+ * index export got none either. So these files are found by the names they
+ * import, and read again as if they had imported the file directly. */
+typedef struct {
+    CBMHashTable *rows;    /* rel_path -> cbm_lsp_surface_row_t, the stored generation */
+    CBMHashTable *names;   /* the names under which the file's definitions are passed on */
+    CBMHashTable *reached; /* the files that pass one on, and the file itself */
+    CBM_DYN_ARRAY(const char *) files; /* the same, in the order they were reached */
+    CBMHashTable *importers;
+    const cbm_lsp_surface_row_t *row; /* the importing file of the last edge, */
+    char *scope;                      /* and its scope */
+    int edges;
+    bool failed;
+} index_walk_t;
+
+/* The edges read for one changed file. A walk that needs more ends in the full
+ * rebuild, which is quicker by then. */
+enum { INDEX_WALK_EDGES = 1000000 };
+
+static bool index_walk_has(const index_walk_t *w, const char *name, size_t n) {
+    char key[CBM_SZ_1K]; /* as name_set_add_n: the set has no longer one */
+    if (n >= sizeof(key)) {
+        return false;
+    }
+    memcpy(key, name, n);
+    key[n] = '\0';
+    return cbm_ht_get(w->names, key) != NULL;
+}
+
+/* The present row's file passes one of the names on. */
+static void index_walk_reach(index_walk_t *w) {
+    if (!cbm_ht_get(w->reached, w->row->rel_path)) {
+        cbm_ht_set(w->reached, w->row->rel_path, (void *)w->row->rel_path);
+        int had = w->files.count;
+        cbm_da_push(&w->files, w->row->rel_path);
+        w->failed = w->failed || w->files.count != had + 1;
+    }
+}
+
+/* cbm_doclink_name_fn: the present row's file exports one of them as `name`. */
+static bool index_walk_pass_on(void *ud, const char *name, size_t n) {
+    index_walk_t *w = (index_walk_t *)ud;
+    index_walk_reach(w);
+    w->failed = w->failed || !name_set_add_n(w->names, name, n);
+    return !w->failed;
+}
+
+/* The string property `key` ("\"x\":\"") of an edge. *whole is false when it has
+ * an escape, which is not decoded here. */
+static const char *index_walk_prop(const char *props, const char *key, size_t *n, bool *whole) {
+    const char *text = strstr(props, key);
+    if (!text) {
+        return NULL;
+    }
+    text += strlen(key);
+    *n = strcspn(text, "\"\\");
+    *whole = *whole && text[*n] == '"';
+    return text;
+}
+
+static void index_walk_edge(void *ud, const char *path, const char *props) {
+    index_walk_t *w = (index_walk_t *)ud;
+    const cbm_lsp_surface_row_t *row = cbm_ht_get(w->rows, path);
+    if (w->failed || !row || strstr(props, CBM_IMPORT_PROP_STAND_IN)) {
+        return;
+    }
+    w->failed = ++w->edges > INDEX_WALK_EDGES;
+    if (row != w->row) {
+        cbm_free(CBM_MEM_CLASS_OTHER, w->scope);
+        w->scope = NULL;
+        w->row = row;
+    }
+    size_t kind_len = 0;
+    size_t local_len = 0;
+    size_t len = 0;
+    bool whole = true;
+    const char *kind = index_walk_prop(props, "\"reexport\":\"", &kind_len, &whole);
+    const char *local = index_walk_prop(props, "\"local_name\":\"", &local_len, &whole);
+    const char *imported = index_walk_prop(props, "\"imported\":\"", &len, &whole);
+    if (!local || (kind && kind[0] == 'n' && !imported)) {
+        return; /* `export * as x`: a module, whose names nobody looks up */
+    }
+    if (kind && !imported) {
+        index_walk_reach(w); /* export *: all names, as they are */
+        return;
+    }
+    if (kind) {
+        if (!whole || index_walk_has(w, imported, len)) {
+            (void)index_walk_pass_on(w, local, local_len);
+        }
+        return;
+    }
+    if (!w->scope && !surface_dl_scope(row->defs_json, &w->scope)) {
+        w->failed = true;
+        return;
+    }
+    if (!whole || (cbm_doclink_ts_imported_name(w->scope, local, local_len, &imported, &len) &&
+                   index_walk_has(w, imported, len))) {
+        cbm_ht_set(w->importers, row->rel_path, (void *)row->rel_path);
+        (void)cbm_doclink_ts_public_names(w->scope, local, local_len, index_walk_pass_on, w);
+    }
+}
+
+/* Add the files that import something of the changed file through others to
+ * `importers`. Returns the reason to decline, or NULL. */
+static const char *closure_index_importers(cbm_store_t *store, const char *project,
+                                           const cbm_lsp_surface_row_t *changed,
+                                           CBMHashTable *rows_by_path, CBMHashTable *importers) {
+    index_walk_t w = {.rows = rows_by_path,
+                      .names = cbm_ht_create(CBM_SZ_64),
+                      .reached = cbm_ht_create(CBM_SZ_64),
+                      .importers = importers,
+                      .row = changed};
+    w.failed = !w.names || !w.reached || !importers ||
+               !surface_dl_scope(changed->defs_json, &w.scope) ||
+               !cbm_doclink_ts_exported_names(w.scope, index_walk_pass_on, &w);
+    /* A name found on the way counts for the files read before it as well. */
+    for (uint32_t known = 0; !w.failed && known != cbm_ht_count(w.names);) {
+        known = cbm_ht_count(w.names);
+        for (int i = 0; i < w.files.count && !w.failed; i++) {
+            w.failed =
+                cbm_delta_importers(store, project, w.files.items[i], index_walk_edge, &w) != 0 ||
+                w.failed;
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, w.scope);
+    cbm_da_free(&w.files);
+    cbm_ht_free(w.reached);
+    surface_name_set_free(w.names);
+    return w.failed ? "index_importers_failed" : NULL;
+}
+
 /* The env join (pass_envjoin.c) reads each image's files from its
  * Dockerfile's Module, stored with the ignore patterns of its context: an
  * ignore file changing, or a deletion of a file an image copies (which
@@ -3271,7 +3565,7 @@ static bool closure_vb_types_decline(const char *rel_path, const char *stored_js
     if (n < 3 || strcasecmp(rel_path + n - 3, ".vb") != 0) {
         return false;
     }
-    return cbm_lsp_surface_vb_types_changed(stored_json, fresh_json) != 0;
+    return cbm_lsp_surface_key_changed(stored_json, fresh_json, "vb") != 0;
 }
 
 static bool closure_is_swift_manifest(const char *path) {
@@ -3626,6 +3920,182 @@ static const char *closure_scope_decline(const cbm_lsp_surface_row_t *stored, in
     return why;
 }
 
+/* Whether the C++ file of `row` defines an `ns::g` that reads as a method of a
+ * class `ns` while some file opens a namespace of that path (`opened`): what it
+ * includes decides its label. */
+static bool closure_defines_cpp_candidate(CBMArena *a, const char *project,
+                                          const cbm_lsp_surface_row_t *row,
+                                          const CBMHashTable *opened) {
+    CBMLSPDef *defs = NULL;
+    int count = cbm_lsp_surface_defs_from_json(a, row->defs_json, &defs);
+    const char *scope = cbm_fqn_symbol_scope(a, project, row->rel_path);
+    char path[CBM_SZ_1K];
+    for (int i = 0; i < count; i++) {
+        if (defs[i].label && strcmp(defs[i].label, "Method") == 0 &&
+            cbm_pipeline_cpp_owner_path(scope, defs[i].qualified_name, defs[i].short_name, path,
+                                        sizeof(path)) &&
+            cbm_ht_has(opened, path)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Add the namespaces a row's file opens to `opened`. */
+static bool closure_add_opened(CBMArena *a, CBMHashTable *opened, const char *defs_json) {
+    for (const char *at = cbm_lsp_surface_cpp_namespaces(defs_json); at && *at && *at != '"';) {
+        size_t len = strcspn(at, " \"");
+        char *path = cbm_arena_strndup(a, at, len);
+        if (!path) {
+            return false;
+        }
+        cbm_ht_set(opened, path, path);
+        at += len + (at[len] == ' ' ? SKIP_ONE : 0);
+    }
+    return true;
+}
+
+/* Add `path` to the closure. False when it is not in the current discovery. */
+static bool closure_add_discovered(CBMHashTable *closure_set, const CBMHashTable *files_by_path,
+                                   const char *path) {
+    const cbm_file_info_t *info = cbm_ht_get(files_by_path, path);
+    if (info && !cbm_ht_get(closure_set, info->rel_path)) {
+        cbm_ht_set(closure_set, info->rel_path, (void *)info->rel_path);
+    }
+    return info != NULL;
+}
+
+/* C++: whether `void ns::g() {}` is a Function or a Method depends on the
+ * namespaces the files it includes open, directly or through others
+ * (cbm_pipeline_label_cpp_namespace_functions, #3474). So when a changed file
+ * opens other namespaces or includes other files, or is deleted, every file
+ * that includes it by the stored IMPORTS edges joins `closure_set`. Those edges
+ * follow the include path; closure_add_includers sees only the includes the
+ * preprocessor resolved. A file whose definitions may change their label brings
+ * the files with edges into it along, as a changed surface does.
+ * shortcut: a function that becomes a Method again may gain a call by name
+ * (`ns.g()` on an object named like the namespace) from a file that includes
+ * neither; no stored fact names that file, so the edge waits for its next
+ * update. Needs the called names of every file in the store. `changed`
+ * holds the changed files, then the deleted ones; `fresh` the changed files' new
+ * rows. Leaves the include edges in `plan` for the repair. Returns a decline
+ * reason, also when the includers are more than CLOSURE_CPP_INCLUDERS_PERCENT
+ * of the files, or NULL. */
+static const char *closure_add_cpp_includers(cbm_store_t *store, const char *project,
+                                             closure_plan_t *plan, const CBMHashTable *rows_by_path,
+                                             const cbm_lsp_surface_row_t *fresh, int fresh_count,
+                                             const CBMHashTable *files_by_path,
+                                             char *const *changed, int n_changed, int n_deleted,
+                                             CBMHashTable *closure_set) {
+    CBMArena a;
+    cbm_arena_init_lazy(&a, CBM_SZ_4K);
+    CBMHashTable *opened = cbm_ht_create(CBM_SZ_64);
+    CBMHashTable *fresh_rows = cbm_ht_create((uint32_t)fresh_count * PAIR_LEN + CBM_SZ_16);
+    CBMHashTable *includers = NULL; /* file -> 1 + the index of the last edge into it */
+    CBMHashTable *seen = NULL;
+    char **callers = NULL;
+    int caller_count = 0;
+    const char *why = NULL;
+    bool ok = opened && fresh_rows;
+    for (int i = 0; ok && i < plan->stored_count; i++) {
+        ok = closure_add_opened(&a, opened, plan->stored_rows[i].defs_json);
+    }
+    for (int i = 0; ok && i < fresh_count; i++) {
+        cbm_ht_set(fresh_rows, fresh[i].rel_path, (void *)&fresh[i]);
+        ok = closure_add_opened(&a, opened, fresh[i].defs_json);
+    }
+    if (!ok || cbm_ht_count(opened) == 0) {
+        why = ok ? NULL : "alloc";
+        goto done;
+    }
+    cbm_arena_init_lazy(&plan->include_arena, CBM_SZ_4K);
+    if (cbm_delta_cpp_includes(store, project, &plan->include_arena, &plan->includes,
+                               &plan->include_count) != 0) {
+        why = "cpp_includes_read_failed";
+        goto done;
+    }
+
+    size_t edges = (size_t)plan->include_count;
+    size_t files = edges + (size_t)(n_changed + n_deleted); /* at most: edge sources, changed */
+    includers = cbm_ht_create((uint32_t)edges * PAIR_LEN + CBM_SZ_64);
+    seen = cbm_ht_create(CBM_SZ_64);
+    int *next = cbm_arena_alloc(&a, (edges + SKIP_ONE) * sizeof(*next));
+    const char **queue = cbm_arena_alloc(&a, (files + SKIP_ONE) * sizeof(*queue));
+    if (!includers || !seen || !next || !queue) {
+        why = "alloc";
+        goto done;
+    }
+    for (int i = 0; i < plan->include_count; i++) {
+        next[i] = (int)(intptr_t)cbm_ht_get(includers, plan->includes[i].to);
+        cbm_ht_set(includers, plan->includes[i].to, (void *)(intptr_t)(i + SKIP_ONE));
+    }
+    int count = 0;
+    for (int i = 0; i < n_changed + n_deleted; i++) {
+        const cbm_lsp_surface_row_t *old_row = cbm_ht_get(rows_by_path, changed[i]);
+        const cbm_lsp_surface_row_t *new_row = cbm_ht_get(fresh_rows, changed[i]);
+        CBMLanguage lang = cbm_language_for_filename(changed[i]);
+        if ((lang != CBM_LANG_CPP && lang != CBM_LANG_CUDA) || cbm_ht_has(seen, changed[i])) {
+            continue;
+        }
+        if (!old_row || !new_row || /* new_row: none for a deleted file */
+            cbm_lsp_surface_key_changed(old_row->defs_json, new_row->defs_json, "cns") != 0 ||
+            cbm_lsp_surface_key_changed(old_row->defs_json, new_row->defs_json, "inc") != 0) {
+            cbm_ht_set(seen, changed[i], changed[i]);
+            queue[count++] = changed[i];
+        }
+    }
+    int seeds = count;
+    for (int head = 0; head < count; head++) {
+        for (int e = (int)(intptr_t)cbm_ht_get(includers, queue[head]); e; e = next[e - SKIP_ONE]) {
+            const char *from = plan->includes[e - SKIP_ONE].from;
+            if (!cbm_ht_has(seen, from)) {
+                cbm_ht_set(seen, from, (void *)from);
+                queue[count++] = from;
+            }
+        }
+    }
+    int pulled = count - seeds;
+    if (pulled > CLOSURE_BUDGET_FLOOR_FILES &&
+        pulled * 100 > plan->stored_count * CLOSURE_CPP_INCLUDERS_PERCENT) {
+        why = "cpp_includers_over_budget";
+    }
+    for (int i = seeds; i < count && !why; i++) {
+        why = closure_add_discovered(closure_set, files_by_path, queue[i])
+                  ? NULL
+                  : "dependent_not_discovered";
+    }
+    int relabelled = 0; /* kept at the front of `queue` */
+    for (int i = 0; i < count && !why; i++) {
+        const cbm_lsp_surface_row_t *row = cbm_ht_get(rows_by_path, queue[i]);
+        if (row && closure_defines_cpp_candidate(&a, project, row, opened)) {
+            queue[relabelled++] = queue[i];
+        }
+    }
+    if (!why && relabelled > 0 &&
+        cbm_store_get_dependent_files(store, project, queue, relabelled, true, &callers,
+                                      &caller_count) != CBM_STORE_OK) {
+        why = "dependent_query_failed";
+    }
+    for (int i = 0; i < caller_count && !why; i++) {
+        why = closure_add_discovered(closure_set, files_by_path, callers[i])
+                  ? NULL
+                  : "dependent_not_discovered";
+    }
+    if (!why && count > 0) {
+        cbm_log_info("incremental.closure_cpp_includers", "includers", itoa_buf(pulled),
+                     "relabelled", itoa_buf(relabelled), "callers", itoa_buf(caller_count));
+    }
+
+done:
+    cbm_store_free_dependent_files(callers, caller_count);
+    cbm_ht_free(opened);
+    cbm_ht_free(fresh_rows);
+    cbm_ht_free(includers);
+    cbm_ht_free(seen);
+    cbm_arena_destroy(&a);
+    return why;
+}
+
 static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *project,
                             cbm_file_info_t *files, int file_count, const cbm_file_hash_t *stored,
                             int stored_count, const cbm_file_hash_t *fresh, int fresh_count,
@@ -3658,6 +4128,7 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
     int n_row_dependents = 0;
     /* names a changed or deleted file no longer declares (doc-link rows) */
     CBMHashTable *removed_names = cbm_ht_create(CBM_SZ_64);
+    CBMHashTable *index_importers = cbm_ht_create(CBM_SZ_64); /* keys: stored rows' paths */
     CBMHashTable *row_deps = cbm_ht_create(CBM_SZ_64);
     if (!fresh_by_path || !files_by_path || !stored_by_path || !closure_set || !removed_names ||
         !row_deps) {
@@ -3684,7 +4155,11 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         decline = "alloc";
         goto done;
     }
-    plan_aliases = cbm_load_path_aliases_excluded(cbm_pipeline_repo_path(p), NULL, 0);
+    char **excluded_dirs = NULL;
+    int excluded_count = 0;
+    cbm_pipeline_get_excluded(p, &excluded_dirs, &excluded_count);
+    plan_aliases =
+        cbm_load_path_aliases_excluded(cbm_pipeline_repo_path(p), excluded_dirs, excluded_count);
     bool governed_seeded = false;
     for (int i = 0; i < fresh_count; i++) {
         const cbm_file_hash_t *old_row = cbm_ht_get(stored_by_path, fresh[i].rel_path);
@@ -3863,6 +4338,11 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
     decline =
         closure_scope_decline(plan->stored_rows, plan->stored_count, rows_by_path, probe_rows,
                               probe_count, files_by_path, changed_paths, n_changed, n_deleted);
+    if (!decline) {
+        decline = closure_add_cpp_includers(store, project, plan, rows_by_path, probe_rows,
+                                            probe_count, files_by_path, changed_paths, n_changed,
+                                            n_deleted, closure_set);
+    }
     if (decline) {
         cbm_ht_free(rows_by_path);
         goto done;
@@ -3909,7 +4389,8 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         if (why) {
             break;
         }
-        if (strcmp(stored_row->surface_sha, fresh_row->surface_sha) == 0) {
+        if (strcmp(stored_row->surface_sha, fresh_row->surface_sha) == 0 ||
+            cbm_lsp_surface_same_declarations(stored_row->defs_json, fresh_row->defs_json)) {
             /* body edit: the file re-resolves, and of the others only the
              * documents bound to its lines (below) */
             body_targets[body_target_count++] = changed_paths[i];
@@ -3922,10 +4403,27 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         } else if (!doc_scope_repairable(stored_row->defs_json, fresh_row->defs_json,
                                          removed_names)) {
             why = "doc_scope_changed";
+        } else if (cbm_lsp_surface_key_changed(stored_row->defs_json, fresh_row->defs_json,
+                                               "pkg") != 0) {
+            why = "package_changed";
+        } else if ((why = closure_index_importers(store, project, stored_row, rows_by_path,
+                                                  index_importers)) != NULL) {
+            break;
         } else if (closure_vb_types_decline(changed_paths[i], stored_row->defs_json,
                                             fresh_row->defs_json)) {
             why = "vb_declared_type_changed";
-        } else {
+        } else if (cbm_lsp_surface_key_changed(stored_row->defs_json, fresh_row->defs_json,
+                                               "grpc") != 0) {
+            /* A gRPC call's edge ends at a Route, not in the client's file, so
+             * the callers whose Route key follows it are not its dependents. Nor
+             * are the methods of a server, in another file than its struct. */
+            why = "grpc_service_changed";
+        } else if ((why = cbm_lsp_surface_go_interface_decline(
+                        stored_row->defs_json, fresh_row->defs_json, plan->stored_rows,
+                        plan->stored_count)) == NULL &&
+                   (why = cbm_lsp_surface_go_handler_field_decline(
+                        stored_row->defs_json, fresh_row->defs_json, plan->stored_rows,
+                        plan->stored_count)) == NULL) {
             n_surface_changed++;
             dep_targets[dep_target_count++] = changed_paths[i];
             identity_old[identity_count] = stored_row->defs_json;
@@ -3960,14 +4458,15 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
     /* A body edit keeps a file's names but moves its lines: a document that
      * bound a reference by lines (`file#L3-L9`, :lines:) would keep a stale
      * target, so the documents with edges into a body-edited file re-resolve
-     * too (added to the closure below). */
+     * too (added to the closure below). No document registers a route. */
     bool dep_failed =
-        !why && ((dep_target_count > 0 &&
-                  cbm_store_get_dependent_files(store, project, dep_targets, dep_target_count,
-                                                &dependents, &dependent_count) != CBM_STORE_OK) ||
-                 (body_target_count > 0 &&
-                  cbm_store_get_dependent_files(store, project, body_targets, body_target_count,
-                                                &line_docs, &line_doc_count) != CBM_STORE_OK));
+        !why &&
+        ((dep_target_count > 0 &&
+          cbm_store_get_dependent_files(store, project, dep_targets, dep_target_count, true,
+                                        &dependents, &dependent_count) != CBM_STORE_OK) ||
+         (body_target_count > 0 &&
+          cbm_store_get_dependent_files(store, project, body_targets, body_target_count, false,
+                                        &line_docs, &line_doc_count) != CBM_STORE_OK));
     free(dep_targets); /* body_targets and the identity rows with it */
     body_targets = NULL;
     if (why) {
@@ -4008,6 +4507,13 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
                                      n_changed + n_deleted, n_changed, dependents, dependent_count);
     if (decline) {
         goto done;
+    }
+    {
+        row_dep_walk_t walk = {.closure = closure_set, .files = files_by_path, .added = 0};
+        cbm_ht_foreach(index_importers, row_dep_visitor, &walk);
+        if (walk.added > 0) {
+            cbm_log_info("incremental.index_importers", "files", itoa_buf(walk.added));
+        }
     }
     /* the documents bound to a body-edited file's lines; code files stay out:
      * their references bind names, which a body edit keeps */
@@ -4079,6 +4585,7 @@ done:
     cbm_ht_free(stored_by_path);
     cbm_ht_free(closure_set);
     cbm_ht_free(row_deps); /* keys borrowed from plan->doc_rows */
+    cbm_ht_free(index_importers);
     surface_name_set_free(removed_names);
     if (decline) {
         cbm_log_info("incremental.closure_decline", "reason", decline, "elapsed_ms",
@@ -4089,6 +4596,7 @@ done:
         cbm_store_free_lsp_surfaces(plan->stored_rows, plan->stored_count);
         int fatal_rc = plan->fatal_rc;
         cbm_store_free_doc_links(plan->doc_rows, plan->doc_row_count);
+        cbm_arena_destroy(&plan->include_arena);
         memset(plan, 0, sizeof(*plan));
         plan->fatal_rc = fatal_rc;
         return 0;
@@ -4229,10 +4737,12 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_store_t *staging = NULL;
     cbm_delta_saved_edge_t *snapshot = NULL;
     int snapshot_count = 0;
+    cbm_delta_handlers_t handlers = {0};
     cbm_gbuf_t *gbuf = NULL;
     cbm_registry_t *registry = NULL;
     cbm_path_alias_collection_t *path_aliases = NULL;
     cbm_include_universe_t *include_universe = NULL;
+    cbm_python_packages_t *python_packages = NULL;
     CBMHashTable *indexed_files = NULL;
     CBMHashTable *stale_surface_set = NULL;
     closure_resolve_t cr = {0};
@@ -4260,6 +4770,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_arena_init_lazy(&decl_arena, CBM_SZ_4K);
     const char **decl_files = NULL;
     int decl_count = 0;
+    struct CBMTsBarrelStore *barrel_store = NULL; /* the barrel walk's stored edges */
 
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     if (cbm_delta_stage_clone(db_path, &stage) != 0) {
@@ -4293,8 +4804,10 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     for (int i = 0; i < deleted_count; i++) {
         purge_paths[ci + i] = deleted[i];
     }
+    cbm_log_info("delta.purge.start", "files", itoa_buf(ci), "deleted", itoa_buf(deleted_count));
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-    if (cbm_delta_snapshot_inbound(staging, project, purge_paths, purge_count, &snapshot,
+    if (cbm_delta_unlink_handlers(staging, project, purge_paths, purge_count, &handlers) != 0 ||
+        cbm_delta_snapshot_inbound(staging, project, purge_paths, purge_count, &snapshot,
                                    &snapshot_count) != 0) {
         goto out;
     }
@@ -4466,8 +4979,20 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         goto out;
     }
     include_universe = cbm_include_universe_new(files, file_count);
+    python_packages = cbm_python_packages_new(files, file_count);
+    /* The proxies carry no edges: a barrel walk from a re-parsed importer
+     * reads those of the unchanged files from the store. */
+    barrel_store = cbm_delta_barrel_store_new(staging, project, gbuf, snapshot, snapshot_count);
+    if (!barrel_store) {
+        goto out;
+    }
+    incr_standin_src_t standin_src = {.store = staging,
+                                      .project = project,
+                                      .snapshot = snapshot,
+                                      .snapshot_count = snapshot_count};
     cbm_pipeline_ctx_t ctx = {
         .include_universe = include_universe,
+        .python_packages = python_packages,
         .project_name = project,
         .repo_path = cbm_pipeline_repo_path(p),
         .indexed_files = indexed_files,
@@ -4485,12 +5010,20 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         .excluded_count = excluded_count,
         .stored_namespaces = stored_ns,
         .stored_namespace_count = stored_ns_count,
+        .stored_surfaces = plan->stored_rows,
+        .stored_surface_count = plan->stored_count,
+        .stored_includes = plan->includes,
+        .stored_include_count = plan->include_count,
         .doc_link_base = doc_base,
         .doc_link_base_count = doc_base_count,
         .build_decl_files = decl_files,
         .build_decl_count = decl_count,
         .stem_marks = &stem_marks,
         .envjoin_base = &envjoin_base,
+        .ts_barrel_store = barrel_store,
+        .load_standin_edges = incr_load_standin_edges,
+        .standin_ud = &standin_src,
+        .standin_max_id = max_db_id,
     };
     for (int i = 0; i < ci; i++) {
         char *file_qn = cbm_pipeline_fqn_compute(project, changed_files[i].rel_path, "__file__");
@@ -4508,6 +5041,10 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
 
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     int phase_rc = run_extract_resolve(&ctx, changed_files, ci, &cr);
+    /* Its only reader, the barrel walk, ran inside the resolve. */
+    cbm_delta_barrel_store_free(barrel_store);
+    barrel_store = NULL;
+    ctx.ts_barrel_store = NULL;
     if (phase_rc == 0) {
         phase_rc = cbm_pipeline_pass_k8s(&ctx, changed_files, ci);
     }
@@ -4531,6 +5068,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_pipeline_set_pkgmap(NULL);
     cbm_pipeline_namespace_map_free(cbm_pipeline_get_nsmap());
     cbm_pipeline_set_nsmap(NULL);
+    cbm_pxc_ts_barrels_publish(NULL);
     if (phase_rc != 0) {
         cbm_log_error("delta.err", "phase", "extract_resolve", "rc", itoa_buf(phase_rc));
         if (phase_rc == CBM_PIPELINE_ABORT_PRESERVE_DB) {
@@ -4541,6 +5079,12 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     /* A repository split differently (pass_docker.c P4.2b) leaves the
      * references of files not repaired here on the old component Images:
      * only a full rebuild re-points them. */
+    /* A pass that could not read its stand-in edges made fewer edges than a
+     * full build: rebuild instead. */
+    if (ctx.standin_failed) {
+        cbm_log_info("delta.fallback", "reason", "standin_edges_failed");
+        goto out;
+    }
     if (!incr_image_components_equal(gbuf, hub_images, hub_count, &decl_arena)) {
         cbm_log_info("delta.fallback", "reason", "image_components_changed");
         goto out;
@@ -4576,15 +5120,39 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         goto out;
     }
     cbm_log_info("delta.patch_done", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
+    cbm_file_info_t *flow_files = NULL;
+    int flow_file_count = cbm_delta_relink_handlers(staging, project, purge_paths, purge_count,
+                                                    &handlers, &decl_arena, &flow_files);
+    if (flow_file_count < 0) {
+        goto out;
+    }
     /* The proxy buffer holds no edges, so only the patched staging graph can
      * tell a Process node no SPAWNS reaches any more (its last spawner was
      * purged), an Image nothing builds on, builds or runs, or a file-less
      * Route no caller or handler is left on. */
     if (cbm_delta_drop_unreferenced(staging, project, "Process", SH_PROCESS_EDGES) < 0 ||
         cbm_delta_drop_unreferenced(staging, project, "Image", DK_IMAGE_EDGES) < 0 ||
-        cbm_delta_drop_edgeless(staging, project, "Route") < 0) {
+        cbm_delta_unlink_grpc_short_routes(staging, project) < 0 ||
+        cbm_delta_drop_edgeless(staging, project, "Route") < 0 ||
+        cbm_delta_link_grpc_short_routes(staging, project) < 0) {
         goto out;
     }
+
+    /* DATA_FLOWS of the Routes this update touched: only the patched graph
+     * holds the unchanged callers and handlers they pair with. The purge
+     * dropped every flow with an end in a re-parsed file and the snapshot
+     * does not restore them; the relink dropped those into a handler whose
+     * Routes may have changed. This makes exactly those again, as the route
+     * pass's phase 3 makes them in a full build. A failure is a delta-route
+     * failure, like the steps below. */
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    if (cbm_delta_data_flows(staging, project, cbm_pipeline_repo_path(p), flow_files,
+                             flow_file_count) < 0) {
+        cbm_log_error("delta.err", "phase", "data_flows");
+        goto out;
+    }
+    cbm_log_info("pass.timing", "pass", "delta_data_flows", "elapsed_ms",
+                 itoa_buf((int)elapsed_ms(t)));
 
     /* Importance, in SQL, over the now-complete staging graph. This is the
      * FIRST point on this route where the whole project is queryable: the
@@ -4771,6 +5339,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_log_info("incremental.done_delta", "elapsed_ms", itoa_buf((int)elapsed_ms(t0)));
 
 out:
+    cbm_delta_barrel_store_free(barrel_store); /* before the store it reads closes */
     if (staging) {
         cbm_store_close(staging);
     }
@@ -4785,6 +5354,7 @@ out:
 #endif
     }
     cbm_delta_free_snapshot(snapshot, snapshot_count);
+    cbm_delta_free_handlers(&handlers);
     cbm_arena_destroy(&decl_arena);
     cbm_stem_marks_free(&stem_marks);
     cbm_envjoin_base_free(&envjoin_base);
@@ -4814,6 +5384,7 @@ out:
     }
     cbm_path_alias_collection_free(path_aliases);
     cbm_include_universe_free(include_universe);
+    cbm_python_packages_free(python_packages);
     cbm_ht_free(indexed_files); /* keys borrowed from files */
     if (gbuf) {
         cbm_gbuf_free(gbuf);
@@ -5251,10 +5822,12 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     cbm_path_alias_collection_t *path_aliases =
         cbm_load_path_aliases_excluded(cbm_pipeline_repo_path(p), excluded_dirs, excluded_count);
     cbm_include_universe_t *include_universe = cbm_include_universe_new(files, file_count);
+    cbm_python_packages_t *python_packages = cbm_python_packages_new(files, file_count);
     CBMHashTable *indexed_files = cbm_pipeline_indexed_files_new(files, file_count);
 
     cbm_pipeline_ctx_t ctx = {
         .include_universe = include_universe,
+        .python_packages = python_packages,
         .project_name = project,
         .repo_path = cbm_pipeline_repo_path(p),
         .indexed_files = indexed_files,
@@ -5296,7 +5869,16 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
 
     ctx.build_decl_files = decl_files;
     ctx.build_decl_count = decl_count;
-    int phase_rc = run_extract_resolve(&ctx, changed_files, ci, NULL);
+    /* The purge took the re-exports of unchanged barrels into re-parsed files
+     * out of this graph, and they are re-linked only after the resolve: the
+     * barrel walk reads them from the snapshot. */
+    struct CBMTsBarrelStore *barrel_store =
+        cbm_delta_barrel_store_new(NULL, project, existing, edge_cap.items, edge_cap.count);
+    ctx.ts_barrel_store = barrel_store;
+    int phase_rc =
+        barrel_store ? run_extract_resolve(&ctx, changed_files, ci, NULL) : CBM_NOT_FOUND;
+    cbm_delta_barrel_store_free(barrel_store);
+    ctx.ts_barrel_store = NULL;
     if (phase_rc == 0) {
         phase_rc = cbm_pipeline_pass_k8s(&ctx, changed_files, ci);
     }
@@ -5313,8 +5895,10 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
          * holds the whole graph. */
         (void)cbm_gbuf_delete_unreferenced(existing, "Process", SH_PROCESS_EDGES);
         (void)cbm_gbuf_delete_unreferenced(existing, "Image", DK_IMAGE_EDGES);
+        cbm_pipeline_unlink_grpc_short_routes(existing);
         (void)cbm_gbuf_delete_edgeless(existing, "Route");
         phase_rc = run_postpasses(&ctx, changed_files, ci, project, true);
+        cbm_pipeline_link_grpc_short_routes(existing);
     }
 
     /* Free ObjectScript tables built by pass_calls during run_extract_resolve. */
@@ -5339,6 +5923,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     cbm_pipeline_set_pkgmap(NULL);
     cbm_pipeline_namespace_map_free(cbm_pipeline_get_nsmap());
     cbm_pipeline_set_nsmap(NULL);
+    cbm_pxc_ts_barrels_publish(NULL);
 
     if (phase_rc != 0) {
         cbm_log_error("incremental.err", "phase", "extract_resolve", "rc", itoa_buf(phase_rc));
@@ -5346,6 +5931,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         cbm_registry_free(registry);
         cbm_path_alias_collection_free(path_aliases);
         cbm_include_universe_free(include_universe);
+        cbm_python_packages_free(python_packages);
         cbm_ht_free(indexed_files); /* keys borrowed from files */
         incr_free_edge_capture(&edge_cap);
         cbm_store_free_coverage(old_cov, old_cov_count);
@@ -5443,10 +6029,10 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         }
     }
 
-    free(changed_files);
     cbm_registry_free(registry);
     cbm_path_alias_collection_free(path_aliases);
     cbm_include_universe_free(include_universe);
+    cbm_python_packages_free(python_packages);
     cbm_ht_free(indexed_files); /* keys borrowed from files */
 
     /* Re-link inbound cross-file edges that the purge orphaned. Runs after
@@ -5459,16 +6045,38 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
                  itoa_buf(edge_cap.count), "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
     incr_free_edge_capture(&edge_cap);
 
+    /* DATA_FLOWS with an end in a re-parsed file, which the purge dropped
+     * (cbm_delta_data_flows on the closure route); this buffer holds the
+     * whole graph, so the scoped phase 3 runs on it directly. Only after the
+     * re-link: phase 3 makes no flow for a caller that also CALLS the
+     * handler, and an unchanged caller's CALLS into a re-parsed handler is
+     * back only now. The snapshot holds no DATA_FLOWS (incr_capture_inbound_edge),
+     * so nothing restored above competes with these. A failure aborts the
+     * update through the manifest check below. */
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    bool flows_ok = cbm_pipeline_route_data_flows_scoped(existing, changed_files, ci) >= 0;
+    (void)cbm_pipeline_tests_over_routes(existing);
+    if (flows_ok) {
+        cbm_log_info("pass.timing", "pass", "incr_data_flows", "elapsed_ms",
+                     itoa_buf((int)elapsed_ms(t)));
+    } else {
+        cbm_log_error("incremental.err", "phase", "data_flows");
+    }
+    free(changed_files);
+
     cbm_file_hash_t *manifest = NULL;
     int manifest_count = 0;
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
     cbm_pipeline_persist_test_run_before_final_manifest();
 #endif
-    int manifest_rc =
-        cbm_pipeline_build_fresh_semantic_manifest(p, project, &manifest, &manifest_count);
-    if (manifest_rc != 0 || !cbm_pipeline_semantic_manifests_equal(
-                                baseline_manifest, baseline_count, manifest, manifest_count)) {
-        cbm_log_warn("incremental.abort", "reason", "semantic_inputs_changed");
+    int manifest_rc = flows_ok ? cbm_pipeline_build_fresh_semantic_manifest(p, project, &manifest,
+                                                                            &manifest_count)
+                               : 0;
+    if (!flows_ok || manifest_rc != 0 ||
+        !cbm_pipeline_semantic_manifests_equal(baseline_manifest, baseline_count, manifest,
+                                               manifest_count)) {
+        cbm_log_warn("incremental.abort", "reason",
+                     flows_ok ? "semantic_inputs_changed" : "data_flows");
         cbm_pipeline_free_semantic_manifest(manifest, manifest_count);
         free(cov);
         cbm_store_free_coverage(old_cov, old_cov_count);

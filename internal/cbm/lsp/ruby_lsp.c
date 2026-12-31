@@ -496,8 +496,7 @@ static const RubyClassInfo *ruby_shared_find_root_path(const CBMRubyCrossRegistr
     return NULL;
 }
 
-/* The first group head with constant path `path` in any root; further roots
- * chain through path_next. */
+/* First package head for this path, carrying the cross-root lookup summary. */
 static const RubyClassInfo *ruby_shared_find_path(const CBMRubyCrossRegistry *sh,
                                                   const char *path) {
     if (!sh || !sh->by_pp)
@@ -532,6 +531,15 @@ static const RubyClassInfo *ruby_shared_head(const CBMRubyCrossRegistry *sh, con
     return c && c->group_head ? &sh->classes[c->group_head - 1] : NULL;
 }
 
+/* The defining package backs a partial record without importing the patch
+ * into callers in other packages. */
+static const RubyClassInfo *ruby_reopening_backup(const CBMRubyCrossRegistry *sh,
+                                                  const RubyClassInfo *head) {
+    if (!head || head->defining_head <= 0 || head->defining_head == head->group_head)
+        return NULL;
+    return &sh->classes[head->defining_head - 1];
+}
+
 /* The entry whose superclass applies to `qn`. A file that reopens a class
  * without `< Base` has an own entry with no superclass, so the merged record
  * backs it up: inherited methods and the model checks keep working there. */
@@ -540,6 +548,9 @@ static const RubyClassInfo *ruby_effective_class(RubyLSPContext *ctx, const char
     if (ci && ci->superclass_ref)
         return ci;
     const RubyClassInfo *head = ruby_shared_head(ctx->shared, qn);
+    const RubyClassInfo *backup = ruby_reopening_backup(ctx->shared, head);
+    if (backup)
+        return backup;
     return head ? head : ci;
 }
 
@@ -582,16 +593,16 @@ static const char *ruby_class_qn_by_path(RubyLSPContext *ctx, const char *path, 
             return ctx->classes[i].qn;
     }
     /* The caller's own package root wins. Failing that, a constant declared
-     * in exactly one root resolves there; one declared under several roots,
-     * none of them the caller's, stays unresolved rather than landing on
-     * another package's same-named class. */
+     * in one root resolves there. Several roots require a unique defining root. */
     const CBMRubyCrossRegistry *sh = ctx->shared;
     const RubyClassInfo *c =
         ruby_shared_find_root_path(sh, ctx->caller_root ? ctx->caller_root : "", path);
     if (c)
         return c->qn;
     c = ruby_shared_find_path(sh, path);
-    if (c && c->path_next) {
+    if (c && c->multiple_roots) {
+        if (c->defining_head > 0)
+            return sh->classes[c->defining_head - 1].qn;
         *ambiguous = true;
         return NULL;
     }
@@ -829,6 +840,21 @@ static const CBMRegisteredFunc *ruby_lookup_in_mixins(RubyLSPContext *ctx, const
     return NULL;
 }
 
+/* One record of a class: prepends (an unresolved one blocks even an own-method
+ * hit), own methods, includes (an unresolved one stops before the superclass). */
+static const CBMRegisteredFunc *ruby_lookup_instance_record(RubyLSPContext *ctx, const char *qn,
+                                                            const char *method_name, int depth,
+                                                            RubyLookupWalk *w) {
+    const CBMRegisteredFunc *f =
+        ruby_lookup_in_mixins(ctx, qn, RUBY_MIXIN_PREPEND, method_name, depth, w);
+    if (f || w->blocked)
+        return f;
+    f = ruby_own_instance_method(ctx, qn, method_name);
+    if (f)
+        return f;
+    return ruby_lookup_in_mixins(ctx, qn, RUBY_MIXIN_INCLUDE, method_name, depth, w);
+}
+
 static const CBMRegisteredFunc *ruby_lookup_instance_method_depth(RubyLSPContext *ctx,
                                                                   const char *class_qn,
                                                                   const char *method_name,
@@ -838,19 +864,19 @@ static const CBMRegisteredFunc *ruby_lookup_instance_method_depth(RubyLSPContext
     CBM_LSP_WORK(1);
     if (ruby_walk_seen(ctx, w, class_qn, false))
         return NULL; /* searched earlier in this walk: a repeat can only miss */
-    /* Prepended modules shadow the class's own methods — an unresolved
-     * prepend therefore blocks even an own-method hit. */
-    const CBMRegisteredFunc *f =
-        ruby_lookup_in_mixins(ctx, class_qn, RUBY_MIXIN_PREPEND, method_name, depth, w);
+    /* A reopening's own record first, all of it, then the record of the
+     * package that defines the class: an own include must not lose to the
+     * other package's method, nor an own method to its prepend. */
+    const CBMRegisteredFunc *f = ruby_lookup_instance_record(ctx, class_qn, method_name, depth, w);
     if (f || w->blocked)
         return f;
-    f = ruby_own_instance_method(ctx, class_qn, method_name);
-    if (f)
-        return f;
-    /* An unresolved include stops the walk before the superclass chain. */
-    f = ruby_lookup_in_mixins(ctx, class_qn, RUBY_MIXIN_INCLUDE, method_name, depth, w);
-    if (f || w->blocked)
-        return f;
+    const RubyClassInfo *backup =
+        ruby_reopening_backup(ctx->shared, ruby_shared_head(ctx->shared, class_qn));
+    if (backup) {
+        f = ruby_lookup_instance_record(ctx, backup->qn, method_name, depth, w);
+        if (f || w->blocked)
+            return f;
+    }
     if (ruby_superclass_unresolved(ctx, class_qn)) {
         w->blocked = true;
         return NULL;
@@ -895,13 +921,18 @@ static const CBMRegisteredFunc *ruby_lookup_singleton_method_depth(RubyLSPContex
     CBM_LSP_WORK(1);
     if (ruby_walk_seen(ctx, w, class_qn, true))
         return NULL; /* searched earlier in this walk: a repeat can only miss */
-    const CBMRegisteredFunc *f = ruby_own_singleton_method(ctx, class_qn, method_name);
-    if (f)
-        return f;
-    /* `extend Mod` adds Mod's instance methods class-side. */
-    f = ruby_lookup_in_mixins(ctx, class_qn, RUBY_MIXIN_EXTEND, method_name, depth, w);
-    if (f || w->blocked)
-        return f;
+    const RubyClassInfo *backup =
+        ruby_reopening_backup(ctx->shared, ruby_shared_head(ctx->shared, class_qn));
+    const char *records[] = {class_qn, backup ? backup->qn : NULL};
+    for (int r = 0; r < 2 && records[r]; r++) {
+        const CBMRegisteredFunc *f = ruby_own_singleton_method(ctx, records[r], method_name);
+        if (f)
+            return f;
+        /* `extend Mod` adds Mod's instance methods class-side. */
+        f = ruby_lookup_in_mixins(ctx, records[r], RUBY_MIXIN_EXTEND, method_name, depth, w);
+        if (f || w->blocked)
+            return f;
+    }
     if (ruby_superclass_unresolved(ctx, class_qn)) {
         w->blocked = true;
         return NULL;
@@ -1329,9 +1360,12 @@ static void ruby_resolve_super(RubyLSPContext *ctx, TSNode site) {
     /* Search order mirrors Ruby: includes of the class, then superclass
      * chain — the class's OWN def is the caller and must be skipped. An
      * unresolved mixin or superclass on the way blocks the walk. */
-    f = ruby_lookup_in_mixins(ctx, ctx->enclosing_class_qn,
-                              ctx->in_singleton_method ? RUBY_MIXIN_EXTEND : RUBY_MIXIN_INCLUDE,
-                              mname, 0, &w);
+    RubyMixinKind kind = ctx->in_singleton_method ? RUBY_MIXIN_EXTEND : RUBY_MIXIN_INCLUDE;
+    f = ruby_lookup_in_mixins(ctx, ctx->enclosing_class_qn, kind, mname, 0, &w);
+    const RubyClassInfo *backup =
+        ruby_reopening_backup(ctx->shared, ruby_shared_head(ctx->shared, ctx->enclosing_class_qn));
+    if (!f && !w.blocked && backup)
+        f = ruby_lookup_in_mixins(ctx, backup->qn, kind, mname, 0, &w);
     if (!f && !w.blocked && !ruby_superclass_unresolved(ctx, ctx->enclosing_class_qn)) {
         const char *sup = ruby_superclass_qn(ctx, ctx->enclosing_class_qn);
         if (sup) {
@@ -2319,28 +2353,29 @@ CBMRubyCrossRegistry *cbm_ruby_build_cross_registry(CBMArena *arena, CBMLSPDef *
         RubyClassInfo *ci = &sh->classes[i];
         ci->group_head = sh->by_path[ruby_shared_path_slot(sh, ci->root, ci->path)];
     }
-    /* Heads sharing a constant path across package roots, chained from one
-     * by_pp entry, so a lookup can tell "one root" from "several". A later
-     * head is linked right after the first one, O(1) per head: the only
-     * reader asks whether a second head exists, so the order behind the
-     * first does not matter (no tail walk, per the LSP registry checklist). */
+    /* Summarize each path before resolving superclass references. Count roots,
+     * not declarations: the declaration with a superclass need not be its
+     * package's group head. Two roots with a superclass fail closed. (A Ruby
+     * module reaches this table labelled Class, so it cannot be told apart.) */
     for (int i = 0; i < sh->class_count; i++) {
-        if (sh->classes[i].group_head != i + 1)
-            continue;
-        unsigned h = ruby_hash(sh->classes[i].path) & sh->slot_mask;
-        bool placed = false;
-        while (sh->by_pp[h]) {
-            RubyClassInfo *first = &sh->classes[sh->by_pp[h] - 1];
-            if (strcmp(first->path, sh->classes[i].path) == 0) {
-                sh->classes[i].path_next = first->path_next;
-                first->path_next = i + 1;
-                placed = true;
-                break;
-            }
+        RubyClassInfo *ci = &sh->classes[i];
+        unsigned h = ruby_hash(ci->path) & sh->slot_mask;
+        while (sh->by_pp[h] && strcmp(sh->classes[sh->by_pp[h] - 1].path, ci->path) != 0)
             h = (h + 1) & sh->slot_mask;
-        }
-        if (!placed)
-            sh->by_pp[h] = i + 1;
+        if (!sh->by_pp[h])
+            sh->by_pp[h] = ci->group_head;
+        RubyClassInfo *first = &sh->classes[sh->by_pp[h] - 1];
+        if (ci->group_head != sh->by_pp[h])
+            first->multiple_roots = true;
+        if (ci->superclass_ref && first->defining_head && first->defining_head != ci->group_head)
+            first->defining_head = -1;
+        else if (ci->superclass_ref)
+            first->defining_head = ci->group_head;
+    }
+    for (int i = 0; i < sh->class_count; i++) {
+        RubyClassInfo *head = &sh->classes[i];
+        if (head->group_head == i + 1)
+            head->defining_head = ruby_shared_find_path(sh, head->path)->defining_head;
     }
 
     /* Pass B: methods, in a fixed QN order so a name defined by two reopenings

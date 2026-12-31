@@ -108,6 +108,21 @@ int cbm_pipeline_worker_count_test_last(void);
  * cbm_pipeline_free(). Returns "" for NULL p. */
 const char *cbm_pipeline_export_error(const cbm_pipeline_t *p);
 
+typedef enum {
+    CBM_PIPELINE_STORAGE_PREFLIGHT = 0,
+    CBM_PIPELINE_STORAGE_GROWTH,
+    CBM_PIPELINE_STORAGE_PREPUBLISH,
+} cbm_pipeline_storage_checkpoint_t;
+#ifdef CBM_ENABLE_TEST_SEAMS
+typedef bool (*cbm_pipeline_storage_probe_fn)(cbm_pipeline_storage_checkpoint_t checkpoint,
+                                              const char *final_db_path,
+                                              const char *staging_db_path,
+                                              cbm_index_storage_sample_t *sample,
+                                              cbm_index_resource_t *failed_resource, void *context);
+void cbm_pipeline_set_storage_probe_for_testing(cbm_pipeline_t *p,
+                                                cbm_pipeline_storage_probe_fn probe, void *context);
+#endif
+
 /* Free a pipeline and all its internal state. NULL-safe. */
 void cbm_pipeline_free(cbm_pipeline_t *p);
 
@@ -292,6 +307,13 @@ void cbm_registry_free(cbm_registry_t *r);
  * from the QN. */
 void cbm_registry_add(cbm_registry_t *r, const char *name, const char *qualified_name,
                       const char *label, bool is_test);
+
+/* From here on a new entry goes among its name's candidates where the path of
+ * its file, read from `gbuf`, belongs, not last. A full index registers the
+ * files by path, and the first of several equal candidates is taken; an update
+ * registers the re-parsed files after all others and would take another one.
+ * The entries registered so far must be in that order. */
+void cbm_registry_keep_path_order(cbm_registry_t *r, const cbm_gbuf_t *gbuf);
 
 /* The test-double path rule, for the registry's ranking only: true when the
  * repo-relative path of a symbol's defining file has a directory segment named
@@ -529,6 +551,16 @@ bool cbm_perl_suppress_generic_match(bool is_perl, bool is_method, const char *c
 bool cbm_suppress_weak_member_match(bool enabled, bool is_method, const char *strategy);
 bool cbm_fsharp_suppress_dotnet_member(bool enabled, const char *callee_name, const char *strategy);
 
+/* After an LSP answer that named the caller itself: true when the name
+ * chain's answer (its strategy) is explained by an import, a qualified path,
+ * scope rules or the receiver's declared type, or when the callee is written
+ * as a path that does not start at `Self` (`launchd::status`), so it may
+ * replace that answer. False for a pick by name alone (suffix_match /
+ * unique_name / field_type_hint / fuzzy / same_module) of a bare or
+ * `Self::`-rooted callee, and for no answer. Both resolvers MUST apply it the
+ * same way. Pure; unit-tested in test_registry.c. */
+bool cbm_registry_self_target_fallback_explained(const char *strategy, const char *callee_name);
+
 /* True if `name` is a method of a Python builtin type (str/bytes/list/dict/set/
  * file) or a builtin function seen as an attribute call. A language fact, kept
  * as a sorted table like the Perl builtins. */
@@ -578,6 +610,14 @@ bool cbm_suppress_external_import_shadow(const char *callee_name, const char *st
                                          const char **import_map_keys, int import_map_count,
                                          const CBMHashTable *indexed_packages,
                                          const CBMHashTable *declared_packages);
+
+/* Go: the import path of `package` (a path, or the name the file imports it by)
+ * when no manifest of the project declares it and the import map binds no
+ * package of the project to it. NULL otherwise, and in a tree without
+ * manifests, where a path does not tell. */
+const char *cbm_go_external_import_path(const char *package, const CBMImportArray *file_imports,
+                                        const char **import_map_keys, int import_map_count,
+                                        const CBMHashTable *indexed_packages);
 
 /* Go analog of the TS/JS guard, same failure class: a selector call whose
  * receiver the Go LSP could not type must not be bound by a receiver-blind
@@ -674,6 +714,19 @@ cbm_field_call_policy_t cbm_call_onto_field_policy_from(
     const char *target_label, const char *target_file_path, const char *caller_qn,
     const char *target_qn, const char *strategy);
 
+/* C++/CUDA bare call (`free(p)`) resolved by name alone (`unique_name`,
+ * `suffix_match`) onto a `Method` node (#3475): in C++ a bare call can reach
+ * a class method only from inside that class, a nested class, or a derived
+ * class (a GoogleTest body from its fixture). True (drop) only where every
+ * fact is clean: a free function, a test body with a clean fixture, or a
+ * method of base-less classes found by exact QN, all parsed without error,
+ * none the owner. Every other call keeps its edge. Shared by pass_calls.c and
+ * pass_parallel.c, which MUST call it identically. */
+bool cbm_cpp_suppress_bare_method_call(const cbm_gbuf_t *gbuf, CBMLanguage caller_lang,
+                                       const char *module_qn, const char *callee_text,
+                                       const char *target_label, const char *caller_qn,
+                                       const char *target_qn, const char *strategy);
+
 /* VB.NET member-access reference (`x.Count`, `list.Add(...)` member half)
  * onto a Field: suppressed when the name-only strategy cannot know the
  * receiver's type and the receiver text does not name the candidate's owner.
@@ -724,6 +777,12 @@ bool cbm_call_never_names_data(CBMLanguage lang);
 
 /* Get the label of a qualified name, or NULL if not found. */
 const char *cbm_registry_label_of(const cbm_registry_t *r, const char *qn);
+
+/* Change the label of a registered symbol from `from` to `to`; no-op when it is
+ * absent or carries another label. Adding it again would not do: the first
+ * registration of a QN wins. Call before any resolver reads the registry. */
+void cbm_registry_relabel(cbm_registry_t *r, const char *qualified_name, const char *from,
+                          const char *to);
 bool cbm_registry_scope_judgeable(const cbm_registry_t *r, const char *scope, size_t len,
                                   const char *candidate_qn);
 
@@ -732,6 +791,14 @@ bool cbm_registry_scope_judgeable(const cbm_registry_t *r, const char *scope, si
  * fences that field as `<qn>#field`), the field is the target. Returns the
  * field's QN, else `qn`. Pure; unit-tested in test_registry.c. */
 const char *cbm_registry_value_target(const cbm_registry_t *r, const char *qn);
+
+/* Whether `qn`, a definition named `name`, is a field beside the method of its
+ * own name (`<Owner>.<name>#field`, with the Method `<Owner>.<name>`): a call
+ * by the name means the method. The fence alone does not say so: members of a
+ * C++ template specialization can share a cut-off qualified name, and the
+ * field's twin then is a method of another name. Pure; unit-tested in
+ * test_registry.c. */
+bool cbm_registry_field_beside_method(const cbm_registry_t *r, const char *qn, const char *name);
 
 /* Find all QNs with a given simple name. Sets *out and *count.
  * Caller does NOT free the array (owned by registry). */
@@ -749,9 +816,10 @@ int cbm_registry_size(const cbm_registry_t *r);
  * Returns count of matches. */
 int cbm_registry_find_ending_with(const cbm_registry_t *r, const char *suffix, const char ***out);
 
-/* Check if candidate QN's module prefix is reachable via any import value. */
+/* Check if candidate QN's module prefix is reachable via any import value of a
+ * file in `lang`. */
 bool cbm_registry_is_import_reachable(const char *candidate_qn, const char **import_vals,
-                                      int import_count);
+                                      int import_count, CBMLanguage lang);
 
 /* Fuzzy resolve: match callee by bare function name (last segment after dots).
  * Returns result with ok=true if found, ok=false if not.
@@ -782,5 +850,13 @@ typedef struct {
  * end_line) entries — end_line is the last new-side line the hunk touches.
  * Returns count written to out (capped at max_out). */
 int cbm_parse_hunks(const char *output, cbm_changed_hunk_t *out, int max_out);
+
+/* ── Test-path classifier (pass_tests.c) ──────────────────────────
+ * Public (unlike the rest of pipeline_internal.h) because trace_path
+ * (src/mcp/mcp.c) hides and marks test nodes with the same rule that TESTS
+ * edges and importance use. */
+
+/* Check if a file path looks like a test file (language-agnostic). */
+bool cbm_is_test_path(const char *path);
 
 #endif /* CBM_PIPELINE_H */

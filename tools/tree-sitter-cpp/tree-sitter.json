@@ -1,0 +1,16 @@
+{
+  "grammars": [
+    {
+      "name": "cpp",
+      "camelcase": "CPP",
+      "scope": "source.cpp",
+      "path": ".",
+      "file-types": ["cc", "cpp", "cxx", "hpp", "hxx", "h"]
+    }
+  ],
+  "metadata": {
+    "version": "0.23.4",
+    "license": "MIT",
+    "description": "cbm build of tree-sitter-cpp @ 8b5b49e on tree-sitter-c 0.24.1"
+  }
+}

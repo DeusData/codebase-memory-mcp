@@ -15,6 +15,21 @@ typedef struct {
     char *xdg_config_home;
 } git_env_snapshot_t;
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+typedef struct {
+    uint64_t first;
+    uint64_t second;
+    uint64_t later;
+    int calls;
+} discover_clock_fake_t;
+
+static uint64_t discover_clock_fake(void *context) {
+    discover_clock_fake_t *fake = context;
+    int call = fake->calls++;
+    return call == 0 ? fake->first : call == 1 ? fake->second : fake->later;
+}
+#endif
+
 static git_env_snapshot_t save_git_env(void) {
     git_env_snapshot_t snapshot = {0};
     const char *home = getenv("HOME");
@@ -375,6 +390,44 @@ TEST(discover_simple) {
     PASS();
 }
 
+/* The files come by the bytes of their relative path, whatever order the
+ * directories are listed in: '/' sorts before every letter (a backslash
+ * between the parts would put a/x.c after aB.c), capitals before small
+ * letters, and bytes above ASCII last. */
+TEST(discover_lists_files_by_path_bytes) {
+    static const char *const want[] = {"Z.c", "a-b.c", "a.c",     "a/x.c",
+                                       "aB.c", "b.c",  "b/c/d.c", "\xc3\xa9.c"};
+    enum { WANT = sizeof(want) / sizeof(want[0]) };
+    char *base = th_mktempdir("cbm_disc_order");
+    ASSERT(base != NULL);
+    for (int i = 0; i < WANT; i++) {
+        th_write_file(TH_PATH(base, want[i]), "int x;\n");
+    }
+    int wrong = 0;
+    for (uint32_t seed = 0; seed < 4; seed++) {
+        cbm_discover_opts_t opts = {0};
+        cbm_file_info_t *files = NULL;
+        int count = 0;
+        cbm_discover_set_shuffle_for_testing(seed);
+        int rc = cbm_discover(base, &opts, &files, &count);
+        cbm_discover_set_shuffle_for_testing(0);
+        if (rc != 0 || count != WANT) {
+            printf("  order %u: rc %d, %d files\n", seed, rc, count);
+            wrong++;
+        }
+        for (int i = 0; rc == 0 && count == WANT && i < count; i++) {
+            if (strcmp(files[i].rel_path, want[i]) != 0) {
+                printf("  order %u: %s at %d, want %s\n", seed, files[i].rel_path, i, want[i]);
+                wrong++;
+            }
+        }
+        cbm_discover_free(files, count);
+    }
+    th_cleanup(base);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* A directory with more immediate subdirectories than the walk stack's
  * initial capacity must still be fully discovered — dotnet/runtime's
  * src/tests/JIT/Regression/JitBlue holds 855 sibling dirs and made the whole
@@ -591,6 +644,169 @@ TEST(discover_resource_source_bytes_allows_equality_and_rejects_one_more_byte) {
 
     th_cleanup(base);
     PASS();
+}
+
+TEST(discover_profile_directory_limit_counts_root_and_admitted_directories) {
+    char *base = th_mktempdir("cbm_disc_policy_dirs");
+    ASSERT(base != NULL);
+    th_write_file(TH_PATH(base, "first/source.c"), "int first;\n");
+
+    cbm_index_resource_policy_t policy;
+    cbm_index_policy_init(&policy);
+    policy.max_directories = (cbm_index_limit_u64_t){.enabled = true, .value = 2};
+    cbm_index_resource_violation_t violation = {0};
+    cbm_discover_opts_t opts = {
+        .mode = CBM_MODE_FULL,
+        .resource_policy = &policy,
+        .resource_violation = &violation,
+    };
+    cbm_file_info_t *files = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_discover(base, &opts, &files, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 1);
+    cbm_discover_free(files, count);
+
+    th_write_file(TH_PATH(base, "second/source.py"), "second = 2\n");
+    files = NULL;
+    count = 99;
+    ASSERT_EQ(cbm_discover(base, &opts, &files, &count), CBM_DISCOVER_LIMIT_EXCEEDED);
+    ASSERT(files == NULL);
+    ASSERT_EQ(count, 0);
+    ASSERT_EQ(violation.resource, CBM_INDEX_RESOURCE_DIRECTORIES);
+    ASSERT_EQ(violation.observed, 3);
+    ASSERT_EQ(violation.limit, 2);
+    th_cleanup(base);
+    PASS();
+}
+
+TEST(discover_profile_entry_limit_counts_before_ignore_and_language_filters) {
+    char *base = th_mktempdir("cbm_disc_policy_entries");
+    ASSERT(base != NULL);
+    th_write_file(TH_PATH(base, ".gitignore"), "ignored.c\n");
+    th_write_file(TH_PATH(base, "ignored.c"), "int ignored;\n");
+    th_write_file(TH_PATH(base, "asset.png"), "not source\n");
+    th_write_file(TH_PATH(base, "accepted.c"), "int accepted;\n");
+
+    cbm_index_resource_policy_t policy;
+    cbm_index_policy_init(&policy);
+    policy.max_entries = (cbm_index_limit_u64_t){.enabled = true, .value = 4};
+    cbm_index_resource_violation_t violation = {0};
+    cbm_discover_opts_t opts = {
+        .mode = CBM_MODE_FULL,
+        .resource_policy = &policy,
+        .resource_violation = &violation,
+    };
+    cbm_file_info_t *files = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_discover(base, &opts, &files, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 1);
+    cbm_discover_free(files, count);
+
+    policy.max_entries.value = 3;
+    files = NULL;
+    count = 99;
+    ASSERT_EQ(cbm_discover(base, &opts, &files, &count), CBM_DISCOVER_LIMIT_EXCEEDED);
+    ASSERT(files == NULL);
+    ASSERT_EQ(count, 0);
+    ASSERT_EQ(violation.resource, CBM_INDEX_RESOURCE_ENTRIES);
+    ASSERT_EQ(violation.observed, 4);
+    ASSERT_EQ(violation.limit, 3);
+    th_cleanup(base);
+    PASS();
+}
+
+TEST(discover_profile_depth_limit_allows_equality_and_rejects_child) {
+    char *base = th_mktempdir("cbm_disc_policy_depth");
+    ASSERT(base != NULL);
+    th_write_file(TH_PATH(base, "one/two/source.c"), "int source;\n");
+
+    cbm_index_resource_policy_t policy;
+    cbm_index_policy_init(&policy);
+    policy.max_depth = (cbm_index_limit_u64_t){.enabled = true, .value = 2};
+    cbm_index_resource_violation_t violation = {0};
+    cbm_discover_opts_t opts = {
+        .mode = CBM_MODE_FULL,
+        .resource_policy = &policy,
+        .resource_violation = &violation,
+    };
+    cbm_file_info_t *files = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_discover(base, &opts, &files, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 1);
+    cbm_discover_free(files, count);
+
+    policy.max_depth.value = 1;
+    files = NULL;
+    count = 99;
+    ASSERT_EQ(cbm_discover(base, &opts, &files, &count), CBM_DISCOVER_LIMIT_EXCEEDED);
+    ASSERT(files == NULL);
+    ASSERT_EQ(count, 0);
+    ASSERT_EQ(violation.resource, CBM_INDEX_RESOURCE_DEPTH);
+    ASSERT_EQ(violation.observed, 2);
+    ASSERT_EQ(violation.limit, 1);
+
+    th_cleanup(base);
+    PASS();
+}
+
+TEST(discover_profile_deadline_uses_monotonic_test_clock) {
+#ifndef CBM_ENABLE_TEST_SEAMS
+    SKIP_PLATFORM("discovery clock seam unavailable");
+#else
+    char *base = th_mktempdir("cbm_disc_policy_deadline");
+    ASSERT(base != NULL);
+    th_write_file(TH_PATH(base, "source.c"), "int source;\n");
+
+    cbm_index_resource_policy_t policy;
+    cbm_index_policy_init(&policy);
+    policy.discovery_deadline_ms = (cbm_index_limit_u64_t){.enabled = true, .value = 1};
+    cbm_index_resource_violation_t violation = {0};
+    cbm_discover_opts_t opts = {
+        .mode = CBM_MODE_FULL,
+        .resource_policy = &policy,
+        .resource_violation = &violation,
+    };
+    discover_clock_fake_t clock = {.first = 1000, .second = 1001, .later = 1002};
+    cbm_discover_set_now_ms_for_testing(discover_clock_fake, &clock);
+    cbm_file_info_t *files = NULL;
+    int count = 99;
+    cbm_discover_status_t status = cbm_discover(base, &opts, &files, &count);
+    cbm_discover_set_now_ms_for_testing(NULL, NULL);
+
+    ASSERT_EQ(status, CBM_DISCOVER_LIMIT_EXCEEDED);
+    ASSERT(files == NULL);
+    ASSERT_EQ(count, 0);
+    ASSERT_EQ(violation.resource, CBM_INDEX_RESOURCE_DISCOVERY_DURATION_MS);
+    ASSERT_EQ(violation.observed, 2);
+    ASSERT_EQ(violation.limit, 1);
+
+    char empty[4096];
+    (void)snprintf(empty, sizeof(empty), "%s/empty", base);
+    ASSERT_EQ(th_mkdir_p(empty), 0);
+    violation = (cbm_index_resource_violation_t){0};
+    clock = (discover_clock_fake_t){.first = 2000, .second = 2001, .later = 2002};
+    cbm_discover_set_now_ms_for_testing(discover_clock_fake, &clock);
+    status = cbm_discover(empty, &opts, &files, &count);
+    cbm_discover_set_now_ms_for_testing(NULL, NULL);
+    ASSERT_EQ(status, CBM_DISCOVER_LIMIT_EXCEEDED);
+    ASSERT(files == NULL);
+    ASSERT_EQ(count, 0);
+    ASSERT_EQ(violation.resource, CBM_INDEX_RESOURCE_DISCOVERY_DURATION_MS);
+    ASSERT_EQ(violation.observed, 2);
+    ASSERT_EQ(violation.limit, 1);
+
+    violation = (cbm_index_resource_violation_t){0};
+    clock = (discover_clock_fake_t){.first = 3000, .second = 3001, .later = 3001};
+    cbm_discover_set_now_ms_for_testing(discover_clock_fake, &clock);
+    status = cbm_discover(empty, &opts, &files, &count);
+    cbm_discover_set_now_ms_for_testing(NULL, NULL);
+    ASSERT_EQ(status, CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 0);
+    ASSERT(files == NULL);
+    ASSERT_EQ(violation.resource, CBM_INDEX_RESOURCE_NONE);
+    th_cleanup(base);
+    PASS();
+#endif
 }
 
 TEST(discover_resource_file_budget_excludes_existing_oversized_skip) {
@@ -1794,6 +2010,59 @@ TEST(discover_cbmignore_negates_only_nested_skip_dir) {
     PASS();
 }
 
+/* #1219: below a Next.js API route tree a directory is a URL segment, so a
+ * fast-mode skip name there ("assets", "docs") holds live handlers. */
+TEST(discover_keeps_api_routes_named_like_fast_skip_dirs_issue1219) {
+    static const char *const kept[] = {
+        "pages/api/assets/[assetId].ts",
+        "pages/api/things/[thingId].ts",
+        "src/pages/api/v1/media/index.ts",
+        "app/api/docs/route.ts",
+        "apps/web/app/api/assets/static/[id]/route.ts",
+    };
+    static const char *const skipped[] = {
+        "assets/top.ts",
+        "pages/assets/logo.ts",
+        "app/assets/logo.ts",
+        "mypages/api/assets/a.ts",
+        "pages/apis/assets/a.ts",
+        /* Private folders are no URL segment. */
+        "app/api/__tests__/assets/a.ts",
+        /* The always-skip list holds in a route tree too. */
+        "pages/api/node_modules/m.ts",
+        "pages/api/dist/d.ts",
+        /* The user's own rule wins. */
+        "pages/api/public/p.ts",
+    };
+    enum { KEPT = sizeof(kept) / sizeof(kept[0]), SKIPPED = sizeof(skipped) / sizeof(skipped[0]) };
+    char *base = th_mktempdir("cbm_disc_api_routes");
+    ASSERT(base != NULL);
+    th_write_file(TH_PATH(base, ".cbmignore"), "pages/api/public/\n");
+    for (int i = 0; i < KEPT; i++) {
+        th_write_file(TH_PATH(base, kept[i]), "export default function handler() {}\n");
+    }
+    for (int i = 0; i < SKIPPED; i++) {
+        th_write_file(TH_PATH(base, skipped[i]), "export default function handler() {}\n");
+    }
+
+    static const cbm_index_mode_t modes[] = {CBM_MODE_MODERATE, CBM_MODE_FAST};
+    for (size_t m = 0; m < sizeof(modes) / sizeof(modes[0]); m++) {
+        cbm_discover_opts_t opts = {.mode = modes[m]};
+        cbm_file_info_t *files = NULL;
+        int count = 0;
+        ASSERT_EQ(cbm_discover(base, &opts, &files, &count), 0);
+        for (int i = 0; i < KEPT; i++) {
+            ASSERT_TRUE(discover_has_rel_path(files, count, kept[i]));
+        }
+        for (int i = 0; i < SKIPPED; i++) {
+            ASSERT_FALSE(discover_has_rel_path(files, count, skipped[i]));
+        }
+        cbm_discover_free(files, count);
+    }
+    th_cleanup(base);
+    PASS();
+}
+
 /* Negation also un-skips FAST-mode skip dirs ("docs" is in FAST_SKIP_DIRS). */
 TEST(discover_cbmignore_negates_fast_skip_dir) {
     char *base = th_mktempdir("cbm_disc_cbmi_neg_fast");
@@ -2903,6 +3172,7 @@ SUITE(discover) {
 
     /* Integration tests (cross-platform) */
     RUN_TEST(discover_simple);
+    RUN_TEST(discover_lists_files_by_path_bytes);
     RUN_TEST(discover_wide_sibling_fanout_exceeds_initial_walk_stack);
     RUN_TEST(discover_bounded_count_is_allocation_free_and_limit_exact);
     RUN_TEST(discover_bounded_count_fails_closed_after_deadline);
@@ -2910,6 +3180,10 @@ SUITE(discover) {
     RUN_TEST(discover_resource_policy_off_matches_legacy_discovery);
     RUN_TEST(discover_resource_file_limit_is_exact_and_counts_only_accepted_sources);
     RUN_TEST(discover_resource_source_bytes_allows_equality_and_rejects_one_more_byte);
+    RUN_TEST(discover_profile_directory_limit_counts_root_and_admitted_directories);
+    RUN_TEST(discover_profile_entry_limit_counts_before_ignore_and_language_filters);
+    RUN_TEST(discover_profile_depth_limit_allows_equality_and_rejects_child);
+    RUN_TEST(discover_profile_deadline_uses_monotonic_test_clock);
     RUN_TEST(discover_resource_file_budget_excludes_existing_oversized_skip);
     RUN_TEST(discover_skips_git_dir);
     RUN_TEST(discover_with_gitignore);
@@ -2943,6 +3217,7 @@ SUITE(discover) {
     /* .cbmignore negation vs built-in skip dirs (issue #500) */
     RUN_TEST(discover_cbmignore_negates_always_skip_dir);
     RUN_TEST(discover_cbmignore_negates_only_nested_skip_dir);
+    RUN_TEST(discover_keeps_api_routes_named_like_fast_skip_dirs_issue1219);
     RUN_TEST(discover_cbmignore_negates_fast_skip_dir);
     RUN_TEST(discover_cbmignore_negation_last_match_wins);
     RUN_TEST(discover_cbmignore_negation_cannot_unskip_safety_core);

@@ -90,6 +90,7 @@ enum {
 #include "foundation/hash_table.h"
 #include "foundation/subprocess.h"
 #include "foundation/sha256.h"
+#include "foundation/secure_random.h"
 #include "mcp/index_supervisor.h"
 #include "mcp/compact_out.h"
 #include "foundation/str_util.h"
@@ -109,14 +110,22 @@ enum {
  * path — see search_scratch_open. Mirrors config_toml_edit.c's toml_fdopen. */
 #define mcp_fdopen _fdopen
 #define mcp_close _close
+#define mcp_fsync _commit
 #else
 #include <fnmatch.h>
 #include <unistd.h>
 #include <poll.h>
 #include <fcntl.h>
 #include <sys/wait.h>
+#include <signal.h>
+#include <sys/file.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#include <sys/proc.h>
+#endif
 #define mcp_fdopen fdopen
 #define mcp_close close
+#define mcp_fsync fsync
 #endif
 #include <yyjson/yyjson.h>
 #include <ctype.h>
@@ -274,7 +283,7 @@ int cbm_jsonrpc_parse(const char *line, cbm_jsonrpc_request_t *out) {
     if (v_id) {
         out->has_id = true;
         if (yyjson_is_int(v_id)) {
-            out->id = yyjson_get_int(v_id);
+            out->id = yyjson_get_sint(v_id);
         } else if (yyjson_is_str(v_id)) {
             /* JSON-RPC 2.0 §4 permits string ids (Claude Desktop uses them).
              * Preserve verbatim instead of coercing via strtol (issue #253). */
@@ -518,7 +527,7 @@ bool cbm_mcp_cancel_request_matches(const char *params_json, int64_t active_id,
             matches =
                 yyjson_is_str(request_id) && strcmp(yyjson_get_str(request_id), active_id_str) == 0;
         } else {
-            matches = yyjson_is_int(request_id) && yyjson_get_int(request_id) == active_id;
+            matches = yyjson_is_int(request_id) && yyjson_get_sint(request_id) == active_id;
         }
     }
 
@@ -533,6 +542,13 @@ typedef struct {
     const char *description;
     const char *input_schema; /* JSON string */
 } tool_def_t;
+
+/* `project` of a read tool: a call without it uses the indexed project that
+ * holds the session's working folder (cbm_mcp_handle_tool), and the answer
+ * names it. Write tools keep `project` required. */
+#define MCP_READ_PROJECT_PROP                                                             \
+    "\"project\":{\"type\":\"string\",\"description\":\"Defaults to the indexed project " \
+    "holding the working folder.\"}"
 
 static const tool_def_t TOOLS[] = {
     {"index_repository",
@@ -573,7 +589,7 @@ static const tool_def_t TOOLS[] = {
      "Find symbols via BM25 query, regex name/qn filters, or semantic_query. Rows keep "
      "qn/file/lines and in/out over CALLS/USAGE/CALL_REFERENCE/INHERITS/IMPLEMENTS. "
      "Known name, no label: omit query, use anchored name_pattern ^Name$.",
-     "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},"
+     "{\"type\":\"object\",\"properties\":{" MCP_READ_PROJECT_PROP ","
      "\"query\":{\"type\":\"string\",\"description\":\"BM25 full-text. Without label, Variable, "
      "File, Folder, Project are excluded.\"},"
      "\"label\":{\"type\":\"string\"},"
@@ -584,11 +600,20 @@ static const tool_def_t TOOLS[] = {
      "across /; without wildcards, matches a path substring. ASCII case-insensitive.\"},"
      "\"kind\":{\"type\":\"string\",\"description\":\"Resource kind, e.g. Deployment.\"},"
      "\"namespace\":{\"type\":\"string\",\"description\":\"Resource namespace.\"},"
+     "\"exclude_test_callers\":{\"type\":\"boolean\",\"description\":"
+     "\"Ignore links from tests in incoming counts and degree filters.\"},"
      "\"relationship\":{\"type\":\"string\"},\"min_degree\":{\"type\":\"integer\"},"
      "\"max_degree\":{\"type\":\"integer\"},\"exclude_entry_points\":{\"type\":\"boolean\"},"
+     "\"min_in_degree\":{\"type\":\"integer\",\"minimum\":0},"
+     "\"max_in_degree\":{\"type\":\"integer\",\"minimum\":0,\"description\":"
+     "\"Incoming links only; 0: nothing links to it.\"},"
      "\"include_connected\":{\"type\":\"boolean\"},\"semantic_query\":{"
      "\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Keywords; [] ignored; "
-     "else omit query.\"},"
+     "else omit query. Ranked by meaning, name and docstring words; names and "
+     "phrases are split; an unusable keyword is left out and named in hint. "
+     "Tests last, unless a keyword asks for them. Finds functions, methods and "
+     "types only; for SQL tables, views and dbt models use query or label (Table, View, "
+     "Model).\"},"
      "\"semantic_limit\":{\"type\":\"integer\",\"default\":50,\"minimum\":0,"
      "\"maximum\":500},"
      "\"semantic_offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0,"
@@ -600,8 +625,7 @@ static const tool_def_t TOOLS[] = {
      "\"maximum\":1000000},"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"},"
      "\"fields\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},"
-     "\"detail\":{\"type\":\"string\",\"enum\":[\"ids\",\"default\"],\"default\":\"default\"}},"
-     "\"required\":[\"project\"]}"},
+     "\"detail\":{\"type\":\"string\",\"enum\":[\"ids\",\"default\"],\"default\":\"default\"}}}"},
 
     {"query_graph",
      "Read-only Cypher for multi-hop, aggregation, complexity, or cross-service analysis. "
@@ -610,7 +634,7 @@ static const tool_def_t TOOLS[] = {
      "graph=missed is a file tree of flagged coverage gaps; absence is not proof of completeness. "
      "Use get_graph_schema(diagnostics=full) for properties.",
      "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Cypher "
-     "query\"},\"project\":{\"type\":\"string\"},"
+     "query\"}," MCP_READ_PROJECT_PROP ","
      "\"graph\":{\"type\":\"string\",\"enum\":[\"code\",\"missed\"],\"default\":\"code\","
      "\"description\":\"code graph (default) or missed coverage-gap file tree.\"},"
      "\"max_rows\":{\"type\":\"integer\","
@@ -625,13 +649,14 @@ static const tool_def_t TOOLS[] = {
      "\"description\":\"Sizing hint; hard ceiling is 4 UTF-8 bytes/token. Rows stay whole.\"},"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\","
      "\"description\":\"tree may use local @N+suffix prefix refs; json uses direct strings.\"}},"
-     "\"required\":[\"query\",\"project\"]}"},
+     "\"required\":[\"query\"]}"},
 
     {"trace_path",
      "Trace callers/callees, data flow, or cross-service paths. Defaults exclude tests and "
      "resolver evidence. Rows keep qn/hop with explicit totals, relations, and continuations.",
-     "{\"type\":\"object\",\"properties\":{\"function_name\":{\"type\":\"string\"},\"project\":{"
-     "\"type\":\"string\"},\"direction\":{\"type\":\"string\",\"enum\":[\"inbound\",\"outbound\","
+     "{\"type\":\"object\",\"properties\":{\"function_name\":{\"type\":\"string\"}"
+     "," MCP_READ_PROJECT_PROP
+     ",\"direction\":{\"type\":\"string\",\"enum\":[\"inbound\",\"outbound\","
      "\"both\"],\"default\":\"both\"},\"depth\":{\"type\":\"integer\",\"default\":3,"
      "\"minimum\":1,\"maximum\":15},"
      "\"limit\":{\"type\":\"integer\",\"default\":100,\"minimum\":1,\"maximum\":5000,"
@@ -649,26 +674,29 @@ static const tool_def_t TOOLS[] = {
      "jobs and scripts run and deploy; run: what a Service runs (image, Dockerfile, program, "
      "env).\"},"
      "\"include_overrides\":{\"type\":\"boolean\",\"default\":false,"
-     "\"description\":\"For outbound calls, list OVERRIDE implementations separately as possible "
-     "callees. Declared CALLS edges remain unchanged.\"},"
+     "\"description\":\"List apart, over OVERRIDE edges: outbound, implementations a call may run "
+     "(possible_callees); inbound, callers of the method this one overrides (possible_callers).\"},"
      "\"parameter_name\":{\"type\":\"string\",\"description\":\"data_flow parameter filter.\"},"
      "\"edge_types\":{\"type\":\"array\",\"items\":{"
      "\"type\":\"string\"}},\"risk_labels\":{\"type\":\"boolean\",\"default\":false,"
      "\"description\":\"Add hop-risk labels.\"},\"include_tests\":{\"type\":\"boolean\","
      "\"default\":false},"
+     "\"include_unresolved\":{\"type\":\"boolean\",\"description\":"
+     "\"Page unresolved inbound call sites by bare name.\"},"
+     "\"unresolved_offset\":{\"type\":\"integer\",\"minimum\":0},"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\","
      "\"description\":\"tree chooses smaller complete direct/grouped output; json uses stable "
      "grouped tables.\"},"
      "\"include_evidence\":{\"type\":\"boolean\",\"default\":false,"
      "\"description\":\"Add resolver class and confidence.\"}},"
-     "\"required\":[\"function_name\",\"project\"]}"},
+     "\"required\":[\"function_name\"]}"},
 
     {"get_code_snippet",
      "Read a search_graph symbol. auto bounds source and outlines large containers; full "
      "restores up to 500 lines. Source/outline pages continue; coverage_note marks gaps.",
      "{\"type\":\"object\",\"properties\":{\"qualified_name\":{\"type\":\"string\",\"description\":"
-     "\"search_graph qn, or short name.\"},\"project\":{"
-     "\"type\":\"string\"},\"include_neighbors\":{"
+     "\"search_graph qn, or short name.\"}," MCP_READ_PROJECT_PROP ","
+     "\"include_neighbors\":{"
      "\"type\":\"boolean\",\"default\":false},"
      "\"source_mode\":{\"type\":\"string\",\"enum\":[\"auto\",\"full\",\"outline\"],"
      "\"default\":\"auto\",\"description\":\"auto outlines 200+ line containers; full returns "
@@ -682,12 +710,12 @@ static const tool_def_t TOOLS[] = {
      "\"maximum\":1000000,\"description\":\"auto/outline sizing hint (default 2500), hard "
      "ceiling 4 UTF-8 bytes/token. Lines stay whole; explicit full is uncapped unless set.\"},"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}},"
-     "\"required\":[\"qualified_name\",\"project\"]}"},
+     "\"required\":[\"qualified_name\"]}"},
 
     {"get_file_outline",
      "Declaration outline of one exact repository-relative file: optional exact label filter, "
      "source order, exact total/offset/limit paging; file/folder/container nodes excluded.",
-     "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},"
+     "{\"type\":\"object\",\"properties\":{" MCP_READ_PROJECT_PROP ","
      "\"file_path\":{\"type\":\"string\",\"description\":\"Exact repository-relative "
      "file path\"},\"labels\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},"
      "\"maxItems\":16,\"description\":\"Optional exact node-label filter\"},"
@@ -695,16 +723,15 @@ static const tool_def_t TOOLS[] = {
      "\"offset\":{\"type\":\"integer\",\"minimum\":0,\"default\":0},"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],"
      "\"default\":\"tree\"}},\"additionalProperties\":false,"
-     "\"required\":[\"project\",\"file_path\"]}"},
+     "\"required\":[\"file_path\"]}"},
 
     {"get_graph_schema",
      "Get node-label and edge-type counts. diagnostics=full also lists queryable properties.",
-     "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},"
+     "{\"type\":\"object\",\"properties\":{" MCP_READ_PROJECT_PROP ","
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"},"
      "\"diagnostics\":{\"type\":\"string\",\"enum\":[\"none\",\"full\"],\"default\":\"none\"},"
      "\"limit\":{\"type\":\"integer\",\"default\":50,\"minimum\":1,\"maximum\":500},"
-     "\"offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0}},\"required\":["
-     "\"project\"]}"},
+     "\"offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0}}}"},
 
     {"compare_graphs",
      "Compare two indexed snapshots: deterministic target-only additions and base-only "
@@ -723,7 +750,7 @@ static const tool_def_t TOOLS[] = {
      "indexed call arguments, parameter declarations and return types; not full dataflow or "
      "runtime traces.",
      /* The aspects enum mirrors VALID_ASPECTS (see aspect_is_valid) — update both together. */
-     "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},\"path\":{\"type\":"
+     "{\"type\":\"object\",\"properties\":{" MCP_READ_PROJECT_PROP ",\"path\":{\"type\":"
      "\"string\",\"description\":\"Directory prefix.\"},"
      "\"aspects\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"all\","
      "\"overview\",\"structure\",\"dependencies\",\"routes\",\"languages\",\"packages\","
@@ -739,13 +766,12 @@ static const tool_def_t TOOLS[] = {
      "\"description\":\"Optional stale guard.\"},"
      "\"include_behavior_evidence\":{\"type\":\"boolean\",\"default\":false,"
      "\"description\":\"system_structure only.\"},"
-     "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}},"
-     "\"required\":[\"project\"]}"},
+     "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}}}"},
 
     {"search_code",
      "Graph-ranked text search: compact symbols, full bounded source, or file paths.",
-     "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"project\":{\"type\":"
-     "\"string\"},\"file_pattern\":{\"type\":\"string\",\"description\":\"Glob on file name; "
+     "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"}," MCP_READ_PROJECT_PROP
+     ",\"file_pattern\":{\"type\":\"string\",\"description\":\"Glob on file name; "
      "with '/', on repo-relative path (** = any dirs).\"},"
      "\"path_filter\":{\"type\":\"string\",\"description\":\"Regex on repo-relative path.\"},"
      "\"mode\":{\"type\":\"string\","
@@ -771,7 +797,7 @@ static const tool_def_t TOOLS[] = {
      "\"maximum\":200},"
      "\"max_output_tokens\":{\"type\":\"integer\",\"minimum\":128,\"maximum\":1000000},"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}},"
-     "\"required\":[\"pattern\",\"project\"]}"},
+     "\"required\":[\"pattern\"]}"},
 
     {"list_projects", "List projects with stable paging. Identity is lean; stats adds graph sizes.",
      "{\"type\":\"object\",\"properties\":{"
@@ -793,21 +819,18 @@ static const tool_def_t TOOLS[] = {
      "Project readiness, counts, root, watch state, coverage gaps, and doc_links (doc-comment "
      "references: MENTIONS edges, unresolved by reason). diagnostics adds coverage rows; verbose "
      "adds Git paths. Best-effort only; verify cited paths with check_index_coverage.",
-     "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},"
+     "{\"type\":\"object\",\"properties\":{" MCP_READ_PROJECT_PROP ","
      "\"verbose\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Add worktree/"
      "shadow Git paths for index-location debugging.\"},"
      "\"diagnostics\":{\"type\":\"string\",\"enum\":[\"none\",\"summary\",\"full\"],"
      "\"default\":\"none\",\"description\":\"Coverage rows: counts, five samples, or up to "
      "500.\"},"
-     "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}},"
-     "\"required\":["
-     "\"project\"]}"},
+     "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}}}"},
 
     {"check_index_coverage",
      "Best-effort exact-path/scope coverage and freshness; needs paths/scopes. full diagnostics "
      "adds raw detail. Clean is not proof of completeness.",
-     "{\"type\":\"object\",\"properties\":{"
-     "\"project\":{\"type\":\"string\"},"
+     "{\"type\":\"object\",\"properties\":{" MCP_READ_PROJECT_PROP ","
      "\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":128},"
      "\"path_limit\":{\"type\":\"integer\",\"default\":20,\"minimum\":1,\"maximum\":128},"
      "\"path_offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0},"
@@ -815,12 +838,10 @@ static const tool_def_t TOOLS[] = {
      "\"scope_limit\":{\"type\":\"integer\",\"default\":20,\"minimum\":1,\"maximum\":1000},"
      "\"scope_offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0},"
      "\"diagnostics\":{\"type\":\"string\",\"enum\":[\"none\",\"full\"],\"default\":\"none\"},"
-     "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}},"
-     "\"required\":[\"project\"]"
-     "}"},
+     "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}}}"},
 
     {"detect_changes", "Map a Git diff to files and impact. Page with snapshot cursors.",
-     "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},\"scope\":{\"type\":"
+     "{\"type\":\"object\",\"properties\":{" MCP_READ_PROJECT_PROP ",\"scope\":{\"type\":"
      "\"string\",\"enum\":[\"files\",\"impact\",\"tests\"],\"default\":\"impact\"},"
      "\"direction\":{\"type\":\"string\",\"enum\":[\"inbound\",\"outbound\",\"both\"],\"default\":"
      "\"inbound\",\"description\":\"inbound=callers; outbound=dependencies; both=union.\"},"
@@ -852,14 +873,14 @@ static const tool_def_t TOOLS[] = {
      "\"maximum\":1000000,\"description\":\"Sizing hint; hard ceiling is 4 UTF-8 bytes/token.\"},"
      "\"base_branch\":{\"type\":\"string\",\"description\":\"Default: origin/HEAD, else "
      "main, else master, else the upstream.\"},\"since\":{\"type\":\"string\"},"
-     "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}},"
-     "\"required\":"
-     "[\"project\"]}"},
+     "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}}}"},
 
     {"manage_adr", "Outline an ADR by default; get reads it; update replaces it",
      "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},\"mode\":{\"type\":"
      "\"string\",\"enum\":[\"outline\",\"get\",\"update\",\"set_sections\",\"sections\"],"
-     "\"default\":\"outline\",\"description\":\"outline pages headings; get reads; update replaces "
+     "\"default\":\"outline\",\"description\":\"outline pages headings and the repository's own "
+     "ADR "
+     "files (records); get reads; update replaces "
      "the whole document; set_sections rewrites only the named sections and leaves every other "
      "byte untouched (an identical repeated write is byte-identical, so retrying is safe); "
      "sections is legacy.\"},"
@@ -869,6 +890,8 @@ static const tool_def_t TOOLS[] = {
      "\"additionalProperties\":{\"type\":\"string\"}},"
      "\"section_limit\":{\"type\":\"integer\",\"default\":50,\"minimum\":1,\"maximum\":500},"
      "\"section_offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0},"
+     "\"record_limit\":{\"type\":\"integer\",\"default\":50,\"minimum\":1,\"maximum\":500},"
+     "\"record_offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0},"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}},"
      "\"additionalProperties\":false,"
      "\"required\":[\"project\"]}"},
@@ -1791,18 +1814,17 @@ static char *resolve_project_tail(char *project) {
  * "project_name" is the usual guess; "project_id" / "projectName" are accepted
  * too. NOT bare "name" — index_repository uses "name" for an explicit
  * project-name override. Caller must free() the result. */
+static char *named_project_arg(const char *args_json) {
+    static const char *const keys[] = {"project", "project_name", "project_id", "projectName"};
+    char *p = NULL;
+    for (size_t i = 0; !p && i < sizeof(keys) / sizeof(keys[0]); i++) {
+        p = cbm_mcp_get_string_arg(args_json, keys[i]);
+    }
+    return p;
+}
+
 static char *get_project_arg(const char *args_json) {
-    char *p = cbm_mcp_get_string_arg(args_json, "project");
-    if (!p) {
-        p = cbm_mcp_get_string_arg(args_json, "project_name");
-    }
-    if (!p) {
-        p = cbm_mcp_get_string_arg(args_json, "project_id");
-    }
-    if (!p) {
-        p = cbm_mcp_get_string_arg(args_json, "projectName");
-    }
-    return resolve_project_tail(normalize_project_arg(p));
+    return resolve_project_tail(normalize_project_arg(named_project_arg(args_json)));
 }
 
 int cbm_mcp_get_int_arg(const char *args_json, const char *key, int default_val) {
@@ -2352,7 +2374,7 @@ void cbm_mcp_server_set_project_scan_test_hook(cbm_mcp_server_t *srv,
 static const char *cache_dir(char *buf, size_t bufsz) {
     const char *dir = cbm_resolve_cache_dir();
     if (!dir) {
-        dir = cbm_tmpdir();
+        dir = cbm_shared_tmpdir();
     }
     snprintf(buf, bufsz, "%s", dir);
     return buf;
@@ -4155,7 +4177,7 @@ static char *enrich_connected_joined(cbm_store_t *store, int64_t node_id,
 
 /* Build an FTS5 MATCH expression from a free-form query string by splitting
  * on whitespace and joining the terms with OR.  Each token is also sanitized:
- * anything that isn't alnum or underscore is dropped, so the caller can't
+ * ASCII that isn't alnum or underscore is dropped, so the caller can't
  * inject FTS5 operators or double-quoted phrases.  Returns the number of
  * tokens emitted (0 if the query contained no usable terms). */
 enum {
@@ -4248,6 +4270,14 @@ static sqlite3_destructor_type mcp_sqlite_transient(void) {
 }
 #define MCP_SQLITE_TRANSIENT (mcp_sqlite_transient())
 
+/* A byte of a search word. Every byte of a non-ASCII character counts (#1401):
+ * FTS5 takes those bytes in a bareword, and its unicode61 tokenizer, the one
+ * nodes_fts is built with, then finds the word boundaries. */
+static bool bm25_is_word_byte(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
+           (unsigned char)c >= 0x80;
+}
+
 static int bm25_build_match(const char *query, char *out, size_t out_size) {
     if (!query || !out || out_size < BM25_MIN_BUF) {
         return 0;
@@ -4256,16 +4286,14 @@ static int bm25_build_match(const char *query, char *out, size_t out_size) {
     int tokens = 0;
     const char *p = query;
     while (*p) {
-        while (*p && !((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
-                       (*p >= '0' && *p <= '9') || *p == '_')) {
+        while (*p && !bm25_is_word_byte(*p)) {
             p++;
         }
         if (!*p) {
             break;
         }
         const char *tok_start = p;
-        while (*p && ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
-                      (*p >= '0' && *p <= '9') || *p == '_')) {
+        while (*p && bm25_is_word_byte(*p)) {
             p++;
         }
         size_t tok_len = (size_t)(p - tok_start);
@@ -4858,17 +4886,109 @@ typedef enum {
     SQ_RUN_STORE_ERROR, /* the vector scan itself failed */
 } sq_run_status_t;
 
-/* Run the semantic_query vector search from raw args. Sets *out_vresults /
+/* Append `"keyword"` (after ", " unless first) to the hint list in `buf` when it
+ * fits whole, keeping room for a closing ", ..."; a keyword comes from outside,
+ * so a control character is shown as '?' and a quote as an apostrophe, and the
+ * line stays one line. False, with nothing written, when it does not fit. */
+static bool sq_name_keyword(char *buf, size_t size, size_t *used, bool comma, const char *kw) {
+    enum { SQ_CUT_ROOM = sizeof(", ...") };
+    size_t need = (comma ? 2 : 0) + 2 + strlen(kw);
+    if (*used + need + SQ_CUT_ROOM > size) {
+        return false;
+    }
+    char *p = buf + *used;
+    if (comma) {
+        *p++ = ',';
+        *p++ = ' ';
+    }
+    *p++ = '"';
+    for (const unsigned char *c = (const unsigned char *)kw; *c; c++) {
+        *p++ = (*c < 0x20 || *c == 0x7f) ? '?' : (*c == '"' ? '\'' : (char)*c);
+    }
+    *p++ = '"';
+    *p = '\0';
+    *used = (size_t)(p - buf);
+    return true;
+}
+
+/* The rule for test code that trace_path's include_tests and semantic_query's
+ * order share (defined with the trace helpers below). */
+static bool trace_node_is_test(const cbm_node_t *node);
+
+static bool sq_is_alnum(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+/* text[0..len) equals the lowercase word `lit`, ASCII case ignored. */
+static bool sq_word_is(const char *text, size_t len, const char *lit) {
+    size_t i = 0;
+    for (; i < len && lit[i]; i++) {
+        char c = text[i] >= 'A' && text[i] <= 'Z' ? (char)(text[i] - 'A' + 'a') : text[i];
+        if (c != lit[i]) {
+            return false;
+        }
+    }
+    return i == len && lit[i] == '\0';
+}
+
+/* Does the query ask for tests? One of its words, split at delimiters and
+ * camelCase boundaries, is test, tests, testing, unittest, spec or specs (the
+ * words #2783 proposed). Then tests keep their rank among the code. */
+static bool sq_query_asks_for_tests(const char **keywords, int keyword_count) {
+    static const char *const words[] = {"test", "tests", "testing", "unittest",
+                                        "spec", "specs", NULL};
+    for (int k = 0; k < keyword_count; k++) {
+        const char *text = keywords[k] ? keywords[k] : "";
+        size_t start = 0;
+        bool in_word = false;
+        for (size_t i = 0;; i++) {
+            char c = text[i];
+            bool alnum = c != '\0' && sq_is_alnum(c);
+            bool upper = c >= 'A' && c <= 'Z';
+            bool camel = alnum && in_word && upper &&
+                         ((text[i - SKIP_ONE] >= 'a' && text[i - SKIP_ONE] <= 'z') ||
+                          (text[i - SKIP_ONE] >= 'A' && text[i - SKIP_ONE] <= 'Z' &&
+                           text[i + SKIP_ONE] >= 'a' && text[i + SKIP_ONE] <= 'z'));
+            if (in_word && (!alnum || camel)) {
+                size_t len = i - start;
+                for (int w = 0; words[w]; w++) {
+                    if (sq_word_is(text + start, len, words[w])) {
+                        return true;
+                    }
+                }
+                in_word = false;
+            }
+            if (alnum && !in_word) {
+                start = i;
+                in_word = true;
+            }
+            if (c == '\0') {
+                break;
+            }
+        }
+    }
+    return false;
+}
+
+/* Run the semantic_query search from raw args. Sets *out_vresults /
  * *out_vcount (caller frees via cbm_store_free_vector_results when vcount>0).
  * A store without a vector table (lean index) is an empty result; a failed
- * scan is SQ_RUN_STORE_ERROR and must never be rendered as zero matches. */
+ * scan is SQ_RUN_STORE_ERROR and must never be rendered as zero matches.
+ * `left_out` receives the keywords neither ranking could use, quoted and
+ * comma-separated ("" when every keyword was used); *out_all_left_out is set
+ * when that is every keyword, *out_lexical when the word ranking took part. */
 static sq_run_status_t run_semantic_query_core(const char *args, cbm_store_t *store,
                                                const char *project, int materialize_limit,
                                                cbm_vector_result_t **out_vresults, int *out_vcount,
-                                               bool *out_present) {
+                                               bool *out_present, char *left_out,
+                                               size_t left_out_size, bool *out_all_left_out,
+                                               bool *out_lexical) {
     enum { MAX_KW_SEARCH = 32 };
     *out_vresults = NULL;
     *out_vcount = 0;
+    left_out[0] = '\0';
+    *out_all_left_out = false;
+    *out_lexical = false;
     if (out_present) {
         *out_present = false;
     }
@@ -4889,8 +5009,33 @@ static sq_run_status_t run_semantic_query_core(const char *args, cbm_store_t *st
         } else {
             cbm_vector_result_t *vresults = NULL;
             int vcount = 0;
+            cbm_vector_search_info_t info = {0};
+            cbm_node_test_fn tests_last =
+                sq_query_asks_for_tests(keywords, ki) ? NULL : trace_node_is_test;
             int rc = cbm_store_vector_search(store, project, keywords, ki, materialize_limit,
-                                             &vresults, &vcount);
+                                             tests_last, &vresults, &vcount, &info);
+            uint32_t unknown = info.left_out;
+            *out_lexical = info.lexical;
+            int left = 0;
+            int nonempty = 0;
+            size_t used = 0;
+            bool cut = false;
+            for (int k = 0; k < ki; k++) {
+                if (!keywords[k] || !keywords[k][0]) {
+                    continue;
+                }
+                nonempty++;
+                if (rc != CBM_STORE_OK || !(unknown & ((uint32_t)1 << k))) {
+                    continue;
+                }
+                cut =
+                    cut || !sq_name_keyword(left_out, left_out_size, &used, left > 0, keywords[k]);
+                left++;
+            }
+            if (cut) {
+                (void)snprintf(left_out + used, left_out_size - used, "%s...", used ? ", " : "");
+            }
+            *out_all_left_out = left > 0 && left == nonempty;
             if (rc == CBM_STORE_ERR) {
                 status = SQ_RUN_STORE_ERROR;
             } else if (rc == CBM_STORE_OK && vcount > 0) {
@@ -5635,6 +5780,18 @@ static char *sg_budget_floor(bool json_format, int total, int offset,
     return json;
 }
 
+static bool sg_has_filters(const cbm_search_params_t *p) {
+    return p->label || p->name_pattern || p->qn_pattern || p->file_pattern || p->relationship ||
+           p->exclude_entry_points || p->min_degree != CBM_NOT_FOUND ||
+           p->max_degree != CBM_NOT_FOUND || p->has_in_degree_filter;
+}
+
+static void sg_set_in_degree(cbm_search_params_t *p, const char *args) {
+    p->min_in_degree = cbm_mcp_get_int_arg(args, "min_in_degree", CBM_NOT_FOUND);
+    p->max_in_degree = cbm_mcp_get_int_arg(args, "max_in_degree", CBM_NOT_FOUND);
+    p->has_in_degree_filter = p->min_in_degree >= 0 || p->max_in_degree >= 0;
+}
+
 static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     /* Inner phase split: every tool leaks the same ~4 MB per request, so the
      * retainer is in what the handlers share -- store resolution or the query
@@ -5765,6 +5922,7 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
         .file_pattern = file_pattern,
         .relationship = relationship,
         .exclude_entry_points = exclude_entry_points,
+        .exclude_test_callers = cbm_mcp_get_bool_arg(args, "exclude_test_callers"),
         .include_connected = include_connected,
         .prefer_definitions = prefer_definitions,
         .limit = limit,
@@ -5774,6 +5932,7 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
         .kind = kind_arg,
         .namespace_name = ns_arg,
     };
+    sg_set_in_degree(&params, args);
     const char *fields[SG_MAX_EXTRA_FIELDS];
     yyjson_doc *fields_owner = NULL;
     bool core_fields_requested = false;
@@ -5786,8 +5945,12 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     cbm_vector_result_t *vresults = NULL;
     int vcount = 0;
     bool sq_present = false;
+    char sq_left_out[CBM_SZ_512];
+    bool sq_all_left_out = false;
+    bool sq_lexical = false;
     sq_run_status_t sq_status = run_semantic_query_core(
-        args, store, project, semantic_materialize_limit, &vresults, &vcount, &sq_present);
+        args, store, project, semantic_materialize_limit, &vresults, &vcount, &sq_present,
+        sq_left_out, sizeof(sq_left_out), &sq_all_left_out, &sq_lexical);
     if (sq_status != SQ_RUN_OK) {
         if (fields_owner) {
             yyjson_doc_free(fields_owner);
@@ -5800,7 +5963,7 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
         free(relationship);
         if (sq_status == SQ_RUN_STORE_ERROR) {
             return cbm_mcp_text_result(
-                "semantic search failed: the vector index could not be scanned — see the "
+                "semantic search failed: the vector or word index could not be read — see the "
                 "server log for the SQLite error; reindex the project if it persists.",
                 true);
         }
@@ -5826,9 +5989,7 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
 
     /* Semantic-only calls must not prepend an unrelated, unfiltered symbol
      * page. Combined calls retain both independently ranked result sets. */
-    bool has_filters = label || name_pattern || qn_pattern || file_pattern || relationship ||
-                       exclude_entry_points || min_degree != CBM_NOT_FOUND ||
-                       max_degree != CBM_NOT_FOUND;
+    bool has_filters = sg_has_filters(&params);
     bool semantic_only = sq_present && !has_filters;
     cbm_search_output_t out = {0};
     char search_error[CBM_SZ_512] = "";
@@ -5839,8 +6000,29 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     }
 
     const char *diagnostic_hint = NULL;
+    char sq_hint[CBM_SZ_1K];
+    /* A word the vectors do not know is either absent or in nearly every
+     * symbol (the vocabulary drops words of idf <= 0.01); only the word
+     * ranking can tell the two apart, and it uses the second kind. */
+    if (sq_left_out[0] && sq_lexical) {
+        snprintf(sq_hint, sizeof(sq_hint),
+                 sq_all_left_out ? "No semantic matches: no word of semantic_query %s is in a "
+                                   "name, path or docstring of this index."
+                                 : "semantic_query left out keywords found in no name, path or "
+                                   "docstring of this index: %s.",
+                 sq_left_out);
+    } else if (sq_left_out[0]) {
+        snprintf(sq_hint, sizeof(sq_hint),
+                 sq_all_left_out ? "No semantic matches: this index cannot rank by semantic_query "
+                                   "%s (no such word, or one in nearly every symbol)."
+                                 : "semantic_query left out keywords this index cannot rank by "
+                                   "(no such word, or one in nearly every symbol): %s.",
+                 sq_left_out);
+    }
     if (semantic_only && vcount == 0) {
-        diagnostic_hint = "No semantic matches; use a moderate/full index or broader keywords.";
+        diagnostic_hint =
+            sq_left_out[0] ? sq_hint
+                           : "No semantic matches; use a moderate/full index or broader keywords.";
     } else if (!semantic_only && out.total == 0) {
         if (file_pattern && strpbrk(file_pattern, "^$|()")) {
             /* file_pattern is a glob; regex metacharacters match literally. */
@@ -5850,6 +6032,8 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
             diagnostic_hint =
                 "No results match the current filters; broaden or remove filters and retry.";
         }
+    } else if (sq_left_out[0]) {
+        diagnostic_hint = sq_hint;
     } else if (core_fields_requested) {
         diagnostic_hint = "Core qn/name/label/file/lines fields are already present.";
     }
@@ -5924,6 +6108,30 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
                        : cbm_mcp_text_result(payload ? payload : "out of memory", payload == NULL);
     free(payload);
     return result;
+}
+
+/* Check bounds before the BM25 shortcut or the integer accessors can
+ * silently ignore a malformed filter on a search for unreferenced code. */
+static char *search_graph_checked(cbm_mcp_server_t *srv, const char *args) {
+    yyjson_doc *doc = yyjson_read(args, strlen(args), 0);
+    if (!doc) {
+        return cbm_mcp_text_result("Could not read search_graph arguments", true);
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *lo = yyjson_obj_get(root, "min_in_degree");
+    yyjson_val *hi = yyjson_obj_get(root, "max_in_degree");
+    const char *query = yyjson_get_str(yyjson_obj_get(root, "query"));
+    const char *error = NULL;
+    if ((lo && (!yyjson_is_uint(lo) || yyjson_get_uint(lo) > INT_MAX)) ||
+        (hi && (!yyjson_is_uint(hi) || yyjson_get_uint(hi) > INT_MAX))) {
+        error = "min_in_degree and max_in_degree must be non-negative 32-bit signed integers";
+    } else if (lo && hi && yyjson_get_uint(lo) > yyjson_get_uint(hi)) {
+        error = "min_in_degree must not exceed max_in_degree";
+    } else if ((lo || hi) && query && query[0]) {
+        error = "Omit query to filter by incoming degree.";
+    }
+    yyjson_doc_free(doc);
+    return error ? cbm_mcp_text_result(error, true) : handle_search_graph(srv, args);
 }
 
 /* query_graph response cursors bind one fully materialized result, not merely
@@ -7541,6 +7749,73 @@ static bool coverage_add_ranges(yyjson_mut_doc *doc, yyjson_mut_val *row, const 
     return emitted > 0;
 }
 
+static int coverage_line_cmp(const void *a, const void *b) {
+    int lhs = *(const int *)a;
+    int rhs = *(const int *)b;
+    return (lhs > rhs) - (lhs < rhs);
+}
+
+/* Summarize an unresolved_calls detail array (#3472): raw per-call records can
+ * run to ~100 KB for one file, so the default reply carries only the call count
+ * and the merged line ranges. The producer's {"truncated":true} marker is not a
+ * call; it is reported as "unresolved_truncated". Returns false, adding nothing,
+ * when the detail cannot be summarized so the caller keeps it verbatim. */
+static bool coverage_add_unresolved_summary(yyjson_mut_doc *doc, yyjson_mut_val *row,
+                                            const char *detail) {
+    yyjson_doc *parsed = detail ? yyjson_read(detail, strlen(detail), 0) : NULL;
+    yyjson_val *sites = parsed ? yyjson_doc_get_root(parsed) : NULL;
+    int *lines = yyjson_is_arr(sites)
+                     ? cbm_alloc(CBM_MEM_CLASS_OTHER, (yyjson_arr_size(sites) + 1) * sizeof(*lines))
+                     : NULL;
+    if (!lines) {
+        yyjson_doc_free(parsed);
+        return false;
+    }
+    int64_t call_count = 0;
+    size_t line_count = 0;
+    bool sites_truncated = false;
+    size_t idx;
+    size_t max;
+    yyjson_val *site;
+    yyjson_arr_foreach(sites, idx, max, site) {
+        if (yyjson_get_bool(yyjson_obj_get(site, "truncated"))) {
+            sites_truncated = true;
+            continue;
+        }
+        call_count++;
+        int line = yyjson_get_int(yyjson_obj_get(site, "line"));
+        if (line > 0) {
+            lines[line_count++] = line;
+        }
+    }
+    qsort(lines, line_count, sizeof(*lines), coverage_line_cmp);
+
+    yyjson_mut_val *ranges = yyjson_mut_arr(doc);
+    size_t next = 0;
+    for (int emitted = 0; next < line_count && emitted < COVERAGE_RANGE_MAX; emitted++) {
+        int start = lines[next];
+        int end = start;
+        while (next < line_count && lines[next] - end <= 1) {
+            end = lines[next++];
+        }
+        yyjson_mut_val *range = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_int(doc, range, "start", start);
+        yyjson_mut_obj_add_int(doc, range, "end", end);
+        yyjson_mut_arr_add_val(ranges, range);
+    }
+    yyjson_mut_obj_add_int(doc, row, "unresolved_count", call_count);
+    yyjson_mut_obj_add_val(doc, row, "ranges", ranges);
+    if (next < line_count) {
+        yyjson_mut_obj_add_bool(doc, row, "ranges_truncated", true);
+    }
+    if (sites_truncated) {
+        yyjson_mut_obj_add_bool(doc, row, "unresolved_truncated", true);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, lines);
+    yyjson_doc_free(parsed);
+    return true;
+}
+
 static void coverage_add_row_json(yyjson_mut_doc *doc, yyjson_mut_val *array,
                                   const cbm_coverage_row_t *row, const char *requested_path,
                                   bool diagnostics_full) {
@@ -7552,16 +7827,18 @@ static void coverage_add_row_json(yyjson_mut_doc *doc, yyjson_mut_val *array,
             doc, item, "match",
             row->rel_path && strcmp(row->rel_path, requested_path) == 0 ? "exact" : "ancestor");
     }
-    bool ranges_added = false;
+    bool detail_summarized = false;
     if (row->kind &&
         (strcmp(row->kind, "parse_partial") == 0 || strcmp(row->kind, "parse_unusable") == 0)) {
-        ranges_added = coverage_add_ranges(doc, item, row->detail);
+        detail_summarized = coverage_add_ranges(doc, item, row->detail);
+    } else if (!diagnostics_full && row->kind && strcmp(row->kind, "unresolved_calls") == 0) {
+        detail_summarized = coverage_add_unresolved_summary(doc, item, row->detail);
     }
     /* A parse_partial detail such as "3-4,9" is byte-for-byte redundant once
      * represented as typed ranges. Preserve raw storage diagnostics on request,
      * and preserve every non-range detail by default because it may explain why
      * a file was skipped or excluded. */
-    if (diagnostics_full || !ranges_added) {
+    if (diagnostics_full || !detail_summarized) {
         yyjson_mut_obj_add_strcpy(doc, item, "detail", row->detail ? row->detail : "");
     }
     yyjson_mut_arr_add_val(array, item);
@@ -8107,10 +8384,1243 @@ static void add_index_freshness_json(yyjson_mut_doc *doc, yyjson_mut_val *root, 
     cbm_git_context_free(&ctx);
 }
 
+static bool index_attempt_paths(const char *project, bool create_directory, char *directory,
+                                size_t directory_size, char *record, size_t record_size) {
+    if (!cbm_validate_project_name(project) || !directory || directory_size == 0 || !record ||
+        record_size == 0) {
+        return false;
+    }
+    /* A read-only cache (CBM_IN_PROCESS) is never written: nothing that would
+     * create the status directory, a lock file or a record gets a path. Reads
+     * still do, so such a session shows what the indexing sessions recorded. */
+    if (create_directory && cbm_cache_dir_read_only()) {
+        return false;
+    }
+    int directory_length =
+        snprintf(directory, directory_size, "%s/status", cbm_resolve_cache_dir());
+    if (directory_length <= 0 || (size_t)directory_length >= directory_size ||
+        (create_directory && !cbm_mkdir_p(directory, 0700))) {
+        return false;
+    }
+    int record_length = snprintf(record, record_size, "%s/%s.json", directory, project);
+    return record_length > 0 && (size_t)record_length < record_size;
+}
+
+/* Lock order. The per-project record lock is a leaf: while it is held nothing
+ * else is acquired -- no git process runs, no store is opened, no second
+ * record lock is taken -- and it is never waited for under the daemon's
+ * application->mutex (daemon/application.c does all record I/O on the job
+ * thread). It covers one read and one atomic replace of one record, so a
+ * waiter waits for that small read and write, never for a whole-tree
+ * `git status`: transitions gather git and store facts before taking it. */
+typedef struct {
+#ifdef _WIN32
+    HANDLE handle;
+    OVERLAPPED overlapped;
+#else
+    int descriptor;
+#endif
+} index_attempt_lock_t;
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+static cbm_index_attempt_lock_wait_hook_fn g_index_attempt_lock_wait_hook;
+static void *g_index_attempt_lock_wait_hook_context;
+
+void cbm_mcp_index_attempt_set_lock_wait_hook_for_testing(cbm_index_attempt_lock_wait_hook_fn hook,
+                                                          void *context) {
+    g_index_attempt_lock_wait_hook = hook;
+    g_index_attempt_lock_wait_hook_context = context;
+}
+#endif
+
+/* The record lock is held by someone else and this caller is about to wait. */
+static void index_attempt_lock_contended(const char *project) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (g_index_attempt_lock_wait_hook) {
+        g_index_attempt_lock_wait_hook(project, g_index_attempt_lock_wait_hook_context);
+    }
+#else
+    (void)project;
+#endif
+}
+
+/* "<status>/<project>.lock" beside "<status>/<project>.json". */
+static bool index_attempt_lock_path(const char *record, char *path, size_t path_size) {
+    int path_length = snprintf(path, path_size, "%s", record);
+    if (path_length <= 5 || (size_t)path_length >= path_size) {
+        return false;
+    }
+    memcpy(path + path_length - 5, ".lock", 6);
+    return true;
+}
+
+/* create_directory: writers create the status directory; remove never does. */
+static bool index_attempt_lock_acquire(index_attempt_lock_t *lock, const char *project,
+                                       bool create_directory) {
+    if (!lock || !project) {
+        return false;
+    }
+    memset(lock, 0, sizeof(*lock));
+    char directory[CBM_SZ_4K];
+    char record[CBM_SZ_4K];
+    char path[CBM_SZ_4K];
+    if (!index_attempt_paths(project, create_directory, directory, sizeof(directory), record,
+                             sizeof(record)) ||
+        !index_attempt_lock_path(record, path, sizeof(path))) {
+        return false;
+    }
+#ifdef _WIN32
+    wchar_t *wide_path = cbm_utf8_to_wide(path);
+    if (!wide_path) {
+        return false;
+    }
+    lock->handle =
+        CreateFileW(wide_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    safe_free(wide_path);
+    if (lock->handle == INVALID_HANDLE_VALUE) {
+        lock->handle = NULL;
+        return false;
+    }
+    if (!LockFileEx(lock->handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0,
+                    &lock->overlapped)) {
+        index_attempt_lock_contended(project);
+        if (!LockFileEx(lock->handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &lock->overlapped)) {
+            (void)CloseHandle(lock->handle);
+            lock->handle = NULL;
+            return false;
+        }
+    }
+    return true;
+#else
+    int flags = O_CREAT | O_RDWR;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    lock->descriptor = open(path, flags, 0600);
+    if (lock->descriptor < 0) {
+        return false;
+    }
+    (void)fchmod(lock->descriptor, 0600);
+    if (flock(lock->descriptor, LOCK_EX | LOCK_NB) != 0) {
+        index_attempt_lock_contended(project);
+        if (flock(lock->descriptor, LOCK_EX) != 0) {
+            (void)close(lock->descriptor);
+            lock->descriptor = -1;
+            return false;
+        }
+    }
+    return true;
+#endif
+}
+
+static void index_attempt_lock_release(index_attempt_lock_t *lock) {
+    if (!lock) {
+        return;
+    }
+#ifdef _WIN32
+    if (lock->handle) {
+        (void)UnlockFileEx(lock->handle, 0, 1, 0, &lock->overlapped);
+        (void)CloseHandle(lock->handle);
+        lock->handle = NULL;
+    }
+#else
+    if (lock->descriptor >= 0) {
+        (void)flock(lock->descriptor, LOCK_UN);
+        (void)close(lock->descriptor);
+        lock->descriptor = -1;
+    }
+#endif
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+void *cbm_mcp_index_attempt_lock_hold_for_testing(const char *project) {
+    index_attempt_lock_t *lock = cbm_alloc(CBM_MEM_CLASS_OTHER, sizeof(*lock));
+    if (!lock) {
+        return NULL;
+    }
+    if (!index_attempt_lock_acquire(lock, project, true)) {
+        cbm_free(CBM_MEM_CLASS_OTHER, lock);
+        return NULL;
+    }
+    return lock;
+}
+
+void cbm_mcp_index_attempt_lock_release_for_testing(void *held) {
+    if (held) {
+        index_attempt_lock_release((index_attempt_lock_t *)held);
+        cbm_free(CBM_MEM_CLASS_OTHER, held);
+    }
+}
+#endif
+
+/* A record cbm writes is well under a kilobyte; a file larger than this is
+ * not one, and it is never read whole into memory or into an answer. */
+enum { INDEX_ATTEMPT_RECORD_MAX_BYTES = 64 * 1024 };
+
+/* The record file's bytes, read through the UTF-8 path helpers so a cache
+ * below a non-ASCII path (a Windows user profile, for one) reads back like
+ * any other. NULL when absent, not a regular file, unreadable or larger than
+ * INDEX_ATTEMPT_RECORD_MAX_BYTES; *exists_out tells absent from the rest. */
+static char *index_attempt_read_bytes(const char *record, size_t *length_out, bool *exists_out) {
+    *length_out = 0;
+    *exists_out = false;
+    cbm_path_info_t info;
+    int status = cbm_path_info_utf8(record, &info);
+    if (status == CBM_PATH_INFO_ABSENT) {
+        return NULL;
+    }
+    *exists_out = true;
+    if (status != CBM_PATH_INFO_OK || !info.is_regular || info.is_symlink || info.size < 0 ||
+        info.size > INDEX_ATTEMPT_RECORD_MAX_BYTES) {
+        return NULL;
+    }
+    FILE *file = cbm_fopen(record, "rb");
+    if (!file) {
+        return NULL;
+    }
+    /* One byte of headroom shows a file that grew past the cap since the
+     * size check: it is rejected, never parsed as a truncated prefix. */
+    char *bytes = cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)INDEX_ATTEMPT_RECORD_MAX_BYTES + 1U);
+    size_t length = bytes ? fread(bytes, 1, (size_t)INDEX_ATTEMPT_RECORD_MAX_BYTES + 1U, file) : 0;
+    bool whole = bytes && !ferror(file) && length <= (size_t)INDEX_ATTEMPT_RECORD_MAX_BYTES;
+    (void)fclose(file);
+    if (!whole) {
+        if (bytes) {
+            cbm_free(CBM_MEM_CLASS_OTHER, bytes);
+        }
+        return NULL;
+    }
+    *length_out = length;
+    return bytes;
+}
+
+static yyjson_doc *index_attempt_sanitize(yyjson_val *raw, const char *project);
+
+/* The project's record, rebuilt from its known fields only
+ * (index_attempt_sanitize); NULL when absent, unreadable or malformed. */
+static yyjson_doc *index_attempt_read(const char *project, bool *exists_out) {
+    if (exists_out) {
+        *exists_out = false;
+    }
+    char directory[CBM_SZ_4K];
+    char record[CBM_SZ_4K];
+    if (!index_attempt_paths(project, false, directory, sizeof(directory), record,
+                             sizeof(record))) {
+        return NULL;
+    }
+    bool exists = false;
+    size_t length = 0;
+    char *bytes = index_attempt_read_bytes(record, &length, &exists);
+    if (exists_out) {
+        *exists_out = exists;
+    }
+    if (!bytes) {
+        return NULL;
+    }
+    yyjson_doc *document = yyjson_read(bytes, length, 0);
+    cbm_free(CBM_MEM_CLASS_OTHER, bytes);
+    yyjson_doc *clean =
+        document ? index_attempt_sanitize(yyjson_doc_get_root(document), project) : NULL;
+    yyjson_doc_free(document);
+    return clean;
+}
+
+static bool index_attempt_put_string(yyjson_mut_doc *document, yyjson_mut_val *object,
+                                     const char *key, const char *value) {
+    yyjson_mut_val *json_key = yyjson_mut_strcpy(document, key);
+    yyjson_mut_val *json_value = yyjson_mut_strcpy(document, value ? value : "");
+    return json_key && json_value && yyjson_mut_obj_put(object, json_key, json_value);
+}
+
+static bool index_attempt_put_bool(yyjson_mut_doc *document, yyjson_mut_val *object,
+                                   const char *key, bool value) {
+    yyjson_mut_val *json_key = yyjson_mut_strcpy(document, key);
+    yyjson_mut_val *json_value = yyjson_mut_bool(document, value);
+    return json_key && json_value && yyjson_mut_obj_put(object, json_key, json_value);
+}
+
+static bool index_attempt_put_uint(yyjson_mut_doc *document, yyjson_mut_val *object,
+                                   const char *key, uint64_t value) {
+    yyjson_mut_val *json_key = yyjson_mut_strcpy(document, key);
+    yyjson_mut_val *json_value = yyjson_mut_uint(document, value);
+    return json_key && json_value && yyjson_mut_obj_put(object, json_key, json_value);
+}
+
+static bool index_attempt_put_value(yyjson_mut_doc *document, yyjson_mut_val *object,
+                                    const char *key, yyjson_mut_val *value) {
+    yyjson_mut_val *json_key = yyjson_mut_strcpy(document, key);
+    return json_key && value && yyjson_mut_obj_put(object, json_key, value);
+}
+
+/* The words a record may carry, which are the only words that leave it. The
+ * failure codes are every code cbm writes into a record, here and in
+ * daemon/application.c, including those of index_repository errors. */
+typedef struct {
+    const char *const *words;
+    size_t count;
+} index_attempt_words_t;
+
+static const char *const INDEX_ATTEMPT_STATE_WORDS[] = {"queued", "running", "completed", "failed",
+                                                        "cancelled"};
+static const char *const INDEX_ATTEMPT_ORIGIN_WORDS[] = {"explicit", "auto", "watcher"};
+static const char *const INDEX_ATTEMPT_PROFILE_WORDS[] = {"off", "balanced", "strict"};
+static const char *const INDEX_ATTEMPT_POLICY_SOURCE_WORDS[] = {"off", "profile", "override",
+                                                                "profile+override"};
+static const char *const INDEX_ATTEMPT_FAILURE_WORDS[] = {
+    "index_failed",       "resource_limit_exceeded", "resource_probe_failed",
+    "supervision_failed", "worker_start_failed",     "worker_lost",
+    "cancelled",          "request_timeout",
+};
+static const index_attempt_words_t INDEX_ATTEMPT_STATES = {
+    INDEX_ATTEMPT_STATE_WORDS,
+    sizeof(INDEX_ATTEMPT_STATE_WORDS) / sizeof(INDEX_ATTEMPT_STATE_WORDS[0])};
+static const index_attempt_words_t INDEX_ATTEMPT_ORIGINS = {
+    INDEX_ATTEMPT_ORIGIN_WORDS,
+    sizeof(INDEX_ATTEMPT_ORIGIN_WORDS) / sizeof(INDEX_ATTEMPT_ORIGIN_WORDS[0])};
+static const index_attempt_words_t INDEX_ATTEMPT_PROFILES = {
+    INDEX_ATTEMPT_PROFILE_WORDS,
+    sizeof(INDEX_ATTEMPT_PROFILE_WORDS) / sizeof(INDEX_ATTEMPT_PROFILE_WORDS[0])};
+static const index_attempt_words_t INDEX_ATTEMPT_POLICY_SOURCES = {
+    INDEX_ATTEMPT_POLICY_SOURCE_WORDS,
+    sizeof(INDEX_ATTEMPT_POLICY_SOURCE_WORDS) / sizeof(INDEX_ATTEMPT_POLICY_SOURCE_WORDS[0])};
+static const index_attempt_words_t INDEX_ATTEMPT_FAILURES = {
+    INDEX_ATTEMPT_FAILURE_WORDS,
+    sizeof(INDEX_ATTEMPT_FAILURE_WORDS) / sizeof(INDEX_ATTEMPT_FAILURE_WORDS[0])};
+
+/* The table's own copy of `text`, or NULL when it is not one of its words. */
+static const char *index_attempt_table_word(const index_attempt_words_t *table, const char *text) {
+    for (size_t index = 0; text && index < table->count; index++) {
+        if (strcmp(table->words[index], text) == 0) {
+            return table->words[index];
+        }
+    }
+    return NULL;
+}
+
+static const char *index_attempt_word(const index_attempt_words_t *table, yyjson_val *value) {
+    return yyjson_is_str(value) ? index_attempt_table_word(table, yyjson_get_str(value)) : NULL;
+}
+
+/* Lowercase hex of exactly `length` characters. */
+static bool index_attempt_hex(yyjson_val *value, size_t length) {
+    const char *text = yyjson_is_str(value) ? yyjson_get_str(value) : NULL;
+    if (!text || yyjson_get_len(value) != length) {
+        return false;
+    }
+    for (size_t index = 0; index < length; index++) {
+        char ch = text[index];
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* "YYYY-MM-DDTHH:MM:SSZ", the shape index_attempt_now and the store write. */
+static bool index_attempt_timestamp(yyjson_val *value) {
+    static const char SHAPE[] = "dddd-dd-ddTdd:dd:ddZ";
+    const char *text = yyjson_is_str(value) ? yyjson_get_str(value) : NULL;
+    if (!text || yyjson_get_len(value) != sizeof(SHAPE) - 1U) {
+        return false;
+    }
+    for (size_t index = 0; index < sizeof(SHAPE) - 1U; index++) {
+        bool digit = text[index] >= '0' && text[index] <= '9';
+        if (SHAPE[index] == 'd' ? !digit : text[index] != SHAPE[index]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* A repository path as recorded: non-empty, bounded, no control characters. */
+static bool index_attempt_path_text(yyjson_val *value) {
+    const char *text = yyjson_is_str(value) ? yyjson_get_str(value) : NULL;
+    size_t length = text ? yyjson_get_len(value) : 0;
+    if (length == 0 || length >= CBM_SZ_4K) {
+        return false;
+    }
+    for (size_t index = 0; index < length; index++) {
+        unsigned char ch = (unsigned char)text[index];
+        if (ch < 0x20U || ch == 0x7fU) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool index_attempt_copy_word(yyjson_mut_doc *clean, yyjson_mut_val *root, yyjson_val *raw,
+                                    const char *key, const index_attempt_words_t *table) {
+    const char *word = index_attempt_word(table, yyjson_obj_get(raw, key));
+    return !word || index_attempt_put_string(clean, root, key, word);
+}
+
+static bool index_attempt_copy_bool(yyjson_mut_doc *clean, yyjson_mut_val *root, yyjson_val *raw,
+                                    const char *key) {
+    yyjson_val *value = yyjson_obj_get(raw, key);
+    return !yyjson_is_bool(value) ||
+           index_attempt_put_bool(clean, root, key, yyjson_get_bool(value));
+}
+
+static bool index_attempt_copy_uint(yyjson_mut_doc *clean, yyjson_mut_val *root, yyjson_val *raw,
+                                    const char *key) {
+    yyjson_val *value = yyjson_obj_get(raw, key);
+    return !yyjson_is_uint(value) ||
+           index_attempt_put_uint(clean, root, key, yyjson_get_uint(value));
+}
+
+static bool index_attempt_copy_timestamp(yyjson_mut_doc *clean, yyjson_mut_val *root,
+                                         yyjson_val *raw, const char *key) {
+    yyjson_val *value = yyjson_obj_get(raw, key);
+    return !index_attempt_timestamp(value) ||
+           index_attempt_put_string(clean, root, key, yyjson_get_str(value));
+}
+
+/* A git commit: SHA-1 or SHA-256, lowercase hex. */
+static bool index_attempt_copy_commit(yyjson_mut_doc *clean, yyjson_mut_val *root, yyjson_val *raw,
+                                      const char *key) {
+    yyjson_val *value = yyjson_obj_get(raw, key);
+    bool commit = index_attempt_hex(value, 40U) || index_attempt_hex(value, 64U);
+    return !commit || index_attempt_put_string(clean, root, key, yyjson_get_str(value));
+}
+
+static cbm_index_resource_t index_attempt_resource_from_name(const char *name);
+
+/* The resource failure, rebuilt from cbm's own resource table: name and unit
+ * come from index_policy.c, never from the file. */
+static bool index_attempt_copy_resource_failure(yyjson_mut_doc *clean, yyjson_mut_val *root,
+                                                yyjson_val *raw) {
+    yyjson_val *failure = yyjson_obj_get(raw, "resource_failure");
+    if (!yyjson_is_obj(failure)) {
+        return true;
+    }
+    yyjson_val *name = yyjson_obj_get(failure, "resource");
+    cbm_index_resource_t resource = yyjson_is_str(name)
+                                        ? index_attempt_resource_from_name(yyjson_get_str(name))
+                                        : CBM_INDEX_RESOURCE_NONE;
+    if (resource == CBM_INDEX_RESOURCE_NONE) {
+        return true;
+    }
+    yyjson_val *probe = yyjson_obj_get(failure, "probe_failed");
+    bool probe_failed = yyjson_is_bool(probe) && yyjson_get_bool(probe);
+    yyjson_val *observed = yyjson_obj_get(failure, "observed");
+    yyjson_val *limit = yyjson_obj_get(failure, "limit");
+    yyjson_mut_val *copy = yyjson_mut_obj(clean);
+    bool valid =
+        copy &&
+        index_attempt_put_string(clean, copy, "resource", cbm_index_resource_name(resource)) &&
+        index_attempt_put_bool(clean, copy, "probe_failed", probe_failed);
+    if (valid && !probe_failed && yyjson_is_uint(observed) && yyjson_is_uint(limit)) {
+        valid = index_attempt_put_uint(clean, copy, "observed", yyjson_get_uint(observed)) &&
+                index_attempt_put_uint(clean, copy, "limit", yyjson_get_uint(limit)) &&
+                index_attempt_put_string(clean, copy, "unit", cbm_index_resource_unit(resource));
+    }
+    return valid && index_attempt_put_value(clean, root, "resource_failure", copy);
+}
+
+/* The record as it may leave this file. Every value is one of cbm's own words
+ * (the tables above, the resource table), a number, a boolean, a timestamp or
+ * commit of the shape cbm writes, or the repository path without control
+ * characters. Any other key or value -- a hand edit, a foreign or damaged
+ * file -- is dropped, so neither index_status nor a notice worded from the
+ * record can carry text cbm did not write. NULL when a required field is
+ * missing or malformed. */
+static yyjson_doc *index_attempt_sanitize(yyjson_val *raw, const char *project) {
+    if (!project || !yyjson_is_obj(raw)) {
+        return NULL;
+    }
+    yyjson_val *schema = yyjson_obj_get(raw, "schema_version");
+    yyjson_val *stored_project = yyjson_obj_get(raw, "project");
+    yyjson_val *attempt_id = yyjson_obj_get(raw, "attempt_id");
+    const char *state = index_attempt_word(&INDEX_ATTEMPT_STATES, yyjson_obj_get(raw, "state"));
+    if (!yyjson_is_uint(schema) || yyjson_get_uint(schema) != 1U ||
+        !yyjson_is_str(stored_project) || strcmp(yyjson_get_str(stored_project), project) != 0 ||
+        !index_attempt_hex(attempt_id, 32U) || !state) {
+        return NULL;
+    }
+    yyjson_mut_doc *clean = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = clean ? yyjson_mut_obj(clean) : NULL;
+    bool valid = root != NULL;
+    if (valid) {
+        yyjson_mut_doc_set_root(clean, root);
+        valid = index_attempt_put_uint(clean, root, "schema_version", 1U) &&
+                index_attempt_put_string(clean, root, "project", project) &&
+                index_attempt_put_string(clean, root, "attempt_id", yyjson_get_str(attempt_id)) &&
+                index_attempt_put_string(clean, root, "state", state);
+    }
+    yyjson_val *repo_path = yyjson_obj_get(raw, "repo_path");
+    if (valid && index_attempt_path_text(repo_path)) {
+        valid = index_attempt_put_string(clean, root, "repo_path", yyjson_get_str(repo_path));
+    }
+    valid =
+        valid && index_attempt_copy_uint(clean, root, raw, "owner_pid") &&
+        index_attempt_copy_uint(clean, root, raw, "owner_start_token") &&
+        index_attempt_copy_word(clean, root, raw, "origin", &INDEX_ATTEMPT_ORIGINS) &&
+        index_attempt_copy_word(clean, root, raw, "profile", &INDEX_ATTEMPT_PROFILES) &&
+        index_attempt_copy_word(clean, root, raw, "policy_source", &INDEX_ATTEMPT_POLICY_SOURCES) &&
+        index_attempt_copy_timestamp(clean, root, raw, "queued_at") &&
+        index_attempt_copy_timestamp(clean, root, raw, "started_at") &&
+        index_attempt_copy_timestamp(clean, root, raw, "finished_at") &&
+        index_attempt_copy_word(clean, root, raw, "failure_code", &INDEX_ATTEMPT_FAILURES) &&
+        index_attempt_copy_resource_failure(clean, root, raw) &&
+        index_attempt_copy_bool(clean, root, raw, "attempt_snapshot_available") &&
+        index_attempt_copy_commit(clean, root, raw, "attempt_commit") &&
+        index_attempt_copy_bool(clean, root, raw, "attempt_dirty") &&
+        index_attempt_copy_bool(clean, root, raw, "generation_snapshot_available") &&
+        index_attempt_copy_commit(clean, root, raw, "generation_commit") &&
+        index_attempt_copy_bool(clean, root, raw, "generation_dirty") &&
+        index_attempt_copy_timestamp(clean, root, raw, "serviceable_generation") &&
+        index_attempt_copy_bool(clean, root, raw, "watcher_observed_change");
+    yyjson_doc *result = valid ? yyjson_mut_doc_imut_copy(clean, NULL) : NULL;
+    yyjson_mut_doc_free(clean);
+    return result;
+}
+
+static bool index_attempt_now(char out[32]) {
+    time_t now = time(NULL);
+    struct tm utc;
+    return cbm_gmtime_r(&now, &utc) && strftime(out, 32, "%Y-%m-%dT%H:%M:%SZ", &utc) > 0;
+}
+
+/* A false `available` means only "no trustworthy start time", never "the
+ * process is gone"; callers must fall back to plain liveness before deciding
+ * an attempt was abandoned. */
+typedef struct {
+    bool available;
+    uint64_t token;
+} index_attempt_process_start_t;
+
+static void index_attempt_process_start(uint64_t process_id, index_attempt_process_start_t *start) {
+    if (!start) {
+        return;
+    }
+    start->available = false;
+    start->token = 0;
+    if (process_id == 0) {
+        return;
+    }
+#ifdef _WIN32
+    if (process_id > UINT32_MAX) {
+        return;
+    }
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)process_id);
+    if (!process) {
+        return;
+    }
+    FILETIME created;
+    FILETIME exited;
+    FILETIME kernel;
+    FILETIME user;
+    DWORD exit_code = 0;
+    if (GetProcessTimes(process, &created, &exited, &kernel, &user) != 0 &&
+        GetExitCodeProcess(process, &exit_code) != 0 && exit_code == STILL_ACTIVE) {
+        start->available = true;
+        start->token = ((uint64_t)created.dwHighDateTime << 32U) | created.dwLowDateTime;
+    }
+    (void)CloseHandle(process);
+#elif defined(__APPLE__)
+    if (process_id > INT_MAX) {
+        return;
+    }
+    struct proc_bsdinfo info;
+    memset(&info, 0, sizeof(info));
+    if (proc_pidinfo((int)process_id, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) !=
+            (int)sizeof(info) ||
+        info.pbi_pid != (uint32_t)process_id || info.pbi_status == SZOMB) {
+        return;
+    }
+    start->available = true;
+    start->token = info.pbi_start_tvsec > UINT64_MAX / UINT64_C(1000000)
+                       ? UINT64_MAX
+                       : info.pbi_start_tvsec * UINT64_C(1000000) + info.pbi_start_tvusec;
+#elif defined(__linux__)
+    if (process_id > INT_MAX) {
+        return;
+    }
+    char path[64];
+    int length = snprintf(path, sizeof(path), "/proc/%llu/stat", (unsigned long long)process_id);
+    if (length <= 0 || (size_t)length >= sizeof(path)) {
+        return;
+    }
+    FILE *file = fopen(path, "rb");
+    char buffer[CBM_SZ_4K];
+    bool read = file && fgets(buffer, sizeof(buffer), file) != NULL;
+    if (file) {
+        (void)fclose(file);
+    }
+    char *fields = read ? strrchr(buffer, ')') : NULL;
+    if (!fields || fields[1] != ' ') {
+        return;
+    }
+    fields += 2;
+    char *save = NULL;
+    char *field = strtok_r(fields, " ", &save);
+    if (!field || field[0] == 'Z') {
+        return;
+    }
+    for (int index = 0; field && index < 19; index++) {
+        field = strtok_r(NULL, " ", &save);
+    }
+    if (!field) {
+        return;
+    }
+    char *end = NULL;
+    unsigned long long parsed = strtoull(field, &end, 10);
+    if (end == field || (*end != '\0' && *end != '\n')) {
+        return;
+    }
+    start->available = true;
+    start->token = (uint64_t)parsed;
+#else
+    (void)process_id;
+#endif
+}
+
+static bool index_attempt_generate_id(char out[33]) {
+    unsigned char bytes[16];
+    if (!cbm_secure_random(bytes, sizeof(bytes))) {
+        return false;
+    }
+    static const char HEX[] = "0123456789abcdef";
+    for (size_t index = 0; index < sizeof(bytes); index++) {
+        out[index * 2U] = HEX[bytes[index] >> 4U];
+        out[index * 2U + 1U] = HEX[bytes[index] & 0x0FU];
+    }
+    out[32] = '\0';
+    return true;
+}
+
+static bool index_attempt_write(const char *project, yyjson_mut_doc *document) {
+    char directory[CBM_SZ_4K];
+    char record[CBM_SZ_4K];
+    if (!index_attempt_paths(project, true, directory, sizeof(directory), record, sizeof(record))) {
+        return false;
+    }
+    char temporary[CBM_SZ_4K];
+    int temporary_length =
+        snprintf(temporary, sizeof(temporary), "%s/.%s.XXXXXX", directory, project);
+    if (temporary_length <= 0 || (size_t)temporary_length >= sizeof(temporary)) {
+        return false;
+    }
+    int descriptor = cbm_mkstemp(temporary);
+    if (descriptor < 0) {
+        return false;
+    }
+    char *json = yyjson_mut_write(document, 0, NULL);
+    FILE *file = json ? mcp_fdopen(descriptor, "wb") : NULL;
+    bool written = false;
+    if (file) {
+        size_t length = strlen(json);
+        bool content_written = fwrite(json, 1, length, file) == length;
+        bool flushed = fflush(file) == 0;
+        bool synced = flushed && mcp_fsync(cbm_fileno(file)) == 0;
+        bool closed = fclose(file) == 0;
+        written = content_written && flushed && synced && closed;
+    } else {
+        (void)mcp_close(descriptor);
+    }
+    safe_free(json);
+    if (!written || cbm_rename_replace(temporary, record) != 0) {
+        (void)cbm_unlink(temporary);
+        return false;
+    }
+    return true;
+}
+
+static void index_attempt_copy_generation(yyjson_mut_doc *document, yyjson_mut_val *target,
+                                          yyjson_val *previous) {
+    static const char *KEYS[] = {
+        "generation_snapshot_available", "generation_commit",       "generation_dirty",
+        "serviceable_generation",        "watcher_observed_change",
+    };
+    for (size_t index = 0; previous && index < sizeof(KEYS) / sizeof(KEYS[0]); index++) {
+        yyjson_val *value = yyjson_obj_get(previous, KEYS[index]);
+        yyjson_mut_val *copy = value ? yyjson_val_mut_copy(document, value) : NULL;
+        if (copy) {
+            yyjson_mut_obj_add_val(document, target, KEYS[index], copy);
+        }
+    }
+}
+
+bool cbm_mcp_index_attempt_begin(const char *project, const char *repo_path, const char *origin,
+                                 const cbm_index_resource_policy_t *policy,
+                                 bool watcher_observed_change, char attempt_id[33]) {
+    if (!project || !repo_path || !repo_path[0] || !policy || !attempt_id ||
+        (!origin || (strcmp(origin, "explicit") != 0 && strcmp(origin, "auto") != 0 &&
+                     strcmp(origin, "watcher") != 0)) ||
+        !index_attempt_generate_id(attempt_id)) {
+        return false;
+    }
+    index_attempt_lock_t lock;
+    if (!index_attempt_lock_acquire(&lock, project, true)) {
+        return false;
+    }
+    yyjson_doc *previous_document = index_attempt_read(project, NULL);
+    yyjson_val *previous = previous_document ? yyjson_doc_get_root(previous_document) : NULL;
+    /* A watcher change no completed generation has covered carries into this
+     * attempt: one seen by a failed or cancelled attempt, or one marked after
+     * its attempt had already finished (completion itself clears the flag). */
+    yyjson_val *previous_watcher = previous && yyjson_is_obj(previous)
+                                       ? yyjson_obj_get(previous, "watcher_observed_change")
+                                       : NULL;
+    bool unresolved_watcher_change =
+        previous_watcher && yyjson_is_bool(previous_watcher) && yyjson_get_bool(previous_watcher);
+
+    char queued_at[32];
+    uint64_t owner_pid = (uint64_t)getpid();
+    index_attempt_process_start_t owner_start;
+    index_attempt_process_start(owner_pid, &owner_start);
+    yyjson_mut_doc *document = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = document ? yyjson_mut_obj(document) : NULL;
+    bool valid = document && root && index_attempt_now(queued_at);
+    if (valid) {
+        yyjson_mut_doc_set_root(document, root);
+        valid = index_attempt_put_uint(document, root, "schema_version", 1U) &&
+                index_attempt_put_string(document, root, "project", project) &&
+                index_attempt_put_string(document, root, "repo_path", repo_path) &&
+                index_attempt_put_string(document, root, "attempt_id", attempt_id) &&
+                index_attempt_put_uint(document, root, "owner_pid", owner_pid) &&
+                index_attempt_put_string(document, root, "origin", origin) &&
+                index_attempt_put_string(document, root, "state", "queued") &&
+                index_attempt_put_string(document, root, "profile",
+                                         cbm_index_policy_profile_name(policy)) &&
+                index_attempt_put_string(document, root, "policy_source",
+                                         cbm_index_policy_source_name(policy)) &&
+                index_attempt_put_string(document, root, "queued_at", queued_at);
+        if (valid && owner_start.available) {
+            valid = index_attempt_put_uint(document, root, "owner_start_token", owner_start.token);
+        }
+    }
+    if (valid) {
+        index_attempt_copy_generation(document, root, previous);
+        valid = index_attempt_put_bool(document, root, "watcher_observed_change",
+                                       watcher_observed_change || unresolved_watcher_change) &&
+                index_attempt_write(project, document);
+    }
+    yyjson_mut_doc_free(document);
+    yyjson_doc_free(previous_document);
+    index_attempt_lock_release(&lock);
+    return valid;
+}
+
+static bool index_attempt_transition_allowed(const char *from, const char *to) {
+    if (!from || !to) {
+        return false;
+    }
+    if (strcmp(from, "queued") == 0) {
+        return strcmp(to, "running") == 0 || strcmp(to, "completed") == 0 ||
+               strcmp(to, "failed") == 0 || strcmp(to, "cancelled") == 0;
+    }
+    return strcmp(from, "running") == 0 &&
+           (strcmp(to, "completed") == 0 || strcmp(to, "failed") == 0 ||
+            strcmp(to, "cancelled") == 0);
+}
+
+/* What a transition reads from git and from the published store. Gathered
+ * BEFORE the record lock (see the lock order note above), so the lock never
+ * spans a git process or a store open. */
+typedef struct {
+    cbm_git_snapshot_t start;     /* "running": the tree the attempt starts from */
+    cbm_git_snapshot_t completed; /* generation_completed: the tree it finished on */
+    cbm_project_t stored;         /* generation_completed: the published project row */
+    bool serviceable;
+} index_attempt_facts_t;
+
+static void index_attempt_facts_gather(index_attempt_facts_t *facts, const char *project,
+                                       const char *repo_path, bool running,
+                                       bool generation_completed) {
+    memset(facts, 0, sizeof(*facts));
+    if (running && repo_path) {
+        (void)cbm_git_snapshot_read(repo_path, &facts->start);
+    }
+    if (!generation_completed) {
+        return;
+    }
+    if (repo_path) {
+        (void)cbm_git_snapshot_read(repo_path, &facts->completed);
+    }
+    char database_path[CBM_SZ_1K];
+    project_db_path(project, database_path, sizeof(database_path));
+    cbm_store_t *store = database_path[0] ? cbm_store_open_path_query(database_path) : NULL;
+    facts->serviceable = store &&
+                         cbm_store_get_project(store, project, &facts->stored) == CBM_STORE_OK &&
+                         facts->stored.indexed_at;
+    if (store) {
+        cbm_store_close(store);
+    }
+}
+
+static void index_attempt_facts_free(index_attempt_facts_t *facts) {
+    cbm_git_snapshot_free(&facts->start);
+    cbm_git_snapshot_free(&facts->completed);
+    cbm_project_free_fields(&facts->stored);
+}
+
+static bool index_attempt_capture_start_snapshot(yyjson_mut_doc *document, yyjson_mut_val *root,
+                                                 const cbm_git_snapshot_t *snapshot) {
+    bool snapshot_available = snapshot->available && snapshot->head_sha;
+    bool valid =
+        index_attempt_put_bool(document, root, "attempt_snapshot_available", snapshot_available);
+    if (valid && snapshot_available) {
+        valid = index_attempt_put_string(document, root, "attempt_commit", snapshot->head_sha) &&
+                index_attempt_put_bool(document, root, "attempt_dirty", snapshot->dirty);
+    }
+    return valid;
+}
+
+static bool index_attempt_capture_generation(yyjson_mut_doc *document, yyjson_mut_val *root,
+                                             const index_attempt_facts_t *facts) {
+    yyjson_mut_val *attempt_available = yyjson_mut_obj_get(root, "attempt_snapshot_available");
+    yyjson_mut_val *attempt_commit = yyjson_mut_obj_get(root, "attempt_commit");
+    yyjson_mut_val *attempt_dirty = yyjson_mut_obj_get(root, "attempt_dirty");
+    const cbm_git_snapshot_t *completed = &facts->completed;
+    bool completed_available = completed->available && completed->head_sha;
+    bool available = attempt_available && yyjson_mut_is_bool(attempt_available) &&
+                     yyjson_mut_get_bool(attempt_available) && attempt_commit &&
+                     yyjson_mut_is_str(attempt_commit) && attempt_dirty &&
+                     yyjson_mut_is_bool(attempt_dirty) && !yyjson_mut_get_bool(attempt_dirty) &&
+                     completed_available && !completed->dirty && facts->serviceable &&
+                     strcmp(yyjson_mut_get_str(attempt_commit), completed->head_sha) == 0;
+    bool valid = index_attempt_put_bool(document, root, "generation_snapshot_available", available);
+    if (available) {
+        valid =
+            valid &&
+            index_attempt_put_string(document, root, "generation_commit", completed->head_sha) &&
+            index_attempt_put_bool(document, root, "generation_dirty", false);
+    } else {
+        (void)yyjson_mut_obj_remove_key(root, "generation_commit");
+        (void)yyjson_mut_obj_remove_key(root, "generation_dirty");
+    }
+    if (facts->serviceable) {
+        valid = valid && index_attempt_put_string(document, root, "serviceable_generation",
+                                                  facts->stored.indexed_at);
+    }
+    return valid && index_attempt_put_bool(document, root, "watcher_observed_change", false);
+}
+
+bool cbm_mcp_index_attempt_transition(const char *project, const char *repo_path,
+                                      const char *attempt_id, const char *state,
+                                      const char *failure_code,
+                                      const cbm_index_resource_violation_t *violation,
+                                      bool generation_completed) {
+    if (!state || !cbm_validate_project_name(project)) {
+        return false;
+    }
+    index_attempt_facts_t facts;
+    index_attempt_facts_gather(&facts, project, repo_path, strcmp(state, "running") == 0,
+                               generation_completed);
+    index_attempt_lock_t lock;
+    if (!index_attempt_lock_acquire(&lock, project, true)) {
+        index_attempt_facts_free(&facts);
+        return false;
+    }
+    yyjson_doc *source = index_attempt_read(project, NULL);
+    yyjson_val *source_root = source ? yyjson_doc_get_root(source) : NULL;
+    yyjson_val *stored_id = source_root && yyjson_is_obj(source_root)
+                                ? yyjson_obj_get(source_root, "attempt_id")
+                                : NULL;
+    yyjson_val *stored_state =
+        source_root && yyjson_is_obj(source_root) ? yyjson_obj_get(source_root, "state") : NULL;
+    if (!source_root || !stored_id || !yyjson_is_str(stored_id) ||
+        strcmp(yyjson_get_str(stored_id), attempt_id ? attempt_id : "") != 0 || !stored_state ||
+        !yyjson_is_str(stored_state) ||
+        !index_attempt_transition_allowed(yyjson_get_str(stored_state), state)) {
+        yyjson_doc_free(source);
+        index_attempt_lock_release(&lock);
+        index_attempt_facts_free(&facts);
+        return false;
+    }
+
+    yyjson_mut_doc *document = yyjson_doc_mut_copy(source, NULL);
+    yyjson_mut_val *root = document ? yyjson_mut_doc_get_root(document) : NULL;
+    char timestamp[32];
+    bool terminal = strcmp(state, "completed") == 0 || strcmp(state, "failed") == 0 ||
+                    strcmp(state, "cancelled") == 0;
+    bool valid = root && index_attempt_now(timestamp) &&
+                 index_attempt_put_string(document, root, "state", state);
+    if (valid && strcmp(state, "running") == 0) {
+        valid = index_attempt_put_string(document, root, "started_at", timestamp) &&
+                index_attempt_capture_start_snapshot(document, root, &facts.start);
+    } else if (valid && terminal) {
+        valid = index_attempt_put_string(document, root, "finished_at", timestamp);
+    }
+    /* Only a code from INDEX_ATTEMPT_FAILURE_WORDS is stored; any other code
+     * a response carried is recorded as the generic index_failed. */
+    const char *stored_failure = NULL;
+    if (failure_code && failure_code[0]) {
+        stored_failure = index_attempt_table_word(&INDEX_ATTEMPT_FAILURES, failure_code);
+        if (!stored_failure) {
+            stored_failure = "index_failed";
+        }
+    }
+    if (valid && stored_failure) {
+        valid = index_attempt_put_string(document, root, "failure_code", stored_failure);
+    } else if (valid && terminal) {
+        (void)yyjson_mut_obj_remove_key(root, "failure_code");
+    }
+    if (valid && violation && violation->resource != CBM_INDEX_RESOURCE_NONE) {
+        yyjson_mut_val *resource = yyjson_mut_obj(document);
+        valid = resource &&
+                index_attempt_put_string(document, resource, "resource",
+                                         cbm_index_resource_name(violation->resource)) &&
+                index_attempt_put_bool(document, resource, "probe_failed", violation->probe_failed);
+        if (valid && !violation->probe_failed) {
+            valid = index_attempt_put_uint(document, resource, "observed", violation->observed) &&
+                    index_attempt_put_uint(document, resource, "limit", violation->limit) &&
+                    index_attempt_put_string(document, resource, "unit",
+                                             cbm_index_resource_unit(violation->resource));
+        }
+        if (valid) {
+            valid = index_attempt_put_value(document, root, "resource_failure", resource);
+        }
+    }
+    if (valid && generation_completed) {
+        valid = index_attempt_capture_generation(document, root, &facts);
+    }
+    if (valid) {
+        valid = index_attempt_write(project, document);
+    }
+    yyjson_mut_doc_free(document);
+    yyjson_doc_free(source);
+    index_attempt_lock_release(&lock);
+    index_attempt_facts_free(&facts);
+    return valid;
+}
+
+/* Record that the watcher saw a change while this attempt was current. Only
+ * the flag changes, never the state: a mark that arrives after the attempt
+ * finished stays on the finished record, unreopened, and begin carries it
+ * into the next attempt. */
+bool cbm_mcp_index_attempt_mark_watcher_change(const char *project, const char *attempt_id) {
+    index_attempt_lock_t lock;
+    if (!index_attempt_lock_acquire(&lock, project, true)) {
+        return false;
+    }
+    yyjson_doc *source = index_attempt_read(project, NULL);
+    yyjson_val *source_root = source ? yyjson_doc_get_root(source) : NULL;
+    yyjson_val *stored_id = source_root && yyjson_is_obj(source_root)
+                                ? yyjson_obj_get(source_root, "attempt_id")
+                                : NULL;
+    if (!stored_id || !yyjson_is_str(stored_id) ||
+        strcmp(yyjson_get_str(stored_id), attempt_id ? attempt_id : "") != 0) {
+        yyjson_doc_free(source);
+        index_attempt_lock_release(&lock);
+        return false;
+    }
+    yyjson_mut_doc *document = yyjson_doc_mut_copy(source, NULL);
+    yyjson_mut_val *root = document ? yyjson_mut_doc_get_root(document) : NULL;
+    bool valid = root && index_attempt_put_bool(document, root, "watcher_observed_change", true) &&
+                 index_attempt_write(project, document);
+    yyjson_mut_doc_free(document);
+    yyjson_doc_free(source);
+    index_attempt_lock_release(&lock);
+    return valid;
+}
+
+static cbm_index_resource_t index_attempt_resource_from_name(const char *name) {
+    for (int resource = CBM_INDEX_RESOURCE_FILES;
+         resource <= CBM_INDEX_RESOURCE_DISCOVERY_DURATION_MS; resource++) {
+        if (name && strcmp(name, cbm_index_resource_name((cbm_index_resource_t)resource)) == 0) {
+            return (cbm_index_resource_t)resource;
+        }
+    }
+    return CBM_INDEX_RESOURCE_NONE;
+}
+
+static void index_attempt_finish_response(const char *project, const char *repo_path,
+                                          const char *attempt_id, const char *response) {
+    yyjson_doc *outer = response ? yyjson_read(response, strlen(response), 0) : NULL;
+    yyjson_val *outer_root = outer ? yyjson_doc_get_root(outer) : NULL;
+    yyjson_val *is_error =
+        outer_root && yyjson_is_obj(outer_root) ? yyjson_obj_get(outer_root, "isError") : NULL;
+    yyjson_val *content =
+        outer_root && yyjson_is_obj(outer_root) ? yyjson_obj_get(outer_root, "content") : NULL;
+    yyjson_val *first = content && yyjson_is_arr(content) ? yyjson_arr_get_first(content) : NULL;
+    yyjson_val *text = first && yyjson_is_obj(first) ? yyjson_obj_get(first, "text") : NULL;
+    yyjson_doc *inner = text && yyjson_is_str(text)
+                            ? yyjson_read(yyjson_get_str(text), yyjson_get_len(text), 0)
+                            : NULL;
+    yyjson_val *inner_root = inner ? yyjson_doc_get_root(inner) : NULL;
+    yyjson_val *status =
+        inner_root && yyjson_is_obj(inner_root) ? yyjson_obj_get(inner_root, "status") : NULL;
+    bool successful = (!is_error || !yyjson_is_bool(is_error) || !yyjson_get_bool(is_error)) &&
+                      status && yyjson_is_str(status) &&
+                      (strcmp(yyjson_get_str(status), "indexed") == 0 ||
+                       strcmp(yyjson_get_str(status), "degraded") == 0);
+    const char *failure_code = successful ? NULL : "index_failed";
+    yyjson_val *code =
+        inner_root && yyjson_is_obj(inner_root) ? yyjson_obj_get(inner_root, "code") : NULL;
+    if (!successful && code && yyjson_is_str(code) && yyjson_get_len(code) > 0) {
+        failure_code = yyjson_get_str(code);
+    }
+    cbm_index_resource_violation_t violation = {0};
+    yyjson_val *resource =
+        inner_root && yyjson_is_obj(inner_root) ? yyjson_obj_get(inner_root, "resource") : NULL;
+    yyjson_val *observed =
+        inner_root && yyjson_is_obj(inner_root) ? yyjson_obj_get(inner_root, "observed") : NULL;
+    yyjson_val *limit =
+        inner_root && yyjson_is_obj(inner_root) ? yyjson_obj_get(inner_root, "limit") : NULL;
+    if (resource && yyjson_is_str(resource)) {
+        violation.resource = index_attempt_resource_from_name(yyjson_get_str(resource));
+        violation.probe_failed = failure_code && strcmp(failure_code, "resource_probe_failed") == 0;
+        if (observed && yyjson_is_uint(observed) && limit && yyjson_is_uint(limit)) {
+            violation.observed = yyjson_get_uint(observed);
+            violation.limit = yyjson_get_uint(limit);
+        }
+    }
+    (void)cbm_mcp_index_attempt_transition(
+        project, repo_path, attempt_id, successful ? "completed" : "failed", failure_code,
+        violation.resource != CBM_INDEX_RESOURCE_NONE ? &violation : NULL, successful);
+    yyjson_doc_free(inner);
+    yyjson_doc_free(outer);
+}
+
+cbm_index_attempt_read_status_t cbm_mcp_index_attempt_add_status(yyjson_mut_doc *document,
+                                                                 yyjson_mut_val *root,
+                                                                 const char *project) {
+    bool exists = false;
+    yyjson_doc *attempt = index_attempt_read(project, &exists);
+    if (!exists) {
+        return CBM_INDEX_ATTEMPT_NONE;
+    }
+    if (!attempt) {
+        yyjson_mut_obj_add_null(document, root, "last_index_attempt");
+        return CBM_INDEX_ATTEMPT_CORRUPT;
+    }
+    yyjson_val *attempt_root = yyjson_doc_get_root(attempt);
+    yyjson_mut_val *copy = yyjson_val_mut_copy(document, attempt_root);
+    yyjson_doc_free(attempt);
+    if (!copy || !yyjson_mut_obj_add_val(document, root, "last_index_attempt", copy)) {
+        return CBM_INDEX_ATTEMPT_CORRUPT;
+    }
+    return CBM_INDEX_ATTEMPT_AVAILABLE;
+}
+
+/* Describe why the recorded attempt left the caller on an older graph. The
+ * violation detail is optional: an attempt can fail before any resource is
+ * attributed, and the warning still has to say something useful. */
+static void index_attempt_failure_cause(yyjson_val *root, char *out, size_t out_size) {
+    out[0] = '\0';
+    yyjson_val *failure = yyjson_obj_get(root, "resource_failure");
+    yyjson_val *resource =
+        failure && yyjson_is_obj(failure) ? yyjson_obj_get(failure, "resource") : NULL;
+    const char *name = resource && yyjson_is_str(resource) ? yyjson_get_str(resource) : NULL;
+    if (!name) {
+        yyjson_val *code = yyjson_obj_get(root, "failure_code");
+        if (code && yyjson_is_str(code) && yyjson_get_len(code) > 0) {
+            snprintf(out, out_size, " (%s)", yyjson_get_str(code));
+        }
+        return;
+    }
+    const char *key = cbm_index_resource_config_key(index_attempt_resource_from_name(name));
+    yyjson_val *probe_failed = yyjson_obj_get(failure, "probe_failed");
+    yyjson_val *observed = yyjson_obj_get(failure, "observed");
+    yyjson_val *limit = yyjson_obj_get(failure, "limit");
+    yyjson_val *unit = yyjson_obj_get(failure, "unit");
+    if (probe_failed && yyjson_is_bool(probe_failed) && yyjson_get_bool(probe_failed)) {
+        snprintf(out, out_size,
+                 " because the %s measurement could not be taken and the %s limit is enforced "
+                 "fail-closed",
+                 name, key);
+        return;
+    }
+    if (observed && yyjson_is_uint(observed) && limit && yyjson_is_uint(limit)) {
+        snprintf(out, out_size, " because %s reached %llu %s against the %s limit of %llu", name,
+                 (unsigned long long)yyjson_get_uint(observed),
+                 unit && yyjson_is_str(unit) ? yyjson_get_str(unit) : "units", key,
+                 (unsigned long long)yyjson_get_uint(limit));
+        return;
+    }
+    snprintf(out, out_size, " on the %s limit", key);
+}
+
+/* Fires only on a recorded terminal failure, so it costs one small record read
+ * per answered query and never probes git or the filesystem. A queued or
+ * running rebuild stays silent here and is reported by index_status. Failure
+ * is not evidence that the published graph diverges from the tree. */
+static bool index_attempt_failure_notice(const char *project, char *out, size_t out_size) {
+    if (!project || !project[0] || !out || out_size == 0) {
+        return false;
+    }
+    yyjson_doc *attempt = index_attempt_read(project, NULL);
+    yyjson_val *root = attempt ? yyjson_doc_get_root(attempt) : NULL;
+    if (!root || !yyjson_is_obj(root)) {
+        yyjson_doc_free(attempt);
+        return false;
+    }
+    yyjson_val *state = yyjson_obj_get(root, "state");
+    const char *state_name = state && yyjson_is_str(state) ? yyjson_get_str(state) : "";
+    bool cancelled = strcmp(state_name, "cancelled") == 0;
+    if (strcmp(state_name, "failed") != 0 && !cancelled) {
+        yyjson_doc_free(attempt);
+        return false;
+    }
+    yyjson_val *origin = yyjson_obj_get(root, "origin");
+    yyjson_val *finished = yyjson_obj_get(root, "finished_at");
+    char cause[CBM_SZ_256];
+    index_attempt_failure_cause(root, cause, sizeof(cause));
+    snprintf(out, out_size,
+             "The last %s index attempt for project '%s' %s%s%s%s. The published graph may "
+             "be missing changes made since that attempt. Call index_status for the recorded "
+             "attempt, then index_repository to rebuild once the cause is addressed.",
+             origin && yyjson_is_str(origin) ? yyjson_get_str(origin) : "recorded", project,
+             cancelled ? "was cancelled" : "failed",
+             finished && yyjson_is_str(finished) ? " at " : "",
+             finished && yyjson_is_str(finished) ? yyjson_get_str(finished) : "", cause);
+    yyjson_doc_free(attempt);
+    return out[0] != '\0';
+}
+
+/* Remove the project's record and its lock file. Creates nothing: with no
+ * record there is no lock to take, and an absent lock file stays absent. The
+ * lock file can go because the caller (delete_project) holds the project's
+ * mutation lease, which excludes every writer of this record; it is removed
+ * after the lock is released, as Windows cannot delete an open file. */
+bool cbm_mcp_index_attempt_remove(const char *project) {
+    char directory[CBM_SZ_4K];
+    char record[CBM_SZ_4K];
+    char lock_path[CBM_SZ_4K];
+    if (!index_attempt_paths(project, false, directory, sizeof(directory), record,
+                             sizeof(record)) ||
+        !index_attempt_lock_path(record, lock_path, sizeof(lock_path))) {
+        return false;
+    }
+    cbm_path_info_t info;
+    bool removed = true;
+    if (cbm_path_info_utf8(record, &info) != CBM_PATH_INFO_ABSENT) {
+        index_attempt_lock_t lock;
+        if (!index_attempt_lock_acquire(&lock, project, false)) {
+            return false;
+        }
+        removed =
+            cbm_path_info_utf8(record, &info) == CBM_PATH_INFO_ABSENT || cbm_unlink(record) == 0;
+        index_attempt_lock_release(&lock);
+    }
+    bool lock_removed =
+        cbm_path_info_utf8(lock_path, &info) == CBM_PATH_INFO_ABSENT || cbm_unlink(lock_path) == 0;
+    return removed && lock_removed;
+}
+
+void cbm_mcp_index_attempt_recover_abandoned(void) {
+    char directory[CBM_SZ_4K];
+    char unused[CBM_SZ_4K];
+    if (!index_attempt_paths("recovery-probe", false, directory, sizeof(directory), unused,
+                             sizeof(unused))) {
+        return;
+    }
+    cbm_dir_t *status_directory = cbm_opendir(directory);
+    if (!status_directory) {
+        return;
+    }
+    cbm_dirent_t *entry;
+    while ((entry = cbm_readdir(status_directory)) != NULL) {
+        size_t length = strlen(entry->name);
+        if (length <= 5U || strcmp(entry->name + length - 5U, ".json") != 0) {
+            continue;
+        }
+        char project[CBM_SZ_1K];
+        if (length - 5U >= sizeof(project)) {
+            continue;
+        }
+        memcpy(project, entry->name, length - 5U);
+        project[length - 5U] = '\0';
+        if (!cbm_validate_project_name(project)) {
+            continue;
+        }
+        bool exists = false;
+        yyjson_doc *document = index_attempt_read(project, &exists);
+        yyjson_val *root = document ? yyjson_doc_get_root(document) : NULL;
+        yyjson_val *state = root ? yyjson_obj_get(root, "state") : NULL;
+        yyjson_val *attempt_id = root ? yyjson_obj_get(root, "attempt_id") : NULL;
+        yyjson_val *repo_path = root ? yyjson_obj_get(root, "repo_path") : NULL;
+        yyjson_val *owner_pid = root ? yyjson_obj_get(root, "owner_pid") : NULL;
+        yyjson_val *owner_start_token = root ? yyjson_obj_get(root, "owner_start_token") : NULL;
+        bool abandoned = state && yyjson_is_str(state) &&
+                         (strcmp(yyjson_get_str(state), "queued") == 0 ||
+                          strcmp(yyjson_get_str(state), "running") == 0);
+        if (abandoned && owner_pid && yyjson_is_uint(owner_pid)) {
+            uint64_t process_id = yyjson_get_uint(owner_pid);
+            bool same_process = false;
+            if (owner_start_token && yyjson_is_uint(owner_start_token)) {
+                index_attempt_process_start_t current;
+                index_attempt_process_start(process_id, &current);
+                same_process =
+                    current.available && current.token == yyjson_get_uint(owner_start_token);
+#ifdef _WIN32
+                if (!current.available && GetLastError() == ERROR_ACCESS_DENIED) {
+                    same_process = true;
+                }
+#else
+                if (!current.available && process_id > 0 && process_id <= (uint64_t)INT_MAX &&
+                    kill((pid_t)process_id, 0) != 0 && errno == EPERM) {
+                    same_process = true;
+                }
+#endif
+            } else {
+#ifdef _WIN32
+                HANDLE process = process_id > 0 && process_id <= UINT32_MAX
+                                     ? OpenProcess(SYNCHRONIZE, FALSE, (DWORD)process_id)
+                                     : NULL;
+                if (process) {
+                    same_process = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+                    CloseHandle(process);
+                } else if (GetLastError() == ERROR_ACCESS_DENIED) {
+                    same_process = true;
+                }
+#else
+                same_process = process_id > 0 && process_id <= (uint64_t)INT_MAX &&
+                               (kill((pid_t)process_id, 0) == 0 || errno == EPERM);
+#endif
+            }
+            if (same_process) {
+                abandoned = false;
+            }
+        }
+        if (abandoned && attempt_id && yyjson_is_str(attempt_id) && repo_path &&
+            yyjson_is_str(repo_path)) {
+            char id[33];
+            (void)snprintf(id, sizeof(id), "%s", yyjson_get_str(attempt_id));
+            char path[CBM_SZ_4K];
+            (void)snprintf(path, sizeof(path), "%s", yyjson_get_str(repo_path));
+            yyjson_doc_free(document);
+            document = NULL;
+            (void)cbm_mcp_index_attempt_transition(project, path, id, "failed", "worker_lost", NULL,
+                                                   false);
+        }
+        yyjson_doc_free(document);
+    }
+    cbm_closedir(status_directory);
+}
+
 static char *handle_index_status(cbm_mcp_server_t *srv, const char *args) {
     char *project = get_project_arg(args);
     cbm_store_t *store = resolve_store(srv, project);
-    REQUIRE_STORE(store, project);
+    if (!store) {
+        yyjson_mut_doc *attempt_document = yyjson_mut_doc_new(NULL);
+        yyjson_mut_val *attempt_root = attempt_document ? yyjson_mut_obj(attempt_document) : NULL;
+        cbm_index_attempt_read_status_t attempt_status =
+            attempt_root && project
+                ? cbm_mcp_index_attempt_add_status(attempt_document, attempt_root, project)
+                : CBM_INDEX_ATTEMPT_NONE;
+        if (attempt_status != CBM_INDEX_ATTEMPT_NONE) {
+            yyjson_mut_doc_set_root(attempt_document, attempt_root);
+            yyjson_mut_obj_add_strcpy(attempt_document, attempt_root, "project", project);
+            yyjson_mut_obj_add_int(attempt_document, attempt_root, "nodes", 0);
+            yyjson_mut_obj_add_int(attempt_document, attempt_root, "edges", 0);
+            yyjson_mut_obj_add_str(attempt_document, attempt_root, "status", "unavailable");
+            char *json = yy_doc_to_str(attempt_document);
+            yyjson_mut_doc_free(attempt_document);
+            safe_free(project);
+            char *result = cbm_mcp_text_result(json, false);
+            safe_free(json);
+            return result;
+        }
+        yyjson_mut_doc_free(attempt_document);
+        REQUIRE_STORE(store, project);
+    }
     /* The git context block (worktree/shadow path variants) and the freshness
      * verdict only matter when debugging index-location issues — gate them so
      * the common status call stays lean. */
@@ -8161,6 +9671,7 @@ static char *handle_index_status(cbm_mcp_server_t *srv, const char *args) {
                 add_index_freshness_json(doc, root, store, project, proj_info.root_path,
                                          proj_info.indexed_at);
             }
+            (void)cbm_mcp_index_attempt_add_status(doc, root, project);
         }
         add_coverage_report(doc, root, store, project, have_proj_info ? proj_info.indexed_at : NULL,
                             coverage_samples);
@@ -8265,6 +9776,11 @@ static char *handle_delete_project(cbm_mcp_server_t *srv, const char *args) {
                 (void)cbm_unlink(adr_path);
                 (void)cbm_remove_db_sidecars(adr_path);
             }
+            if (!cbm_mcp_index_attempt_remove(name)) {
+                status = "delete_failed";
+                error_detail = "project deleted but attempt status cleanup failed";
+                is_error = true;
+            }
         } else {
             status = "delete_failed";
             error_detail = strerror(errno);
@@ -8277,7 +9793,18 @@ static char *handle_delete_project(cbm_mcp_server_t *srv, const char *args) {
             (void)cbm_unlink(adr_path);
             (void)cbm_remove_db_sidecars(adr_path);
         }
-        is_error = true;
+        bool attempt_exists = false;
+        yyjson_doc *attempt = index_attempt_read(name, &attempt_exists);
+        yyjson_doc_free(attempt);
+        if (attempt_exists && cbm_mcp_index_attempt_remove(name)) {
+            status = "deleted";
+        } else {
+            is_error = true;
+            if (attempt_exists) {
+                status = "delete_failed";
+                error_detail = "attempt status cleanup failed";
+            }
+        }
     }
 
     cbm_pipeline_unlock();
@@ -9550,23 +11077,11 @@ static yyjson_doc *resolve_trace_edge_types(const char *args, const char *mode,
     return NULL;
 }
 
-/* Check if a file path looks like a test file. The substring checks below
- * only catch a tests/ directory nested under another path component
- * (".../tests/foo"); a project-root-relative path like "tests/repro/foo.c"
- * has no leading slash before "tests" and fell through undetected, leaking
- * whole test subtrees into query_graph/trace_path results with the default
- * include_tests=false (#1294). */
-static bool is_test_file(const char *path) {
-    if (!path) {
-        return false;
-    }
-    return strstr(path, "/test") != NULL || strstr(path, "test_") != NULL ||
-           strstr(path, "_test.") != NULL || strstr(path, "/tests/") != NULL ||
-           strstr(path, "/spec/") != NULL || strstr(path, ".test.") != NULL ||
-           strncmp(path, "tests/", SLEN("tests/")) == 0 ||
-           strncmp(path, "test/", SLEN("test/")) == 0 ||
-           strncmp(path, "spec/", SLEN("spec/")) == 0 ||
-           strncmp(path, "__tests__/", SLEN("__tests__/")) == 0;
+/* Same rule as TESTS edges and importance, plus the node's is_test property.
+ * semantic_query orders its answer by the same rule: code first, then tests. */
+static bool trace_node_is_test(const cbm_node_t *node) {
+    return cbm_is_test_path(node->file_path) ||
+           (node->properties_json && cbm_mcp_get_bool_arg(node->properties_json, "is_test"));
 }
 
 /* Filtering belongs before page-window calculation: hidden test rows must not
@@ -9575,7 +11090,7 @@ static bool is_test_file(const char *path) {
 static void trace_filter_test_rows(cbm_traverse_result_t *tr) {
     int write_index = 0;
     for (int read_index = 0; read_index < tr->visited_count; read_index++) {
-        if (is_test_file(tr->visited[read_index].node.file_path)) {
+        if (trace_node_is_test(&tr->visited[read_index].node)) {
             cbm_node_free_fields(&tr->visited[read_index].node);
             continue;
         }
@@ -10457,7 +11972,7 @@ static void bfs_to_toon_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
                               bool include_evidence, const trace_edge_context_t *edge_ctx) {
     int visible = 0;
     for (int i = 0; i < tr->visited_count; i++) {
-        if (!include_tests && is_test_file(tr->visited[i].node.file_path)) {
+        if (!include_tests && trace_node_is_test(&tr->visited[i].node)) {
             continue;
         }
         visible++;
@@ -10480,8 +11995,7 @@ static void bfs_to_toon_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
     }
     cbm_tree_table_header(sb, key, visible, cols, ncols);
     for (int i = 0; i < tr->visited_count; i++) {
-        const char *fp = tr->visited[i].node.file_path;
-        bool test = is_test_file(fp);
+        bool test = trace_node_is_test(&tr->visited[i].node);
         if (!include_tests && test) {
             continue;
         }
@@ -10819,7 +12333,7 @@ static void trace_possibles_visit(cbm_store_t *store, int contract, int64_t id, 
         return;
     }
     cbm_da_push(frontier, id);
-    if (include_tests || !is_test_file(impl.file_path)) {
+    if (include_tests || !trace_node_is_test(&impl)) {
         trace_possible_t item = {.contract = contract, .impl = impl};
         int before = out->items.count;
         cbm_da_push(&out->items, item);
@@ -11014,6 +12528,399 @@ static void trace_possibles_tree(cbm_sb_t *sb, const cbm_traverse_result_t *tr,
         cbm_tree_cell_str(sb, trace_node_qn(&tr->visited[item->contract].node), true);
         cbm_tree_cell_str(sb, trace_node_qn(&item->impl), false);
         cbm_tree_row_end(sb);
+    }
+}
+
+/* include_overrides, the other way round: a call of a contract may run the
+ * function the trace starts at, and no CALLS edge says so. The walk follows
+ * outbound OVERRIDE edges from the roots, transitively as above, and lists the
+ * callers of each contract whose call dispatches. Nothing is written, and no row
+ * of the trace changes. */
+typedef struct {
+    cbm_node_t contract; /* owned strings, as the caller's */
+    cbm_node_t caller;
+} trace_possible_caller_t;
+
+typedef struct {
+    CBM_DYN_ARRAY(trace_possible_caller_t) items;
+    bool truncated; /* TRACE_OVERRIDE_WALK_CAP stopped the walk */
+    bool failed;    /* a store lookup failed; the list may be incomplete */
+} trace_possible_callers_t;
+
+/* Contract QN, then caller QN. */
+static int trace_possible_caller_cmp(const void *pa, const void *pb) {
+    const trace_possible_caller_t *a = pa;
+    const trace_possible_caller_t *b = pb;
+    int c = strcmp(trace_node_qn(&a->contract), trace_node_qn(&b->contract));
+    if (c == 0) {
+        c = strcmp(trace_node_qn(&a->caller), trace_node_qn(&b->caller));
+    }
+    return c ? c : (a->caller.id > b->caller.id) - (a->caller.id < b->caller.id);
+}
+
+static void trace_possible_callers_free(trace_possible_callers_t *p) {
+    for (int i = 0; i < p->items.count; i++) {
+        free_node_contents(&p->items.items[i].contract);
+        free_node_contents(&p->items.items[i].caller);
+    }
+    cbm_da_free(&p->items);
+}
+
+/* Lists one caller of a contract, unless it is hidden as a test. */
+static void trace_possible_caller_add(cbm_store_t *store, int64_t contract, int64_t caller,
+                                      bool include_tests, trace_possible_callers_t *out) {
+    trace_possible_caller_t item = {0};
+    if (cbm_store_find_node_by_id(store, contract, &item.contract) != CBM_STORE_OK ||
+        cbm_store_find_node_by_id(store, caller, &item.caller) != CBM_STORE_OK) {
+        out->failed = true;
+    } else if (include_tests || !trace_node_is_test(&item.caller)) {
+        int before = out->items.count;
+        cbm_da_push(&out->items, item);
+        if (out->items.count > before) {
+            return;
+        }
+        out->failed = true;
+    }
+    free_node_contents(&item.contract);
+    free_node_contents(&item.caller);
+}
+
+/* The callers of one contract whose call may run an override of it. */
+static void trace_contract_callers(cbm_store_t *store, int64_t contract, bool include_tests,
+                                   int *walk_budget, trace_possible_callers_t *out) {
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    if (cbm_store_find_edges_by_target_type(store, contract, "CALLS", &edges, &edge_count) !=
+        CBM_STORE_OK) {
+        out->failed = true;
+    }
+    for (int i = 0; i < edge_count; i++) {
+        if (!trace_call_dispatches(edges[i].properties_json)) {
+            continue;
+        }
+        if (*walk_budget <= 0) {
+            out->truncated = true;
+            break;
+        }
+        (*walk_budget)--;
+        trace_possible_caller_add(store, contract, edges[i].source_id, include_tests, out);
+    }
+    cbm_store_free_edges(edges, edge_count);
+}
+
+static bool trace_id_is_callable(cbm_store_t *store, int64_t id, bool *failed) {
+    cbm_node_t node = {0};
+    bool found = cbm_store_find_node_by_id(store, id, &node) == CBM_STORE_OK;
+    bool callable = found && trace_label_is_callable(node.label);
+    *failed = *failed || !found;
+    free_node_contents(&node);
+    return callable;
+}
+
+static void trace_ids_free(trace_id_array_t *ids) {
+    cbm_da_free(ids);
+}
+
+static void trace_possible_callers_find(cbm_store_t *store, const cbm_node_t *roots, int root_count,
+                                        bool include_tests, trace_possible_callers_t *out) {
+    int walk_budget = TRACE_OVERRIDE_WALK_CAP;
+    trace_id_array_t seen = {0};
+    trace_id_array_t frontier = {0};
+    for (int i = 0; i < root_count; i++) {
+        cbm_da_push(&seen, roots[i].id);
+        if (trace_label_is_callable(roots[i].label)) {
+            cbm_da_push(&frontier, roots[i].id);
+        }
+    }
+    for (int head = 0; head < frontier.count && !out->truncated; head++) {
+        cbm_edge_t *edges = NULL;
+        int edge_count = 0;
+        if (cbm_store_find_edges_by_source_type(store, frontier.items[head], "OVERRIDE", &edges,
+                                                &edge_count) != CBM_STORE_OK) {
+            out->failed = true;
+        }
+        for (int e = 0; e < edge_count && !out->truncated; e++) {
+            int64_t contract = edges[e].target_id;
+            if (trace_id_seen(&seen, contract)) {
+                continue;
+            }
+            if (walk_budget <= 0) {
+                out->truncated = true;
+                break;
+            }
+            walk_budget--;
+            cbm_da_push(&seen, contract);
+            if (trace_id_is_callable(store, contract, &out->failed)) {
+                cbm_da_push(&frontier, contract);
+                trace_contract_callers(store, contract, include_tests, &walk_budget, out);
+            }
+        }
+        cbm_store_free_edges(edges, edge_count);
+    }
+    trace_ids_free(&seen);
+    trace_ids_free(&frontier);
+    if (out->items.count > 1) {
+        qsort(out->items.items, (size_t)out->items.count, sizeof(out->items.items[0]),
+              trace_possible_caller_cmp);
+    }
+}
+
+/* JSON: [{contract, callers: [qn, ...]}], one entry per contract. */
+static yyjson_mut_val *trace_possible_callers_json(yyjson_mut_doc *doc,
+                                                   const trace_possible_callers_t *p) {
+    yyjson_mut_val *arr = yyjson_mut_arr(doc);
+    yyjson_mut_val *callers = NULL;
+    for (int i = 0; i < p->items.count; i++) {
+        const trace_possible_caller_t *item = &p->items.items[i];
+        if (i == 0 || item->contract.id != p->items.items[i - 1].contract.id) {
+            yyjson_mut_val *entry = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, entry, "contract", trace_node_qn(&item->contract));
+            callers = yyjson_mut_arr(doc);
+            yyjson_mut_obj_add_val(doc, entry, "callers", callers);
+            yyjson_mut_arr_add_val(arr, entry);
+        }
+        yyjson_mut_arr_add_str(doc, callers, trace_node_qn(&item->caller));
+    }
+    return arr;
+}
+
+static void trace_possible_callers_tree(cbm_sb_t *sb, const trace_possible_callers_t *p) {
+    static const char *const cols[] = {"contract", "caller"};
+    cbm_tree_table_header(sb, "possible_callers", p->items.count, cols,
+                          (int)(sizeof(cols) / sizeof(cols[0])));
+    for (int i = 0; i < p->items.count; i++) {
+        cbm_tree_row_begin(sb);
+        cbm_tree_cell_str(sb, trace_node_qn(&p->items.items[i].contract), true);
+        cbm_tree_cell_str(sb, trace_node_qn(&p->items.items[i].caller), false);
+        cbm_tree_row_end(sb);
+    }
+}
+
+/* A caller or a callee in another indexed project. A CROSS_* edge cannot point
+ * into another store, so on either side it runs from the function here to its own
+ * Route or Channel and names the far end in its properties: no traversal reaches
+ * it. */
+typedef struct {
+    char *project;
+    char *function;
+    char *file;
+    char *type;
+    char *route; /* name of the Route or Channel between the two */
+    char *local; /* qualified name of the function on this side */
+} trace_remote_t;
+
+/* What the two lists differ in. The far end of an edge is a caller where the
+ * node serves what the edge points at; on a call it is the callee. */
+typedef struct {
+    const char *sql;
+    const char *list;
+    const char *total;
+    const char *truncated;
+    const char *incomplete;
+    const char *hint_key;
+    const char *hint; /* for a calls trace; NULL: that trace has no such list */
+    const char *local;
+    bool route; /* the rows name the route */
+} trace_remote_side_t;
+
+/* An edge with several far ends lists them in `targets`. */
+#define TRACE_REMOTE_SQL(served, order)                                                  \
+    "SELECT json_extract(f.value, '$.target_project') AS far_project, "                  \
+    "coalesce(json_extract(f.value, '$.target_function'), '') AS far_function, "         \
+    "coalesce(json_extract(f.value, '$.target_file'), '') AS far_file, e.type, r.name, " \
+    "n.qualified_name FROM edges e JOIN nodes n ON n.id = e.source_id "                  \
+    "JOIN nodes r ON r.id = e.target_id, "                                               \
+    "json_each(coalesce(json_extract(e.properties, '$.targets'), "                       \
+    "json_array(json(e.properties)))) f "                                                \
+    "WHERE e.source_id = ?1 AND e.type LIKE 'CROSS\\_%' ESCAPE '\\' "                    \
+    "AND far_project IS NOT NULL AND " served " (SELECT 1 FROM edges h WHERE "           \
+    "h.source_id = e.source_id AND h.target_id = e.target_id "                           \
+    "AND h.type IN ('HANDLES', 'LISTENS_ON')) ORDER BY " order
+
+static const trace_remote_side_t trace_remote_callers = {
+    .sql = TRACE_REMOTE_SQL("EXISTS", "far_project, far_file, far_function, e.type"),
+    .list = "remote_callers",
+    .total = "remote_callers_total",
+    .truncated = "remote_callers_truncated",
+    .incomplete = "remote_callers_incomplete",
+    .hint_key = "remote_callers_hint",
+    .hint = "other indexed projects call this too: re-call with mode=cross_service to list them",
+    .local = "callee",
+};
+
+/* The far ends of one call stay in the edge's order: the code that serves it
+ * before a .proto file that declares it. */
+static const trace_remote_side_t trace_remote_callees = {
+    .sql = TRACE_REMOTE_SQL("NOT EXISTS", "e.type, r.name, r.id, f.key"),
+    .list = "remote_callees",
+    .total = "remote_callees_total",
+    .truncated = "remote_callees_truncated",
+    .incomplete = "remote_callees_incomplete",
+    .local = "caller",
+    .route = true,
+};
+
+typedef struct {
+    CBM_DYN_ARRAY(trace_remote_t) items;
+    const trace_remote_side_t *side; /* NULL: the answer has no such list */
+    int shown;                       /* rows to print */
+    bool compact;                    /* the budget took the list: only its total and the flags */
+    bool failed;                     /* a query failed; the list may be incomplete */
+} trace_remotes_t;
+
+static void trace_remotes_free(trace_remotes_t *r) {
+    for (int i = 0; i < r->items.count; i++) {
+        trace_remote_t *one = &r->items.items[i];
+        cbm_free(CBM_MEM_CLASS_OTHER, one->project);
+        cbm_free(CBM_MEM_CLASS_OTHER, one->function);
+        cbm_free(CBM_MEM_CLASS_OTHER, one->file);
+        cbm_free(CBM_MEM_CLASS_OTHER, one->type);
+        cbm_free(CBM_MEM_CLASS_OTHER, one->route);
+        cbm_free(CBM_MEM_CLASS_OTHER, one->local);
+    }
+    cbm_da_free(&r->items);
+}
+
+static char *trace_remote_text(sqlite3_stmt *s, int column) {
+    const char *text = (const char *)sqlite3_column_text(s, column);
+    return text ? cbm_mem_strdup(CBM_MEM_CLASS_OTHER, text) : NULL;
+}
+
+/* Add the far ends the CROSS_* edges of node `id` name. */
+static void trace_remotes_of(sqlite3_stmt *s, int64_t id, bool include_tests, trace_remotes_t *r) {
+    sqlite3_reset(s);
+    sqlite3_bind_int64(s, 1, id);
+    int rc;
+    while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
+        const char *file = (const char *)sqlite3_column_text(s, 2);
+        if (!include_tests && cbm_is_test_path(file)) {
+            continue;
+        }
+        trace_remote_t one = {
+            .project = trace_remote_text(s, 0),
+            .function = trace_remote_text(s, 1),
+            .file = trace_remote_text(s, 2),
+            .type = trace_remote_text(s, 3),
+            .route = trace_remote_text(s, 4),
+            .local = trace_remote_text(s, 5),
+        };
+        cbm_da_push(&r->items, one);
+    }
+    r->failed = r->failed || rc != SQLITE_DONE;
+}
+
+/* The callers or callees in other projects of the traced functions and of what
+ * the trace found here, nearest first. */
+static void trace_remotes_find(cbm_store_t *store, const cbm_node_t *roots, int root_count,
+                               const cbm_traverse_result_t *found, bool include_tests, int limit,
+                               const trace_remote_side_t *side, trace_remotes_t *r) {
+    struct sqlite3 *db = cbm_store_get_db(store);
+    sqlite3_stmt *s = NULL;
+    r->side = side;
+    if (!db || sqlite3_prepare_v2(db, side->sql, -1, &s, NULL) != SQLITE_OK) {
+        r->failed = true;
+        return;
+    }
+    for (int i = 0; i < root_count; i++) {
+        trace_remotes_of(s, roots[i].id, include_tests, r);
+    }
+    for (int i = 0; i < found->visited_count; i++) {
+        int64_t id = found->visited[i].node.id;
+        bool root = false; /* one same-named root can reach another */
+        for (int k = 0; k < root_count && !root; k++) {
+            root = roots[k].id == id;
+        }
+        if (!root) {
+            trace_remotes_of(s, id, include_tests, r);
+        }
+    }
+    sqlite3_finalize(s);
+    r->shown = r->items.count < limit ? r->items.count : limit;
+}
+
+/* The first `shown` rows of the list, or with `list` false only their number and
+ * how to get them. */
+static void trace_remotes_tree(cbm_sb_t *sb, const trace_remotes_t *r, bool list) {
+    const trace_remote_side_t *side = r->side;
+    if (!side) {
+        return;
+    }
+    if (list && r->compact) {
+        cbm_tree_scalar_int(sb, side->total, r->items.count);
+        if (r->items.count > 0) {
+            cbm_tree_scalar_bool(sb, side->truncated, true);
+        }
+    } else if (list) {
+        const char *cols[6] = {"project", "function", "file", "type"};
+        int col_count = 4;
+        if (side->route) {
+            cols[col_count++] = "route";
+        }
+        cols[col_count++] = side->local;
+        cbm_tree_scalar_int(sb, side->total, r->items.count);
+        cbm_tree_table_header(sb, side->list, r->shown, cols, col_count);
+        for (int i = 0; i < r->shown; i++) {
+            const trace_remote_t *one = &r->items.items[i];
+            cbm_tree_row_begin(sb);
+            cbm_tree_cell_str(sb, one->project, true);
+            cbm_tree_cell_str(sb, one->function, false);
+            cbm_tree_cell_str(sb, one->file, false);
+            cbm_tree_cell_str(sb, one->type, false);
+            if (side->route) {
+                cbm_tree_cell_str(sb, one->route, false);
+            }
+            cbm_tree_cell_str(sb, one->local, false);
+            cbm_tree_row_end(sb);
+        }
+        if (r->shown < r->items.count) {
+            cbm_tree_scalar_bool(sb, side->truncated, true);
+        }
+    } else if (r->items.count > 0 && side->hint) {
+        cbm_tree_scalar_int(sb, side->total, r->items.count);
+        cbm_tree_scalar_str(sb, side->hint_key, side->hint);
+    }
+    if (r->failed) {
+        cbm_tree_scalar_bool(sb, side->incomplete, true);
+    }
+}
+
+static void trace_remotes_json(yyjson_mut_doc *doc, yyjson_mut_val *root, const trace_remotes_t *r,
+                               bool list) {
+    const trace_remote_side_t *side = r->side;
+    if (!side) {
+        return;
+    }
+    if (list && r->compact) {
+        yyjson_mut_obj_add_int(doc, root, side->total, r->items.count);
+        if (r->items.count > 0) {
+            yyjson_mut_obj_add_bool(doc, root, side->truncated, true);
+        }
+    } else if (list) {
+        yyjson_mut_obj_add_int(doc, root, side->total, r->items.count);
+        yyjson_mut_val *arr = yyjson_mut_arr(doc);
+        for (int i = 0; i < r->shown; i++) {
+            const trace_remote_t *one = &r->items.items[i];
+            yyjson_mut_val *row = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, row, "project", one->project);
+            yyjson_mut_obj_add_str(doc, row, "function", one->function);
+            yyjson_mut_obj_add_str(doc, row, "file", one->file);
+            yyjson_mut_obj_add_str(doc, row, "type", one->type);
+            if (side->route) {
+                yyjson_mut_obj_add_str(doc, row, "route", one->route);
+            }
+            yyjson_mut_obj_add_str(doc, row, side->local, one->local);
+            yyjson_mut_arr_add_val(arr, row);
+        }
+        yyjson_mut_obj_add_val(doc, root, side->list, arr);
+        if (r->shown < r->items.count) {
+            yyjson_mut_obj_add_bool(doc, root, side->truncated, true);
+        }
+    } else if (r->items.count > 0 && side->hint) {
+        yyjson_mut_obj_add_int(doc, root, side->total, r->items.count);
+        yyjson_mut_obj_add_str(doc, root, side->hint_key, side->hint);
+    }
+    if (r->failed) {
+        yyjson_mut_obj_add_bool(doc, root, side->incomplete, true);
     }
 }
 
@@ -11219,7 +13126,7 @@ static yyjson_mut_val *bfs_to_tree_json(yyjson_mut_doc *doc, cbm_traverse_result
     char *cur_group = NULL;
     bool have_group = false;
     for (int i = 0; i < tr->visited_count; i++) {
-        if (!include_tests && is_test_file(tr->visited[i].node.file_path)) {
+        if (!include_tests && trace_node_is_test(&tr->visited[i].node)) {
             continue;
         }
         const char *qn =
@@ -11246,7 +13153,7 @@ static yyjson_mut_val *bfs_to_tree_json(yyjson_mut_doc *doc, cbm_traverse_result
             yyjson_mut_arr_add_str(doc, row, cbm_risk_label(cbm_hop_to_risk(tr->visited[i].hop)));
         }
         if (include_tests) {
-            yyjson_mut_arr_add_bool(doc, row, is_test_file(tr->visited[i].node.file_path));
+            yyjson_mut_arr_add_bool(doc, row, trace_node_is_test(&tr->visited[i].node));
         }
         const cbm_edge_info_t *predecessor = (data_flow || include_evidence)
                                                  ? trace_predecessor_edge(edge_ctx, &tr->visited[i])
@@ -11324,7 +13231,7 @@ static void bfs_to_tree_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
                               const trace_edge_context_t *edge_ctx) {
     int visible = 0;
     for (int i = 0; i < tr->visited_count; i++) {
-        if (!include_tests && is_test_file(tr->visited[i].node.file_path)) {
+        if (!include_tests && trace_node_is_test(&tr->visited[i].node)) {
             continue;
         }
         visible++;
@@ -11340,7 +13247,7 @@ static void bfs_to_tree_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
     bool ordered_owned = ordered != NULL;
     int ordered_count = 0;
     for (int i = 0; i < tr->visited_count; i++) {
-        if (!include_tests && is_test_file(tr->visited[i].node.file_path)) {
+        if (!include_tests && trace_node_is_test(&tr->visited[i].node)) {
             continue;
         }
         if (ordered) {
@@ -11374,7 +13281,7 @@ static void bfs_to_tree_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
         cbm_tree_cell_str(sb, plen ? qn + plen + 1 : qn, true);
         cbm_tree_cell_int(sb, ordered[i].hop, false);
         if (include_tests) {
-            cbm_tree_cell_bool(sb, is_test_file(ordered[i].node.file_path), false);
+            cbm_tree_cell_bool(sb, trace_node_is_test(&ordered[i].node), false);
         }
         const char *ev_class = NULL;
         double ev_conf = -1.0;
@@ -11511,8 +13418,7 @@ static bool trace_coverage_add_visited(CBMHashTable *table, const cbm_traverse_r
     }
     for (int i = 0; i < tr->visited_count; i++) {
         const cbm_node_t *node = &tr->visited[i].node;
-        if ((include_tests || !is_test_file(node->file_path)) &&
-            !trace_coverage_add_node(table, node)) {
+        if ((include_tests || !trace_node_is_test(node)) && !trace_coverage_add_node(table, node)) {
             return false;
         }
     }
@@ -11745,6 +13651,122 @@ static void trace_recursion_json(yyjson_mut_doc *doc, yyjson_mut_val *root,
     if (includes_calls) {
         yyjson_mut_obj_add_str(doc, root, "self_call_policy", "omitted");
     }
+}
+
+/* Same-name diagnostics have their own page. They never become CALLS edges
+ * or advance the cursor for the confirmed traversal. */
+typedef struct {
+    cbm_unresolved_call_t *rows;
+    int count, shown, offset, total;
+    bool requested, unavailable, incomplete;
+} trace_unresolved_t;
+
+static trace_unresolved_t trace_unresolved_load(cbm_store_t *store, const char *project,
+                                                const trace_coverage_scope_t *scope,
+                                                bool includes_calls, const char *args, int limit) {
+    trace_unresolved_t page = {0};
+    if (!scope->do_inbound || !includes_calls ||
+        !cbm_mcp_get_bool_arg(args, "include_unresolved")) {
+        return page;
+    }
+    page.requested = true;
+    page.offset = cbm_mcp_get_int_arg(args, "unresolved_offset", 0);
+    if (page.offset < 0) {
+        page.offset = 0;
+    }
+    page.unavailable = cbm_store_unresolved_calls_by_leaf(
+                           store, project, scope->roots[0].name, scope->include_tests, page.offset,
+                           limit, &page.rows, &page.count, &page.total) != CBM_STORE_OK;
+    bool truncated = false;
+    page.incomplete = !trace_coverage_meta_available(store, project) ||
+                      cbm_store_coverage_has_unresolved_candidate(store, project, "", &truncated) !=
+                          CBM_STORE_OK ||
+                      truncated;
+    page.shown = page.count;
+    return page;
+}
+
+static bool trace_unresolved_more(const trace_unresolved_t *page, int shown) {
+    return page->offset < page->total && shown < page->total - page->offset;
+}
+
+static void trace_unresolved_tree(cbm_sb_t *sb, const trace_unresolved_t *page, int shown) {
+    if (!page->requested) {
+        return;
+    }
+    if (page->unavailable) {
+        cbm_tree_scalar_bool(sb, "unresolved_callers_unavailable", true);
+        return;
+    }
+    cbm_tree_scalar_int(sb, "unresolved_callers_total", page->total);
+    if (page->incomplete) {
+        cbm_tree_scalar_bool(sb, "unresolved_callers_incomplete", true);
+    }
+    if (shown > 0) {
+        const char *cols[] = {"caller", "file", "line", "start_byte", "end_byte", "reason"};
+        cbm_tree_table_header(sb, "unresolved_callers", shown, cols,
+                              (int)(sizeof(cols) / sizeof(cols[0])));
+        for (int i = 0; i < shown; i++) {
+            const cbm_unresolved_call_t *r = &page->rows[i];
+            cbm_tree_row_begin(sb);
+            cbm_tree_cell_str(sb, r->caller_qn, true);
+            cbm_tree_cell_str(sb, r->rel_path, false);
+            cbm_tree_cell_int(sb, r->line, false);
+            cbm_tree_cell_int(sb, r->start_byte, false);
+            cbm_tree_cell_int(sb, r->end_byte, false);
+            cbm_tree_cell_str(sb, r->reason, false);
+        }
+    }
+    if (trace_unresolved_more(page, shown)) {
+        cbm_tree_scalar_int(sb, "unresolved_callers_next_offset", page->offset + shown);
+        if (shown == 0) {
+            cbm_tree_scalar_bool(sb, "unresolved_callers_requires_higher_budget", true);
+        }
+    }
+}
+
+static void trace_unresolved_json(yyjson_mut_doc *doc, yyjson_mut_val *root,
+                                  const trace_unresolved_t *page, int shown) {
+    if (!page->requested) {
+        return;
+    }
+    if (page->unavailable) {
+        yyjson_mut_obj_add_bool(doc, root, "unresolved_callers_unavailable", true);
+        return;
+    }
+    yyjson_mut_obj_add_int(doc, root, "unresolved_callers_total", page->total);
+    if (page->incomplete) {
+        yyjson_mut_obj_add_bool(doc, root, "unresolved_callers_incomplete", true);
+    }
+    yyjson_mut_val *rows = yyjson_mut_arr(doc);
+    for (int i = 0; i < shown; i++) {
+        const cbm_unresolved_call_t *r = &page->rows[i];
+        yyjson_mut_val *row = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, row, "caller", r->caller_qn);
+        yyjson_mut_obj_add_str(doc, row, "file", r->rel_path);
+        yyjson_mut_obj_add_int(doc, row, "line", r->line);
+        yyjson_mut_obj_add_uint(doc, row, "start_byte", r->start_byte);
+        yyjson_mut_obj_add_uint(doc, row, "end_byte", r->end_byte);
+        yyjson_mut_obj_add_str(doc, row, "reason", r->reason);
+        yyjson_mut_arr_add_val(rows, row);
+    }
+    yyjson_mut_obj_add_val(doc, root, "unresolved_callers", rows);
+    if (trace_unresolved_more(page, shown)) {
+        yyjson_mut_obj_add_int(doc, root, "unresolved_callers_next_offset", page->offset + shown);
+        if (shown == 0) {
+            yyjson_mut_obj_add_bool(doc, root, "unresolved_callers_requires_higher_budget", true);
+        }
+    }
+}
+
+/* Yield speculative rows before dropping confirmed graph data. */
+static bool trace_reduce_optional(trace_unresolved_t *page, bool graph_fields, bool *omitted) {
+    if (page->shown > 0) {
+        page->shown /= PAIR_LEN;
+        return page->shown > 0 || graph_fields;
+    }
+    *omitted = true;
+    return false;
 }
 
 static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
@@ -12128,6 +14150,28 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
         trace_possibles_for_page(store, nodes, node_count, &tr_out, out_start, requested_out_len,
                                  include_tests, &possibles);
     }
+    /* The possible callers belong to the roots, not to a row: first page only. */
+    trace_possible_callers_t possible_callers = {0};
+    bool emit_possible_callers =
+        include_overrides && do_inbound && trace_includes_calls && !have_cursor;
+    bool possible_callers_omitted = false;
+    if (emit_possible_callers) {
+        trace_possible_callers_find(store, nodes, node_count, include_tests, &possible_callers);
+    }
+    /* Callers and callees in other projects, on the first page only:
+     * cross_service lists them, a calls trace says that there are callers. */
+    trace_remotes_t remote_in = {0};
+    trace_remotes_t remote_out = {0};
+    bool list_remotes = mode && strcmp(mode, "cross_service") == 0;
+    if (do_inbound && !have_cursor &&
+        (list_remotes || !mode || !mode[0] || strcmp(mode, "calls") == 0)) {
+        trace_remotes_find(store, nodes, node_count, &tr_in, include_tests, trace_limit,
+                           &trace_remote_callers, &remote_in);
+    }
+    if (do_outbound && !have_cursor && list_remotes) {
+        trace_remotes_find(store, nodes, node_count, &tr_out, include_tests, trace_limit,
+                           &trace_remote_callees, &remote_out);
+    }
     bool unresolved_out = false;
     bool unresolved_in = false;
     trace_coverage_scope_t coverage_scope = {.roots = nodes,
@@ -12142,6 +14186,11 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
     trace_recursion_t recursion = trace_recursion_metadata(nodes, node_count);
     const char *out_relation = unresolved_out ? "unknown" : (tr_out.truncated ? "gte" : "eq");
     const char *in_relation = unresolved_in ? "unknown" : (tr_in.truncated ? "gte" : "eq");
+
+    trace_unresolved_t unresolved = trace_unresolved_load(store, project, &coverage_scope,
+                                                          trace_includes_calls, args, trace_limit);
+    bool graph_fields = emit_optional_fields;
+    emit_optional_fields |= unresolved.shown > 0;
 
 render_trace_output:;
     int rows_left = row_target;
@@ -12209,13 +14258,13 @@ render_trace_output:;
      * the tool). Count with the same filter the emitters apply. */
     int out_total = 0;
     for (int i = 0; i < tr_out.visited_count; i++) {
-        if (include_tests || !is_test_file(tr_out.visited[i].node.file_path)) {
+        if (include_tests || !trace_node_is_test(&tr_out.visited[i].node)) {
             out_total++;
         }
     }
     int in_total = 0;
     for (int i = 0; i < tr_in.visited_count; i++) {
-        if (include_tests || !is_test_file(tr_in.visited[i].node.file_path)) {
+        if (include_tests || !trace_node_is_test(&tr_in.visited[i].node)) {
             in_total++;
         }
     }
@@ -12257,6 +14306,7 @@ render_trace_output:;
                 cbm_tree_scalar_bool(&sb, "possible_callees_incomplete", true);
             }
         }
+        trace_remotes_tree(&sb, &remote_out, list_remotes);
         if (do_inbound) {
             cbm_tree_scalar_int(&sb, "callers_total", in_total);
             cbm_tree_scalar_str(&sb, "callers_total_relation", in_relation);
@@ -12268,6 +14318,17 @@ render_trace_output:;
                                            &in_edge_ctx);
             }
         }
+        if (emit_possible_callers) {
+            trace_possible_callers_tree(&sb, &possible_callers);
+            if (possible_callers.truncated) {
+                cbm_tree_scalar_bool(&sb, "possible_callers_truncated", true);
+            }
+            if (possible_callers.failed) {
+                cbm_tree_scalar_bool(&sb, "possible_callers_incomplete", true);
+            }
+        }
+        trace_remotes_tree(&sb, &remote_in, list_remotes);
+        trace_unresolved_tree(&sb, &unresolved, unresolved.shown);
         if (trace_truncated) {
             cbm_tree_scalar_bool(&sb, "truncated", true);
             cbm_tree_scalar_bool(&sb, "has_more", more_rows);
@@ -12287,6 +14348,9 @@ render_trace_output:;
             }
             if (possibles_omitted) {
                 cbm_tree_scalar_bool(&sb, "possible_callees_omitted", true);
+            }
+            if (possible_callers_omitted) {
+                cbm_tree_scalar_bool(&sb, "possible_callers_omitted", true);
             }
             if (engine_saturated) {
                 cbm_tree_scalar_bool(&sb, "engine_saturated", true);
@@ -12346,6 +14410,7 @@ render_trace_output:;
                 yyjson_mut_obj_add_bool(doc, root, "possible_callees_incomplete", true);
             }
         }
+        trace_remotes_json(doc, root, &remote_out, list_remotes);
         if (do_inbound) {
             yyjson_mut_obj_add_int(doc, root, "callers_total", in_total);
             yyjson_mut_obj_add_str(doc, root, "callers_total_relation", in_relation);
@@ -12355,6 +14420,18 @@ render_trace_output:;
                                  data_flow && emit_optional_fields,
                                  include_evidence && emit_optional_fields, &in_edge_ctx));
         }
+        if (emit_possible_callers) {
+            yyjson_mut_obj_add_val(doc, root, "possible_callers",
+                                   trace_possible_callers_json(doc, &possible_callers));
+            if (possible_callers.truncated) {
+                yyjson_mut_obj_add_bool(doc, root, "possible_callers_truncated", true);
+            }
+            if (possible_callers.failed) {
+                yyjson_mut_obj_add_bool(doc, root, "possible_callers_incomplete", true);
+            }
+        }
+        trace_remotes_json(doc, root, &remote_in, list_remotes);
+        trace_unresolved_json(doc, root, &unresolved, unresolved.shown);
         if (trace_truncated) {
             yyjson_mut_obj_add_bool(doc, root, "truncated", true);
             yyjson_mut_obj_add_bool(doc, root, "has_more", more_rows);
@@ -12374,6 +14451,9 @@ render_trace_output:;
             }
             if (possibles_omitted) {
                 yyjson_mut_obj_add_bool(doc, root, "possible_callees_omitted", true);
+            }
+            if (possible_callers_omitted) {
+                yyjson_mut_obj_add_bool(doc, root, "possible_callers_omitted", true);
             }
             if (engine_saturated) {
                 yyjson_mut_obj_add_bool(doc, root, "engine_saturated", true);
@@ -12401,9 +14481,26 @@ render_trace_output:;
             possibles_omitted = true;
             goto render_trace_output;
         }
+        if (emit_possible_callers && possible_callers.items.count > 0) {
+            emit_possible_callers = false;
+            possible_callers_omitted = true;
+            goto render_trace_output;
+        }
         if (emit_optional_fields) {
-            emit_optional_fields = false;
-            optional_fields_omitted = true;
+            emit_optional_fields =
+                trace_reduce_optional(&unresolved, graph_fields, &optional_fields_omitted);
+            goto render_trace_output;
+        }
+        trace_remotes_t *longer = remote_in.shown > remote_out.shown ? &remote_in : &remote_out;
+        if (list_remotes && longer->shown > 0) {
+            longer->shown /= 2;
+            goto render_trace_output;
+        }
+        /* No row of the far callees is left and the answer still does not
+         * fit: their block shrinks to its total before a row of this project
+         * goes. The far callers keep their header, as they did before. */
+        if (list_remotes && remote_out.side && !remote_out.compact) {
+            remote_out.compact = true;
             goto render_trace_output;
         }
         if (row_target <= 1 || requested_page_rows == 0) {
@@ -12417,10 +14514,13 @@ render_trace_output:;
                     cbm_tree_scalar_int(&floor, "callees_total", out_total);
                     cbm_tree_scalar_str(&floor, "callees_total_relation", out_relation);
                 }
+                trace_remotes_tree(&floor, &remote_out, list_remotes);
                 if (do_inbound) {
                     cbm_tree_scalar_int(&floor, "callers_total", in_total);
                     cbm_tree_scalar_str(&floor, "callers_total_relation", in_relation);
                 }
+                trace_remotes_tree(&floor, &remote_in, list_remotes);
+                trace_unresolved_tree(&floor, &unresolved, 0);
                 cbm_tree_scalar_bool(&floor, "has_more", floor_has_more);
                 if (floor_has_more) {
                     cbm_tree_scalar_bool(&floor, "continuation_requires_higher_budget", true);
@@ -12437,6 +14537,9 @@ render_trace_output:;
                 if (possibles_omitted) {
                     cbm_tree_scalar_bool(&floor, "possible_callees_omitted", true);
                 }
+                if (possible_callers_omitted) {
+                    cbm_tree_scalar_bool(&floor, "possible_callers_omitted", true);
+                }
                 cbm_tree_scalar_str(&floor, "hint",
                                     "raise max_output_tokens; no identifier was sliced");
                 json = cbm_sb_finish(&floor);
@@ -12450,10 +14553,13 @@ render_trace_output:;
                     yyjson_mut_obj_add_str(floor_doc, floor, "callees_total_relation",
                                            out_relation);
                 }
+                trace_remotes_json(floor_doc, floor, &remote_out, list_remotes);
                 if (do_inbound) {
                     yyjson_mut_obj_add_int(floor_doc, floor, "callers_total", in_total);
                     yyjson_mut_obj_add_str(floor_doc, floor, "callers_total_relation", in_relation);
                 }
+                trace_remotes_json(floor_doc, floor, &remote_in, list_remotes);
+                trace_unresolved_json(floor_doc, floor, &unresolved, 0);
                 yyjson_mut_obj_add_bool(floor_doc, floor, "has_more", floor_has_more);
                 if (floor_has_more) {
                     yyjson_mut_obj_add_bool(floor_doc, floor, "continuation_requires_higher_budget",
@@ -12470,6 +14576,9 @@ render_trace_output:;
                 }
                 if (possibles_omitted) {
                     yyjson_mut_obj_add_bool(floor_doc, floor, "possible_callees_omitted", true);
+                }
+                if (possible_callers_omitted) {
+                    yyjson_mut_obj_add_bool(floor_doc, floor, "possible_callers_omitted", true);
                 }
                 yyjson_mut_obj_add_str(floor_doc, floor, "hint",
                                        "raise max_output_tokens; no identifier was sliced");
@@ -12524,7 +14633,11 @@ trace_output_ready:
     free(direction);
     free(mode);
     free(param_name);
+    cbm_store_unresolved_calls_free(unresolved.rows, unresolved.count);
     trace_possibles_free(&possibles);
+    trace_possible_callers_free(&possible_callers);
+    trace_remotes_free(&remote_in);
+    trace_remotes_free(&remote_out);
     if (et_doc_keep) {
         yyjson_doc_free(et_doc_keep);
     }
@@ -12665,6 +14778,37 @@ static bool cross_repo_project_lock_keys_equivalent(const char *left, const char
         right_cursor++;
     }
     return *left_cursor == *right_cursor;
+}
+
+/* What the run has to say about public_paths. Only emitted when non-empty. */
+static void add_cross_repo_warnings(yyjson_mut_doc *doc, yyjson_mut_val *root,
+                                    const cbm_cross_repo_result_t *result) {
+    if (result->warning_count == 0) {
+        return;
+    }
+    yyjson_mut_val *warnings = yyjson_mut_arr(doc);
+    for (int i = 0; i < result->warning_count; i++) {
+        const cbm_cross_repo_warning_t *one = &result->warnings[i];
+        yyjson_mut_val *item = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, item, "code", one->code);
+        const struct {
+            const char *key;
+            const char *text;
+        } texts[] = {{"project", one->project},
+                     {"path", one->path},
+                     {"other_project", one->other_project},
+                     {"other_path", one->other_path}};
+        for (size_t k = 0; k < sizeof(texts) / sizeof(texts[0]); k++) {
+            if (texts[k].text) {
+                yyjson_mut_obj_add_strcpy(doc, item, texts[k].key, texts[k].text);
+            }
+        }
+        yyjson_mut_arr_append(warnings, item);
+    }
+    yyjson_mut_obj_add_val(doc, root, "warnings", warnings);
+    if (result->warnings_total > result->warning_count) {
+        yyjson_mut_obj_add_int(doc, root, "warnings_total", result->warnings_total);
+    }
 }
 
 /* Handle mode="cross-repo-intelligence" — extract to reduce complexity. */
@@ -12850,6 +14994,7 @@ static char *handle_cross_repo_mode(cbm_mcp_server_t *srv, const char *repo_path
         }
         yyjson_mut_obj_add_val(doc, root, "skipped_projects", skipped);
     }
+    add_cross_repo_warnings(doc, root, &result);
 
     char *json = yy_doc_to_str(doc);
     yyjson_mut_doc_free(doc);
@@ -13275,6 +15420,9 @@ static bool build_index_success_response(cbm_mcp_server_t *srv, yyjson_mut_doc *
     int nodes = 0;
     int edges = 0;
     bool degraded = false;
+    /* Every write path records exp_nodes as exactly the rows it publishes, so
+     * any difference is a fault, not only one below the ratio (#1174). */
+    bool mismatch = false;
 
     if (!store) {
         degraded = true;
@@ -13285,7 +15433,7 @@ static bool build_index_success_response(cbm_mcp_server_t *srv, yyjson_mut_doc *
             degraded = true;
             nodes = 0;
             edges = edges >= 0 ? edges : 0;
-        } else if (cbm_dump_verify_is_degraded(exp_nodes, nodes, ratio, min_floor)) {
+        } else if (ratio > 0.0 && exp_nodes >= 0 && nodes != exp_nodes) {
             (void)cbm_store_checkpoint(store);
             int nodes2 = cbm_store_count_nodes(store, project_name);
             int edges2 = cbm_store_count_edges(store, project_name);
@@ -13296,6 +15444,7 @@ static bool build_index_success_response(cbm_mcp_server_t *srv, yyjson_mut_doc *
                 edges = edges2;
             }
             degraded = cbm_dump_verify_is_degraded(exp_nodes, nodes, ratio, min_floor);
+            mismatch = !degraded && nodes != exp_nodes;
         }
     }
 
@@ -13324,6 +15473,18 @@ static bool build_index_success_response(cbm_mcp_server_t *srv, yyjson_mut_doc *
                 "hard-killed sibling process. Re-run index_repository(repo_path=...) to rebuild.");
             cbm_log_warn("dump.verify", "expected_nodes", exp_buf, "persisted_nodes", got_buf);
         }
+    } else if (mismatch) {
+        char exp_buf[MCP_FIELD_SIZE];
+        char got_buf[MCP_FIELD_SIZE];
+        snprintf(exp_buf, sizeof(exp_buf), "%d", exp_nodes);
+        snprintf(got_buf, sizeof(got_buf), "%d", nodes);
+        yyjson_mut_obj_add_str(doc, root, "warning",
+                               "Node count mismatch: the stored graph does not hold the "
+                               "expected_nodes this run wrote, so symbols may be missing or stale. "
+                               "Run index_repository again. If this warning stays, tell the user; "
+                               "do not delete the project without asking, its ADR would go too.");
+        cbm_log_warn("dump.verify", "reason", "count_mismatch", "expected_nodes", exp_buf,
+                     "persisted_nodes", got_buf);
     }
 
     bool adr_exists = project_has_adr(store, project_name, repo_path);
@@ -13461,6 +15622,9 @@ void cbm_mcp_index_request_facts_record(cbm_mcp_index_request_facts_t *facts,
 char *cbm_mcp_index_worker_resource_response(const char *args,
                                              const cbm_index_worker_result_t *worker_result,
                                              const cbm_mcp_index_request_facts_t *facts) {
+    if (!worker_result || worker_result->resource_violation.resource == CBM_INDEX_RESOURCE_NONE) {
+        return NULL;
+    }
     char *repo_path = cbm_mcp_get_string_arg(args, "repo_path");
     /* The publication fence makes a limit-stopped attempt and a publication by
      * that attempt mutually exclusive; an EARLIER attempt of the request may
@@ -13471,23 +15635,23 @@ char *cbm_mcp_index_worker_resource_response(const char *args,
         !worker_result->publication_committed && index_args_serving_index_servable(args);
 
     const cbm_index_resource_violation_t *violation = &worker_result->resource_violation;
+    bool probe_failed = worker_result->resource_probe_failed || violation->probe_failed;
+    bool worker_stage = violation->resource == CBM_INDEX_RESOURCE_RSS_BYTES ||
+                        violation->resource == CBM_INDEX_RESOURCE_DURATION_MS;
     const char *config_key = cbm_index_resource_config_key(violation->resource);
     char message[CBM_SZ_256];
     (void)snprintf(message, sizeof(message),
-                   worker_result->resource_probe_failed
-                       ? "Worker resource measurement failed for %s"
-                       : "Index worker exceeded %s",
+                   probe_failed ? "Index resource measurement failed for %s" : "Index exceeded %s",
                    config_key);
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
     yyjson_mut_obj_add_str(doc, root, "status", "error");
     yyjson_mut_obj_add_str(doc, root, "code",
-                           worker_result->resource_probe_failed ? "resource_probe_failed"
-                                                                : "resource_limit_exceeded");
-    yyjson_mut_obj_add_str(doc, root, "stage", "worker");
+                           probe_failed ? "resource_probe_failed" : "resource_limit_exceeded");
+    yyjson_mut_obj_add_str(doc, root, "stage", worker_stage ? "worker" : "storage");
     yyjson_mut_obj_add_str(doc, root, "resource", cbm_index_resource_name(violation->resource));
-    if (!worker_result->resource_probe_failed) {
+    if (!probe_failed) {
         yyjson_mut_obj_add_uint(doc, root, "observed", violation->observed);
         yyjson_mut_obj_add_uint(doc, root, "limit", violation->limit);
         yyjson_mut_obj_add_str(doc, root, "unit", cbm_index_resource_unit(violation->resource));
@@ -13661,25 +15825,53 @@ bool cbm_mcp_index_policy_from_internal_args(const char *args, cbm_index_resourc
     yyjson_val *encoded =
         root && yyjson_is_obj(root) ? yyjson_obj_get(root, "_cbm_index_policy") : NULL;
     if (!encoded || !yyjson_is_obj(encoded) ||
-        yyjson_obj_size(encoded) != cbm_index_policy_key_count()) {
+        yyjson_obj_size(encoded) != cbm_index_policy_key_count() + 2U) {
         yyjson_doc_free(doc);
         (void)snprintf(error, error_size, "missing or incomplete trusted worker policy");
         return false;
     }
 
     cbm_index_policy_init(policy);
-    bool valid = true;
+    yyjson_val *profile = yyjson_obj_get(encoded, CBM_INDEX_CONFIG_RESOURCE_PROFILE);
+    yyjson_val *override_mask = yyjson_obj_get(encoded, "_cbm_index_override_mask");
+    bool valid = profile && yyjson_is_str(profile) && override_mask &&
+                 yyjson_is_uint(override_mask) &&
+                 cbm_index_policy_set_profile(policy, yyjson_get_str(profile), error, error_size);
     for (size_t index = 0; valid && index < cbm_index_policy_key_count(); index++) {
         const char *key = cbm_index_policy_key_at(index);
         yyjson_val *value = yyjson_obj_get(encoded, key);
         valid = value && yyjson_is_str(value) &&
                 cbm_index_policy_set(policy, key, yyjson_get_str(value), error, error_size);
     }
+    if (valid) {
+        uint64_t known_mask = cbm_index_policy_key_count() >= 64U
+                                  ? UINT64_MAX
+                                  : (UINT64_C(1) << cbm_index_policy_key_count()) - 1U;
+        uint64_t decoded_mask = yyjson_get_uint(override_mask);
+        valid = (decoded_mask & ~known_mask) == 0;
+        policy->override_mask = decoded_mask;
+    }
     yyjson_doc_free(doc);
     if (!valid && error && error_size > 0 && error[0] == '\0') {
         (void)snprintf(error, error_size, "invalid trusted worker policy");
     }
     return valid;
+}
+
+bool cbm_mcp_index_task_db_path(const char *args, char *path_out, size_t path_size) {
+    if (!path_out || path_size == 0) {
+        return false;
+    }
+    path_out[0] = '\0';
+    char *repo_path = cbm_mcp_get_string_arg(args, "repo_path");
+    char *name_override = cbm_mcp_get_string_arg(args, "name");
+    char *project =
+        cbm_project_name_from_path(name_override && name_override[0] ? name_override : repo_path);
+    char cache_path[CBM_SZ_1K];
+    cache_dir(cache_path, sizeof(cache_path));
+    int written = project ? snprintf(path_out, path_size, "%s/%s.db", cache_path, project) : -1;
+    index_request_names_free(repo_path, name_override, project);
+    return written > 0 && (size_t)written < path_size;
 }
 
 static bool load_index_policy(cbm_mcp_server_t *srv, const char *args,
@@ -13701,7 +15893,11 @@ static bool load_index_policy(cbm_mcp_server_t *srv, const char *args,
 bool cbm_mcp_index_policy_add_to_args(yyjson_mut_doc *doc, yyjson_mut_val *root,
                                       const cbm_index_resource_policy_t *policy) {
     yyjson_mut_val *encoded = yyjson_mut_obj(doc);
-    bool valid = encoded != NULL;
+    bool valid = encoded != NULL &&
+                 yyjson_mut_obj_add_strcpy(doc, encoded, CBM_INDEX_CONFIG_RESOURCE_PROFILE,
+                                           cbm_index_policy_profile_name(policy)) &&
+                 yyjson_mut_obj_add_uint(doc, encoded, "_cbm_index_override_mask",
+                                         policy ? policy->override_mask : 0);
     for (size_t index = 0; valid && index < cbm_index_policy_key_count(); index++) {
         const char *key = cbm_index_policy_key_at(index);
         char value[CBM_SZ_64];
@@ -13799,19 +15995,24 @@ static char *index_run_supervised(cbm_mcp_server_t *srv, const char *args,
                                   const cbm_index_resource_policy_t *resource_policy) {
     invalidate_cached_store(srv);
     uint64_t request_started_ms = cbm_index_worker_now_ms();
-    /* Only an enabled worker limit can produce a worker resource failure, the
-     * one response these facts are reported in. */
+    char task_db_path[CBM_SZ_1K];
+    if (!resource_policy || !cbm_mcp_index_task_db_path(args, task_db_path, sizeof(task_db_path))) {
+        return cbm_mcp_text_result("could not resolve worker index path", true);
+    }
+    /* Only an enabled worker or task-temp limit can produce a worker resource
+     * failure, the one response these facts are reported in. */
     cbm_mcp_index_request_facts_t facts = {0};
-    if (cbm_index_policy_worker_enabled(resource_policy)) {
+    if (cbm_index_policy_worker_enabled(resource_policy) ||
+        resource_policy->max_task_temp_bytes.enabled) {
         cbm_mcp_index_request_facts_begin(args, &facts);
     }
 
     /* First attempt: normal parallel run. */
     cbm_index_worker_result_t wr;
-    int rc = cbm_index_spawn_worker_with_policy_log_cancel(
-        args, resource_policy, false, NULL, NULL, srv ? srv->index_log_callback : NULL,
-        srv ? srv->index_log_context : NULL, srv ? &srv->pipeline_cancel_requested : NULL,
-        request_started_ms, &wr);
+    int rc = cbm_index_spawn_worker_with_storage_policy_log_cancel(
+        args, resource_policy, task_db_path, false, NULL, NULL,
+        srv ? srv->index_log_callback : NULL, srv ? srv->index_log_context : NULL,
+        srv ? &srv->pipeline_cancel_requested : NULL, request_started_ms, &wr);
     cbm_mcp_supervised_result_disposition_t disposition =
         cbm_mcp_supervised_result_disposition(rc, &wr);
     cbm_mcp_index_request_facts_record(&facts, &wr);
@@ -13850,7 +16051,6 @@ static char *index_run_supervised(cbm_mcp_server_t *srv, const char *args,
         invalidate_cached_store(srv);
         return resp;
     }
-
     /* Crash / hang / nonzero exit → skip-and-continue recovery. Re-run the
      * worker PARALLEL (there are no sequential production runs) with the
      * per-file marker JOURNAL armed; after each failed run the journal's
@@ -13891,10 +16091,11 @@ static char *index_run_supervised(cbm_mcp_server_t *srv, const char *args,
     bool terminal_cancelled = false;
     for (int i = 0; i < cap; i++) {
         cbm_index_worker_result_t wr2;
-        int rc2 = cbm_index_spawn_worker_with_policy_log_cancel(
-            args, resource_policy, /*single_thread=*/false, marker_path, quarantine_path,
-            srv ? srv->index_log_callback : NULL, srv ? srv->index_log_context : NULL,
-            srv ? &srv->pipeline_cancel_requested : NULL, request_started_ms, &wr2);
+        int rc2 = cbm_index_spawn_worker_with_storage_policy_log_cancel(
+            args, resource_policy, task_db_path, /*single_thread=*/false, marker_path,
+            quarantine_path, srv ? srv->index_log_callback : NULL,
+            srv ? srv->index_log_context : NULL, srv ? &srv->pipeline_cancel_requested : NULL,
+            request_started_ms, &wr2);
         cbm_mcp_supervised_result_disposition_t recovery_disposition =
             cbm_mcp_supervised_result_disposition(rc2, &wr2);
         cbm_mcp_index_request_facts_record(&facts, &wr2);
@@ -14019,8 +16220,8 @@ static char *index_run_supervised(cbm_mcp_server_t *srv, const char *args,
      * so it cannot itself hang. Rare given monotonic progress. */
     if (!resp && !unsafe_terminal && quarantined > 0) {
         cbm_index_worker_result_t wrp;
-        int rcp = cbm_index_spawn_worker_with_policy_log_cancel(
-            args, resource_policy, /*single_thread=*/false, NULL, quarantine_path,
+        int rcp = cbm_index_spawn_worker_with_storage_policy_log_cancel(
+            args, resource_policy, task_db_path, /*single_thread=*/false, NULL, quarantine_path,
             srv ? srv->index_log_callback : NULL, srv ? srv->index_log_context : NULL,
             srv ? &srv->pipeline_cancel_requested : NULL, request_started_ms, &wrp);
         cbm_mcp_supervised_result_disposition_t partial_disposition =
@@ -14059,7 +16260,8 @@ static char *index_run_supervised(cbm_mcp_server_t *srv, const char *args,
  * run it through index_run_supervised. Shared by the session auto-index (srv
  * present → its cached store is invalidated) and the watcher re-index (srv NULL).
  * Returns the worker's response string (caller frees) or NULL to degrade. */
-static char *index_run_supervised_path(cbm_mcp_server_t *srv, const char *root_path) {
+static char *index_run_supervised_path(cbm_mcp_server_t *srv, const char *root_path,
+                                       const char *origin) {
     if (!root_path || !root_path[0]) {
         return NULL;
     }
@@ -14075,6 +16277,7 @@ static char *index_run_supervised_path(cbm_mcp_server_t *srv, const char *root_p
     /* A doc_candidates setting the user set travels with the request (the
      * worker reads no config); unset, the worker's index mode decides. */
     if (!yyjson_mut_obj_add_strcpy(doc, root, "repo_path", root_path) ||
+        !yyjson_mut_obj_add_strcpy(doc, root, "_cbm_index_origin", origin) ||
         !cbm_mcp_index_policy_add_to_args(doc, root, &policy) ||
         !cbm_mcp_index_doc_candidates_add_to_args(doc, root, srv ? srv->config : NULL) ||
         !yyjson_mut_obj_add_bool(doc, root, "_cbm_background", true)) {
@@ -14086,7 +16289,20 @@ static char *index_run_supervised_path(cbm_mcp_server_t *srv, const char *root_p
     if (!args) {
         return NULL;
     }
+    char *project = cbm_project_name_from_path(root_path);
+    char attempt_id[33];
+    bool attempt_recorded =
+        project && cbm_mcp_index_attempt_begin(project, root_path, origin, &policy,
+                                               strcmp(origin, "watcher") == 0, attempt_id);
+    if (attempt_recorded) {
+        (void)cbm_mcp_index_attempt_transition(project, root_path, attempt_id, "running", NULL,
+                                               NULL, false);
+    }
     char *resp = index_run_supervised(srv, args, &policy);
+    if (attempt_recorded) {
+        index_attempt_finish_response(project, root_path, attempt_id, resp);
+    }
+    safe_free(project);
     free(args);
     return resp;
 }
@@ -14097,7 +16313,7 @@ char *cbm_mcp_index_run_supervised_path(const char *root_path) {
     if (!cbm_index_supervisor_should_wrap()) {
         return NULL;
     }
-    return index_run_supervised_path(NULL, root_path);
+    return index_run_supervised_path(NULL, root_path, "watcher");
 }
 
 bool cbm_path_within_root(const char *root_path, const char *abs_path); /* defined below */
@@ -14199,6 +16415,9 @@ static char *index_args_with_repo_path(const char *args, const char *canonical_r
     while (yyjson_mut_obj_get(copy_root, "_cbm_index_policy")) {
         (void)yyjson_mut_obj_remove_key(copy_root, "_cbm_index_policy");
     }
+    while (yyjson_mut_obj_get(copy_root, "_cbm_index_origin")) {
+        (void)yyjson_mut_obj_remove_key(copy_root, "_cbm_index_origin");
+    }
     /* #2144: async/status choose how the caller waits, not what is indexed.
      * They never reach the worker, and an async request coalesces with an
      * identical synchronous one instead of being refused as an options
@@ -14218,6 +16437,7 @@ static char *index_args_with_repo_path(const char *args, const char *canonical_r
     }
     if ((has_name && !yyjson_mut_obj_add_strcpy(copy, copy_root, "name", project_name)) ||
         !yyjson_mut_obj_add_strcpy(copy, copy_root, "repo_path", canonical_repo_path) ||
+        !yyjson_mut_obj_add_str(copy, copy_root, "_cbm_index_origin", "explicit") ||
         !cbm_mcp_index_policy_add_to_args(copy, copy_root, policy) ||
         (doc_candidates != INDEX_DOC_CANDIDATES_BY_MODE &&
          !yyjson_mut_obj_add_bool(copy, copy_root, "doc_candidates",
@@ -14838,7 +17058,24 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
             index_args_free(repo_path, mode_str, name_override);
             return cbm_mcp_text_result("failed to prepare supervised index request", true);
         }
+        char *owned_origin = cbm_mcp_get_string_arg(worker_args, "_cbm_index_origin");
+        const char *origin = owned_origin && (strcmp(owned_origin, "auto") == 0 ||
+                                              strcmp(owned_origin, "watcher") == 0)
+                                 ? owned_origin
+                                 : "explicit";
+        char attempt_id[33];
+        bool attempt_recorded =
+            cbm_mcp_index_attempt_begin(mutation_project, repo_path, origin, &resource_policy,
+                                        strcmp(origin, "watcher") == 0, attempt_id);
+        if (attempt_recorded) {
+            (void)cbm_mcp_index_attempt_transition(mutation_project, repo_path, attempt_id,
+                                                   "running", NULL, NULL, false);
+        }
         char *supervised = index_run_supervised(srv, worker_args, &resource_policy);
+        if (attempt_recorded) {
+            index_attempt_finish_response(mutation_project, repo_path, attempt_id, supervised);
+        }
+        safe_free(owned_origin);
         free(worker_args);
         if (supervised) {
             free(mutation_project);
@@ -14892,9 +17129,17 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
     free(mode_str);
 
     bool persistence = cbm_mcp_get_bool_arg(args, "persistence");
+    char attempt_id[33];
+    bool attempt_recorded = !cbm_index_worker_active() &&
+                            cbm_mcp_index_attempt_begin(mutation_project, repo_path, "explicit",
+                                                        &resource_policy, false, attempt_id);
 
     cbm_pipeline_t *p = cbm_pipeline_new(repo_path, NULL, mode);
     if (!p) {
+        if (attempt_recorded) {
+            (void)cbm_mcp_index_attempt_transition(mutation_project, repo_path, attempt_id,
+                                                   "failed", "index_failed", NULL, false);
+        }
         mcp_project_mutation_end(srv, mutation_project);
         free(mutation_project);
         free(name_override);
@@ -14902,6 +17147,10 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
         return cbm_mcp_text_result("failed to create pipeline", true);
     }
     if (name_override && name_override[0] && !cbm_pipeline_set_project_name(p, name_override)) {
+        if (attempt_recorded) {
+            (void)cbm_mcp_index_attempt_transition(mutation_project, repo_path, attempt_id,
+                                                   "failed", "index_failed", NULL, false);
+        }
         cbm_pipeline_free(p);
         mcp_project_mutation_end(srv, mutation_project);
         free(mutation_project);
@@ -14939,6 +17188,11 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
     free(srv->current_project);
     srv->current_project = NULL;
 
+    if (attempt_recorded) {
+        (void)cbm_mcp_index_attempt_transition(project_name, repo_path, attempt_id, "running", NULL,
+                                               NULL, false);
+    }
+
     /* Serialize pipeline runs to prevent concurrent writes.
      * Track active pipeline so signal handler and notifications/cancelled
      * can cancel it mid-run. */
@@ -14963,6 +17217,18 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
     cbm_pipeline_get_file_errors(p, &file_errors, &file_error_count);
     cbm_index_resource_violation_t resource_violation = {0};
     cbm_pipeline_get_resource_violation(p, &resource_violation);
+    if (attempt_recorded) {
+        const char *failure_code =
+            rc == 0 ? NULL
+            : resource_violation.resource != CBM_INDEX_RESOURCE_NONE
+                ? (resource_violation.probe_failed ? "resource_probe_failed"
+                                                   : "resource_limit_exceeded")
+                : "index_failed";
+        (void)cbm_mcp_index_attempt_transition(
+            project_name, repo_path, attempt_id, rc == 0 ? "completed" : "failed", failure_code,
+            resource_violation.resource != CBM_INDEX_RESOURCE_NONE ? &resource_violation : NULL,
+            rc == 0);
+    }
 
     cbm_mem_collect(); /* return mimalloc pages to OS after large indexing */
 
@@ -15063,11 +17329,23 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
     } else if (rc == CBM_PIPELINE_RESOURCE_LIMIT &&
                resource_violation.resource != CBM_INDEX_RESOURCE_NONE) {
         const char *config_key = cbm_index_resource_config_key(resource_violation.resource);
+        bool discovery_resource =
+            resource_violation.resource == CBM_INDEX_RESOURCE_FILES ||
+            resource_violation.resource == CBM_INDEX_RESOURCE_SOURCE_BYTES ||
+            resource_violation.resource == CBM_INDEX_RESOURCE_DIRECTORIES ||
+            resource_violation.resource == CBM_INDEX_RESOURCE_ENTRIES ||
+            resource_violation.resource == CBM_INDEX_RESOURCE_DEPTH ||
+            resource_violation.resource == CBM_INDEX_RESOURCE_DISCOVERY_DURATION_MS;
         char message[CBM_SZ_256];
-        (void)snprintf(message, sizeof(message), "Index discovery exceeded %s", config_key);
+        (void)snprintf(message, sizeof(message),
+                       resource_violation.probe_failed ? "Index resource probe failed for %s"
+                                                       : "Index exceeded %s",
+                       config_key);
         yyjson_mut_obj_add_str(doc, root, "status", "error");
-        yyjson_mut_obj_add_str(doc, root, "code", "resource_limit_exceeded");
-        yyjson_mut_obj_add_str(doc, root, "stage", "discovery");
+        yyjson_mut_obj_add_str(doc, root, "code",
+                               resource_violation.probe_failed ? "resource_probe_failed"
+                                                               : "resource_limit_exceeded");
+        yyjson_mut_obj_add_str(doc, root, "stage", discovery_resource ? "discovery" : "storage");
         yyjson_mut_obj_add_str(doc, root, "resource",
                                cbm_index_resource_name(resource_violation.resource));
         yyjson_mut_obj_add_uint(doc, root, "observed", resource_violation.observed);
@@ -15508,6 +17786,18 @@ static char *sanitize_utf8_lossy(const char *s) {
     return out;
 }
 
+/* Add `text` as valid UTF-8; false (nothing added) when there is no text. */
+static bool add_sanitized_str(yyjson_mut_doc *doc, yyjson_mut_val *obj, const char *key,
+                              const char *text) {
+    char *safe = sanitize_utf8_lossy(text);
+    if (!safe) {
+        return false;
+    }
+    yyjson_mut_obj_add(obj, yyjson_mut_strcpy(doc, key), yyjson_mut_strcpy(doc, safe));
+    free(safe);
+    return true;
+}
+
 /* Build an enriched snippet response for a resolved node. */
 /* Add a string array to a JSON object (no-op if count == 0). */
 static void add_string_array(yyjson_mut_doc *doc, yyjson_mut_val *obj, const char *key,
@@ -15929,6 +18219,148 @@ static const char *snippet_capture_freshness(cbm_mcp_server_t *srv, const cbm_no
     return freshness;
 }
 
+/* Make `candidate` the new *best when it fits the byte budget, else drop it. */
+static bool snippet_keep_if_fits(char **best, char *candidate, size_t byte_budget) {
+    bool fits = candidate && strlen(candidate) <= byte_budget;
+    char *dropped = fits ? *best : candidate;
+    if (fits) {
+        *best = candidate;
+    }
+    free(dropped);
+    return fits;
+}
+
+/* One name defined more than once (Rust #[cfg] twins, #if/#else branches,
+ * build-tagged files) is one node with one body; graph_buffer.c "Definition
+ * variants" keeps every span in its `variants` property. Without the others
+ * the reply passes one branch, possibly the inactive one, off as the whole
+ * implementation (#495). */
+static const char MCP_SNIPPET_DEFINITIONS_NOTE[] =
+    "source shows one of several definitions of this name (cfg or #if branches, platform files, "
+    "overloads, redefinitions), maybe not the active one; a condition is usually on the lines "
+    "above each";
+
+/* List the node's other definitions, without source. Note and list take at most
+ * a quarter of the byte budget, so they never crowd out the node's own source,
+ * and the list ends at MCP_SNIPPET_MAX_DEFINITIONS, since source_mode="full" has
+ * no byte budget and the reply is rendered again for each source added;
+ * definitions_total counts every definition. Returns the rows, or NULL when the
+ * node has a single definition. */
+static yyjson_mut_val *add_other_definitions(yyjson_mut_doc *doc, yyjson_mut_val *root_obj,
+                                             const cbm_node_t *node, size_t byte_budget) {
+    enum { LIST_BUDGET_SHARE = 4, MCP_SNIPPET_MAX_DEFINITIONS = 50 };
+    const char *props = node->properties_json;
+    yyjson_doc *pd =
+        props && strstr(props, "\"variants\"") ? yyjson_read(props, strlen(props), 0) : NULL;
+    yyjson_val *list = pd ? yyjson_obj_get(yyjson_doc_get_root(pd), "variants") : NULL;
+    yyjson_mut_val *rows = yyjson_mut_arr(doc);
+    int others = 0;
+    size_t used = sizeof(MCP_SNIPPET_DEFINITIONS_NOTE);
+    bool note_fits = used <= byte_budget / LIST_BUDGET_SHARE;
+    size_t index = 0;
+    size_t maximum = 0;
+    yyjson_val *span = NULL;
+    yyjson_arr_foreach(list, index, maximum, span) {
+        const char *file = yyjson_get_str(yyjson_obj_get(span, "file_path"));
+        int start = yyjson_get_int(yyjson_obj_get(span, "start_line"));
+        int end = yyjson_get_int(yyjson_obj_get(span, "end_line"));
+        if (!file || start <= 0 || end < start ||
+            (start == node->start_line && end == node->end_line && node->file_path &&
+             strcmp(file, node->file_path) == 0)) {
+            continue;
+        }
+        others++;
+        used += strlen(file) + sizeof("{\"file_path\":\"\",\"start_line\":12345,\"end_line\":12345,"
+                                      "\"source\":\"included\"},");
+        if (others > MCP_SNIPPET_MAX_DEFINITIONS || used > byte_budget / LIST_BUDGET_SHARE) {
+            continue;
+        }
+        yyjson_mut_val *row = yyjson_mut_arr_add_obj(doc, rows);
+        yyjson_mut_obj_add_strcpy(doc, row, "file_path", file);
+        yyjson_mut_obj_add_int(doc, row, "start_line", start);
+        yyjson_mut_obj_add_int(doc, row, "end_line", end);
+        yyjson_mut_obj_add_str(doc, row, "source", "omitted");
+    }
+    yyjson_doc_free(pd);
+    if (others == 0) {
+        return NULL;
+    }
+    yyjson_mut_obj_add_int(doc, root_obj, "definitions_total", others + 1);
+    if (note_fits) {
+        yyjson_mut_obj_add_str(doc, root_obj, "definitions_note", MCP_SNIPPET_DEFINITIONS_NOTE);
+    }
+    if (yyjson_mut_arr_size(rows) > 0) {
+        yyjson_mut_obj_add_val(doc, root_obj, "other_definitions", rows);
+    }
+    return rows;
+}
+
+/* Add the source of the listed definitions, each one whole or not at all, while
+ * it fits the lines and bytes the node's own source left over. They go into
+ * `other_sources` by "path:start-end"; the row's `source` says what happened.
+ * As for the node itself (#2585), a file whose bytes are not the indexed bytes
+ * is not sliced. Takes `payload` and returns the payload to send. */
+static char *fill_other_sources(cbm_mcp_server_t *srv, const cbm_node_t *node,
+                                const char *root_path, yyjson_mut_doc *doc,
+                                yyjson_mut_val *root_obj, yyjson_mut_val *rows, int line_budget,
+                                size_t byte_budget, const char *args, char *payload) {
+    yyjson_mut_val *sources = yyjson_mut_obj(doc);
+    const char *file = NULL; /* the file `captured` holds */
+    cbm_sb_t captured;
+    cbm_sb_init(&captured);
+    bool captured_ok = false;
+    bool verified = false;
+    bool drift = false;
+    size_t index = 0;
+    size_t maximum = 0;
+    yyjson_mut_val *row = NULL;
+    yyjson_mut_arr_foreach(rows, index, maximum, row) {
+        const char *row_file = mut_str(row, "file_path");
+        int start = (int)yyjson_mut_get_int(yyjson_mut_obj_get(row, "start_line"));
+        int end = (int)yyjson_mut_get_int(yyjson_mut_obj_get(row, "end_line"));
+        int lines = end - start + 1;
+        if (!file || strcmp(file, row_file) != 0) {
+            cbm_sb_free(&captured);
+            bool outside = false;
+            const char *freshness =
+                coverage_path_freshness_capture(srv->store, node->project, root_path, row_file,
+                                                &outside, &verified, &captured, &captured_ok);
+            drift = verified && !coverage_freshness_current(freshness, verified);
+            file = row_file;
+        }
+        char key[CBM_SZ_4K];
+        const char *state = "drift";
+        if (!drift) {
+            if (!captured_ok || lines > line_budget) {
+                continue;
+            }
+            char *source = mcp_slice_lines(&captured, start, end);
+            snprintf(key, sizeof(key), "%s:%d-%d", row_file, start, end);
+            bool added = add_sanitized_str(doc, sources, key, source);
+            free(source);
+            if (!added) {
+                continue;
+            }
+            state = verified ? "included" : "included_unverified";
+        }
+        yyjson_mut_obj_put(row, yyjson_mut_str(doc, "source"), yyjson_mut_str(doc, state));
+        (void)yyjson_mut_obj_remove_key(root_obj, "other_sources");
+        if (yyjson_mut_obj_size(sources) > 0) {
+            yyjson_mut_obj_add_val(doc, root_obj, "other_sources", sources);
+        }
+        if (snippet_keep_if_fits(&payload, snippet_render_payload(doc, args), byte_budget)) {
+            line_budget -= drift ? 0 : lines;
+            continue;
+        }
+        if (!drift) {
+            (void)yyjson_mut_obj_remove_key(sources, key);
+        }
+        yyjson_mut_obj_put(row, yyjson_mut_str(doc, "source"), yyjson_mut_str(doc, "omitted"));
+    }
+    cbm_sb_free(&captured);
+    return payload;
+}
+
 static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
                                     const char *match_method, bool include_neighbors,
                                     cbm_node_t *alternatives, int alt_count, const char *args) {
@@ -16148,11 +18580,7 @@ static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
         cbm_store_free_nodes(members, member_count);
     } else if (source) {
         yyjson_mut_obj_add_str(doc, root_obj, "source_mode", "full");
-        char *safe_source = sanitize_utf8_lossy(source);
-        if (safe_source) {
-            yyjson_mut_obj_add_strcpy(doc, root_obj, "source", safe_source);
-            free(safe_source);
-        } else {
+        if (!add_sanitized_str(doc, root_obj, "source", source)) {
             yyjson_mut_obj_add_str(doc, root_obj, "source", "(source not available)");
         }
     } else {
@@ -16213,6 +18641,8 @@ static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
     size_t snippet_byte_budget =
         bounded_default ? (size_t)max_output_tokens * (size_t)MCP_OUTPUT_BYTES_PER_TOKEN_ESTIMATE
                         : (size_t)-1;
+    yyjson_mut_val *other_definitions =
+        add_other_definitions(doc, root_obj, node, snippet_byte_budget);
     bool json_format = mcp_wants_json(args);
     char *payload = snippet_render_payload(doc, args);
 
@@ -16255,14 +18685,11 @@ static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
             int middle = low + (high - low) / 2;
             snippet_set_source_prefix(doc, root_obj, safe_whole_source, middle, start,
                                       original_end);
-            char *candidate = snippet_render_payload(doc, args);
-            if (candidate && strlen(candidate) <= snippet_byte_budget) {
-                free(best_payload);
-                best_payload = candidate;
+            if (snippet_keep_if_fits(&best_payload, snippet_render_payload(doc, args),
+                                     snippet_byte_budget)) {
                 best_lines = middle;
                 low = middle + 1;
             } else {
-                free(candidate);
                 high = middle - 1;
             }
         }
@@ -16276,6 +18703,14 @@ static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
             payload = snippet_render_payload(doc, args);
         }
         free(safe_whole_source);
+    }
+
+    /* A continuation page does not repeat them. */
+    if (other_definitions && payload && !outline && start == original_start) {
+        int line_budget = max_lines > 0 ? max_lines : MCP_SNIPPET_MAX_LINES;
+        payload =
+            fill_other_sources(srv, node, root_path, doc, root_obj, other_definitions,
+                               line_budget - (end - start + 1), snippet_byte_budget, args, payload);
     }
 
     /* Large outlines/neighbor/alternative metadata still obey the default
@@ -16714,6 +19149,7 @@ typedef struct {
     uint64_t elapsed_ms;
     bool include_phase_timings;
     bool hint_path_filter; /* a search with a '/' file_pattern returned no matches */
+    bool hint_phrase;      /* a literal search for several words returned no matches */
 } search_metrics_t;
 
 #ifdef CBM_ENABLE_TEST_SEAMS
@@ -16813,6 +19249,11 @@ static int search_result_cmp(const void *a, const void *b) {
     "src/**/*.c), and {a,b} alternatives are not part of its glob; to scope by folder "  \
     "or alternatives use path_filter (regex on the repo-relative path, e.g. ^src/cli/ "  \
     "or \\.(c|h)$)"
+
+#define SEARCH_CODE_PHRASE_HINT                                                        \
+    "no results; every word of the pattern must be on one line, spelled as given and " \
+    "in this order; try fewer words, or search by meaning with search_graph "          \
+    "semantic_query (needs a moderate or full index)"
 
 /* A file_pattern containing '/' is matched against the whole repo-relative path, like
  * search_graph's file_pattern: '*' and '**' match any run of characters including '/', a
@@ -17123,14 +19564,14 @@ static void attach_result_source(yyjson_mut_doc *doc, yyjson_mut_val *item, sear
                 yyjson_mut_obj_add_bool(doc, item, "source_truncated", true);
             }
         }
-    } else if (context_lines > 0 && r->match_count > 0) {
+    } else if (context_lines > 0 && r->match_stored_count > 0) {
         /* Bounded here as well as at the handler: the window must stay
          * match ± MCP_SEARCH_CONTEXT_MAX_LINES for any caller, and the
          * arithmetic must not overflow for any value. */
         int ctx_lines = context_lines > MCP_SEARCH_CONTEXT_MAX_LINES ? MCP_SEARCH_CONTEXT_MAX_LINES
                                                                      : context_lines;
         int first_match = r->match_lines[0];
-        int last_match = r->match_lines[r->match_count - SKIP_ONE];
+        int last_match = r->match_lines[r->match_stored_count - SKIP_ONE];
         int ctx_start = first_match > ctx_lines ? first_match - ctx_lines : SKIP_ONE;
         int ctx_end = last_match > INT_MAX - ctx_lines ? INT_MAX : last_match + ctx_lines;
         char *ctx = read_file_lines(abs_path, ctx_start, ctx_end);
@@ -17474,6 +19915,8 @@ static char *assemble_search_output_toon(search_result_t *sr, int sr_count, grep
     }
     if (metrics->hint_path_filter) {
         cbm_tree_scalar_str(&sb, "hint", SEARCH_CODE_PATH_HINT);
+    } else if (metrics->hint_phrase) {
+        cbm_tree_scalar_str(&sb, "hint", SEARCH_CODE_PHRASE_HINT);
     }
     if (metrics->elapsed_ms >= SEARCH_SLOW_MS) {
         cbm_tree_scalar_str(&sb, "warning_slow",
@@ -17716,6 +20159,8 @@ static char *assemble_search_output(
     }
     if (metrics->hint_path_filter) {
         yyjson_mut_obj_add_str(doc, root_obj, "hint", SEARCH_CODE_PATH_HINT);
+    } else if (metrics->hint_phrase) {
+        yyjson_mut_obj_add_str(doc, root_obj, "hint", SEARCH_CODE_PHRASE_HINT);
     }
 
     char *json = yy_doc_to_str(doc);
@@ -18932,6 +21377,11 @@ static char mcp_command_sweep_dir_for_test[CBM_SZ_1K];
 /* Once per process, at the first server: the private cache's logs folder, if a
  * cache folder resolves. No request is running yet, so no deadline is spent. */
 static void mcp_sweep_command_outputs_once(void) {
+    /* A read-only cache (CBM_IN_PROCESS) is never written, and this process
+     * stages its own outputs under TEMP (mcp_command_output_path). */
+    if (cbm_cache_dir_read_only()) {
+        return;
+    }
     bool expected = false;
     if (!atomic_compare_exchange_strong(&mcp_command_outputs_swept, &expected, true)) {
         return;
@@ -19676,8 +22126,21 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
         return _res;
     }
 
-    bool root_ok = validate_search_root(root_path);
-    if (!root_ok || (file_pattern && !validate_search_path_arg(file_pattern))) {
+    const char *path_error = NULL;
+    if (!validate_search_root(root_path)) {
+        path_error = "project root_path contains characters search_code cannot pass to the scan "
+                     "command";
+    } else if (file_pattern && !validate_search_path_arg(file_pattern)) {
+        path_error = "path or file_pattern contains invalid characters; file_pattern is a glob "
+                     "(*, ?, **), so use path_filter for a regex on the repo-relative path";
+    } else if (!cbm_is_dir(root_path)) {
+        /* issue #679: the scoped scan skips indexed files that no longer exist,
+         * so a deleted or moved root would scan nothing and still answer "no
+         * matches". */
+        path_error = "project root_path is not an accessible directory, so nothing was searched; "
+                     "restore it, or index the repository at its current location";
+    }
+    if (path_error) {
         if (has_path_filter) {
             cbm_regfree(&path_regex);
         }
@@ -19685,12 +22148,7 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
         free(pattern);
         free(project);
         free(file_pattern);
-        return cbm_mcp_text_result(
-            root_ok ? "path or file_pattern contains invalid characters; file_pattern is a glob "
-                      "(*, ?, **), so use path_filter for a regex on the repo-relative path"
-                    : "project root_path contains characters search_code cannot pass to the scan "
-                      "command",
-            true);
+        return cbm_mcp_text_result(path_error, true);
     }
 
     /* issue #283: when regex=true, a syntactically invalid pattern (e.g. an
@@ -19732,7 +22190,11 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
     /* If pattern contains whitespace and is not already a regex, convert to a
      * regex that matches all words in order: "foo bar baz" → "foo.*bar.*baz".
      * This avoids requiring the exact phrase as a contiguous substring. */
+    bool is_phrase = false; /* at least two words */
     if (!use_regex && strpbrk(pattern, " \t")) {
+        const char *first_word = pattern + strspn(pattern, " \t");
+        const char *gap = strpbrk(first_word, " \t");
+        is_phrase = gap && gap[strspn(gap, " \t")] != '\0';
         size_t plen = strlen(pattern);
         /* Worst case: every char is a space → ".*" between each char */
         char *regex_pat = malloc(plen * 3 + 1);
@@ -20065,6 +22527,7 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
     }
     bool warn_literal_pipe = pat_has_pipe && !use_regex;
     metrics.hint_path_filter = file_pattern && strpbrk(file_pattern, "/{") && gm_count == 0;
+    metrics.hint_phrase = is_phrase && gm_count == 0;
     /* Every render below re-checks each result's file against the root; one
      * containment for the request keeps that to one resolution per file. */
     root_containment_t request_containment;
@@ -20201,7 +22664,9 @@ static bool mcp_command_output_path(char out[CBM_SZ_2K]) {
     char directory[CBM_SZ_1K];
     const char *cache = cbm_resolve_cache_dir();
     int written;
-    if (cache && cache[0]) {
+    /* A read-only cache (CBM_IN_PROCESS) may be a read-only mount: staging
+     * there would fail, and would be a write into shared cache state if not. */
+    if (cache && cache[0] && !cbm_cache_dir_read_only()) {
         written = snprintf(directory, sizeof(directory), "%s/logs", cache);
         if (written <= 0 || written >= (int)sizeof(directory) ||
             !cbm_mkdir_p_ex(directory, 0700, CBM_MKDIR_FOLLOW_OWNED)) {
@@ -21635,7 +24100,13 @@ static char *detect_test_impact(const char *args, const char *root_path, const c
         }
     }
     char work[CBM_SZ_4K];
-    snprintf(work, sizeof(work), "%s/test-impact", cbm_resolve_cache_dir());
+    /* The per-request ti-XXXXXX work tree is private (mkdtemp) and removed
+     * afterwards, so a read-only cache can place it under the temp dir. */
+    if (cbm_cache_dir_read_only()) {
+        snprintf(work, sizeof(work), "%s", cbm_tmpdir());
+    } else {
+        snprintf(work, sizeof(work), "%s/test-impact", cbm_resolve_cache_dir());
+    }
     if (!cbm_mkdir_p(work, 0700)) {
         return cbm_mcp_text_result("test_impact_failed: no private work directory", true);
     }
@@ -21948,17 +24419,19 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
     bool changed_path_oom = false;
     bool changed_path_malformed = false;
 
+    /* Committed tree-to-tree diff only: worktree changes vs the index are
+     * collected immediately below via `git --no-optional-locks status`, which
+     * avoids `git diff --` calling refresh_index_quietly() and rewriting
+     * `.git/index` on stat-dirty files (#3466). */
     char diff_cmd[CBM_SZ_2K];
 #ifdef _WIN32
     snprintf(diff_cmd, sizeof(diff_cmd),
-             "git -c core.quotePath=false -C \"%s\" diff --name-only -z \"%s\" \"%s\" -- 2>NUL "
-             "&& git -c core.quotePath=false -C \"%s\" diff --name-only -z -- 2>NUL",
-             root_path, merge_base, head_oid, root_path);
+             "git -c core.quotePath=false -C \"%s\" diff --name-only -z \"%s\" \"%s\" -- 2>NUL",
+             root_path, merge_base, head_oid);
 #else
     snprintf(diff_cmd, sizeof(diff_cmd),
-             "git -c core.quotePath=false -C '%s' diff --name-only -z '%s' '%s' -- 2>/dev/null "
-             "&& git -c core.quotePath=false -C '%s' diff --name-only -z -- 2>/dev/null",
-             root_path, merge_base, head_oid, root_path);
+             "git -c core.quotePath=false -C '%s' diff --name-only -z '%s' '%s' -- 2>/dev/null",
+             root_path, merge_base, head_oid);
 #endif
     char diff_output_path[CBM_SZ_2K] = {0};
     cbm_proc_result_t diff_result = {0};
@@ -22214,13 +24687,17 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
     if (!seed_rows.failed && (want_symbols || seed_req.list)) {
         char hunk_cmd[CBM_SZ_2K];
         int hunk_len;
+        /* Disable autoRefreshIndex on the worktree hunk diff so git compares
+         * file content without rewriting `.git/index` when stat metadata is
+         * stale (#3466). */
 #ifdef _WIN32
         hunk_len =
             snprintf(hunk_cmd, sizeof(hunk_cmd),
                      "git -C \"%s\" " CBM_TEST_IMPACT_GIT_PINS
                      " diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS " \"%s\" \"%s\" -- 2>NUL && "
                      "git -C \"%s\" " CBM_TEST_IMPACT_GIT_PINS
-                     " diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS " -- 2>NUL",
+                     " -c diff.autoRefreshIndex=false diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS
+                     " -- 2>NUL",
                      root_path, merge_base, head_oid, root_path);
 #else
         hunk_len =
@@ -22228,7 +24705,8 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
                      "git -C '%s' " CBM_TEST_IMPACT_GIT_PINS
                      " diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS " '%s' '%s' -- 2>/dev/null && "
                      "git -C '%s' " CBM_TEST_IMPACT_GIT_PINS
-                     " diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS " -- 2>/dev/null",
+                     " -c diff.autoRefreshIndex=false diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS
+                     " -- 2>/dev/null",
                      root_path, merge_base, head_oid, root_path);
 #endif
         /* A root path long enough to truncate the command would run a cut-off
@@ -23019,6 +25497,103 @@ static void adr_add_outline(yyjson_mut_doc *doc, yyjson_mut_val *root_obj, const
     free(rows);
 }
 
+static int adr_record_cmp(const void *a, const void *b) {
+    const cbm_node_t *x = (const cbm_node_t *)a;
+    const cbm_node_t *y = (const cbm_node_t *)b;
+    int c = strcmp(x->file_path ? x->file_path : "", y->file_path ? y->file_path : "");
+    return c != 0 ? c : strcmp(x->qualified_name, y->qualified_name);
+}
+
+/* The names of the ADR nodes at the far ends of one record's SUPERSEDES edges,
+ * as `key` of `item`. False when the store could not be read. */
+static bool adr_record_add_relation(yyjson_mut_doc *doc, yyjson_mut_val *item, const char *key,
+                                    cbm_store_t *store, int64_t id, bool outgoing,
+                                    const char *fallback) {
+    cbm_edge_t *edges = NULL;
+    int count = 0;
+    int rc = outgoing
+                 ? cbm_store_find_edges_by_source_type(store, id, "SUPERSEDES", &edges, &count)
+                 : cbm_store_find_edges_by_target_type(store, id, "SUPERSEDES", &edges, &count);
+    bool ok = rc == CBM_STORE_OK;
+    yyjson_mut_val *names = yyjson_mut_arr(doc);
+    for (int i = 0; ok && i < count; i++) {
+        cbm_node_t other = {0};
+        int64_t other_id = outgoing ? edges[i].target_id : edges[i].source_id;
+        ok = cbm_store_find_node_by_id(store, other_id, &other) == CBM_STORE_OK;
+        if (ok) {
+            yyjson_mut_arr_add_strcpy(doc, names, other.name);
+            cbm_node_free_fields(&other);
+        }
+    }
+    cbm_store_free_edges(edges, count);
+    if (ok && count == 0 && fallback) {
+        yyjson_mut_arr_add_strcpy(doc, names, fallback);
+    }
+    yyjson_mut_obj_add_val(doc, item, key, names);
+    return ok;
+}
+
+int cbm_mcp_adr_records_add(yyjson_mut_doc *doc, yyjson_mut_val *root, cbm_store_t *store,
+                            const char *project, int offset, int limit) {
+    cbm_node_t *nodes = NULL;
+    int total = 0;
+    if (cbm_store_find_nodes_by_label(store, project, "ADR", &nodes, &total) != CBM_STORE_OK) {
+        yyjson_mut_obj_add_str(doc, root, "records_status", "read_error");
+        return CBM_NOT_FOUND;
+    }
+    if (total == 0) {
+        cbm_store_free_nodes(nodes, total);
+        return 0;
+    }
+    qsort(nodes, (size_t)total, sizeof(*nodes), adr_record_cmp);
+    if (offset < 0) {
+        offset = 0;
+    }
+    if (offset > total) {
+        offset = total;
+    }
+    int returned = total - offset < limit ? total - offset : limit;
+    bool ok = true;
+    yyjson_mut_val *records = yyjson_mut_arr(doc);
+    for (int i = offset; i < offset + returned; i++) {
+        const cbm_node_t *node = &nodes[i];
+        yyjson_doc *props = node->properties_json ? yyjson_read(node->properties_json,
+                                                                strlen(node->properties_json), 0)
+                                                  : NULL;
+        yyjson_val *facts = yyjson_doc_get_root(props);
+        yyjson_mut_val *item = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_strcpy(doc, item, "name", node->name);
+        static const char *const keys[] = {"title", "status"};
+        for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+            const char *value = yyjson_get_str(yyjson_obj_get(facts, keys[k]));
+            if (value) {
+                yyjson_mut_obj_add_strcpy(doc, item, keys[k], value);
+            }
+        }
+        yyjson_mut_obj_add_strcpy(doc, item, "file", node->file_path);
+        ok = adr_record_add_relation(doc, item, "supersedes", store, node->id, true, NULL) && ok;
+        /* "superseded by X" in a record's own text is a fact without an edge */
+        ok = adr_record_add_relation(doc, item, "superseded_by", store, node->id, false,
+                                     yyjson_get_str(yyjson_obj_get(facts, "superseded_by"))) &&
+             ok;
+        yyjson_mut_arr_add_val(records, item);
+        yyjson_doc_free(props);
+    }
+    cbm_store_free_nodes(nodes, total);
+    yyjson_mut_obj_add_val(doc, root, "records", records);
+    yyjson_mut_obj_add_int(doc, root, "records_total", total);
+    yyjson_mut_obj_add_int(doc, root, "records_returned", returned);
+    bool has_more = offset + returned < total;
+    yyjson_mut_obj_add_bool(doc, root, "records_has_more", has_more);
+    if (has_more) {
+        yyjson_mut_obj_add_int(doc, root, "next_record_offset", offset + returned);
+    }
+    if (!ok) {
+        yyjson_mut_obj_add_str(doc, root, "records_status", "relations_incomplete");
+    }
+    return total;
+}
+
 /* Read the legacy file-based ADR (<root>/.codebase-memory/adr.md), used by
  * older versions. Returns a heap buffer (caller frees) or NULL if missing/
  * empty. Kept only to migrate old ADRs into the store (#256). */
@@ -23474,6 +26049,14 @@ static char *handle_manage_adr(cbm_mcp_server_t *srv, const char *args) {
             section_limit = 500;
         }
         adr_add_outline(doc, root_obj, adr_content, section_offset, section_limit);
+        int record_limit = cbm_mcp_get_int_arg(args, "record_limit", 50);
+        if (record_limit < 1) {
+            record_limit = 1;
+        } else if (record_limit > 500) {
+            record_limit = 500;
+        }
+        (void)cbm_mcp_adr_records_add(doc, root_obj, store, project,
+                                      cbm_mcp_get_int_arg(args, "record_offset", 0), record_limit);
     } else { /* get */
         if (adr_content) {
             yyjson_mut_obj_add_strcpy(doc, root_obj, "content", adr_content);
@@ -23731,6 +26314,10 @@ release_request:
 
 /* ── Tool dispatch ────────────────────────────────────────────── */
 
+static const char *mcp_canonical_tool_name(const char *tool_name) {
+    return tool_name && strcmp(tool_name, "trace_call_path") == 0 ? "trace_path" : tool_name;
+}
+
 static char *dispatch_tool(cbm_mcp_server_t *srv, const char *tool_name, const char *args_json) {
     if (!tool_name) {
         return cbm_mcp_text_result("missing tool name", true);
@@ -23752,7 +26339,7 @@ static char *dispatch_tool(cbm_mcp_server_t *srv, const char *tool_name, const c
         return handle_compare_graphs(srv, args_json);
     }
     if (strcmp(tool_name, "search_graph") == 0) {
-        return handle_search_graph(srv, args_json);
+        return search_graph_checked(srv, args_json);
     }
     if (strcmp(tool_name, "query_graph") == 0) {
         return handle_query_graph(srv, args_json);
@@ -23766,7 +26353,7 @@ static char *dispatch_tool(cbm_mcp_server_t *srv, const char *tool_name, const c
     if (strcmp(tool_name, "delete_project") == 0) {
         return handle_delete_project(srv, args_json);
     }
-    if (strcmp(tool_name, "trace_path") == 0 || strcmp(tool_name, "trace_call_path") == 0) {
+    if (strcmp(mcp_canonical_tool_name(tool_name), "trace_path") == 0) {
         return handle_trace_call_path(srv, args_json);
     }
     if (strcmp(tool_name, "get_architecture") == 0) {
@@ -23840,6 +26427,160 @@ static void release_request_store(cbm_mcp_server_t *srv) {
     cbm_mem_collect();
 }
 
+static bool mcp_tool_reads_project(const char *tool_name) {
+    const char *name = mcp_canonical_tool_name(tool_name);
+    const tool_annotation_def_t *def = name ? mcp_tool_annotations(name) : NULL;
+    for (int i = 0; def && def->read_only && i < TOOL_COUNT; i++) {
+        if (strcmp(TOOLS[i].name, name) == 0) {
+            yyjson_doc *schema =
+                yyjson_read(TOOLS[i].input_schema, strlen(TOOLS[i].input_schema), 0);
+            yyjson_val *properties = yyjson_obj_get(yyjson_doc_get_root(schema), "properties");
+            bool reads = yyjson_obj_get(properties, "project") != NULL;
+            yyjson_doc_free(schema);
+            return reads;
+        }
+    }
+    return false;
+}
+
+/* Attach one note to a finished tool result: a JSON payload gains the field
+ * `key` so the note survives structured parsing; text and tree payloads gain a
+ * trailing content block instead. The first content item is never displaced,
+ * because hook_augment and the smoke tests read it as the payload. An error
+ * result gets the note only when `on_errors` is set. */
+static void mcp_result_attach_note(char **result_io, const char *key, const char *note,
+                                   bool on_errors) {
+    yyjson_doc *parsed = yyjson_read(*result_io, strlen(*result_io), 0);
+    yyjson_mut_doc *document = parsed ? yyjson_mut_doc_new(NULL) : NULL;
+    yyjson_mut_val *root =
+        document ? yyjson_val_mut_copy(document, yyjson_doc_get_root(parsed)) : NULL;
+    yyjson_doc_free(parsed);
+    yyjson_mut_val *failed =
+        root && yyjson_mut_is_obj(root) ? yyjson_mut_obj_get(root, "isError") : NULL;
+    yyjson_mut_val *content =
+        root && yyjson_mut_is_obj(root) ? yyjson_mut_obj_get(root, "content") : NULL;
+    if (!content || !yyjson_mut_is_arr(content) ||
+        (!on_errors && failed && yyjson_mut_is_bool(failed) && yyjson_mut_get_bool(failed))) {
+        yyjson_mut_doc_free(document);
+        return;
+    }
+    yyjson_mut_doc_set_root(document, root);
+    yyjson_mut_val *item = yyjson_mut_arr_get(content, 0);
+    yyjson_mut_val *text =
+        item && yyjson_mut_is_obj(item) ? yyjson_mut_obj_get(item, "text") : NULL;
+    const char *payload = text && yyjson_mut_is_str(text) ? yyjson_mut_get_str(text) : NULL;
+    yyjson_doc *payload_document = payload ? yyjson_read(payload, strlen(payload), 0) : NULL;
+    yyjson_val *payload_root = payload_document ? yyjson_doc_get_root(payload_document) : NULL;
+    bool attached = false;
+    if (payload_root && yyjson_is_obj(payload_root)) {
+        yyjson_mut_doc *rewritten = yyjson_doc_mut_copy(payload_document, NULL);
+        yyjson_mut_val *rewritten_root = rewritten ? yyjson_mut_doc_get_root(rewritten) : NULL;
+        char *rendered =
+            rewritten_root && yyjson_mut_obj_add_strcpy(rewritten, rewritten_root, key, note)
+                ? yyjson_mut_write(rewritten, YYJSON_WRITE_ALLOW_INVALID_UNICODE, NULL)
+                : NULL;
+        yyjson_mut_doc_free(rewritten);
+        if (rendered) {
+            (void)yyjson_mut_obj_remove_key(item, "text");
+            attached = yyjson_mut_obj_add_strcpy(document, item, "text", rendered);
+            yyjson_mut_val *structured = yyjson_mut_obj_get(root, "structuredContent");
+            if (attached && structured && yyjson_mut_is_obj(structured)) {
+                attached = yyjson_mut_obj_add_strcpy(document, structured, key, note);
+            }
+            safe_free(rendered);
+        }
+    } else {
+        yyjson_mut_val *extra = yyjson_mut_obj(document);
+        attached = extra && yyjson_mut_obj_add_str(document, extra, "type", "text") &&
+                   yyjson_mut_obj_add_strcpy(document, extra, "text", note) &&
+                   yyjson_mut_arr_append(content, extra);
+    }
+    yyjson_doc_free(payload_document);
+    char *replacement =
+        attached ? yyjson_mut_write(document, YYJSON_WRITE_ALLOW_INVALID_UNICODE, NULL) : NULL;
+    yyjson_mut_doc_free(document);
+    if (replacement) {
+        safe_free(*result_io);
+        *result_io = replacement;
+    }
+}
+
+/* Tools that answer from the published graph. A failed rebuild can leave that
+ * graph missing later changes, which is the case this notice exists for.
+ * index_status and check_index_coverage already surface the attempt and
+ * coverage themselves, and index_repository is the remedy, so none of them
+ * are annotated. */
+static bool mcp_tool_answers_from_graph(const char *tool_name) {
+    static const char *GRAPH_TOOLS[] = {
+        "search_graph",     "query_graph",      "trace_path",  "trace_call_path",
+        "get_architecture", "get_code_snippet", "search_code",
+    };
+    for (size_t index = 0; tool_name && index < sizeof(GRAPH_TOOLS) / sizeof(GRAPH_TOOLS[0]);
+         index++) {
+        if (strcmp(tool_name, GRAPH_TOOLS[index]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static char *mcp_session_project(const cbm_mcp_server_t *srv, const char *tool_name,
+                                 const char *args_json) {
+    if (!srv || !srv->session_root[0] || !args_json || !mcp_tool_reads_project(tool_name)) {
+        return NULL;
+    }
+    char *named = named_project_arg(args_json);
+    if (named) {
+        safe_free(named);
+        return NULL;
+    }
+    char *project = normalize_project_arg(heap_strdup(srv->session_root));
+    char db_path[CBM_SZ_1K] = "";
+    if (project) {
+        project_db_path(project, db_path, sizeof(db_path));
+    }
+    if (!db_path[0] || !cbm_file_exists(db_path)) {
+        safe_free(project);
+        return NULL;
+    }
+    return project;
+}
+
+static char *mcp_args_with_project(const char *args_json, const char *project) {
+    yyjson_doc *doc = yyjson_read(args_json, strlen(args_json), 0);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_mut_doc *edited = yyjson_is_obj(root) ? yyjson_mut_doc_new(NULL) : NULL;
+    yyjson_mut_val *copy = edited ? yyjson_val_mut_copy(edited, root) : NULL;
+    char *out = NULL;
+    if (copy) {
+        yyjson_mut_doc_set_root(edited, copy);
+        if (yyjson_mut_obj_add_strcpy(edited, copy, "project", project)) {
+            out = yyjson_mut_write(edited, 0, NULL);
+        }
+    }
+    yyjson_mut_doc_free(edited);
+    yyjson_doc_free(doc);
+    return out;
+}
+
+/* A background rebuild that fails only reaches the logs and index_status,
+ * which leaves a caller querying an older graph with no visible signal. Say so
+ * on the next answer served from that graph. Every failure here is silent:
+ * a warning that cannot be produced must never turn a good answer into one. */
+static void mcp_result_note_failed_attempt(const char *tool_name, const char *args_json,
+                                           char **result_io) {
+    if (!args_json || !result_io || !*result_io || !mcp_tool_answers_from_graph(tool_name)) {
+        return;
+    }
+    char *project = get_project_arg(args_json);
+    char warning[CBM_SZ_1K];
+    if (project && index_attempt_failure_notice(project, warning, sizeof(warning))) {
+        /* It says the last rebuild failed, not that the published graph is stale. */
+        mcp_result_attach_note(result_io, "last_index_attempt_failed", warning, false);
+    }
+    safe_free(project);
+}
+
 char *cbm_mcp_handle_tool(cbm_mcp_server_t *srv, const char *tool_name, const char *args_json) {
     /* Phase marks bracket the WHOLE request with no unlabelled gap, so growth
      * cannot hide between them (CBM_MEM_PHASES=1; see foundation/mem.h). The
@@ -23856,12 +26597,27 @@ char *cbm_mcp_handle_tool(cbm_mcp_server_t *srv, const char *tool_name, const ch
     if (srv) {
         srv->read_batch_tool = mcp_tool_reads_in_batch(tool_name);
     }
-    char *result = dispatch_tool(srv, tool_name, args_json);
+    /* A read tool called without `project` answers for the indexed project
+     * holding the working folder, and every such answer says so, errors
+     * included: an agent in the wrong folder must be able to notice. */
+    char *session_project = mcp_session_project(srv, tool_name, args_json);
+    char *session_args = session_project ? mcp_args_with_project(args_json, session_project) : NULL;
+    const char *call_args = session_args ? session_args : args_json;
+    char *result = dispatch_tool(srv, tool_name, call_args);
+    if (session_args && result) {
+        char note[CBM_SZ_512];
+        snprintf(note, sizeof(note), "project: %s (taken from the working folder)",
+                 session_project);
+        mcp_result_attach_note(&result, "project_note", note, true);
+    }
     if (srv) {
         /* An embedded store outlives the request: end its batch here. */
         srv->read_batch_tool = false;
         cbm_store_read_batch_end(srv->store);
     }
+    mcp_result_note_failed_attempt(tool_name, call_args, &result);
+    safe_free(session_args);
+    safe_free(session_project);
     cbm_mem_phase_mark("request.scope_end");
     if (srv) {
         cbm_mcp_server_request_scope_end(srv);
@@ -23996,7 +26752,7 @@ static void *autoindex_thread(void *arg) {
      * 100% of that memory back to the OS every cycle. In a marked host this is a
      * safety boundary: preparation/start failure stops the operation. */
     if (cbm_index_supervisor_should_wrap()) {
-        char *resp = index_run_supervised_path(srv, srv->session_root);
+        char *resp = index_run_supervised_path(srv, srv->session_root, "auto");
         if (resp) {
             free(resp);
             cbm_log_info("autoindex.done", "project", srv->session_project, "mode", "supervised");
@@ -24012,19 +26768,53 @@ static void *autoindex_thread(void *arg) {
         return NULL;
     }
 
+    cbm_index_resource_policy_t resource_policy;
+    char policy_error[CBM_SZ_256] = {0};
+    if (!load_index_policy(srv, NULL, &resource_policy, policy_error, sizeof(policy_error))) {
+        cbm_log_warn("autoindex.err", "msg", "resource_policy_load_failed", "error", policy_error);
+        return NULL;
+    }
+    char attempt_id[33];
+    bool attempt_recorded = cbm_mcp_index_attempt_begin(
+        srv->session_project, srv->session_root, "auto", &resource_policy, false, attempt_id);
     cbm_pipeline_t *p = cbm_pipeline_new(srv->session_root, NULL, CBM_MODE_FULL);
     if (!p) {
+        if (attempt_recorded) {
+            (void)cbm_mcp_index_attempt_transition(srv->session_project, srv->session_root,
+                                                   attempt_id, "failed", "index_failed", NULL,
+                                                   false);
+        }
         cbm_log_warn("autoindex.err", "msg", "pipeline_create_failed");
         return NULL;
     }
+    cbm_pipeline_set_resource_policy(p, &resource_policy);
     index_doc_candidates_apply(p, index_doc_candidates_choice(srv, NULL));
     cbm_pipeline_set_background(p, project_has_committed_index(cbm_pipeline_project_name(p)));
+    if (attempt_recorded) {
+        (void)cbm_mcp_index_attempt_transition(srv->session_project, srv->session_root, attempt_id,
+                                               "running", NULL, NULL, false);
+    }
 
     /* Block until any concurrent pipeline finishes */
     cbm_pipeline_lock();
     int rc = cbm_pipeline_run(p);
     cbm_pipeline_unlock();
 
+    cbm_index_resource_violation_t resource_violation = {0};
+    cbm_pipeline_get_resource_violation(p, &resource_violation);
+    if (attempt_recorded) {
+        const char *failure_code =
+            rc == 0 ? NULL
+            : resource_violation.resource != CBM_INDEX_RESOURCE_NONE
+                ? (resource_violation.probe_failed ? "resource_probe_failed"
+                                                   : "resource_limit_exceeded")
+                : "index_failed";
+        (void)cbm_mcp_index_attempt_transition(
+            srv->session_project, srv->session_root, attempt_id, rc == 0 ? "completed" : "failed",
+            failure_code,
+            resource_violation.resource != CBM_INDEX_RESOURCE_NONE ? &resource_violation : NULL,
+            rc == 0);
+    }
     cbm_pipeline_free(p);
     cbm_kind_in_set_free_cache(); /* free THIS thread's extraction bitset cache (see above) */
     cbm_mem_collect();            /* return mimalloc pages to OS after indexing (in-process only) */

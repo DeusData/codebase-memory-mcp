@@ -1,0 +1,128 @@
+================================================================================
+Class template explicit instantiations (#3233)
+================================================================================
+
+template struct ui::Builder<&ui::on_click>;
+template class std::vector<int>;
+extern template class Registry<Node>;
+
+--------------------------------------------------------------------------------
+
+(translation_unit
+  (template_instantiation
+    type: (struct_specifier
+      name: (qualified_identifier
+        scope: (namespace_identifier)
+        name: (template_type
+          name: (type_identifier)
+          arguments: (template_argument_list
+            (pointer_expression
+              argument: (qualified_identifier
+                scope: (namespace_identifier)
+                name: (identifier))))))))
+  (template_instantiation
+    type: (class_specifier
+      name: (qualified_identifier
+        scope: (namespace_identifier)
+        name: (template_type
+          name: (type_identifier)
+          arguments: (template_argument_list
+            (type_descriptor
+              type: (primitive_type)))))))
+  (template_instantiation
+    type: (class_specifier
+      name: (template_type
+        name: (type_identifier)
+        arguments: (template_argument_list
+          (type_descriptor
+            type: (type_identifier)))))))
+
+================================================================================
+Control: function template explicit instantiations
+================================================================================
+
+template void swap<int>(int &, int &);
+extern template int parse<long>(const char *);
+
+--------------------------------------------------------------------------------
+
+(translation_unit
+  (template_instantiation
+    type: (primitive_type)
+    declarator: (function_declarator
+      declarator: (template_function
+        name: (identifier)
+        arguments: (template_argument_list
+          (type_descriptor
+            type: (primitive_type))))
+      parameters: (parameter_list
+        (parameter_declaration
+          type: (primitive_type)
+          declarator: (abstract_reference_declarator))
+        (parameter_declaration
+          type: (primitive_type)
+          declarator: (abstract_reference_declarator)))))
+  (template_instantiation
+    type: (primitive_type)
+    declarator: (function_declarator
+      declarator: (template_function
+        name: (identifier)
+        arguments: (template_argument_list
+          (type_descriptor
+            type: (sized_type_specifier))))
+      parameters: (parameter_list
+        (parameter_declaration
+          (type_qualifier)
+          type: (primitive_type)
+          declarator: (abstract_pointer_declarator))))))
+
+================================================================================
+Control: a Godot GDCLASS line in a class body (#3233), parsed as before
+================================================================================
+
+class MyNode : public ::godot::Node {
+    GDCLASS(MyNode, ::godot::Node)
+
+public:
+    void set_speed(int value) { (void)value; }
+};
+
+--------------------------------------------------------------------------------
+
+(translation_unit
+  (class_specifier
+    name: (type_identifier)
+    (base_class_clause
+      (access_specifier)
+      (qualified_identifier
+        name: (qualified_identifier
+          scope: (namespace_identifier)
+          name: (type_identifier))))
+    body: (field_declaration_list
+      (declaration
+        declarator: (function_declarator
+          declarator: (identifier)
+          parameters: (parameter_list
+            (parameter_declaration
+              type: (type_identifier))
+            (parameter_declaration
+              type: (qualified_identifier
+                name: (qualified_identifier
+                  scope: (namespace_identifier)
+                  name: (type_identifier))))))
+        (MISSING ";"))
+      (access_specifier)
+      (function_definition
+        type: (primitive_type)
+        declarator: (function_declarator
+          declarator: (field_identifier)
+          parameters: (parameter_list
+            (parameter_declaration
+              type: (primitive_type)
+              declarator: (identifier))))
+        body: (compound_statement
+          (expression_statement
+            (cast_expression
+              type: (type_descriptor
+                type: (primitive_type))
+              value: (identifier))))))))

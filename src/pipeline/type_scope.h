@@ -14,7 +14,9 @@
  * engine registers. A name that is not found, is ambiguous, is shadowed by a
  * scope the step cannot see into, or is bound to anything outside the project
  * keeps no identity, and the engine keeps doing what it did before. There is
- * no project-wide name match here.
+ * no project-wide name match here. Go is the exception to "outside": its import
+ * spells the package's path, so `pkg.T` of another module is
+ * "<import path>.T", as the engine names it in the importing file itself.
  *
  * The result is stored with the definition (CBMLSPDef.type_scope, persisted in
  * the file's LSP surface) as "spelling=QN|spelling=QN", the spelling exactly
@@ -170,6 +172,11 @@ typedef struct {
     const char *const *imp_keys;
     const char *const *imp_vals;
     int imp_count;
+    /* Go only: the file's import statements, for a package the map above does
+     * not bind, and the packages the project's manifests name. NULL: a name
+     * from outside the project has no identity. */
+    const CBMImportArray *file_imports;
+    const CBMHashTable *indexed_packages;
     /* lexical_scopes (and type_params_shadow): the file's extraction
      * definitions, in any order (their QNs, labels and type facts); NULL with
      * def_count 0 = none. */

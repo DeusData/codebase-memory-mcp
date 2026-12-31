@@ -89,6 +89,7 @@ bool cbm_mcp_index_policy_add_to_args(yyjson_mut_doc *doc, yyjson_mut_val *root,
                                       const cbm_index_resource_policy_t *policy);
 bool cbm_mcp_index_policy_from_internal_args(const char *args, cbm_index_resource_policy_t *policy,
                                              char *error, size_t error_size);
+bool cbm_mcp_index_task_db_path(const char *args, char *path_out, size_t path_size);
 
 /* Request-scoped facts a worker resource failure is reported against. One
  * supervised request can run several worker attempts (crash/hang recovery), and
@@ -116,6 +117,38 @@ char *cbm_mcp_index_worker_resource_response(const char *args,
  * key, so the worker's index mode decides. False only when encoding fails. */
 bool cbm_mcp_index_doc_candidates_add_to_args(yyjson_mut_doc *doc, yyjson_mut_val *root,
                                               struct cbm_config *config);
+
+typedef enum {
+    CBM_INDEX_ATTEMPT_NONE = 0,
+    CBM_INDEX_ATTEMPT_AVAILABLE,
+    CBM_INDEX_ATTEMPT_CORRUPT,
+} cbm_index_attempt_read_status_t;
+
+bool cbm_mcp_index_attempt_begin(const char *project, const char *repo_path, const char *origin,
+                                 const cbm_index_resource_policy_t *policy,
+                                 bool watcher_observed_change, char attempt_id[33]);
+bool cbm_mcp_index_attempt_transition(const char *project, const char *repo_path,
+                                      const char *attempt_id, const char *state,
+                                      const char *failure_code,
+                                      const cbm_index_resource_violation_t *violation,
+                                      bool generation_completed);
+bool cbm_mcp_index_attempt_mark_watcher_change(const char *project, const char *attempt_id);
+cbm_index_attempt_read_status_t cbm_mcp_index_attempt_add_status(yyjson_mut_doc *document,
+                                                                 yyjson_mut_val *root,
+                                                                 const char *project);
+bool cbm_mcp_index_attempt_remove(const char *project);
+void cbm_mcp_index_attempt_recover_abandoned(void);
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Called when a caller finds a project's record lock held and is about to
+ * wait for it. */
+typedef void (*cbm_index_attempt_lock_wait_hook_fn)(const char *project, void *context);
+void cbm_mcp_index_attempt_set_lock_wait_hook_for_testing(cbm_index_attempt_lock_wait_hook_fn hook,
+                                                          void *context);
+/* Hold a project's record lock as a writer would; NULL on failure. */
+void *cbm_mcp_index_attempt_lock_hold_for_testing(const char *project);
+void cbm_mcp_index_attempt_lock_release_for_testing(void *held);
+#endif
 
 enum { CBM_MCP_DEFAULT_AUTO_INDEX_LIMIT = 50000 };
 
@@ -210,5 +243,13 @@ char *cbm_mcp_render_raw_preview_for_testing(const char *content, bool content_o
 char *cbm_mcp_render_semantic_paging_for_testing(int total, int offset, int returned, int limit,
                                                  bool total_exact, bool json_format);
 #endif
+
+/* Lists the ADR nodes of the project, the ADR files the repository already
+ * has, on `root`: "records" by file path (name, title, status, file,
+ * supersedes, superseded_by) and their counts. Adds nothing when there are
+ * none. Returns their total, or CBM_NOT_FOUND with "records_status" set when
+ * the store could not be read. */
+int cbm_mcp_adr_records_add(yyjson_mut_doc *doc, yyjson_mut_val *root, cbm_store_t *store,
+                            const char *project, int offset, int limit);
 
 #endif

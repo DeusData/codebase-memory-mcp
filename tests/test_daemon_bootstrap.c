@@ -99,7 +99,7 @@ static bool bootstrap_endpoint_fixture_start(bootstrap_endpoint_fixture_t *fixtu
                                              const char *tag) {
     memset(fixture, 0, sizeof(*fixture));
     int written = snprintf(fixture->parent, sizeof(fixture->parent), "%s/cbm-bootstrap-%s-XXXXXX",
-                           cbm_tmpdir(), tag);
+                           cbm_shared_tmpdir(), tag);
     if (written <= 0 || written >= (int)sizeof(fixture->parent) || !cbm_mkdtemp(fixture->parent)) {
         return false;
     }
@@ -423,7 +423,7 @@ TEST(daemon_bootstrap_runtime_dir_env_relocates_rendezvous) {
     const char *previous =
         cbm_safe_getenv("CBM_RUNTIME_DIR", previous_value, sizeof(previous_value), NULL);
     int written = snprintf(override_parent, sizeof(override_parent),
-                           "%s/cbm-bootstrap-runtime-env-XXXXXX", cbm_tmpdir());
+                           "%s/cbm-bootstrap-runtime-env-XXXXXX", cbm_shared_tmpdir());
     if (written <= 0 || written >= (int)sizeof(override_parent) || !cbm_mkdtemp(override_parent)) {
         FAIL("could not create the override runtime parent");
     }

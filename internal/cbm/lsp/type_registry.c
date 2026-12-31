@@ -1978,7 +1978,7 @@ const CBMRegisteredFunc *cbm_registry_lookup_symbol_by_types(const CBMTypeRegist
 
     for (int i = 0; i < reg->func_count; i++) {
         const CBMRegisteredFunc *f = &reg->funcs[i];
-        if (strcmp(f->qualified_name, buf) == 0) {
+        if (f->qualified_name && strcmp(f->qualified_name, buf) == 0) {
             if (!first_match)
                 first_match = f;
             int s = score_overload_match(f, arg_types, arg_count);
@@ -2072,7 +2072,7 @@ const CBMRegisteredFunc *cbm_registry_lookup_symbol_by_args(const CBMTypeRegistr
 
     for (int i = 0; i < reg->func_count; i++) {
         const CBMRegisteredFunc *f = &reg->funcs[i];
-        if (strcmp(f->qualified_name, buf) == 0) {
+        if (f->qualified_name && strcmp(f->qualified_name, buf) == 0) {
             if (!first_match)
                 first_match = f;
             int pc = count_func_params(f);

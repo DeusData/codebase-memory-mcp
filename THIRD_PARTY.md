@@ -77,8 +77,9 @@ License summary:
   smart-coin language, written for this project because no usable public
   grammar exists; its source and corpus tests live in
   `tools/tree-sitter-chialisp/`.
-- Sixteen further grammars (`arkts`, `assembly`, `bash`, `cfml`, `cfscript`, `dotenv`,
-  `haskell`, `java`, `javascript`, `pascal`, `pine`, `qml`, `sql`, `tsx`, `vba`, `vbnet`) are
+- Twenty-one further grammars (`arkts`, `assembly`, `bash`, `cfml`, `cfscript`, `cpp`,
+  `css`, `dotenv`, `haskell`, `java`, `javascript`, `pascal`, `pine`, `powershell`, `qml`,
+  `rust`, `sql`, `tsx`, `typescript`, `vba`, `vbnet`) are
   self-maintained forks that retain their original upstream authors' licenses —
   see the manifest for per-grammar provenance. `arkts` is a first-party derivative of
   [tree-sitter/tree-sitter-typescript](https://github.com/tree-sitter/tree-sitter-typescript)
@@ -99,7 +100,37 @@ License summary:
   `tsx` dialect, MIT, (c) 2017 Max Brunsfeld, on the same javascript base) are
   the upstream grammars with one (c) 2026 DeusData patch that lets a lone `&`
   appear in JSX strings and text; their grammar sources live in
-  `tools/tree-sitter-javascript/` and `tools/tree-sitter-tsx/`. `pascal`
+  `tools/tree-sitter-javascript/` and `tools/tree-sitter-tsx/`. `typescript`
+  (the same upstream's `typescript` dialect, MIT, (c) 2017 Max Brunsfeld) and
+  `tsx` share one grammar source, `tools/tree-sitter-tsx/define-grammar.js`,
+  with three (c) 2026 DeusData rules so that a tagged template with type
+  arguments, a call whose type argument is `typeof import(...)` and an array
+  of an import type in a type argument parse. They were contributed by
+  DavidHLP, Kiborgik and lorenzozanee, the third follows pradipk1978's
+  upstream proposal, and the reports came from dazaiio, Kiborgik and
+  infodao-sys; the `typescript` grammar file lives in
+  `tools/tree-sitter-typescript/`. `rust`
+  ([tree-sitter/tree-sitter-rust](https://github.com/tree-sitter/tree-sitter-rust),
+  MIT, (c) 2017 Maxim Sokolov) is the upstream grammar with one (c) 2026 DeusData
+  rule that accepts an attribute before any tuple element; `cpp`
+  ([tree-sitter/tree-sitter-cpp](https://github.com/tree-sitter/tree-sitter-cpp),
+  MIT, (c) 2014 Max Brunsfeld, on tree-sitter-c's grammar) is the upstream grammar
+  with two (c) 2026 DeusData rules, for the explicit instantiation of a class
+  template and for an empty braced default argument. All three rules were
+  contributed by Kiborgik;
+  their grammar sources live in `tools/tree-sitter-rust/` and `tools/tree-sitter-cpp/`.
+  `css` ([tree-sitter/tree-sitter-css](https://github.com/tree-sitter/tree-sitter-css),
+  MIT, (c) 2018 Max Brunsfeld) is the upstream grammar with two (c) 2026 DeusData rules,
+  for named container queries and Tailwind's `@custom-variant`, and four lines in its
+  external scanner; the scanner marker follows spencer-thompson's idea in
+  tree-sitter/tree-sitter-css#106. `powershell`
+  ([airbus-cert/tree-sitter-powershell](https://github.com/airbus-cert/tree-sitter-powershell),
+  MIT, (c) 2023 Airbus CERT) is upstream's v0.26.6 with one (c) 2026 DeusData rule that
+  adds the -cin, -cnotin, -iin and -inotin operators, the first two also proposed by
+  Abica in airbus-cert/tree-sitter-powershell#69. Both were contributed by Kiborgik;
+  their grammar sources live in `tools/tree-sitter-css/` and
+  `tools/tree-sitter-powershell/`.
+  `pascal`
   ([Isopod/tree-sitter-pascal](https://github.com/Isopod/tree-sitter-pascal),
   MIT, (c) 2018 Benjamin Gray) is the upstream grammar with one (c) 2026
   DeusData patch that accepts non-ASCII letters in identifiers; its grammar

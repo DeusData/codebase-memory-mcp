@@ -41,6 +41,7 @@ class CodebaseMemoryMcp < Formula
 
       To tap this formula directly:
         brew tap deusdata/codebase-memory-mcp https://github.com/DeusData/codebase-memory-mcp
+        brew trust deusdata/codebase-memory-mcp   # Homebrew 6 and newer
         brew install codebase-memory-mcp
     EOS
   end

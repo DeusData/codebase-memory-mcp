@@ -18,6 +18,7 @@
 #include "pipeline/pipeline_internal.h"
 #include "pipeline/lsp_resolve.h"
 #include "pipeline/pass_lsp_cross.h"
+#include "pipeline/rust_scope.h"
 #include "pipeline/site_bind.h"
 #include "graph_buffer/graph_buffer.h"
 #include "foundation/log.h"
@@ -119,8 +120,8 @@ static bool is_checked_exception(const char *name) {
 static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
                             const CBMFileResult *result, const char ***out_keys,
                             const char ***out_vals, int *out_count, CBMLanguage lang) {
-    return cbm_pxc_build_import_map(ctx->gbuf, ctx->project_name, rel_path, lang, result, out_keys,
-                                    out_vals, out_count);
+    return cbm_pxc_build_import_map(ctx->gbuf, ctx->python_packages, ctx->project_name, rel_path,
+                                    lang, result, out_keys, out_vals, out_count);
 }
 
 static void free_import_map(const char **keys, const char **vals, int count) {
@@ -169,8 +170,9 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
     cbm_pipeline_site_bind_begin(&site, ctx, ctx->gbuf, rel, lang, result, site_memo, NULL);
     for (int u = 0; u < result->usages.count; u++) {
         CBMUsage *usage = &result->usages.items[u];
-        const char *vb_receiver = usage->vb_member ? usage->vb_member->receiver : NULL;
-        const char *vb_receiver_type = usage->vb_member ? usage->vb_member->receiver_type : NULL;
+        const CBMVbUsageMember *vb = cbm_vb_usage_member(result, u);
+        const char *vb_receiver = vb ? vb->ref.receiver : NULL;
+        const char *vb_receiver_type = vb ? vb->ref.receiver_type : NULL;
         if (!usage->ref_name) {
             continue;
         }
@@ -232,6 +234,12 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
                 !cbm_pipeline_usage_allows_semantic_reference(usage, semantic_reference)) {
                 semantic_reference = NULL;
             }
+            if (cbm_pipeline_emit_grpc_stub(ctx->gbuf, src, semantic_reference, usage->ref_name,
+                                            cbm_pipeline_caller_is_test(src, rel, lang), ctx->gbuf,
+                                            ctx->project_name)) {
+                resolved++;
+                continue;
+            }
             if (semantic_reference) {
                 tgt = cbm_pipeline_lsp_target_node(ctx->gbuf, ctx->project_name,
                                                    semantic_reference->callee_qn, allow_tail);
@@ -252,6 +260,14 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
         cbm_site_answer_t scoped = {.verdict = CBM_SITE_NO_ANSWER};
         if (!tgt && !semantic_reference && !property_read) {
             scoped = cbm_pipeline_site_bind_usage(&site, usage, src);
+        }
+        /* #3497: a function's path through another module's `use` item names what
+         * that item leads to, and nothing by name (rust_scope.h). MUST match
+         * pass_parallel.c. */
+        if (lang == CBM_LANG_RUST && !tgt && !semantic_reference &&
+            cbm_rust_scope_usage(ctx->rust_scope, ctx->gbuf, src, usage, &tgt) ==
+                CBM_RUST_USE_REFUSED) {
+            continue;
         }
 
         /* A syntactically explicit reference remains useful when exact semantic
@@ -281,9 +297,10 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
                 (lang == CBM_LANG_SQL)
                     ? cbm_registry_resolve_lineage(ctx->registry, usage->ref_name, module_qn,
                                                    imp_keys, imp_vals, imp_count)
-                    : cbm_registry_resolve_ref(ctx->registry, usage->ref_name, module_qn, imp_keys,
-                                               imp_vals, imp_count, lang,
-                                               cbm_pipeline_caller_is_test(src, rel, lang));
+                    : cbm_registry_resolve_ref_scoped(
+                          ctx->registry, ctx->gbuf, usage->ref_name, cbm_usage_own_first(usage),
+                          usage->enclosing_func_qn, module_qn, imp_keys, imp_vals, imp_count, lang,
+                          cbm_pipeline_caller_is_test(src, rel, lang));
             if (!res.qualified_name || res.qualified_name[0] == '\0') {
                 continue;
             }
@@ -477,9 +494,10 @@ static int resolve_rw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result
             continue;
         }
 
-        cbm_resolution_t res =
-            cbm_registry_resolve_ref(ctx->registry, rw->var_name, module_qn, imp_keys, imp_vals,
-                                     imp_count, lang, cbm_pipeline_caller_is_test(src, rel, lang));
+        cbm_resolution_t res = cbm_registry_resolve_ref_scoped(
+            ctx->registry, ctx->gbuf, rw->var_name, !rw->of_other_type, rw->enclosing_func_qn,
+            module_qn, imp_keys, imp_vals, imp_count, lang,
+            cbm_pipeline_caller_is_test(src, rel, lang));
         if (!res.qualified_name || res.qualified_name[0] == '\0') {
             continue;
         }
@@ -503,8 +521,9 @@ static int resolve_rw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result
         /* VB member-access write/read (`x.Count = …`): as for the USAGE path
          * above (TZ member-access-resolution R1/A2). MUST match
          * pass_parallel.c. */
-        const char *rw_receiver = rw->vb_member ? rw->vb_member->receiver : NULL;
-        const char *rw_receiver_type = rw->vb_member ? rw->vb_member->receiver_type : NULL;
+        const CBMVbRwMember *vb_rw = cbm_vb_rw_member(result, r);
+        const char *rw_receiver = vb_rw ? vb_rw->ref.receiver : NULL;
+        const char *rw_receiver_type = vb_rw ? vb_rw->ref.receiver_type : NULL;
         if (lang == CBM_LANG_VISUALBASIC && rw->is_member_access && rw_receiver) {
             char caller_class[CBM_SZ_256];
             cbm_vb_caller_class(rw->enclosing_func_qn, caller_class, sizeof(caller_class));

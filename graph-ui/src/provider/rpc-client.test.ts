@@ -129,17 +129,19 @@ describe('die Werkzeuge, die von sich aus JSON liefern', () => {
         expect(snippet.start_line).toBe(23);
         expect(snippet.end_line).toBe(36);
         expect(snippet.source).toContain('export function createUser');
+        expect(snippet.store_generation).toBeUndefined();
     });
 
     it('bittet um vollen Quelltext, seit der Server Container sonst nur umreisst', async () => {
         const { client: c, rpc } = client([{
             tool: 'get_code_snippet',
-            json: { start_line: 1, end_line: 500, source: 'x\n', next_start_line: 501, original_end_line: 900, source_mode: 'full' },
+            json: { start_line: 1, end_line: 500, source: 'x\n', next_start_line: 501, original_end_line: 900, source_mode: 'full', store_generation: 'generation-1' },
         }]);
         const page = await c.getCodeSnippet(RECORDED_PROJECT, 'x', { startLine: 1, maxLines: 500 });
         expect(page.next_start_line).toBe(501);
         expect(page.original_end_line).toBe(900);
         expect(page.source_mode).toBe('full');
+        expect(page.store_generation).toBe('generation-1');
         expect(rpc.callsTo('get_code_snippet')[0]?.args).toMatchObject({ source_mode: 'full', start_line: 1, max_lines: 500 });
     });
 

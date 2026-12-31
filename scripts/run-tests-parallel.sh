@@ -248,7 +248,8 @@ shard_filter() {
             w["pipeline_d"] = 195
             w["pipeline"] = 185
             w["java_type_scope_b"] = 185
-            w["pipeline_c"] = 180
+            w["pipeline_c"] = 155
+            w["pipeline_e"] = 155
             w["lang_contract"] = 170
             w["pipeline_semantic_manifest_repro"] = 155
             w["java_type_scope"] = 155
@@ -288,6 +289,7 @@ shard_filter() {
             w["artifact"] = 48
             w["stack_overflow_a"] = 42
             w["conditional_variants"] = 42
+            w["update_repair"] = 30
             w["site_bind"] = 42
             w["watcher"] = 40
             w["grammar_probe_g"] = 38

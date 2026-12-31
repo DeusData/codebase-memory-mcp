@@ -1,0 +1,200 @@
+================================================================================
+Empty braced default arguments (#2482)
+================================================================================
+
+struct Options { int level; };
+void configure(Options options = {});
+void tune(int a, std::vector<int> values = {}, const Options &b = { });
+void take(Options &&options = {}) {}
+void unnamed(Options = {});
+struct Widget {
+  void resize(int width = {}, int height = {}) const;
+};
+template <Options O = {}> void apply();
+auto run = [](Options options = {}) {};
+
+--------------------------------------------------------------------------------
+
+(translation_unit
+  (struct_specifier
+    name: (type_identifier)
+    body: (field_declaration_list
+      (field_declaration
+        type: (primitive_type)
+        declarator: (field_identifier))))
+  (declaration
+    type: (primitive_type)
+    declarator: (function_declarator
+      declarator: (identifier)
+      parameters: (parameter_list
+        (optional_parameter_declaration
+          type: (type_identifier)
+          declarator: (identifier)
+          default_value: (initializer_list)))))
+  (declaration
+    type: (primitive_type)
+    declarator: (function_declarator
+      declarator: (identifier)
+      parameters: (parameter_list
+        (parameter_declaration
+          type: (primitive_type)
+          declarator: (identifier))
+        (optional_parameter_declaration
+          type: (qualified_identifier
+            scope: (namespace_identifier)
+            name: (template_type
+              name: (type_identifier)
+              arguments: (template_argument_list
+                (type_descriptor
+                  type: (primitive_type)))))
+          declarator: (identifier)
+          default_value: (initializer_list))
+        (optional_parameter_declaration
+          (type_qualifier)
+          type: (type_identifier)
+          declarator: (reference_declarator
+            (identifier))
+          default_value: (initializer_list)))))
+  (function_definition
+    type: (primitive_type)
+    declarator: (function_declarator
+      declarator: (identifier)
+      parameters: (parameter_list
+        (optional_parameter_declaration
+          type: (type_identifier)
+          declarator: (reference_declarator
+            (identifier))
+          default_value: (initializer_list))))
+    body: (compound_statement))
+  (declaration
+    type: (primitive_type)
+    declarator: (function_declarator
+      declarator: (identifier)
+      parameters: (parameter_list
+        (optional_parameter_declaration
+          type: (type_identifier)
+          default_value: (initializer_list)))))
+  (struct_specifier
+    name: (type_identifier)
+    body: (field_declaration_list
+      (field_declaration
+        type: (primitive_type)
+        declarator: (function_declarator
+          declarator: (field_identifier)
+          parameters: (parameter_list
+            (optional_parameter_declaration
+              type: (primitive_type)
+              declarator: (identifier)
+              default_value: (initializer_list))
+            (optional_parameter_declaration
+              type: (primitive_type)
+              declarator: (identifier)
+              default_value: (initializer_list)))
+          (type_qualifier)))))
+  (template_declaration
+    parameters: (template_parameter_list
+      (optional_parameter_declaration
+        type: (type_identifier)
+        declarator: (identifier)
+        default_value: (initializer_list)))
+    (declaration
+      type: (primitive_type)
+      declarator: (function_declarator
+        declarator: (identifier)
+        parameters: (parameter_list))))
+  (declaration
+    type: (placeholder_type_specifier
+      (auto))
+    declarator: (init_declarator
+      declarator: (identifier)
+      value: (lambda_expression
+        captures: (lambda_capture_specifier)
+        declarator: (lambda_declarator
+          parameters: (parameter_list
+            (optional_parameter_declaration
+              type: (type_identifier)
+              declarator: (identifier)
+              default_value: (initializer_list))))
+        body: (compound_statement)))))
+
+================================================================================
+Control: default arguments with a value and braced initializers
+================================================================================
+
+void plain(int a = 1, int b = a + 2);
+void typed(Options options = Options{}, std::vector<int> values = std::vector<int>{1, 2});
+struct Holder {
+  int count = {};
+  int list[2] = {1, 2};
+};
+Options empty = {};
+
+--------------------------------------------------------------------------------
+
+(translation_unit
+  (declaration
+    type: (primitive_type)
+    declarator: (function_declarator
+      declarator: (identifier)
+      parameters: (parameter_list
+        (optional_parameter_declaration
+          type: (primitive_type)
+          declarator: (identifier)
+          default_value: (number_literal))
+        (optional_parameter_declaration
+          type: (primitive_type)
+          declarator: (identifier)
+          default_value: (binary_expression
+            left: (identifier)
+            right: (number_literal))))))
+  (declaration
+    type: (primitive_type)
+    declarator: (function_declarator
+      declarator: (identifier)
+      parameters: (parameter_list
+        (optional_parameter_declaration
+          type: (type_identifier)
+          declarator: (identifier)
+          default_value: (compound_literal_expression
+            type: (type_identifier)
+            value: (initializer_list)))
+        (optional_parameter_declaration
+          type: (qualified_identifier
+            scope: (namespace_identifier)
+            name: (template_type
+              name: (type_identifier)
+              arguments: (template_argument_list
+                (type_descriptor
+                  type: (primitive_type)))))
+          declarator: (identifier)
+          default_value: (compound_literal_expression
+            type: (qualified_identifier
+              scope: (namespace_identifier)
+              name: (template_type
+                name: (type_identifier)
+                arguments: (template_argument_list
+                  (type_descriptor
+                    type: (primitive_type)))))
+            value: (initializer_list
+              (number_literal)
+              (number_literal)))))))
+  (struct_specifier
+    name: (type_identifier)
+    body: (field_declaration_list
+      (field_declaration
+        type: (primitive_type)
+        declarator: (field_identifier)
+        default_value: (initializer_list))
+      (field_declaration
+        type: (primitive_type)
+        declarator: (array_declarator
+          declarator: (field_identifier)
+          size: (number_literal))
+        default_value: (initializer_list
+          (number_literal)
+          (number_literal)))))
+  (declaration
+    type: (type_identifier)
+    declarator: (init_declarator
+      declarator: (identifier)
+      value: (initializer_list))))

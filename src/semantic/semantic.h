@@ -123,6 +123,18 @@ void cbm_sem_normalize(cbm_sem_vec_t *v);
 /* Add src to dst: dst[i] += scale * src[i]. */
 void cbm_sem_vec_add_scaled(cbm_sem_vec_t *dst, const cbm_sem_vec_t *src, float scale);
 
+/* Token `i` of a composition: its vector and its weight, or false when the
+ * token is unknown. */
+typedef bool (*cbm_sem_token_vec_fn)(const void *ud, int i, const cbm_sem_vec_t **vec,
+                                     float *weight);
+
+/* The one composition a node's RI vector and a semantic_query keyword share:
+ * the weighted sum of the vectors of the known tokens among `count`, added
+ * into `out`. Returns how many were known. A node weighs its tokens by corpus
+ * IDF (pass_semantic_edges.c), a query keyword by the IDF stored with each
+ * token vector (store.c), so a query word lands where the index put it. */
+int cbm_sem_compose(cbm_sem_vec_t *out, int count, cbm_sem_token_vec_fn get, const void *ud);
+
 /* ── Per-function semantic data ──────────────────────────────────── */
 
 /* All computed signals for one function. */

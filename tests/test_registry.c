@@ -323,6 +323,33 @@ TEST(registry_label_of) {
 
 /* A read, write or value reference that resolved to a Method goes to the
  * method's fenced `#field` twin when the class has one; nothing else moves. */
+/* A call skips the field beside the method of its own name, and only that
+ * one. `specs_` and `format` of a C++ template specialization share the
+ * cut-off name `p.std.formatter<`: the field has a fence, but no method of its
+ * name, so a name lookup of `specs_` still finds it. */
+TEST(registry_field_beside_method) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "count", "p.m.C.count", "Method", false);
+    cbm_registry_add(r, "count", "p.m.C.count#field", "Field", false);
+    cbm_registry_add(r, "format", "p.std.formatter<", "Method", false);
+    cbm_registry_add(r, "specs_", "p.std.formatter<#field", "Field", false);
+    cbm_registry_add(r, "specs_", "p.other.Box.specs_", "Field", false);
+    cbm_registry_add(r, "lone", "p.m.C.lone#field", "Field", false);
+    ASSERT(cbm_registry_field_beside_method(r, "p.m.C.count#field", "count"));
+    ASSERT(!cbm_registry_field_beside_method(r, "p.m.C.count", "count"));
+    ASSERT(!cbm_registry_field_beside_method(r, "p.std.formatter<#field", "specs_"));
+    ASSERT(!cbm_registry_field_beside_method(r, "p.m.C.lone#field", "lone"));
+    ASSERT(!cbm_registry_field_beside_method(r, "p.m.C.count#field", "ount"));
+
+    cbm_resolution_t res = cbm_registry_resolve(r, "count", "p.run", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "p.m.C.count");
+    ASSERT_STR_EQ(res.strategy, "unique_name");
+    res = cbm_registry_resolve(r, "specs_", "p.std", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "p.std.formatter<#field");
+    cbm_registry_free(r);
+    PASS();
+}
+
 TEST(registry_value_target_field_twin) {
     cbm_registry_t *r = cbm_registry_new();
     cbm_registry_add(r, "count", "p.C.count", "Method", false);
@@ -1535,7 +1562,8 @@ TEST(reach_cache_memo_matches_uncached_across_files) {
         int nimports = io ? 1 : 2;
         bool expect[NCANDS];
         for (int i = 0; i < NCANDS; i++) {
-            expect[i] = cbm_registry_is_import_reachable(cands[i], imports, nimports);
+            expect[i] =
+                cbm_registry_is_import_reachable(cands[i], imports, nimports, CBM_LANG_COUNT);
         }
         /* the uncached answers really differ between the files */
         ASSERT_EQ(expect[0], io);
@@ -1544,7 +1572,9 @@ TEST(reach_cache_memo_matches_uncached_across_files) {
         cbm_registry_reach_cache_begin(8);
         for (int pass = 0; pass < 2; pass++) { /* the second pass is served by the memo */
             for (int i = 0; i < NCANDS; i++) {
-                ASSERT_EQ(cbm_registry_is_import_reachable(cands[i], imports, nimports), expect[i]);
+                ASSERT_EQ(
+                    cbm_registry_is_import_reachable(cands[i], imports, nimports, CBM_LANG_COUNT),
+                    expect[i]);
             }
         }
         cbm_registry_reach_cache_end();
@@ -3039,6 +3069,36 @@ TEST(python_builtin_member_table_matches_builtin_type_methods) {
     ASSERT_FALSE(cbm_python_is_builtin_member("describe"));
     ASSERT_FALSE(cbm_python_is_builtin_member(NULL));
     ASSERT_FALSE(cbm_python_is_builtin_member(""));
+    PASS();
+}
+
+/* After an LSP answer that named the caller itself, only an answer explained
+ * by more than the bare name may replace it: an explaining strategy, or a
+ * callee written as a path that does not start at `Self`. */
+TEST(self_target_fallback_explained_only_beyond_the_bare_name) {
+    const char *explained[] = {"import_map",       "import_map_suffix",  "qualified_suffix",
+                               "lexical_scope",    "php_psr4",           "php_namespace_path",
+                               "vb_receiver_type", "vb_receiver_member", "vb_extension",
+                               "vb_self_member"};
+    for (size_t i = 0; i < sizeof(explained) / sizeof(explained[0]); i++) {
+        ASSERT_TRUE(cbm_registry_self_target_fallback_explained(explained[i], NULL));
+    }
+    const char *by_name[] = {"suffix_match", "unique_name", "field_type_hint", "fuzzy",
+                             "same_module"};
+    for (size_t i = 0; i < sizeof(by_name) / sizeof(by_name[0]); i++) {
+        ASSERT_FALSE(cbm_registry_self_target_fallback_explained(by_name[i], NULL));
+    }
+    /* A path explains a name-only pick, unless it starts at the caller's own
+     * type. */
+    ASSERT_TRUE(cbm_registry_self_target_fallback_explained("suffix_match", "launchd::status"));
+    ASSERT_TRUE(cbm_registry_self_target_fallback_explained("unique_name", "svc::status"));
+    ASSERT_FALSE(cbm_registry_self_target_fallback_explained("suffix_match", "Self::area"));
+    ASSERT_FALSE(cbm_registry_self_target_fallback_explained("suffix_match", "area"));
+    ASSERT_FALSE(cbm_registry_self_target_fallback_explained("same_module", "self.area"));
+    ASSERT_FALSE(cbm_registry_self_target_fallback_explained(NULL, "launchd::status"));
+    ASSERT_FALSE(cbm_registry_self_target_fallback_explained("", "launchd::status"));
+    ASSERT_FALSE(cbm_registry_self_target_fallback_explained(NULL, NULL));
+    ASSERT_FALSE(cbm_registry_self_target_fallback_explained("", NULL));
     PASS();
 }
 
@@ -5362,7 +5422,254 @@ TEST(typed_only_mark_reached_by_a_possible_scope_answer) {
     PASS();
 }
 
+/* C++ bare calls found by name alone (unique_name / suffix_match) must not
+ * bind a Method of an unrelated class (#3475), while keeping same-class,
+ * nested-class, derived-class, constructor, qualified, LSP-resolved, and
+ * namespace-as-method (#3474) calls. */
+TEST(cpp_bare_method_call_policy_issue3475) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/repo");
+    ASSERT_NOT_NULL(gb);
+    cbm_gbuf_upsert_node(gb, "Class", "QueueTraits", "proj.traits.QueueTraits", "traits.h", 1, 3,
+                         "{}");
+    cbm_gbuf_upsert_node(gb, "Class", "Reader", "proj.reader.Reader", "reader.h", 1, 10, "{}");
+    cbm_gbuf_upsert_node(gb, "Class", "Inner", "proj.reader.Reader.Inner", "reader.h", 5, 8, "{}");
+    cbm_gbuf_upsert_node(gb, "Class", "Base", "proj.base.Base", "base.h", 1, 4, "{}");
+    cbm_gbuf_upsert_node(gb, "Class", "Mid", "proj.base.Mid", "base.h", 5, 6,
+                         "{\"base_classes\":[\"public Base<int>\"]}");
+    cbm_gbuf_upsert_node(gb, "Class", "Derived", "proj.reader.Derived", "reader.h", 11, 14,
+                         "{\"base_classes\":[\"ns::Mid\"]}");
+    /* the callers and the target, as the graph holds them */
+    cbm_gbuf_upsert_node(gb, "Method", "free", "proj.traits.QueueTraits.free", "traits.h", 2, 2,
+                         "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "Done", "proj.reader.Reader.Done", "reader.h", 2, 2, "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "Self", "proj.reader.Reader.Self", "reader.h", 3, 3, "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "InDone", "proj.reader.Reader.Inner.InDone", "reader.h", 6,
+                         6, "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "Run", "proj.reader.Derived.Run", "reader.h", 12, 12, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "free_func", "proj.reader.free_func", "reader.cc", 1, 1,
+                         "{}");
+
+    /* Unrelated class method via unique_name or suffix_match -> drop */
+    ASSERT_TRUE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.reader", "free", "Method", "proj.reader.Reader.Done",
+        "proj.traits.QueueTraits.free", "unique_name"));
+    ASSERT_TRUE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.reader", "free", "Method", "proj.reader.Reader.Done",
+        "proj.traits.QueueTraits.free", "suffix_match"));
+    /* Free function calling unrelated class method -> drop */
+    ASSERT_TRUE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.reader", "free", "Method", "proj.reader.free_func",
+        "proj.traits.QueueTraits.free", "unique_name"));
+
+    /* Same class -> keep */
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.reader", "Done", "Method", "proj.reader.Reader.Self",
+        "proj.reader.Reader.Done", "unique_name"));
+    /* Nested class reaching outer class -> keep */
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.reader", "Self", "Method", "proj.reader.Reader.Inner.InDone",
+        "proj.reader.Reader.Self", "unique_name"));
+    /* Transitive derived class (Derived -> ns::Mid -> public Base<int>) -> keep */
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.reader", "base_helper", "Method", "proj.reader.Derived.Run",
+        "proj.base.Base.base_helper", "unique_name"));
+
+    /* Constructor call -> keep */
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.other", "Reader", "Method", "proj.other.Other.Make",
+        "proj.reader.Reader.Reader", "unique_name"));
+    /* Qualified / member calls -> keep */
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.reader", "QueueTraits::free", "Method", "proj.reader.Reader.Qual",
+        "proj.traits.QueueTraits.free", "unique_name"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.reader", "q.free", "Method", "proj.reader.Reader.Qual",
+        "proj.traits.QueueTraits.free", "unique_name"));
+    /* LSP-resolved edge -> keep */
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.reader", "free", "Method", "proj.reader.Reader.Done",
+        "proj.traits.QueueTraits.free", "lsp_override"));
+    /* Namespace function stored as Method (#3474: no type-like node named myns) -> keep */
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.reader", "ns_fn", "Method", "proj.reader.Reader.Done",
+        "proj.reader.myns.ns_fn", "unique_name"));
+    /* Non-Method target or non-C++ language -> keep */
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.reader", "free", "Function", "proj.reader.Reader.Done",
+        "proj.traits.QueueTraits.free", "unique_name"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_JAVA, "proj.reader", "free",
+                                                   "Method", "proj.reader.Reader.Done",
+                                                   "proj.traits.QueueTraits.free", "unique_name"));
+
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
+/* The rule drops only where every fact is clean (#3475 review): a free
+ * function, a test body with a clean GoogleTest fixture, or a method of
+ * base-less classes found by exact QN; QNs split outside <...> and at "::";
+ * a File, Class or out-of-line caller, any base, a parse-uncertain node, a
+ * fixture that is unclear, and GoogleTest's own class keep. */
+TEST(cpp_bare_method_call_clean_facts_only_issue3475) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/repo");
+    ASSERT_NOT_NULL(gb);
+    const char *T = "proj.traits.QueueTraits.free";
+    const char *U = "{\"parse_uncertain\":\"true\"}";
+    cbm_gbuf_upsert_node(gb, "Class", "QueueTraits", "proj.traits.QueueTraits", "traits.h", 1, 5,
+                         "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "free", T, "traits.h", 2, 2, "{}");
+    /* callers */
+    cbm_gbuf_upsert_node(gb, "Function", "launch", "proj.k.launch", "k.cu", 1, 1, "{}");
+    cbm_gbuf_upsert_node(gb, "File", "app.cpp", "proj.app.__file__", "app.cpp", 1, 9, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "broken", "proj.app.broken", "app.cpp", 2, 3, U);
+    cbm_gbuf_upsert_node(gb, "Class", "Child", "proj.c.Child", "c.h", 1, 5,
+                         "{\"base_classes\":[\"public Plain\"]}");
+    cbm_gbuf_upsert_node(gb, "Method", "Run", "proj.c.Child.Run", "c.h", 2, 2, "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "Out", "proj.src.impl.Reader.Out", "impl.cpp", 1, 1, "{}");
+    cbm_gbuf_upsert_node(gb, "Class", "Gen", "proj.g.Gen", "g.h", 1, 9, "{}");
+    cbm_gbuf_upsert_node(gb, "Class", "It<Seq<I...>>", "proj.g.Gen.It<Seq<I...>>", "g.h", 2, 8,
+                         "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "Advance", "proj.g.Gen.It<Seq<I...>>.Advance", "g.h", 3, 3,
+                         "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "Compute", "proj.g.Gen.It<Seq<I...>>.Compute", "g.h", 4, 4,
+                         "{}");
+    cbm_gbuf_upsert_node(gb, "Class", "Outer", "proj.o.Outer", "o.h", 1, 9, "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "Run", "proj.o.Outer.Run", "o.cc", 1, 3, "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "helper", "proj.o.Outer.helper", "o.h", 2, 2, "{}");
+    cbm_gbuf_upsert_node(gb, "Class", "Outer::State", "proj.o.Outer::State", "o.cc", 4, 8, "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "State", "proj.o.Outer::State.State", "o.cc", 5, 5, "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "size", "proj.o.Outer::State.size", "o.cc", 6, 6, "{}");
+    cbm_gbuf_upsert_node(gb, "Class", "Odd", "proj.u.Odd", "u.h", 1, 5, U);
+    cbm_gbuf_upsert_node(gb, "Method", "go", "proj.u.Odd.go", "u.h", 2, 2, "{}");
+    /* test bodies and fixtures */
+    cbm_gbuf_upsert_node(gb, "Class", "DBTest", "proj.t.DBTest", "t.cc", 1, 4,
+                         "{\"base_classes\":[\"public ::testing::Test\"]}");
+    cbm_gbuf_upsert_node(gb, "Method", "Put", "proj.t.DBTest.Put", "t.cc", 2, 2, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "TEST_F_DBTest_A", "proj.t.TEST_F_DBTest_A", "t.cc", 5, 6,
+                         "{\"test_fixture\":\"DBTest\"}");
+    cbm_gbuf_upsert_node(gb, "Class", "Derived", "proj.t.Derived", "t.cc", 7, 8,
+                         "{\"base_classes\":[\"public DBTest\"]}");
+    cbm_gbuf_upsert_node(gb, "Function", "TEST_F_Derived_B", "proj.t.TEST_F_Derived_B", "t.cc", 9,
+                         10, "{\"test_fixture\":\"Derived\"}");
+    cbm_gbuf_upsert_node(gb, "Function", "TEST_F_Ghost_C", "proj.t.TEST_F_Ghost_C", "t.cc", 11, 12,
+                         "{\"test_fixture\":\"Ghost\"}");
+    cbm_gbuf_upsert_node(gb, "Function", "TEST_Suite_D", "proj.t.TEST_Suite_D", "t.cc", 13, 14,
+                         "{}");
+    cbm_gbuf_upsert_node(gb, "Class", "Test", "proj.gt.testing.Test", "gtest.h", 1, 9, "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "RecordProperty", "proj.gt.testing.Test.RecordProperty",
+                         "gtest.h", 2, 2, "{}");
+
+    /* Clean: a free function (CUDA too), a method of base-less classes split
+     * outside <...>, a TEST body, a TEST_F body whose fixture is clean. */
+    ASSERT_TRUE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CUDA, "proj.k", "free", "Method",
+                                                  "proj.k.launch", T, "unique_name"));
+    ASSERT_TRUE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.g", "free", "Method",
+                                                  "proj.g.Gen.It<Seq<I...>>.Advance", T,
+                                                  "suffix_match"));
+    ASSERT_TRUE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.t", "free", "Method",
+                                                  "proj.t.TEST_Suite_D", T, "unique_name"));
+    ASSERT_TRUE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.t", "free", "Method",
+                                                  "proj.t.TEST_F_DBTest_A", T, "unique_name"));
+
+    /* The owner encloses the caller: across <...> (A) and "::" (B2), or as
+     * the fixture; a constructor named through "::" (B2). */
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.g", "Compute", "Method", "proj.g.Gen.It<Seq<I...>>.Advance",
+        "proj.g.Gen.It<Seq<I...>>.Compute", "unique_name"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.o", "helper", "Method",
+                                                   "proj.o.Outer::State.size",
+                                                   "proj.o.Outer.helper", "unique_name"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.o", "State", "Method",
+                                                   "proj.o.Outer.Run", "proj.o.Outer::State.State",
+                                                   "suffix_match"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.t", "Put", "Method",
+                                                   "proj.t.TEST_F_DBTest_A", "proj.t.DBTest.Put",
+                                                   "unique_name"));
+
+    /* Unclear: a File caller (C3), a parse-uncertain caller (E) or class, a
+     * class with a base, a method whose class is no node, a fixture with a
+     * project base or naming no type, GoogleTest's own class. */
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.app", "free", "Method",
+                                                   "proj.app.__file__", T, "unique_name"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.app", "free", "Method",
+                                                   "proj.app.broken", T, "unique_name"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.u", "free", "Method",
+                                                   "proj.u.Odd.go", T, "unique_name"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.c", "free", "Method",
+                                                   "proj.c.Child.Run", T, "unique_name"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.src.impl", "free",
+                                                   "Method", "proj.src.impl.Reader.Out", T,
+                                                   "unique_name"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.t", "free", "Method",
+                                                   "proj.t.TEST_F_Derived_B", T, "unique_name"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.t", "free", "Method",
+                                                   "proj.t.TEST_F_Ghost_C", T, "unique_name"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.t", "RecordProperty", "Method", "proj.t.TEST_Suite_D",
+        "proj.gt.testing.Test.RecordProperty", "unique_name"));
+    /* C is out. */
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_C, "proj.k", "free", "Method",
+                                                   "proj.k.launch", T, "unique_name"));
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
+/* A relabel is seen by every lookup, and only a symbol with the old label
+ * changes; a second registration of the QN changes nothing (#3474). */
+TEST(registry_relabel_changes_one_symbol) {
+    cbm_registry_t *r = cbm_registry_new();
+    ASSERT_NOT_NULL(r);
+    cbm_registry_add_lang(r, "g", "p.ns.ns.g", "Method", CBM_LANG_CPP, false);
+    cbm_registry_add_lang(r, "h", "p.ns.ns.h", "Variable", CBM_LANG_CPP, false);
+    cbm_registry_add_lang(r, "g", "p.ns.ns.g", "Function", CBM_LANG_CPP, false);
+    ASSERT_STR_EQ(cbm_registry_label_of(r, "p.ns.ns.g"), "Method");
+    cbm_registry_relabel(r, "p.ns.ns.g", "Method", "Function");
+    cbm_registry_relabel(r, "p.ns.ns.h", "Method", "Function");
+    cbm_registry_relabel(r, "p.absent", "Method", "Function");
+    ASSERT_STR_EQ(cbm_registry_label_of(r, "p.ns.ns.g"), "Function");
+    ASSERT_STR_EQ(cbm_registry_label_of(r, "p.ns.ns.h"), "Variable");
+    ASSERT_NULL(cbm_registry_label_of(r, "p.absent"));
+    ASSERT_EQ(cbm_registry_size(r), 2);
+    const char **qns = NULL;
+    int count = 0;
+    cbm_registry_find_by_name(r, "g", &qns, &count);
+    ASSERT_EQ(count, 1);
+    ASSERT_STR_EQ(qns[0], "p.ns.ns.g");
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* A Java or Kotlin import reaches a candidate by whole segments of the names,
+ * an import of another language also by a part of one. */
+TEST(import_reach_ends_at_segments) {
+    const CBMLanguage jvm[] = {CBM_LANG_JAVA, CBM_LANG_KOTLIN};
+    const char *order[] = {"proj.p.Order"};
+    const char *part[] = {"p.Order"};
+    /* The value can be the longer name, and can be a part of the path. */
+    const char *file[] = {"proj.p.Order.__file__"};
+    const char *package[] = {"com.x.p"};
+    for (int i = 0; i < 2; i++) {
+        ASSERT_TRUE(cbm_registry_is_import_reachable("proj.p.Order.id", order, 1, jvm[i]));
+        ASSERT_TRUE(cbm_registry_is_import_reachable("proj.p.Order.Line.id", order, 1, jvm[i]));
+        ASSERT_FALSE(cbm_registry_is_import_reachable("proj.p.OrderItem.id", order, 1, jvm[i]));
+        ASSERT_TRUE(cbm_registry_is_import_reachable("proj.p.Order.id", part, 1, jvm[i]));
+        ASSERT_FALSE(cbm_registry_is_import_reachable("proj.pp.Order.id", part, 1, jvm[i]));
+        ASSERT_TRUE(cbm_registry_is_import_reachable("proj.p.Order.id", file, 1, jvm[i]));
+        ASSERT_FALSE(cbm_registry_is_import_reachable("proj.p.Ord.id", file, 1, jvm[i]));
+        ASSERT_TRUE(
+            cbm_registry_is_import_reachable("proj.src.com.x.p.Order.id", package, 1, jvm[i]));
+        ASSERT_FALSE(
+            cbm_registry_is_import_reachable("proj.src.com.x.pay.Order.id", package, 1, jvm[i]));
+        /* The first place the text stands in is not a whole name, a later one is. */
+        ASSERT_TRUE(cbm_registry_is_import_reachable("proj.com.x.pay.com.x.p.Order.id", package, 1,
+                                                     jvm[i]));
+    }
+    ASSERT_TRUE(cbm_registry_is_import_reachable("proj.p.OrderItem.id", order, 1, CBM_LANG_RUST));
+    PASS();
+}
+
 SUITE(registry) {
+    RUN_TEST(import_reach_ends_at_segments);
     RUN_TEST(python_symbol_scope_len_preserves_file_identity);
     RUN_TEST(registry_python_package_scope_is_explicit);
     RUN_TEST(registry_python_scope_keeps_import_precedence_and_raw_scoring);
@@ -5397,6 +5704,7 @@ SUITE(registry) {
     RUN_TEST(registry_test_double_path_table);
     RUN_TEST(registry_swift_overload_choice_uses_stored_verdicts);
     RUN_TEST(registry_label_of);
+    RUN_TEST(registry_field_beside_method);
     RUN_TEST(registry_value_target_field_twin);
     RUN_TEST(registry_find_by_name);
     RUN_TEST(registry_no_duplicates);
@@ -5524,6 +5832,7 @@ SUITE(registry) {
     RUN_TEST(dynamic_suppress_drops_weak_method_matches);
     RUN_TEST(dynamic_suppress_keeps_high_confidence_and_non_methods);
     RUN_TEST(python_builtin_member_table_matches_builtin_type_methods);
+    RUN_TEST(self_target_fallback_explained_only_beyond_the_bare_name);
     RUN_TEST(weak_member_unique_name_exempt_is_python_self_rooted_unique_and_specific_only);
     RUN_TEST(local_binding_suppress_drops_weak_shadowed_bare_calls);
     RUN_TEST(local_binding_suppress_keeps_unshadowed_and_strong_strategies);
@@ -5547,4 +5856,7 @@ SUITE(registry) {
     RUN_TEST(registry_fsharp_dotnet_member_guess_suppressed);
     RUN_TEST(registry_resolve_ocaml_enclosing_modules);
     RUN_TEST(fqn_symbol_prefix_len_matches_fqn_compute);
+    RUN_TEST(cpp_bare_method_call_policy_issue3475);
+    RUN_TEST(cpp_bare_method_call_clean_facts_only_issue3475);
+    RUN_TEST(registry_relabel_changes_one_symbol);
 }

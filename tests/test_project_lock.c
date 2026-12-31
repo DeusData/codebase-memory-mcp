@@ -21,7 +21,7 @@ static void project_lock_test_release(cbm_project_lock_lease_t **lease) {
 TEST(project_lock_coordinates_instances_projects_wildcard_and_case_aliases) {
     char runtime_parent[PROJECT_LOCK_TEST_PATH_CAP];
     (void)snprintf(runtime_parent, sizeof(runtime_parent), "%s/cbm-project-lock-XXXXXX",
-                   cbm_tmpdir());
+                   cbm_shared_tmpdir());
     ASSERT_NOT_NULL(cbm_mkdtemp(runtime_parent));
 
     cbm_daemon_ipc_endpoint_t *endpoint =

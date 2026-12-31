@@ -35,6 +35,8 @@ static void extract_type_params_from_ast(CBMArena *arena, CBMTypeRegistry *reg, 
                                          const char *source, const char *module_qn);
 static const char *go_embedded_spelling(const char **next, size_t *len);
 static const char *go_embedded_field_name(CBMArena *a, const char *s, size_t len);
+static const char **go_local_embedded_qns(CBMArena *a, const char *embedded, const char *module_qn);
+static int go_pipe_pieces(const char *s);
 
 // --- Initialization ---
 
@@ -511,6 +513,81 @@ static const CBMRegisteredFunc *go_lookup_func_callable(const CBMTypeRegistry *r
     return f && (f->flags & CBM_FUNC_FLAG_VALUE) ? NULL : f;
 }
 
+#define GO_GRPC_PATH "google.golang.org/grpc"
+
+/* Whether a type is grpc-go's connection. The type of a field or a result whose
+ * package is outside the project is spelled "<declaring package>.<alias>.<type>".
+ * This file's imports tell what the alias is; the cross-file run has only those
+ * of project packages, and there the package's own name, "grpc", must do. */
+static bool go_is_grpc_conn(GoLSPContext *ctx, const CBMType *type) {
+    if (type->kind == CBM_TYPE_POINTER) {
+        type = cbm_type_deref(type);
+    }
+    const char *qn = type->kind == CBM_TYPE_NAMED ? type->data.named.qualified_name : NULL;
+    const char *name = qn ? strrchr(qn, '.') : NULL;
+    if (!name || (strcmp(name, ".ClientConn") != 0 && strcmp(name, ".ClientConnInterface") != 0)) {
+        return false;
+    }
+    const char *package = cbm_arena_strndup(ctx->arena, qn, (size_t)(name - qn));
+    if (strcmp(package, GO_GRPC_PATH) == 0) {
+        return true;
+    }
+    const char *alias = strrchr(package, '.');
+    if (!alias || cbm_registry_lookup_type(ctx->registry, qn)) {
+        return false; /* a registered type is the project's own */
+    }
+    const char *path = resolve_import(ctx, alias + 1);
+    return path ? strcmp(path, GO_GRPC_PATH) == 0 : strcmp(alias, ".grpc") == 0;
+}
+
+/* The type a call into a gRPC package outside the project returns, by the names
+ * grpc-go and protoc-gen-go-grpc give their functions: grpc.NewClient, Dial and
+ * DialContext open a connection, and New<X>ServiceClient(connection) makes the
+ * <X>ServiceClient of its package. NULL for any other call: an argument that is
+ * not known to be a connection proves nothing about the constructor. */
+static const CBMType *go_grpc_call_type(GoLSPContext *ctx, TSNode func_node, TSNode args_node) {
+    static const char service_client[] = "ServiceClient";
+    if (strcmp(ts_node_type(func_node), "selector_expression") != 0) {
+        return NULL;
+    }
+    TSNode operand = ts_node_child_by_field_name(func_node, "operand", 7);
+    TSNode field = ts_node_child_by_field_name(func_node, "field", 5);
+    if (ts_node_is_null(operand) || ts_node_is_null(field) ||
+        strcmp(ts_node_type(operand), "identifier") != 0) {
+        return NULL;
+    }
+    const char *alias = lsp_node_text(ctx, operand);
+    const char *func = lsp_node_text(ctx, field);
+    if (!alias || !func || cbm_scope_contains(ctx->current_scope, alias)) {
+        return NULL;
+    }
+    const char *path = resolve_import(ctx, alias);
+    if (!path) {
+        /* The cross-file run, which alone knows a field declared in another
+         * file, has no imports from outside the project. */
+        path = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->package_qn, alias);
+    }
+    if (strcmp(path, GO_GRPC_PATH) == 0 &&
+        (strcmp(func, "NewClient") == 0 || strcmp(func, "Dial") == 0 ||
+         strcmp(func, "DialContext") == 0)) {
+        const CBMType *results[] = {
+            cbm_type_pointer(ctx->arena, cbm_type_named(ctx->arena, GO_GRPC_PATH ".ClientConn")),
+            cbm_type_builtin(ctx->arena, "error")};
+        return cbm_type_tuple(ctx->arena, results, 2);
+    }
+    size_t len = strlen(func);
+    size_t suffix = sizeof(service_client) - 1;
+    if (strncmp(func, "New", 3) != 0 || len <= 3 + suffix ||
+        strcmp(func + len - suffix, service_client) != 0 || ts_node_is_null(args_node) ||
+        ts_node_named_child_count(args_node) != 1) {
+        return NULL;
+    }
+    if (!go_is_grpc_conn(ctx, go_eval_expr_type(ctx, ts_node_named_child(args_node, 0)))) {
+        return NULL;
+    }
+    return cbm_type_named(ctx->arena, cbm_arena_sprintf(ctx->arena, "%s.%s", path, func + 3));
+}
+
 const CBMType *go_eval_expr_type(GoLSPContext *ctx, TSNode node) {
     if (ts_node_is_null(node))
         return cbm_type_unknown();
@@ -848,7 +925,8 @@ const CBMType *go_eval_expr_type(GoLSPContext *ctx, TSNode node) {
             }
         }
 
-        return cbm_type_unknown();
+        const CBMType *grpc_type = go_grpc_call_type(ctx, func_node, args_node);
+        return grpc_type ? grpc_type : cbm_type_unknown();
     }
 
     // --- Composite literal: Type{...} ---
@@ -1112,12 +1190,21 @@ static const char *go_requalify_via_imports(GoLSPContext *ctx, const char *type_
  * (two embedded types with a method of that name, a field and a method) is
  * no selection at all. An alias is its target, at the same depth. The walk is
  * breadth-first and visits each type once; max_depth is the depth the
- * depth-first walks it replaces went to. The one member, or none. */
+ * depth-first walks it replaces went to. The one member, or none.
+ *
+ * An interface has the methods of the interfaces it embeds as its own, so they
+ * are searched at its depth. A method the interface spells itself is that one;
+ * a method two embedded interfaces declare is no single declaration: none. When
+ * an embedded interface is not in the registry (the one-file pass does not see
+ * other files), whether it declares the method too is not known: none, `open`.
+ * That does not touch a member of another type at the same depth: with both, the
+ * selection would not compile. */
 typedef struct {
     const CBMRegisteredFunc *method;
     const CBMType *field;
     const char *field_owner; /* the type declaring the field */
     int found;               /* distinct members at the shallowest depth with any */
+    bool open;               /* an interface on the way embeds a type the registry lacks */
 } go_member_t;
 
 enum { GO_FIELD_LOOKUP_DEPTH = 5 }; /* the depth go_lookup_field always went to */
@@ -1205,55 +1292,91 @@ static void go_member_push(CBMArena *a, CBMHashTable *seen, const char ***level,
     (*level)[(*count)++] = qn;
 }
 
+/* The walk of go_select_member: the types it met, those of the depth it is at
+ * and those of the next one. */
+typedef struct {
+    CBMHashTable *seen;
+    const char **level;
+    int count;
+    int cap;
+    const char **next;
+    int next_count;
+    int next_cap;
+} go_member_walk_t;
+
+/* Note the member `name` of the type `t`, or of the type it is an alias of, and
+ * queue what that embeds: the interfaces of an interface at the same depth, all
+ * else at the next one. False when the registry does not have the type. */
+static bool go_member_look(GoLSPContext *ctx, go_member_walk_t *w, go_member_t *m, const char *t,
+                           const char *name) {
+    while (t) {
+        const CBMRegisteredFunc *own = cbm_registry_lookup_method(ctx->registry, t, name);
+        go_member_note(m, own, NULL, NULL);
+        const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, t);
+        if (!rt) {
+            return false;
+        }
+        const CBMType *field = go_own_field(rt, name);
+        if (field) {
+            go_member_note(m, NULL, field, t);
+        }
+        for (int e = 0; rt->embedded_types && rt->embedded_types[e]; e++) {
+            if (!rt->is_interface) {
+                go_member_push(ctx->arena, w->seen, &w->next, &w->next_count, &w->next_cap,
+                               rt->embedded_types[e]);
+            } else if (!own) {
+                go_member_push(ctx->arena, w->seen, &w->level, &w->count, &w->cap,
+                               rt->embedded_types[e]);
+            }
+        }
+        /* the alias target is this type, at this depth */
+        const char *target = rt->alias_of;
+        t = target && !cbm_ht_get(w->seen, target) ? target : NULL;
+        if (t) {
+            cbm_ht_set(w->seen, t, (void *)t);
+        }
+    }
+    return true;
+}
+
 static go_member_t go_select_member(GoLSPContext *ctx, const char *type_qn, const char *name,
                                     int max_depth) {
     go_member_t m = {0};
-    CBMHashTable *seen = cbm_ht_create(16);
-    if (!type_qn || !name || !seen) {
-        cbm_ht_free(seen);
+    go_member_walk_t w = {.seen = cbm_ht_create(16)};
+    if (!type_qn || !name || !w.seen) {
+        cbm_ht_free(w.seen);
         return m;
     }
-    const char **level = NULL;
-    int count = 0;
-    int cap = 0;
-    go_member_push(ctx->arena, seen, &level, &count, &cap, type_qn);
+    go_member_push(ctx->arena, w.seen, &w.level, &w.count, &w.cap, type_qn);
     /* Import-alias re-qualification: NAMED receivers built from cross-package
      * field type texts can carry a "<module>.svc.Svc" QN only this file's
      * import map resolves (go_requalify_via_imports); it names the same type. */
-    go_member_push(ctx->arena, seen, &level, &count, &cap, go_requalify_via_imports(ctx, type_qn));
-    for (int depth = 0; count > 0 && depth <= max_depth && m.found == 0; depth++) {
-        const char **next = NULL;
-        int next_count = 0;
-        int next_cap = 0;
-        for (int i = 0; i < count; i++) {
-            const char *t = level[i];
-            while (t) {
-                go_member_note(&m, cbm_registry_lookup_method(ctx->registry, t, name), NULL, NULL);
-                const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, t);
-                if (!rt) {
-                    break;
-                }
-                const CBMType *field = go_own_field(rt, name);
-                if (field) {
-                    go_member_note(&m, NULL, field, t);
-                }
-                for (int e = 0; rt->embedded_types && rt->embedded_types[e]; e++) {
-                    go_member_push(ctx->arena, seen, &next, &next_count, &next_cap,
-                                   rt->embedded_types[e]);
-                }
-                /* the alias target is this type, at this depth */
-                const char *target = rt->alias_of;
-                t = target && !cbm_ht_get(seen, target) ? target : NULL;
-                if (t) {
-                    cbm_ht_set(seen, t, (void *)t);
-                }
+    go_member_push(ctx->arena, w.seen, &w.level, &w.count, &w.cap,
+                   go_requalify_via_imports(ctx, type_qn));
+    for (int depth = 0; w.count > 0 && depth <= max_depth && m.found == 0; depth++) {
+        const int types = w.count; /* behind them: the interfaces they embed */
+        bool open = false;         /* one of them may have the member too */
+        for (int i = 0; i < types; i++) {
+            const int before = m.found;
+            bool missing = false;
+            int embedded = w.count;
+            (void)go_member_look(ctx, &w, &m, w.level[i], name);
+            for (; embedded < w.count; embedded++) {
+                missing = !go_member_look(ctx, &w, &m, w.level[embedded], name) || missing;
             }
+            open = open || missing;
+            m.open = m.open || (missing && m.found > before);
         }
-        level = next;
-        count = next_count;
+        m.open = m.open || (open && m.found == 0);
+        w.level = w.next;
+        w.count = w.next_count;
+        w.cap = w.next_cap;
+        w.next = NULL;
+        w.next_count = 0;
+        w.next_cap = 0;
     }
-    cbm_ht_free(seen);
-    if (m.found != 1) {
+    cbm_ht_free(w.seen);
+    if (m.found != 1 || m.open) {
         m.method = NULL;
         m.field = NULL;
     }
@@ -1678,8 +1801,8 @@ static void emit_unresolved_reference(GoLSPContext *ctx, const char *source_name
 }
 
 // Emit a diagnostic for an unresolved call (confidence 0.0).
-static void emit_unresolved_call(GoLSPContext *ctx, const char *expr_text, const char *reason,
-                                 TSNode site) {
+static void go_emit_unresolved(GoLSPContext *ctx, const char *expr_text, const char *reason,
+                               bool pointer_receiver, TSNode site) {
     if (!ctx->resolved_calls || !ctx->enclosing_func_qn)
         return;
 
@@ -1690,11 +1813,17 @@ static void emit_unresolved_call(GoLSPContext *ctx, const char *expr_text, const
     rc.confidence = 0.0f;
     rc.reason = reason;
     rc.kind = CBM_RESOLVED_INVOCATION;
+    rc.pointer_receiver = pointer_receiver;
     if (!ts_node_is_null(site)) {
         rc.site_start_byte = ts_node_start_byte(site);
         rc.site_end_byte = ts_node_end_byte(site);
     }
     cbm_resolvedcall_push(ctx->resolved_calls, ctx->arena, rc);
+}
+
+static void emit_unresolved_call(GoLSPContext *ctx, const char *expr_text, const char *reason,
+                                 TSNode site) {
+    go_emit_unresolved(ctx, expr_text, reason, false, site);
 }
 
 /* Only direct argument expressions are candidates. Descending into a
@@ -1768,6 +1897,13 @@ static bool go_is_binding_statement(const char *kind) {
     return strcmp(kind, "short_var_declaration") == 0 ||
            strcmp(kind, "assignment_statement") == 0 || strcmp(kind, "var_spec") == 0 ||
            strcmp(kind, "const_spec") == 0 || strcmp(kind, "range_clause") == 0;
+}
+
+/* Whether two QNs begin with the same name: for two names of the project that is
+ * the project's own. */
+static bool go_same_qn_root(const char *a, const char *b) {
+    size_t len = strcspn(a, ".");
+    return len == strcspn(b, ".") && strncmp(a, b, len) == 0;
 }
 
 static void resolve_calls_in_node_inner(GoLSPContext *ctx, TSNode node) {
@@ -1943,7 +2079,11 @@ static void resolve_calls_in_node_inner(GoLSPContext *ctx, TSNode node) {
                                         }
                                     }
 
-                                    if (impl_count == 1 && sole_impl_qn) {
+                                    // The one type of the project with the methods of an interface
+                                    // from outside is no such answer: behind a context.Context is
+                                    // as a rule a type of the standard library, not a test's fake.
+                                    if (impl_count == 1 && sole_impl_qn &&
+                                        go_same_qn_root(iface_qn, sole_impl_qn)) {
                                         // Single implementer: resolve to concrete method
                                         const CBMRegisteredFunc *concrete_method =
                                             cbm_registry_lookup_method(ctx->registry, sole_impl_qn,
@@ -1962,6 +2102,29 @@ static void resolve_calls_in_node_inner(GoLSPContext *ctx, TSNode node) {
                                     }
                                 }
 
+                                // A method of an embedded interface: its declaration there
+                                if (iface_qn && !cbm_registry_lookup_method(ctx->registry, iface_qn,
+                                                                            field_name)) {
+                                    go_member_t m = go_select_member(ctx, iface_qn, field_name,
+                                                                     CBM_LSP_MAX_LOOKUP_DEPTH);
+                                    if (m.method) {
+                                        emit_resolved_call(ctx, m.method->qualified_name,
+                                                           "lsp_interface_dispatch", 0.85f, node);
+                                        goto recurse;
+                                    }
+                                    if (m.open) {
+                                        /* Left to the pass that sees the embedded interface: a
+                                         * second target for this call would void its answer. */
+                                        go_emit_unresolved(ctx,
+                                                           cbm_arena_sprintf(ctx->arena, "%s.%s",
+                                                                             iface_qn, field_name),
+                                                           "method_not_found",
+                                                           recv_type->kind == CBM_TYPE_POINTER,
+                                                           node);
+                                        goto recurse;
+                                    }
+                                }
+
                                 // Fallback: generic interface dispatch
                                 emit_resolved_call(
                                     ctx,
@@ -1975,11 +2138,11 @@ static void resolve_calls_in_node_inner(GoLSPContext *ctx, TSNode node) {
 
                         // Type resolved to NAMED but neither method nor interface matched
                         if (base && base->kind == CBM_TYPE_NAMED) {
-                            emit_unresolved_call(ctx,
-                                                 cbm_arena_sprintf(ctx->arena, "%s.%s",
-                                                                   base->data.named.qualified_name,
-                                                                   field_name),
-                                                 "method_not_found", node);
+                            go_emit_unresolved(
+                                ctx,
+                                cbm_arena_sprintf(ctx->arena, "%s.%s",
+                                                  base->data.named.qualified_name, field_name),
+                                "method_not_found", recv_type->kind == CBM_TYPE_POINTER, node);
                         } else if (cbm_type_is_unknown(recv_type)) {
                             char *operand_text = lsp_node_text(ctx, operand);
                             emit_unresolved_call(
@@ -2645,6 +2808,12 @@ void cbm_run_go_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
                     rt.embedded_types = embedded;
                 }
             }
+            /* An interface's embedded interfaces: this file's by name; another
+             * package's stays a name the registry does not have. */
+            if (rt.is_interface && d->type_facts) {
+                rt.embedded_types =
+                    go_local_embedded_qns(arena, d->type_facts->go_embedded, module_qn);
+            }
 
             go_type_rows_add(&reg, &own_types, rt);
         }
@@ -3162,6 +3331,25 @@ static const char **go_embedded_qns(CBMArena *a, const char *embedded, const cha
     }
     out[n] = NULL;
     return n > 0 ? out : NULL;
+}
+
+/* The one-file spelling of the same list: every entry under the file's package,
+ * so that no embedded type is lost (`pkg.T` names no type of the package). */
+static const char **go_local_embedded_qns(CBMArena *a, const char *embedded,
+                                          const char *module_qn) {
+    const int count = go_pipe_pieces(embedded);
+    const char **out =
+        count ? (const char **)cbm_arena_alloc(a, (size_t)(count + 1) * sizeof(*out)) : NULL;
+    if (!out) {
+        return NULL;
+    }
+    int n = 0;
+    size_t len = 0;
+    for (const char *next = embedded, *s; (s = go_embedded_spelling(&next, &len)) != NULL;) {
+        out[n++] = cbm_arena_sprintf(a, "%s.%.*s", module_qn, (int)len, s);
+    }
+    out[n] = NULL;
+    return out;
 }
 
 /* Append fields to rt (a name rt already declares keeps its entry). One hash

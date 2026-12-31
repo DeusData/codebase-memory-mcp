@@ -39,6 +39,25 @@
 
 int cbm_gitignore_match_result(const cbm_gitignore_t *gi, const char *rel_path, bool is_dir);
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+static cbm_discover_now_ms_fn g_discover_now_ms;
+static void *g_discover_now_ms_context;
+
+void cbm_discover_set_now_ms_for_testing(cbm_discover_now_ms_fn now_ms, void *context) {
+    g_discover_now_ms = now_ms;
+    g_discover_now_ms_context = context;
+}
+#endif
+
+static uint64_t discover_now_ms(void) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (g_discover_now_ms) {
+        return g_discover_now_ms(g_discover_now_ms_context);
+    }
+#endif
+    return cbm_now_ms();
+}
+
 /* ── Hardcoded always-skip directories ──────────────────────────── */
 
 static const char *ALWAYS_SKIP_DIRS[] = {
@@ -434,6 +453,26 @@ bool cbm_discover_path_in_jvm_package(const char *rel_path) {
     return false;
 }
 
+/* True for a directory strictly below a Next.js API route tree (pages/api or
+ * app/api, at any depth of the repository): there it is a URL segment, so a
+ * fast-mode skip name such as "assets" or "docs" holds live route handlers
+ * (#1219). A name starting with '_' (a private folder, "__tests__") is none. */
+static bool dir_is_api_route_segment(const char *entry_name, const char *rel_path) {
+    static const char *const API_ROUTE_ROOTS[] = {"pages/api/", "app/api/", NULL};
+    if (!rel_path || entry_name[0] == '_') {
+        return false;
+    }
+    for (int i = 0; API_ROUTE_ROOTS[i]; i++) {
+        const char *at = strstr(rel_path, API_ROUTE_ROOTS[i]);
+        for (; at; at = strstr(at + SKIP_ONE, API_ROUTE_ROOTS[i])) {
+            if (at == rel_path || at[-SKIP_ONE] == '/') {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /* True when rel_path equals a suffix rule or ends with "/" + the rule. */
 bool cbm_discover_path_has_skip_suffix(const char *rel_path) {
     if (!rel_path) {
@@ -476,6 +515,13 @@ bool cbm_should_skip_dir(const char *dirname, cbm_index_mode_t mode) {
 
 bool cbm_discover_config_only_dir(const char *dirname) {
     return dirname && str_in_list(dirname, CONFIG_ONLY_DIRS);
+}
+
+bool cbm_discover_config_only_path(const char *rel_path, const cbm_gitignore_t *cbmignore) {
+    const char *slash = rel_path ? strrchr(rel_path, '/') : NULL;
+    return cbm_discover_config_only_dir(slash ? slash + SKIP_ONE : rel_path) &&
+           !cbm_discover_path_in_jvm_package(rel_path) &&
+           !(cbmignore && cbm_gitignore_match_result(cbmignore, rel_path, true) < 0);
 }
 
 bool cbm_discover_venv_candidate(const char *name) {
@@ -575,6 +621,9 @@ typedef struct {
     uint64_t deadline_ms;
     const cbm_index_resource_policy_t *resource_policy;
     cbm_index_resource_violation_t *resource_violation;
+    uint64_t resource_started_ms;
+    uint64_t directories;
+    uint64_t entries;
     uint64_t source_files;
     uint64_t source_bytes;
     bool count_only;
@@ -618,25 +667,43 @@ static bool file_list_should_stop(file_list_t *fl) {
     if (!fl) {
         return true;
     }
-    if (!fl->failed && fl->deadline_ms != 0 && cbm_now_ms() >= fl->deadline_ms) {
+    bool needs_now = fl->deadline_ms != 0 ||
+                     (fl->resource_policy && fl->resource_policy->discovery_deadline_ms.enabled);
+    uint64_t now = needs_now ? discover_now_ms() : 0;
+    if (!fl->failed && fl->deadline_ms != 0 && now >= fl->deadline_ms) {
         fl->failed = true;
+    }
+    if (!fl->failed && fl->resource_policy && fl->resource_policy->discovery_deadline_ms.enabled) {
+        uint64_t elapsed =
+            now >= fl->resource_started_ms ? now - fl->resource_started_ms : UINT64_C(0);
+        uint64_t limit = fl->resource_policy->discovery_deadline_ms.value;
+        if (elapsed > limit) {
+            file_list_resource_violation(fl, CBM_INDEX_RESOURCE_DISCOVERY_DURATION_MS, elapsed,
+                                         limit);
+        }
     }
     return fl->failed || fl->limit_exceeded;
 }
 
-static void file_list_add_excluded(file_list_t *fl, const char *rel_path) {
-    if (!fl->collect_excluded || !rel_path || rel_path[0] == '\0') {
-        return;
-    }
+/* Room for one more excluded directory; false (and failed) without memory. */
+static bool file_list_reserve_excluded(file_list_t *fl) {
     if (fl->excluded_count >= fl->excluded_cap) {
         int new_cap = fl->excluded_cap ? fl->excluded_cap * PAIR_LEN : CBM_SZ_64;
         char **grown = realloc(fl->excluded, new_cap * sizeof(char *));
         if (!grown) {
             fl->failed = true;
-            return;
+            return false;
         }
         fl->excluded = grown;
         fl->excluded_cap = new_cap;
+    }
+    return true;
+}
+
+static void file_list_add_excluded(file_list_t *fl, const char *rel_path) {
+    if (!fl->collect_excluded || !rel_path || rel_path[0] == '\0' ||
+        !file_list_reserve_excluded(fl)) {
+        return;
     }
     char *copy = strdup(rel_path);
     if (!copy) {
@@ -918,7 +985,10 @@ static dir_verdict_t directory_verdict(const char *entry_name, const char *rel_p
     bool config = !named && cbm_discover_config_only_dir(entry_name);
     /* Below a JVM source root every directory is a package: no built-in rule. */
     bool package = (named || config) && !safety && cbm_discover_path_in_jvm_package(rel_path);
-    bool builtin_skip = named && !package;
+    /* In an API route tree only the always-skip names hold. */
+    bool route = named && str_in_list(entry_name, FAST_SKIP_DIRS) &&
+                 dir_is_api_route_segment(entry_name, rel_path);
+    bool builtin_skip = named && !package && !route;
     config = config && !package;
     if (builtin_skip || config || cbm_discover_path_has_skip_suffix(rel_path)) {
         /* #500: a .cbmignore negation (e.g. "!obj/") whose rule is the last
@@ -1322,6 +1392,7 @@ typedef struct {
     sphinx_suffixes_t sphinx;             /* the documentation set's extra reST suffixes */
     bool git_ignored; /* ignored by git's rules, entered only for its tracked content */
     bool config_only; /* in or below a CONFIG_ONLY_DIRS directory: configuration files only */
+    uint64_t depth;
 } walk_frame_t;
 /* Initial capacity only — the stack grows on demand. A single directory can
  * hold more pending sibling frames than any fixed cap (dotnet/runtime has 855
@@ -1383,6 +1454,7 @@ static void walk_push_subdir(walk_stack_t *ws, const char *abs_path, const char 
     slot->sphinx = parent->sphinx;
     slot->git_ignored = git_ignored;
     slot->config_only = config_only;
+    slot->depth = parent->depth == UINT64_MAX ? UINT64_MAX : parent->depth + 1U;
     ws->top++;
 }
 
@@ -1391,6 +1463,18 @@ static void walk_dir_process_entry(cbm_dirent_t *entry, const walk_frame_t *fram
                                    const cbm_gitignore_t *global_gi,
                                    const cbm_gitignore_t *cbmignore, walk_stack_t *ws,
                                    file_list_t *out) {
+    if (out->resource_policy && out->resource_policy->max_entries.enabled) {
+        uint64_t limit = out->resource_policy->max_entries.value;
+        if (out->entries >= limit) {
+            uint64_t observed = out->entries == UINT64_MAX ? UINT64_MAX : out->entries + 1U;
+            file_list_resource_violation(out, CBM_INDEX_RESOURCE_ENTRIES, observed, limit);
+            return;
+        }
+    }
+    if (out->entries < UINT64_MAX) {
+        out->entries++;
+    }
+
     char abs_path[CBM_SZ_4K];
     char rel_path[CBM_SZ_4K];
     int absolute_length = snprintf(abs_path, sizeof(abs_path), "%s/%s", frame->dir, entry->name);
@@ -1437,6 +1521,24 @@ static void walk_dir_process_entry(cbm_dirent_t *entry, const walk_frame_t *fram
         }
         if (verdict == DIR_KEEP ||
             (verdict == DIR_GIT_IGNORED && tracked_has_dir(out->tracked, rel_path))) {
+            uint64_t child_depth = frame->depth == UINT64_MAX ? UINT64_MAX : frame->depth + 1U;
+            if (out->resource_policy && out->resource_policy->max_depth.enabled &&
+                child_depth > out->resource_policy->max_depth.value) {
+                file_list_resource_violation(out, CBM_INDEX_RESOURCE_DEPTH, child_depth,
+                                             out->resource_policy->max_depth.value);
+                return;
+            }
+            if (out->resource_policy && out->resource_policy->max_directories.enabled &&
+                out->directories >= out->resource_policy->max_directories.value) {
+                uint64_t observed =
+                    out->directories == UINT64_MAX ? UINT64_MAX : out->directories + 1U;
+                file_list_resource_violation(out, CBM_INDEX_RESOURCE_DIRECTORIES, observed,
+                                             out->resource_policy->max_directories.value);
+                return;
+            }
+            if (out->directories < UINT64_MAX) {
+                out->directories++;
+            }
             walk_push_subdir(ws, abs_path, rel_path, frame, verdict == DIR_GIT_IGNORED,
                              frame->config_only || config_only, out);
         } else {
@@ -1518,6 +1620,7 @@ static void walk_dir(const char *dir_path, const char *rel_prefix, const cbm_dis
             return;
         }
     }
+    ws.frames[0].depth = 0;
     ws.top++;
 
     while (ws.top > 0 && !file_list_should_stop(out)) {
@@ -1931,6 +2034,46 @@ int cbm_discover_ex(const char *repo_path, const cbm_discover_opts_t *opts, cbm_
                             NULL, NULL);
 }
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+static uint32_t g_shuffle_seed;
+
+void cbm_discover_set_shuffle_for_testing(uint32_t seed) {
+    g_shuffle_seed = seed;
+}
+
+/* Another order the walk could have delivered the files in. */
+static void file_list_shuffle(file_list_t *fl) {
+    uint32_t x = g_shuffle_seed;
+    for (int i = fl->count - SKIP_ONE; x != 0 && i > 0; i--) {
+        x = (x * 1664525U) + 1013904223U;
+        int j = (int)((x / CBM_SZ_256) % (uint32_t)(i + SKIP_ONE));
+        cbm_file_info_t moved = fl->files[i];
+        fl->files[i] = fl->files[j];
+        fl->files[j] = moved;
+    }
+}
+#endif
+
+static int file_info_cmp(const void *left, const void *right) {
+    const cbm_file_info_t *a = left;
+    const cbm_file_info_t *b = right;
+    return strcmp(a->rel_path, b->rel_path);
+}
+
+/* The one order of a file list: the bytes of the relative path, which has '/'
+ * between its parts on every platform. A directory comes as the file system
+ * lists it, a hash order here and the order of creation there, and the graph
+ * follows the list wherever the first of several equal candidates is taken. A
+ * list handed in for a frozen build is in this order too (frozen_copy_list). */
+static void file_list_order(file_list_t *fl) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    file_list_shuffle(fl);
+#endif
+    if (fl->count > 1) {
+        qsort(fl->files, (size_t)fl->count, sizeof(*fl->files), file_info_cmp);
+    }
+}
+
 static cbm_discover_status_t discover_impl(const char *repo_path, const cbm_discover_opts_t *opts,
                                            cbm_file_info_t **out, int *count, char ***excluded_out,
                                            int *excluded_count_out,
@@ -2065,6 +2208,11 @@ static cbm_discover_status_t discover_impl(const char *repo_path, const cbm_disc
         .deadline_ms = count_only ? deadline_ms : 0,
         .resource_policy = opts ? opts->resource_policy : NULL,
         .resource_violation = opts ? opts->resource_violation : NULL,
+        .resource_started_ms =
+            opts && opts->resource_policy && opts->resource_policy->discovery_deadline_ms.enabled
+                ? discover_now_ms()
+                : 0,
+        .directories = 1,
         .count_only = count_only,
         .collect_excluded = !count_only && excluded_out != NULL,
         .collect_ignored = !count_only && ignored_out != NULL,
@@ -2074,8 +2222,18 @@ static cbm_discover_status_t discover_impl(const char *repo_path, const cbm_disc
         tracked_load(&tracked, repo_path);
         fl.tracked = &tracked;
     }
+    if (fl.resource_policy && fl.resource_policy->max_directories.enabled &&
+        fl.resource_policy->max_directories.value < 1U) {
+        file_list_resource_violation(&fl, CBM_INDEX_RESOURCE_DIRECTORIES, 1,
+                                     fl.resource_policy->max_directories.value);
+    }
+    if (fl.collect_excluded) {
+        /* An empty list is still a list: NULL would say that nothing was decided. */
+        (void)file_list_reserve_excluded(&fl);
+    }
     walk_cache_dir_snapshot();
     walk_dir(repo_path, "", opts, gitignore, ancestors.chain, global_gi, cbmignore, &fl);
+    (void)file_list_should_stop(&fl);
 
     /* Cleanup */
     tracked_free(&tracked);
@@ -2101,6 +2259,7 @@ static cbm_discover_status_t discover_impl(const char *repo_path, const cbm_disc
         return fl.limit_exceeded ? CBM_DISCOVER_LIMIT_EXCEEDED : CBM_DISCOVER_ERROR;
     }
 
+    file_list_order(&fl);
     *out = fl.files;
     *count = fl.count;
 

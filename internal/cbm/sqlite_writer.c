@@ -983,6 +983,7 @@ static uint32_t write_overflow_pages(FILE *fp, uint32_t *next_page, const uint8_
 
     int offset = 0;
     while (offset < data_len) {
+        *next_page = cbm_skip_pending_byte(*next_page);
         uint32_t pnum = (*next_page)++;
         if (first_page == 0) {
             first_page = pnum;

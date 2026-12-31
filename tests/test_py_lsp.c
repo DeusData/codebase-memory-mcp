@@ -1300,7 +1300,7 @@ TEST(pylsp_base_front_agrees_with_index) {
         if (!r) {
             continue;
         }
-        CBMPyBaseIndex *ix = cbm_py_base_index_new(r, r->module_qn);
+        CBMPyBaseIndex *ix = cbm_py_base_index_new(r, r->module_qn, NULL);
         for (int i = 0; ix && i < r->defs.count; i++) {
             const CBMDefinition *d = &r->defs.items[i];
             if (!d->label || strcmp(d->label, "Class") != 0) {
@@ -4268,11 +4268,11 @@ TEST(pylsp_issue1527_depth_failure_reports_all_entry_points) {
             correct = !cbm_batch_py_lsp_cross(&arena, &file, 1, &out) && correct;
         } else {
             CBMLSPStatus status =
-                mode == 0 ? cbm_run_py_lsp_cross_status(&arena, src, (int)strlen(src), "test", defs,
-                                                        2, NULL, NULL, 0, NULL, &out, NULL)
+                mode == 0 ? cbm_run_py_lsp_cross_status(&arena, src, (int)strlen(src), "test", NULL,
+                                                        defs, 2, NULL, NULL, 0, NULL, &out, NULL)
                           : cbm_run_py_lsp_cross_with_registry_status(&arena, src, (int)strlen(src),
-                                                                      "test", &overlay, NULL, NULL,
-                                                                      0, NULL, &out, NULL);
+                                                                      "test", NULL, &overlay, NULL,
+                                                                      NULL, 0, NULL, &out, NULL);
             correct = correct && status == CBM_LSP_DEPTH_EXCEEDED;
         }
         correct = correct && out.count == 0;
@@ -4490,10 +4490,10 @@ TEST(pylsp_module_cross_callers_own_input_and_join_exact_sites) {
             CBMResolvedCallArray out = {0};
             CBMLSPStatus status =
                 prebuilt ? cbm_run_py_lsp_cross_with_registry_status(
-                               &arena, source, (int)strlen(source), module_input, &overlay,
+                               &arena, source, (int)strlen(source), module_input, NULL, &overlay,
                                import_names, import_qns, 2, NULL, &out, NULL)
                          : cbm_run_py_lsp_cross_status(&arena, source, (int)strlen(source),
-                                                       module_input, defs, 4, import_names,
+                                                       module_input, NULL, defs, 4, import_names,
                                                        import_qns, 2, NULL, &out, NULL);
             /* Returned caller strings must outlive the caller's input buffer.
              * Overwrite live storage, avoiding a dangling-pointer test. */
@@ -4525,7 +4525,11 @@ TEST(pylsp_init_scope_context_and_helper) {
         {"test.plain", "test.plain"},
         {"test.x__init__", "test.x__init__"},
         {"__init__", "__init__"},
-        {"test.index", "test.index"},
+        /* An index file's definitions are named without its stem, as a
+         * package's __init__ (test.index defines test.Child). py_lsp_init has
+         * no path, so the module QN's last part decides; a caller with the
+         * path keeps a dotted stem such as x.index (pipeline test). */
+        {"test.index", "test"},
         {NULL, NULL},
     };
     bool correct = true;
@@ -4537,10 +4541,10 @@ TEST(pylsp_init_scope_context_and_helper) {
         CBMResolvedCallArray out = {0};
         PyLSPContext ctx;
         py_lsp_init(&ctx, &arena, "pass\n", 5, &registry, cases[i].raw, &out);
-        correct =
-            correct && ctx.eval_failure == CBM_LSP_COMPLETE && ctx.current_scope &&
-            ctx.file_module_qn == cases[i].raw &&
-            cbm_fqn_symbol_scope_len(cases[i].raw) == (cases[i].scope ? strlen(cases[i].scope) : 0);
+        correct = correct && ctx.eval_failure == CBM_LSP_COMPLETE && ctx.current_scope &&
+                  ctx.file_module_qn == cases[i].raw &&
+                  cbm_fqn_module_symbol_scope_len(cases[i].raw, CBM_LANG_PYTHON) ==
+                      (cases[i].scope ? strlen(cases[i].scope) : 0);
         correct =
             correct && (cases[i].scope ? ctx.module_qn && strcmp(ctx.module_qn, cases[i].scope) == 0
                                        : ctx.module_qn == NULL);
@@ -4744,10 +4748,10 @@ TEST(pylsp_init_scope_external_classes_and_cross_exact_joins) {
         CBMLSPStatus status =
             prebuilt
                 ? cbm_run_py_lsp_cross_with_registry_status(&arena, source, (int)strlen(source),
-                                                            module_input, &overlay, names, qns, 1,
-                                                            tree, &out, NULL)
+                                                            module_input, NULL, &overlay, names,
+                                                            qns, 1, tree, &out, NULL)
                 : cbm_run_py_lsp_cross_status(&arena, source, (int)strlen(source), module_input,
-                                              defs, 5, names, qns, 1, tree, &out, NULL);
+                                              NULL, defs, 5, names, qns, 1, tree, &out, NULL);
         memset(module_input, 'x', sizeof(module_input) - 1);
         bool store = pylsp_module_site_joins(&r->calls, &out, source, "store.get()", "test.pkg.use",
                                              "test.pkg.Store.get");
@@ -4816,13 +4820,14 @@ TEST(pylsp_init_scope_failure_preserves_outputs_and_wrappers) {
         CBMResolvedCallArray out = {.items = &prior, .count = 1, .cap = 1};
         cbm_py_lsp_test_scope_fail_after(mode == 2 ? 1 : 0);
         /* mode 2 gets past context normalization, then fails signature scope. */
-        CBMLSPStatus status = mode == 1
-                                  ? cbm_run_py_lsp_cross_with_registry_status(
-                                        &arena, source, (int)strlen(source), "test.pkg.__init__",
-                                        &overlay, NULL, NULL, 0, NULL, &out, &synthetic)
-                                  : cbm_run_py_lsp_cross_status(&arena, source, (int)strlen(source),
-                                                                "test.pkg.__init__", defs, 2, NULL,
-                                                                NULL, 0, NULL, &out, &synthetic);
+        CBMLSPStatus status =
+            mode == 1
+                ? cbm_run_py_lsp_cross_with_registry_status(&arena, source, (int)strlen(source),
+                                                            "test.pkg.__init__", NULL, &overlay,
+                                                            NULL, NULL, 0, NULL, &out, &synthetic)
+                : cbm_run_py_lsp_cross_status(&arena, source, (int)strlen(source),
+                                              "test.pkg.__init__", NULL, defs, 2, NULL, NULL, 0,
+                                              NULL, &out, &synthetic);
         cbm_py_lsp_test_scope_fail_after(-1);
         correct = correct && base && status == CBM_LSP_SCOPE_FAILED && out.count == 1 &&
                   out.items == &prior && memcmp(saved, &prior, sizeof(prior)) == 0 &&
@@ -4885,8 +4890,8 @@ TEST(pylsp_init_scope_shared_failure_keeps_arena_and_needed_fallback) {
     CBMTypeRegistry *failed = cbm_py_build_cross_registry(&shared, defs, 3);
     CBMResolvedCallArray out = {0};
     CBMLSPStatus fallback =
-        cbm_run_py_lsp_cross_status(&arena, source, (int)strlen(source), "test.plain", defs, 2,
-                                    NULL, NULL, 0, NULL, &out, NULL);
+        cbm_run_py_lsp_cross_status(&arena, source, (int)strlen(source), "test.plain", NULL, defs,
+                                    2, NULL, NULL, 0, NULL, &out, NULL);
     cbm_py_lsp_test_scope_fail_after(-1);
     bool correct = !failed && sentinel && strcmp(sentinel, "caller-owned shared data") == 0 &&
                    fallback == CBM_LSP_COMPLETE;
@@ -5333,10 +5338,10 @@ TEST(pylsp_class_frame_failure_rolls_back_raw_and_cross_outputs) {
         CBMLSPStatus status =
             prebuilt
                 ? cbm_run_py_lsp_cross_with_registry_status(&arena, source, (int)strlen(source),
-                                                            "test.main", &overlay, NULL, NULL, 0,
-                                                            NULL, &out, &synthetic)
+                                                            "test.main", NULL, &overlay, NULL, NULL,
+                                                            0, NULL, &out, &synthetic)
                 : cbm_run_py_lsp_cross_status(&arena, source, (int)strlen(source), "test.main",
-                                              defs, 3, NULL, NULL, 0, NULL, &out, &synthetic);
+                                              NULL, defs, 3, NULL, NULL, 0, NULL, &out, &synthetic);
         cbm_py_lsp_test_class_frame_fail_after(-1);
         correct = (!prebuilt || base) && status == CBM_LSP_SCOPE_FAILED && out.count == 1 &&
                   synthetic.count == 1 && memcmp(&prior, &saved_prior, sizeof(prior)) == 0 &&
@@ -5746,11 +5751,11 @@ TEST(pylsp_prefix_raw_per_file_and_shared_keep_exact_calls) {
                 if (!shared_mode || reg) {
                     status = shared_mode
                                  ? cbm_run_py_lsp_cross_with_registry_status(
-                                       &arena, source, (int)strlen(source), "pkg.sub", reg, names,
-                                       qns, 2, r->cached_tree, &out, NULL)
+                                       &arena, source, (int)strlen(source), "pkg.sub", NULL, reg,
+                                       names, qns, 2, r->cached_tree, &out, NULL)
                                  : cbm_run_py_lsp_cross_status(&arena, source, (int)strlen(source),
-                                                               "pkg.sub", defs, 2, names, qns, 2,
-                                                               r->cached_tree, &out, NULL);
+                                                               "pkg.sub", NULL, defs, 2, names, qns,
+                                                               2, r->cached_tree, &out, NULL);
                 }
                 cbm_registry_test_qn_order_fail_after(-1);
                 ok = status == CBM_LSP_COMPLETE &&
@@ -6060,6 +6065,43 @@ TEST(pylsp_range_direct_subtree_pruning_has_absolute_bound) {
 }
 
 /* Test scratch storage must be gone before these retained bindings are read. */
+/* A verb on the client class of an HTTP library has a row of its own: the
+ * pipeline reads the external name from it. Any other method, class or package
+ * has none, and neither has a class the file declares itself, or a receiver that
+ * may be of another type. */
+TEST(pylsp_external_http_client_verb_row) {
+    CBMFileResult *r = extract_py("import httpx\n"
+                                  "import httpx as h\n"
+                                  "import redis\n"
+                                  "from requests import Session\n\n"
+                                  "def verb():\n    c = httpx.Client()\n    c.get('/a')\n\n"
+                                  "def alias():\n    c = h.AsyncClient()\n    c.post('/a')\n\n"
+                                  "def imported(s: Session):\n    s.put('/a')\n\n"
+                                  "def either(s: Session | redis.Client):\n    s.get('/a')\n\n"
+                                  "def not_verb():\n    c = httpx.Client()\n    c.close()\n\n"
+                                  "def not_client():\n    c = httpx.Headers()\n    c.get('/a')\n\n"
+                                  "def not_http():\n    c = redis.Client()\n    c.get('/a')\n\n"
+                                  "class Client:\n    def get(self, key):\n        return key\n\n"
+                                  "def own():\n    c = Client()\n    c.get('/a')\n");
+    ASSERT(r);
+    int verb = find_resolved(r, "verb", "httpx.Client.get");
+    int alias = find_resolved(r, "alias", "httpx.AsyncClient.post");
+    int imported = find_resolved(r, "imported", "requests.Session.put");
+    bool rows = verb >= 0 && alias >= 0 && imported >= 0 &&
+                strcmp(r->resolved_calls.items[verb].strategy, "py_external_receiver") == 0;
+    int external = 0;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const char *strategy = r->resolved_calls.items[i].strategy;
+        external += strategy && strcmp(strategy, "py_external_receiver") == 0;
+    }
+    int own = find_resolved(r, "own", "test.main.Client.get");
+    cbm_free_result(r);
+    ASSERT(rows);
+    ASSERT_EQ(external, 3);
+    ASSERT_GTE(own, 0);
+    PASS();
+}
+
 TEST(pylsp_range_class_binding_keeps_order_shadow_and_package_filters) {
     static const char source[] = "class Local:\n    pass\n";
     TSParser *parser = ts_parser_new();
@@ -6235,6 +6277,7 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_range_invalid_snapshot_uses_complete_scan);
     RUN_TEST(pylsp_range_block_failure_preserves_each_link_and_tail);
     RUN_TEST(pylsp_range_direct_subtree_pruning_has_absolute_bound);
+    RUN_TEST(pylsp_external_http_client_verb_row);
     RUN_TEST(pylsp_range_class_binding_keeps_order_shadow_and_package_filters);
     RUN_TEST(pylsp_range_wildcard_and_scratch_failures_keep_exact_later_calls);
 

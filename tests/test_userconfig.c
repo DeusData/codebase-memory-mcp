@@ -455,6 +455,56 @@ TEST(userconfig_source_unavailable_clears_views) {
     PASS();
 }
 
+static void count_warning(const void *count, const char *code, const char *public_path) {
+    (void)code;
+    (void)public_path;
+    ++**(int *const *)count;
+}
+
+/* Only pairs of "/..." strings are public paths; a bad entry or a bad file does
+ * not take the others with it. */
+TEST(userconfig_public_paths) {
+    static const struct {
+        const char *json;
+        int count;
+        int warned;
+    } cases[] = {
+        {"{\"public_paths\":{\"/api/cart/\":\"/\",\"/shop\":\"/v1/shop\"}}", 2, 0},
+        {"{\"public_paths\":{\"api\":\"/\",\"/a\":\"b\",\"/b\":7,\"/api/cart/\":\"/\"}}", 1, 3},
+        /* a NUL must not cut a path to another one; no path has control characters */
+        {"{\"public_paths\":{\"/api/cart\\u0000junk/\":\"/\"}}", 0, 1},
+        {"{\"public_paths\":{\"/shop/\":\"/v1\\u0000junk\",\"/api/cart/\":\"/\"}}", 1, 1},
+        {"{\"public_paths\":{\"/shop\\u001f/\":\"/\",\"/new/\":\"/\\n\"}}", 0, 2},
+        {"{\"public_paths\":[\"/api/cart/\"]}", 0, 1},
+        {"{\"extra_extensions\":{\".mjs\":\"javascript\"}}", 0, 0},
+        {"{\"public_paths\":", 0, 0},
+        {"[]", 0, 0},
+    };
+    source_fixture_t f;
+    ASSERT(source_fixture(&f));
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    cbm_public_path_t *paths = NULL;
+    int absent = cbm_userconfig_public_paths(f.dir, &arena, &paths, NULL, NULL);
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int warned = 0;
+        int *const count = &warned;
+        bool ok = write_json(f.path, cases[i].json) == 0 &&
+                  cbm_userconfig_public_paths(f.dir, &arena, &paths, count_warning, &count) ==
+                      cases[i].count &&
+                  warned == cases[i].warned;
+        ok = ok && (cases[i].count == 0 || (strcmp(paths[0].public_path, "/api/cart/") == 0 &&
+                                            strcmp(paths[0].local_path, "/") == 0));
+        wrong += !ok;
+    }
+    cbm_arena_destroy(&arena);
+    source_fixture_close(&f);
+    ASSERT_EQ(absent, 0);
+    ASSERT_EQ(wrong, 0);
+    ASSERT_EQ(cbm_userconfig_public_paths(NULL, NULL, &paths, NULL, NULL), 0);
+    PASS();
+}
 
 /* ── Suite ──────────────────────────────────────────────────────── */
 
@@ -474,4 +524,5 @@ SUITE(userconfig) {
     RUN_TEST(userconfig_missing_files_ok);
     RUN_TEST(userconfig_integration_override);
     RUN_TEST(userconfig_free_null);
+    RUN_TEST(userconfig_public_paths);
 }

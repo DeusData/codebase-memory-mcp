@@ -13299,6 +13299,113 @@ TEST(cli_install_skills_refreshes_stale_released_skill_issue2936) {
     PASS();
 }
 
+/* sha256 of the skill each release installed: `skill_content` of
+ * src/cli/cli.c at the release tag, macros expanded, in the order of the
+ * installer's table of released texts. The installer refreshes or removes
+ * only a copy it finds byte for byte in that table, so a frozen text edited
+ * by accident turns every untouched copy of its release into a file that
+ * counts as user-edited and is never updated again. */
+static const struct {
+    const char *releases;
+    const char *sha256;
+} cli_released_skill_digests[] = {
+    {"v0.6.0 through v0.9.0", "182bc7a066c96ead8cfb47c5e3845f0fb11f4107b438a21b7129b268c95d4efe"},
+    {"v0.9.1-rc.1", "31f82e5a3c5dc79d71a42989053878f0eee8300c4f151e194bbe61c5a705525a"},
+    {"v0.10.0 through v0.10.2", "41865ec0bcd87d8dd10047130f397a71221139bf18a66002903492d1535d1bbe"},
+    {"v0.10.3 through v0.11.0", "8efe4aa10efa92b52148cce5840abac552b92e5dc3af567e5d167a5e33624db1"},
+    {"v0.12.0 through v0.12.1", "8199b92faf89ab7b33bd5f2d7d1f8e967b53741cb357735219c049218a09c1b1"},
+    {"v0.12.2-rc.1", "5246a2cf6fb8979e02a6d475f4387aa7e85bcd79f4b3f0839d441ba53a5a36e2"},
+    {"v0.13.0", "a98e2f1be2e0306988570d029dedffdb4a162d949ee099399b63afcf867c0818"},
+};
+#define CLI_RELEASED_SKILL_DIGEST_COUNT \
+    (sizeof(cli_released_skill_digests) / sizeof(cli_released_skill_digests[0]))
+
+static const char *cli_released_skill_by_digest(const char *sha256) {
+    for (size_t i = 0U; i < cbm_cli_released_skill_content_count(); i++) {
+        const char *text = cbm_cli_released_skill_content_at(i);
+        char hex[CBM_SHA256_HEX_LEN + 1];
+        cbm_sha256_hex(text, strlen(text), hex);
+        if (strcmp(hex, sha256) == 0) {
+            return text;
+        }
+    }
+    return NULL;
+}
+
+TEST(cli_released_skill_texts_stay_what_each_release_installed) {
+    size_t count = cbm_cli_released_skill_content_count();
+    bool unchanged = count == CLI_RELEASED_SKILL_DIGEST_COUNT;
+    if (!unchanged) {
+        printf("  %zu released skill texts, %zu releases pinned\n", count,
+               (size_t)CLI_RELEASED_SKILL_DIGEST_COUNT);
+    }
+    for (size_t i = 0U; i < count && i < CLI_RELEASED_SKILL_DIGEST_COUNT; i++) {
+        const char *text = cbm_cli_released_skill_content_at(i);
+        char hex[CBM_SHA256_HEX_LEN + 1];
+        if (text) {
+            cbm_sha256_hex(text, strlen(text), hex);
+        }
+        if (!text || strcmp(hex, cli_released_skill_digests[i].sha256) != 0) {
+            printf("  released skill text %zu (%s) changed: sha256 %s\n", i,
+                   cli_released_skill_digests[i].releases, text ? hex : "(none)");
+            unchanged = false;
+        }
+    }
+    if (!unchanged)
+        FAIL("each frozen released skill text must stay byte for byte what its release installed");
+    PASS();
+}
+
+TEST(cli_install_skills_refreshes_untouched_recent_releases_keeps_edited_copies) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-released-skill-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+    char skill_path[512];
+    char skill_file[640];
+    snprintf(skill_path, sizeof(skill_path), "%s/codebase-memory", tmpdir);
+    snprintf(skill_file, sizeof(skill_file), "%s/SKILL.md", skill_path);
+    test_mkdirp(skill_path);
+
+    /* v0.12.0 through v0.12.1, v0.12.2-rc.1 and v0.13.0, found by what they
+     * installed rather than by table position. */
+    static char edited[16384];
+    bool ok = true;
+    for (size_t i = CLI_RELEASED_SKILL_DIGEST_COUNT - 3U; i < CLI_RELEASED_SKILL_DIGEST_COUNT;
+         i++) {
+        const char *releases = cli_released_skill_digests[i].releases;
+        const char *released = cli_released_skill_by_digest(cli_released_skill_digests[i].sha256);
+        if (!released) {
+            printf("  no released text matches what %s installed\n", releases);
+            ok = false;
+            continue;
+        }
+        if (write_test_file(skill_file, released) != 0 ||
+            cbm_install_skills(tmpdir, false, false) != CBM_SKILL_COUNT ||
+            !cli_test_file_equals(skill_file, cbm_get_skills()[0].content)) {
+            printf("  an untouched %s skill was not refreshed\n", releases);
+            ok = false;
+            continue;
+        }
+        int written = snprintf(edited, sizeof(edited), "%sMy own note.\n", released);
+        if (written <= 0 || (size_t)written >= sizeof(edited) ||
+            write_test_file(skill_file, edited) != 0) {
+            ok = false;
+            continue;
+        }
+        (void)cbm_install_skills(tmpdir, false, false);
+        if (!cli_test_file_equals(skill_file, edited)) {
+            printf("  a user-edited %s skill was overwritten\n", releases);
+            ok = false;
+        }
+    }
+
+    test_rmdir_r(tmpdir);
+    if (!ok)
+        FAIL("install must refresh an untouched released skill and keep an edited one");
+    PASS();
+}
+
 TEST(cli_codex_skill_migrates_owned_legacy_to_agents_root) {
     char tmpdir[256];
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-codex-skill-migrate-XXXXXX");
@@ -13395,7 +13502,7 @@ TEST(cli_codex_skill_migrates_every_released_legacy_payload) {
     cbm_cli_set_client_selection_for_testing("codex");
 
     size_t released_count = cbm_cli_released_skill_content_count();
-    bool migrated_all = released_count == 6U;
+    bool migrated_all = released_count == CLI_RELEASED_SKILL_DIGEST_COUNT;
     for (size_t i = 0U; migrated_all && i < released_count; i++) {
         const char *released = cbm_cli_released_skill_content_at(i);
         test_mkdirp(legacy_dir);
@@ -19912,6 +20019,66 @@ TEST(cli_codex_mcp_keeps_foreign_tables_in_managed_region_issue2228) {
     PASS();
 }
 
+/* Codex app-server 0.149.1 drops the closing MCP marker with node_repl
+ * during config/value/write (replace with null). This is the remaining
+ * config from the #2228 reproduction, with unrelated hooks omitted. */
+TEST(cli_codex_mcp_recovers_lost_closing_marker_issue2228) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-codex-recover-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+    char configpath[512];
+    snprintf(configpath, sizeof(configpath), "%s/config.toml", tmpdir);
+#define CLI_RECOVER_PREFIX                                                    \
+    "model = \"gpt-5\"\n\n[mcp_servers.codegraph]\ncommand = \"/bin/echo\"\n" \
+    "args = [\"unrelated\"]\n"
+#define CLI_RECOVER_TAIL                                   \
+    "[desktop]\nfollowUpQueueMode = \"steer\"\n\n"         \
+    "[marketplaces.openai-codex]\nsource_type = \"git\"\n" \
+    "source = \"https://example.com/test.git\"\n"
+    const char *before = CLI_RECOVER_PREFIX "# >>> codebase-memory-mcp MCP >>>\n"
+                                            "[mcp_servers.codebase-memory-mcp]\n"
+                                            "command = \"/root/bin/codebase-memory-mcp\"\n"
+                                            "args = []\n"
+                                            "env_vars = [\"CBM_CACHE_DIR\", \"CBM_RUNTIME_DIR\"]\n"
+                                            "startup_timeout_sec = 90\n\n" CLI_RECOVER_TAIL;
+    const char *expected =
+        CLI_RECOVER_PREFIX "# >>> codebase-memory-mcp MCP >>>\n"
+                           "[mcp_servers.codebase-memory-mcp]\n"
+                           "command = \"/new/codebase-memory-mcp\"\n"
+                           "args = []\n"
+                           "env_vars = [\"CBM_CACHE_DIR\", \"CBM_RUNTIME_DIR\"]\n"
+                           "startup_timeout_sec = 90\n"
+                           "# <<< codebase-memory-mcp MCP <<<\n\n" CLI_RECOVER_TAIL;
+    const char *removed = CLI_RECOVER_PREFIX "\n" CLI_RECOVER_TAIL;
+#undef CLI_RECOVER_PREFIX
+#undef CLI_RECOVER_TAIL
+    if (write_test_file(configpath, before) != 0) {
+        test_rmdir_r(tmpdir);
+        FAIL("failed to write Codex recovery fixture");
+    }
+    int install_rc = cbm_upsert_codex_mcp("/new/codebase-memory-mcp", configpath);
+    char *installed = read_test_file_alloc(configpath);
+    int reinstall_rc = cbm_upsert_codex_mcp("/new/codebase-memory-mcp", configpath);
+    char *reinstalled = read_test_file_alloc(configpath);
+    int remove_rc = cbm_remove_codex_mcp(configpath);
+    char *uninstalled = read_test_file_alloc(configpath);
+    bool recovered = installed && strcmp(installed, expected) == 0;
+    bool stable = reinstalled && strcmp(reinstalled, expected) == 0;
+    bool removed_owned = uninstalled && strcmp(uninstalled, removed) == 0;
+    free(installed);
+    free(reinstalled);
+    free(uninstalled);
+    test_rmdir_r(tmpdir);
+    ASSERT_EQ(install_rc, 0);
+    ASSERT(recovered);
+    ASSERT_EQ(reinstall_rc, 0);
+    ASSERT(stable);
+    ASSERT_EQ(remove_rc, 0);
+    ASSERT(removed_owned);
+    PASS();
+}
+
 /* #2873 through the install path: the approvals move inside our markers with
  * our entry, a second install leaves the file byte-identical, uninstall takes
  * them with the entry, and an entry with a foreign sub-table behind its
@@ -20553,6 +20720,75 @@ TEST(cli_windows_optional_hooks_require_a_documented_shell) {
     ASSERT_STR_EQ(shell, "powershell");
     ASSERT(strstr(command, "& '") != NULL);
     ASSERT(strstr(command, "hook-augment --dialect qoder") != NULL);
+    PASS();
+}
+
+TEST(cli_kimi_windows_hook_command_uses_double_quotes) {
+    const char *bin = "C:\\Program Files\\codebase-memory-mcp\\codebase-memory-mcp.exe";
+    char command[1024];
+    ASSERT_EQ(cbm_build_kimi_hook_command_for_testing(bin, true, command, sizeof(command)), 0);
+    ASSERT_STR_EQ(command, "\"C:\\Program Files\\codebase-memory-mcp\\codebase-memory-mcp.exe\" "
+                           "hook-augment --dialect kimi");
+    ASSERT(strchr(command, '\'') == NULL);
+
+    ASSERT_EQ(cbm_build_kimi_hook_command_for_testing(
+                  "C:\\Users\\O'Brien\\cbm & tools\\codebase-memory-mcp.exe", true, command,
+                  sizeof(command)),
+              0);
+    ASSERT_STR_EQ(command,
+                  "\"C:\\Users\\O'Brien\\cbm & tools\\codebase-memory-mcp.exe\" hook-augment "
+                  "--dialect kimi");
+
+    ASSERT_EQ(cbm_build_kimi_hook_command_for_testing(bin, false, command, sizeof(command)), 0);
+    ASSERT(strstr(command, "'") != NULL);
+
+    ASSERT_NEQ(cbm_build_kimi_hook_command_for_testing("C:\\bad\npath\\cbm.exe", true, command,
+                                                       sizeof(command)),
+               0);
+    ASSERT_NEQ(cbm_build_kimi_hook_command_for_testing("C:\\bad\"path\\cbm.exe", true, command,
+                                                       sizeof(command)),
+               0);
+
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-kimi-windows-hook-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("cbm_mkdtemp failed");
+    }
+    char config[512];
+    snprintf(config, sizeof(config), "%s/config.toml", tmpdir);
+    write_test_file(config,
+                    "theme = \"dark\"\n"
+                    "# >>> codebase-memory-mcp Kimi UserPromptSubmit >>>\n"
+                    "[[hooks]]\n"
+                    "event = \"UserPromptSubmit\"\n"
+                    "command = \"'C:/old/codebase-memory-mcp.exe' hook-augment --dialect kimi\"\n"
+                    "timeout = 5\n"
+                    "# <<< codebase-memory-mcp Kimi UserPromptSubmit <<<\n");
+
+    ASSERT_EQ(cbm_upsert_kimi_context_hooks_for_testing(config, bin, true), 0);
+    char *once = read_test_file_alloc(config);
+    ASSERT_NOT_NULL(once);
+    ASSERT(strstr(once, "theme = \"dark\"") != NULL);
+    ASSERT(strstr(once, "--dialect kimi") != NULL);
+    ASSERT(strstr(once, "'C:/old/") == NULL);
+    ASSERT(strstr(once, "shell =") == NULL);
+    ASSERT(test_count_substring(once, "[[hooks]]") == 1U);
+
+    ASSERT_EQ(cbm_upsert_kimi_context_hooks_for_testing(config, bin, true), 0);
+    char *twice = read_test_file_alloc(config);
+    ASSERT_NOT_NULL(twice);
+    ASSERT_STR_EQ(once, twice);
+    free(once);
+    free(twice);
+
+    ASSERT_EQ(cbm_remove_kimi_context_hooks_for_testing(config), 0);
+    char *after_remove = read_test_file_alloc(config);
+    ASSERT_NOT_NULL(after_remove);
+    ASSERT(strstr(after_remove, "theme = \"dark\"") != NULL);
+    ASSERT(strstr(after_remove, "--dialect kimi") == NULL);
+    ASSERT(strstr(after_remove, "[[hooks]]") == NULL);
+    free(after_remove);
+    test_rmdir_r(tmpdir);
     PASS();
 }
 
@@ -22739,6 +22975,17 @@ TEST(cli_optional_argument_tool_never_reads_stream_stdin) {
         "{\"type\":\"object\",\"properties\":{\"p\":{\"type\":\"string\"}},\"required\":[]}";
     ASSERT_FALSE(cbm_cli_stdin_allowed_for_schema_for_test(empty_required, CBM_CLI_STDIN_STREAM));
 
+    /* An optional `project` is the exception: a read tool without it answers for
+     * the working folder's project, so ignoring a piped one would answer for the
+     * wrong project. */
+    const char *project =
+        "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"}}}";
+    ASSERT_TRUE(cbm_cli_stdin_allowed_for_schema_for_test(project, CBM_CLI_STDIN_STREAM));
+    ASSERT_TRUE(cbm_cli_stdin_allowed_for_schema_for_test(project, CBM_CLI_STDIN_FILE));
+    ASSERT_FALSE(cbm_cli_stdin_allowed_for_schema_for_test(project, CBM_CLI_STDIN_TERMINAL));
+    ASSERT_TRUE(cbm_cli_args_from_stdin_allowed("get_graph_schema", CBM_CLI_STDIN_STREAM));
+    ASSERT_TRUE(cbm_cli_args_from_stdin_allowed("search_graph", CBM_CLI_STDIN_STREAM));
+
     ASSERT_FALSE(cbm_cli_args_from_stdin_allowed("list_projects", CBM_CLI_STDIN_STREAM));
     ASSERT_TRUE(cbm_cli_args_from_stdin_allowed("list_projects", CBM_CLI_STDIN_FILE));
     ASSERT_FALSE(cbm_cli_args_from_stdin_allowed("list_projects", CBM_CLI_STDIN_TERMINAL));
@@ -22771,6 +23018,7 @@ TEST(cli_stdin_kind_classifies_file_and_pipe) {
  * derived independently from the schema the MCP tools/list publishes. */
 TEST(cli_stdin_args_gate_tracks_tool_schema_issue1359) {
     int optional_only_tools = 0;
+    int optional_project_tools = 0;
     for (int i = 0; i < cbm_mcp_tool_count(); i++) {
         const char *name = cbm_mcp_tool_name(i);
         ASSERT_NOT_NULL(name);
@@ -22785,19 +23033,23 @@ TEST(cli_stdin_args_gate_tracks_tool_schema_issue1359) {
         bool declares_properties = props && yyjson_is_obj(props) && yyjson_obj_size(props) > 0;
         bool declares_required =
             required && yyjson_is_arr(required) && yyjson_arr_size(required) > 0;
+        bool declares_project = declares_properties && yyjson_obj_get(props, "project") != NULL;
         yyjson_doc_free(doc);
 
         if (declares_properties && !declares_required) {
             optional_only_tools++;
+            optional_project_tools += declares_project ? 1 : 0;
         }
         ASSERT_EQ(cbm_cli_args_from_stdin_allowed(name, CBM_CLI_STDIN_FILE), declares_properties);
         ASSERT_EQ(cbm_cli_args_from_stdin_allowed(name, CBM_CLI_STDIN_STREAM),
-                  declares_properties && declares_required);
+                  declares_properties && (declares_required || declares_project));
         ASSERT_FALSE(cbm_cli_args_from_stdin_allowed(name, CBM_CLI_STDIN_TERMINAL));
     }
-    /* list_projects is the live optional-only example today; the sweep must
-     * actually exercise that branch, not pass vacuously. */
-    ASSERT_GT(optional_only_tools, 0);
+    /* list_projects is the live optional-only example without `project`, and
+     * get_graph_schema one with it; the sweep must actually exercise both
+     * branches, not pass vacuously. */
+    ASSERT_GT(optional_only_tools, optional_project_tools);
+    ASSERT_GT(optional_project_tools, 0);
     PASS();
 }
 
@@ -23381,6 +23633,58 @@ TEST(cli_clients_selector_filters_registry_installs_issue1798) {
     ASSERT_TRUE(excluded);
     ASSERT_EQ(included_rc, 0);
     ASSERT_TRUE(included);
+    PASS();
+}
+
+/* #1182: `update --help` and `install --help` answered "unknown option" and
+ * failed. Both must print their usage, succeed and change nothing, wherever the
+ * flag stands on the line. */
+TEST(cli_update_and_install_help_print_usage_issue1182) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-command-help-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+    char *old_home = NULL;
+    char *old_cache = NULL;
+    cli_activation_save_env(&old_home, &old_cache);
+    cbm_setenv("HOME", tmpdir, 1);
+    char cache_dir[512];
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", tmpdir);
+    cbm_setenv("CBM_CACHE_DIR", cache_dir, 1);
+    char bin_dir[512];
+    snprintf(bin_dir, sizeof(bin_dir), "%s/.local/bin", tmpdir);
+
+    char *long_argv[] = {"--yes", "--help"};
+    char *short_argv[] = {"-h", "--yes"};
+    int update_long = cbm_cmd_update(2, long_argv);
+    int update_short = cbm_cmd_update(2, short_argv);
+    int install_long = cbm_cmd_install(2, long_argv);
+    int install_short = cbm_cmd_install(2, short_argv);
+    bool untouched = access(bin_dir, F_OK) != 0 && access(cache_dir, F_OK) != 0;
+
+    bool usage_shown = true;
+#ifndef _WIN32
+    cli_fd_capture_t capture;
+    cli_fd_capture_begin(&capture, stdout, STDOUT_FILENO);
+    (void)cbm_cmd_update(2, long_argv);
+    char *update_text = cli_fd_capture_end(&capture);
+    cli_fd_capture_begin(&capture, stdout, STDOUT_FILENO);
+    (void)cbm_cmd_install(2, long_argv);
+    char *install_text = cli_fd_capture_end(&capture);
+    usage_shown = update_text && strstr(update_text, "Usage: codebase-memory-mcp update") &&
+                  install_text && strstr(install_text, "Usage: codebase-memory-mcp install");
+    free(update_text);
+    free(install_text);
+#endif
+    cli_activation_restore_env(old_home, old_cache);
+    test_rmdir_r(tmpdir);
+
+    ASSERT_EQ(update_long, 0);
+    ASSERT_EQ(update_short, 0);
+    ASSERT_EQ(install_long, 0);
+    ASSERT_EQ(install_short, 0);
+    ASSERT_TRUE(untouched);
+    ASSERT_TRUE(usage_shown);
     PASS();
 }
 
@@ -24081,6 +24385,7 @@ SUITE(cli) {
     RUN_TEST(cli_install_managed_binary_keeps_a_different_existing_binary_issue2722);
     RUN_TEST(cli_clients_selector_vocabulary_is_complete_and_strict_issue1558);
     RUN_TEST(cli_clients_selector_filters_registry_installs_issue1798);
+    RUN_TEST(cli_update_and_install_help_print_usage_issue1182);
     RUN_TEST(cli_update_accepts_retired_variant_flags_issue1544);
     RUN_TEST(cli_update_agent_configs_finish_before_guard_release);
     RUN_TEST(cli_update_names_the_failing_staging_step_and_os_error);
@@ -24140,6 +24445,8 @@ SUITE(cli_b) {
     RUN_TEST(cli_skill_creation);
     RUN_TEST(cli_skill_idempotent);
     RUN_TEST(cli_install_skills_refreshes_stale_released_skill_issue2936);
+    RUN_TEST(cli_released_skill_texts_stay_what_each_release_installed);
+    RUN_TEST(cli_install_skills_refreshes_untouched_recent_releases_keeps_edited_copies);
     RUN_TEST(cli_skill_force_overwrite);
 #ifndef _WIN32
     RUN_TEST(cli_skills_reject_symlink_and_preserve_unowned_content);
@@ -24449,6 +24756,7 @@ SUITE(cli_b) {
     RUN_TEST(cli_upsert_codex_mcp_fresh);
     RUN_TEST(cli_upsert_codex_mcp_escapes_windows_path);
     RUN_TEST(cli_codex_mcp_keeps_foreign_tables_in_managed_region_issue2228);
+    RUN_TEST(cli_codex_mcp_recovers_lost_closing_marker_issue2228);
     RUN_TEST(cli_codex_mcp_tool_approval_tables_issue2873);
     RUN_TEST(cli_upsert_codex_mcp_existing);
     RUN_TEST(cli_upsert_codex_mcp_replace);
@@ -24479,6 +24787,7 @@ SUITE(cli_b) {
     RUN_TEST(cli_guidance_resolves_project_by_root_path_issue1690);
     RUN_TEST(cli_qwen_windows_hook_command_uses_powershell_schema);
     RUN_TEST(cli_windows_optional_hooks_require_a_documented_shell);
+    RUN_TEST(cli_kimi_windows_hook_command_uses_double_quotes);
     RUN_TEST(cli_installed_skill_limits_match_server_contract);
 
     /* Claude Code hooks (5 tests — group D) */

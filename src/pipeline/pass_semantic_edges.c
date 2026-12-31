@@ -688,6 +688,28 @@ typedef struct {
     _Atomic int next_idx;
 } vec_build_ctx_t;
 
+/* A function's tokens as cbm_sem_compose reads them: the corpus vector and
+ * IDF of each, by the index resolved once per token where there is one. */
+typedef struct {
+    const cbm_sem_corpus_t *corpus;
+    char **tokens;
+    const int *token_index; /* NULL: look each token up by name */
+} pse_token_src_t;
+
+static bool pse_corpus_token(const void *ud, int t, const cbm_sem_vec_t **vec, float *weight) {
+    const pse_token_src_t *src = ud;
+    const cbm_sem_vec_t *ri = src->token_index
+                                  ? cbm_sem_corpus_ri_vec_at(src->corpus, src->token_index[t])
+                                  : cbm_sem_corpus_ri_vec(src->corpus, src->tokens[t]);
+    if (!ri) {
+        return false;
+    }
+    *vec = ri;
+    *weight = src->token_index ? cbm_sem_corpus_idf_at(src->corpus, src->token_index[t])
+                               : cbm_sem_corpus_idf(src->corpus, src->tokens[t]);
+    return true;
+}
+
 static void vec_build_worker(int worker_id, void *ctx_ptr) {
     (void)worker_id;
     vec_build_ctx_t *vc = ctx_ptr;
@@ -722,16 +744,8 @@ static void vec_build_worker(int worker_id, void *ctx_ptr) {
          * (the resident dense floats were ~9.4 GB on the kernel). */
         cbm_sem_vec_t ri_dense;
         memset(&ri_dense, 0, sizeof(cbm_sem_vec_t));
-        for (int t = 0; t < tc; t++) {
-            const cbm_sem_vec_t *ri = token_index
-                                          ? cbm_sem_corpus_ri_vec_at(vc->corpus, token_index[t])
-                                          : cbm_sem_corpus_ri_vec(vc->corpus, tokens[t]);
-            if (ri) {
-                float idf = token_index ? cbm_sem_corpus_idf_at(vc->corpus, token_index[t])
-                                        : cbm_sem_corpus_idf(vc->corpus, tokens[t]);
-                cbm_sem_vec_add_scaled(&ri_dense, ri, idf);
-            }
-        }
+        pse_token_src_t src = {.corpus = vc->corpus, .tokens = tokens, .token_index = token_index};
+        (void)cbm_sem_compose(&ri_dense, tc, pse_corpus_token, &src);
         cbm_free(CBM_MEM_CLASS_SEMANTIC, token_index);
         cbm_sem_normalize(&ri_dense);
         cbm_rsq_encode(ri_dense.v, &vc->funcs[f].ri_code);

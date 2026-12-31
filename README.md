@@ -151,6 +151,8 @@ Hooks are enabled by default. Run `codebase-memory-mcp install --no-hooks` to re
 
 CBM automatically shares one per-account coordination daemon across Claude Code, Codex, OpenCode, and every other configured client. There is no opt-in setting for MCP servers or hook clients: the first daemon-backed CBM session starts it, each session registers its own work, and a session-managed daemon stops after the final session. A daemon started with `daemon start` remains running until stopped. The daemon owns long-lived background services such as watchers, shared indexing jobs, and the optional UI. Closing one session cancels work owned only by that session, while work still needed by another session continues.
 
+The one opt-*out* is `CBM_IN_PROCESS=1`, for MCP hosts whose sandbox denies sockets so the daemon can never be reached. Such a session serves existing indexes read-only from its own process and shares nothing with other clients — no indexing jobs, watcher, UI, or coordination state; see [Running without the daemon](docs/CONFIGURATION.md#running-without-the-daemon).
+
 The detached daemon does not depend on an MCP frontend's stderr. It keeps owner-only durable records under the canonical `${CBM_CACHE_DIR}/logs` directory (default `~/.cache/codebase-memory-mcp/logs`):
 
 | File | Contents |
@@ -339,10 +341,12 @@ The install script placed beside the binary is **reported, not deleted**: uninst
 
 ### Search
 - **Semantic search** (the `semantic_query` parameter of `search_graph`, not a separate tool): vector search across the entire graph, powered by bundled Nomic `nomic-embed-code` embeddings (40K tokens, 768d int8) compiled into the binary; no API key, no Ollama, no Docker. 11-signal combined scoring (TF-IDF, RRI, API/Type/Decorator signatures, AST profiles, data flow, Halstead-lite, MinHash, module proximity, graph diffusion).
-  Supply individual keywords, e.g. `semantic_query: ["handle", "scan"]`, rather than natural-language sentences. Each array element is looked up as one token; results use the minimum cosine across tokens. Unknown tokens fall back to deterministic sparse-random vectors and can suppress useful matches. For BM25 text search use `query`; a non-empty `semantic_query` cannot be combined with it in the same request. An empty `semantic_query` array is ignored.
+  Supply keywords or short phrases, e.g. `semantic_query: ["handle", "scan"]`. Each array element is split into the index's words (snake_case, camelCase, case) and composed from the words the index knows; a node scores the minimum cosine across elements. That ranking is fused (reciprocal rank) with a BM25 ranking of the elements' words over names, paths and docstrings, so a symbol asked for by name comes first. An element neither ranking can use is left out and named in the answer's `hint`. The rows of one answer come in two groups, first code, then tests (by the same rule as `trace_path`'s `include_tests`), each ordered by its `score`; a keyword that asks for tests (`test`, `tests`, `testing`, `unittest`, `spec`, `specs`) keeps them in one group. The `score` is not comparable between answers: it is the cosine when the vector ranking answers alone, and the fused reciprocal-rank value otherwise. For BM25 text search use `query`; a non-empty `semantic_query` cannot be combined with it in the same request. An empty `semantic_query` array is ignored.
 - **BM25 full-text search** via SQLite FTS5 with `cbm_camel_split` tokenizer (camelCase / snake_case aware)
 - **Structural search** (`search_graph`): regex name patterns, label filters, min/max degree, file scoping
+  Use `min_in_degree` and `max_in_degree` to bound incoming links independently of total degree. For example, `search_graph(label="Function", max_in_degree=0)` includes functions that call other code but have no incoming links. Both counts use `CALLS`, `USAGE`, `CALL_REFERENCE`, `INHERITS` and `IMPLEMENTS`. Bounds are inclusive and apply before pagination. Omit the BM25 `query` parameter when using these filters.
 - **Code search** (`search_code`): graph-augmented grep over indexed files only
+- **Test callers** — `search_graph(exclude_test_callers=true)` ignores incoming links from nodes marked as tests, test suites or test helpers. The displayed incoming count and degree filters use that count. Test symbols remain searchable and outgoing counts stay unchanged. This option applies to structural searches with no BM25 `query`.
 
 ### Documentation connected to code
 
@@ -368,6 +372,7 @@ For resolvable inputs, a trace can follow **Service → workload → image → D
 ### Cross-service linking
 - **HTTP** route ↔ call-site matching with confidence scoring
 - **gRPC, GraphQL, tRPC** service detection with protobuf Route extraction
+- **gRPC clients generated in another Go module** are recognized by their type name, `<X>ServiceClient`. A client of another module that has such a name but does not use gRPC gets a `GRPC_CALLS` edge too, unless the code holds it through a pointer
 - **grpc-gateway**: an rpc's `google.api.http` binding becomes the HTTP Route it handles, so HTTP clients of the gateway match it
 - **Channel detection** (`EMITS` / `LISTENS_ON`) for Socket.IO, EventEmitter, and generic pub-sub patterns across 8 languages with constant resolution
 
@@ -396,7 +401,7 @@ In this repository, test narrowing is on for every PR unless `TEST_IMPACT_MODE` 
 - `CALLS`: a callable is invoked at the source site
 - `CALL_REFERENCE`: a callable is used at a supported reference site (for example, a direct value argument) and resolves to one exact target
 - `USAGE`: an identifier is used, but a unique callable target is not proven (including ambiguous or complex expressions)
-- `IMPORTS`, `DEFINES`, `IMPLEMENTS`, `INHERITS`
+- `IMPORTS`, `DEFINES`, `IMPLEMENTS` (a Rust `impl Trait for Type` outside the type's file keeps `impl_file`, the file it stands in), `INHERITS`
 - `HTTP_CALLS`, `ASYNC_CALLS` (cross-service); a shell script, Make recipe or CI step running `curl` / `wget` on a URL it states (constant words resolved, unknown parts `{}`) to its `Route` with the method its flags give: a Kubernetes Service of the repository by the path, as code clients do, any other host (a download, localhost) with the host kept; the edge keeps `via`, `method`, `url_path`, `host`, never the user info or the query
 - `SPAWNS`: the caller starts another program (`subprocess.run`, `exec.Command`, `posix_spawn`, `Process.Start`, a shell command or Make recipe running a program by path, ...); the target is a `Process` node named after the program, or `<dynamic>` when the program is not a literal. When a shell script, Make recipe, GitHub Actions step or Prow job runs a script of the repository (`./hack/x.sh`, `bash hack/x.sh`), the target is that script's `Module` (else its `File`); `make TARGET` (also `$(MAKE)`, `-C`, `-f`) targets the rule of that target, followed through included makefiles; edges from CI carry `ci` and `job`. A Dockerfile's last stage `ENTRYPOINT` (else `CMD`) spawns what the container runs (`api: dockerfile`): the repository script or source copied into the image, the Go `main` of a binary a stage builds with `go build -o`, else a `Process`
 - `INFRA_MAPS`: a Kubernetes Service to each workload whose pod labels carry every `key: value` of the Service's selector, within one namespace
@@ -553,6 +558,19 @@ irm https://raw.githubusercontent.com/DeusData/codebase-memory-mcp/main/scripts/
 ```
 
 </details>
+
+### Homebrew (macOS and Linux)
+
+The formula lives in this repository, so the tap needs the explicit URL:
+
+```bash
+brew tap deusdata/codebase-memory-mcp https://github.com/DeusData/codebase-memory-mcp
+brew trust deusdata/codebase-memory-mcp   # Homebrew 6 and newer
+brew install codebase-memory-mcp
+codebase-memory-mcp install               # configure your coding agents
+```
+
+There is no separate UI formula: the release archive it installs includes [CBM Lens](#cbm-lens-beta-code-visualization-and-source-navigation). Update with `brew update && brew upgrade codebase-memory-mcp`.
 
 ### AUR (Arch Linux)
 
@@ -1000,7 +1018,7 @@ mode. `index_status` keeps describing the published graph and its freshness.
 | Tool | Description |
 |------|-------------|
 | `search_graph` | Structural, BM25, and semantic search. Page structural rows with `offset`/`limit` and ranked semantic rows independently with `semantic_offset`/`semantic_limit`. |
-| `trace_path` | Trace callers, callees, data flow, or cross-service paths (alias: `trace_call_path`). Depth 1 to 15; tests are excluded by default. `mode`: `calls` (default), `data_flow`, `cross_service`, `topology` (Kubernetes objects, routes, controllers and what they deploy; start at a Resource or Route), `deploy` (what a CI job, script or Make rule runs and deploys; outbound from the job, inbound from a chart), `run` (what a Service or workload runs: workload → `Image` → Dockerfile → the program its container starts, with the environment each container is given; outbound from a Service, workload or compose service). |
+| `trace_path` | Trace callers, callees, data flow, or cross-service paths (alias: `trace_call_path`). Depth 1 to 15; tests are excluded by default. `mode`: `calls` (default), `data_flow`, `cross_service` (service edges; also lists the other side in linked projects: inbound the callers as `remote_callers`, outbound the functions that serve the calls as `remote_callees`, each with project, function and file), `topology` (Kubernetes objects, routes, controllers and what they deploy; start at a Resource or Route), `deploy` (what a CI job, script or Make rule runs and deploys; outbound from the job, inbound from a chart), `run` (what a Service or workload runs: workload → `Image` → Dockerfile → the program its container starts, with the environment each container is given; outbound from a Service, workload or compose service). |
 | `detect_changes` | Map git diff to affected symbols + blast radius with risk classification. |
 | `query_graph` | Execute Cypher-like graph queries (read-only). |
 | `get_graph_schema` | Node/edge counts, relationship patterns, property definitions per label. Run this first. |
@@ -1008,9 +1026,18 @@ mode. `index_status` keeps describing the published graph and its freshness.
 | `get_code_snippet` | Read source code for a function by qualified name. |
 | `get_file_outline` | Declaration outline of one repository-relative file in source order, with optional label filter and paging. |
 | `get_architecture` | Codebase overview: languages, packages, routes, hotspots, clusters, ADR. |
-| `search_code` | Grep-like text search within indexed project files. |
-| `manage_adr` | CRUD for Architecture Decision Records (`outline`, the default, pages the headings with their line ranges; `get` reads, `update` replaces the whole document, `set_sections` rewrites only the named sections and leaves every other byte untouched, `sections` lists headings). Query modes do not wait behind a same-project reindex; writes remain serialized. |
+| `search_code` | Grep-like text search within indexed project files. Several words match a line that has all of them in the given order; it is not a semantic search (use `semantic_query` of `search_graph` for that). |
+| `manage_adr` | CRUD for Architecture Decision Records (`outline`, the default, pages the headings with their line ranges and lists the ADR files the index found in the repository as `records`: name, title, status, file and what supersedes what; `get` reads, `update` replaces the whole document, `set_sections` rewrites only the named sections and leaves every other byte untouched, `sections` lists headings). Query modes do not wait behind a same-project reindex; writes remain serialized. |
 | `ingest_traces` | Store observed call paths or caller/callee pairs under a run label. Both endpoints must resolve to indexed symbols; unresolved names are reported. |
+
+For an inbound `trace_path` call, `include_unresolved=true` adds a separately paginated
+`unresolved_callers` list for recorded call sites whose bare callee name matches the target.
+Pass `unresolved_callers_next_offset` as `unresolved_offset` to continue the list. Each page
+contains up to `min(limit, 50)` sites. `unresolved_callers_total` counts recorded sites,
+and `callers_total` still counts confirmed graph callers. `unresolved_callers_incomplete`
+flags missing or truncated coverage. Raise the output budget if
+`unresolved_callers_requires_higher_budget` is set. If `unresolved_callers_unavailable`
+is set on an older index, reindex the project to populate the name lookup.
 
 `search_graph` uses different pattern syntax for its filters:
 
@@ -1082,16 +1109,29 @@ codebase-memory-mcp config set ignore_worktrees true     # skip linked git workt
 codebase-memory-mcp config set doc_candidates false      # skip doc<->code candidate scoring on huge repos (default: auto = on for full, off for moderate/fast)
 codebase-memory-mcp config set watcher_enabled false     # stop the watcher thread entirely (default: true)
 codebase-memory-mcp config set watch_non_git true        # also poll non-git project roots (default: false)
+codebase-memory-mcp config set index_resource_profile balanced # opt-in composed resource limits
 codebase-memory-mcp config set index_max_files 250000    # optional per-index source-file limit
 codebase-memory-mcp config set index_max_source_mb 16384 # optional per-index source-size limit
 codebase-memory-mcp config set index_max_rss_mb 8192     # optional worker-tree charged-memory limit
 codebase-memory-mcp config set index_max_duration_seconds 3600 # optional per-request duration
+codebase-memory-mcp config set index_cache_max_mb 32768  # optional projected cache-size limit
+codebase-memory-mcp config set index_min_free_disk_mb 4096 # optional free-space reserve
 codebase-memory-mcp config reset auto_index              # reset to default
 ```
 
-The four `index_max_*` settings default to `off`. Exceeding one fails the complete
-index attempt rather than publishing a partial graph; an existing serving index
-is preserved. See [Index resource limits](docs/INDEX_RESOURCE_LIMITS.md).
+`index_resource_profile` defaults to `off` and accepts `off`, `balanced`, or
+`strict`. The six individual resource settings also default to `off`; an
+explicit value, including `off`, replaces that dimension of a selected
+profile. `index_max_rss_mb` cannot exceed 80% of detected host memory: a higher
+explicit value is lowered to that ceiling and logged. Exceeding an effective
+limit fails the complete index attempt rather
+than publishing a partial graph, and an existing serving index is preserved.
+`index_status` reports the latest physical indexing attempt after the first
+recorded attempt, and does not add a `freshness` string. While that attempt is
+failed or cancelled, the graph-answering tools attach a
+`last_index_attempt_failed` notice so a rebuild that failed in the background
+cannot go unnoticed. The notice does not claim the graph is stale. See
+[Index resource limits](docs/INDEX_RESOURCE_LIMITS.md).
 
 ### Environment Variables
 
@@ -1104,7 +1144,7 @@ is preserved. See [Index resource limits](docs/INDEX_RESOURCE_LIMITS.md).
 | `CBM_LOG_LEVEL` | role-aware | Set the minimum log level. Thin MCP/CLI/hook frontends default to `warn`; the detached daemon and its supervised index workers default to `info` so lifecycle and liveness records remain available. Accepted values (case-insensitive): `debug`, `info`, `warn`, `error`, `none`; or their numeric equivalents `0` to `4`. A physical worker retains INFO liveness records even under a stricter override because its private log drives the supervisor's no-progress timeout. Frontend messages go to that session's stderr; detached daemon events go to `${CBM_CACHE_DIR}/logs/cbm-daemon.log`. Stdout is reserved for MCP JSON-RPC. |
 | `CBM_WORKERS` | *(detected)* | Override the parallel-indexing worker count returned by `cbm_default_worker_count`. Useful inside containers where `sysconf(_SC_NPROCESSORS_ONLN)` reports host CPUs rather than the cgroup's effective quota. Range 1 to 256; invalid values are ignored with a warning. |
 | `CBM_MEM_BUDGET_MB` | *(detected)* | Override the in-memory graph budget with an explicit cap in MiB, taking precedence over the derived default (`ram_fraction × total_RAM`, adjusted for available memory and daemon worker caps). Useful on bare-metal hosts without a cgroup limit, or to pin a budget *below* the cgroup limit so headroom is left for sibling processes. Must be a positive integer; it is clamped to detected total RAM (logged as `mem.budget.clamped`), and non-numeric or non-positive values are ignored with a warning (`mem.budget.env.invalid`). |
-| `CBM_DUMP_VERIFY_MIN_RATIO` | `0.5` | After indexing, compare persisted SQLite node count to the in-memory dump count. When persisted nodes fall below this fraction of committed nodes (and committed > 50), `index_repository` returns `status:"degraded"` instead of silent `indexed`. Range 0 to 1; set `0` to disable. Invalid values are ignored with a warning. |
+| `CBM_DUMP_VERIFY_MIN_RATIO` | `0.5` | After indexing, compare persisted SQLite node count to the in-memory dump count. When persisted nodes fall below this fraction of committed nodes (and committed > 50), `index_repository` returns `status:"degraded"` instead of silent `indexed`. A smaller difference keeps `indexed` and adds a `warning`. Range 0 to 1; set `0` to disable both. Invalid values are ignored with a warning. |
 
 Environment used by daemon-owned components (such as diagnostics, daemon logging, and process-wide indexing resource limits) is captured from the first daemon-backed session that starts the daemon. Later sessions join that process and cannot replace those values. To change them, close all daemon-backed sessions, update the relevant agent configurations consistently, and restart a session. `CBM_ALLOWED_ROOT` remains session-specific, a conflicting `CBM_CACHE_DIR` is rejected, and a one-shot CLI command is not exempt from the rule above: it connects to the coordination daemon like any other session, starting one if none is running. Its own environment becomes the captured daemon-owned environment only when its invocation is the one that starts the daemon; joining an already-running daemon, it inherits that daemon's already-captured values instead.
 
@@ -1115,7 +1155,9 @@ export CBM_CACHE_DIR=~/my-projects/cbm-data
 
 ## Custom File Extensions
 
-The JSON config files support a single key, `extra_extensions`, which maps additional file extensions to supported languages. Useful for framework-specific extensions like `.blade.php` (Laravel) or `.mjs` (ES modules). (For other tunables, see [Environment Variables](#environment-variables) and the `config` subcommand above.)
+The JSON config files support the key `extra_extensions`, which maps additional file extensions to supported languages. Useful for framework-specific extensions like `.blade.php` (Laravel) or `.mjs` (ES modules). (For other tunables, see [Environment Variables](#environment-variables) and the `config` subcommand above.)
+
+A project's own file can also have `public_paths`, for a service behind a proxy that removes a part of the URL path: `{"public_paths": {"/api/cart/": "/"}}` lets cross-repo runs link a call of `/api/cart/v1/items` to the service's route `/v1/items`.
 
 Need the full config-file reference? See [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
