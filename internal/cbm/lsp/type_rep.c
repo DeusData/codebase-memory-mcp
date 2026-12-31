@@ -246,6 +246,11 @@ const CBMType *cbm_type_alias(CBMArena *a, const char *alias_qn, const CBMType *
 
 // --- Python-flavored constructors -------------------------------------------
 
+/* Alternatives a union keeps, the first ones. Each step of `x = A() if c else x`
+ * copies all alternatives before it, so without a limit a file of n such lines
+ * needs memory for n * n of them. No variable in real code has this many. */
+enum { CBM_TYPE_UNION_MAX = 256 };
+
 // True when one of the first `count` members equals `t` structurally.
 static bool union_has_member(const CBMType **members, int count, const CBMType *t) {
     for (int i = 0; i < count; i++) {
@@ -264,10 +269,13 @@ const CBMType *cbm_type_union(CBMArena *a, const CBMType **members, int count) {
         return &unknown_singleton;
 
     // Flatten: nested UNIONs unfold their members into the parent.
-    int flat_cap = 1;
-    for (int i = 0; i < count; i++)
+    int flat_cap = 0;
+    for (int i = 0; i < count && flat_cap < CBM_TYPE_UNION_MAX; i++)
         flat_cap += cbm_type_is_union(members[i]) ? members[i]->data.union_type.count : 1;
-    const CBMType **flat = (const CBMType **)cbm_arena_alloc(a, flat_cap * sizeof(const CBMType *));
+    if (flat_cap > CBM_TYPE_UNION_MAX)
+        flat_cap = CBM_TYPE_UNION_MAX;
+    const CBMType **flat =
+        (const CBMType **)cbm_arena_alloc(a, ((size_t)flat_cap + 1) * sizeof(const CBMType *));
     if (!flat)
         return &unknown_singleton;
     /* A union's own members are distinct already, so each is compared only with
@@ -282,7 +290,7 @@ const CBMType *cbm_type_union(CBMArena *a, const CBMType **members, int count) {
         const bool nested = m->kind == CBM_TYPE_UNION;
         const CBMType **part = nested ? m->data.union_type.members : &m;
         const int part_count = nested ? m->data.union_type.count : 1;
-        for (int j = 0; j < part_count; j++) {
+        for (int j = 0; j < part_count && unique_count < flat_cap; j++) {
             if (!union_has_member(flat, before, part[j]))
                 flat[unique_count++] = part[j];
         }
@@ -297,14 +305,8 @@ const CBMType *cbm_type_union(CBMArena *a, const CBMType **members, int count) {
         return &unknown_singleton;
     memset(t, 0, sizeof(CBMType));
     t->kind = CBM_TYPE_UNION;
-    const CBMType **arr =
-        (const CBMType **)cbm_arena_alloc(a, (unique_count + 1) * sizeof(const CBMType *));
-    if (!arr)
-        return &unknown_singleton;
-    for (int i = 0; i < unique_count; i++)
-        arr[i] = flat[i];
-    arr[unique_count] = NULL;
-    t->data.union_type.members = arr;
+    flat[unique_count] = NULL;
+    t->data.union_type.members = flat;
     t->data.union_type.count = unique_count;
     return t;
 }

@@ -70,15 +70,18 @@ static bool posix_class_has(const char *name, size_t length, char ch, bool *know
 }
 
 /* pat is after "[:". Returns the ':' of the closing ":]", or NULL when the
- * next ']' does not close a class name, so the '[' is an ordinary member. */
-static const char *posix_class_end(const char *pat, gi_guard_t *guard) {
-    const char *end = pat;
+ * next ']' does not close a class name, so the '[' is an ordinary member.
+ * *next_close keeps where that ']' (or the end of the pattern) is, so many "[:"
+ * before the same one look for it once. */
+static const char *posix_class_end(const char *pat, const char **next_close, gi_guard_t *guard) {
+    const char *end = *next_close && *next_close >= pat ? *next_close : pat;
     while (*end && *end != ']') {
         if (!gi_work(guard, 1)) {
             return NULL;
         }
         end++;
     }
+    *next_close = end;
     return *end && end > pat && end[-1] == ':' ? end - 1 : NULL;
 }
 
@@ -91,13 +94,14 @@ static bool glob_match_charclass(const char *pat, char ch, const char **pat_out,
     }
     bool matched = false;
     char prev = 0;
+    const char *next_close = NULL;
     /* A ']' in first position is a member, not the end of the class. */
     for (bool first = true; *pat && (first || *pat != ']'); first = false) {
         if (!gi_work(guard, 1)) {
             return false;
         }
         const char *name_end =
-            *pat == '[' && pat[1] == ':' ? posix_class_end(pat + 2, guard) : NULL;
+            *pat == '[' && pat[1] == ':' ? posix_class_end(pat + 2, &next_close, guard) : NULL;
         if (name_end) {
             bool known = false;
             if (posix_class_has(pat + 2, (size_t)(name_end - pat) - 2, ch, &known)) {
