@@ -478,14 +478,17 @@ static bool return_value(reader *r, hv_block *b, bool *tail, int depth) {
     if (*tail && r->lang != RS_LANG) {
         return fail(r, "expected return or if");
     }
-    if (r->lang == TS_LANG && r->line != b->line) {
+    /* A Boolean expression rewrites the line of its first block. Compare
+     * against the line of the return keyword itself. */
+    int line = b->line;
+    if ((r->lang == TS_LANG || r->lang == PY_LANG) && r->line != line) {
         return fail(r, "line break after return");
     }
     if (!(r->types.boolean ? boolean_return(r, b, depth) : returned_expression(r, b, depth))) {
         return false;
     }
     if (r->lang == PY_LANG) {
-        return r->last_line == b->line && (!r->width || r->line > b->line);
+        return r->last_line == line && (!r->width || r->line > line);
     }
     if (r->lang == GO_LANG)
         return take(r, ";") || at(r, "}");

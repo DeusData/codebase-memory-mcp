@@ -676,6 +676,10 @@ TEST(verify_boolean_rejections) {
         {"python", "def f(x): return x"},
         {"python", "def f(x): return x and True"},
         {"python", "def f(x): return\\n True"},
+        /* Valid Python that returns None before it reaches the comparison. */
+        {"python", "def f(x):\\n    return\\n    x > 3"},
+        {"python", "def f(x):\\n    if x > 9:\\n        return\\n        x > 3\\n    return True"},
+        {"python", "def f(x):\\n    return not\\nx"},
         {"python", "def f(x)->int: return False"},
         {"python", "def f(x): return x < 5 or other()"},
         {"c", "bool f(int x){return x;}"},
