@@ -1280,19 +1280,41 @@ TEST(go_major_module_import_uses_package_segment) {
     PASS();
 }
 
-/* A package can be named `v2` itself: the file then writes `v2.X` and never the
- * folder's name. A variable named v3 beside a used `store` says nothing. */
+/* A package can be named `v2` itself: the file then writes `v2.X`. A folder's
+ * name that is a variable, or stands in a comment or a string, changes nothing;
+ * a variable v3 beside a used `store` does not either, nor a second import that
+ * is named v2, in any order. */
 TEST(go_major_module_import_named_by_its_version) {
-    CBMFileResult *r = do_extract("package main\nimport (\n"
-                                  "    \"m/api/v2\"\n"
-                                  "    \"m/store/v3\"\n"
-                                  ")\nfunc f(v3 T) { v2.Open(); v3.Close(); store.Open() }\n",
-                                  CBM_LANG_GO, "a.go");
-    ASSERT_NOT_NULL(r);
-    ASSERT_EQ(r->imports.count, 2);
-    ASSERT_STR_EQ(imp_local_at(r, "m/api/v2"), "v2");
-    ASSERT_STR_EQ(imp_local_at(r, "m/store/v3"), "store");
-    cbm_free_result(r);
+    static const struct {
+        const char *imports;
+        const char *body;
+        const char *path;
+        const char *local;
+    } cases[] = {
+        {"\"m/api/v2\"", "func f() { v2.Open() }", "m/api/v2", "v2"},
+        {"\"m/api/v2\"", "func f() { api := v2.New(); api.Run() }", "m/api/v2", "v2"},
+        {"\"m/api/v2\"", "func f(api *v2.API) { api.Run() }", "m/api/v2", "v2"},
+        {"\"m/api/v2\"", "// see api.Open\nfunc f() { v2.Log(\"api.Open\") }", "m/api/v2", "v2"},
+        {"\"m/store/v3\"", "func f(v3 T) { v3.Close(); store.Open() }", "m/store/v3", "store"},
+        {"\"m/store/v3\"", "func f() { v3 := store.Open(); v3.Close() }", "m/store/v3", "store"},
+        {"\"m/store/v3\"", "// not v3.Open\nfunc f() { store.Open() }", "m/store/v3", "store"},
+        {"\"m/store/v2\"; \"m/api/v2\"", "func f() { v2.Go(); store.Open() }", "m/store/v2",
+         "store"},
+        {"\"m/api/v2\"; \"m/store/v2\"", "func f() { v2.Go(); store.Open() }", "m/store/v2",
+         "store"},
+        {"\"m/api/v2\"; \"m/store/v2\"", "func f() { v2.Go(); store.Open() }", "m/api/v2", "v2"},
+        {"\"m/store/v2\"; v2 \"m/api\"", "func f() { v2.Go(); store.Open() }", "m/store/v2",
+         "store"}};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char source[512];
+        snprintf(source, sizeof(source), "package main\nimport (%s)\n%s\n", cases[i].imports,
+                 cases[i].body);
+        CBMFileResult *r = do_extract(source, CBM_LANG_GO, "a.go");
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        ASSERT_STR_EQ(imp_local_at(r, cases[i].path), cases[i].local);
+        cbm_free_result(r);
+    }
     PASS();
 }
 

@@ -144,29 +144,128 @@ static const char *python_join_from_import(CBMArena *a, const char *module, cons
 // --- Go imports ---
 // import_declaration -> import_spec_list -> import_spec -> (name, path)
 
-/* The packages a Go file writes a name of, `store` for `store.Open`: one entry
- * each. An exported name starts with a capital letter. */
-static CBMHashTable *go_written_packages(const CBMExtractCtx *ctx) {
-    CBMHashTable *written = cbm_ht_create(CBM_SZ_64);
-    const char *src = ctx->source;
-    for (int i = 1; written && i + SKIP_ONE < ctx->source_len; i++) {
-        if (src[i] != '.' || src[i + SKIP_ONE] < 'A' || src[i + SKIP_ONE] > 'Z') {
-            continue;
-        }
-        int start = i;
-        while (start > 0 &&
-               (isalnum((unsigned char)src[start - SKIP_ONE]) || src[start - SKIP_ONE] == '_')) {
-            start--;
-        }
-        if (start == i || (start > 0 && src[start - SKIP_ONE] == '.')) {
-            continue;
-        }
-        const char *name = cbm_arena_strndup(ctx->arena, src + start, (size_t)(i - start));
-        if (name && !cbm_ht_get(written, name)) {
-            cbm_ht_set(written, name, (void *)name);
+/* `m/store/v2`: the folder `store` and the version `v2`. False for any other
+ * path, also when the folder cannot be a package identifier. */
+static bool go_split_version(CBMArena *a, const char *path, const char **folder,
+                             const char **version) {
+    const char *slash = strrchr(path, '/');
+    if (!slash || slash == path || slash[1] != 'v' || slash[2] < '2' || slash[2] > '9') {
+        return false;
+    }
+    const char *end = slash + 2;
+    while (*end >= '0' && *end <= '9') {
+        end++;
+    }
+    const char *parent = slash;
+    while (parent > path && parent[-1] != '/') {
+        parent--;
+    }
+    bool valid = *end == '\0' && parent < slash &&
+                 ((*parent >= 'a' && *parent <= 'z') || (*parent >= 'A' && *parent <= 'Z') ||
+                  *parent == '_');
+    for (const char *p = parent + SKIP_ONE; valid && p < slash; p++) {
+        valid = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ||
+                *p == '_';
+    }
+    if (valid) {
+        *folder = cbm_arena_strndup(a, parent, (size_t)(slash - parent));
+        *version = slash + SKIP_ONE;
+    }
+    return valid && *folder;
+}
+
+/* An import `m/store/v2` without a name of its own. */
+typedef struct GoVersionImport {
+    const char *folder;
+    const char *version;
+    struct GoVersionImport *next;
+} GoVersionImport;
+
+/* The names of a Go file: `written` holds each x of an `x.y`, `declared` what the
+ * file declares itself, a variable or an import. Both NULL until read. */
+typedef struct {
+    CBMHashTable *written;
+    CBMHashTable *declared;
+    GoVersionImport *imports;
+} GoFileNames;
+
+static void go_add_name(CBMExtractCtx *ctx, CBMHashTable *set, TSNode node) {
+    const char *kind = ts_node_is_null(node) ? "" : ts_node_type(node);
+    if (strcmp(kind, "identifier") == 0 || strcmp(kind, "type_identifier") == 0 ||
+        strcmp(kind, "package_identifier") == 0) {
+        const char *name = cbm_node_text(ctx->arena, node, ctx->source);
+        if (name && !cbm_ht_get(set, name)) {
+            cbm_ht_set(set, name, (void *)name);
         }
     }
-    return written;
+}
+
+static void go_add_version_import(CBMExtractCtx *ctx, GoFileNames *names, TSNode spec) {
+    CBMArena *a = ctx->arena;
+    TSNode path_node = ts_node_child_by_field_name(spec, TS_FIELD("path"));
+    GoVersionImport *imp = (GoVersionImport *)cbm_arena_alloc(a, sizeof(*imp));
+    if (!imp || ts_node_is_null(path_node) ||
+        !ts_node_is_null(ts_node_child_by_field_name(spec, TS_FIELD("name")))) {
+        return;
+    }
+    const char *path = strip_quotes(a, cbm_node_text(a, path_node, ctx->source));
+    if (path && go_split_version(a, path, &imp->folder, &imp->version)) {
+        imp->next = names->imports;
+        names->imports = imp;
+    }
+}
+
+static void go_add_node_names(CBMExtractCtx *ctx, GoFileNames *names, TSNode node,
+                              const char *field) {
+    const char *kind = ts_node_type(node);
+    TSNode list = {0};
+    if (strcmp(kind, "selector_expression") == 0) {
+        go_add_name(ctx, names->written, ts_node_child_by_field_name(node, TS_FIELD("operand")));
+    } else if (strcmp(kind, "qualified_type") == 0) {
+        go_add_name(ctx, names->written, ts_node_child_by_field_name(node, TS_FIELD("package")));
+    } else if (strcmp(kind, "import_spec") == 0) {
+        go_add_version_import(ctx, names, node);
+    } else if (field && strcmp(field, "name") == 0) {
+        go_add_name(ctx, names->declared, node);
+    } else if (strcmp(kind, "short_var_declaration") == 0 || strcmp(kind, "range_clause") == 0 ||
+               strcmp(kind, "receive_statement") == 0) {
+        list = ts_node_child_by_field_name(node, TS_FIELD("left"));
+    } else if (strcmp(kind, "type_switch_statement") == 0) {
+        list = ts_node_child_by_field_name(node, TS_FIELD("alias"));
+    }
+    uint32_t count = ts_node_is_null(list) ? 0 : ts_node_named_child_count(list);
+    for (uint32_t i = 0; i < count; i++) {
+        go_add_name(ctx, names->declared, ts_node_named_child(list, i));
+    }
+}
+
+/* The tree and not the text: a comment and a string write no name. */
+static void go_read_names(CBMExtractCtx *ctx, GoFileNames *names) {
+    names->written = cbm_ht_create(CBM_SZ_64);
+    names->declared = cbm_ht_create(CBM_SZ_64);
+    if (!names->written || !names->declared) {
+        return;
+    }
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    bool more = true;
+    while (more) {
+        go_add_node_names(ctx, names, ts_tree_cursor_current_node(&cursor),
+                          ts_tree_cursor_current_field_name(&cursor));
+        more = ts_tree_cursor_goto_first_child(&cursor);
+        while (!more) {
+            more = ts_tree_cursor_goto_next_sibling(&cursor);
+            if (!more && !ts_tree_cursor_goto_parent(&cursor)) {
+                break;
+            }
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    /* An import whose folder is not written is named by its version. */
+    for (const GoVersionImport *imp = names->imports; imp; imp = imp->next) {
+        if (!cbm_ht_get(names->written, imp->folder)) {
+            cbm_ht_set(names->declared, imp->version, (void *)imp->version);
+        }
+    }
 }
 
 /* A semantic-import version suffix (`/v2`, `/v3`, ...) versions the module;
@@ -174,46 +273,28 @@ static CBMHashTable *go_written_packages(const CBMExtractCtx *ctx) {
  * path component when it is a plausible package identifier. This is the same
  * conventional fallback used when the target package clause is unavailable;
  * an explicit import name remains authoritative in parse_go_import_spec.
- * A package can be named `v2` as well (`k8s.io/api/autoscaling/v2`). Go refuses
- * an import the file does not use, so a file that writes `v2.X` and never
- * `autoscaling.X` says so. *written is read once per file, when first asked. */
-static const char *go_import_local_name(CBMExtractCtx *ctx, const char *path,
-                                        CBMHashTable **written) {
-    CBMArena *a = ctx->arena;
-    const char *slash = strrchr(path, '/');
-    if (slash && slash > path && slash[1] == 'v' && slash[2] >= '2' && slash[2] <= '9') {
-        const char *end = slash + 2;
-        while (*end >= '0' && *end <= '9') {
-            end++;
-        }
-        if (*end == '\0') {
-            const char *parent = slash;
-            while (parent > path && parent[-1] != '/') {
-                parent--;
-            }
-            bool valid = parent < slash && ((*parent >= 'a' && *parent <= 'z') ||
-                                            (*parent >= 'A' && *parent <= 'Z') || *parent == '_');
-            for (const char *p = parent + SKIP_ONE; valid && p < slash; p++) {
-                valid = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
-                        (*p >= '0' && *p <= '9') || *p == '_';
-            }
-            if (valid) {
-                const char *name = cbm_arena_strndup(a, parent, (size_t)(slash - parent));
-                if (!*written) {
-                    *written = go_written_packages(ctx);
-                }
-                bool named_by_version = *written && name &&
-                                        cbm_ht_get(*written, slash + SKIP_ONE) &&
-                                        !cbm_ht_get(*written, name);
-                return named_by_version ? path_last(a, path) : name;
-            }
-        }
+ * A package can be named `v2` as well (`k8s.io/api/autoscaling/v2`), and the file
+ * says so: Go refuses an unused import, so a file that writes `v2.X` and never
+ * `autoscaling.X` names it v2. One that writes both does too (`autoscaling` is a
+ * variable), unless v2 is declared: a variable, or another import named v2. */
+static const char *go_import_local_name(CBMExtractCtx *ctx, const char *path, GoFileNames *names) {
+    const char *folder = NULL;
+    const char *version = NULL;
+    if (!go_split_version(ctx->arena, path, &folder, &version)) {
+        return path_last(ctx->arena, path);
     }
-    return path_last(a, path);
+    if (!names->written) {
+        go_read_names(ctx, names);
+    }
+    if (!names->written || !names->declared || !cbm_ht_get(names->written, version)) {
+        return folder;
+    }
+    bool folder_named = cbm_ht_get(names->written, folder) && cbm_ht_get(names->declared, version);
+    return folder_named ? folder : version;
 }
 
 // Parse a single Go import_spec node.
-static void parse_go_import_spec(CBMExtractCtx *ctx, TSNode spec, CBMHashTable **written) {
+static void parse_go_import_spec(CBMExtractCtx *ctx, TSNode spec, GoFileNames *names) {
     CBMArena *a = ctx->arena;
     TSNode path_node = ts_node_child_by_field_name(spec, TS_FIELD("path"));
     if (ts_node_is_null(path_node)) {
@@ -239,7 +320,7 @@ static void parse_go_import_spec(CBMExtractCtx *ctx, TSNode spec, CBMHashTable *
 
     TSNode name_node = ts_node_child_by_field_name(spec, TS_FIELD("name"));
     const char *local_name = !ts_node_is_null(name_node) ? cbm_node_text(a, name_node, ctx->source)
-                                                         : go_import_local_name(ctx, path, written);
+                                                         : go_import_local_name(ctx, path, names);
 
     CBMImport imp = {.local_name = local_name, .module_path = path};
     cbm_imports_push(&ctx->result->imports, a, imp);
@@ -251,7 +332,7 @@ static void parse_go_imports(CBMExtractCtx *ctx) {
         ts_tree_cursor_delete(&cursor);
         return;
     }
-    CBMHashTable *written = NULL;
+    GoFileNames names = {0};
     do {
         TSNode decl = ts_tree_cursor_current_node(&cursor);
         if (strcmp(ts_node_type(decl), "import_declaration") != 0) {
@@ -263,19 +344,20 @@ static void parse_go_imports(CBMExtractCtx *ctx) {
             TSNode child = ts_node_child(decl, j);
             const char *ck = ts_node_type(child);
             if (strcmp(ck, "import_spec") == 0) {
-                parse_go_import_spec(ctx, child, &written);
+                parse_go_import_spec(ctx, child, &names);
             } else if (strcmp(ck, "import_spec_list") == 0) {
                 uint32_t sc = ts_node_child_count(child);
                 for (uint32_t k = 0; k < sc; k++) {
                     TSNode spec = ts_node_child(child, k);
                     if (strcmp(ts_node_type(spec), "import_spec") == 0) {
-                        parse_go_import_spec(ctx, spec, &written);
+                        parse_go_import_spec(ctx, spec, &names);
                     }
                 }
             }
         }
     } while (ts_tree_cursor_goto_next_sibling(&cursor));
-    cbm_ht_free(written);
+    cbm_ht_free(names.written);
+    cbm_ht_free(names.declared);
     ts_tree_cursor_delete(&cursor);
 }
 
