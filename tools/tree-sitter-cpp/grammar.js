@@ -5,7 +5,7 @@
  * upstream's "regenerate with ABI 15", MIT), the pin our vendored cpp parser comes from;
  * this file is its grammar.js with the C base required from ./c-grammar (tree-sitter-c
  * 0.24.1, the version upstream's package-lock pins). Copyright (c) 2014 Max Brunsfeld.
- * See internal/cbm/vendored/grammars/cpp/LICENSE. The cbm rules (#2482, #3233)
+ * See internal/cbm/vendored/grammars/cpp/LICENSE. The cbm rules (#2482, #3233, #3702)
  * (c) 2026 DeusData.
  *
  * Regenerate (ABI 15, upstream's own generator for this grammar):
@@ -79,6 +79,7 @@ module.exports = grammar(C, {
   externals: $ => [
     $.raw_string_delimiter,
     $.raw_string_content,
+    $._splice_open,
   ],
 
   conflicts: $ => [
@@ -1519,7 +1520,7 @@ module.exports = grammar(C, {
       ),
     )),
 
-    splice_specifier: $ => seq( '[:', $.expression, ':]'),
+    splice_specifier: $ => seq(alias($._splice_open, '[:'), $.expression, ':]'),
     _splice_specialization_specifier: $ => seq($.splice_specifier, $.template_argument_list),
 
     splice_type_specifier: $ => prec.right(choice(

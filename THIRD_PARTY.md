@@ -116,8 +116,9 @@ License summary:
   ([tree-sitter/tree-sitter-cpp](https://github.com/tree-sitter/tree-sitter-cpp),
   MIT, (c) 2014 Max Brunsfeld, on tree-sitter-c's grammar) is the upstream grammar
   with two (c) 2026 DeusData rules, for the explicit instantiation of a class
-  template and for an empty braced default argument. All three rules were
-  contributed by Kiborgik;
+  template and for an empty braced default argument. Kiborgik contributed
+  those rules and the Rust rule. The C++ fork also uses an external token
+  to distinguish reflection splices from globally qualified subscripts (#3702);
   their grammar sources live in `tools/tree-sitter-rust/` and `tools/tree-sitter-cpp/`.
   `css` ([tree-sitter/tree-sitter-css](https://github.com/tree-sitter/tree-sitter-css),
   MIT, (c) 2018 Max Brunsfeld) is the upstream grammar with two (c) 2026 DeusData rules,

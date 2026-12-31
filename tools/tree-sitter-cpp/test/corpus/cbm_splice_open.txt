@@ -1,0 +1,125 @@
+================================================================================
+Global qualified call in a subscript (#3702)
+================================================================================
+
+namespace app {
+  class Cache {
+    void paint() { values[::gd::hue(3)] = 1; }
+    int count;
+    int values[8];
+  };
+  void after() {}
+}
+
+--------------------------------------------------------------------------------
+
+(translation_unit
+  (namespace_definition
+    (namespace_identifier)
+    (declaration_list
+      (class_specifier
+        (type_identifier)
+        (field_declaration_list
+          (function_definition
+            (primitive_type)
+            (function_declarator
+              (field_identifier)
+              (parameter_list))
+            (compound_statement
+              (expression_statement
+                (assignment_expression
+                  (subscript_expression
+                    (identifier)
+                    (subscript_argument_list
+                      (call_expression
+                        (qualified_identifier
+                          (qualified_identifier
+                            (namespace_identifier)
+                            (identifier)))
+                        (argument_list
+                          (number_literal)))))
+                  (number_literal)))))
+          (field_declaration
+            (primitive_type)
+            (field_identifier))
+          (field_declaration
+            (primitive_type)
+            (array_declarator
+              (field_identifier)
+              (number_literal)))))
+      (function_definition
+        (primitive_type)
+        (function_declarator
+          (identifier)
+          (parameter_list))
+        (compound_statement)))))
+
+================================================================================
+Reflection splices with local and global names
+================================================================================
+
+int use() {
+  return [:r:] + \
+    [: ::ns::r :];
+}
+
+--------------------------------------------------------------------------------
+
+(translation_unit
+  (function_definition
+    (primitive_type)
+    (function_declarator
+      (identifier)
+      (parameter_list))
+    (compound_statement
+      (return_statement
+        (binary_expression
+          (splice_expression
+            (splice_specifier
+              (identifier)))
+          (splice_expression
+            (splice_specifier
+              (qualified_identifier
+                (qualified_identifier
+                  (namespace_identifier)
+                  (identifier))))))))))
+
+================================================================================
+Reflection splice with an adjacent global qualifier (#3702)
+================================================================================
+
+int use() { return [:::r:]; }
+
+--------------------------------------------------------------------------------
+
+(translation_unit
+  (function_definition
+    (primitive_type)
+    (function_declarator
+      (identifier)
+      (parameter_list))
+    (compound_statement
+      (return_statement
+        (splice_expression
+          (splice_specifier
+            (qualified_identifier
+              (identifier))))))))
+
+================================================================================
+Splice-like text inside raw strings
+================================================================================
+
+auto text = R"tag(  [:r:] [::gd::hue(3)])tag";
+
+--------------------------------------------------------------------------------
+
+(translation_unit
+  (declaration
+    (placeholder_type_specifier
+      (auto))
+    (init_declarator
+      (identifier)
+      (raw_string_literal
+        (raw_string_delimiter)
+        (raw_string_content)
+        (raw_string_delimiter)))))
