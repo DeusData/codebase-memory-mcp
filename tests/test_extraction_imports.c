@@ -1265,6 +1265,43 @@ TEST(python_import_list_binds_every_module) {
     PASS();
 }
 
+/* Go semantic-import versions are not the package identifier.  For example,
+ * `m/store/v2` conventionally binds `store`, while an explicit name remains
+ * authoritative and the full module path must still drive dependency lookup. */
+TEST(go_major_module_import_uses_package_segment) {
+    CBMFileResult *r = do_extract(
+        "package main\nimport \"m/store/v2\"\nfunc f() { store.Open() }\n",
+        CBM_LANG_GO, "a.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->imports.count, 1);
+    ASSERT_STR_EQ(imp_local_at(r, "m/store/v2"), "store");
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Explicit names, blank/dot imports, and non-version suffixes must not be
+ * rewritten by the semantic-import fallback. */
+TEST(go_major_module_import_preserves_explicit_names) {
+    CBMFileResult *r = do_extract(
+        "package main\nimport (\n"
+        "    alias \"m/store/v2\"\n"
+        "    _ \"m/log/v3\"\n"
+        "    . \"m/dot/v4\"\n"
+        "    \"m/store/v2beta\"\n"
+        ")\nfunc f() {}\n",
+        CBM_LANG_GO, "a.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->imports.count, 4);
+    ASSERT_STR_EQ(imp_local_at(r, "m/store/v2"), "alias");
+    ASSERT_STR_EQ(imp_local_at(r, "m/log/v3"), "_");
+    ASSERT_STR_EQ(imp_local_at(r, "m/dot/v4"), ".");
+    ASSERT_STR_EQ(imp_local_at(r, "m/store/v2beta"), "v2beta");
+    cbm_free_result(r);
+    PASS();
+}
+
 /* An on-demand import (`import a.b.*;`, `import static a.B.*;`) binds no name:
  * it is an open import, local "*" with the package or type as its path (the
  * declared-type step's open-import key). A single-type import beside it keeps
@@ -1633,6 +1670,8 @@ SUITE(extraction_imports) {
     RUN_TEST(php_namespace_use_zero);
 
     /* Local-name field spot-checks */
+    RUN_TEST(go_major_module_import_uses_package_segment);
+    RUN_TEST(go_major_module_import_preserves_explicit_names);
     RUN_TEST(rust_local_name_last_segment);
     RUN_TEST(java_local_name_last_segment);
     RUN_TEST(java_on_demand_import_is_open);

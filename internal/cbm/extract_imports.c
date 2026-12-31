@@ -144,6 +144,37 @@ static const char *python_join_from_import(CBMArena *a, const char *module, cons
 // --- Go imports ---
 // import_declaration -> import_spec_list -> import_spec -> (name, path)
 
+/* A semantic-import version suffix (`/v2`, `/v3`, ...) versions the module;
+ * it is not the package identifier used by Go source. Prefer the preceding
+ * path component when it is a plausible package identifier. This is the same
+ * conventional fallback used when the target package clause is unavailable;
+ * an explicit import name remains authoritative in parse_go_import_spec. */
+static const char *go_import_local_name(CBMArena *a, const char *path) {
+    const char *slash = strrchr(path, '/');
+    if (slash && slash > path && slash[1] == 'v' && slash[2] >= '2' && slash[2] <= '9') {
+        const char *end = slash + 2;
+        while (*end >= '0' && *end <= '9') {
+            end++;
+        }
+        if (*end == '\0') {
+            const char *parent = slash;
+            while (parent > path && parent[-1] != '/') {
+                parent--;
+            }
+            bool valid = parent < slash && ((*parent >= 'a' && *parent <= 'z') ||
+                                            (*parent >= 'A' && *parent <= 'Z') || *parent == '_');
+            for (const char *p = parent + SKIP_ONE; valid && p < slash; p++) {
+                valid = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+                        (*p >= '0' && *p <= '9') || *p == '_';
+            }
+            if (valid) {
+                return cbm_arena_strndup(a, parent, (size_t)(slash - parent));
+            }
+        }
+    }
+    return path_last(a, path);
+}
+
 // Parse a single Go import_spec node.
 static void parse_go_import_spec(CBMExtractCtx *ctx, TSNode spec) {
     CBMArena *a = ctx->arena;
@@ -170,8 +201,8 @@ static void parse_go_import_spec(CBMExtractCtx *ctx, TSNode spec) {
     }
 
     TSNode name_node = ts_node_child_by_field_name(spec, TS_FIELD("name"));
-    const char *local_name =
-        !ts_node_is_null(name_node) ? cbm_node_text(a, name_node, ctx->source) : path_last(a, path);
+    const char *local_name = !ts_node_is_null(name_node) ? cbm_node_text(a, name_node, ctx->source)
+                                                         : go_import_local_name(a, path);
 
     CBMImport imp = {.local_name = local_name, .module_path = path};
     cbm_imports_push(&ctx->result->imports, a, imp);
