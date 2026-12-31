@@ -739,6 +739,35 @@ TEST(golsp_multi_value_declaration) {
     PASS();
 }
 
+/* A comment between the values or the names of a list is none of them. */
+TEST(golsp_multi_value_comment_shifts_nothing) {
+    CBMFileResult *r = extract_go("package main\n\n"
+                                  "type A struct{}\n\nfunc (A) Run() {}\n\n"
+                                  "type B struct{}\n\nfunc (B) Run() {}\n\n"
+                                  "type C struct{}\n\nfunc (C) Run() {}\n\n"
+                                  "func short() {\n"
+                                  "\ta, b, c := A{}, // first\n\t\tB{},\n\t\tC{}\n"
+                                  "\t_, _ = a, b\n\tc.Run()\n}\n\n"
+                                  "func declared() {\n"
+                                  "\tvar a, b, c = A{}, /* second */ B{}, C{}\n"
+                                  "\t_, _ = a, b\n\tc.Run()\n}\n\n"
+                                  "func assigned() {\n"
+                                  "\ta, b, c := pick()\n"
+                                  "\ta, b, c = A{}, /* second */ B{}, C{}\n"
+                                  "\t_, _ = a, b\n\tc.Run()\n}\n\n"
+                                  "func named() {\n"
+                                  "\ta, /* second */ b, c := A{}, B{}, C{}\n"
+                                  "\t_, _ = a, b\n\tc.Run()\n}\n");
+    ASSERT_NOT_NULL(r);
+    static const char *const callers[] = {"short", "declared", "assigned", "named"};
+    for (int i = 0; i < 4; i++) {
+        ASSERT_EQ(count_resolved(r, callers[i], "C.Run"), 1);
+        ASSERT_EQ(count_resolved(r, callers[i], "B.Run"), 0);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 /* A function value in a multi-value declaration binds to its own name. */
 TEST(golsp_multi_value_declaration_callable) {
     CBMFileResult *r = extract_go("package main\n\n"
@@ -2110,6 +2139,7 @@ SUITE(go_lsp) {
     RUN_TEST(golsp_type_conversion);
     RUN_TEST(golsp_multi_name_var);
     RUN_TEST(golsp_multi_value_declaration);
+    RUN_TEST(golsp_multi_value_comment_shifts_nothing);
     RUN_TEST(golsp_multi_value_declaration_callable);
     RUN_TEST(golsp_switch_init);
 
