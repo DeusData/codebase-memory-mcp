@@ -88,6 +88,9 @@ typedef struct {
     CBMNameRows import_rows; // import_local_names by name, rows in table order
     // During one file's walk: the items of its import statements by the names they bind.
     struct PyImportJoin *import_join;
+    /* per first row of a name: the row that tells its package (py_import_root_row) */
+    int *import_roots;
+    int import_root_count;
 
     // Current function/class context for resolving `self`/`cls` and emitting
     // caller QNs.

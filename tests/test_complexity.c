@@ -2491,6 +2491,29 @@ TEST(complexity_python_pass_elif_chain_is_linear) {
     ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
     PASS();
 }
+/* `import pkg.part_0`, `import pkg.part_1`, .. all bind pkg: each statement asked
+ * every row of the name, at the top of the module and in functions. */
+static const char *cx_line_py_one_package(char *out, size_t cap, int i) {
+    snprintf(out, cap, "import pkg.part_%d\npkg.part_%d.run()\n", i, i);
+    return out;
+}
+static const char *cx_line_py_one_package_def(char *out, size_t cap, int i) {
+    snprintf(out, cap, "def use_%d(x):\n    import pkg.part_%d\n    pkg.part_%d.run()\n", i, i, i);
+    return out;
+}
+TEST(complexity_python_pass_imports_of_one_package_are_linear) {
+    uint64_t top_base = 0;
+    uint64_t def_base = 0;
+    double top =
+        cx_pass_ratio(CBM_LANG_PYTHON, "package.py", "", cx_line_py_one_package, "", &top_base);
+    double def = cx_pass_ratio(CBM_LANG_PYTHON, "package_defs.py", "", cx_line_py_one_package_def,
+                               "", &def_base);
+    ASSERT_GTE(top_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_GTE(def_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(top >= CX_RATIO_LO && top <= CX_RATIO_HI);
+    ASSERT_TRUE(def >= CX_RATIO_LO && def <= CX_RATIO_HI);
+    PASS();
+}
 /* One statement can hold them all: generated SDK packages re-export thousands of names. */
 TEST(complexity_python_pass_wide_from_import_is_linear) {
     uint64_t base = 0;
@@ -2938,6 +2961,7 @@ SUITE(complexity) {
  * two parallel workers/shards instead of straggling on sanitizer legs. */
 SUITE(complexity_b) {
     RUN_TEST(complexity_python_pass_elif_chain_is_linear);
+    RUN_TEST(complexity_python_pass_imports_of_one_package_are_linear);
     RUN_TEST(complexity_python_pass_wide_from_import_is_linear);
     RUN_TEST(complexity_go_import_uses_are_linear);
     RUN_TEST(complexity_go_pass_registration_is_linear);

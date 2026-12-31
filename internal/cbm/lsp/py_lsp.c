@@ -548,6 +548,19 @@ static bool py_qn_has_boundary_suffix(const char *qualified_name, const char *su
            strcmp(qualified_name + start, suffix) == 0;
 }
 
+/* Where `name` stands in a dotted QN, the last time: the length up to its end;
+ * 0 when it does not. */
+static size_t py_qn_segment_end(const char *qualified_name, const char *name) {
+    size_t len = name ? strlen(name) : 0;
+    size_t end = 0;
+    for (const char *at = len ? strstr(qualified_name, name) : NULL; at;
+         at = strstr(at + 1, name)) {
+        if ((at == qualified_name || at[-1] == '.') && (at[len] == '.' || at[len] == '\0'))
+            end = (size_t)(at - qualified_name) + len;
+    }
+    return end;
+}
+
 static char *py_import_node_text_dup(PyLSPContext *ctx, TSNode node) {
     if (!ctx || ts_node_is_null(node))
         return NULL;
@@ -876,6 +889,47 @@ static PyDirectImportKind py_import_kind_from_ast(PyLSPContext *ctx, bool have_r
     return py_import_match_result(&match, qn_io);
 }
 
+/* The first row of `local` whose QN holds it, when all of them hold it in one
+ * place: `import a.b` and `import a.c` bind the package a, whichever of them the
+ * graph kept. -1: none, or they disagree. Asked once per name. */
+static int py_import_root_row(PyLSPContext *ctx, const char *local) {
+    enum { DISAGREE = -1 };
+    int first = py_import_row_first(ctx, local);
+    if (first < 0)
+        return -1;
+    if (ctx->import_root_count != ctx->import_count) {
+        ctx->import_root_count = 0;
+        size_t size = (size_t)ctx->import_count * sizeof(*ctx->import_roots);
+        ctx->import_roots = (int *)cbm_arena_alloc(ctx->arena, size);
+        if (!ctx->import_roots)
+            return -1;
+        memset(ctx->import_roots, 0, size);
+        ctx->import_root_count = ctx->import_count;
+    }
+    int *answer = &ctx->import_roots[first]; /* 0: not asked, row + 1, DISAGREE */
+    if (*answer == 0) {
+        *answer = DISAGREE;
+        size_t root_len = 0;
+        int found = -1;
+        for (int i = first; i >= 0; i = py_import_row_next(ctx, local, i)) {
+            CBM_LSP_WORK(1);
+            const char *qn = ctx->import_source_qns[i];
+            size_t len = py_qn_segment_end(qn, local);
+            if (len == 0)
+                continue;
+            if (found < 0) {
+                found = i;
+                root_len = len;
+            } else if (len != root_len || memcmp(qn, ctx->import_source_qns[found], len) != 0) {
+                return -1;
+            }
+        }
+        if (found >= 0)
+            *answer = found + 1;
+    }
+    return *answer == DISAGREE ? -1 : *answer - 1;
+}
+
 static bool py_import_index_is_from_binding(const PyLSPContext *ctx, int index) {
     if (!ctx || index < 0 || index >= ctx->import_count)
         return false;
@@ -955,6 +1009,8 @@ static void py_classify_imports_for_root(PyLSPContext *ctx, TSNode root) {
     }
 }
 
+static bool py_names_submodule(PyLSPContext *ctx, const char *qn);
+
 /* `from X import Y` names X.Y, which need not be a definition:
  *  - X re-exports Y (`from .fields import *` in X/__init__.py): bind the
  *    definition Y resolves to, and record that canonical QN for the import
@@ -982,12 +1038,11 @@ static const CBMType *py_canonical_named_import(PyLSPContext *ctx, int index, co
             return cbm_type_named(ctx->arena, target);
         }
     }
-    if (cbm_registry_is_module(reg, qn))
+    /* a package with an empty __init__.py is known by what lies below it */
+    if (cbm_registry_is_module(reg, qn) || py_names_submodule(ctx, qn))
         return cbm_type_module(ctx->arena, qn);
     return named;
 }
-
-static bool py_names_submodule(PyLSPContext *ctx, const char *qn);
 
 /* The module an unaliased `import a.b` binds its root `a` to. The import's own
  * QN tells where the project holds it (`P.src.a.b` -> `P.src.a`). A root the
@@ -996,13 +1051,8 @@ static bool py_names_submodule(PyLSPContext *ctx, const char *qn);
 static const char *py_unaliased_root(PyLSPContext *ctx, const char *local, const char *qn) {
     if (!ctx->registry || py_names_submodule(ctx, local))
         return local;
-    size_t len = strlen(local);
-    const char *end = NULL;
-    for (const char *at = strstr(qn, local); at; at = strstr(at + 1, local)) {
-        if ((at == qn || at[-1] == '.') && (at[len] == '.' || at[len] == '\0'))
-            end = at + len;
-    }
-    const char *root = end ? cbm_arena_strndup(ctx->arena, qn, (size_t)(end - qn)) : NULL;
+    size_t end = py_qn_segment_end(qn, local);
+    const char *root = end ? cbm_arena_strndup(ctx->arena, qn, end) : NULL;
     bool held =
         root && (cbm_registry_is_module(ctx->registry, root) || py_names_submodule(ctx, root));
     return held ? root : local;
@@ -5141,6 +5191,44 @@ static bool py_is_dishka_wrapper(const char *qn) {
     return false;
 }
 
+/* The class a dotted type names, `models.User`, `shop.models.User` or
+ * `User.Kind`: the first name as it is bound where the type is written, then
+ * member by member. NULL when a step is not known: a library's class. */
+static const CBMType *py_dotted_class(PyLSPContext *ctx, const char *ann) {
+    const char *dot = strchr(ann, '.');
+    if (!dot || dot == ann || !ctx->registry)
+        return NULL;
+    char *first = cbm_arena_strndup(ctx->arena, ann, (size_t)(dot - ann));
+    const CBMType *at = first ? cbm_scope_lookup(ctx->current_scope, first) : NULL;
+    if (first && (!at || cbm_type_is_unknown(at)) && ctx->annotation_scope)
+        at = cbm_scope_lookup(ctx->annotation_scope, first);
+    while (dot && at && (at->kind == CBM_TYPE_MODULE || at->kind == CBM_TYPE_NAMED)) {
+        const char *start = dot + 1;
+        dot = strchr(start, '.');
+        size_t len = dot ? (size_t)(dot - start) : strlen(start);
+        char *name = cbm_arena_strndup(ctx->arena, start, len);
+        if (!name || !name[0])
+            return NULL;
+        bool module = at->kind == CBM_TYPE_MODULE;
+        const char *qn = cbm_arena_sprintf(
+            ctx->arena, "%s.%s", module ? at->data.module.module_qn : at->data.named.qualified_name,
+            name);
+        PyModuleMember member = {0};
+        if (module)
+            member = py_module_member(ctx, at->data.module.module_qn, name);
+        else if (qn)
+            member.type = cbm_registry_lookup_type(ctx->registry, qn);
+        if (member.type)
+            at = cbm_type_named(ctx->arena, member.type->qualified_name);
+        else if (module && qn &&
+                 (cbm_registry_is_module(ctx->registry, qn) || py_names_submodule(ctx, qn)))
+            at = cbm_type_module(ctx->arena, qn);
+        else
+            return NULL;
+    }
+    return !dot && at && at->kind == CBM_TYPE_NAMED ? at : NULL;
+}
+
 /* Resolve a type-annotation text into a CBMType. Tries: scope lookup
  * (for imports / type aliases), module-qualified lookup in the registry,
  * then falls back to a bare NAMED. Strips quoted forward-reference
@@ -5336,6 +5424,9 @@ static const CBMType *py_resolve_annotation(PyLSPContext *ctx, const char *ann) 
         if (rt)
             return cbm_type_named(ctx->arena, qn);
     }
+    const CBMType *member = py_dotted_class(ctx, ann);
+    if (member)
+        return member;
     // Common builtin names go to BUILTIN.
     static const char *builtins[] = {"int",     "str",       "bool",   "float", "bytes", "None",
                                      "complex", "bytearray", "object", "type",  NULL};
@@ -6350,15 +6441,36 @@ static bool py_replayable_import_kind(PyDirectImportKind kind) {
            kind == PY_FROM_IMPORT;
 }
 
+/* `import a.b`: bind a to the package a, and the names on the way as
+ * py_bind_import_index does for a row. false when the rows of the name do not
+ * tell where a is. */
+static bool py_replay_plain_import(PyLSPContext *ctx, const char *local, const char *path) {
+    int row = py_import_root_row(ctx, local);
+    if (row < 0)
+        return false;
+    const char *held = ctx->import_source_qns[row];
+    char *root = cbm_arena_strndup(ctx->arena, held, py_qn_segment_end(held, local));
+    const char *qn =
+        root ? cbm_arena_sprintf(ctx->arena, "%s%s", root, path + strlen(local)) : NULL;
+    if (!qn)
+        return false;
+    py_scope_bind(ctx, local, cbm_type_module(ctx->arena, py_unaliased_root(ctx, local, root)));
+    py_bind_dotted_prefixes(ctx, qn);
+    return true;
+}
+
 /* Replay one syntactic local-binding occurrence. UNKNOWN is installed first,
  * so missing, conflicting, or project-prefix-ambiguous metadata fails closed.
- * Exactly one canonical target may then upgrade that occurrence. */
+ * Exactly one canonical target may then upgrade that occurrence. `path`: what a
+ * plain `import a.b` names, NULL for another import. */
 static void py_replay_import_local(PyLSPContext *ctx, TSNode stmt, const char *local,
-                                   unsigned char *consumed) {
+                                   const char *path, unsigned char *consumed) {
     if (!ctx || !local || !local[0])
         return;
     py_scope_bind(ctx, local, cbm_type_unknown());
     if (ctx->import_count > 0 && !consumed)
+        return;
+    if (path && py_replay_plain_import(ctx, local, path))
         return;
 
     int chosen = -1;
@@ -6409,10 +6521,12 @@ static void py_replay_import_statement(PyLSPContext *ctx, TSNode stmt, unsigned 
         if (from_import && !ts_node_is_null(module) && ts_node_eq(item, module))
             continue;
         char *local = py_import_item_local_name(ctx, item, from_import);
+        const char *kind = ts_node_type(item);
         if (local) {
-            py_replay_import_local(ctx, stmt, local, consumed);
+            bool plain = !from_import && strcmp(kind, "aliased_import") != 0;
+            const char *path = plain ? py_import_node_text_dup(ctx, item) : NULL;
+            py_replay_import_local(ctx, stmt, local, path, consumed);
         } else {
-            const char *kind = ts_node_type(item);
             if (strcmp(kind, "aliased_import") == 0 || strcmp(kind, "identifier") == 0 ||
                 strcmp(kind, "dotted_name") == 0) {
                 py_disable_callable_value_proof(ctx);

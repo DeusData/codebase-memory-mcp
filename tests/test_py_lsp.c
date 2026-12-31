@@ -2406,6 +2406,20 @@ TEST(pylsp_later_plain_import_rebinding_same_local_fails_closed) {
     PASS();
 }
 
+/* `import path.tools` binds the package path, not the os.path another function
+ * imports under that name. */
+TEST(pylsp_plain_import_is_not_its_namesake_in_another_function) {
+    CBMFileResult *r = extract_py("def ours():\n    from os import path\n\n"
+                                  "    return path.join('a', 'b')\n\n\n"
+                                  "def theirs():\n    import path.tools\n\n"
+                                  "    return path.join('a', 'b')\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(find_resolved(r, "ours", "os.path.join"), 0);
+    ASSERT_EQ(find_resolved(r, "theirs", "os.path.join"), -1);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(pylsp_top_level_function_shadows_imported_callable) {
     static const char source[] = "from target import handler as callback\n"
                                  "def callback():\n"
@@ -6493,6 +6507,7 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_from_import_alias_equal_module_leaf_targets_imported_member);
     RUN_TEST(pylsp_project_prefixed_direct_alias_same_tail_is_not_from_import_reference);
     RUN_TEST(pylsp_competing_import_forms_for_same_local_fail_closed);
+    RUN_TEST(pylsp_plain_import_is_not_its_namesake_in_another_function);
     RUN_TEST(pylsp_later_plain_import_rebinding_same_local_fails_closed);
     RUN_TEST(pylsp_top_level_function_shadows_imported_callable);
     RUN_TEST(pylsp_decorated_top_level_function_shadows_imported_callable);

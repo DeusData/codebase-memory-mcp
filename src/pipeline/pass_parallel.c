@@ -5655,14 +5655,15 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
                  * this file, not to a stale extraction marker. */
                 cbm_index_mark_start(rel);
                 bool had_error = result->has_error;
-                /* The LSP map also binds annotation-only imports (#1277);
-                 * only a file that records one needs its own map, every
-                 * other file passes the CALLS map unchanged. MUST match the
-                 * sequential dispatch in pass_lsp_cross.c. */
+                /* The LSP map also binds annotation-only imports (#1277) and
+                 * the whole module of a Python name; only a file with one of
+                 * these needs its own map, every other file passes the CALLS
+                 * map unchanged. MUST match the sequential dispatch in
+                 * pass_lsp_cross.c. */
                 const char **lsp_keys = NULL;
                 const char **lsp_vals = NULL;
                 int lsp_count = 0;
-                bool own_lsp_map = cbm_pxc_result_has_type_only_import(result);
+                bool own_lsp_map = cbm_pxc_needs_lsp_map(lang, result);
                 if (own_lsp_map) {
                     cbm_pxc_build_import_map_ex(rc->main_gbuf, rc->pctx->python_packages,
                                                 rc->project_name, rel, lang, result, true,
