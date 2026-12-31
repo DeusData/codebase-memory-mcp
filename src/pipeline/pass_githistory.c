@@ -559,6 +559,11 @@ int cbm_pipeline_githistory_apply(cbm_pipeline_ctx_t *ctx, const cbm_githistory_
 
 /* ── After a commit that changed no file ─────────────────────────── */
 
+static void githistory_result_free(cbm_githistory_result_t *result) {
+    free(result->couplings);
+    free(result->file_temporal);
+}
+
 static bool githistory_refresh_edges(cbm_store_t *s, const char *project,
                                      const cbm_githistory_result_t *result,
                                      const CBMHashTable *files) {
@@ -613,19 +618,18 @@ static bool githistory_refresh_nodes(cbm_store_t *s, const cbm_githistory_result
 
 int cbm_pipeline_githistory_refresh(cbm_store_t *s, const char *project, const char *repo_path) {
     cbm_githistory_result_t result = {0};
+    (void)cbm_pipeline_githistory_compute(repo_path, &result);
+    if (result.failed) {
+        /* No answer is not "no history". */
+        cbm_log_warn("githistory.refresh", "reason", "git_log_failed", "kept", "stored history");
+        githistory_result_free(&result);
+        return CBM_STORE_OK;
+    }
     cbm_node_t *nodes = NULL;
     int count = 0;
     CBMHashTable *files = NULL;
-    bool ok = cbm_pipeline_githistory_compute(repo_path, &result) == 0;
-    if (ok && result.failed) {
-        /* No answer is not "no history". */
-        cbm_log_warn("githistory.refresh", "reason", "git_log_failed", "kept", "stored history");
-        free(result.couplings);
-        free(result.file_temporal);
-        return CBM_STORE_OK;
-    }
-    ok = ok && cbm_store_find_nodes_by_label(s, project, "File", &nodes, &count) == CBM_STORE_OK &&
-         (files = cbm_ht_create((uint32_t)count + CBM_SZ_64)) != NULL;
+    bool ok = cbm_store_find_nodes_by_label(s, project, "File", &nodes, &count) == CBM_STORE_OK &&
+              (files = cbm_ht_create((uint32_t)count + CBM_SZ_64)) != NULL;
     for (int i = 0; ok && i < count; i++) {
         if (nodes[i].file_path) {
             cbm_ht_set(files, nodes[i].file_path, &nodes[i]);
@@ -635,8 +639,7 @@ int cbm_pipeline_githistory_refresh(cbm_store_t *s, const char *project, const c
          githistory_refresh_nodes(s, &result, nodes, count);
     cbm_ht_free(files);
     cbm_store_free_nodes(nodes, count);
-    free(result.couplings);
-    free(result.file_temporal);
+    githistory_result_free(&result);
     return ok ? CBM_STORE_OK : CBM_STORE_ERR;
 }
 
@@ -653,8 +656,7 @@ int cbm_pipeline_pass_githistory(cbm_pipeline_ctx_t *ctx) {
         edge_count = cbm_pipeline_githistory_apply(ctx, &result);
     }
 
-    free(result.couplings);
-    free(result.file_temporal);
+    githistory_result_free(&result);
 
     cbm_log_info("pass.done", "pass", "githistory", "commits", itoa_log(result.commit_count),
                  "edges", itoa_log(edge_count));
