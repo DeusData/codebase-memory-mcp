@@ -268,6 +268,8 @@ void cs_lsp_init(CSLSPContext *ctx, CBMArena *arena, const char *source, int sou
 /* ── using management ───────────────────────────────────────────── */
 
 static void cs_append_using(CSLSPContext *ctx, CBMCSUsing u) {
+    if (!u.local_name || !u.target_qn)
+        return; /* no memory for its names */
     if (ctx->using_count >= ctx->using_cap) {
         int new_cap = ctx->using_cap ? ctx->using_cap * 2 : CS_USING_INITIAL_CAP;
         CBMCSUsing *nu = (CBMCSUsing *)cbm_arena_alloc(ctx->arena, (size_t)new_cap * sizeof(*nu));

@@ -32,6 +32,8 @@
 
 /* ── Helpers ───────────────────────────────────────────────────── */
 
+extern const TSLanguage *tree_sitter_c_sharp(void);
+
 static CBMFileResult *extract_cs(const char *source) {
     return cbm_extract_file(source, (int)strlen(source), CBM_LANG_CSHARP, "test", "main.cs", 0,
                             NULL, NULL);
@@ -2055,6 +2057,17 @@ TEST(cslsp_unfinished_class_is_walked_once) {
     for (int i = 0; i < MEMBERS; i++) {
         at += (size_t)snprintf(src + at, cap - at, "void M%d() { }\nint P%d { get; }\n", i, i);
     }
+    /* What the parse gives: an error with the members in it, and nothing else. */
+    TSParser *parser = ts_parser_new();
+    ASSERT(ts_parser_set_language(parser, tree_sitter_c_sharp()));
+    TSTree *tree = ts_parser_parse_string(parser, NULL, src, (uint32_t)at);
+    TSNode root = ts_tree_root_node(tree);
+    bool classless = ts_node_named_child_count(root) == 1 &&
+                     strcmp(ts_node_type(ts_node_named_child(root, 0)), "ERROR") == 0 &&
+                     ts_node_named_child_count(ts_node_named_child(root, 0)) > 2 * MEMBERS;
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    ASSERT_TRUE(classless);
     (void)cbm_lsp_work_take();
     CBMFileResult *r = extract_cs(src);
     uint64_t work = cbm_lsp_work_take();

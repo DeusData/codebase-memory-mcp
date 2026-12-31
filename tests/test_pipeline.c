@@ -44877,11 +44877,11 @@ static const char *const cs_counted_contents[] = {
      "    public void Go(\n"
      "#pragma warning disable 1573\n"
      "        int a) { }\n"
-     "    public void If(int a\n"
+     "    public void If(int a,\n"
      "#if NET\n"
-     "        , int b\n"
+     "        int b,\n"
      "#endif\n"
-     "        ) { }\n"
+     "        int c) { }\n"
      "    public void Two(int a, [Some] int b) { }\n"
      "}\n"),
     ("namespace N;\n"
@@ -44902,7 +44902,7 @@ static const char *const cs_counted_contents[] = {
      "{\n"
      "    public void Attribute(Low l) { l.Log(\"\"); }\n"
      "    public void Pragma(Low l) { l.Go(1); }\n"
-     "    public void Cut(Low l) { l.If(1); }\n"
+     "    public void Cut(Low l) { l.If(1, 2, 3); }\n"
      "    public void Two(Low l) { l.Two(1, 2); }\n"
      "    public void One(Low l) { l.Two(1); }\n"
      "}\n")};
