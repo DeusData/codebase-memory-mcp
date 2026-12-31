@@ -3834,6 +3834,22 @@ static bool paren_index_locally_bound(CBMExtractCtx *ctx, WalkState *state, cons
  * (`Load = x` in Function Load) is its return value: no local binds it, so
  * that write is left as it was. When binding tracking failed nothing is
  * flagged: the resolver then answers as before. */
+/* Whether a call's occurrence starts with its bare callee: `level(i)`. A
+ * constructor (`New Level()`) and a member call on the own object
+ * (`Me.Level()`) carry the bare word as their callee too, but their
+ * occurrence starts with `New` or `Me`, and a local of the same name, which
+ * VB.NET compares without case, says nothing about them. */
+static bool paren_index_site_is_bare_name(const CBMExtractCtx *ctx, const CBMCall *call) {
+    size_t n = strlen(call->callee_name);
+    size_t at = call->site_start_byte;
+    if (!ctx->source || ctx->source_len < 0 || at + n > (size_t)ctx->source_len ||
+        strncasecmp(ctx->source + at, call->callee_name, n) != 0) {
+        return false;
+    }
+    char next = at + n < (size_t)ctx->source_len ? ctx->source[at + n] : '\0';
+    return !isalnum((unsigned char)next) && next != '_';
+}
+
 static void flag_paren_index_bindings(CBMExtractCtx *ctx, WalkState *state) {
     if (!cbm_lang_indexes_with_parens(ctx->language) || state->lexical_binding_tracking_failed) {
         return;
@@ -3845,7 +3861,8 @@ static void flag_paren_index_bindings(CBMExtractCtx *ctx, WalkState *state) {
             call->callee_is_locally_bound =
                 ctx->language == CBM_LANG_VB6
                     ? paren_index_locally_bound(ctx, state, name, call->site_start_byte)
-                    : paren_index_names_value(ctx, state, name, call->site_start_byte);
+                    : paren_index_site_is_bare_name(ctx, call) &&
+                          paren_index_names_value(ctx, state, name, call->site_start_byte);
         }
     }
     if (ctx->language != CBM_LANG_VB6) {

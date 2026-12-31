@@ -1933,6 +1933,34 @@ TEST(probe_vbnet_local_array_is_no_call) {
     PASS();
 }
 
+/* VB.NET: a local named like a class or a method, without case, leaves
+ * `New Proc()` and `Me.ShowJobs()` calls. */
+TEST(probe_vbnet_local_of_the_same_name_keeps_new_and_me_calls) {
+    const GpdFile files[] = {
+        {"m.vb",
+         "Public Class Proc\n"
+         "End Class\n"
+         "Public Class Form1\n"
+         "    Public Sub ShowJobs()\n"
+         "    End Sub\n"
+         "    Public Sub Build(p As Proc)\n"
+         "        Dim proc As Integer\n"
+         "        p = New Proc()\n"
+         "    End Sub\n"
+         "    Public Sub Work()\n"
+         "        Dim showJobs = 1\n"
+         "        Me.ShowJobs()\n"
+         "    End Sub\n"
+         "End Class\n"},
+    };
+    const GpdCall calls[] = {
+        {"Build", ".Proc", 1},
+        {"Work", ".ShowJobs", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
 /* MATLAB: a variable is indexed as a function is called. */
 TEST(probe_matlab_local_array_is_no_call) {
     const GpdFile files[] = {
@@ -2185,6 +2213,7 @@ SUITE(grammar_probe_d) {
     RUN_TEST(probe_fortran_free_form_in_upper_f);
 
     RUN_TEST(probe_vbnet_local_array_is_no_call);
+    RUN_TEST(probe_vbnet_local_of_the_same_name_keeps_new_and_me_calls);
     RUN_TEST(probe_matlab_local_array_is_no_call);
     RUN_TEST(probe_scala_local_value_is_no_call);
     RUN_TEST(probe_ada_local_array_is_no_call);
