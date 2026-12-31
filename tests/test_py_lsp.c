@@ -3010,6 +3010,71 @@ TEST(pylsp_round2_isinstance_no_false_positive_in_else) {
     PASS();
 }
 
+/* Every elif / else clause is walked with types, not only the first one. */
+TEST(pylsp_if_later_alternatives) {
+    CBMFileResult *r = extract_py(
+        "class Cart:\n"
+        "    def first(self):\n"
+        "        return 1\n"
+        "    def second(self):\n"
+        "        return 1\n"
+        "    def third(self):\n"
+        "        return 1\n"
+        "    def last(self):\n"
+        "        return 1\n"
+        "def use(cart: Cart, n):\n"
+        "    if n == 1:\n"
+        "        pass\n"
+        "    elif n == 2:\n"
+        "        cart.first()\n"
+        "    elif cart.second():\n"
+        "        cart.third()\n"
+        "    else:\n"
+        "        cart.last()\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "use", "Cart.first"), 0);
+    ASSERT_GTE(require_resolved(r, "use", "Cart.second"), 0);
+    ASSERT_GTE(require_resolved(r, "use", "Cart.third"), 0);
+    ASSERT_GTE(require_resolved(r, "use", "Cart.last"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* One clause runs: what another clause binds is not seen in it. A walrus in an
+ * earlier condition did run, so its name is. */
+TEST(pylsp_if_later_alternatives_scope) {
+    CBMFileResult *r = extract_py(
+        "class Cart:\n"
+        "    def pay(self):\n"
+        "        return 1\n"
+        "class Order:\n"
+        "    def pay(self):\n"
+        "        return 1\n"
+        "    def ship(self):\n"
+        "        return 1\n"
+        "def leak(x: Order, n):\n"
+        "    if n == 1:\n"
+        "        pass\n"
+        "    elif n == 2:\n"
+        "        x = Cart()\n"
+        "    elif n == 3:\n"
+        "        x = Cart()\n"
+        "    else:\n"
+        "        x.pay()\n"
+        "def walrus(n):\n"
+        "    if n == 1:\n"
+        "        pass\n"
+        "    elif (o := Order()) and n == 2:\n"
+        "        pass\n"
+        "    else:\n"
+        "        o.ship()\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_LT(find_resolved(r, "leak", "Cart.pay"), 0);
+    ASSERT_GTE(require_resolved(r, "walrus", "Order.ship"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── Round 2/3 — walrus, comprehension, optional-narrow ──────── */
 
 TEST(pylsp_round2_narrow_after_call) {
@@ -6413,6 +6478,8 @@ SUITE(py_lsp) {
     /* Round 2 — narrowing */
     RUN_TEST(pylsp_round2_isinstance_narrow);
     RUN_TEST(pylsp_round2_is_not_none_narrow);
+    RUN_TEST(pylsp_if_later_alternatives);
+    RUN_TEST(pylsp_if_later_alternatives_scope);
     RUN_TEST(pylsp_round2_isinstance_no_false_positive_in_else);
     /* Round 2/3 — walrus, comprehension, optional-narrow */
     RUN_TEST(pylsp_round2_narrow_after_call);
