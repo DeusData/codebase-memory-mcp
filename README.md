@@ -1027,7 +1027,7 @@ mode. `index_status` keeps describing the published graph and its freshness.
 | `get_file_outline` | Declaration outline of one repository-relative file in source order, with optional label filter and paging. |
 | `get_architecture` | Codebase overview: languages, packages, routes, hotspots, clusters, ADR. |
 | `search_code` | Grep-like text search within indexed project files. Several words match a line that has all of them in the given order; it is not a semantic search (use `semantic_query` of `search_graph` for that). |
-| `manage_adr` | CRUD for Architecture Decision Records (`outline`, the default, pages the headings with their line ranges; `get` reads, `update` replaces the whole document, `set_sections` rewrites only the named sections and leaves every other byte untouched, `sections` lists headings). Query modes do not wait behind a same-project reindex; writes remain serialized. |
+| `manage_adr` | CRUD for Architecture Decision Records (`outline`, the default, pages the headings with their line ranges and lists the ADR files the index found in the repository as `records`: name, title, status, file and what supersedes what; `get` reads, `update` replaces the whole document, `set_sections` rewrites only the named sections and leaves every other byte untouched, `sections` lists headings). Query modes do not wait behind a same-project reindex; writes remain serialized. |
 | `ingest_traces` | Store observed call paths or caller/callee pairs under a run label. Both endpoints must resolve to indexed symbols; unresolved names are reported. |
 
 For an inbound `trace_path` call, `include_unresolved=true` adds a separately paginated

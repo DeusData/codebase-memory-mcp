@@ -22166,6 +22166,93 @@ TEST(tool_manage_adr_sections_agrees_with_write_path) {
     PASS();
 }
 
+/* issue #504: the ADR files of a repository are ADR nodes already; the outline
+ * lists them beside the stored document, by file, a page at a time. */
+TEST(tool_manage_adr_outline_lists_indexed_adr_files_issue504) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    const char *project = "adr-files";
+    cbm_mcp_server_set_project(srv, project);
+    ASSERT_EQ(cbm_store_upsert_project(store, project, "/tmp/adr-files"), CBM_STORE_OK);
+
+    /* inserted out of file order */
+    cbm_node_t nodes[] = {
+        {.project = project,
+         .label = "ADR",
+         .name = "ADR-33",
+         .qualified_name = "adr-files.docs.decisions.0033-use-y.__adr__",
+         .file_path = "docs/decisions/0033-use-y.md",
+         .start_line = 1,
+         .end_line = 13,
+         .properties_json = "{\"title\":\"33. Use Y\",\"status\":\"accepted\"}"},
+        {.project = project,
+         .label = "ADR",
+         .name = "ADR-32",
+         .qualified_name = "adr-files.docs.decisions.0032-use-x.__adr__",
+         .file_path = "docs/decisions/0032-use-x.md",
+         .start_line = 1,
+         .end_line = 13,
+         .properties_json = "{\"title\":\"32. Use X\",\"status\":\"superseded\"}"},
+        {.project = project,
+         .label = "ADR",
+         .name = "ADR-34",
+         .qualified_name = "adr-files.docs.decisions.0034-use-z.__adr__",
+         .file_path = "docs/decisions/0034-use-z.md",
+         .start_line = 1,
+         .end_line = 13,
+         .properties_json = "{\"title\":\"34. Use Z\",\"superseded_by\":\"0040-gone.md\"}"},
+    };
+    int64_t ids[3];
+    for (int i = 0; i < 3; i++) {
+        ids[i] = cbm_store_upsert_node(store, &nodes[i]);
+        ASSERT_GT(ids[i], 0);
+    }
+    cbm_edge_t edge = {
+        .project = project, .source_id = ids[0], .target_id = ids[1], .type = "SUPERSEDES"};
+    ASSERT_GT(cbm_store_insert_edge(store, &edge), 0);
+
+    char *resp =
+        cbm_mcp_handle_tool(srv, "manage_adr", "{\"project\":\"adr-files\",\"format\":\"json\"}");
+    ASSERT_NOT_NULL(resp);
+    char *inner = extract_text_content(resp);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "\"sections_total\":0"));
+    ASSERT_NOT_NULL(strstr(
+        inner,
+        "\"records\":[{\"name\":\"ADR-32\",\"title\":\"32. Use X\",\"status\":\"superseded\","
+        "\"file\":\"docs/decisions/0032-use-x.md\",\"supersedes\":[],"
+        "\"superseded_by\":[\"ADR-33\"]},"
+        "{\"name\":\"ADR-33\",\"title\":\"33. Use Y\",\"status\":\"accepted\","
+        "\"file\":\"docs/decisions/0033-use-y.md\",\"supersedes\":[\"ADR-32\"],"
+        "\"superseded_by\":[]},"));
+    /* the successor a record names in its text, when no record says so itself */
+    ASSERT_NOT_NULL(strstr(inner, "\"superseded_by\":[\"0040-gone.md\"]}]"));
+    ASSERT_NOT_NULL(strstr(inner, "\"records_total\":3"));
+    ASSERT_NOT_NULL(strstr(inner, "\"records_has_more\":false"));
+    free(inner);
+    free(resp);
+
+    /* pages, beside a stored document */
+    ASSERT_EQ(cbm_store_adr_store(store, project, "## PURPOSE\nkeep me\n"), CBM_STORE_OK);
+    resp = cbm_mcp_handle_tool(
+        srv, "manage_adr", "{\"project\":\"adr-files\",\"record_limit\":1,\"record_offset\":1}");
+    ASSERT_NOT_NULL(resp);
+    inner = extract_text_content(resp);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "## PURPOSE"));
+    ASSERT_NULL(strstr(inner, "0032-use-x.md"));
+    ASSERT_NOT_NULL(strstr(inner, "0033-use-y.md"));
+    ASSERT_NULL(strstr(inner, "0034-use-z.md"));
+    ASSERT_NOT_NULL(strstr(inner, "records_total: 3"));
+    ASSERT_NOT_NULL(strstr(inner, "records_returned: 1"));
+    ASSERT_NOT_NULL(strstr(inner, "next_record_offset: 2"));
+    free(inner);
+    free(resp);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 TEST(tool_manage_adr_defaults_to_bounded_outline) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
     ASSERT_NOT_NULL(srv);
@@ -36341,6 +36428,7 @@ SUITE(mcp) {
     RUN_TEST(tool_detect_changes_no_project);
     RUN_TEST(tool_manage_adr_no_project);
     RUN_TEST(tool_manage_adr_get_with_existing_adr);
+    RUN_TEST(tool_manage_adr_outline_lists_indexed_adr_files_issue504);
     RUN_TEST(tool_manage_adr_defaults_to_bounded_outline);
     RUN_TEST(tool_manage_adr_rejects_unknown_mode_and_empty_update);
     RUN_TEST(tool_manage_adr_unified_backend_issue256);
