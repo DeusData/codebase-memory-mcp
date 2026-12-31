@@ -1406,6 +1406,31 @@ TEST(type_scope_python_super_init) {
     return ts_twins("pysup", py_super_files, CBM_LANG_PYTHON, py_super_check);
 }
 
+/* Python: a class over a library class of its own name, in a file named like the
+ * library, does not inherit from itself; what it and its subclass declare is
+ * found from another file. */
+static const ts_file_t py_own_base_files[] = {
+    {"kit/__init__.py", ""},
+    {"kit/collections.py", "from collections import OrderedDict as _Base\n\n\n"
+                           "class OrderedDict(_Base):\n    def first(self):\n        return 1\n\n\n"
+                           "class Buffer(OrderedDict):\n    def put(self, x):\n        return x\n"},
+    {"far.py", "class Far:\n    def put(self, x):\n        return 2\n\n"
+               "    def first(self):\n        return 3\n"},
+    {"use.py", "from kit.collections import Buffer\n\n\n"
+               "def go():\n    b = Buffer()\n    b.put(1)\n    return b.first()\n"},
+    {NULL, NULL}};
+
+static int py_own_base_check(cbm_store_t *s, const char *project, const char *label) {
+    int put = ts_calls_to(s, project, "go", "kit.collections.Buffer.put", TS_LSP);
+    int first = ts_calls_to(s, project, "go", "kit.collections.OrderedDict.first", TS_LSP);
+    printf("  python base of the class's own name (%s): put=%d first=%d\n", label, put, first);
+    return !(put == 1 && first == 1);
+}
+
+TEST(type_scope_python_base_of_its_own_name) {
+    return ts_twins("pyown", py_own_base_files, CBM_LANG_PYTHON, py_own_base_check);
+}
+
 /* Finding 3: `def cfg(self) -> Config` in a class with a nested `Config`
  * names Model.Config, never the module-level Config. */
 static const ts_file_t py_nested_files[] = {
@@ -3327,6 +3352,7 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_go_type_parameter_is_no_import);
     RUN_TEST(type_scope_python_return_types);
     RUN_TEST(type_scope_python_super_init);
+    RUN_TEST(type_scope_python_base_of_its_own_name);
     RUN_TEST(type_scope_python_nested_class_is_not_the_module_class);
     RUN_TEST(type_scope_python_class_body_bindings_shadow_the_module);
     RUN_TEST(type_scope_python_class_and_module_of_one_qn);

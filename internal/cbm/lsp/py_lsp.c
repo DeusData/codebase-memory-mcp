@@ -8489,7 +8489,9 @@ static void py_ns_publish(PyNsBuild *b, CBMTypeRegistry *reg) {
 /* What a base class spelled by one name is, by the imports of the module the
  * class is in: the class itself where a package re-exports it (`from pkg import
  * Base`), so that what it declares is inherited. A name of the module's own, or
- * one that leads outside the project, stays as it is. */
+ * one that leads outside the project, stays as it is. So does one that seems to
+ * lead to the class itself: `from collections import OrderedDict as _Base` in a
+ * collections.py of the project, for its own `class OrderedDict(_Base)`. */
 static void py_ns_link_bases(PyNsBuild *b, CBMTypeRegistry *reg) {
     for (int i = 0; i < reg->type_count; i++) {
         const char **bases = reg->types[i].embedded_types;
@@ -8505,6 +8507,7 @@ static void py_ns_link_bases(PyNsBuild *b, CBMTypeRegistry *reg) {
                 break;
             const PyNsSlot *slot = py_ns_find(&b->mods[module].ns, bases[k]);
             if (slot && slot->name && !slot->own && slot->target &&
+                strcmp(slot->target, reg->types[i].qualified_name) != 0 &&
                 cbm_registry_lookup_type(reg, slot->target))
                 bases[k] = cbm_arena_strdup(reg->arena, slot->target);
         }
