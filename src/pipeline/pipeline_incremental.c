@@ -2607,6 +2607,10 @@ static void *rehydrate_worker(void *arg) {
     for (int i = w->worker_id; i < w->row_count; i += w->worker_count) {
         CBMLSPDef *defs = NULL;
         int count = cbm_lsp_surface_defs_from_json(w->arena, w->rows[i]->defs_json, &defs);
+        const bool in_source_file = cbm_pxc_is_c_source_file(w->rows[i]->rel_path);
+        for (int d = 0; d < count; d++) {
+            defs[d].in_source_file = in_source_file;
+        }
         w->row_defs[i] = defs;
         w->row_counts[i] = count;
     }

@@ -162,6 +162,10 @@ const char *cbm_pxc_ts_annotation_type_name(CBMArena *arena, const char *text);
 void cbm_pxc_ts_modes(CBMLanguage lang, const char *rel_path, bool *out_js, bool *out_jsx,
                       bool *out_dts);
 
+/* A C, C++ or CUDA file that is compiled itself, not a header. Its types have
+ * the module QN of the header of the same stem (CBMLSPDef.in_source_file). */
+bool cbm_pxc_is_c_source_file(const char *path);
+
 /* Build the local-name -> semantic import-QN map consumed by cross-file LSPs.
  * Both sequential and parallel drivers use this exact helper so import
  * metadata cannot diverge between pipelines. Values are owned by the returned

@@ -17724,11 +17724,13 @@ TEST(clsp_duplicate_receiver_member_candidates) {
         cbm_registry_init(&reg, &arena);
         const char *qns[] = {"test.primary.Beacon", "test.mirror.Beacon", "test.forward.Beacon",
                              "test.idle.Beacon"};
+        const char *modules[] = {"test.primary", "test.mirror", "test.forward", "test.idle"};
         for (int n = 0; n < 4; n++) {
             int i = reverse ? 3 - n : n;
             CBMRegisteredType t = {0};
             t.qualified_name = qns[i];
             t.short_name = "Beacon";
+            t.origin_module = modules[i];
             cbm_registry_add_type(&reg, t);
             if (i < 2 || i == 3) {
                 CBMRegisteredFunc f = {0};
@@ -17776,11 +17778,15 @@ TEST(clsp_duplicate_receiver_include_selection) {
             "test.fixture_latch.FixtureLatch", "test.mirror.fixture_latch.FixtureLatch",
             "test.fixture_latch_extra.FixtureLatch", "test.fixture_latch.North.FixtureLatch",
             "test.fixture_latch.South.FixtureLatch"};
+        const char *modules[] = {"test.fixture_latch", "test.mirror.fixture_latch",
+                                 "test.fixture_latch_extra", "test.fixture_latch",
+                                 "test.fixture_latch"};
         for (int n = 0; n < 5; n++) {
             int i = reverse ? 4 - n : n;
             CBMRegisteredType t = {0};
             t.qualified_name = qns[i];
             t.short_name = "FixtureLatch";
+            t.origin_module = modules[i];
             cbm_registry_add_type(&reg, t);
             CBMRegisteredFunc f = {0};
             f.qualified_name = cbm_arena_sprintf(&arena, "%s.Acquire", qns[i]);
@@ -17799,9 +17805,11 @@ TEST(clsp_duplicate_receiver_include_selection) {
         f = c_lookup_member(&ctx, "test.caller.South.FixtureLatch", "Acquire");
         ASSERT_NOT_NULL(f);
         ASSERT_STR_EQ(f->qualified_name, "test.fixture_latch.South.FixtureLatch.Acquire");
-        ASSERT_NULL(c_lookup_call_target(&ctx, "Absent.FixtureLatch", "Acquire"));
+        // A qualifier nobody knows may be an alias or a macro; std is known.
+        ASSERT_NOT_NULL(c_lookup_call_target(&ctx, "Absent.FixtureLatch", "Acquire"));
+        ASSERT_NULL(c_lookup_call_target(&ctx, "std.Absent.FixtureLatch", "Acquire"));
         // The same name may still tell which type comes out of the call.
-        ASSERT_NOT_NULL(c_lookup_member(&ctx, "Absent.FixtureLatch", "Acquire"));
+        ASSERT_NOT_NULL(c_lookup_member(&ctx, "std.Absent.FixtureLatch", "Acquire"));
         // Directly declared FixtureLatch outranks namespaced homonyms and the
         // textual-prefix sibling fixture_latch_extra.
         f = c_lookup_member(&ctx, "test.caller.FixtureLatch", "Acquire");
@@ -17824,7 +17832,6 @@ TEST(clsp_duplicate_receiver_include_selection) {
  * shared registry, whose misses are remembered: a miss for a call must not
  * answer the question which type comes out, nor the other way round. */
 TEST(clsp_short_name_alone_prefers_no_member) {
-    int answered = 0;
     for (int reverse = 0; reverse < 2; reverse++) {
         CBMArena arena;
         cbm_arena_init(&arena);
@@ -17838,27 +17845,31 @@ TEST(clsp_short_name_alone_prefers_no_member) {
             cbm_registry_add_type(&reg, t);
         }
         CBMRegisteredFunc f = {0};
-        f.qualified_name = "test.range.Range.iterator.step";
-        f.receiver_type = qns[0];
+        f.qualified_name = "test.list.List.iterator.step";
+        f.receiver_type = qns[1];
         f.short_name = "step";
         cbm_registry_add_func(&reg, f);
         cbm_registry_finalize(&reg);
         CLSPContext ctx;
         CBMResolvedCallArray out = {0};
         c_lsp_init(&ctx, &arena, "", 0, &reg, "test.caller", true, &out);
-        answered += c_lookup_call_target(&ctx, "test.context.iterator", "step") != NULL;
+        const CBMRegisteredFunc *step =
+            c_lookup_call_target(&ctx, "test.context.iterator", "step");
+        ASSERT_EQ(step == NULL, reverse == 1);
 
         ctx.registry_shared = true;
         for (int round = 0; round < 2; round++) {
             ASSERT_NULL(c_lookup_call_target(&ctx, "Other.Range", "step"));
             ASSERT_NULL(c_lookup_call_target(&ctx, "std.map.iterator", "step"));
-            bool typed = c_lookup_member(&ctx, "std.map.iterator", "step") != NULL;
-            ASSERT_EQ(typed, c_lookup_call_target(&ctx, "test.context.iterator", "step") != NULL);
+            /* Which type comes out is another question, and a miss of the call is
+             * no miss of it: the class that has the member tells. */
+            ASSERT_NOT_NULL(c_lookup_member(&ctx, "std.map.iterator", "step"));
+            ASSERT_NOT_NULL(c_lookup_member(&ctx, "test.context.iterator", "step"));
+            ASSERT_NULL(c_lookup_member(&ctx, "test.context.iterator", "gone"));
         }
         free(ctx.neg_memo);
         cbm_arena_destroy(&arena);
     }
-    ASSERT_EQ(answered, 1);
     PASS();
 }
 
@@ -17877,6 +17888,7 @@ TEST(clsp_member_goes_before_the_top_level_of_a_header) {
             CBMRegisteredType t = {0};
             t.qualified_name = qns[i];
             t.short_name = "Gauge";
+            t.origin_module = "test.gauge";
             cbm_registry_add_type(&reg, t);
             const char *members[] = {"Level", i == 1 ? "Read" : NULL};
             for (int m = 0; m < 2 && members[m]; m++) {
@@ -17918,6 +17930,7 @@ TEST(clsp_include_names_a_whole_module) {
             CBMRegisteredType t = {0};
             t.qualified_name = qn;
             t.short_name = "Twin";
+            t.origin_module = (reverse ? 1 - n : n) ? "test.other" : "test.latch_extra";
             cbm_registry_add_type(&reg, t);
             CBMRegisteredFunc f = {0};
             f.qualified_name = cbm_arena_sprintf(&arena, "%s.Acquire", qn);
@@ -17939,25 +17952,34 @@ TEST(clsp_include_names_a_whole_module) {
     PASS();
 }
 
-/* Which class a written type name can mean: one of its qualifiers has to stand
- * in the class's own name, template arguments left out. */
-TEST(clsp_written_type_name_limits_call_targets) {
+/* A name written as a class in a std class rules out the project's classes, but
+ * for a stand-in; any other qualifier rules out nothing. */
+TEST(clsp_std_names_rule_out_project_classes) {
     static const struct {
         const char *type_qn;
         const char *short_name;
         const char *class_qn;
+        const char *owner; /* a class around it, or NULL */
         bool fits;
     } cases[] = {
-        {"std.map.iterator", "iterator", "test.tree.Tree.iterator", false},
-        {"std.vector<test.tree.Tree>.iterator", "iterator", "test.tree.Tree.iterator", false},
-        {"cm.optional", "optional", "test.own.dap.optional", false},
-        {"Tree.iterator", "iterator", "test.tree.ns.Tree.iterator", true},
-        {"SkipList<Key, Cmp>.Iterator", "Iterator", "test.skiplist.db.SkipList.Iterator", true},
-        {"fmt.buffer", "buffer", "test.core.fmt.v12.detail.buffer", true},
-        {".apache.thrift.Proto", "Proto", "test.proto.my_apache.thrift.Proto", true},
-        {"iterator", "iterator", "test.tree.Tree.iterator", true},
-        {"test.caller.iterator", "iterator", "test.tree.Tree.iterator", true},
-        {"testing.iterator", "iterator", "test.tree.Tree.iterator", false},
+        {"std.map.iterator", "iterator", "test.tree.Tree.iterator", NULL, false},
+        {".std.map.iterator", "iterator", "test.tree.Tree.iterator", NULL, false},
+        {"std.vector<test.tree.Tree>.iterator", "iterator", "test.tree.Tree.iterator", NULL, false},
+        {"std.map.iterator", "iterator", "test.map.Tree.iterator", NULL, false},
+        {"std.map.iterator", "iterator", "test.impl.std.map.iterator", NULL, true},
+        /* std::X is also the guess for a bare X */
+        {"std.optional", "optional", "test.own.dap.optional", NULL, true},
+        /* a stand-in in the calling file, unless it is nested in a class */
+        {"std.chrono.day", "day", "test.caller.day", NULL, true},
+        {"std.chrono.day", "day", "test.caller.cal.day", NULL, true},
+        {"std.chrono.day", "day", "test.caller.Cal.day", "test.caller.Cal", false},
+        /* an unknown qualifier may be an alias, a macro, a derived class */
+        {"cm.optional", "optional", "test.own.dap.optional", NULL, true},
+        {"Derived.Item", "Item", "test.base.Base.Item", NULL, true},
+        {"Tree.iterator", "iterator", "test.tree.ns.Tree.iterator", NULL, true},
+        {".apache.thrift.Proto", "Proto", "test.proto.my_apache.thrift.Proto", NULL, true},
+        {"iterator", "iterator", "test.tree.Tree.iterator", NULL, true},
+        {"test.caller.iterator", "iterator", "test.tree.Tree.iterator", NULL, true},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         CBMArena arena;
@@ -17968,6 +17990,12 @@ TEST(clsp_written_type_name_limits_call_targets) {
         t.qualified_name = cases[i].class_qn;
         t.short_name = cases[i].short_name;
         cbm_registry_add_type(&reg, t);
+        if (cases[i].owner) {
+            CBMRegisteredType owner = {0};
+            owner.qualified_name = cases[i].owner;
+            owner.short_name = "Cal";
+            cbm_registry_add_type(&reg, owner);
+        }
         CBMRegisteredFunc f = {0};
         f.qualified_name = cbm_arena_sprintf(&arena, "%s.step", cases[i].class_qn);
         f.receiver_type = cases[i].class_qn;
@@ -18025,7 +18053,7 @@ TEST(clsp_qualified_type_annotations_skip_dead_registry_lookup) {
 SUITE(c_lsp) {
     RUN_TEST(clsp_duplicate_receiver_include_selection);
     RUN_TEST(clsp_duplicate_receiver_member_candidates);
-    RUN_TEST(clsp_written_type_name_limits_call_targets);
+    RUN_TEST(clsp_std_names_rule_out_project_classes);
     RUN_TEST(clsp_short_name_alone_prefers_no_member);
     RUN_TEST(clsp_include_names_a_whole_module);
     RUN_TEST(clsp_member_goes_before_the_top_level_of_a_header);

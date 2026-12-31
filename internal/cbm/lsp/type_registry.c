@@ -492,22 +492,34 @@ void cbm_registry_types_by_short_name_chain(const CBMTypeRegistry *head, const c
     out->shadow = head;
 }
 
+/* The character before s[*at], `::` read as one `.`. */
+static char qn_step_back(const char *s, size_t *at) {
+    char c = s[--*at];
+    if (c != ':') {
+        return c;
+    }
+    *at -= *at > 0 && s[*at - 1] == ':';
+    return '.';
+}
+
 size_t cbm_qn_shared_tail(const char *a, const char *b) {
     if (!a || !b) {
         return 0;
     }
-    size_t alen = strlen(a);
-    size_t i = alen;
+    size_t i = strlen(a);
     size_t j = strlen(b);
-    while (i > 0 && j > 0 && a[i - 1] == b[j - 1]) {
-        i--;
-        j--;
+    size_t len = 0;   /* characters shared */
+    size_t whole = 0; /* of them, up to the last whole part */
+    while (i > 0 && j > 0) {
+        char c = qn_step_back(a, &i);
+        if (c != qn_step_back(b, &j)) {
+            return whole;
+        }
+        whole = c == '.' ? len : whole;
+        len++;
     }
-    while (i < alen && ((i > 0 && a[i - 1] != '.') || (j > 0 && b[j - 1] != '.'))) {
-        i++;
-        j++;
-    }
-    return alen - i;
+    char before = i > 0 ? a[i - 1] : j > 0 ? b[j - 1] : '.';
+    return before == '.' || before == ':' ? len : whole;
 }
 
 void cbm_registry_all_types_chain(const CBMTypeRegistry *head, CBMTypeShortIter *out) {

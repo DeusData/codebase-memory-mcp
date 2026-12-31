@@ -148,6 +148,9 @@ typedef struct {
      * ordinary methods (including `get()`/`set()`) and every other language. */
     bool is_getter;
     bool is_setter;
+    /* C family: the def stands in a source file (foo.cpp), not in a header
+     * (foo.h), though both have the module QN proj.foo. No #include reaches it. */
+    bool in_source_file;
     /* C/C++/CUDA: the parameter names of the template header around the def,
      * '|'-joined ("?" for a non-type or unnamed one). Rust: the same for a
      * generic free function's parameter list, a const parameter as "?" and

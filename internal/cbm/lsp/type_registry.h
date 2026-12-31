@@ -97,6 +97,8 @@ typedef struct {
     bool is_interface;
     bool is_object; // Kotlin `object`/`companion object` singleton (member calls are static)
     bool is_seed;   // registered by a language seed (stdlib, frameworks), not from project source
+    bool is_typedef;     // C family: `typedef struct X Y;`, a name without members of its own
+    bool in_source_file; // C family: CBMLSPDef.in_source_file
 
     // --- TS-specific fields (NULL/empty for non-TS types — backward compatible) ---
     // TS interfaces / object types may be callable: `interface F { (x:number): string }`.
@@ -624,6 +626,8 @@ int cbm_method_iter_next(CBMMethodIter *it);
  * is ever written. Every yielded index belongs to it->reg at that moment. */
 void cbm_registry_types_by_short_name_chain(const CBMTypeRegistry *head, const char *short_name,
                                             CBMTypeShortIter *out);
+/* The characters of the last parts two QNs share, `::` read as one `.`: a class
+ * defined as `struct Outer::Inner {}` keeps its colons in a QN. */
 size_t cbm_qn_shared_tail(const char *a, const char *b);
 void cbm_registry_types_by_embedded_bare_chain(const CBMTypeRegistry *head, const char *bare,
                                                CBMTypeEmbedIter *out);

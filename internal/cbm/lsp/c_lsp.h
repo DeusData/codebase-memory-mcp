@@ -7,6 +7,12 @@
 #include "../cbm.h"
 #include "go_lsp.h" // for CBMLSPDef, CBMResolvedCallArray
 
+/* The include_paths entry for an include_ns_qns that names no header but source
+ * files whose own classes the file may use: the module of one it includes as text,
+ * or the folder of the file, a header that a source file there may include after
+ * its classes. */
+#define CBM_C_SOURCE_INCLUDE "!"
+
 // CLSPContext holds state for C/C++ expression type evaluation within a file.
 typedef struct {
     CBMArena *arena;
@@ -24,6 +30,13 @@ typedef struct {
     const char **include_paths;
     const char **include_ns_qns;
     int include_count;
+    // The modules of include_ns_qns as a hash set (c_includes_module), filled when
+    // asked: include_set_seen of them are in it. Same shape and ownership as
+    // neg_memo below.
+    uint64_t *include_set;
+    int include_set_cap;
+    int include_set_count;
+    int include_set_seen;
 
     // Namespace state
     const char *current_namespace; // current namespace QN (e.g., "proj.ns1.ns2")
