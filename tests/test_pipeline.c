@@ -44246,8 +44246,9 @@ static const char *const cs_base_contents[] = {
     "namespace N.One\n{\n    public class Base\n    {\n        public void Up() { }\n    }\n}\n",
     "using N.One;\nnamespace N.Two\n{\n    public class Child : Base { }\n}\n",
     "namespace N.Far\n{\n    public class Base\n    {\n        public void Up() { }\n    }\n}\n",
-    "namespace N.Two\n{\n    public class Use\n    {\n"
-    "        public void R(Child c) { c.Up(); }\n    }\n}\n"};
+    /* clang takes a last element of joined literals for a missing comma */
+    ("namespace N.Two\n{\n    public class Use\n    {\n"
+     "        public void R(Child c) { c.Up(); }\n    }\n}\n")};
 
 static void cs_probe_cross_file_base(cbm_store_t *s, const char *proj, bool *out) {
     out[0] = cs_arity_edge(s, proj, "Use.Use.R", "Base.Base.Up", "CALLS");
