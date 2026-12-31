@@ -7376,24 +7376,41 @@ static char *make_like_hint(const char *literal) {
     return buf;
 }
 
+static bool search_has_degree_filter(const cbm_search_params_t *p) {
+    return p->min_degree >= 0 || p->max_degree >= 0 || p->has_in_degree_filter;
+}
+
 static void search_apply_degree_filter(char *sql, size_t sql_sz, const cbm_search_params_t *p) {
-    bool has_degree_filter = (p->min_degree >= 0 || p->max_degree >= 0);
-    if (!has_degree_filter) {
+    if (!search_has_degree_filter(p)) {
+        return;
+    }
+    /* Filter on the projected counts so the adjacency and SQL paths use
+     * the same predicate for both the total and the requested page. */
+    const struct {
+        const char *predicate;
+        int bound;
+    } filters[] = {
+        {"(in_deg + out_deg) >= ", p->min_degree},
+        {"(in_deg + out_deg) <= ", p->max_degree},
+        {"in_deg >= ", p->has_in_degree_filter ? p->min_in_degree : -1},
+        {"in_deg <= ", p->has_in_degree_filter ? p->max_in_degree : -1},
+    };
+    /* The four fixed predicates, integer bounds and separators fit here.
+     * Advance by the bytes stored, even if a future predicate is longer. */
+    char conditions[CBM_SZ_256] = "";
+    for (size_t i = 0; i < sizeof(filters) / sizeof(filters[0]); i++) {
+        if (filters[i].bound >= 0) {
+            size_t used = strlen(conditions);
+            (void)snprintf(conditions + used, sizeof(conditions) - used, "%s%s%d",
+                           used ? " AND " : "", filters[i].predicate, filters[i].bound);
+        }
+    }
+    if (!conditions[0]) {
         return;
     }
     char inner_sql[CBM_SZ_4K];
     snprintf(inner_sql, sizeof(inner_sql), "%s", sql);
-    if (p->min_degree >= 0 && p->max_degree >= 0) {
-        snprintf(sql, sql_sz,
-                 "SELECT * FROM (%s) WHERE (in_deg + out_deg) >= %d AND (in_deg + out_deg) <= %d",
-                 inner_sql, p->min_degree, p->max_degree);
-    } else if (p->min_degree >= 0) {
-        snprintf(sql, sql_sz, "SELECT * FROM (%s) WHERE (in_deg + out_deg) >= %d", inner_sql,
-                 p->min_degree);
-    } else {
-        snprintf(sql, sql_sz, "SELECT * FROM (%s) WHERE (in_deg + out_deg) <= %d", inner_sql,
-                 p->max_degree);
-    }
+    (void)snprintf(sql, sql_sz, "SELECT * FROM (%s) WHERE %s", inner_sql, conditions);
 }
 
 /* Append a WHERE clause fragment, joining with AND if not the first. */
@@ -7642,7 +7659,7 @@ static int search_name_ranges(const cbm_search_params_t *p, search_name_ranges_t
     r->count = 0;
     /* Without the project the index cannot seek the name; degree filters wrap
      * the query in a subselect this rewrite leaves alone. */
-    if (!p->project || !p->name_pattern || p->min_degree >= 0 || p->max_degree >= 0) {
+    if (!p->project || !p->name_pattern || search_has_degree_filter(p)) {
         return 0;
     }
     char prefix[ST_NAME_RANGE_PREFIX];
@@ -7865,7 +7882,7 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
      * Functions on the kernel: two B-tree seeks each, 1.9 s per pass). The
      * adjacency layer answers them from RAM; the query is otherwise the same,
      * so filter, order, page and total are unchanged. */
-    bool has_degree_filter = (params->min_degree >= 0 || params->max_degree >= 0);
+    bool has_degree_filter = search_has_degree_filter(params);
     if (has_degree_filter && store_graph_mem(s)) {
         select_cols = "SELECT n.id, n.project, n.label, n.name, n.qualified_name, "
                       "n.file_path, n.start_line, n.end_line, n.properties, "
@@ -13656,7 +13673,7 @@ static void vs_lex_add(vs_lex_words_t *w, const char *word) {
 }
 
 /* One keyword's words for the word channel: its identifier runs
- * ([A-Za-z0-9_], as search_graph's query mode reads them), lowercased so that
+ * ([A-Za-z0-9_], the ASCII words of search_graph's query mode), lowercased so that
  * FTS5's uppercase operators cannot be spelled. `_` stays inside a run: FTS5
  * tokenizes a bareword itself, so url_for is the phrase "url for". Stopwords
  * are left out when another word of the keyword remains, as on the vector side. */
@@ -13983,6 +14000,25 @@ static int vs_tests_last(cbm_store_t *s, vs_cand_t *cands, int n, int upto,
     return rc;
 }
 
+/* Empty searches have no candidate buffer to partition or advance. Break
+ * ties within each group, including equal scores promoted into the top K. */
+static int vs_rank_tests_last(cbm_store_t *s, vs_cand_t *cands, int total, int requested,
+                              cbm_node_test_fn tests_last) {
+    if (total == 0) {
+        return CBM_STORE_OK;
+    }
+    int ncode = 0;
+    int nwalked = 0;
+    int rc = vs_tests_last(s, cands, total, requested, tests_last, &ncode, &nwalked);
+    if (rc == CBM_STORE_OK) {
+        rc = vs_break_ties(s, cands, ncode, requested, NULL, 0);
+    }
+    if (rc == CBM_STORE_OK && ncode < requested) {
+        rc = vs_break_ties(s, cands + ncode, nwalked - ncode, requested - ncode, NULL, 0);
+    }
+    return rc;
+}
+
 /* Display fields for the first `count` ranked candidates. */
 static int vs_materialize(cbm_store_t *s, const vs_cand_t *cands, int count,
                           cbm_vector_result_t **out) {
@@ -14092,17 +14128,7 @@ int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **ke
         rc = vs_rank(&cands, nvec, lex, nlex, &total);
     }
     if (rc == CBM_STORE_OK && tests_last) {
-        /* Ties are ordered within each group: tests leaving the top can bring
-         * up a run of equal scores that lay below it. */
-        int ncode = 0;
-        int nwalked = 0;
-        rc = vs_tests_last(s, cands, total, requested, tests_last, &ncode, &nwalked);
-        if (rc == CBM_STORE_OK) {
-            rc = vs_break_ties(s, cands, ncode, requested, NULL, 0);
-        }
-        if (rc == CBM_STORE_OK && ncode < requested) {
-            rc = vs_break_ties(s, cands + ncode, nwalked - ncode, requested - ncode, NULL, 0);
-        }
+        rc = vs_rank_tests_last(s, cands, total, requested, tests_last);
     } else if (rc == CBM_STORE_OK && nlex > 0) {
         rc = vs_break_ties(s, cands, total, requested, NULL, 0);
     }

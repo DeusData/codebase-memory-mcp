@@ -83,6 +83,7 @@ typedef struct {
     char last_head[CBM_SZ_128];   /* git HEAD hash (committed baseline) */
     bool is_git;                  /* false → tree-polled if tree_poll, else skipped */
     bool tree_poll;               /* non-git root polled by tree signature (#1948) */
+    bool indexed_head_checked;    /* persisted checkout comparison completed */
     bool baseline_done;           /* true after first poll */
     int missing_root_count;       /* consecutive polls where root was missing (ENOENT/ENOTDIR) */
     uint64_t first_missing_ms;    /* cbm_now_ms() of the streak's first miss (0 = no streak) */
@@ -1528,6 +1529,57 @@ static void publish_status(project_state_t *s, bool scanned) {
     }
 }
 
+/* Compare the live HEAD with the last published index for this root.
+ * Keep the comparison pending on a transient database read failure. */
+static void check_indexed_head(cbm_watcher_t *w, project_state_t *s, const char *head) {
+    if (s->indexed_head_checked || !head[0]) {
+        return;
+    }
+    const char *cache = cbm_resolve_cache_dir();
+    if (!cache || !cbm_validate_project_name(s->project_name)) {
+        return;
+    }
+    char path[CBM_SZ_4K];
+    int written = snprintf(path, sizeof(path), "%s/%s.db", cache, s->project_name);
+    if (written <= 0 || (size_t)written >= sizeof(path)) {
+        return;
+    }
+    cbm_path_info_t info;
+    int status = watcher_path_info(path, &info);
+    if (status == CBM_PATH_INFO_ABSENT || (status == CBM_PATH_INFO_OK && !info.is_regular)) {
+        s->indexed_head_checked = true;
+        return;
+    }
+    cbm_store_t *store = cbm_store_open_path_query(path);
+    if (!store) {
+        return;
+    }
+    cbm_project_t project = {0};
+    cbm_coverage_meta_t meta = {0};
+    int rc = CBM_STORE_ERR;
+    if (cbm_store_read_batch_begin(store)) {
+        char indexed_root[CBM_SZ_4K];
+        char watched_root[CBM_SZ_4K];
+        rc = cbm_store_get_project(store, s->project_name, &project);
+        if (rc == CBM_STORE_OK &&
+            cbm_canonical_path(project.root_path, indexed_root, sizeof(indexed_root)) &&
+            cbm_canonical_path(s->root_path, watched_root, sizeof(watched_root)) &&
+            strcmp(indexed_root, watched_root) == 0) {
+            rc = cbm_store_coverage_meta_get(store, s->project_name, &meta);
+        }
+    }
+    s->indexed_head_checked = rc == CBM_STORE_OK || rc == CBM_STORE_NOT_FOUND;
+    if (rc == CBM_STORE_OK && meta.indexed_checkout_sha &&
+        strcmp(meta.indexed_checkout_sha, head) != 0) {
+        cbm_mutex_lock(&w->projects_lock);
+        s->sync_requested_seq++;
+        cbm_mutex_unlock(&w->projects_lock);
+    }
+    cbm_store_coverage_meta_clear(&meta);
+    cbm_project_free_fields(&project);
+    cbm_store_close(store);
+}
+
 /* Init baseline for a project: check if git, get HEAD, count files */
 static bool init_baseline(cbm_watcher_t *w, project_state_t *s) {
     cbm_path_info_t info;
@@ -1596,6 +1648,7 @@ static bool init_baseline(cbm_watcher_t *w, project_state_t *s) {
             s->baseline_done = false;
             return false;
         }
+        check_indexed_head(w, s, s->last_head);
         s->file_count = file_count;
         s->interval_ms = cbm_watcher_poll_interval_ms(s->file_count);
         cbm_log_info("watcher.baseline", "project", s->project_name, "strategy", "git", "files",
@@ -1664,6 +1717,7 @@ static bool check_changes(cbm_watcher_t *w, project_state_t *s, bool *changed_ou
         } else if (strcmp(head, s->last_head) != 0) {
             changed = true;
         }
+        check_indexed_head(w, s, head);
         snprintf(s->pending_head, sizeof(s->pending_head), "%s", head);
     } else if (head_status != WATCHER_GIT_COMMAND_FAILED) {
         return false;
@@ -1776,6 +1830,7 @@ static void commit_baselines(cbm_watcher_t *w, project_state_t *s) {
     if (s->pending_head[0] != '\0') {
         snprintf(s->last_head, sizeof(s->last_head), "%s", s->pending_head);
     }
+    s->indexed_head_checked = true;
     s->last_dirty_sig = s->pending_dirty_sig;
     /* Refresh file count for interval */
     int file_count = 0;
@@ -1840,8 +1895,7 @@ static void poll_project(const char *key, void *val, void *ud) {
         if (!state_needs_sync(ctx->w, s)) {
             return;
         }
-        /* This replacement overlapped an in-flight retired callback: do not
-         * defer synchronization behind the baseline poll interval. */
+        /* Synchronize a stale index or overlapping retired callback immediately. */
         atomic_store_explicit(&s->next_poll_ns, 0, memory_order_release);
     }
 

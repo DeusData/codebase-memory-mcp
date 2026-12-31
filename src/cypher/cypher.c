@@ -2541,7 +2541,7 @@ static const char *json_extract_prop(const char *json, const char *key, char *bu
 
 static const char *node_prop(const cbm_node_t *n, const char *prop, cbm_store_t *store) {
     if (!n || !prop) {
-        return "";
+        return NULL;
     }
     const char *str = node_string_field(n, prop);
     if (str && str[0]) {
@@ -2579,29 +2579,24 @@ static const char *node_prop(const cbm_node_t *n, const char *prop, cbm_store_t 
      * transitive_loop_depth, recursive) and any other persisted property to
      * WHERE/RETURN, e.g. WHERE n.loop_depth >= 2. */
     if (n->properties_json && n->properties_json[0] == '{') {
-        const char *v = json_extract_prop(n->properties_json, prop, out, CBM_SZ_512);
-        if (v && v[0]) {
-            return v;
-        }
+        return json_extract_prop(n->properties_json, prop, out, CBM_SZ_512);
     }
-    return "";
+    return NULL;
 }
 
 /* Extract a string value from JSON properties_json by key.
- * Writes result to buf (up to buf_sz). Returns buf if found, "" otherwise.
+ * Writes result to buf (up to buf_sz). Returns buf if found, NULL otherwise.
  * Handles both string values ("key":"value") and numeric values ("key":1.5). */
 static const char *json_extract_prop(const char *json, const char *key, char *buf, size_t buf_sz) {
     if (!json || !key) {
-        buf[0] = '\0';
-        return buf;
+        return NULL;
     }
     /* Build search pattern: "key": */
     char pattern[CBM_SZ_256];
     snprintf(pattern, sizeof(pattern), "\"%s\":", key);
     const char *p = strstr(json, pattern);
     if (!p) {
-        buf[0] = '\0';
-        return buf;
+        return NULL;
     }
     p += strlen(pattern);
     /* Skip whitespace */
@@ -2675,8 +2670,12 @@ static const char *edge_prop(const cbm_edge_t *e, const char *prop) {
     static CBM_TLS char ebufs[CYP_BUF_8][CBM_SZ_512];
     static CBM_TLS int ebuf_idx = 0;
     char *buf = ebufs[ebuf_idx++ & CYP_EBUF_MASK];
-    json_extract_prop(e->properties_json, prop, buf, CBM_SZ_512);
-    return buf;
+    return json_extract_prop(e->properties_json, prop, buf, CBM_SZ_512);
+}
+
+/* Projections and comparisons render missing properties as empty strings. */
+static const char *value_or_empty(const char *value) {
+    return value ? value : "";
 }
 
 /* Find an edge variable in a binding */
@@ -2843,14 +2842,14 @@ static const char *resolve_condition_value(const cbm_condition_t *c, binding_t *
 
     cbm_edge_t *e = binding_get_edge(b, c->variable);
     if (e) {
-        return edge_prop(e, c->property);
+        return value_or_empty(edge_prop(e, c->property));
     }
     cbm_node_t *n = binding_get(b, c->variable);
     if (!n) {
         return NULL; /* unbound variable */
     }
     if (c->property) {
-        return node_prop(n, c->property, b->store);
+        return value_or_empty(node_prop(n, c->property, b->store));
     }
     /* Bare alias (e.g. post-WITH virtual var) — use node name directly */
     return n->name ? n->name : "";
@@ -3272,7 +3271,7 @@ static bool looks_like_regex(const char *s) {
 static bool check_inline_props(const cbm_node_t *n, const cbm_prop_filter_t *props, int count,
                                cbm_store_t *store) {
     for (int i = 0; i < count; i++) {
-        const char *actual = node_prop(n, props[i].key, store);
+        const char *actual = value_or_empty(node_prop(n, props[i].key, store));
         if (looks_like_regex(props[i].value)) {
             cbm_regex_t re;
             int comp_rc = cbm_regcomp(&re, props[i].value, CBM_REG_EXTENDED | CBM_REG_NOSUB);
@@ -3504,9 +3503,9 @@ void cbm_cypher_test_set_deadline_ms(int64_t budget_ms) {
 
 /* ── Binding virtual variables (for WITH clause) ──────────────── */
 
-static const char *binding_get_virtual(binding_t *b, const char *var, const char *prop) {
+static const char *binding_lookup(binding_t *b, const char *var, const char *prop) {
     if (!var) {
-        return "";
+        return NULL;
     }
     /* Check virtual vars first (from WITH projection) */
     char full[CBM_SZ_256];
@@ -3535,7 +3534,11 @@ static const char *binding_get_virtual(binding_t *b, const char *var, const char
         }
         return n->name ? n->name : "";
     }
-    return "";
+    return NULL;
+}
+
+static const char *binding_get_virtual(binding_t *b, const char *var, const char *prop) {
+    return value_or_empty(binding_lookup(b, var, prop));
 }
 
 /* ── String function application ──────────────────────────────── */
@@ -4945,7 +4948,13 @@ static int with_agg_find_or_create(with_agg_t **aggs, int *agg_cnt, int *agg_cap
     return found;
 }
 
-static bool binding_has_value(binding_t *b, const char *var, const char *prop);
+/* Only COUNT skips missing values. COUNT(*) includes every row. */
+static const char *aggregate_value(binding_t *b, const cbm_return_item_t *item) {
+    if (strcmp(item->func, "COUNT") == 0 && item->variable && strcmp(item->variable, "*") != 0) {
+        return binding_lookup(b, item->variable, item->property);
+    }
+    return binding_get_virtual(b, item->variable, item->property);
+}
 
 /* Accumulate aggregation values for a binding */
 static void with_agg_accumulate(with_agg_t *agg, cbm_return_clause_t *wc, binding_t *b) {
@@ -4953,12 +4962,11 @@ static void with_agg_accumulate(with_agg_t *agg, cbm_return_clause_t *wc, bindin
         if (!is_aggregate_func(wc->items[ci].func)) {
             continue;
         }
-        if (strcmp(wc->items[ci].func, "COUNT") == 0 &&
-            !binding_has_value(b, wc->items[ci].variable, wc->items[ci].property)) {
+        const char *raw = aggregate_value(b, &wc->items[ci]);
+        if (!raw) {
             continue;
         }
         agg->counts[ci]++;
-        const char *raw = binding_get_virtual(b, wc->items[ci].variable, wc->items[ci].property);
         if (wc->items[ci].distinct && strcmp(wc->items[ci].func, "COUNT") == 0) {
             distinct_list_add(&agg->distinct_lists[ci], &agg->distinct_n[ci],
                               &agg->distinct_sets[ci], raw);
@@ -5525,35 +5533,16 @@ static void ret_agg_init_group(ret_agg_entry_t *entry, const char *key, int item
 }
 
 /* Accumulate a binding into RETURN aggregation */
-static bool binding_has_value(binding_t *b, const char *var, const char *prop) {
-    if (!var || strcmp(var, "*") == 0) {
-        return true;
-    }
-    char full[CBM_SZ_256];
-    if (prop) {
-        snprintf(full, sizeof(full), "%s.%s", var, prop);
-    } else {
-        snprintf(full, sizeof(full), "%s", var);
-    }
-    for (int i = 0; i < b->var_count; i++) {
-        if (strcmp(b->var_names[i], full) == 0) {
-            return true;
-        }
-    }
-    return binding_get_edge(b, var) != NULL || binding_get(b, var) != NULL;
-}
-
 static void ret_agg_accumulate(ret_agg_entry_t *entry, cbm_return_clause_t *ret, binding_t *b) {
     for (int ci = 0; ci < ret->count; ci++) {
         if (!is_aggregate_func(ret->items[ci].func)) {
             continue;
         }
-        if (strcmp(ret->items[ci].func, "COUNT") == 0 &&
-            !binding_has_value(b, ret->items[ci].variable, ret->items[ci].property)) {
+        const char *raw = aggregate_value(b, &ret->items[ci]);
+        if (!raw) {
             continue;
         }
         entry->counts[ci]++;
-        const char *raw = binding_get_virtual(b, ret->items[ci].variable, ret->items[ci].property);
         double dv = strtod(raw, NULL);
         entry->sums[ci] += dv;
         if (dv < entry->mins[ci]) {

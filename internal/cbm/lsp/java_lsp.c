@@ -2352,11 +2352,10 @@ static void process_block(JavaLSPContext *ctx, TSNode node) {
     CBMScope *saved = ctx->current_scope;
     ctx->current_scope = cbm_scope_push(ctx->arena, saved);
     uint32_t n = ts_node_named_child_count(node);
-    for (uint32_t i = 0; i < n; i++) {
-        TSNode c = ts_node_named_child(node, i);
-        java_process_statement(ctx, c);
-        java_resolve_calls_in_node(ctx, c);
-    }
+    /* The call walk binds the statement itself. Binding it here as well walked a
+     * nested block twice, so 2^depth times in all. */
+    for (uint32_t i = 0; i < n; i++)
+        java_resolve_calls_in_node(ctx, ts_node_named_child(node, i));
     ctx->current_scope = saved;
 }
 

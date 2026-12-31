@@ -4927,6 +4927,25 @@ static int cbm_build_qoder_hook_command(const char *binary_path, bool windows, c
                                           shell, shell_size);
 }
 
+static int cbm_build_kimi_hook_command(const char *binary_path, bool windows, char *out,
+                                       size_t out_size) {
+    if (!binary_path || !binary_path[0] || !out || out_size == 0U) {
+        return CLI_ERR;
+    }
+    if (!windows) {
+        return cbm_build_augment_dialect_command(binary_path, "kimi", out, out_size);
+    }
+    /* Kimi has no shell selector and runs commands via cmd.exe on Windows,
+     * where POSIX single quotes are literal characters. */
+    for (const unsigned char *c = (const unsigned char *)binary_path; *c; c++) {
+        if (*c < 0x20U || *c == 0x7fU || *c == '"') {
+            return CLI_ERR;
+        }
+    }
+    int written = snprintf(out, out_size, "\"%s\" hook-augment --dialect kimi", binary_path);
+    return written > 0 && (size_t)written < out_size ? CLI_OK : CLI_ERR;
+}
+
 static bool cbm_optional_hook_supported(const char *agent_name, bool windows) {
     if (!agent_name || strcmp(agent_name, "cline") == 0) {
         return false;
@@ -6173,12 +6192,12 @@ int cbm_remove_qoder_context_hooks_for_testing(const char *settings_path, const 
 #define KIMI_HOOK_BEGIN "# >>> codebase-memory-mcp Kimi UserPromptSubmit >>>"
 #define KIMI_HOOK_END "# <<< codebase-memory-mcp Kimi UserPromptSubmit <<<"
 
-static int cbm_upsert_kimi_context_hook(const char *config_path, const char *binary_path) {
+static int cbm_upsert_kimi_context_hook(const char *config_path, const char *binary_path,
+                                        bool windows) {
     char command[CLI_BUF_8K];
     char escaped[CLI_BUF_8K];
     char block[CLI_BUF_8K];
-    if (cbm_build_augment_dialect_command(binary_path, "kimi", command, sizeof(command)) !=
-            CLI_OK ||
+    if (cbm_build_kimi_hook_command(binary_path, windows, command, sizeof(command)) != CLI_OK ||
         cbm_toml_escape_basic_string(command, escaped, sizeof(escaped)) != 0) {
         return CLI_ERR;
     }
@@ -6202,6 +6221,22 @@ static int cbm_remove_kimi_context_hook(const char *config_path) {
                ? CLI_OK
                : CLI_ERR;
 }
+
+#ifdef CBM_CLI_ENABLE_TEST_API
+int cbm_build_kimi_hook_command_for_testing(const char *binary_path, bool windows, char *command,
+                                            size_t command_size) {
+    return cbm_build_kimi_hook_command(binary_path, windows, command, command_size);
+}
+
+int cbm_upsert_kimi_context_hooks_for_testing(const char *config_path, const char *binary_path,
+                                              bool windows) {
+    return cbm_upsert_kimi_context_hook(config_path, binary_path, windows);
+}
+
+int cbm_remove_kimi_context_hooks_for_testing(const char *config_path) {
+    return cbm_remove_kimi_context_hook(config_path);
+}
+#endif
 
 static int cbm_upsert_gitlab_session_hook(const char *hooks_path, const char *binary_path) {
     char command[CLI_BUF_8K];
@@ -11116,7 +11151,8 @@ static void install_kimi_durable_context(const cbm_agent_registry_context_t *reg
     }
     bool installed = true;
     if (!dry_run && (!prepare_config_parent(config_path) ||
-                     cbm_upsert_kimi_context_hook(config_path, binary_path) != CLI_OK)) {
+                     cbm_upsert_kimi_context_hook(config_path, binary_path,
+                                                  registry->options.is_windows) != CLI_OK)) {
         installed = false;
         record_agent_config_error(false, "Kimi Code CLI", "prompt_hook_install", config_path);
     }
@@ -13149,7 +13185,39 @@ static bool cli_install_target_path(const char *dir, char *out, size_t out_sz) {
     return written > 0 && (size_t)written < out_sz;
 }
 
+/* Checked before anything else on the line is parsed, so a `-y` next to it
+ * cannot start the command the user only asked about (#1038, #1182). */
+static bool cli_help_requested(int argc, char **argv) {
+    for (int i = 0; i < argc; i++) {
+        if (argv && argv[i] && (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 int cbm_cmd_install(int argc, char **argv) {
+    if (cli_help_requested(argc, argv)) {
+        printf("Usage: codebase-memory-mcp install [options]\n\n"
+               "Installs the binary and configures the detected agents. Project indexes are\n"
+               "kept.\n\n"
+               "Options:\n"
+               "  --dry-run          Show what would be done, change nothing\n"
+               "  --plan             Print the planned changes as JSON, change nothing\n"
+               "  --force            Replace an existing binary without asking\n"
+               "  --dir=PATH         Install into a custom directory\n"
+               "  --clients=TOKENS   Configure only these agents; 'install --clients' lists them\n"
+               "  --skip-config      Place the binary only, leave agent configurations alone\n"
+               "  --skip-binary      Configure the agents only, leave the binary and PATH alone\n"
+               "  --force-binary     Install a copy even if a package manager owns the binary\n"
+               "  --hooks            Install the agent hooks\n"
+               "  --no-hooks         Do not install the agent hooks\n"
+               "  --reset-indexes    Offer to delete the existing project indexes\n"
+               "  -y, --yes          Answer yes to every prompt\n"
+               "  -n, --no           Answer no to every prompt\n"
+               "  -h, --help         Show this help and exit\n");
+        return CLI_OK;
+    }
     parse_auto_answer(argc, argv);
     g_client_selection = NULL;
     bool dry_run = false;
@@ -15670,6 +15738,18 @@ bool cbm_cli_installer_beside_binary(const char *dir) {
 }
 
 int cbm_cmd_update(int argc, char **argv) {
+    if (cli_help_requested(argc, argv)) {
+        printf("Usage: codebase-memory-mcp update [options]\n\n"
+               "Prints the install script command that updates this binary. The update runs\n"
+               "from that script, not from this process.\n\n"
+               "Options:\n"
+               "  --dry-run          Accepted; this command changes nothing itself\n"
+               "  --force            Accepted; this command changes nothing itself\n"
+               "  -y, --yes          Do not prompt\n"
+               "  -n, --no           Decline prompts\n"
+               "  -h, --help         Show this help and exit\n");
+        return CLI_OK;
+    }
     parse_auto_answer(argc, argv);
 
     bool dry_run = false;

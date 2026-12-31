@@ -344,6 +344,7 @@ The install script placed beside the binary is **reported, not deleted**: uninst
   Supply keywords or short phrases, e.g. `semantic_query: ["handle", "scan"]`. Each array element is split into the index's words (snake_case, camelCase, case) and composed from the words the index knows; a node scores the minimum cosine across elements. That ranking is fused (reciprocal rank) with a BM25 ranking of the elements' words over names, paths and docstrings, so a symbol asked for by name comes first. An element neither ranking can use is left out and named in the answer's `hint`. The rows of one answer come in two groups, first code, then tests (by the same rule as `trace_path`'s `include_tests`), each ordered by its `score`; a keyword that asks for tests (`test`, `tests`, `testing`, `unittest`, `spec`, `specs`) keeps them in one group. The `score` is not comparable between answers: it is the cosine when the vector ranking answers alone, and the fused reciprocal-rank value otherwise. For BM25 text search use `query`; a non-empty `semantic_query` cannot be combined with it in the same request. An empty `semantic_query` array is ignored.
 - **BM25 full-text search** via SQLite FTS5 with `cbm_camel_split` tokenizer (camelCase / snake_case aware)
 - **Structural search** (`search_graph`): regex name patterns, label filters, min/max degree, file scoping
+  Use `min_in_degree` and `max_in_degree` to bound incoming links independently of total degree. For example, `search_graph(label="Function", max_in_degree=0)` includes functions that call other code but have no incoming links. Both counts use `CALLS`, `USAGE`, `CALL_REFERENCE`, `INHERITS` and `IMPLEMENTS`. Bounds are inclusive and apply before pagination. Omit the BM25 `query` parameter when using these filters.
 - **Code search** (`search_code`): graph-augmented grep over indexed files only
 
 ### Documentation connected to code
@@ -556,6 +557,19 @@ irm https://raw.githubusercontent.com/DeusData/codebase-memory-mcp/main/scripts/
 ```
 
 </details>
+
+### Homebrew (macOS and Linux)
+
+The formula lives in this repository, so the tap needs the explicit URL:
+
+```bash
+brew tap deusdata/codebase-memory-mcp https://github.com/DeusData/codebase-memory-mcp
+brew trust deusdata/codebase-memory-mcp   # Homebrew 6 and newer
+brew install codebase-memory-mcp
+codebase-memory-mcp install               # configure your coding agents
+```
+
+There is no separate UI formula: the release archive it installs includes [CBM Lens](#cbm-lens-beta-code-visualization-and-source-navigation). Update with `brew update && brew upgrade codebase-memory-mcp`.
 
 ### AUR (Arch Linux)
 
@@ -1011,7 +1025,7 @@ mode. `index_status` keeps describing the published graph and its freshness.
 | `get_code_snippet` | Read source code for a function by qualified name. |
 | `get_file_outline` | Declaration outline of one repository-relative file in source order, with optional label filter and paging. |
 | `get_architecture` | Codebase overview: languages, packages, routes, hotspots, clusters, ADR. |
-| `search_code` | Grep-like text search within indexed project files. |
+| `search_code` | Grep-like text search within indexed project files. Several words match a line that has all of them in the given order; it is not a semantic search (use `semantic_query` of `search_graph` for that). |
 | `manage_adr` | CRUD for Architecture Decision Records (`outline`, the default, pages the headings with their line ranges; `get` reads, `update` replaces the whole document, `set_sections` rewrites only the named sections and leaves every other byte untouched, `sections` lists headings). Query modes do not wait behind a same-project reindex; writes remain serialized. |
 | `ingest_traces` | Store observed call paths or caller/callee pairs under a run label. Both endpoints must resolve to indexed symbols; unresolved names are reported. |
 
@@ -1120,7 +1134,7 @@ cannot go unnoticed. The notice does not claim the graph is stale. See
 | `CBM_LOG_LEVEL` | role-aware | Set the minimum log level. Thin MCP/CLI/hook frontends default to `warn`; the detached daemon and its supervised index workers default to `info` so lifecycle and liveness records remain available. Accepted values (case-insensitive): `debug`, `info`, `warn`, `error`, `none`; or their numeric equivalents `0` to `4`. A physical worker retains INFO liveness records even under a stricter override because its private log drives the supervisor's no-progress timeout. Frontend messages go to that session's stderr; detached daemon events go to `${CBM_CACHE_DIR}/logs/cbm-daemon.log`. Stdout is reserved for MCP JSON-RPC. |
 | `CBM_WORKERS` | *(detected)* | Override the parallel-indexing worker count returned by `cbm_default_worker_count`. Useful inside containers where `sysconf(_SC_NPROCESSORS_ONLN)` reports host CPUs rather than the cgroup's effective quota. Range 1 to 256; invalid values are ignored with a warning. |
 | `CBM_MEM_BUDGET_MB` | *(detected)* | Override the in-memory graph budget with an explicit cap in MiB, taking precedence over the derived default (`ram_fraction × total_RAM`, adjusted for available memory and daemon worker caps). Useful on bare-metal hosts without a cgroup limit, or to pin a budget *below* the cgroup limit so headroom is left for sibling processes. Must be a positive integer; it is clamped to detected total RAM (logged as `mem.budget.clamped`), and non-numeric or non-positive values are ignored with a warning (`mem.budget.env.invalid`). |
-| `CBM_DUMP_VERIFY_MIN_RATIO` | `0.5` | After indexing, compare persisted SQLite node count to the in-memory dump count. When persisted nodes fall below this fraction of committed nodes (and committed > 50), `index_repository` returns `status:"degraded"` instead of silent `indexed`. Range 0 to 1; set `0` to disable. Invalid values are ignored with a warning. |
+| `CBM_DUMP_VERIFY_MIN_RATIO` | `0.5` | After indexing, compare persisted SQLite node count to the in-memory dump count. When persisted nodes fall below this fraction of committed nodes (and committed > 50), `index_repository` returns `status:"degraded"` instead of silent `indexed`. A smaller difference keeps `indexed` and adds a `warning`. Range 0 to 1; set `0` to disable both. Invalid values are ignored with a warning. |
 
 Environment used by daemon-owned components (such as diagnostics, daemon logging, and process-wide indexing resource limits) is captured from the first daemon-backed session that starts the daemon. Later sessions join that process and cannot replace those values. To change them, close all daemon-backed sessions, update the relevant agent configurations consistently, and restart a session. `CBM_ALLOWED_ROOT` remains session-specific, a conflicting `CBM_CACHE_DIR` is rejected, and a one-shot CLI command is not exempt from the rule above: it connects to the coordination daemon like any other session, starting one if none is running. Its own environment becomes the captured daemon-owned environment only when its invocation is the one that starts the daemon; joining an already-running daemon, it inherits that daemon's already-captured values instead.
 

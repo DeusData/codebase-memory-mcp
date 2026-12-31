@@ -270,6 +270,11 @@ typedef struct {
      * other labels last. Use (name, id) within each tier, even without other
      * filters. Off by default, so existing callers retain plain name order. */
     bool prefer_definitions;
+    /* Zero-initialized callers leave incoming degree unconstrained. When
+     * enabled, each bound is inclusive and -1 means no bound on that side. */
+    bool has_in_degree_filter;
+    int min_in_degree;
+    int max_in_degree;
 } cbm_search_params_t;
 
 typedef struct {

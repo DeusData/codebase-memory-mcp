@@ -283,7 +283,7 @@ int cbm_jsonrpc_parse(const char *line, cbm_jsonrpc_request_t *out) {
     if (v_id) {
         out->has_id = true;
         if (yyjson_is_int(v_id)) {
-            out->id = yyjson_get_int(v_id);
+            out->id = yyjson_get_sint(v_id);
         } else if (yyjson_is_str(v_id)) {
             /* JSON-RPC 2.0 §4 permits string ids (Claude Desktop uses them).
              * Preserve verbatim instead of coercing via strtol (issue #253). */
@@ -527,7 +527,7 @@ bool cbm_mcp_cancel_request_matches(const char *params_json, int64_t active_id,
             matches =
                 yyjson_is_str(request_id) && strcmp(yyjson_get_str(request_id), active_id_str) == 0;
         } else {
-            matches = yyjson_is_int(request_id) && yyjson_get_int(request_id) == active_id;
+            matches = yyjson_is_int(request_id) && yyjson_get_sint(request_id) == active_id;
         }
     }
 
@@ -602,11 +602,16 @@ static const tool_def_t TOOLS[] = {
      "\"namespace\":{\"type\":\"string\",\"description\":\"Resource namespace.\"},"
      "\"relationship\":{\"type\":\"string\"},\"min_degree\":{\"type\":\"integer\"},"
      "\"max_degree\":{\"type\":\"integer\"},\"exclude_entry_points\":{\"type\":\"boolean\"},"
+     "\"min_in_degree\":{\"type\":\"integer\",\"minimum\":0},"
+     "\"max_in_degree\":{\"type\":\"integer\",\"minimum\":0,\"description\":"
+     "\"Incoming links only; 0: nothing links to it.\"},"
      "\"include_connected\":{\"type\":\"boolean\"},\"semantic_query\":{"
      "\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Keywords; [] ignored; "
-     "else omit query. Ranked by meaning and by name and docstring words, fused; names and "
-     "phrases are split into words; a keyword neither can use is left out and named in hint. "
-     "Code first, then tests, unless a keyword asks for tests.\"},"
+     "else omit query. Ranked by meaning, name and docstring words; names and "
+     "phrases are split; an unusable keyword is left out and named in hint. "
+     "Tests last, unless a keyword asks for them. Finds functions, methods and "
+     "types only; for SQL tables, views and dbt models use query or label (Table, View, "
+     "Model).\"},"
      "\"semantic_limit\":{\"type\":\"integer\",\"default\":50,\"minimum\":0,"
      "\"maximum\":500},"
      "\"semantic_offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0,"
@@ -667,9 +672,8 @@ static const tool_def_t TOOLS[] = {
      "jobs and scripts run and deploy; run: what a Service runs (image, Dockerfile, program, "
      "env).\"},"
      "\"include_overrides\":{\"type\":\"boolean\",\"default\":false,"
-     "\"description\":\"List separately, over OVERRIDE edges: outbound, the implementations a call "
-     "may run (possible_callees); inbound, the calls of a method this one overrides or implements "
-     "(possible_callers). Declared CALLS edges remain unchanged.\"},"
+     "\"description\":\"List apart, over OVERRIDE edges: outbound, implementations a call may run "
+     "(possible_callees); inbound, callers of the method this one overrides (possible_callers).\"},"
      "\"parameter_name\":{\"type\":\"string\",\"description\":\"data_flow parameter filter.\"},"
      "\"edge_types\":{\"type\":\"array\",\"items\":{"
      "\"type\":\"string\"}},\"risk_labels\":{\"type\":\"boolean\",\"default\":false,"
@@ -4164,7 +4168,7 @@ static char *enrich_connected_joined(cbm_store_t *store, int64_t node_id,
 
 /* Build an FTS5 MATCH expression from a free-form query string by splitting
  * on whitespace and joining the terms with OR.  Each token is also sanitized:
- * anything that isn't alnum or underscore is dropped, so the caller can't
+ * ASCII that isn't alnum or underscore is dropped, so the caller can't
  * inject FTS5 operators or double-quoted phrases.  Returns the number of
  * tokens emitted (0 if the query contained no usable terms). */
 enum {
@@ -4257,6 +4261,14 @@ static sqlite3_destructor_type mcp_sqlite_transient(void) {
 }
 #define MCP_SQLITE_TRANSIENT (mcp_sqlite_transient())
 
+/* A byte of a search word. Every byte of a non-ASCII character counts (#1401):
+ * FTS5 takes those bytes in a bareword, and its unicode61 tokenizer, the one
+ * nodes_fts is built with, then finds the word boundaries. */
+static bool bm25_is_word_byte(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
+           (unsigned char)c >= 0x80;
+}
+
 static int bm25_build_match(const char *query, char *out, size_t out_size) {
     if (!query || !out || out_size < BM25_MIN_BUF) {
         return 0;
@@ -4265,16 +4277,14 @@ static int bm25_build_match(const char *query, char *out, size_t out_size) {
     int tokens = 0;
     const char *p = query;
     while (*p) {
-        while (*p && !((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
-                       (*p >= '0' && *p <= '9') || *p == '_')) {
+        while (*p && !bm25_is_word_byte(*p)) {
             p++;
         }
         if (!*p) {
             break;
         }
         const char *tok_start = p;
-        while (*p && ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
-                      (*p >= '0' && *p <= '9') || *p == '_')) {
+        while (*p && bm25_is_word_byte(*p)) {
             p++;
         }
         size_t tok_len = (size_t)(p - tok_start);
@@ -5761,6 +5771,18 @@ static char *sg_budget_floor(bool json_format, int total, int offset,
     return json;
 }
 
+static bool sg_has_filters(const cbm_search_params_t *p) {
+    return p->label || p->name_pattern || p->qn_pattern || p->file_pattern || p->relationship ||
+           p->exclude_entry_points || p->min_degree != CBM_NOT_FOUND ||
+           p->max_degree != CBM_NOT_FOUND || p->has_in_degree_filter;
+}
+
+static void sg_set_in_degree(cbm_search_params_t *p, const char *args) {
+    p->min_in_degree = cbm_mcp_get_int_arg(args, "min_in_degree", CBM_NOT_FOUND);
+    p->max_in_degree = cbm_mcp_get_int_arg(args, "max_in_degree", CBM_NOT_FOUND);
+    p->has_in_degree_filter = p->min_in_degree >= 0 || p->max_in_degree >= 0;
+}
+
 static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     /* Inner phase split: every tool leaks the same ~4 MB per request, so the
      * retainer is in what the handlers share -- store resolution or the query
@@ -5900,6 +5922,7 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
         .kind = kind_arg,
         .namespace_name = ns_arg,
     };
+    sg_set_in_degree(&params, args);
     const char *fields[SG_MAX_EXTRA_FIELDS];
     yyjson_doc *fields_owner = NULL;
     bool core_fields_requested = false;
@@ -5956,9 +5979,7 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
 
     /* Semantic-only calls must not prepend an unrelated, unfiltered symbol
      * page. Combined calls retain both independently ranked result sets. */
-    bool has_filters = label || name_pattern || qn_pattern || file_pattern || relationship ||
-                       exclude_entry_points || min_degree != CBM_NOT_FOUND ||
-                       max_degree != CBM_NOT_FOUND;
+    bool has_filters = sg_has_filters(&params);
     bool semantic_only = sq_present && !has_filters;
     cbm_search_output_t out = {0};
     char search_error[CBM_SZ_512] = "";
@@ -6077,6 +6098,30 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
                        : cbm_mcp_text_result(payload ? payload : "out of memory", payload == NULL);
     free(payload);
     return result;
+}
+
+/* Check bounds before the BM25 shortcut or the integer accessors can
+ * silently ignore a malformed filter on a search for unreferenced code. */
+static char *search_graph_checked(cbm_mcp_server_t *srv, const char *args) {
+    yyjson_doc *doc = yyjson_read(args, strlen(args), 0);
+    if (!doc) {
+        return cbm_mcp_text_result("Could not read search_graph arguments", true);
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *lo = yyjson_obj_get(root, "min_in_degree");
+    yyjson_val *hi = yyjson_obj_get(root, "max_in_degree");
+    const char *query = yyjson_get_str(yyjson_obj_get(root, "query"));
+    const char *error = NULL;
+    if ((lo && (!yyjson_is_uint(lo) || yyjson_get_uint(lo) > INT_MAX)) ||
+        (hi && (!yyjson_is_uint(hi) || yyjson_get_uint(hi) > INT_MAX))) {
+        error = "min_in_degree and max_in_degree must be non-negative 32-bit signed integers";
+    } else if (lo && hi && yyjson_get_uint(lo) > yyjson_get_uint(hi)) {
+        error = "min_in_degree must not exceed max_in_degree";
+    } else if ((lo || hi) && query && query[0]) {
+        error = "Omit query to filter by incoming degree.";
+    }
+    yyjson_doc_free(doc);
+    return error ? cbm_mcp_text_result(error, true) : handle_search_graph(srv, args);
 }
 
 /* query_graph response cursors bind one fully materialized result, not merely
@@ -15239,6 +15284,9 @@ static bool build_index_success_response(cbm_mcp_server_t *srv, yyjson_mut_doc *
     int nodes = 0;
     int edges = 0;
     bool degraded = false;
+    /* Every write path records exp_nodes as exactly the rows it publishes, so
+     * any difference is a fault, not only one below the ratio (#1174). */
+    bool mismatch = false;
 
     if (!store) {
         degraded = true;
@@ -15249,7 +15297,7 @@ static bool build_index_success_response(cbm_mcp_server_t *srv, yyjson_mut_doc *
             degraded = true;
             nodes = 0;
             edges = edges >= 0 ? edges : 0;
-        } else if (cbm_dump_verify_is_degraded(exp_nodes, nodes, ratio, min_floor)) {
+        } else if (ratio > 0.0 && exp_nodes >= 0 && nodes != exp_nodes) {
             (void)cbm_store_checkpoint(store);
             int nodes2 = cbm_store_count_nodes(store, project_name);
             int edges2 = cbm_store_count_edges(store, project_name);
@@ -15260,6 +15308,7 @@ static bool build_index_success_response(cbm_mcp_server_t *srv, yyjson_mut_doc *
                 edges = edges2;
             }
             degraded = cbm_dump_verify_is_degraded(exp_nodes, nodes, ratio, min_floor);
+            mismatch = !degraded && nodes != exp_nodes;
         }
     }
 
@@ -15288,6 +15337,18 @@ static bool build_index_success_response(cbm_mcp_server_t *srv, yyjson_mut_doc *
                 "hard-killed sibling process. Re-run index_repository(repo_path=...) to rebuild.");
             cbm_log_warn("dump.verify", "expected_nodes", exp_buf, "persisted_nodes", got_buf);
         }
+    } else if (mismatch) {
+        char exp_buf[MCP_FIELD_SIZE];
+        char got_buf[MCP_FIELD_SIZE];
+        snprintf(exp_buf, sizeof(exp_buf), "%d", exp_nodes);
+        snprintf(got_buf, sizeof(got_buf), "%d", nodes);
+        yyjson_mut_obj_add_str(doc, root, "warning",
+                               "Node count mismatch: the stored graph does not hold the "
+                               "expected_nodes this run wrote, so symbols may be missing or stale. "
+                               "Run index_repository again. If this warning stays, tell the user; "
+                               "do not delete the project without asking, its ADR would go too.");
+        cbm_log_warn("dump.verify", "reason", "count_mismatch", "expected_nodes", exp_buf,
+                     "persisted_nodes", got_buf);
     }
 
     bool adr_exists = project_has_adr(store, project_name, repo_path);
@@ -18795,6 +18856,7 @@ typedef struct {
     uint64_t elapsed_ms;
     bool include_phase_timings;
     bool hint_path_filter; /* a search with a '/' file_pattern returned no matches */
+    bool hint_phrase;      /* a literal search for several words returned no matches */
 } search_metrics_t;
 
 #ifdef CBM_ENABLE_TEST_SEAMS
@@ -18894,6 +18956,11 @@ static int search_result_cmp(const void *a, const void *b) {
     "src/**/*.c), and {a,b} alternatives are not part of its glob; to scope by folder "  \
     "or alternatives use path_filter (regex on the repo-relative path, e.g. ^src/cli/ "  \
     "or \\.(c|h)$)"
+
+#define SEARCH_CODE_PHRASE_HINT                                                        \
+    "no results; every word of the pattern must be on one line, spelled as given and " \
+    "in this order; try fewer words, or search by meaning with search_graph "          \
+    "semantic_query (needs a moderate or full index)"
 
 /* A file_pattern containing '/' is matched against the whole repo-relative path, like
  * search_graph's file_pattern: '*' and '**' match any run of characters including '/', a
@@ -19555,6 +19622,8 @@ static char *assemble_search_output_toon(search_result_t *sr, int sr_count, grep
     }
     if (metrics->hint_path_filter) {
         cbm_tree_scalar_str(&sb, "hint", SEARCH_CODE_PATH_HINT);
+    } else if (metrics->hint_phrase) {
+        cbm_tree_scalar_str(&sb, "hint", SEARCH_CODE_PHRASE_HINT);
     }
     if (metrics->elapsed_ms >= SEARCH_SLOW_MS) {
         cbm_tree_scalar_str(&sb, "warning_slow",
@@ -19797,6 +19866,8 @@ static char *assemble_search_output(
     }
     if (metrics->hint_path_filter) {
         yyjson_mut_obj_add_str(doc, root_obj, "hint", SEARCH_CODE_PATH_HINT);
+    } else if (metrics->hint_phrase) {
+        yyjson_mut_obj_add_str(doc, root_obj, "hint", SEARCH_CODE_PHRASE_HINT);
     }
 
     char *json = yy_doc_to_str(doc);
@@ -21762,8 +21833,21 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
         return _res;
     }
 
-    bool root_ok = validate_search_root(root_path);
-    if (!root_ok || (file_pattern && !validate_search_path_arg(file_pattern))) {
+    const char *path_error = NULL;
+    if (!validate_search_root(root_path)) {
+        path_error = "project root_path contains characters search_code cannot pass to the scan "
+                     "command";
+    } else if (file_pattern && !validate_search_path_arg(file_pattern)) {
+        path_error = "path or file_pattern contains invalid characters; file_pattern is a glob "
+                     "(*, ?, **), so use path_filter for a regex on the repo-relative path";
+    } else if (!cbm_is_dir(root_path)) {
+        /* issue #679: the scoped scan skips indexed files that no longer exist,
+         * so a deleted or moved root would scan nothing and still answer "no
+         * matches". */
+        path_error = "project root_path is not an accessible directory, so nothing was searched; "
+                     "restore it, or index the repository at its current location";
+    }
+    if (path_error) {
         if (has_path_filter) {
             cbm_regfree(&path_regex);
         }
@@ -21771,12 +21855,7 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
         free(pattern);
         free(project);
         free(file_pattern);
-        return cbm_mcp_text_result(
-            root_ok ? "path or file_pattern contains invalid characters; file_pattern is a glob "
-                      "(*, ?, **), so use path_filter for a regex on the repo-relative path"
-                    : "project root_path contains characters search_code cannot pass to the scan "
-                      "command",
-            true);
+        return cbm_mcp_text_result(path_error, true);
     }
 
     /* issue #283: when regex=true, a syntactically invalid pattern (e.g. an
@@ -21818,7 +21897,11 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
     /* If pattern contains whitespace and is not already a regex, convert to a
      * regex that matches all words in order: "foo bar baz" → "foo.*bar.*baz".
      * This avoids requiring the exact phrase as a contiguous substring. */
+    bool is_phrase = false; /* at least two words */
     if (!use_regex && strpbrk(pattern, " \t")) {
+        const char *first_word = pattern + strspn(pattern, " \t");
+        const char *gap = strpbrk(first_word, " \t");
+        is_phrase = gap && gap[strspn(gap, " \t")] != '\0';
         size_t plen = strlen(pattern);
         /* Worst case: every char is a space → ".*" between each char */
         char *regex_pat = malloc(plen * 3 + 1);
@@ -22151,6 +22234,7 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
     }
     bool warn_literal_pipe = pat_has_pipe && !use_regex;
     metrics.hint_path_filter = file_pattern && strpbrk(file_pattern, "/{") && gm_count == 0;
+    metrics.hint_phrase = is_phrase && gm_count == 0;
     /* Every render below re-checks each result's file against the root; one
      * containment for the request keeps that to one resolution per file. */
     root_containment_t request_containment;
@@ -25857,7 +25941,7 @@ static char *dispatch_tool(cbm_mcp_server_t *srv, const char *tool_name, const c
         return handle_compare_graphs(srv, args_json);
     }
     if (strcmp(tool_name, "search_graph") == 0) {
-        return handle_search_graph(srv, args_json);
+        return search_graph_checked(srv, args_json);
     }
     if (strcmp(tool_name, "query_graph") == 0) {
         return handle_query_graph(srv, args_json);
