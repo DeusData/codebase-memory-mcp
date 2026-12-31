@@ -4548,6 +4548,12 @@ static void cs_register_type_fields(CBMArena *arena, CBMTypeRegistry *reg, const
         if (d->namespace_name && d->namespace_name[0]) {
             cs_namespace_push(&parser_ctx, d->namespace_name);
         }
+        int using_count = 0;
+        char **usings = d->usings ? cbm_str_split(arena, d->usings, '|', &using_count) : NULL;
+        for (int u = 0; usings && u < using_count; u++) {
+            cs_lsp_add_using(&parser_ctx, CBM_CS_USING_NAMESPACE, "",
+                             cs_normalize_name(arena, usings[u]), false);
+        }
         int kept = 0;
         for (int j = 0; j < raw_count; j++) {
             const char *entry = entries[j];

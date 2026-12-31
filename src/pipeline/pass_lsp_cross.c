@@ -2702,6 +2702,11 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
         cbm_ht_free(rust_paths);
         /* The file's fields onto their owner types, as the engine row says. */
         pxc_fold_fields(arena, fr, defs, file_start, idx, files[fi].language, &bs, def_modules[fi]);
+        for (int k = file_start; cs_usings && k < idx; k++) {
+            if (defs[k].field_defs) { /* its field types are read in the same scope */
+                defs[k].usings = cs_usings;
+            }
+        }
         cbm_py_base_index_free(py_ix.ix);
         if (files[fi].language == CBM_LANG_PYTHON) {
             /* Package namespace records (re-exports), reserved in the bound

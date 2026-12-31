@@ -44540,6 +44540,48 @@ TEST(pipeline_csharp_member_goes_before_a_type_of_its_name) {
     PASS();
 }
 
+static const char *const cs_usings_files[] = {"Alpha.cs", "Shown.cs", "Use.cs", "Zeta.cs"};
+static const char *const cs_usings_contents[] = {
+    ("namespace N.Alpha;\n"
+     "\n"
+     "public class Tool\n"
+     "{\n"
+     "    public void Go() { }\n"
+     "}\n"),
+    ("using N.Zeta;\n"
+     "\n"
+     "namespace N.Mid;\n"
+     "\n"
+     "public class Shown\n"
+     "{\n"
+     "    public Tool Prop { get; set; }\n"
+     "}\n"),
+    ("using N.Alpha;\n"
+     "using N.Mid;\n"
+     "\n"
+     "namespace N.U;\n"
+     "\n"
+     "public class Use\n"
+     "{\n"
+     "    public void Through(Shown s) { s.Prop.Go(); }\n"
+     "}\n"),
+    ("namespace N.Zeta;\n"
+     "\n"
+     "public class Tool\n"
+     "{\n"
+     "    public void Go() { }\n"
+     "}\n")};
+static const cs_wanted_call_t cs_usings_calls[] = {{"Use.Use.Through", "Zeta.Tool.Go", true},
+                                                   {"Use.Use.Through", "Alpha.Tool.Go", false}};
+
+/* Two classes Tool: the using of the file that declares the member says which
+ * one it is, not the file that uses it, and not the first by path. */
+TEST(pipeline_csharp_member_type_is_read_with_its_files_usings) {
+    ASSERT_TRUE(cs_calls_on_routes(cs_usings_files, cs_usings_contents, 4, cs_usings_calls,
+                                   (int)(sizeof(cs_usings_calls) / sizeof(cs_usings_calls[0]))));
+    PASS();
+}
+
 /* C# local functions do not have graph nodes yet. Their calls must stay
  * attributed to the enclosing method, whose definition span contains the call
  * site, instead of falling back to the file node (#2964). */
@@ -61913,6 +61955,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_calls_through_generic_base_bind);
     RUN_TEST(pipeline_csharp_calls_inside_nested_type_issue2876);
     RUN_TEST(pipeline_csharp_member_of_cross_file_base_issue2876);
+    RUN_TEST(pipeline_csharp_member_type_is_read_with_its_files_usings);
     RUN_TEST(pipeline_csharp_member_goes_before_a_type_of_its_name);
     RUN_TEST(pipeline_csharp_call_reaches_every_part_of_a_base);
     RUN_TEST(pipeline_csharp_method_torn_off_its_class_goes_before_a_base);
