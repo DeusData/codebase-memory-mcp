@@ -22,6 +22,7 @@
 #include "pipeline/artifact.h"
 #include "pipeline/site_bind.h"
 #include "store/store.h"
+#include "store/coverage_detail.h"
 #include "semantic/semantic.h"
 #include "git/git_context.h"
 #include "foundation/dump_verify.h"
@@ -1400,6 +1401,66 @@ static int pipeline_unresolved_review_case(int padding, bool spill) {
     PASS();
 }
 
+/* A producer row as readers see it (store/coverage_detail.h). */
+static yyjson_doc *unresolved_row_documented(const char *stored, size_t *documented_len) {
+    char *text = cbm_unresolved_detail_text(stored, CBM_MEM_CLASS_OTHER, documented_len);
+    yyjson_doc *doc = text ? yyjson_read(text, strlen(text), 0) : NULL;
+    cbm_free(CBM_MEM_CLASS_OTHER, text);
+    return doc;
+}
+
+/* The producer writes the compact form; readers get the documented text: the
+ * carrier's caller and line, the evidence candidate, the default reason. */
+TEST(pipeline_unresolved_capture_documents_each_site) {
+    char tmp[256] = "/tmp/cbm_unresolved_doc_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char db[512];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    CBMResolvedCall sites[] = {
+        {.kind = CBM_RESOLVED_INVOCATION,
+         .caller_qn = "cap.mod",
+         .callee_qn = "lib.describe",
+         .strategy = "lsp_unresolved",
+         .reason = "func_not_in_registry",
+         .site_start_byte = 0,
+         .site_end_byte = 10},
+        {.kind = CBM_RESOLVED_INVOCATION,
+         .caller_qn = "cap.outer",
+         .callee_qn = "x.send",
+         .strategy = "lsp_unresolved",
+         .site_start_byte = 20,
+         .site_end_byte = 30},
+    };
+    CBMCall calls[] = {{.callee_name = "send",
+                        .site_start_byte = 20,
+                        .site_end_byte = 30,
+                        .enclosing_func_qn = "cap.Inner.run",
+                        .start_line = 7}};
+    CBMCallEvidence evidence[] = {{.candidate_qn = "cap.Port.send"}};
+    CBMFileResult result = {.resolved_calls = {.items = sites, .count = 2},
+                            .calls = {.items = calls, .count = 1}};
+    cbm_pipeline_record_unresolved_calls(p, "doc.ts", &result, evidence);
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    bool complete = false;
+    cbm_pipeline_get_unresolved_calls(p, &rows, &count, &complete);
+    ASSERT_TRUE(complete);
+    ASSERT_EQ(count, 1);
+    char *text = cbm_unresolved_detail_text(rows[0].detail, CBM_MEM_CLASS_OTHER, NULL);
+    ASSERT_NOT_NULL(text);
+    ASSERT_STR_EQ(text, "[{\"caller\":\"cap.mod\",\"leaf\":\"describe\",\"start_byte\":0,"
+                        "\"end_byte\":10,\"source_origin\":0,\"reason\":\"func_not_in_registry\"},"
+                        "{\"caller\":\"cap.Inner.run\",\"leaf\":\"send\",\"start_byte\":20,"
+                        "\"end_byte\":30,\"source_origin\":0,\"reason\":\"unresolved\","
+                        "\"line\":7,\"candidate\":\"cap.Port.send\"}]");
+    cbm_free(CBM_MEM_CLASS_OTHER, text);
+    cbm_pipeline_free(p);
+    rm_rf(tmp);
+    PASS();
+}
+
 /* A noisy semantic resolver must retain an explicit bounded-coverage marker,
  * including when a single reason would exceed the entire detail budget. */
 TEST(pipeline_unresolved_capture_bounds_count_and_json_bytes) {
@@ -1427,9 +1488,12 @@ TEST(pipeline_unresolved_capture_bounds_count_and_json_bytes) {
     cbm_pipeline_get_unresolved_calls(p, &rows, &count, &complete);
     ASSERT_TRUE(complete);
     ASSERT_EQ(count, 1);
+    /* Both bounds: the stored row, and the text readers are shown. */
     ASSERT_TRUE(strlen(rows[0].detail) <= 128 * 1024);
-    yyjson_doc *doc = yyjson_read(rows[0].detail, strlen(rows[0].detail), 0);
+    size_t documented_len = 0;
+    yyjson_doc *doc = unresolved_row_documented(rows[0].detail, &documented_len);
     ASSERT_NOT_NULL(doc);
+    ASSERT_TRUE(documented_len <= 128 * 1024);
     yyjson_val *array = yyjson_doc_get_root(doc);
     ASSERT_TRUE(yyjson_arr_size(array) <= 1001);
     ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(yyjson_arr_get_last(array), "truncated")));
@@ -1446,8 +1510,9 @@ TEST(pipeline_unresolved_capture_bounds_count_and_json_bytes) {
     ASSERT_TRUE(complete);
     ASSERT_EQ(count, 2);
     ASSERT_TRUE(strlen(rows[1].detail) <= 128 * 1024);
-    doc = yyjson_read(rows[1].detail, strlen(rows[1].detail), 0);
+    doc = unresolved_row_documented(rows[1].detail, &documented_len);
     ASSERT_NOT_NULL(doc);
+    ASSERT_TRUE(documented_len <= 128 * 1024);
     array = yyjson_doc_get_root(doc);
     ASSERT_EQ(yyjson_arr_size(array), 1);
     ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(yyjson_arr_get_last(array), "truncated")));
@@ -1456,6 +1521,295 @@ TEST(pipeline_unresolved_capture_bounds_count_and_json_bytes) {
     free(sites);
     cbm_pipeline_free(p);
     rm_rf(tmp);
+    PASS();
+}
+
+/* A row past its limit still names the candidate of a site it drops (here the
+ * last of 1001), and says its lists are complete; the documented text shows
+ * only the listed sites and the marker. */
+TEST(pipeline_unresolved_capture_names_dropped_candidates) {
+    enum { SITES = 1001 };
+    char tmp[256] = "/tmp/cbm_unresolved_all_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char db[512];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    CBMResolvedCall *sites = calloc(SITES, sizeof(*sites));
+    CBMCall *calls = calloc(SITES, sizeof(*calls));
+    CBMCallEvidence *evidence = calloc(SITES, sizeof(*evidence));
+    ASSERT_TRUE(sites && calls && evidence);
+    for (int i = 0; i < SITES; i++) {
+        sites[i] = (CBMResolvedCall){.kind = CBM_RESOLVED_INVOCATION,
+                                     .caller_qn = "cap.spec",
+                                     .callee_qn = i == SITES - 1 ? "far" : "it",
+                                     .strategy = "lsp_unresolved",
+                                     .site_start_byte = (uint32_t)i * 4,
+                                     .site_end_byte = (uint32_t)i * 4 + 2};
+        calls[i] = (CBMCall){.callee_name = sites[i].callee_qn,
+                             .site_start_byte = sites[i].site_start_byte,
+                             .site_end_byte = sites[i].site_end_byte,
+                             .enclosing_func_qn = "cap.spec",
+                             .start_line = i + 1};
+    }
+    evidence[SITES - 1].candidate_qn = "cap.lib.far";
+    CBMFileResult result = {.resolved_calls = {.items = sites, .count = SITES},
+                            .calls = {.items = calls, .count = SITES}};
+    cbm_pipeline_record_unresolved_calls(p, "a.spec.ts", &result, evidence);
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    bool complete = false;
+    cbm_pipeline_get_unresolved_calls(p, &rows, &count, &complete);
+    ASSERT_TRUE(complete);
+    ASSERT_EQ(count, 1);
+    ASSERT_NOT_NULL(strstr(rows[0].detail, "\"all\":1"));
+    ASSERT_NOT_NULL(strstr(rows[0].detail, "\"cap.lib.far\""));
+    ASSERT_NOT_NULL(strstr(rows[0].detail, "\"far\""));
+    ASSERT_TRUE(strlen(rows[0].detail) <= 128 * 1024);
+    char *text = cbm_unresolved_detail_text(rows[0].detail, CBM_MEM_CLASS_OTHER, NULL);
+    ASSERT_NOT_NULL(text);
+    ASSERT_NULL(strstr(text, "cap.lib.far"));
+    ASSERT_NOT_NULL(strstr(text, "{\"truncated\":true}"));
+    cbm_free(CBM_MEM_CLASS_OTHER, text);
+    free(sites);
+    free(calls);
+    free(evidence);
+    cbm_pipeline_free(p);
+    rm_rf(tmp);
+    PASS();
+}
+
+/* The names a row's header adds for the sites it drops have their own budget,
+ * the row's 128 KiB again. The file: 1,000 sites of one short leaf (more than a
+ * row lists), then `dropped` sites each with its own leaf (13 characters) and
+ * candidate (109 characters), 16 + 112 bytes of header names each, so 1,024 of
+ * them fill the budget exactly. Returns the file's stored row (free()) or NULL. */
+enum {
+    CAPPED_SHORT_SITES = 1000,
+    CAPPED_BUDGET_SITES = 1024,
+    CAPPED_LEAF_SIZE = 16,
+    CAPPED_CANDIDATE_SIZE = 120
+};
+
+static char *unresolved_capped_row(int dropped) {
+    int total = CAPPED_SHORT_SITES + dropped;
+    char tmp[256] = "/tmp/cbm_unresolved_cap_XXXXXX";
+    if (!cbm_mkdtemp(tmp)) {
+        return NULL;
+    }
+    char db[512];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    CBMResolvedCall *sites = calloc((size_t)total, sizeof(*sites));
+    CBMCall *calls = calloc((size_t)total, sizeof(*calls));
+    CBMCallEvidence *evidence = calloc((size_t)total, sizeof(*evidence));
+    char *leaves = calloc((size_t)total, CAPPED_LEAF_SIZE);
+    char *candidates = calloc((size_t)total, CAPPED_CANDIDATE_SIZE);
+    char *row = NULL;
+    if (p && sites && calls && evidence && leaves && candidates) {
+        for (int i = 0; i < total; i++) {
+            bool own = i >= CAPPED_SHORT_SITES;
+            char *leaf = leaves + (size_t)i * CAPPED_LEAF_SIZE;
+            char *candidate = candidates + (size_t)i * CAPPED_CANDIDATE_SIZE;
+            if (own) {
+                snprintf(leaf, CAPPED_LEAF_SIZE, "d%012d", i);
+                snprintf(candidate, CAPPED_CANDIDATE_SIZE, "cap.lib.m%0100d", i);
+                evidence[i].candidate_qn = candidate;
+            }
+            sites[i] = (CBMResolvedCall){.kind = CBM_RESOLVED_INVOCATION,
+                                         .caller_qn = "cap.spec",
+                                         .callee_qn = own ? leaf : "it",
+                                         .strategy = "lsp_unresolved",
+                                         .site_start_byte = (uint32_t)i * 4,
+                                         .site_end_byte = (uint32_t)i * 4 + 2};
+            calls[i] = (CBMCall){.callee_name = sites[i].callee_qn,
+                                 .site_start_byte = sites[i].site_start_byte,
+                                 .site_end_byte = sites[i].site_end_byte,
+                                 .enclosing_func_qn = "cap.spec",
+                                 .start_line = i + 1};
+        }
+        CBMFileResult result = {.resolved_calls = {.items = sites, .count = total},
+                                .calls = {.items = calls, .count = total}};
+        cbm_pipeline_record_unresolved_calls(p, "a.spec.ts", &result, evidence);
+        cbm_coverage_row_t *rows = NULL;
+        int count = 0;
+        bool complete = false;
+        cbm_pipeline_get_unresolved_calls(p, &rows, &count, &complete);
+        if (complete && count == 1 && rows[0].detail) {
+            row = strdup(rows[0].detail);
+        }
+    }
+    free(sites);
+    free(calls);
+    free(evidence);
+    free(leaves);
+    free(candidates);
+    if (p) {
+        cbm_pipeline_free(p);
+    }
+    rm_rf(tmp);
+    return row;
+}
+
+/* 1 when the candidate side table lets the row's file call `qn`, 0 when not,
+ * -1 on a store error. */
+static int unresolved_row_may_call(const char *detail, const char *qn) {
+    cbm_store_t *s = cbm_store_open_memory();
+    const char *project = "capped-rows";
+    bool found = false;
+    int answer = -1;
+    if (s && cbm_store_upsert_project(s, project, "/tmp/capped-rows") == CBM_STORE_OK &&
+        cbm_store_upsert_file_hash(s, project, "a.spec.ts", "h1", 0, 0) == CBM_STORE_OK) {
+        cbm_coverage_row_t row = {
+            .rel_path = "a.spec.ts", .kind = "unresolved_calls", .detail = detail};
+        if (cbm_store_coverage_replace(s, project, &row, 1) == CBM_STORE_OK &&
+            cbm_store_coverage_has_unresolved_candidate(s, project, qn, &found) == CBM_STORE_OK) {
+            answer = found ? 1 : 0;
+        }
+    }
+    if (s) {
+        cbm_store_close(s);
+    }
+    return answer;
+}
+
+/* Within the budget the header names every dropped site's leaf and candidate
+ * and says so ("all"); one site past it, the row is the one an older build
+ * wrote: the listed sites and the marker, none of the dropped names, and the
+ * file may call any function (the empty "may be any" candidate). */
+TEST(pipeline_unresolved_capture_caps_dropped_names) {
+    char last[128];
+    snprintf(last, sizeof(last), "\"cap.lib.m%0100d\"",
+             CAPPED_SHORT_SITES + CAPPED_BUDGET_SITES - 1);
+    char *fits = unresolved_capped_row(CAPPED_BUDGET_SITES);
+    ASSERT_NOT_NULL(fits);
+    ASSERT_NOT_NULL(strstr(fits, "\"all\":1"));
+    ASSERT_NOT_NULL(strstr(fits, last));
+    ASSERT_EQ(unresolved_row_may_call(fits, "cap.unrelated.fn"), 0);
+    char *over = unresolved_capped_row(CAPPED_BUDGET_SITES + 1);
+    ASSERT_NOT_NULL(over);
+    ASSERT_NULL(strstr(over, "\"all\":1"));
+    ASSERT_NULL(strstr(over, "cap.lib.m"));
+    ASSERT_NOT_NULL(strstr(over, "{\"truncated\":true}"));
+    ASSERT_TRUE(strlen(over) <= 128 * 1024);
+    ASSERT_EQ(unresolved_row_may_call(over, "cap.unrelated.fn"), 1);
+    free(fits);
+    free(over);
+    PASS();
+}
+
+/* A row over the site limit: every site has the callee `listed`, but the last
+ * one, which the row drops, has `dropped`. All callers are `caller`. */
+static char *unresolved_dropped_row(const char *caller, const char *dropped) {
+    enum { DROPPED_SITES = 1001 };
+    char tmp[256] = "/tmp/cbm_unresolved_drop_XXXXXX";
+    if (!cbm_mkdtemp(tmp)) {
+        return NULL;
+    }
+    char db[512];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    CBMResolvedCall *sites = calloc(DROPPED_SITES, sizeof(*sites));
+    char *row = NULL;
+    if (p && sites) {
+        for (int i = 0; i < DROPPED_SITES; i++) {
+            sites[i] = (CBMResolvedCall){.kind = CBM_RESOLVED_INVOCATION,
+                                         .caller_qn = i < 2 ? caller : "c",
+                                         .callee_qn = i + 1 < DROPPED_SITES ? "listed" : dropped,
+                                         .strategy = "lsp_unresolved",
+                                         .reason = "r",
+                                         .site_start_byte = (uint32_t)i * 4,
+                                         .site_end_byte = (uint32_t)i * 4 + 2};
+        }
+        CBMFileResult result = {.resolved_calls = {.items = sites, .count = DROPPED_SITES}};
+        cbm_pipeline_record_unresolved_calls(p, "a.spec.ts", &result, NULL);
+        cbm_coverage_row_t *rows = NULL;
+        int count = 0;
+        bool complete = false;
+        cbm_pipeline_get_unresolved_calls(p, &rows, &count, &complete);
+        if (complete && count == 1 && rows[0].detail) {
+            row = strdup(rows[0].detail);
+        }
+    }
+    free(sites);
+    if (p) {
+        cbm_pipeline_free(p);
+    }
+    rm_rf(tmp);
+    return row;
+}
+
+/* A dropped site the header cannot name (not UTF-8, or no name at all) leaves
+ * the listed sites' text as it is and keeps "may be any" for its file. */
+TEST(pipeline_unresolved_capture_dropped_site_without_a_usable_name) {
+    static const struct {
+        const char *dropped;
+        bool named;
+    } cases[] = {{"save", true}, {"caf\xe9", false}, {"", false}};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char *row = unresolved_dropped_row("m.caf\xc3\xa9", cases[i].dropped);
+        ASSERT_NOT_NULL(row);
+        ASSERT_EQ(strstr(row, "\"all\":1") != NULL, cases[i].named);
+        ASSERT_NULL(strstr(row, "\"u\":1"));
+        ASSERT_NOT_NULL(strstr(row, "m.caf\xc3\xa9"));
+        ASSERT_EQ(unresolved_row_may_call(row, "cap.unrelated.fn"), cases[i].named ? 0 : 1);
+        free(row);
+    }
+    PASS();
+}
+
+/* Slots looked at while one file's sites are joined to its calls. All sites
+ * share the span [start, end) and each has a callee of its own. */
+static uint64_t unresolved_carrier_probes_for(int sites_count, uint32_t start, uint32_t end) {
+    enum { PROBE_NAME = 24 };
+    char tmp[256] = "/tmp/cbm_unresolved_probe_XXXXXX";
+    if (!cbm_mkdtemp(tmp)) {
+        return UINT64_MAX;
+    }
+    char db[512];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    CBMResolvedCall *sites = calloc((size_t)sites_count, sizeof(*sites));
+    char *names = calloc((size_t)sites_count, PROBE_NAME);
+    uint64_t probes = UINT64_MAX;
+    if (p && sites && names) {
+        for (int i = 0; i < sites_count; i++) {
+            char *name = names + (size_t)i * PROBE_NAME;
+            snprintf(name, PROBE_NAME, "callee_%d", i);
+            sites[i] = (CBMResolvedCall){.kind = CBM_RESOLVED_INVOCATION,
+                                         .caller_qn = "m.f",
+                                         .callee_qn = name,
+                                         .strategy = "lsp_unresolved",
+                                         .site_start_byte = start,
+                                         .site_end_byte = end};
+        }
+        CBMFileResult result = {.resolved_calls = {.items = sites, .count = sites_count}};
+        uint64_t before = cbm_pipeline_test_unresolved_carrier_probes();
+        cbm_pipeline_record_unresolved_calls(p, "a.cpp", &result, NULL);
+        probes = cbm_pipeline_test_unresolved_carrier_probes() - before;
+    }
+    free(sites);
+    free(names);
+    if (p) {
+        cbm_pipeline_free(p);
+    }
+    rm_rf(tmp);
+    return probes;
+}
+
+/* Sites without a span (C and C++) and sites that share one (a macro
+ * expansion) are joined in linear work. */
+TEST(pipeline_unresolved_capture_joins_equal_spans_in_linear_work) {
+    static const uint32_t ends[] = {0, 9};
+    for (size_t i = 0; i < sizeof(ends) / sizeof(ends[0]); i++) {
+        uint64_t small = unresolved_carrier_probes_for(2000, 0, ends[i]);
+        uint64_t large = unresolved_carrier_probes_for(4000, 0, ends[i]);
+        printf("  span end %u: %llu -> %llu slots\n", (unsigned)ends[i], (unsigned long long)small,
+               (unsigned long long)large);
+        ASSERT_TRUE(large != UINT64_MAX);
+        ASSERT_TRUE(large <= small * 3);
+        ASSERT_TRUE(large <= (uint64_t)4000 * 16);
+    }
     PASS();
 }
 
@@ -37173,10 +37527,10 @@ static int python_typed_field_scope_case(bool external) {
             if (defs[i].qualified_name &&
                 strcmp(defs[i].qualified_name, "proj.models.Holder") == 0) {
                 holders++;
-                field_ok = external
-                               ? !defs[i].field_defs
-                               : defs[i].field_defs &&
-                                     strcmp(defs[i].field_defs, "field:proj.models.TestCase") == 0;
+                /* "field:" declares the field with no type. */
+                field_ok = defs[i].field_defs &&
+                           strcmp(defs[i].field_defs,
+                                  external ? "field:" : "field:proj.models.TestCase") == 0;
             }
         }
         ok = candidate && holders == 1 && field_ok;
@@ -61288,7 +61642,8 @@ TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound_parallel) {
 
 /* Both routes resolve a Python file's CALLS with the reach of the
  * sequential route's import map. `from pkg import router` names an object
- * pkg/__init__.py makes (`router = ConnectionRouter()`, django.db's router);
+ * pkg/__init__.py makes, like django.db's router (`lazy(ConnectionRouter)`, as the
+ * cross-LSP knows the type of a plain `router = ConnectionRouter()`);
  * the import resolver names the package pkg, so `router.allow_migrate()`
  * finds pkg.utils.ConnectionRouter.allow_migrate under it (import_map_suffix)
  * and not other.ops.Operation.allow_migrate. The parallel route (52 filler
@@ -61309,7 +61664,8 @@ static int py_reach_route_target(bool parallel, const char *caller, const char *
         "pkg/__init__.py",   "pkg/utils.py",   "pkg/sub/__init__.py", "pkg/sub/thing.py",
         "other/__init__.py", "other/ops.py",   "other/thing.py",      "user.py"};
     const char *contents[PY_FILES + PY_FILLERS] = {
-        "from pkg.utils import ConnectionRouter\n\nrouter = ConnectionRouter()\n",
+        "from lib import lazy\nfrom pkg.utils import ConnectionRouter\n\n"
+        "router = lazy(ConnectionRouter)\n",
         "class ConnectionRouter:\n    def allow_migrate(self, db):\n        return True\n",
         "",
         "def run():\n    return 1\n",
@@ -61502,6 +61858,63 @@ static const char *const PY_GROUP_FILES[] = {"pkg/__init__.py", "pkg/canvas.py",
 static const char *const PY_GROUP_CONTENTS[] = {
     PY_GROUP_INIT, PY_GROUP_CANVAS,
     "from pkg import group\n\n\ndef go():\n    return group(1, 2)\n"};
+
+/* `Author.objects.get()`: the class is the project's, but its manager is not (a
+ * Django model). The two classes that have a `get` are neither, so the call has
+ * no target here. A class's own method is still reached. */
+static int py_foreign_class_case(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_pyforeign_XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "shop/__init__.py", "");
+    write_temp_file(tmp, "shop/models.py",
+                    "from django.db import models\n\n\nclass Author(models.Model):\n    pass\n\n\n"
+                    "class Order:\n    @classmethod\n    def create(cls):\n        return 1\n");
+    write_temp_file(tmp, "jobs/__init__.py", "");
+    write_temp_file(tmp, "jobs/queue.py",
+                    "class Queue:\n    def get(self):\n        return 2\n\n\n"
+                    "class Bin:\n    def create(self):\n        return 3\n");
+    write_temp_file(tmp, "tools/__init__.py", "");
+    write_temp_file(tmp, "tools/cache.py", "class Cache:\n    def get(self):\n        return 4\n");
+    write_temp_file(tmp, "shop/views.py",
+                    "from shop.models import Author, Order\n\n\n"
+                    "def guess():\n    return Author.objects.get()\n\n\n"
+                    "def own():\n    return Order.create()\n");
+    py_write_padding(tmp, "foreignpad", parallel);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/foreign.db", tmp);
+    py_workers_pin_t pin = py_pin_workers(parallel);
+    cbm_pipeline_t *p = pin.rc == 0 ? cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL) : NULL;
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    int unpin_rc = py_unpin_workers(parallel, &pin);
+    cbm_store_t *st = run_rc == 0 ? cbm_store_open_path(db_path) : NULL;
+    int guessed = -1;
+    int own = -1;
+    if (st) {
+        const char *project = cbm_pipeline_project_name(p);
+        guessed =
+            py_calls_between(st, project, ".shop.views.guess", ".jobs.queue.Queue.get", NULL) +
+            py_calls_between(st, project, ".shop.views.guess", ".tools.cache.Cache.get", NULL);
+        own = py_calls_between(st, project, ".shop.views.own", ".shop.models.Order.create", NULL);
+        cbm_store_close(st);
+    }
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(pin.rc, 0);
+    ASSERT_EQ(unpin_rc, 0);
+    ASSERT_EQ(run_rc, 0);
+    ASSERT_EQ(guessed, 0);
+    ASSERT_EQ(own, 1);
+    PASS();
+}
+
+TEST(pipeline_python_foreign_class_call_has_no_guess) {
+    return py_foreign_class_case(false);
+}
+
+TEST(pipeline_python_foreign_class_call_has_no_guess_parallel) {
+    return py_foreign_class_case(true);
+}
 
 TEST(pipeline_python_bare_call_skips_method_guess) {
     char seq[256];
@@ -62194,6 +62607,8 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_python_module_callers_sequential);
     RUN_TEST(pipeline_python_module_callers_parallel);
     RUN_TEST(pipeline_python_calls_import_reach_on_both_routes);
+    RUN_TEST(pipeline_python_foreign_class_call_has_no_guess);
+    RUN_TEST(pipeline_python_foreign_class_call_has_no_guess_parallel);
     RUN_TEST(pipeline_python_bare_call_skips_method_guess);
     RUN_TEST(pipeline_python_class_body_call_keeps_sibling_method);
     RUN_TEST(pipeline_python_import_rebinding_same_on_both_routes);
@@ -62292,7 +62707,12 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_export_error_snapshot_on_artifact_failure);
     RUN_TEST(pipeline_records_unresolved_injected_call_sites);
     RUN_TEST(pipeline_unresolved_review_sequential);
+    RUN_TEST(pipeline_unresolved_capture_documents_each_site);
     RUN_TEST(pipeline_unresolved_capture_bounds_count_and_json_bytes);
+    RUN_TEST(pipeline_unresolved_capture_names_dropped_candidates);
+    RUN_TEST(pipeline_unresolved_capture_caps_dropped_names);
+    RUN_TEST(pipeline_unresolved_capture_dropped_site_without_a_usable_name);
+    RUN_TEST(pipeline_unresolved_capture_joins_equal_spans_in_linear_work);
     RUN_TEST(pipeline_unresolved_review_parallel);
     RUN_TEST(pipeline_ts_imported_class_static_call_sequential);
     RUN_TEST(pipeline_ts_imported_class_static_call_parallel);

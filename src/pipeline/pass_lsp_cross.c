@@ -35,6 +35,7 @@
 #include "lsp/ruby_lsp.h"
 #include "lsp/rust_lsp.h"
 #include "lsp/rust_cargo.h"
+#include "lsp/lsp_work.h"
 #include "doclink.h"            /* CBM_DOCLINK_TS_SCOPE_TAG */
 #include "pipeline/doc_links.h" /* cbm_doclink_scope_t */
 #include "graph_buffer/graph_buffer.h"
@@ -1743,9 +1744,11 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
         dst->return_types = src->return_type ? cbm_arena_strdup(arena, src->return_type) : NULL;
     }
     const CBMDefTypeFacts *facts = src->type_facts;
-    if (lang == CBM_LANG_GO && !dst->return_types && facts && facts->value_type) {
-        /* A Go package-level value's type: the Go registrars register the
-         * Variable as a value of it (go_lsp.c); the graph never sees it. */
+    if ((lang == CBM_LANG_GO || lang == CBM_LANG_PYTHON) && !dst->return_types && facts &&
+        facts->value_type) {
+        /* The type of a Go package-level value or of a Python module's variable:
+         * the registrars register the Variable as a value of it (go_lsp.c,
+         * py_lsp.c); the graph never sees it. */
         dst->return_types = cbm_arena_strdup(arena, facts->value_type);
     }
     /* Languages whose cross registrars read embedded_types as QNs get their
@@ -2085,8 +2088,8 @@ static const char *pxc_go_mask_field_types(CBMArena *arena, const char *field_de
 }
 
 /* Python: a class's field_defs with each name its body binds (other than its
- * nested definitions) added as `name:` -- an attribute of unknown type the
- * registrar skips (py_split_field_defs keeps typed fields only). The names
+ * nested definitions) added as `name:` -- an attribute of unknown type, which
+ * the registrar keeps as such (py_split_field_defs). The names
  * decide this file's identities (type_scope.h), so they must be part of its
  * stored row, which the incremental planner compares. */
 static const char *pxc_py_add_class_bindings(CBMArena *arena, const char *field_defs,
@@ -2810,6 +2813,40 @@ static char *pxc_kotlin_import_from_metadata(const CBMFileResult *result, const 
     return strdup(path);
 }
 
+/* `import a.b` binds a, the package itself. */
+static bool pxc_python_binds_root(const char *path, const char *local) {
+    size_t len = strlen(local);
+    return strncmp(path, local, len) == 0 && (path[len] == '.' || path[len] == '\0');
+}
+
+/* Whether every import that binds `local` is a plain `import local.x`: they all
+ * bind one package. */
+static bool pxc_python_one_root(const CBMFileResult *result, const char *local) {
+    CBM_LSP_WORK(result->imports.count);
+    for (int i = 0; i < result->imports.count; i++) {
+        const CBMImport *imp = &result->imports.items[i];
+        if (imp->local_name && imp->module_path && strcmp(imp->local_name, local) == 0 &&
+            !pxc_python_binds_root(imp->module_path, local))
+            return false;
+    }
+    return true;
+}
+
+/* The IMPORTS edge of `import a.b.c as m` may end at a package on the way, P.a:
+ * what the written path has beyond it, ".b.c". NULL when the target is the whole
+ * path or no part of it. */
+static const char *pxc_python_path_rest(const char *path, const char *qn, size_t qn_len) {
+    size_t len = strlen(path);
+    for (size_t held = len; held > 0; held--) {
+        if (held < len && path[held] != '.')
+            continue;
+        if (held < qn_len && memcmp(qn + qn_len - held, path, held) == 0 &&
+            qn[qn_len - held - 1] == '.')
+            return held < len ? path + held : NULL;
+    }
+    return NULL;
+}
+
 /* A Java or Kotlin import names a declaration, and its edge the file that holds
  * it. The map's value is the declaration itself, which the QNs of its members
  * extend (`Type.member`); a File node's QN is extended by none. Its last names
@@ -2854,10 +2891,12 @@ static const char *pxc_jvm_import_declaration(const cbm_gbuf_t *gbuf, const CBMF
  * map, cbm_pxc_build_calls_import_map). Python: the target's own QN, no member
  * reattached, as the sequential route's CALLS map holds it. Kotlin: the QN of
  * the declaration, where the other map keeps the source path its cross
- * registry is keyed by. */
+ * registry is keyed by. lsp_map (the Python engine's map,
+ * cbm_pxc_build_import_map_ex): all of the path of `import a.b.c as m`. The
+ * search by name does without: its reach is the edge's target. */
 static char *pxc_import_value_qn(const cbm_gbuf_t *gbuf, CBMLanguage lang,
                                  const CBMFileResult *result, const char *local_name,
-                                 const cbm_gbuf_node_t *target, bool calls_reach) {
+                                 const cbm_gbuf_node_t *target, bool calls_reach, bool lsp_map) {
     if (!target || !target->qualified_name)
         return NULL;
     if (lang == CBM_LANG_KOTLIN && !calls_reach)
@@ -2879,21 +2918,26 @@ static char *pxc_import_value_qn(const cbm_gbuf_t *gbuf, CBMLanguage lang,
     const size_t init_len = strlen(".__init__");
     if (target_len > init_len && strcmp(target_qn + target_len - init_len, ".__init__") == 0)
         target_len -= init_len;
+    bool package = target->label && strcmp(target->label, "Folder") == 0;
+    const char *rest = lsp_map && package && path && !pxc_python_binds_root(path, local_name)
+                           ? pxc_python_path_rest(path, target_qn, target_len)
+                           : NULL;
     const char *source_leaf = pxc_import_leaf(path);
     size_t leaf_len = source_leaf ? strlen(source_leaf) : 0;
     bool names_target = target_len > leaf_len && target_qn[target_len - leaf_len - 1] == '.' &&
                         strncmp(target_qn + target_len - leaf_len, source_leaf, leaf_len) == 0;
-    if (!path || !source_leaf || strcmp(source_leaf, local_name) != 0 || names_target ||
-        !target->label ||
-        (strcmp(target->label, "Module") != 0 && strcmp(target->label, "Folder") != 0)) {
+    if (!rest && (!path || !source_leaf || strcmp(source_leaf, local_name) != 0 || names_target ||
+                  !target->label ||
+                  (strcmp(target->label, "Module") != 0 && strcmp(target->label, "Folder") != 0))) {
         return cbm_strndup(target_qn, target_len);
     }
 
-    size_t need = target_len + 1 + leaf_len + 1;
+    const char *beyond = rest ? rest + 1 : source_leaf;
+    size_t need = target_len + 1 + strlen(beyond) + 1;
     char *qualified = (char *)malloc(need);
     if (!qualified)
         return NULL;
-    snprintf(qualified, need, "%.*s.%s", (int)target_len, target_qn, source_leaf);
+    snprintf(qualified, need, "%.*s.%s", (int)target_len, target_qn, beyond);
     return qualified;
 }
 
@@ -4158,6 +4202,17 @@ static char *pxc_python_import_from_metadata(const cbm_gbuf_t *gbuf,
     return qualified;
 }
 
+/* The top-level package or folder `name` as a file of the project sees it. */
+static char *pxc_python_root_qn(const cbm_gbuf_t *gbuf, const cbm_python_packages_t *packages,
+                                const char *project_name, const char *rel_path, const char *name) {
+    char *package = pxc_python_package_import_qn(gbuf, packages, project_name, rel_path, name);
+    if (package)
+        return package;
+    const cbm_gbuf_node_t *node = cbm_pipeline_lsp_target_node(gbuf, project_name, name, false);
+    bool folder = node && node->label && strcmp(node->label, "Folder") == 0;
+    return folder ? cbm_strndup(node->qualified_name, strlen(node->qualified_name)) : NULL;
+}
+
 /* The node a Python local without an IMPORTS edge names, for the CALLS
  * reach map (cbm_pxc_build_calls_import_map): the node the import names when
  * the project holds it, else the module it is imported from (a re-export of
@@ -4263,10 +4318,13 @@ int cbm_pxc_build_import_map(const cbm_gbuf_t *gbuf, const cbm_python_packages_t
                                        out_keys, out_vals, out_count);
 }
 
-bool cbm_pxc_result_has_type_only_import(const CBMFileResult *result) {
+bool cbm_pxc_needs_lsp_map(CBMLanguage lang, const CBMFileResult *result) {
     for (int i = 0; result && i < result->imports.count; i++) {
         const CBMImport *imp = &result->imports.items[i];
         if (cbm_import_binds_local(imp) && !cbm_import_binds_runtime_name(imp))
+            return true;
+        const char *leaf = lang == CBM_LANG_PYTHON ? pxc_import_leaf(imp->module_path) : NULL;
+        if (leaf && imp->local_name && strcmp(leaf, imp->local_name) != 0)
             return true;
     }
     return false;
@@ -4381,8 +4439,9 @@ static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const cbm_python_pa
                 value_node = through;
             }
         }
-        char *value =
-            binds ? pxc_import_value_qn(gbuf, lang, result, local, value_node, calls_reach) : NULL;
+        char *value = binds ? pxc_import_value_qn(gbuf, lang, result, local, value_node,
+                                                  calls_reach, include_type_only)
+                            : NULL;
         if (!value) {
             free(local);
             continue;
@@ -4395,25 +4454,34 @@ static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const cbm_python_pa
     /* IMPORTS edges are best-effort graph relationships. The cross-LSP still
      * has the authoritative extraction metadata in both sequential and
      * parallel caches, so a missing edge must not erase an otherwise exact
-     * Python import. Add only locals not already represented by an edge. */
+     * Python import. Add only locals not already represented by an edge. The
+     * answer is the same for every import of a local: it is asked once. */
+    CBMHashTable *asked = metadata_count > 0 ? cbm_ht_create(0) : NULL;
     for (int i = 0; i < metadata_count; i++) {
         const CBMImport *imp = &result->imports.items[i];
         if (!imp->local_name || !imp->local_name[0] || !imp->module_path ||
             (!include_type_only && !cbm_import_binds_runtime_name(imp)) ||
+            cbm_ht_has(asked, imp->local_name) ||
             pxc_import_map_has_local(keys, count, imp->local_name)) {
             continue;
         }
+        cbm_ht_set(asked, imp->local_name, asked);
         bool ambiguous = false;
         const char *path = pxc_unique_import_path(result, imp->local_name, &ambiguous);
-        if (ambiguous || !path)
+        /* the engine's map: several `import a.x` bind the package a */
+        bool one_root = ambiguous && include_type_only && lang == CBM_LANG_PYTHON &&
+                        pxc_python_one_root(result, imp->local_name);
+        if (!path && !one_root)
             continue;
         char *value = NULL;
-        if (lang == CBM_LANG_KOTLIN) {
+        if (one_root) {
+            value = pxc_python_root_qn(gbuf, packages, project_name, rel_path, imp->local_name);
+        } else if (lang == CBM_LANG_KOTLIN) {
             value = pxc_kotlin_import_from_metadata(result, imp->local_name);
         } else if (calls_reach) {
             const cbm_gbuf_node_t *node =
                 pxc_python_import_reach_node(gbuf, project_name, imp->local_name, path);
-            value = pxc_import_value_qn(gbuf, lang, result, imp->local_name, node, true);
+            value = pxc_import_value_qn(gbuf, lang, result, imp->local_name, node, true, false);
         } else {
             value = pxc_python_import_from_metadata(gbuf, packages, project_name, rel_path,
                                                     imp->local_name, path);
@@ -4429,6 +4497,7 @@ static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const cbm_python_pa
         vals[count] = value;
         count++;
     }
+    cbm_ht_free(asked);
     *out_keys = keys;
     *out_vals = vals;
     *out_count = count;
@@ -6262,6 +6331,10 @@ static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_e
         const char *name = e->field_type_name ? e->field_type_name(arena, ft->type_text)
                                               : pxc_py_annotation_type_name(arena, ft->type_text);
         const char *qn = name ? pxc_resolve_base_qn(bs, name, module_qn, NULL) : NULL;
+        /* Python: a field of another type is declared all the same, "name:". */
+        if (!qn && bs->lang == CBM_LANG_PYTHON) {
+            qn = "";
+        }
         if (qn && ft->field_name && ft->field_name[0]) {
             items[n++] = (pxc_field_item_t){ft->class_qn, ft->field_name, qn, 0};
         }
