@@ -2653,6 +2653,10 @@ void cbm_pipeline_detect_url_in_args(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *so
                                                  call->callee_name)) {
         return;
     }
+    /* The label of a log line or an analytics event is no URL (#1248). */
+    if (cbm_service_pattern_is_reporting(call->callee_name)) {
+        return;
+    }
     /* A resolved alias may be ASYNC even when its source spelling is unknown.
      * Neither raw slash topics nor URL projections are HTTP evidence there. */
     if (svc == CBM_SVC_ASYNC || cbm_service_pattern_match(call->callee_name) == CBM_SVC_ASYNC) {
@@ -3036,6 +3040,9 @@ static bool emit_service_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
         target && res->qualified_name && strcmp(target->qualified_name, res->qualified_name) == 0
             ? project_name
             : NULL);
+    /* A log or analytics helper of a package named like an HTTP library sends
+     * nothing (#1248). MUST match pass_calls.c. */
+    svc = cbm_service_pattern_request_kind(svc, call->callee_name);
     const char *arg = call->first_string_arg;
 
     /* Also detect route registration by callee name suffix alone (handles unresolved
@@ -4695,7 +4702,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
              * target is a synthesized route node, not the library — emit them
              * anyway so cross-repo matching has an HTTP_CALLS edge to work with
              * (#523). Mirrors the sequential resolve_single_call bypass. */
-            cbm_svc_kind_t psvc = cbm_service_pattern_match(res.qualified_name);
+            cbm_svc_kind_t psvc = cbm_service_pattern_request_kind(
+                cbm_service_pattern_match(res.qualified_name), call->callee_name);
             if ((psvc == CBM_SVC_HTTP || psvc == CBM_SVC_ASYNC) && !target_node) {
                 const char *u = call->first_string_arg;
                 bool url_or_topic = u && u[0] != '\0' &&
