@@ -5872,7 +5872,11 @@ recurse:;
                         if (!ts_node_is_null(name_node) && !ts_node_is_null(val_node)) {
                             char *cap_name = c_node_text(ctx, name_node);
                             const CBMType *cap_type = c_eval_expr_type(ctx, val_node);
-                            if (cap_name) {
+                            /* `[t = std::move(t)]`: where the value has no type here, the
+                             * outer t still tells it; a member of that name does not. */
+                            if (cap_name &&
+                                (!cbm_type_is_unknown(cap_type) ||
+                                 !cbm_scope_lookup_binding(ctx->current_scope, cap_name))) {
                                 cbm_scope_bind(ctx->current_scope, cap_name, cap_type);
                             }
                         }

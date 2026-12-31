@@ -17824,13 +17824,17 @@ TEST(clsp_bare_member_names_walk_each_base_once) {
 TEST(clsp_init_capture_hides_the_member) {
     CBMFileResult *r = extract_cpp("struct Pane {\n  int grid;\n"
                                    "  void go() { auto f = [grid = unseen()] { use(grid); }; f(); }\n"
-                                   "  void plain() { auto f = [this] { use(grid); }; f(); }\n};\n");
+                                   "  void plain() { auto f = [this] { use(grid); }; f(); }\n};\n"
+                                   "struct Timer { int left; };\n"
+                                   "void start(Timer t) { auto f = [t = unseen(t)] { use(t.left); }; f(); }\n");
     ASSERT_NOT_NULL(r);
+    int moved = count_field_rows(r, "start", "Timer.left");
     int hidden = count_field_rows(r, "Pane.go", "Pane.grid");
     int plain = count_field_rows(r, "Pane.plain", "Pane.grid");
     cbm_free_result(r);
     ASSERT_EQ(hidden, 0);
     ASSERT_EQ(plain, 1);
+    ASSERT_EQ(moved, 1);
     PASS();
 }
 
