@@ -1320,6 +1320,26 @@ TEST(csharp_using_alias_and_namespace_scope) {
     PASS();
 }
 
+/* Julia lists several names in one statement: `using A, B` binds A and B,
+ * `import C: d, e` binds d and e from C, and `using A2: B2 as C2` binds C2. */
+TEST(julia_import_list_binds_every_name) {
+    CBMFileResult *r = do_extract("using A, B\nimport C: d, e\nusing F.G\nimport H as I\n"
+                                  "using A2: B2 as C2\n",
+                                  CBM_LANG_JULIA, "main.jl");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->imports.count, 7);
+    ASSERT_STR_EQ(imp_local_at(r, "A"), "A");
+    ASSERT_STR_EQ(imp_local_at(r, "B"), "B");
+    ASSERT_STR_EQ(imp_local_at(r, "C.d"), "d");
+    ASSERT_STR_EQ(imp_local_at(r, "C.e"), "e");
+    ASSERT_STR_EQ(imp_local_at(r, "F.G"), "G");
+    ASSERT_STR_EQ(imp_local_at(r, "H"), "I");
+    ASSERT_STR_EQ(imp_local_at(r, "A2.B2"), "C2");
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * ES named imports keep the member their local binds
  * ═══════════════════════════════════════════════════════════════════════════ */
@@ -1619,6 +1639,7 @@ SUITE(extraction_imports) {
     RUN_TEST(python_import_list_binds_every_module);
     RUN_TEST(csharp_local_name_last_segment);
     RUN_TEST(csharp_using_alias_and_namespace_scope);
+    RUN_TEST(julia_import_list_binds_every_name);
 
     /* ES named-import member (call resolution spells calls through it) */
     RUN_TEST(es_named_import_member_survives_compaction);
