@@ -2999,11 +2999,14 @@ TEST(ei_py_type_named_through_its_module) {
          "from shop.models import User\n" EI_DOTTED_FN("name", "models.User") EI_DOTTED_FN(
              "empty_package", "deep.kinds.User") EI_DOTTED_FN("quoted", "'models.User'")
              EI_DOTTED_FN("nested", "models.User.Meta") EI_DOTTED_FN("of_class", "User.Meta")
-                 EI_DOTTED_FN("exported", "api.User") EI_DOTTED_FN("no_class", "models.Usr")},
+                 EI_DOTTED_FN("exported", "api.User") EI_DOTTED_FN("no_class", "models.Usr")
+                     EI_DOTTED_FN("no_inner", "models.User.Nope")},
         {"shop/by_path.py", EI_DOTTED_PATHS},
         {"shop/by_paths.py", EI_DOTTED_ONE_LINE},
         {"shop/by_deep_path.py",
-         "import shop.api.deep.kinds\n" EI_DOTTED_FN("deep_path", "shop.api.deep.kinds.User")},
+         "import shop.api.deep.kinds\n"
+         "\n\nclass Deep(shop.api.deep.kinds.User):\n    pass\n" EI_DOTTED_FN(
+             "deep_path", "shop.api.deep.kinds.User") EI_DOTTED_FN("deep_base", "Deep")},
         {"shop/by_alias.py",
          "import shop.models as m\nimport shop.api.deep.kinds as k\n\n\n"
          "class Own(m.User):\n    pass\n" EI_DOTTED_FN("alias", "m.User")
@@ -3040,6 +3043,8 @@ TEST(ei_py_type_named_through_its_module) {
                                      {"own_name", ".shop.collections.Buffer.put"},
                                      {"for_types", ".shop.models.User.save"},
                                      {"no_class", NULL},
+                                     {"no_inner", NULL},
+                                     {"deep_base", ".shop.api.deep.kinds.User.save"},
                                      {"two_roots", NULL},
                                      {"rebound", NULL},
                                      {"unimported", NULL},
