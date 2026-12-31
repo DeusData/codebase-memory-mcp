@@ -253,38 +253,53 @@ bool cbm_unresolved_detail_add_unlisted(cbm_unresolved_detail_t *d, const char *
                                                  &d->candidate_count, candidate));
 }
 
-/* The code point of the UTF-8 sequence at *at, which moves past it; false when
- * the bytes there are no valid sequence. */
-static bool utf8_next(const unsigned char **at) {
-    static const struct {
-        unsigned char mask, lead, bits;
-        int more;
-        uint32_t least;
-    } forms[] = {{0x80, 0x00, 0x7F, 0, 0x0},
-                 {0xE0, 0xC0, 0x1F, 1, 0x80},
-                 {0xF0, 0xE0, 0x0F, 2, 0x800},
-                 {0xF8, 0xF0, 0x07, 3, 0x10000}};
-    for (size_t i = 0; i < sizeof(forms) / sizeof(forms[0]); i++) {
-        if ((**at & forms[i].mask) != forms[i].lead) {
-            continue;
-        }
-        uint32_t point = **at & forms[i].bits;
-        (*at)++;
-        for (int n = 0; n < forms[i].more; n++, (*at)++) {
-            if ((**at & 0xC0) != 0x80) {
-                return false;
-            }
-            point = (point << UTF8_CONTINUATION_BITS) | (**at & 0x3F);
-        }
-        return point >= forms[i].least && point <= 0x10FFFF && (point < 0xD800 || point > 0xDFFF);
+/* Continuation bytes after a UTF-8 lead byte, and the bits the lead carries;
+ * -1 for a byte that starts no sequence. */
+static int utf8_more(unsigned char lead, uint32_t *bits) {
+    if (lead < 0x80) {
+        *bits = lead;
+        return 0;
     }
-    return false;
+    if ((lead & 0xE0) == 0xC0) {
+        *bits = lead & 0x1FU;
+        return 1;
+    }
+    if ((lead & 0xF0) == 0xE0) {
+        *bits = lead & 0x0FU;
+        return 2;
+    }
+    if ((lead & 0xF8) == 0xF0) {
+        *bits = lead & 0x07U;
+        return 3;
+    }
+    return -1;
+}
+
+/* Move *at past one valid UTF-8 sequence: no overlong form, no surrogate,
+ * nothing past the last code point. False when there is none. */
+static bool utf8_skip(const unsigned char **at) {
+    static const uint32_t least[] = {0x0, 0x80, 0x800, 0x10000};
+    static const uint32_t last_point = 0x10FFFF;
+    uint32_t point = 0;
+    int more = utf8_more(**at, &point);
+    if (more < 0) {
+        return false;
+    }
+    (*at)++;
+    for (int n = 0; n < more; n++, (*at)++) {
+        if ((**at & 0xC0) != 0x80) {
+            return false;
+        }
+        point = (point << UTF8_CONTINUATION_BITS) | (**at & 0x3FU);
+    }
+    bool surrogate = point >= 0xD800 && point <= 0xDFFF;
+    return point >= least[more] && point <= last_point && !surrogate;
 }
 
 static bool is_utf8(const char *text) {
     const unsigned char *at = (const unsigned char *)text;
     while (*at) {
-        if (!utf8_next(&at)) {
+        if (!utf8_skip(&at)) {
             return false;
         }
     }

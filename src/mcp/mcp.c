@@ -13533,7 +13533,9 @@ static void trace_coverage_query_file(const char *key, void *value, void *userda
  * names it as candidate, or one its row dropped that has its bare name. A
  * dropped site may have no candidate at all, and the row does not show it. The
  * bare name is compared as written: a call through an import alias, or in
- * another case in a language that ignores case, is not found this way. */
+ * another case in a language that ignores case, is not found this way.
+ * `value` is not const because cbm_ht_foreach fixes the signature. */
+// cppcheck-suppress constParameterCallback
 static void trace_coverage_query_candidate(const char *key, void *value, void *userdata) {
     const cbm_node_t *target = value;
     trace_coverage_query_t *query = userdata;
