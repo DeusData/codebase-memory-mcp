@@ -2307,6 +2307,46 @@ TEST(complexity_go_route_bindings_are_near_linear) {
     PASS();
 }
 
+/* C++ namespace alias expansion (#2388): growing past the old 16-entry cap
+ * must stay O(1) per lookup for file-scope aliases (including oldest-alias
+ * lookups), unique sequential local aliases, and reused-name local aliases
+ * whose expired entries must unwind rather than grow the collision chain. */
+static const char *cx_line_cpp_file_alias(char *out, size_t cap, int i) {
+    snprintf(out, cap, "namespace a_%d = ns_%d;\nint f_%d() { a_0::go(); return a_%d::go(); }\n", i,
+             i, i, i);
+    return out;
+}
+static const char *cx_line_cpp_scoped_alias(char *out, size_t cap, int i) {
+    snprintf(out, cap, "int g_%d() { namespace loc_%d = ns_%d; return loc_%d::go(); }\n", i, i, i,
+             i);
+    return out;
+}
+static const char *cx_line_cpp_reused_scoped_alias(char *out, size_t cap, int i) {
+    snprintf(out, cap, "int h_%d() { { namespace loc = ns_%d; } return loc::go(); }\n", i, i);
+    return out;
+}
+TEST(complexity_cpp_ns_alias_lookup_is_linear) {
+    uint64_t file_base = 0;
+    uint64_t scoped_base = 0;
+    uint64_t reused_base = 0;
+    double file_ratio =
+        cx_extract_ratio(CBM_LANG_CPP, "file_aliases.cpp", "", cx_line_cpp_file_alias, "",
+                         CBM_RESOLVE_STAT_LOOKUP_PROBES, &file_base);
+    double scoped_ratio =
+        cx_extract_ratio(CBM_LANG_CPP, "scoped_aliases.cpp", "", cx_line_cpp_scoped_alias, "",
+                         CBM_RESOLVE_STAT_LOOKUP_PROBES, &scoped_base);
+    double reused_ratio = cx_extract_ratio(
+        CBM_LANG_CPP, "reused_aliases.cpp", "namespace loc = outer_ns;\n",
+        cx_line_cpp_reused_scoped_alias, "", CBM_RESOLVE_STAT_LOOKUP_PROBES, &reused_base);
+    ASSERT_GTE(file_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_GTE(scoped_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_GTE(reused_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(file_ratio >= CX_RATIO_LO && file_ratio <= CX_RATIO_HI);
+    ASSERT_TRUE(scoped_ratio >= CX_RATIO_LO && scoped_ratio <= CX_RATIO_HI);
+    ASSERT_TRUE(reused_ratio >= CX_RATIO_LO && reused_ratio <= CX_RATIO_HI);
+    PASS();
+}
+
 /* ── Language passes: imports and registrations found by name ───────────
  * Extraction runs the file's own language pass in-process. Its searches of the
  * import table and the registry charge lsp_work.h, one step per row compared or
@@ -2876,6 +2916,7 @@ SUITE(complexity) {
     RUN_TEST(complexity_spawn_match_is_linear_in_a_files_imports);
     RUN_TEST(complexity_spawn_file_index_answers_as_the_rows_do);
     RUN_TEST(complexity_go_route_bindings_are_near_linear);
+    RUN_TEST(complexity_cpp_ns_alias_lookup_is_linear);
     RUN_TEST(complexity_name_rows_answer_as_a_scan_does);
     RUN_TEST(complexity_python_pass_import_join_is_linear);
 }
