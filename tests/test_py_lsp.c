@@ -3210,6 +3210,10 @@ TEST(pylsp_from_dishka_param) {
                                     "FromDishka[Cart]"),
                0);
     ASSERT_GTE(from_dishka_resolved("import dishka", "dishka.FromDishka[Cart]"), 0);
+    ASSERT_GTE(from_dishka_resolved("from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n"
+                                    "    from dishka import FromDishka\n",
+                                    "\"FromDishka[Cart]\""),
+               0);
     PASS();
 }
 

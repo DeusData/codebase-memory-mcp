@@ -1490,6 +1490,14 @@ static bool py_ends_with(const char *text, size_t len, const char *suffix) {
     return len >= suffix_len && memcmp(text + len - suffix_len, suffix, suffix_len) == 0;
 }
 
+/* What a name of an annotation is bound to: an import for types only counts. */
+static const CBMType *py_annotation_binding(PyLSPContext *ctx, const char *name) {
+    const CBMType *bound = name ? cbm_scope_lookup(ctx->current_scope, name) : NULL;
+    return name && cbm_type_is_unknown(bound) && ctx->annotation_scope
+               ? cbm_scope_lookup(ctx->annotation_scope, name)
+               : bound;
+}
+
 /* The QN of a gRPC client class, <module>_pb2_grpc.<Service>Stub, or NULL for
  * any other type. protoc's Python plugin writes both names, so they identify
  * the class even when the generated file is not in the project. An annotation
@@ -1504,9 +1512,7 @@ static const char *py_grpc_stub_class(PyLSPContext *ctx, const char *qn) {
     if (memchr(qn, '.', module_len))
         return NULL;
     const char *local = cbm_arena_strndup(ctx->arena, qn, module_len);
-    const CBMType *bound = local ? cbm_scope_lookup(ctx->current_scope, local) : NULL;
-    if (local && cbm_type_is_unknown(bound) && ctx->annotation_scope)
-        bound = cbm_scope_lookup(ctx->annotation_scope, local);
+    const CBMType *bound = py_annotation_binding(ctx, local);
     const char *module = !bound                           ? NULL
                          : bound->kind == CBM_TYPE_NAMED  ? bound->data.named.qualified_name
                          : bound->kind == CBM_TYPE_MODULE ? bound->data.module.module_qn
@@ -1524,9 +1530,7 @@ static bool py_names_library_class(PyLSPContext *ctx, const char *name) {
         return false;
     const char *dot = strrchr(name, '.');
     const char *local = dot ? cbm_arena_strndup(ctx->arena, name, (size_t)(dot - name)) : name;
-    const CBMType *bound = local ? cbm_scope_lookup(ctx->current_scope, local) : NULL;
-    if (local && cbm_type_is_unknown(bound) && ctx->annotation_scope)
-        bound = cbm_scope_lookup(ctx->annotation_scope, local);
+    const CBMType *bound = py_annotation_binding(ctx, local);
     if (!bound)
         return false;
     const char *qn = NULL;
@@ -5809,7 +5813,7 @@ static const CBMType *py_resolve_annotation(PyLSPContext *ctx, const char *ann) 
                     }
                 }
                 if (arg_types && arg_n == 1) {
-                    const CBMType *wrapper = cbm_scope_lookup(ctx->current_scope, btrim);
+                    const CBMType *wrapper = py_annotation_binding(ctx, btrim);
                     if (py_is_dishka_wrapper(btrim) ||
                         (wrapper && wrapper->kind == CBM_TYPE_NAMED &&
                          py_is_dishka_wrapper(wrapper->data.named.qualified_name))) {
