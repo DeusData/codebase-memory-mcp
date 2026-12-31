@@ -1030,6 +1030,15 @@ mode. `index_status` keeps describing the published graph and its freshness.
 | `manage_adr` | CRUD for Architecture Decision Records (`outline`, the default, pages the headings with their line ranges; `get` reads, `update` replaces the whole document, `set_sections` rewrites only the named sections and leaves every other byte untouched, `sections` lists headings). Query modes do not wait behind a same-project reindex; writes remain serialized. |
 | `ingest_traces` | Store observed call paths or caller/callee pairs under a run label. Both endpoints must resolve to indexed symbols; unresolved names are reported. |
 
+For an inbound `trace_path` call, `include_unresolved=true` adds a separately paginated
+`unresolved_callers` list for recorded call sites whose bare callee name matches the target.
+Pass `unresolved_callers_next_offset` as `unresolved_offset` to continue the list. Each page
+contains up to `min(limit, 50)` sites. `unresolved_callers_total` counts recorded sites,
+and `callers_total` still counts confirmed graph callers. `unresolved_callers_incomplete`
+flags missing or truncated coverage. Raise the output budget if
+`unresolved_callers_requires_higher_budget` is set. If `unresolved_callers_unavailable`
+is set on an older index, reindex the project to populate the name lookup.
+
 `search_graph` uses different pattern syntax for its filters:
 
 - `name_pattern` and `qn_pattern` are regular expressions on symbol names and

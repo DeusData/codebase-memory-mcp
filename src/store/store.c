@@ -4966,26 +4966,25 @@ static int index_checkout_write(cbm_store_t *s, const char *project, const char 
 
 /* Materialize once at publication, after replacement and deleted-file pruning.
  * json_each sees a safe marker array for malformed/legacy non-array payloads.
- * The side table cascades with its authoritative coverage rows. */
+ * Keep the producer's candidate (when present) under its existing key and add
+ * a namespaced bare-leaf key for inbound trace diagnostics. The namespace is
+ * intentionally outside qualified-name syntax, so coverage candidate lookups
+ * retain their historical semantics. The side table cascades with its
+ * authoritative coverage rows. */
 static int coverage_index_unresolved_candidates(cbm_store_t *s, const char *project) {
     static const char sql[] =
         "INSERT OR IGNORE INTO index_unresolved_candidates(project, candidate, rel_path) "
-        "SELECT c.project, CASE WHEN j.type != 'object' OR "
-        "json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '$.truncated') = 1 "
-        "THEN '' "
-        "ELSE json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '$.candidate') "
-        "END, c.rel_path "
+        "SELECT c.project, refs.value, c.rel_path "
         "FROM index_coverage c, json_each(CASE "
         "WHEN json_valid(c.detail) THEN CASE WHEN json_type(c.detail) = 'array' "
         "THEN c.detail ELSE '[{\"truncated\":true}]' END "
-        "ELSE '[{\"truncated\":true}]' END) j "
-        "WHERE c.project = ?1 AND c.kind = 'unresolved_calls' AND "
-        "(j.type != 'object' OR json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' "
-        "END, '$.truncated') = 1 OR "
-        "(json_type(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '$.candidate') = "
-        "'text' AND "
-        "length(json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, "
-        "'$.candidate')) > 0));";
+        "ELSE '[{\"truncated\":true}]' END) j, "
+        "json_each(CASE WHEN j.type != 'object' THEN '[\"\"]' "
+        "WHEN json_extract(j.value, '$.truncated') = 1 THEN '[\"\"]' "
+        "ELSE json_array(NULLIF(json_extract(j.value, '$.candidate'), ''), "
+        "CASE WHEN json_type(j.value, '$.leaf') = 'text' THEN "
+        "'@cbm_bare_leaf:' || NULLIF(json_extract(j.value, '$.leaf'), '') END) END) refs "
+        "WHERE c.project = ?1 AND c.kind = 'unresolved_calls' AND refs.type = 'text';";
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
         store_set_error_sqlite(s, "unresolved candidate index prepare");
@@ -4999,6 +4998,143 @@ static int coverage_index_unresolved_candidates(cbm_store_t *s, const char *proj
         return CBM_STORE_ERR;
     }
     return CBM_STORE_OK;
+}
+
+static int unresolved_leaf_count(cbm_store_t *s, const char *project, const char *leaf,
+                                 bool include_tests, const char *from_where, int *total) {
+    char sql[ST_SQL_BUF];
+    sqlite3_stmt *stmt = NULL;
+    /* A pre-upgrade index can contain diagnostic rows but no bare-name
+     * keys. Never report a definitive zero from such a generation. */
+    (void)snprintf(sql, sizeof(sql),
+                   "SELECT CASE WHEN COUNT(*)=0 AND EXISTS (SELECT 1 FROM index_coverage "
+                   "WHERE project=?1 AND kind='unresolved_calls') AND NOT EXISTS (SELECT 1 "
+                   "FROM index_unresolved_candidates WHERE project=?1 AND candidate GLOB "
+                   "'@cbm_bare_leaf:*') THEN -1 ELSE COUNT(*) END %s;",
+                   from_where);
+    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        store_set_error_sqlite(s, "unresolved leaf count prepare");
+        return CBM_STORE_ERR;
+    }
+    bind_text(stmt, SKIP_ONE, project);
+    bind_text(stmt, ST_COL_2, leaf);
+    sqlite3_bind_int(stmt, ST_COL_3, include_tests);
+    int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+        *total = sqlite3_column_int(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_ROW) {
+        store_set_error_sqlite(s, "unresolved leaf count");
+        return CBM_STORE_ERR;
+    }
+    if (*total < 0) {
+        *total = 0;
+        return CBM_STORE_NOT_FOUND;
+    }
+    return CBM_STORE_OK;
+}
+
+int cbm_store_unresolved_calls_by_leaf(cbm_store_t *s, const char *project, const char *leaf,
+                                       bool include_tests, int offset, int cap,
+                                       cbm_unresolved_call_t **out, int *count, int *total) {
+    if (!out || !count || !total) {
+        return CBM_STORE_ERR;
+    }
+    *out = NULL;
+    *count = 0;
+    *total = 0;
+    if (!s || !s->db || !project || !leaf || !leaf[0] || offset < 0 || cap < 0) {
+        return CBM_STORE_ERR;
+    }
+    if (cap > CBM_UNRESOLVED_PAGE_LIMIT) {
+        cap = CBM_UNRESOLVED_PAGE_LIMIT;
+    }
+
+    /* The candidate index turns this into an indexed file lookup. Only the
+     * matching files' bounded JSON diagnostics are expanded below; unrelated
+     * coverage rows never enter either the count or page query. */
+    static const char from_where[] =
+        "FROM index_unresolved_candidates idx "
+        "JOIN index_coverage c ON c.project = idx.project AND c.rel_path = idx.rel_path "
+        "AND c.kind = 'unresolved_calls' "
+        "JOIN json_each(CASE WHEN json_valid(c.detail) THEN CASE "
+        "WHEN json_type(c.detail) = 'array' THEN c.detail ELSE '[]' END "
+        "ELSE '[]' END) j "
+        "WHERE idx.project = ?1 AND idx.candidate = '@cbm_bare_leaf:' || ?2 "
+        "AND idx.kind = 'unresolved_calls' "
+        "AND CASE WHEN j.type = 'object' THEN json_extract(j.value, '$.leaf') END = ?2 "
+        "AND (?3 OR NOT EXISTS (SELECT 1 FROM nodes caller WHERE caller.project = c.project "
+        "AND caller.qualified_name = CASE WHEN j.type = 'object' THEN "
+        "json_extract(j.value, '$.caller') END "
+        "AND CASE WHEN json_valid(caller.properties) THEN "
+        "json_extract(caller.properties, '$.is_test') IN (1, 'true') OR "
+        "json_extract(caller.properties, '$.test_role') IN ('case', 'suite', 'helper') END))";
+    int rc = unresolved_leaf_count(s, project, leaf, include_tests, from_where, total);
+    if (rc != CBM_STORE_OK || cap == 0 || offset >= *total) {
+        return rc;
+    }
+    char sql[ST_SQL_BUF];
+    sqlite3_stmt *stmt = NULL;
+    (void)snprintf(sql, sizeof(sql),
+                   "SELECT json_extract(j.value, '$.caller'), c.rel_path, "
+                   "json_extract(j.value, '$.reason'), json_extract(j.value, '$.line'), "
+                   "json_extract(j.value, '$.start_byte'), json_extract(j.value, '$.end_byte') "
+                   "%s ORDER BY c.rel_path, j.key LIMIT ?4 OFFSET ?5;",
+                   from_where);
+    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        store_set_error_sqlite(s, "unresolved leaf rows prepare");
+        return CBM_STORE_ERR;
+    }
+    bind_text(stmt, SKIP_ONE, project);
+    bind_text(stmt, ST_COL_2, leaf);
+    sqlite3_bind_int(stmt, ST_COL_3, include_tests);
+    sqlite3_bind_int(stmt, ST_COL_4, cap);
+    sqlite3_bind_int(stmt, ST_COL_5, offset);
+    cbm_unresolved_call_t *rows = cbm_calloc(CBM_MEM_CLASS_STORE, (size_t)cap * sizeof(*rows));
+    if (!rows) {
+        sqlite3_finalize(stmt);
+        return CBM_STORE_ERR;
+    }
+    int n = 0;
+    while (n < cap && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const char *caller = (const char *)sqlite3_column_text(stmt, 0);
+        const char *rel_path = (const char *)sqlite3_column_text(stmt, SKIP_ONE);
+        const char *reason = (const char *)sqlite3_column_text(stmt, ST_COL_2);
+        rows[n].caller_qn = cbm_mem_strdup(CBM_MEM_CLASS_STORE, caller ? caller : "");
+        rows[n].rel_path = cbm_mem_strdup(CBM_MEM_CLASS_STORE, rel_path ? rel_path : "");
+        rows[n].reason = cbm_mem_strdup(CBM_MEM_CLASS_STORE, reason ? reason : "");
+        rows[n].line = sqlite3_column_int(stmt, ST_COL_3);
+        rows[n].start_byte = (uint32_t)sqlite3_column_int64(stmt, ST_COL_4);
+        rows[n].end_byte = (uint32_t)sqlite3_column_int64(stmt, ST_COL_5);
+        if (!rows[n].caller_qn || !rows[n].rel_path || !rows[n].reason) {
+            rc = SQLITE_NOMEM;
+            n++;
+            break;
+        }
+        n++;
+    }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+        cbm_store_unresolved_calls_free(rows, n);
+        store_set_error_sqlite(s, "unresolved leaf rows");
+        return CBM_STORE_ERR;
+    }
+    *out = rows;
+    *count = n;
+    return CBM_STORE_OK;
+}
+
+void cbm_store_unresolved_calls_free(cbm_unresolved_call_t *rows, int count) {
+    if (!rows) {
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        cbm_free(CBM_MEM_CLASS_STORE, rows[i].caller_qn);
+        cbm_free(CBM_MEM_CLASS_STORE, rows[i].rel_path);
+        cbm_free(CBM_MEM_CLASS_STORE, rows[i].reason);
+    }
+    cbm_free(CBM_MEM_CLASS_STORE, rows);
 }
 
 /* The caller owns the coverage transaction and rolls it back on failure. */

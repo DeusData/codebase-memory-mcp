@@ -833,6 +833,18 @@ typedef struct {
     const char *detail;
 } cbm_coverage_row_t;
 
+/* A recorded call site with the requested bare name. Free the page with
+ * cbm_store_unresolved_calls_free(). */
+enum { CBM_UNRESOLVED_PAGE_LIMIT = 50 };
+typedef struct {
+    char *caller_qn;
+    char *rel_path;
+    char *reason;
+    int line;
+    uint32_t start_byte;
+    uint32_t end_byte;
+} cbm_unresolved_call_t;
+
 /* Older generations lack precise caller attribution and resolver candidates,
  * so their exact trace totals cannot be trusted until the project is reindexed. */
 enum { CBM_UNRESOLVED_CALL_COVERAGE_VERSION = 5 };
@@ -891,6 +903,12 @@ int cbm_store_coverage_get_scope(cbm_store_t *s, const char *project, const char
 int cbm_store_coverage_get_unresolved_path(cbm_store_t *s, const char *project,
                                            const char *rel_path, cbm_coverage_row_t **out,
                                            int *count);
+/* Fetch one page of same-name sites. total counts recorded sites after the
+ * include_tests filter, count is the number of rows on this page. */
+int cbm_store_unresolved_calls_by_leaf(cbm_store_t *s, const char *project, const char *leaf,
+                                       bool include_tests, int offset, int cap,
+                                       cbm_unresolved_call_t **out, int *count, int *total);
+void cbm_store_unresolved_calls_free(cbm_unresolved_call_t *rows, int count);
 /* Indexed candidate existence; truncated/malformed evidence also returns true
  * because omitted candidates cannot prove an exact inbound total. */
 int cbm_store_coverage_has_unresolved_candidate(cbm_store_t *s, const char *project,

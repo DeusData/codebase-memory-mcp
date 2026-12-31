@@ -10813,6 +10813,90 @@ TEST(tool_index_status_freshness_sample_cap_truncates) {
     PASS();
 }
 
+static char *trace_name_callers(cbm_mcp_server_t *srv, const char *extra) {
+    char args[512];
+    snprintf(args, sizeof(args),
+             "{\"project\":\"app\",\"function_name\":\"name\",\"direction\":\"inbound\","
+             "\"depth\":1%s}",
+             extra);
+    char *response = cbm_mcp_handle_tool(srv, "trace_path", args);
+    char *inner = extract_text_content(response);
+    free(response);
+    return inner;
+}
+
+TEST(tool_trace_path_unresolved_callers) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    cbm_mcp_server_set_project(srv, "app");
+    ASSERT_EQ(cbm_store_upsert_project(st, "app", "/tmp/app"), CBM_STORE_OK);
+    cbm_node_t node = {.project = "app",
+                       .label = "Function",
+                       .name = "name",
+                       .qualified_name = "app.name",
+                       .file_path = "app.rs"};
+    int64_t target = cbm_store_upsert_node(st, &node);
+    ASSERT_GT(target, 0);
+    node.name = "resolved_caller";
+    node.qualified_name = "app.resolved_caller";
+    int64_t caller = cbm_store_upsert_node(st, &node);
+    ASSERT_GT(caller, 0);
+    node.name = "test_summary";
+    node.qualified_name = "app.test_summary";
+    node.properties_json = "{\"is_test\":true}";
+    ASSERT_GT(cbm_store_upsert_node(st, &node), 0);
+    cbm_coverage_row_t row = {
+        .rel_path = "app.rs",
+        .kind = "unresolved_calls",
+        .detail = "[{\"caller\":\"app.allow_summary\",\"leaf\":\"name\","
+                  "\"reason\":\"unknown_receiver_type\",\"line\":160,\"start_byte\":5897,"
+                  "\"end_byte\":5910},{\"caller\":\"app.render_summary\",\"leaf\":\"name\","
+                  "\"start_byte\":6010,\"end_byte\":6020},"
+                  "{\"caller\":\"app.test_summary\",\"leaf\":\"name\"},{\"truncated\":true}]"};
+    ASSERT_EQ(cbm_store_upsert_file_hash(st, "app", row.rel_path, "fixture", 0, 0), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_coverage_replace(st, "app", &row, 1), CBM_STORE_OK);
+
+    char *inner = trace_name_callers(srv, "");
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "callers_total: 0"));
+    ASSERT_NULL(strstr(inner, "unresolved_callers"));
+    free(inner);
+
+    inner = trace_name_callers(srv, ",\"limit\":1,\"include_unresolved\":true,\"format\":\"json\"");
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "\"unresolved_callers_total\":2"));
+    ASSERT_NOT_NULL(strstr(inner, "\"unresolved_callers_incomplete\":true"));
+    ASSERT_NOT_NULL(strstr(inner, "\"callers_total\":0"));
+    ASSERT_NOT_NULL(strstr(inner, "\"unresolved_callers_next_offset\":1"));
+    ASSERT_NOT_NULL(strstr(inner, "allow_summary"));
+    ASSERT_NOT_NULL(strstr(inner, "unknown_receiver_type"));
+    ASSERT_NOT_NULL(strstr(inner, "\"line\":160"));
+    ASSERT_NULL(strstr(inner, "render_summary"));
+    free(inner);
+
+    inner = trace_name_callers(srv, ",\"limit\":1,\"include_unresolved\":true,"
+                                    "\"unresolved_offset\":1,\"format\":\"json\"");
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "render_summary"));
+    ASSERT_NOT_NULL(strstr(inner, "\"start_byte\":6010"));
+    ASSERT_NULL(strstr(inner, "test_summary"));
+    ASSERT_NULL(strstr(inner, "unresolved_callers_next_offset"));
+    free(inner);
+
+    cbm_edge_t edge = {.project = "app", .source_id = caller, .target_id = target, .type = "CALLS"};
+    ASSERT_GT(cbm_store_insert_edge(st, &edge), 0);
+    inner = trace_name_callers(srv, ",\"include_unresolved\":true");
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "callers_total: 1"));
+    ASSERT_NOT_NULL(strstr(inner, "resolved_caller"));
+    ASSERT_NOT_NULL(strstr(inner, "unresolved_callers_total: 2"));
+    ASSERT_NOT_NULL(strstr(inner, "allow_summary"));
+    free(inner);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 /* #2816: stored recursion must remain visible even when the CALLS graph has
  * no self-edges. Removing metadata emission must fail these assertions. */
 TEST(tool_trace_path_recursion_metadata_issue2816) {
@@ -35934,6 +36018,7 @@ SUITE(mcp) {
     RUN_TEST(index_attempt_only_project_can_be_deleted);
 
     /* Tool handlers with validation */
+    RUN_TEST(tool_trace_path_unresolved_callers);
     RUN_TEST(tool_trace_path_recursion_metadata_issue2816);
     RUN_TEST(tool_trace_path_recursion_union_and_edges_issue2816);
     RUN_TEST(tool_trace_path_recursion_survives_budget_floor_issue2816);

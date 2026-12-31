@@ -681,6 +681,9 @@ static const tool_def_t TOOLS[] = {
      "\"type\":\"string\"}},\"risk_labels\":{\"type\":\"boolean\",\"default\":false,"
      "\"description\":\"Add hop-risk labels.\"},\"include_tests\":{\"type\":\"boolean\","
      "\"default\":false},"
+     "\"include_unresolved\":{\"type\":\"boolean\",\"description\":"
+     "\"Page unresolved inbound call sites by bare name.\"},"
+     "\"unresolved_offset\":{\"type\":\"integer\",\"minimum\":0},"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\","
      "\"description\":\"tree chooses smaller complete direct/grouped output; json uses stable "
      "grouped tables.\"},"
@@ -13646,6 +13649,122 @@ static void trace_recursion_json(yyjson_mut_doc *doc, yyjson_mut_val *root,
     }
 }
 
+/* Same-name diagnostics have their own page. They never become CALLS edges
+ * or advance the cursor for the confirmed traversal. */
+typedef struct {
+    cbm_unresolved_call_t *rows;
+    int count, shown, offset, total;
+    bool requested, unavailable, incomplete;
+} trace_unresolved_t;
+
+static trace_unresolved_t trace_unresolved_load(cbm_store_t *store, const char *project,
+                                                const trace_coverage_scope_t *scope,
+                                                bool includes_calls, const char *args, int limit) {
+    trace_unresolved_t page = {0};
+    if (!scope->do_inbound || !includes_calls ||
+        !cbm_mcp_get_bool_arg(args, "include_unresolved")) {
+        return page;
+    }
+    page.requested = true;
+    page.offset = cbm_mcp_get_int_arg(args, "unresolved_offset", 0);
+    if (page.offset < 0) {
+        page.offset = 0;
+    }
+    page.unavailable = cbm_store_unresolved_calls_by_leaf(
+                           store, project, scope->roots[0].name, scope->include_tests, page.offset,
+                           limit, &page.rows, &page.count, &page.total) != CBM_STORE_OK;
+    bool truncated = false;
+    page.incomplete = !trace_coverage_meta_available(store, project) ||
+                      cbm_store_coverage_has_unresolved_candidate(store, project, "", &truncated) !=
+                          CBM_STORE_OK ||
+                      truncated;
+    page.shown = page.count;
+    return page;
+}
+
+static bool trace_unresolved_more(const trace_unresolved_t *page, int shown) {
+    return page->offset < page->total && shown < page->total - page->offset;
+}
+
+static void trace_unresolved_tree(cbm_sb_t *sb, const trace_unresolved_t *page, int shown) {
+    if (!page->requested) {
+        return;
+    }
+    if (page->unavailable) {
+        cbm_tree_scalar_bool(sb, "unresolved_callers_unavailable", true);
+        return;
+    }
+    cbm_tree_scalar_int(sb, "unresolved_callers_total", page->total);
+    if (page->incomplete) {
+        cbm_tree_scalar_bool(sb, "unresolved_callers_incomplete", true);
+    }
+    if (shown > 0) {
+        const char *cols[] = {"caller", "file", "line", "start_byte", "end_byte", "reason"};
+        cbm_tree_table_header(sb, "unresolved_callers", shown, cols,
+                              (int)(sizeof(cols) / sizeof(cols[0])));
+        for (int i = 0; i < shown; i++) {
+            const cbm_unresolved_call_t *r = &page->rows[i];
+            cbm_tree_row_begin(sb);
+            cbm_tree_cell_str(sb, r->caller_qn, true);
+            cbm_tree_cell_str(sb, r->rel_path, false);
+            cbm_tree_cell_int(sb, r->line, false);
+            cbm_tree_cell_int(sb, r->start_byte, false);
+            cbm_tree_cell_int(sb, r->end_byte, false);
+            cbm_tree_cell_str(sb, r->reason, false);
+        }
+    }
+    if (trace_unresolved_more(page, shown)) {
+        cbm_tree_scalar_int(sb, "unresolved_callers_next_offset", page->offset + shown);
+        if (shown == 0) {
+            cbm_tree_scalar_bool(sb, "unresolved_callers_requires_higher_budget", true);
+        }
+    }
+}
+
+static void trace_unresolved_json(yyjson_mut_doc *doc, yyjson_mut_val *root,
+                                  const trace_unresolved_t *page, int shown) {
+    if (!page->requested) {
+        return;
+    }
+    if (page->unavailable) {
+        yyjson_mut_obj_add_bool(doc, root, "unresolved_callers_unavailable", true);
+        return;
+    }
+    yyjson_mut_obj_add_int(doc, root, "unresolved_callers_total", page->total);
+    if (page->incomplete) {
+        yyjson_mut_obj_add_bool(doc, root, "unresolved_callers_incomplete", true);
+    }
+    yyjson_mut_val *rows = yyjson_mut_arr(doc);
+    for (int i = 0; i < shown; i++) {
+        const cbm_unresolved_call_t *r = &page->rows[i];
+        yyjson_mut_val *row = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, row, "caller", r->caller_qn);
+        yyjson_mut_obj_add_str(doc, row, "file", r->rel_path);
+        yyjson_mut_obj_add_int(doc, row, "line", r->line);
+        yyjson_mut_obj_add_uint(doc, row, "start_byte", r->start_byte);
+        yyjson_mut_obj_add_uint(doc, row, "end_byte", r->end_byte);
+        yyjson_mut_obj_add_str(doc, row, "reason", r->reason);
+        yyjson_mut_arr_add_val(rows, row);
+    }
+    yyjson_mut_obj_add_val(doc, root, "unresolved_callers", rows);
+    if (trace_unresolved_more(page, shown)) {
+        yyjson_mut_obj_add_int(doc, root, "unresolved_callers_next_offset", page->offset + shown);
+        if (shown == 0) {
+            yyjson_mut_obj_add_bool(doc, root, "unresolved_callers_requires_higher_budget", true);
+        }
+    }
+}
+
+/* Yield speculative rows before dropping confirmed graph data. */
+static bool trace_reduce_optional(trace_unresolved_t *page, bool graph_fields, bool *omitted) {
+    if (page->shown > 0) {
+        page->shown /= PAIR_LEN;
+        return page->shown > 0 || graph_fields;
+    }
+    *omitted = true;
+    return false;
+}
+
 static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
     char *func_name = cbm_mcp_get_string_arg(args, "function_name");
     char *project = get_project_arg(args);
@@ -14064,6 +14183,11 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
     const char *out_relation = unresolved_out ? "unknown" : (tr_out.truncated ? "gte" : "eq");
     const char *in_relation = unresolved_in ? "unknown" : (tr_in.truncated ? "gte" : "eq");
 
+    trace_unresolved_t unresolved = trace_unresolved_load(store, project, &coverage_scope,
+                                                          trace_includes_calls, args, trace_limit);
+    bool graph_fields = emit_optional_fields;
+    emit_optional_fields |= unresolved.shown > 0;
+
 render_trace_output:;
     int rows_left = row_target;
     out_len = requested_out_len < rows_left ? requested_out_len : rows_left;
@@ -14200,6 +14324,7 @@ render_trace_output:;
             }
         }
         trace_remotes_tree(&sb, &remote_in, list_remotes);
+        trace_unresolved_tree(&sb, &unresolved, unresolved.shown);
         if (trace_truncated) {
             cbm_tree_scalar_bool(&sb, "truncated", true);
             cbm_tree_scalar_bool(&sb, "has_more", more_rows);
@@ -14302,6 +14427,7 @@ render_trace_output:;
             }
         }
         trace_remotes_json(doc, root, &remote_in, list_remotes);
+        trace_unresolved_json(doc, root, &unresolved, unresolved.shown);
         if (trace_truncated) {
             yyjson_mut_obj_add_bool(doc, root, "truncated", true);
             yyjson_mut_obj_add_bool(doc, root, "has_more", more_rows);
@@ -14357,8 +14483,8 @@ render_trace_output:;
             goto render_trace_output;
         }
         if (emit_optional_fields) {
-            emit_optional_fields = false;
-            optional_fields_omitted = true;
+            emit_optional_fields =
+                trace_reduce_optional(&unresolved, graph_fields, &optional_fields_omitted);
             goto render_trace_output;
         }
         trace_remotes_t *longer = remote_in.shown > remote_out.shown ? &remote_in : &remote_out;
@@ -14390,6 +14516,7 @@ render_trace_output:;
                     cbm_tree_scalar_str(&floor, "callers_total_relation", in_relation);
                 }
                 trace_remotes_tree(&floor, &remote_in, list_remotes);
+                trace_unresolved_tree(&floor, &unresolved, 0);
                 cbm_tree_scalar_bool(&floor, "has_more", floor_has_more);
                 if (floor_has_more) {
                     cbm_tree_scalar_bool(&floor, "continuation_requires_higher_budget", true);
@@ -14428,6 +14555,7 @@ render_trace_output:;
                     yyjson_mut_obj_add_str(floor_doc, floor, "callers_total_relation", in_relation);
                 }
                 trace_remotes_json(floor_doc, floor, &remote_in, list_remotes);
+                trace_unresolved_json(floor_doc, floor, &unresolved, 0);
                 yyjson_mut_obj_add_bool(floor_doc, floor, "has_more", floor_has_more);
                 if (floor_has_more) {
                     yyjson_mut_obj_add_bool(floor_doc, floor, "continuation_requires_higher_budget",
@@ -14501,6 +14629,7 @@ trace_output_ready:
     free(direction);
     free(mode);
     free(param_name);
+    cbm_store_unresolved_calls_free(unresolved.rows, unresolved.count);
     trace_possibles_free(&possibles);
     trace_possible_callers_free(&possible_callers);
     trace_remotes_free(&remote_in);
