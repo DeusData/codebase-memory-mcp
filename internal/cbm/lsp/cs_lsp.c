@@ -842,13 +842,33 @@ static void cs_register_seed(CBMTypeRegistry *reg, CBMArena *arena) {
     }
 }
 
+/* The method `method_name` that `type_qn` itself declares. `#if` around a brace
+ * can tear a class apart in the parse: its methods then belong to no class, but
+ * to the file, which is named like the class (`d/Dep.cs` has d.Dep.Go). */
+static const CBMRegisteredFunc *cs_declared_method(CSLSPContext *ctx, const char *type_qn,
+                                                   const char *method_name) {
+    const CBMRegisteredFunc *f = cbm_registry_lookup_method(ctx->registry, type_qn, method_name);
+    const char *name = strrchr(type_qn, '.');
+    const char *folder = name;
+    while (folder && folder > type_qn && folder[-1] != '.') {
+        folder--;
+    }
+    if (!f && folder && folder > type_qn) {
+        const char *file = cs_probe_qn(ctx, type_qn, (size_t)(folder - type_qn - 1), name + 1);
+        f = cbm_registry_lookup_func(ctx->registry,
+                                     cs_probe_qn(ctx, file, strlen(file), method_name));
+        f = f && !f->receiver_type ? f : NULL;
+    }
+    return f;
+}
+
 /* Look up a method on a type, walking inheritance chain. */
 const CBMRegisteredFunc *cs_lookup_method(CSLSPContext *ctx, const char *type_qn,
                                           const char *method_name) {
     if (!type_qn || !method_name)
         return NULL;
 
-    const CBMRegisteredFunc *f = cbm_registry_lookup_method(ctx->registry, type_qn, method_name);
+    const CBMRegisteredFunc *f = cs_declared_method(ctx, type_qn, method_name);
     if (f)
         return f;
 
@@ -863,7 +883,7 @@ const CBMRegisteredFunc *cs_lookup_method(CSLSPContext *ctx, const char *type_qn
     const CBMRegisteredType *twins[CS_LSP_PARENT_WALK_MAX] = {0};
     int twin_count = cs_namespace_twins(ctx, t, twins, CS_LSP_PARENT_WALK_MAX);
     for (int k = 0; k < twin_count; k++) {
-        f = cbm_registry_lookup_method(ctx->registry, twins[k]->qualified_name, method_name);
+        f = cs_declared_method(ctx, twins[k]->qualified_name, method_name);
         if (f)
             return f;
     }
@@ -897,7 +917,7 @@ const CBMRegisteredFunc *cs_lookup_method(CSLSPContext *ctx, const char *type_qn
             continue;
         visited[visited_count++] = parent;
 
-        f = cbm_registry_lookup_method(ctx->registry, parent, method_name);
+        f = cs_declared_method(ctx, parent, method_name);
         if (f)
             return f;
 

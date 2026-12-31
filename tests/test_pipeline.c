@@ -43973,13 +43973,16 @@ typedef void (*cs_route_probe_t)(cbm_store_t *s, const char *proj, bool *out);
  * resolve bases and calls on separate paths. */
 static int cs_index_on_route(const char *const *files, const char *const *contents, int n,
                              bool parallel, cs_route_probe_t probe, bool *out) {
-    enum { CS_FILLERS = 52, CS_MAX_FILES = 4 };
+    enum { CS_FILLERS = 52, CS_MAX_FILES = 16 };
     static char names[CS_FILLERS][32];
     static char bodies[CS_FILLERS][96];
     const char *all_files[CS_FILLERS + CS_MAX_FILES];
     const char *all_contents[CS_FILLERS + CS_MAX_FILES];
     int count = 0;
-    for (int i = 0; i < n && i < CS_MAX_FILES; i++) {
+    if (n > CS_MAX_FILES) {
+        return -1;
+    }
+    for (int i = 0; i < n; i++) {
         all_files[count] = files[i];
         all_contents[count] = contents[i];
         count++;
@@ -44303,6 +44306,102 @@ TEST(pipeline_csharp_member_of_cross_file_base_incremental_issue2876) {
     ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
     ASSERT_TRUE(got[0]);
     ASSERT_FALSE(got[1]);
+    PASS();
+}
+
+/* A call that has to be in the graph, or must not be. */
+typedef struct {
+    const char *caller;
+    const char *callee;
+    bool wanted;
+} cs_wanted_call_t;
+static const cs_wanted_call_t *g_cs_wanted;
+static int g_cs_wanted_count;
+
+static void cs_probe_wanted(cbm_store_t *s, const char *proj, bool *out) {
+    out[0] = true;
+    for (int i = 0; i < g_cs_wanted_count; i++) {
+        const cs_wanted_call_t *w = &g_cs_wanted[i];
+        if (cs_arity_edge(s, proj, w->caller, w->callee, "CALLS") != w->wanted) {
+            printf("  %s %s %s\n", w->caller, w->wanted ? "misses" : "calls", w->callee);
+            out[0] = false;
+        }
+    }
+}
+
+/* Whether the files give these calls on the sequential and the parallel route. */
+static bool cs_calls_on_routes(const char *const *files, const char *const *contents, int n,
+                               const cs_wanted_call_t *calls, int call_count) {
+    bool seq = false;
+    bool par = false;
+    g_cs_wanted = calls;
+    g_cs_wanted_count = call_count;
+    return cs_index_on_route(files, contents, n, false, cs_probe_wanted, &seq) == 0 &&
+           cs_index_on_route(files, contents, n, true, cs_probe_wanted, &par) == 0 && seq && par;
+}
+
+static const char *const cs_torn_files[] = {"Aaa.cs", "Grand.cs", "d/Torn.cs", "d/TornBase.cs",
+                                            "Use.cs"};
+static const char *const cs_torn_contents[] = {("namespace N.Aaa;\n"
+                                                "\n"
+                                                "public class Aaa\n"
+                                                "{\n"
+                                                "    public void Own() { }\n"
+                                                "    public void Deep() { }\n"
+                                                "    public void Up() { }\n"
+                                                "    public void Get() { }\n"
+                                                "}\n"),
+                                               ("namespace N.G;\n"
+                                                "\n"
+                                                "public class Grand\n"
+                                                "{\n"
+                                                "    public virtual void Own() { }\n"
+                                                "    public void Deep() { }\n"
+                                                "}\n"),
+                                               ("namespace N.D\n"
+                                                "{\n"
+                                                "public partial class Torn\n"
+                                                "{\n"
+                                                "    public void Cut(int x)\n"
+                                                "    {\n"
+                                                "#if NET\n"
+                                                "        foreach (var y in Ys()) {\n"
+                                                "            if (y) {\n"
+                                                "#else\n"
+                                                "        while (x > 1) {\n"
+                                                "#endif\n"
+                                                "            Own();\n"
+                                                "        }\n"
+                                                "    }\n"
+                                                "    public override void Own() { }\n"
+                                                "}\n"
+                                                "}\n"),
+                                               ("using N.G;\n"
+                                                "\n"
+                                                "namespace N.D;\n"
+                                                "\n"
+                                                "public partial class Torn : Grand\n"
+                                                "{\n"
+                                                "}\n"),
+                                               ("using N.D;\n"
+                                                "\n"
+                                                "namespace N.U;\n"
+                                                "\n"
+                                                "public class Use\n"
+                                                "{\n"
+                                                "    public void Cut(Torn t) { t.Own(); }\n"
+                                                "    public void OfBase(Torn t) { t.Deep(); }\n"
+                                                "}\n")};
+static const cs_wanted_call_t cs_torn_calls[] = {{"Use.Use.Cut", "d.Torn.Own", true},
+                                                 {"Use.Use.Cut", "Grand.Grand.Own", false},
+                                                 {"Use.Use.OfBase", "Grand.Grand.Deep", true}};
+
+/* With both sides of #if the braces do not close, and the parse has no class in
+ * d/Torn.cs: Own is a function of the file. A call on Torn still goes to it, and
+ * a method Torn does not have to the base. */
+TEST(pipeline_csharp_method_torn_off_its_class_goes_before_a_base) {
+    ASSERT_TRUE(cs_calls_on_routes(cs_torn_files, cs_torn_contents, 5, cs_torn_calls,
+                                   (int)(sizeof(cs_torn_calls) / sizeof(cs_torn_calls[0]))));
     PASS();
 }
 
@@ -61679,6 +61778,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_calls_through_generic_base_bind);
     RUN_TEST(pipeline_csharp_calls_inside_nested_type_issue2876);
     RUN_TEST(pipeline_csharp_member_of_cross_file_base_issue2876);
+    RUN_TEST(pipeline_csharp_method_torn_off_its_class_goes_before_a_base);
     RUN_TEST(pipeline_csharp_member_of_cross_file_base_incremental_issue2876);
     RUN_TEST(pipeline_base_with_constructor_inherits_sequential_issue2874);
     RUN_TEST(pipeline_base_with_constructor_inherits_parallel_issue2874);
