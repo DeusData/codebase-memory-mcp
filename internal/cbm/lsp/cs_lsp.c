@@ -1658,17 +1658,44 @@ static const CBMType *cs_eval_member_access_type(CSLSPContext *ctx, TSNode node)
     if (!type_qn)
         return cbm_type_unknown();
     const CBMRegisteredType *rt = cs_lookup_type_qn(ctx, type_qn);
-    if (rt && rt->field_names) {
-        for (int i = 0; rt->field_names[i]; i++) {
-            if (strcmp(rt->field_names[i], fname) == 0) {
-                if (rt->field_types && rt->field_types[i]) {
-                    const CBMType *ft = rt->field_types[i];
-                    if (recv->kind == CBM_TYPE_TEMPLATE && rt->type_param_names &&
+    /* Walk the receiver type and its base types (BFS, bounded) so inherited
+     * cross-file fields and properties resolve too (#3457). */
+    const char *f_frontier[CS_LSP_PARENT_WALK_MAX];
+    int f_count = 0;
+    f_frontier[f_count++] = type_qn;
+    for (int fi = 0; fi < f_count; fi++) {
+        const CBMRegisteredType *cur = cs_lookup_type_qn(ctx, f_frontier[fi]);
+        if (!cur) {
+            continue;
+        }
+        if (cur->field_names && cur->field_types) {
+            for (int i = 0; cur->field_names[i]; i++) {
+                if (strcmp(cur->field_names[i], fname) == 0 && cur->field_types[i]) {
+                    const CBMType *ft = cur->field_types[i];
+                    if (fi == 0 && recv->kind == CBM_TYPE_TEMPLATE && cur->type_param_names &&
                         recv->data.template_type.template_args) {
-                        return cs_substitute_type_params(ctx->arena, ft, rt->type_param_names,
+                        return cs_substitute_type_params(ctx->arena, ft, cur->type_param_names,
                                                          recv->data.template_type.template_args);
                     }
                     return ft;
+                }
+            }
+        }
+        if (cur->embedded_types) {
+            for (int e = 0; cur->embedded_types[e] && f_count < CS_LSP_PARENT_WALK_MAX; e++) {
+                const char *parent = cs_resolve_type_name(ctx, cur->embedded_types[e]);
+                if (!parent) {
+                    continue;
+                }
+                bool seen = false;
+                for (int k = 0; k < f_count; k++) {
+                    if (strcmp(f_frontier[k], parent) == 0) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) {
+                    f_frontier[f_count++] = parent;
                 }
             }
         }
@@ -4201,6 +4228,11 @@ static void cs_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, CBMLSPDe
             rt.namespace_qn = cs_top_level_namespace(d->qualified_name, rt.short_name,
                                                      d->def_module_qn, d->namespace_name);
             rt.is_interface = d->is_interface || (strcmp(d->label, "Interface") == 0);
+            if (d->type_params && *d->type_params) {
+                int ntp = 0;
+                rt.type_param_names =
+                    (const char **)cbm_str_split(arena, d->type_params, '|', &ntp);
+            }
             if (d->embedded_types && *d->embedded_types) {
                 /* Parse "|"-separated list. */
                 int n = 1;
@@ -4278,6 +4310,71 @@ static bool cs_def_is_type(const CBMLSPDef *d) {
                         strcmp(d->label, "Enum") == 0 || strcmp(d->label, "Type") == 0);
 }
 
+/* Attach cross-file field and property types ("name:type|...") onto each
+ * already-registered C# type. Runs after the first cbm_registry_finalize() so
+ * type-name resolution uses O(1) hash buckets, with the declaring type's own
+ * module, enclosing class, and declared namespace in scope (#3457). */
+static void cs_register_type_fields(CBMArena *arena, CBMTypeRegistry *reg, const CBMLSPDef *defs,
+                                    int def_count) {
+    if (!arena || !reg || !defs || def_count <= 0) {
+        return;
+    }
+    for (int i = 0; i < def_count; i++) {
+        const CBMLSPDef *d = &defs[i];
+        if (!d->qualified_name || !d->field_defs || !d->field_defs[0] || !cs_def_is_type(d)) {
+            continue;
+        }
+        CBMRegisteredType *slot = cbm_registry_first_own_type(reg, d->qualified_name);
+        if (!slot || slot->field_names) {
+            continue;
+        }
+        int raw_count = 0;
+        char **entries = cbm_str_split(arena, d->field_defs, '|', &raw_count);
+        if (!entries || raw_count <= 0) {
+            continue;
+        }
+        const char **names =
+            (const char **)cbm_arena_alloc(arena, (size_t)(raw_count + 1) * sizeof(*names));
+        const CBMType **types =
+            (const CBMType **)cbm_arena_alloc(arena, (size_t)(raw_count + 1) * sizeof(*types));
+        if (!names || !types) {
+            continue;
+        }
+        CSLSPContext parser_ctx = {0};
+        parser_ctx.arena = arena;
+        parser_ctx.registry = reg;
+        parser_ctx.module_qn = d->def_module_qn;
+        parser_ctx.enclosing_class_qn = d->qualified_name;
+        if (d->namespace_name && d->namespace_name[0]) {
+            cs_namespace_push(&parser_ctx, d->namespace_name);
+        }
+        int kept = 0;
+        for (int j = 0; j < raw_count; j++) {
+            const char *entry = entries[j];
+            const char *colon = entry ? strchr(entry, ':') : NULL;
+            if (!colon || colon == entry || !colon[1]) {
+                continue;
+            }
+            const char *fname = cbm_arena_strndup(arena, entry, (size_t)(colon - entry));
+            const char *ftext = colon + 1;
+            const CBMType *own = cs_method_type_param(arena, slot->type_param_names, ftext);
+            const CBMType *ftype = own ? own : cs_parse_return_type_text(&parser_ctx, ftext);
+            if (!fname) {
+                continue;
+            }
+            names[kept] = fname;
+            types[kept] = ftype ? ftype : cbm_type_unknown();
+            kept++;
+        }
+        if (kept > 0) {
+            names[kept] = NULL;
+            types[kept] = NULL;
+            slot->field_names = names;
+            slot->field_types = types;
+        }
+    }
+}
+
 CBMTypeRegistry *cbm_cs_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, int def_count) {
     if (!arena)
         return NULL;
@@ -4319,6 +4416,7 @@ CBMTypeRegistry *cbm_cs_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, i
     }
     cs_register_lsp_defs(arena, reg, cs, type_count);
     cbm_registry_finalize(reg);
+    cs_register_type_fields(arena, reg, cs, type_count);
     if (total > type_count) { /* cs is NULL for an empty corpus: no offset */
         cs_register_lsp_defs(arena, reg, cs + type_count, total - type_count);
     }
@@ -4397,6 +4495,7 @@ void cbm_run_cs_lsp_cross(CBMArena *arena, const char *source, int source_len,
     /* Finalize registry — O(1) lookups. See go_lsp.c "3c. Finalize"
      * comment for the rationale. */
     cbm_registry_finalize(&reg);
+    cs_register_type_fields(arena, &reg, defs, def_count);
 
     CSLSPContext ctx;
     cs_lsp_init(&ctx, arena, source, source_len, &reg, module_qn, out);

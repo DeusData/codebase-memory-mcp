@@ -5671,7 +5671,10 @@ static const pxc_engine_t pxc_engines[] = {
      .langs = {CBM_LANG_CSHARP},
      .lang_count = 1,
      .build_registry = cbm_cs_build_cross_registry,
-     .run_with_registry = pxc_cs_run_registry},
+     .run_with_registry = pxc_cs_run_registry,
+     .field_source = PXC_FIELDS_DEFS,
+     .field_owner_label = "Class",
+     .field_owner_label_alt = "Interface"},
     {.name = "ts",
      .langs = {CBM_LANG_JAVASCRIPT, CBM_LANG_TYPESCRIPT, CBM_LANG_TSX},
      .lang_count = 3,
@@ -6208,6 +6211,9 @@ static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_e
                 continue;
             }
             const char *type = fd->return_type;
+            if (bs && bs->lang == CBM_LANG_CSHARP && strchr(type, '|')) {
+                continue;
+            }
             if (bs && bs->lang == CBM_LANG_RUST) {
                 if (strchr(type, '|')) {
                     continue;
