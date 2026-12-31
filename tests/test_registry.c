@@ -2592,6 +2592,53 @@ TEST(registry_receiver_gate_judges_type_roots_at_import_fallback) {
     PASS();
 }
 
+/* Python: the same exit in a file with imports. The receiver names a class, so
+ * a method of another class that only shares the name is no answer. Whatever
+ * the imports reach, a value as the receiver, a class that is the method's
+ * own, and every other language without a gate keep their pick. */
+TEST(registry_python_type_root_judged_at_import_fallback) {
+    const char *mod = "proj.shop.views";
+    const char *order = "proj.shop.models.Order.create";
+    const char *keys[] = {"Form"};
+    const char *elsewhere[] = {"proj.forms.Form"};
+    const char *models[] = {"proj.shop.models.Order"};
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add_lang(r, "create", order, "Method", CBM_LANG_PYTHON, false);
+    cbm_registry_add_lang(r, "create", "proj.jobs.queue.Queue.create", "Method", CBM_LANG_PYTHON,
+                          false);
+    static const struct {
+        const char *callee;
+        bool reaches; /* the file imports what the pick belongs to */
+        CBMLanguage lang;
+        bool bound;
+    } cases[] = {
+        {"Author.objects.create", false, CBM_LANG_PYTHON, false},
+        {"Author.create", false, CBM_LANG_PYTHON, false},
+        {"Order.objects.create", false, CBM_LANG_PYTHON, true},
+        {"Author.objects.create", true, CBM_LANG_PYTHON, true},
+        {"author.create", false, CBM_LANG_PYTHON, true},
+        {"AUTHOR_SET.create", false, CBM_LANG_PYTHON, true},
+        {"Author.objects.create", false, CBM_LANG_KOTLIN, true},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cbm_resolution_t res = cbm_registry_resolve_call_lang(
+            r, cases[i].callee, mod, keys, cases[i].reaches ? models : elsewhere, 1, cases[i].lang);
+        if (cases[i].bound ? !gate_bound(&res, order) : !gate_empty(&res)) {
+            printf("  case %d: %s\n", (int)i, res.qualified_name ? res.qualified_name : "(none)");
+            wrong++;
+        }
+    }
+    /* The reference resolver keeps its answer. */
+    cbm_resolution_t ref = cbm_registry_resolve_lang(r, "Author.objects.create", mod, keys,
+                                                     elsewhere, 1, CBM_LANG_PYTHON);
+    bool kept = gate_bound(&ref, order);
+    cbm_registry_free(r);
+    ASSERT_EQ(wrong, 0);
+    ASSERT_TRUE(kept);
+    PASS();
+}
+
 /* Scala: a method declared in the calling file outranks an imported namesake.
  * Since Scala imports resolve (#2360), Strategy 4 keeps only the
  * import-reachable candidates, and a method of the calling file itself is
@@ -5825,6 +5872,7 @@ SUITE(registry) {
     RUN_TEST(registry_receiver_gate_judges_value_receivers);
     RUN_TEST(registry_receiver_gate_runs_by_measured_language);
     RUN_TEST(registry_receiver_gate_judges_type_roots_at_import_fallback);
+    RUN_TEST(registry_python_type_root_judged_at_import_fallback);
     RUN_TEST(registry_scala_same_file_candidate_outranks_imported_namesake);
     RUN_TEST(call_onto_field_follows_language_and_shape);
     RUN_TEST(visual_basic_member_call_onto_field_drops_weak_name_picks);
