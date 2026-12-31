@@ -368,8 +368,7 @@ TEST(coverage_detail_complete_row_names_every_candidate) {
     ASSERT_TRUE(found);
     cbm_coverage_row_t *got = NULL;
     int count = 0;
-    ASSERT_EQ(cbm_store_coverage_get_path(s, project, "src/a.spec.ts", &got, &count),
-              CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_coverage_get_path(s, project, "src/a.spec.ts", &got, &count), CBM_STORE_OK);
     ASSERT_EQ(count, 1);
     ASSERT_STR_EQ(got[0].detail, reference);
     cbm_store_free_coverage(got, count);
@@ -380,7 +379,96 @@ TEST(coverage_detail_complete_row_names_every_candidate) {
     PASS();
 }
 
+/* A row whose sites repeat a long name is rebuilt up to the limit of the
+ * documented text and not past it. */
+static char *cd_repeating_row(size_t caller_len, int sites) {
+    enum { SITE_ROOM = 24 };
+    size_t cap = caller_len + (size_t)sites * SITE_ROOM + 128;
+    char *row = malloc(cap);
+    if (!row) {
+        return NULL;
+    }
+    size_t n = (size_t)snprintf(row, cap, "[{\"v\":2,\"callers\":[\"");
+    memset(row + n, 'c', caller_len);
+    n += caller_len;
+    n += (size_t)snprintf(row + n, cap - n,
+                          "\"],\"reasons\":[\"r\"],\"leaves\":[\"g\"],\"candidates\":[]}");
+    for (int i = 0; i < sites; i++) {
+        n += (size_t)snprintf(row + n, cap - n, ",[0,0,1,2,0,0,0]");
+    }
+    (void)snprintf(row + n, cap - n, "]");
+    return row;
+}
+
+TEST(coverage_detail_rebuilt_text_is_limited) {
+    enum { CALLER = 10000 };
+    char *fits = cd_repeating_row(CALLER, 100);
+    char *over = cd_repeating_row(CALLER, 110);
+    ASSERT_NOT_NULL(fits);
+    ASSERT_NOT_NULL(over);
+    size_t len = 0;
+    char *text = cbm_unresolved_detail_text(fits, CBM_MEM_CLASS_OTHER, &len);
+    ASSERT_NOT_NULL(text);
+    ASSERT_TRUE(len > (size_t)CALLER * 100);
+    cbm_free(CBM_MEM_CLASS_OTHER, text);
+    text = cbm_unresolved_detail_text(over, CBM_MEM_CLASS_OTHER, NULL);
+    ASSERT_NULL(text);
+    free(fits);
+    free(over);
+    /* A list with a nested value has no constant-time positions. */
+    ASSERT_NULL(cbm_unresolved_detail_text("[{\"v\":2,\"callers\":[\"m\",[]],\"reasons\":[\"r\"],"
+                                           "\"leaves\":[\"g\"],\"candidates\":[]},[0,0,1,2,0,0,0]]",
+                                           CBM_MEM_CLASS_OTHER, NULL));
+    PASS();
+}
+
+/* A compact row that cannot be read answers "unknown", never "no sites". */
+TEST(coverage_detail_unreadable_row_is_not_empty) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    const char *project = "unreadable-rows";
+    ASSERT_EQ(cbm_store_upsert_project(s, project, "/tmp/unreadable-rows"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_upsert_file_hash(s, project, "a.ts", "h1", 0, 0), CBM_STORE_OK);
+    cbm_coverage_row_t row = {
+        .rel_path = "a.ts", .kind = "unresolved_calls", .detail = CD_HEAD ",[9,0,1,2,0,0,0]]"};
+    ASSERT_EQ(cbm_store_coverage_replace(s, project, &row, 1), CBM_STORE_OK);
+    cbm_coverage_row_t *got = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_store_coverage_get_path(s, project, "a.ts", &got, &count), CBM_STORE_OK);
+    ASSERT_EQ(count, 1);
+    ASSERT_STR_EQ(got[0].detail, "[{\"truncated\":true}]");
+    cbm_store_free_coverage(got, count);
+    cbm_unresolved_call_t *sites = NULL;
+    int total = 0;
+    int rc =
+        cbm_store_unresolved_calls_by_leaf(s, project, "g", true, 0, 10, &sites, &count, &total);
+    cbm_store_unresolved_calls_free(sites, count);
+    ASSERT_TRUE(rc != CBM_STORE_OK);
+    cbm_store_close(s);
+    PASS();
+}
+
+/* What the header's lists can stand for: a leaf or a candidate, both UTF-8. */
+TEST(coverage_detail_can_name_needs_utf8_text) {
+    ASSERT_TRUE(cbm_unresolved_detail_can_name("save", NULL));
+    ASSERT_TRUE(cbm_unresolved_detail_can_name("", "m.save"));
+    ASSERT_TRUE(cbm_unresolved_detail_can_name("caf\xc3\xa9", "\xe4\xb8\xad.\xf0\x9f\x98\x80"));
+    ASSERT_FALSE(cbm_unresolved_detail_can_name("", NULL));
+    ASSERT_FALSE(cbm_unresolved_detail_can_name(NULL, ""));
+    static const char *const broken[] = {"\xe9",         "a\x80",        "\xc0\xaf",
+                                         "\xe4\xb8",     "\xed\xa0\x80", "\xf4\x90\x80\x80",
+                                         "\xf8\x88\x80", "\xe0\x80\x80", "\xff\xfe"};
+    for (size_t i = 0; i < sizeof(broken) / sizeof(broken[0]); i++) {
+        ASSERT_FALSE(cbm_unresolved_detail_can_name(broken[i], NULL));
+        ASSERT_FALSE(cbm_unresolved_detail_can_name("save", broken[i]));
+    }
+    PASS();
+}
+
 SUITE(coverage_detail) {
+    RUN_TEST(coverage_detail_rebuilt_text_is_limited);
+    RUN_TEST(coverage_detail_unreadable_row_is_not_empty);
+    RUN_TEST(coverage_detail_can_name_needs_utf8_text);
     RUN_TEST(coverage_detail_complete_row_names_every_candidate);
     RUN_TEST(coverage_detail_rebuilds_documented_text);
     RUN_TEST(coverage_detail_keeps_escapes_and_unicode);

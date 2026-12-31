@@ -465,6 +465,8 @@ const char *cbm_registry_resolve_python_class_body_base(const cbm_registry_t *r,
                                                         const char *base, CBMLanguage lang);
 #ifdef CBM_ENABLE_TEST_SEAMS
 void cbm_pxc_test_import_probe_fail_after(int successful_allocations);
+/* Slots this thread has looked at while joining unresolved sites to calls, cumulative. */
+uint64_t cbm_pipeline_test_unresolved_carrier_probes(void);
 #endif
 
 /* ── Shared pipeline constants ─────────────────────────────────── */

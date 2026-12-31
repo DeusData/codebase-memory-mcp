@@ -1138,23 +1138,43 @@ typedef struct {
     uint32_t cap; /* a power of two, at least twice the sites */
 } unresolved_carriers_t;
 
-static uint32_t unresolved_span_hash(uint32_t start, uint32_t end, uint32_t origin) {
-    uint64_t h = (uint64_t)start * 0x9E3779B97F4A7C15ULL;
+/* The leaf is part of the hash: the sites of one macro expansion share a span. */
+static uint32_t unresolved_site_hash(const char *leaf, uint32_t start, uint32_t end,
+                                     uint32_t origin) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (const unsigned char *c = (const unsigned char *)leaf; *c; c++) {
+        h = (h ^ *c) * 0x100000001B3ULL;
+    }
+    h ^= (uint64_t)start * 0x9E3779B97F4A7C15ULL;
     h ^= (uint64_t)end * 0xC2B2AE3D27D4EB4FULL;
     h ^= (uint64_t)origin * 0x165667B19E3779F9ULL;
     h ^= h >> 31;
     return (uint32_t)h;
 }
 
-/* The slot of (leaf, span, origin): its entry, or the empty slot it would take. */
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+static _Thread_local uint64_t g_unresolved_carrier_probes;
+uint64_t cbm_pipeline_test_unresolved_carrier_probes(void) {
+    return g_unresolved_carrier_probes;
+}
+#define UNRESOLVED_CARRIER_PROBE() (g_unresolved_carrier_probes++)
+#else
+#define UNRESOLVED_CARRIER_PROBE() ((void)0)
+#endif
+
+/* The slot of (leaf, span, origin): its entry, or the empty slot it would take.
+ * NULL for a site without a span (C and C++ sites, for example): only a call's
+ * span can join it, so it has no carrier and takes no slot. */
 static unresolved_carrier_t *unresolved_carrier_slot(const unresolved_carriers_t *t,
                                                      const char *leaf, uint32_t start, uint32_t end,
                                                      uint32_t origin) {
-    if (!t->cap) {
+    if (!t->cap || end <= start) {
         return NULL;
     }
     uint32_t mask = t->cap - SKIP_ONE;
-    for (uint32_t i = unresolved_span_hash(start, end, origin) & mask;; i = (i + SKIP_ONE) & mask) {
+    for (uint32_t i = unresolved_site_hash(leaf, start, end, origin) & mask;;
+         i = (i + SKIP_ONE) & mask) {
+        UNRESOLVED_CARRIER_PROBE();
         unresolved_carrier_t *s = &t->slots[i];
         if (!s->leaf || (s->start == start && s->end == end && s->origin == origin &&
                          strcmp(s->leaf, leaf) == 0)) {
@@ -1187,8 +1207,10 @@ typedef struct {
     int unlisted_cap;
     size_t json_bytes;
     bool truncated;
-    /* Those names outgrew their budget: the row is collected again without
-     * them (unresolved_collect_capped). */
+    /* One of those sites has no name the header can hold. */
+    bool names_unusable;
+    /* That, or the names outgrew their budget: the row is collected again
+     * without them (unresolved_collect_capped). */
     bool names_capped;
 } unresolved_capture_t;
 
@@ -1216,7 +1238,10 @@ static void unresolved_capture_free(unresolved_capture_t *capture) {
  * unless the row is being collected without them. */
 static bool unresolved_add_unlisted(unresolved_capture_t *capture, const char *leaf,
                                     const char *candidate) {
-    return capture->names_capped ||
+    if (!capture->names_capped && !cbm_unresolved_detail_can_name(leaf, candidate)) {
+        capture->names_unusable = true;
+    }
+    return capture->names_capped || capture->names_unusable ||
            cbm_unresolved_detail_add_unlisted(capture->detail, leaf, candidate);
 }
 
@@ -1458,12 +1483,12 @@ static bool unresolved_collect_unlisted(unresolved_capture_t *capture, const CBM
 
 static bool unresolved_collect_sites(unresolved_capture_t *capture);
 
-/* The names of a file's dropped sites outgrew their budget (a generated file
- * calling thousands of distinct unresolved functions, say): the row is
- * collected again as an older build wrote it, the listed sites and the marker
- * without those names and without "all", so the candidate side table keeps
- * the empty "may be any" candidate for this file. The one case where it
- * remains. */
+/* The names of a file's dropped sites cannot stand for them: they outgrew their
+ * budget (a generated file calling thousands of distinct unresolved functions,
+ * say), or a site has none the header can hold. The row is collected again as
+ * an older build wrote it, the listed sites and the marker without those names
+ * and without "all", so the candidate side table keeps the empty "may be any"
+ * candidate for this file. */
 static bool unresolved_collect_capped(unresolved_capture_t *capture) {
     cbm_unresolved_detail_free(capture->detail);
     unresolved_seen_free(capture->seen);
@@ -1483,14 +1508,15 @@ static bool unresolved_collect_sites(unresolved_capture_t *capture) {
     if (!capture->truncated) {
         return true;
     }
-    for (int i = 0; !capture->names_capped && i < capture->unlisted_count &&
-                    !unresolved_names_over_budget(capture);
+    for (int i = 0; !capture->names_capped && !capture->names_unusable &&
+                    i < capture->unlisted_count && !unresolved_names_over_budget(capture);
          i++) {
         if (!unresolved_collect_unlisted(capture, capture->unlisted[i])) {
             return false;
         }
     }
-    if (!capture->names_capped && unresolved_names_over_budget(capture)) {
+    if (!capture->names_capped &&
+        (capture->names_unusable || unresolved_names_over_budget(capture))) {
         return unresolved_collect_capped(capture);
     }
     return cbm_unresolved_detail_add_truncated(capture->detail) &&

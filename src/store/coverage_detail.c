@@ -26,7 +26,9 @@ enum {
     JSON_CONTROL_BOUNDARY = 0x20,
     JSON_CONTROL_ESCAPE_BYTES = 6,
     JSON_ESCAPE_BYTES = 2,
-    JSON_RAW_CHAR_BYTES = 1
+    JSON_RAW_CHAR_BYTES = 1,
+    SITE_TEXT_BYTES = 80, /* a documented site's keys and punctuation */
+    UTF8_CONTINUATION_BITS = 6
 };
 
 /* The writer's fallback for a string that is not valid UTF-8: each such byte
@@ -251,6 +253,49 @@ bool cbm_unresolved_detail_add_unlisted(cbm_unresolved_detail_t *d, const char *
                                                  &d->candidate_count, candidate));
 }
 
+/* The code point of the UTF-8 sequence at *at, which moves past it; false when
+ * the bytes there are no valid sequence. */
+static bool utf8_next(const unsigned char **at) {
+    static const struct {
+        unsigned char mask, lead, bits;
+        int more;
+        uint32_t least;
+    } forms[] = {{0x80, 0x00, 0x7F, 0, 0x0},
+                 {0xE0, 0xC0, 0x1F, 1, 0x80},
+                 {0xF0, 0xE0, 0x0F, 2, 0x800},
+                 {0xF8, 0xF0, 0x07, 3, 0x10000}};
+    for (size_t i = 0; i < sizeof(forms) / sizeof(forms[0]); i++) {
+        if ((**at & forms[i].mask) != forms[i].lead) {
+            continue;
+        }
+        uint32_t point = **at & forms[i].bits;
+        (*at)++;
+        for (int n = 0; n < forms[i].more; n++, (*at)++) {
+            if ((**at & 0xC0) != 0x80) {
+                return false;
+            }
+            point = (point << UTF8_CONTINUATION_BITS) | (**at & 0x3F);
+        }
+        return point >= forms[i].least && point <= 0x10FFFF && (point < 0xD800 || point > 0xDFFF);
+    }
+    return false;
+}
+
+static bool is_utf8(const char *text) {
+    const unsigned char *at = (const unsigned char *)text;
+    while (*at) {
+        if (!utf8_next(&at)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool cbm_unresolved_detail_can_name(const char *leaf, const char *candidate) {
+    bool named = (leaf && leaf[0]) || (candidate && candidate[0]);
+    return named && (!leaf || is_utf8(leaf)) && (!candidate || is_utf8(candidate));
+}
+
 size_t cbm_unresolved_detail_unlisted_bytes(const cbm_unresolved_detail_t *d) {
     return d ? d->unlisted_bytes : 0;
 }
@@ -322,16 +367,46 @@ char *cbm_unresolved_detail_write(cbm_unresolved_detail_t *d, size_t *len, bool 
 
 static const char COMPACT_PREFIX[] = "[{\"v\":";
 
+bool cbm_unresolved_detail_is_compact(const char *detail) {
+    return detail && strncmp(detail, COMPACT_PREFIX, sizeof(COMPACT_PREFIX) - 1) == 0;
+}
+
 static bool text_copy(yyjson_mut_doc *doc, yyjson_mut_val *obj, const char *key,
                       yyjson_val *value) {
     return yyjson_is_str(value) &&
            yyjson_mut_obj_add_strncpy(doc, obj, key, yyjson_get_str(value), yyjson_get_len(value));
 }
 
-/* One compact site back to its documented object, keys in the writer's order. */
+/* A header list: strings only, so a position is read in constant time. */
+static bool is_string_list(yyjson_val *list) {
+    size_t idx;
+    size_t max;
+    yyjson_val *entry;
+    if (!yyjson_is_arr(list)) {
+        return false;
+    }
+    yyjson_arr_foreach(list, idx, max, entry) {
+        if (!yyjson_is_str(entry)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Take `bytes` from what the rebuilt text may still hold. */
+static bool take_text(size_t *left, size_t bytes) {
+    if (bytes > *left) {
+        return false;
+    }
+    *left -= bytes;
+    return true;
+}
+
+/* One compact site back to its documented object, keys in the writer's order.
+ * The names a site repeats count against `left` before they are copied. */
 static yyjson_mut_val *site_object(yyjson_mut_doc *doc, yyjson_val *site, yyjson_val *callers,
-                                   yyjson_val *reasons, yyjson_val *leaves,
-                                   yyjson_val *candidates) {
+                                   yyjson_val *reasons, yyjson_val *leaves, yyjson_val *candidates,
+                                   size_t *left) {
     size_t fields = yyjson_arr_size(site);
     if (fields != SITE_FIELDS && fields != SITE_FIELDS_WITH_CANDIDATE) {
         return NULL;
@@ -350,24 +425,30 @@ static yyjson_mut_val *site_object(yyjson_mut_doc *doc, yyjson_val *site, yyjson
         yyjson_get_uint(reason_at) >= yyjson_arr_size(reasons)) {
         return NULL;
     }
+    yyjson_val *caller = yyjson_arr_get(callers, yyjson_get_uint(caller_at));
+    yyjson_val *leaf = yyjson_arr_get(leaves, yyjson_get_uint(leaf_at));
+    yyjson_val *reason = yyjson_arr_get(reasons, yyjson_get_uint(reason_at));
+    if (!take_text(left, SITE_TEXT_BYTES) || !take_text(left, yyjson_get_len(caller)) ||
+        !take_text(left, yyjson_get_len(leaf)) || !take_text(left, yyjson_get_len(reason))) {
+        return NULL;
+    }
     yyjson_mut_val *obj = yyjson_mut_obj(doc);
-    bool ok = obj &&
-              text_copy(doc, obj, "caller", yyjson_arr_get(callers, yyjson_get_uint(caller_at))) &&
-              text_copy(doc, obj, "leaf", yyjson_arr_get(leaves, yyjson_get_uint(leaf_at))) &&
+    bool ok = obj && text_copy(doc, obj, "caller", caller) && text_copy(doc, obj, "leaf", leaf) &&
               yyjson_mut_obj_add_uint(doc, obj, "start_byte", yyjson_get_uint(start)) &&
               yyjson_mut_obj_add_uint(doc, obj, "end_byte", yyjson_get_uint(end)) &&
               yyjson_mut_obj_add_uint(doc, obj, "source_origin", yyjson_get_uint(origin)) &&
-              text_copy(doc, obj, "reason", yyjson_arr_get(reasons, yyjson_get_uint(reason_at)));
+              text_copy(doc, obj, "reason", reason);
     int64_t line_number = yyjson_get_sint(line);
     if (ok && line_number > 0) {
         ok = yyjson_mut_obj_add_int(doc, obj, "line", line_number);
     }
     if (ok && fields == SITE_FIELDS_WITH_CANDIDATE) {
         yyjson_val *candidate_at = yyjson_arr_get(site, SITE_CANDIDATE);
-        ok = yyjson_is_uint(candidate_at) &&
-             yyjson_get_uint(candidate_at) < yyjson_arr_size(candidates) &&
-             text_copy(doc, obj, "candidate",
-                       yyjson_arr_get(candidates, yyjson_get_uint(candidate_at)));
+        yyjson_val *candidate = yyjson_is_uint(candidate_at)
+                                    ? yyjson_arr_get(candidates, yyjson_get_uint(candidate_at))
+                                    : NULL;
+        ok = candidate && take_text(left, yyjson_get_len(candidate)) &&
+             text_copy(doc, obj, "candidate", candidate);
     }
     return ok ? obj : NULL;
 }
@@ -388,8 +469,8 @@ static bool documented_rows(yyjson_mut_doc *out, yyjson_val *root, bool *escaped
     yyjson_val *candidates = yyjson_obj_get(header, "candidates");
     yyjson_val *flag = yyjson_obj_get(header, "u");
     if (!yyjson_is_obj(header) || !yyjson_is_uint(version) ||
-        yyjson_get_uint(version) != DETAIL_VERSION || !yyjson_is_arr(callers) ||
-        !yyjson_is_arr(reasons) || !yyjson_is_arr(leaves) || !yyjson_is_arr(candidates) ||
+        yyjson_get_uint(version) != DETAIL_VERSION || !is_string_list(callers) ||
+        !is_string_list(reasons) || !is_string_list(leaves) || !is_string_list(candidates) ||
         (flag && !yyjson_is_uint(flag))) {
         return false;
     }
@@ -399,6 +480,7 @@ static bool documented_rows(yyjson_mut_doc *out, yyjson_val *root, bool *escaped
         return false;
     }
     yyjson_mut_doc_set_root(out, sites);
+    size_t left = CBM_UNRESOLVED_DETAIL_TEXT_MAX;
     size_t idx;
     size_t max;
     yyjson_val *entry;
@@ -408,7 +490,7 @@ static bool documented_rows(yyjson_mut_doc *out, yyjson_val *root, bool *escaped
         }
         yyjson_mut_val *documented = NULL;
         if (yyjson_is_arr(entry)) {
-            documented = site_object(out, entry, callers, reasons, leaves, candidates);
+            documented = site_object(out, entry, callers, reasons, leaves, candidates, &left);
         } else if (is_truncated_marker(entry)) {
             documented = yyjson_mut_obj(out);
             if (documented && !yyjson_mut_obj_add_bool(out, documented, "truncated", true)) {
@@ -423,7 +505,7 @@ static bool documented_rows(yyjson_mut_doc *out, yyjson_val *root, bool *escaped
 }
 
 char *cbm_unresolved_detail_text(const char *detail, cbm_mem_class_t cls, size_t *len) {
-    if (!detail || strncmp(detail, COMPACT_PREFIX, sizeof(COMPACT_PREFIX) - 1) != 0) {
+    if (!cbm_unresolved_detail_is_compact(detail)) {
         return NULL;
     }
     yyjson_alc alc = detail_allocator(detail_class(cls));

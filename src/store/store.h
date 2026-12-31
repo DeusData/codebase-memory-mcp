@@ -908,8 +908,9 @@ int cbm_store_coverage_get_unresolved_path(cbm_store_t *s, const char *project,
 int cbm_store_unresolved_calls_by_leaf(cbm_store_t *s, const char *project, const char *leaf,
                                        bool include_tests, int offset, int cap,
                                        cbm_unresolved_call_t **out, int *count, int *total);
-/* Whether a file with a site of that name lists only part of its sites, so the
- * page above may miss some. *out is also true on failure. */
+/* Whether a file with a site of that name, listed or dropped, lists only part of
+ * its sites: the page above may miss some, and a dropped site may call any
+ * function of that name. *out is also true on failure. */
 int cbm_store_unresolved_leaf_incomplete(cbm_store_t *s, const char *project, const char *leaf,
                                          bool *out);
 void cbm_store_unresolved_calls_free(cbm_unresolved_call_t *rows, int count);

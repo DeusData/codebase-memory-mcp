@@ -13529,8 +13529,11 @@ static void trace_coverage_query_file(const char *key, void *value, void *userda
     cbm_store_free_coverage(rows, count);
 }
 
+/* A target's callers are inexact when an unresolved site may call it: one that
+ * names it as candidate, or one its row dropped that has its bare name. A
+ * dropped site may have no candidate at all, and the row does not show it. */
 static void trace_coverage_query_candidate(const char *key, void *value, void *userdata) {
-    (void)value;
+    const cbm_node_t *target = value;
     trace_coverage_query_t *query = userdata;
     if (!query->ok || query->match->unresolved_in) {
         return;
@@ -13538,6 +13541,11 @@ static void trace_coverage_query_candidate(const char *key, void *value, void *u
     query->ok =
         cbm_store_coverage_has_unresolved_candidate(query->match->store, query->match->project, key,
                                                     &query->match->unresolved_in) == CBM_STORE_OK;
+    if (query->ok && !query->match->unresolved_in && target->name && target->name[0]) {
+        query->ok = cbm_store_unresolved_leaf_incomplete(
+                        query->match->store, query->match->project, target->name,
+                        &query->match->unresolved_in) == CBM_STORE_OK;
+    }
 }
 
 static bool trace_coverage_query_evidence(trace_coverage_match_t *match,

@@ -32,8 +32,9 @@
  * and the header key "all":1 says the lists are complete. Nothing in the
  * documented text names them; the candidate side table reads them. The
  * capture gives these names a budget of their own (pipeline.c); a file whose
- * dropped sites name more is stored without them and without "all", so its
- * dropped sites may call anything (the empty "may be any" candidate).
+ * dropped sites name more, or one of them has no name the lists can hold
+ * (cbm_unresolved_detail_can_name), is stored without them and without "all",
+ * so its dropped sites may call anything (the empty "may be any" candidate).
  */
 #ifndef CBM_COVERAGE_DETAIL_H
 #define CBM_COVERAGE_DETAIL_H
@@ -45,6 +46,11 @@
 #include <stdint.h>
 
 typedef struct cbm_unresolved_detail cbm_unresolved_detail_t;
+
+/* The most name bytes and fixed text a rebuilt row may hold. The capture keeps a
+ * row's documented text far below it; a stored row that would exceed it is not
+ * rebuilt. */
+enum { CBM_UNRESOLVED_DETAIL_TEXT_MAX = 1024 * 1024 };
 
 /* `cls` below is CBM_MEM_CLASS_RESOLVE (the capture), CBM_MEM_CLASS_STORE (the
  * store's reads) or CBM_MEM_CLASS_OTHER; any other class is charged as OTHER.
@@ -70,6 +76,11 @@ bool cbm_unresolved_detail_add_truncated(cbm_unresolved_detail_t *d);
 bool cbm_unresolved_detail_add_unlisted(cbm_unresolved_detail_t *d, const char *leaf,
                                         const char *candidate);
 
+/* Whether the header's lists can stand for an unlisted site: it has a leaf or a
+ * candidate, and both are valid UTF-8 (one that is not would change how the
+ * listed sites' text is written). */
+bool cbm_unresolved_detail_can_name(const char *leaf, const char *candidate);
+
 /* The JSON bytes (escapes, quotes and separators included) of the names that
  * cbm_unresolved_detail_add_unlisted() added to the header's lists. A name a
  * listed site brought first costs nothing. */
@@ -93,9 +104,13 @@ char *cbm_unresolved_detail_write(cbm_unresolved_detail_t *d, size_t *len, bool 
 
 void cbm_unresolved_detail_free(cbm_unresolved_detail_t *d);
 
+/* Whether a stored row is in the compact form, readable or not. */
+bool cbm_unresolved_detail_is_compact(const char *detail);
+
 /* The documented text of a stored row, charged to `cls` and released with
  * cbm_free(cls, ...). NULL when `detail` is not in the compact form (an older
- * row already is the documented text) or is malformed. */
+ * row already is the documented text), is malformed, or would exceed
+ * CBM_UNRESOLVED_DETAIL_TEXT_MAX. */
 char *cbm_unresolved_detail_text(const char *detail, cbm_mem_class_t cls, size_t *len);
 
 #endif /* CBM_COVERAGE_DETAIL_H */

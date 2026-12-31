@@ -896,7 +896,8 @@ static bool camel_should_split(const char *input, int i) {
 
 /* cbm_unresolved_sites(detail): the documented JSON array of an unresolved_calls
  * row (store/coverage_detail.h) for either stored form, or an empty array when
- * the text is no JSON array. */
+ * the text is no JSON array. A compact row that cannot be read is an error: its
+ * sites are unknown, not absent. */
 static void sqlite_unresolved_sites(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     (void)argc;
     const char *stored = (const char *)sqlite3_value_text(argv[0]);
@@ -904,6 +905,10 @@ static void sqlite_unresolved_sites(sqlite3_context *ctx, int argc, sqlite3_valu
     if (documented) {
         sqlite3_result_text(ctx, documented, CBM_NOT_FOUND, SQLITE_TRANSIENT);
         cbm_free(CBM_MEM_CLASS_STORE, documented);
+        return;
+    }
+    if (cbm_unresolved_detail_is_compact(stored)) {
+        sqlite3_result_error(ctx, "unreadable unresolved_calls row", CBM_NOT_FOUND);
         return;
     }
     yyjson_doc *doc = stored ? yyjson_read(stored, strlen(stored), 0) : NULL;
@@ -5182,6 +5187,8 @@ int cbm_store_unresolved_calls_by_leaf(cbm_store_t *s, const char *project, cons
     return CBM_STORE_OK;
 }
 
+/* The marker is the last entry of a row in either stored form, so the row is
+ * not rebuilt to find it. */
 int cbm_store_unresolved_leaf_incomplete(cbm_store_t *s, const char *project, const char *leaf,
                                          bool *out) {
     if (!out) {
@@ -5195,10 +5202,9 @@ int cbm_store_unresolved_leaf_incomplete(cbm_store_t *s, const char *project, co
         "SELECT EXISTS (SELECT 1 FROM index_unresolved_candidates idx "
         "JOIN index_coverage c ON c.project = idx.project AND c.rel_path = idx.rel_path "
         "AND c.kind = 'unresolved_calls' "
-        "JOIN json_each(cbm_unresolved_sites(c.detail)) j "
         "WHERE idx.project = ?1 AND idx.candidate = '@cbm_bare_leaf:' || ?2 "
-        "AND idx.kind = 'unresolved_calls' "
-        "AND CASE WHEN j.type = 'object' THEN json_extract(j.value, '$.truncated') END = 1);";
+        "AND idx.kind = 'unresolved_calls' AND CASE WHEN json_valid(c.detail) "
+        "THEN IFNULL(json_extract(c.detail, '$[#-1].truncated'), 0) ELSE 1 END = 1);";
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
         store_set_error_sqlite(s, "unresolved leaf completeness prepare");
@@ -5449,11 +5455,15 @@ int cbm_store_coverage_replace(cbm_store_t *s, const char *project, const cbm_co
 }
 
 /* A targeted read returns an unresolved_calls row as its documented text
- * (store/coverage_detail.h), whichever form it is stored in. */
+ * (store/coverage_detail.h), whichever form it is stored in; a compact row that
+ * cannot be read is a row whose sites are all missing. */
 static char *coverage_documented_detail(const char *kind, const char *stored) {
-    char *documented = kind && stored && strcmp(kind, "unresolved_calls") == 0
-                           ? cbm_unresolved_detail_text(stored, CBM_MEM_CLASS_STORE, NULL)
-                           : NULL;
+    char *documented = NULL;
+    if (kind && stored && strcmp(kind, "unresolved_calls") == 0 &&
+        cbm_unresolved_detail_is_compact(stored)) {
+        documented = cbm_unresolved_detail_text(stored, CBM_MEM_CLASS_STORE, NULL);
+        stored = "[{\"truncated\":true}]";
+    }
     char *copy = heap_strdup(documented ? documented : stored);
     cbm_free(CBM_MEM_CLASS_STORE, documented);
     return copy;

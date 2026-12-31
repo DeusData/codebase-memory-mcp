@@ -1698,6 +1698,121 @@ TEST(pipeline_unresolved_capture_caps_dropped_names) {
     PASS();
 }
 
+/* A row over the site limit: every site has the callee `listed`, but the last
+ * one, which the row drops, has `dropped`. All callers are `caller`. */
+static char *unresolved_dropped_row(const char *caller, const char *dropped) {
+    enum { DROPPED_SITES = 1001 };
+    char tmp[256] = "/tmp/cbm_unresolved_drop_XXXXXX";
+    if (!cbm_mkdtemp(tmp)) {
+        return NULL;
+    }
+    char db[512];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    CBMResolvedCall *sites = calloc(DROPPED_SITES, sizeof(*sites));
+    char *row = NULL;
+    if (p && sites) {
+        for (int i = 0; i < DROPPED_SITES; i++) {
+            sites[i] = (CBMResolvedCall){.kind = CBM_RESOLVED_INVOCATION,
+                                         .caller_qn = i < 2 ? caller : "c",
+                                         .callee_qn = i + 1 < DROPPED_SITES ? "listed" : dropped,
+                                         .strategy = "lsp_unresolved",
+                                         .reason = "r",
+                                         .site_start_byte = (uint32_t)i * 4,
+                                         .site_end_byte = (uint32_t)i * 4 + 2};
+        }
+        CBMFileResult result = {.resolved_calls = {.items = sites, .count = DROPPED_SITES}};
+        cbm_pipeline_record_unresolved_calls(p, "a.spec.ts", &result, NULL);
+        cbm_coverage_row_t *rows = NULL;
+        int count = 0;
+        bool complete = false;
+        cbm_pipeline_get_unresolved_calls(p, &rows, &count, &complete);
+        if (complete && count == 1 && rows[0].detail) {
+            row = strdup(rows[0].detail);
+        }
+    }
+    free(sites);
+    if (p) {
+        cbm_pipeline_free(p);
+    }
+    rm_rf(tmp);
+    return row;
+}
+
+/* A dropped site the header cannot name (not UTF-8, or no name at all) leaves
+ * the listed sites' text as it is and keeps "may be any" for its file. */
+TEST(pipeline_unresolved_capture_dropped_site_without_a_usable_name) {
+    static const struct {
+        const char *dropped;
+        bool named;
+    } cases[] = {{"save", true}, {"caf\xe9", false}, {"", false}};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char *row = unresolved_dropped_row("m.caf\xc3\xa9", cases[i].dropped);
+        ASSERT_NOT_NULL(row);
+        ASSERT_EQ(strstr(row, "\"all\":1") != NULL, cases[i].named);
+        ASSERT_NULL(strstr(row, "\"u\":1"));
+        ASSERT_NOT_NULL(strstr(row, "m.caf\xc3\xa9"));
+        ASSERT_EQ(unresolved_row_may_call(row, "cap.unrelated.fn"), cases[i].named ? 0 : 1);
+        free(row);
+    }
+    PASS();
+}
+
+/* Slots looked at while one file's sites are joined to its calls. All sites
+ * share the span [start, end) and each has a callee of its own. */
+static uint64_t unresolved_carrier_probes_for(int sites_count, uint32_t start, uint32_t end) {
+    enum { PROBE_NAME = 24 };
+    char tmp[256] = "/tmp/cbm_unresolved_probe_XXXXXX";
+    if (!cbm_mkdtemp(tmp)) {
+        return UINT64_MAX;
+    }
+    char db[512];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    CBMResolvedCall *sites = calloc((size_t)sites_count, sizeof(*sites));
+    char *names = calloc((size_t)sites_count, PROBE_NAME);
+    uint64_t probes = UINT64_MAX;
+    if (p && sites && names) {
+        for (int i = 0; i < sites_count; i++) {
+            char *name = names + (size_t)i * PROBE_NAME;
+            snprintf(name, PROBE_NAME, "callee_%d", i);
+            sites[i] = (CBMResolvedCall){.kind = CBM_RESOLVED_INVOCATION,
+                                         .caller_qn = "m.f",
+                                         .callee_qn = name,
+                                         .strategy = "lsp_unresolved",
+                                         .site_start_byte = start,
+                                         .site_end_byte = end};
+        }
+        CBMFileResult result = {.resolved_calls = {.items = sites, .count = sites_count}};
+        uint64_t before = cbm_pipeline_test_unresolved_carrier_probes();
+        cbm_pipeline_record_unresolved_calls(p, "a.cpp", &result, NULL);
+        probes = cbm_pipeline_test_unresolved_carrier_probes() - before;
+    }
+    free(sites);
+    free(names);
+    if (p) {
+        cbm_pipeline_free(p);
+    }
+    rm_rf(tmp);
+    return probes;
+}
+
+/* Sites without a span (C and C++) and sites that share one (a macro
+ * expansion) are joined in linear work. */
+TEST(pipeline_unresolved_capture_joins_equal_spans_in_linear_work) {
+    static const uint32_t ends[] = {0, 9};
+    for (size_t i = 0; i < sizeof(ends) / sizeof(ends[0]); i++) {
+        uint64_t small = unresolved_carrier_probes_for(2000, 0, ends[i]);
+        uint64_t large = unresolved_carrier_probes_for(4000, 0, ends[i]);
+        printf("  span end %u: %llu -> %llu slots\n", (unsigned)ends[i], (unsigned long long)small,
+               (unsigned long long)large);
+        ASSERT_TRUE(large != UINT64_MAX);
+        ASSERT_TRUE(large <= small * 3);
+        ASSERT_TRUE(large <= (uint64_t)4000 * 16);
+    }
+    PASS();
+}
+
 TEST(pipeline_unresolved_review_sequential) {
     return pipeline_unresolved_review_case(0, false);
 }
@@ -61430,6 +61545,8 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_unresolved_capture_bounds_count_and_json_bytes);
     RUN_TEST(pipeline_unresolved_capture_names_dropped_candidates);
     RUN_TEST(pipeline_unresolved_capture_caps_dropped_names);
+    RUN_TEST(pipeline_unresolved_capture_dropped_site_without_a_usable_name);
+    RUN_TEST(pipeline_unresolved_capture_joins_equal_spans_in_linear_work);
     RUN_TEST(pipeline_unresolved_review_parallel);
     RUN_TEST(pipeline_ts_imported_class_static_call_sequential);
     RUN_TEST(pipeline_ts_imported_class_static_call_parallel);

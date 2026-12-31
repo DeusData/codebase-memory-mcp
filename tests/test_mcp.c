@@ -15123,6 +15123,87 @@ TEST(tool_trace_path_inbound_stays_exact_beside_an_oversized_unresolved_file) {
     PASS();
 }
 
+/* A C++ site has no candidate: the engine records the callee's name only. When
+ * its row drops it, that name still makes the callers of every function of the
+ * name inexact, and leaves other functions exact. */
+TEST(tool_trace_path_inbound_is_unknown_for_a_dropped_site_without_candidate) {
+    char tmp[256] = "/tmp/cbm-mcp-dropped-XXXXXX";
+    char cache[256] = "/tmp/cbm-mcp-dropped-cache-XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    ASSERT_NOT_NULL(cbm_mkdtemp(cache));
+    const char *saved = getenv("CBM_CACHE_DIR");
+    char *saved_copy = saved ? strdup(saved) : NULL;
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+    enum { DROPPED_SITES = 1100, DROPPED_LINE = 32 };
+    size_t cap = 256 + (size_t)DROPPED_SITES * DROPPED_LINE;
+    char *noisy = malloc(cap);
+    ASSERT_NOT_NULL(noisy);
+    size_t len =
+        (size_t)snprintf(noisy, cap, "struct Unknown;\nvoid noisy(Unknown *x) {\n");
+    for (int i = 0; i < DROPPED_SITES; i++) {
+        len += (size_t)snprintf(noisy + len, cap - len, "  x->other(%d);\n", i);
+    }
+    snprintf(noisy + len, cap - len, "  x->save(1);\n}\n");
+    ASSERT_EQ(th_write_file(TH_PATH(tmp, "noisy.cpp"), noisy), 0);
+    free(noisy);
+    ASSERT_EQ(th_write_file(TH_PATH(tmp, "repo.cpp"),
+                            "struct Repo {\n  void save(int id);\n  void lonely();\n};\n"
+                            "void Repo::save(int id) { (void)id; }\n"
+                            "void Repo::lonely() {}\n"),
+              0);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    char args[1024];
+    snprintf(args, sizeof(args), "{\"repo_path\":\"%s\",\"mode\":\"full\"}", tmp);
+    char *out = cbm_mcp_handle_tool(srv, "index_repository", args);
+    ASSERT_NOT_NULL(out);
+    ASSERT(response_contains_json_fragment(out, "\"status\":\"indexed\""));
+    free(out);
+    char *project = cbm_project_name_from_path(tmp);
+    ASSERT_NOT_NULL(project);
+    char db_path[1024];
+    snprintf(db_path, sizeof(db_path), "%s/%s.db", cache, project);
+    /* The row is cut, names the dropped site, and has no candidate for it. */
+    ASSERT_EQ(oversized_row_count(db_path, "SELECT count(*) FROM index_coverage WHERE kind = "
+                                           "'unresolved_calls' AND rel_path = 'noisy.cpp' AND "
+                                           "instr(detail, '\"truncated\":true') > 0 AND "
+                                           "instr(detail, '\"all\":1') > 0"),
+              1);
+    ASSERT_EQ(oversized_row_count(db_path, "SELECT count(*) FROM index_unresolved_candidates "
+                                           "WHERE candidate = '@cbm_bare_leaf:save'"),
+              1);
+    ASSERT_EQ(oversized_row_count(db_path, "SELECT count(*) FROM index_unresolved_candidates "
+                                           "WHERE candidate NOT LIKE '@cbm_bare_leaf:%'"),
+              0);
+    static const struct {
+        const char *name;
+        const char *relation;
+    } want[] = {{"save", "\"callers_total_relation\":\"unknown\""},
+                {"lonely", "\"callers_total_relation\":\"eq\""}};
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        snprintf(args, sizeof(args),
+                 "{\"project\":\"%s\",\"function_name\":\"%s\","
+                 "\"direction\":\"inbound\",\"format\":\"json\"}",
+                 project, want[i].name);
+        out = cbm_mcp_handle_tool(srv, "trace_path", args);
+        ASSERT_NOT_NULL(out);
+        bool as_wanted = response_contains_json_fragment(out, want[i].relation);
+        if (!as_wanted) {
+            printf("\n  %s: want %s, have %.400s\n", want[i].name, want[i].relation, out);
+        }
+        ASSERT(as_wanted);
+        free(out);
+    }
+    cbm_mcp_server_free(srv);
+    cleanup_project_db(cache, project);
+    restore_cache_dir(saved_copy);
+    free(saved_copy);
+    free(project);
+    th_rmtree(tmp);
+    th_rmtree(cache);
+    PASS();
+}
+
 /* Edge-data lookup must follow the traversal direction and shortest-path hop.
  * The induced edge set contains a same-hop cross edge whose source is the row
  * node and sorts before its real inbound predecessor. An arbitrary incident-
@@ -36588,6 +36669,7 @@ SUITE(mcp) {
     RUN_TEST(tool_trace_unresolved_leaf_counts_a_marked_function);
     RUN_TEST(tool_index_unresolved_nested_functions_are_indexed);
     RUN_TEST(tool_trace_path_inbound_stays_exact_beside_an_oversized_unresolved_file);
+    RUN_TEST(tool_trace_path_inbound_is_unknown_for_a_dropped_site_without_candidate);
     RUN_TEST(tool_trace_path_evidence_columns_match_header_issue1542);
     RUN_TEST(tool_trace_path_unreadable_confidence_reports_not_recorded);
     RUN_TEST(tool_trace_path_edge_details_use_canonical_predecessor);
