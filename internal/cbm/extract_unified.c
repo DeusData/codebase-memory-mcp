@@ -1538,6 +1538,10 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const WalkS
         }
     }
 
+    if (cbm_is_namespace_scope_kind(ctx->language, ts_node_type(node))) {
+        name = cbm_cpp_namespace_segments(ctx->arena, name);
+    }
+
     /* C#: a generic type's QN carries its arity (X`1), as the def walk names
      * it (extract_defs.c emit_class_def); the two must agree or the type's
      * calls source to no node. */

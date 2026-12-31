@@ -368,6 +368,10 @@ bool cbm_is_call_site(CBMLanguage lang, TSNode node, const char **call_types);
  * turning their children into class methods. Shared by definition and unified
  * walks so TS/TSX scope attribution cannot drift. */
 bool cbm_is_namespace_scope_kind(CBMLanguage lang, const char *kind);
+/* The QN segments a C++ namespace_definition's `name` text opens: `a::b` and
+ * `a::inline b` are `a.b`, as `namespace a { namespace b {} }` spells it. A
+ * name without "::" is returned as it is. */
+char *cbm_cpp_namespace_segments(CBMArena *a, char *name);
 /* OCaml module_binding: its module_name child (null node otherwise). */
 TSNode cbm_ocaml_module_binding_name(CBMLanguage lang, TSNode node);
 

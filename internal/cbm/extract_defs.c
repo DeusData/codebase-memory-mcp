@@ -17327,6 +17327,9 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const char 
     }
     if (!ts_node_is_null(name_node)) {
         char *cname = cbm_node_text(ctx->arena, name_node, ctx->source);
+        if (cbm_is_namespace_scope_kind(ctx->language, ts_node_type(node))) {
+            cname = cbm_cpp_namespace_segments(ctx->arena, cname);
+        }
         /* C#: the enclosing scope of a generic type's members and nested
          * types is X`1, the QN emit_class_def gives the type (#3357). */
         int arity = ctx->language == CBM_LANG_CSHARP ? cbm_csharp_type_arity(node) : 0;
