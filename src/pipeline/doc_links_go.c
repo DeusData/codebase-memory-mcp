@@ -1279,7 +1279,7 @@ static const cbm_gbuf_node_t *go_find_node(const go_ctx_t *c, const go_pkg_t *pk
         w += b.n;
     }
     qn[w] = '\0';
-    const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(c->g, qn);
+    const cbm_gbuf_node_t *n = cbm_gbuf_find_named_by_qn(c->g, qn);
     go_buf_free(&buf);
     return n;
 }
@@ -1534,7 +1534,7 @@ static void go_bind_package(const go_ctx_t *c, const go_pkg_t *pkg) {
         go_row(c, CBM_DOCLINK_REASON_TEST_ONLY);
         return;
     }
-    const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(c->g, pkg->dir->qn);
+    const cbm_gbuf_node_t *n = cbm_gbuf_find_named_by_qn(c->g, pkg->dir->qn);
     bool folder = n && n->label && strcmp(n->label, "Folder") == 0 && n->file_path &&
                   strcmp(n->file_path, pkg->dir->path) == 0;
     go_edge(c, folder ? n : NULL, true);

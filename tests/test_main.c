@@ -12,6 +12,7 @@ int tf_deselected_count = 0;
 #include "test_framework.h"
 #include "test_helpers.h"
 #include "test_image_probe.h"
+#include "crash_dump_mode.h"           /* which runner process WER may see crash */
 #include "foundation/compat.h"         /* cbm_setenv — #845 supervisor kill switch */
 #include "foundation/compat_fs.h"      /* cbm_fopen — worker response file */
 #include "foundation/constants.h"      /* CBM_SZ_4K — forced stderr buffer */
@@ -403,7 +404,7 @@ static int tf_maybe_run_index_worker(int argc, char **argv) {
     free(worker_repo_path);
     cbm_index_set_worker_role_options(true, invocation.response_out, invocation.single_thread,
                                       invocation.marker_file, invocation.quarantine_file,
-                                      invocation.memory_budget_bytes);
+                                      invocation.memory_budget_bytes, invocation.stage_token);
     cbm_index_set_worker_publish_fence(invocation.publish_fence_file);
     cbm_mem_init_with_cap(0.5, invocation.memory_budget_bytes);
     cbm_log_init_for_process(false, true);
@@ -1567,6 +1568,7 @@ extern void suite_pipeline(void);
 extern void suite_pipeline_d(void);
 extern void suite_pipeline_b(void);
 extern void suite_pipeline_c(void);
+extern void suite_pipeline_e(void);
 extern void suite_pipeline_objectscript_timeout(void);
 extern void suite_pipeline_conventions(void);
 extern void suite_pipeline_frozen(void);
@@ -1614,6 +1616,8 @@ extern void suite_java_type_scope(void);
 extern void suite_java_type_scope_b(void);
 extern void suite_kotlin_lsp(void);
 extern void suite_kotlin_typed_calls(void);
+extern void suite_kotlin_type_scope(void);
+extern void suite_kotlin_growth(void);
 extern void suite_rust_lsp(void);
 extern void suite_store_arch(void);
 extern void suite_architecture_projection(void);
@@ -1683,6 +1687,7 @@ extern void suite_yaml(void);
 extern void suite_integration(void);
 extern void suite_lang_contract(void);
 extern void suite_conditional_variants(void);
+extern void suite_update_repair(void);
 extern void suite_spawns(void);
 extern void suite_edge_imports(void);
 extern void suite_edge_structural(void);
@@ -2072,6 +2077,25 @@ static int tf_role_userns_secure_probe(int argc, char **argv) {
     return -1;
 }
 
+static int tf_role_macos_seatbelt_secure_probe(int argc, char **argv) {
+#if defined(__APPLE__) && defined(CBM_ENABLE_TEST_SEAMS)
+    if (argc == 4) {
+        int probe_fd = open(argv[2], O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (probe_fd >= 0) {
+            (void)close(probe_fd);
+            _exit(3);
+        }
+        if (errno != EPERM) {
+            _exit(3);
+        }
+        _exit(cbm_daemon_ipc_private_directory_secure(argv[3]) ? 0 : 1);
+    }
+#endif
+    (void)argc;
+    (void)argv;
+    return -1;
+}
+
 /* The runner's subprocess roles: a test spawns this binary with argv[1] = the
  * literal, and main hands over to the handler at the entry's phase. A handler
  * returns the process's exit code, or -1 to let main continue.
@@ -2113,6 +2137,7 @@ static const tf_role_t tf_roles[] = {
     TF_ROLE(TF_PHASE_INSTALL, "--version", tf_role_version),
     TF_ROLE(TF_PHASE_INSTALL, "--build-config", tf_role_build_config),
     TF_ROLE(TF_PHASE_SEAMED, "--userns-secure-probe", tf_role_userns_secure_probe),
+    TF_ROLE(TF_PHASE_SEAMED, "--macos-seatbelt-secure-probe", tf_role_macos_seatbelt_secure_probe),
     TF_ROLE(TF_PHASE_SEAMED, "__cbm_mcp_idxfailclosed_probe", tf_maybe_run_mcp_idxfailclosed_probe),
     TF_ROLE(TF_PHASE_SEAMED, "__cbm_runtime_image_holder", tf_role_image_probe),
     TF_ROLE(TF_PHASE_PROBE, "__cbm_runtime_serve", tf_role_image_probe),
@@ -2206,7 +2231,46 @@ static void tf_msan_mi_output(const char *msg, void *arg) {
 }
 #endif
 
+#ifdef _WIN32
+/* Commit this thread's whole stack, except the last KEEP bytes, which stay for
+ * the guard page and the overflow tests.
+ *
+ * Windows commits a stack page by page, through one guard page. AddressSanitizer
+ * commits its shadow memory on demand too, by handling an access violation, and
+ * to deliver that exception Windows writes the processor state below the stack
+ * pointer. With AVX-512 that state is larger than a page. When the stack pointer
+ * is close to the end of the committed part, as in the first test that goes
+ * deep, the write lands behind the guard page, and Windows ends the process
+ * with 0xC0000005 before any handler runs: no report, no test name, and only on
+ * some CI machines (crash dump of 2026-12-23: the stack pointer was 688 bytes
+ * below the committed end, inside ASan's memset check). A committed stack has
+ * no such edge.
+ *
+ * Reading is enough to move the guard page, and the pages are read in order,
+ * from the top down, as __chkstk does. Not instrumented: a checked read would
+ * itself need shadow memory for this stack. */
+__attribute__((no_sanitize("address"), noinline)) static void tf_commit_main_stack(void) {
+    enum { PAGE = 4096, KEEP = 64 * 1024 };
+    volatile char here = 0;
+    MEMORY_BASIC_INFORMATION info;
+    if (VirtualQuery((LPCVOID)&here, &info, sizeof(info)) == 0) {
+        return;
+    }
+    uintptr_t low = (uintptr_t)info.AllocationBase + KEEP;
+    for (uintptr_t p = ((uintptr_t)&here & ~(uintptr_t)(PAGE - 1)) - PAGE; p >= low; p -= PAGE) {
+        (void)*(volatile const char *)p;
+    }
+}
+#endif
+
 int main(int argc, char **argv) {
+    /* First thing in every runner process, re-executed children included: a
+     * child that crashes on purpose must not wait on Windows Error Reporting
+     * (crash_dump_mode.h). Only the suite process may clear this, below. */
+    cbm_crash_dump_mode_default();
+#ifdef _WIN32
+    tf_commit_main_stack(); /* before anything can go deep */
+#endif
 #ifdef TF_MSAN_MIMALLOC_OUTPUT
     mi_register_output(tf_msan_mi_output, NULL);
     tf_msan_mi_output_live = true;
@@ -2282,6 +2346,10 @@ int main(int argc, char **argv) {
     if (role_rc >= 0) {
         return role_rc;
     }
+    /* Every role has returned above: this process runs suites. On the CI job
+     * that keeps crash dumps (CBM_CRASH_DUMP_DIR set), let Windows Error
+     * Reporting see its own crash, and only its own (crash_dump_mode.h). */
+    cbm_crash_dump_mode_suite();
 
     /* #845 belt-and-suspenders: this binary EMBEDS cbm_mcp_handle_tool. The
      * supervisor gate already ignores unmarked hosts, but pin the kill switch
@@ -2442,6 +2510,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(pipeline_d);
     RUN_SELECTED_SUITE(pipeline_b);
     RUN_SELECTED_SUITE(pipeline_c);
+    RUN_SELECTED_SUITE(pipeline_e);
     RUN_SELECTED_SUITE(pipeline_objectscript_timeout);
     RUN_SELECTED_SUITE(pipeline_conventions);
     RUN_SELECTED_SUITE(pipeline_frozen);
@@ -2503,6 +2572,8 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(py_lsp);
     RUN_SELECTED_SUITE(kotlin_lsp);
     RUN_SELECTED_SUITE(kotlin_typed_calls);
+    RUN_SELECTED_SUITE(kotlin_type_scope);
+    RUN_SELECTED_SUITE(kotlin_growth);
     RUN_SELECTED_SUITE(rust_lsp);
     RUN_SELECTED_SUITE_PERF(py_lsp_bench);
     RUN_SELECTED_SUITE(py_lsp_stress);
@@ -2612,6 +2683,7 @@ int main(int argc, char **argv) {
     /* Per-language graph contracts (node/edge types, attribution, no-crash) */
     RUN_SELECTED_SUITE(lang_contract);
     RUN_SELECTED_SUITE(conditional_variants);
+    RUN_SELECTED_SUITE(update_repair);
     RUN_SELECTED_SUITE(spawns);
     RUN_SELECTED_SUITE(edge_imports);
     RUN_SELECTED_SUITE(edge_structural);

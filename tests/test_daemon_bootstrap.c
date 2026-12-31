@@ -99,7 +99,7 @@ static bool bootstrap_endpoint_fixture_start(bootstrap_endpoint_fixture_t *fixtu
                                              const char *tag) {
     memset(fixture, 0, sizeof(*fixture));
     int written = snprintf(fixture->parent, sizeof(fixture->parent), "%s/cbm-bootstrap-%s-XXXXXX",
-                           cbm_tmpdir(), tag);
+                           cbm_shared_tmpdir(), tag);
     if (written <= 0 || written >= (int)sizeof(fixture->parent) || !cbm_mkdtemp(fixture->parent)) {
         return false;
     }
@@ -162,6 +162,9 @@ static cbm_daemon_bootstrap_probe_status_t bootstrap_fake_probe(
         return CBM_DAEMON_BOOTSTRAP_PROBE_TERMINAL;
     }
     if (fake->forced_probe == CBM_DAEMON_BOOTSTRAP_PROBE_RESERVED) {
+        result_out->status = CBM_DAEMON_RUNTIME_CONNECT_REJECTED;
+        snprintf(result_out->message, sizeof(result_out->message),
+                 "CBM daemon connection capacity reached");
         return fake->forced_probe;
     }
     if (fake->forced_probe == CBM_DAEMON_BOOTSTRAP_PROBE_CONFLICT) {
@@ -420,7 +423,7 @@ TEST(daemon_bootstrap_runtime_dir_env_relocates_rendezvous) {
     const char *previous =
         cbm_safe_getenv("CBM_RUNTIME_DIR", previous_value, sizeof(previous_value), NULL);
     int written = snprintf(override_parent, sizeof(override_parent),
-                           "%s/cbm-bootstrap-runtime-env-XXXXXX", cbm_tmpdir());
+                           "%s/cbm-bootstrap-runtime-env-XXXXXX", cbm_shared_tmpdir());
     if (written <= 0 || written >= (int)sizeof(override_parent) || !cbm_mkdtemp(override_parent)) {
         FAIL("could not create the override runtime parent");
     }
@@ -753,6 +756,33 @@ TEST(daemon_bootstrap_reserved_then_absent_spawns_replacement) {
     ASSERT_EQ(atomic_load(&fake.spawn_count), 1);
     ASSERT(atomic_load(&fake.probe_count) > 1);
     bootstrap_endpoint_fixture_finish(&fixture);
+    PASS();
+}
+
+TEST(daemon_bootstrap_reports_connection_capacity_on_timeout) {
+    bootstrap_endpoint_fixture_t fixture;
+    ASSERT_TRUE(bootstrap_endpoint_fixture_start(&fixture, "capacity"));
+    bootstrap_fake_ops_t fake = {0};
+    fake.forced_probe = CBM_DAEMON_BOOTSTRAP_PROBE_RESERVED;
+    cbm_daemon_bootstrap_ops_t ops = bootstrap_fake_callbacks(&fake);
+    cbm_daemon_build_identity_t identity = bootstrap_identity("2.4.0", BOOTSTRAP_BUILD_A);
+    cbm_daemon_bootstrap_config_t config = {
+        .role = CBM_DAEMON_PROCESS_MCP_CLIENT,
+        .endpoint = fixture.endpoint,
+        .identity = &identity,
+        .executable_path = "/tmp/cbm",
+        .connect_timeout_ms = 1,
+        .startup_timeout_ms = BOOTSTRAP_TEST_SHORT_TIMEOUT_MS,
+    };
+    cbm_daemon_bootstrap_result_t result;
+    cbm_daemon_bootstrap_status_t status =
+        cbm_daemon_bootstrap_execute_with_ops(&config, &ops, &result);
+    bootstrap_endpoint_fixture_finish(&fixture);
+
+    ASSERT_EQ(status, CBM_DAEMON_BOOTSTRAP_FAILED);
+    ASSERT_EQ(atomic_load(&fake.spawn_count), 0);
+    ASSERT_STR_EQ(result.message, "CBM daemon connection capacity reached");
+    ASSERT_STR_EQ(fake.diagnostic, result.message);
     PASS();
 }
 
@@ -1315,6 +1345,7 @@ SUITE(daemon_bootstrap) {
     RUN_TEST(daemon_bootstrap_terminal_then_absent_spawns_replacement);
     RUN_TEST(daemon_bootstrap_reserved_generation_becomes_connectable_without_spawn);
     RUN_TEST(daemon_bootstrap_reserved_then_absent_spawns_replacement);
+    RUN_TEST(daemon_bootstrap_reports_connection_capacity_on_timeout);
     RUN_TEST(daemon_bootstrap_releases_handoff_when_spawned_generation_is_reserved);
     RUN_TEST(daemon_bootstrap_rejected_connect_is_reserved_and_never_unavailable);
     RUN_TEST(daemon_bootstrap_mute_endpoint_holder_is_reserved_and_never_unavailable);

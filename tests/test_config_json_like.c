@@ -1103,6 +1103,52 @@ TEST(config_json_like_array_add_replaces_null_value_issue1826) {
     PASS();
 }
 
+/* #3307: whether the user's own object sits under our name in OpenCode's
+ * mcp.servers decides whether a refused top-level entry may be left alone, so
+ * the probe must tell an object from a missing, duplicated or non-object
+ * value, read comments, and never allocate. */
+TEST(config_json_like_object_at_path_classifies_issue3307) {
+    static const char *const servers[] = {"mcp", "servers"};
+    static const char *const entry[] = {"mcp", "servers", "codebase-memory-mcp"};
+    const struct {
+        const char *document;
+        const char *const *path;
+        size_t path_len;
+        int expected;
+    } cases[] = {
+        {"{\"mcp\":{\"servers\":{}}}", servers, 2U, CBM_JSON_LIKE_OBJECT_MATCH},
+        {"{\n  // c\n  \"mcp\": { /* c */ \"servers\": {\"x\": {}}, }\n}\n", servers, 2U,
+         CBM_JSON_LIKE_OBJECT_MATCH},
+        {"{}", servers, 2U, CBM_JSON_LIKE_OBJECT_MISSING},
+        {"{\"mcp\":{}}", servers, 2U, CBM_JSON_LIKE_OBJECT_MISSING},
+        {"{\"mcp\":{\"servers\":\"not-an-object\"}}", servers, 2U, CBM_JSON_LIKE_OBJECT_MISMATCH},
+        {"{\"mcp\":{\"servers\":[]}}", servers, 2U, CBM_JSON_LIKE_OBJECT_MISMATCH},
+        {"{\"mcp\":\"x\"}", servers, 2U, CBM_JSON_LIKE_OBJECT_MISMATCH},
+        {"", servers, 2U, CBM_JSON_LIKE_OBJECT_MISSING},
+        {"{\"mcp\":{\"servers\":{}}", servers, 2U, -1},
+        {"{\"mcp\":{\"servers\":{\"codebase-memory-mcp\":{\"type\":\"local\",\"command\":"
+         "[\"bash\",\"-c\",\"exec codebase-memory-mcp\"]}}}}",
+         entry, 3U, CBM_JSON_LIKE_OBJECT_MATCH},
+        {"{\"mcp\":{\"servers\":{\"type\":\"local\",\"command\":[\"/x\"]}}}", entry, 3U,
+         CBM_JSON_LIKE_OBJECT_MISSING},
+        {"{\"mcp\":{\"servers\":{\"codebase-memory-mcp\":\"x\"}}}", entry, 3U,
+         CBM_JSON_LIKE_OBJECT_MISMATCH},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        ASSERT_EQ(cbm_json_like_object_at_path(cases[i].document, strlen(cases[i].document),
+                                               cases[i].path, cases[i].path_len),
+                  cases[i].expected);
+    }
+    /* A duplicated key is ambiguous: never a usable object, whichever layer
+     * (validation or the scan) refuses it. */
+    const char *duplicate = "{\"mcp\":{\"servers\":{},\"servers\":{}}}";
+    ASSERT(cbm_json_like_object_at_path(duplicate, strlen(duplicate), servers, 2U) !=
+           CBM_JSON_LIKE_OBJECT_MATCH);
+    ASSERT_EQ(cbm_json_like_object_at_path(NULL, 0U, servers, 2U), -1);
+    ASSERT_EQ(cbm_json_like_object_at_path("{}", 2U, servers, 0U), -1);
+    PASS();
+}
+
 /* The OpenHands settings entry carries `enabled: true` (#1826). A literal shape
  * lets ownership matching require that token exactly, so uninstall recognises
  * our own entry instead of treating the boolean as a foreign annotation. */
@@ -1586,6 +1632,7 @@ SUITE(config_json_like) {
     RUN_TEST(config_json_like_top_level_array_unique_string);
     RUN_TEST(config_json_like_array_add_replaces_null_value_issue1826);
     RUN_TEST(config_json_like_match_object_entry_literal_shape_issue1826);
+    RUN_TEST(config_json_like_object_at_path_classifies_issue3307);
     RUN_TEST(config_json_like_single_line_array_round_trips_byte_for_byte_issue1826);
     RUN_TEST(config_json_like_top_level_array_create_escape_and_fail_closed);
     RUN_TEST(config_json_like_nested_array_creates_missing_path_and_escapes);

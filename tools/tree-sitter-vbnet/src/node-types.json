@@ -208,6 +208,10 @@
         "named": true
       },
       {
+        "type": "rem_statement",
+        "named": true
+      },
+      {
         "type": "type_declaration_in_type",
         "named": true
       }
@@ -295,6 +299,10 @@
       },
       {
         "type": "redim_statement",
+        "named": true
+      },
+      {
+        "type": "rem_statement",
         "named": true
       },
       {
@@ -515,6 +523,10 @@
       },
       {
         "type": "redim_statement",
+        "named": true
+      },
+      {
+        "type": "rem_statement",
         "named": true
       },
       {
@@ -1989,6 +2001,11 @@
     }
   },
   {
+    "type": "distinct_clause",
+    "named": true,
+    "fields": {}
+  },
+  {
     "type": "do_statement",
     "named": true,
     "fields": {
@@ -2167,6 +2184,10 @@
         },
         {
           "type": "enum_member_declaration",
+          "named": true
+        },
+        {
+          "type": "rem_statement",
           "named": true
         }
       ]
@@ -2892,7 +2913,17 @@
   {
     "type": "identifier",
     "named": true,
-    "fields": {}
+    "fields": {},
+    "children": {
+      "multiple": false,
+      "required": false,
+      "types": [
+        {
+          "type": "query_keyword",
+          "named": true
+        }
+      ]
+    }
   },
   {
     "type": "if_expression",
@@ -3941,6 +3972,10 @@
         {
           "type": "imports_statement",
           "named": true
+        },
+        {
+          "type": "rem_statement",
+          "named": true
         }
       ]
     }
@@ -4537,6 +4572,10 @@
           "named": true
         },
         {
+          "type": "group_by_clause",
+          "named": true
+        },
+        {
           "type": "join_clause",
           "named": true
         },
@@ -4587,6 +4626,11 @@
     }
   },
   {
+    "type": "query_keyword",
+    "named": true,
+    "fields": {}
+  },
+  {
     "type": "raiseevent_statement",
     "named": true,
     "fields": {
@@ -4623,6 +4667,10 @@
           {
             "type": "identifier",
             "named": true
+          },
+          {
+            "type": "member_access_expression",
+            "named": true
           }
         ]
       }
@@ -4652,6 +4700,11 @@
         }
       ]
     }
+  },
+  {
+    "type": "rem_statement",
+    "named": true,
+    "fields": {}
   },
   {
     "type": "remove_handler_statement",
@@ -5601,10 +5654,6 @@
   },
   {
     "type": "date_literal",
-    "named": true
-  },
-  {
-    "type": "distinct_clause",
     "named": true
   },
   {

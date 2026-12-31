@@ -107,6 +107,21 @@ static bool bootstrap_worker_budget_valid(const char *text) {
     return value > 0;
 }
 
+static bool bootstrap_worker_stage_token_valid(const char *token) {
+    size_t length = token ? strlen(token) : 0;
+    if (length < 6U || length >= 64U) {
+        return false;
+    }
+    for (size_t index = 0; index < length; index++) {
+        unsigned char ch = (unsigned char)token[index];
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+              ch == '-' || ch == '_')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Keep the bootstrap role boundary exact and fail closed before any client or
  * worker state is initialized. index_supervisor owns the matching builder and
  * performs the captured-build comparison after this syntax-only classification. */
@@ -143,6 +158,12 @@ static bool bootstrap_worker_argv_exact(int argc, char *const argv[]) {
     }
     if (next < argc && bootstrap_arg_is(argv[next], "--index-worker-publish-fence")) {
         if (next + 1 >= argc || !argv[next + 1] || !argv[next + 1][0]) {
+            return false;
+        }
+        next += 2;
+    }
+    if (next < argc && bootstrap_arg_is(argv[next], "--index-worker-stage-token")) {
+        if (next + 1 >= argc || !bootstrap_worker_stage_token_valid(argv[next + 1])) {
             return false;
         }
         next += 2;
@@ -896,6 +917,11 @@ cbm_daemon_bootstrap_status_t cbm_daemon_bootstrap_execute_with_ops(
     result_out->status = CBM_DAEMON_BOOTSTRAP_FAILED;
     if (start_failed) {
         /* result_out->message already names the recorded cause. */
+    } else if (probe == CBM_DAEMON_BOOTSTRAP_PROBE_RESERVED &&
+               connect_result.status == CBM_DAEMON_RUNTIME_CONNECT_REJECTED &&
+               connect_result.message[0]) {
+        (void)snprintf(result_out->message, sizeof(result_out->message), "%s",
+                       connect_result.message);
     } else if (muted_holder_pid != 0) {
         /* The one diagnostic the 2026-08-29 zombie recovery had to assemble by
          * hand from process, pipe, and log correlation: name the pid that

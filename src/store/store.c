@@ -101,9 +101,9 @@ enum {
 #include "callable_sig.h"        /* cbm_qn_callable_base_len: base-match tier */
 #include "foundation/mem_core.h" /* cbm_alloc: pattern buffers */
 #include "foundation/str_util.h"
+#include "cbm.h" /* CBM_PROP_TYPED_ONLY: cbm_store_nodes_prefer_unmarked */
 
-#define XXH_INLINE_ALL
-#include "xxhash/xxhash.h"
+#include "semantic/semantic.h" /* cbm_sem_tokenize, cbm_sem_compose: the index's own words */
 
 #include <sqlite3.h>
 #include <stdio.h>
@@ -1209,6 +1209,63 @@ static bool build_immutable_uri(const char *path, char *out, size_t out_sz) {
  * No SQLITE_OPEN_CREATE on either path — a missing DB must return NULL
  * (no ghost .db for unknown/unindexed projects). Returns false with s->db
  * closed when the DB cannot be opened. */
+enum {
+    /* SQLite WAL header size; any -wal larger than this carries frames. */
+    ST_WAL_HEADER_BYTES = 32,
+    /* Bounded busy_timeout for the initial query-open probe (held under the
+     * process-wide first_access mutex; configure_pragmas sets the full 10 s
+     * per-query timeout immediately afterward). */
+    ST_QUERY_PROBE_BUSY_TIMEOUT_MS = 2000,
+};
+
+/* Whether a failed first read may be retried with immutable=1. Never when
+ * another connection holds the file (BUSY, LOCKED, or PROTOCOL: the WAL lock
+ * race that did not settle). Always when the place is read-only. Any other
+ * error (a damaged file, an I/O error such as a mount without POSIX locks)
+ * only with `allow_damaged`: the index then still opens, and the integrity
+ * check says what is wrong with it instead of "not indexed". */
+static bool store_probe_allows_immutable_fallback(int rc, bool allow_damaged) {
+    switch (rc & 0xFF) {
+    case SQLITE_BUSY:
+    case SQLITE_LOCKED:
+    case SQLITE_PROTOCOL:
+        return false;
+    case SQLITE_CANTOPEN:
+    case SQLITE_READONLY:
+    case SQLITE_PERM:
+        return true;
+    default:
+        return allow_damaged;
+    }
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+bool cbm_store_probe_allows_immutable_for_testing(int rc, bool allow_damaged) {
+    return store_probe_allows_immutable_fallback(rc, allow_damaged);
+}
+#endif
+
+/* #3464: when immutable=1 fallback opens a DB whose -wal sidecar is larger
+ * than the 32-byte WAL header, surface a warning so callers know uncheckpointed
+ * commits still only in -wal may be missing from query results. */
+static void query_warn_if_immutable_skips_wal(const char *db_path) {
+    char wal_path[4096];
+    int n = snprintf(wal_path, sizeof(wal_path), "%s-wal", db_path);
+    if (n <= 0 || (size_t)n >= sizeof(wal_path)) {
+        return;
+    }
+    cbm_path_info_t info;
+    if (cbm_path_info_utf8(wal_path, &info) != CBM_PATH_INFO_OK || !info.is_regular ||
+        info.size <= ST_WAL_HEADER_BYTES) {
+        return;
+    }
+    char wal_bytes[32];
+    (void)snprintf(wal_bytes, sizeof(wal_bytes), "%lld", (long long)info.size);
+    cbm_log_warn("store.query.immutable_wal_skipped", "db", db_path, "wal_bytes", wal_bytes,
+                 "detail",
+                 "immutable=1 fallback ignores -wal; uncheckpointed commits may be missing");
+}
+
 static bool query_open_first_access(cbm_store_t *s, const char *db_path) {
     char open_path[4096];
     if (!cbm_path_for_file_api(db_path, open_path, sizeof(open_path))) {
@@ -1216,17 +1273,25 @@ static bool query_open_first_access(cbm_store_t *s, const char *db_path) {
     }
     int rc = sqlite3_open_v2(open_path, &s->db, SQLITE_OPEN_READONLY, NULL);
     if (rc == SQLITE_OK) {
+        /* Set busy_timeout before the first read probe so transient writer
+         * locks wait instead of failing the probe (#3464). */
+        (void)sqlite3_busy_timeout(s->db, ST_QUERY_PROBE_BUSY_TIMEOUT_MS);
         /* Force first DB access so a read-only-FS WAL failure surfaces now. */
-        if (sqlite3_exec(s->db, "SELECT 1 FROM sqlite_master LIMIT 1;", NULL, NULL, NULL) !=
-            SQLITE_OK) {
+        rc = sqlite3_exec(s->db, "SELECT 1 FROM sqlite_master LIMIT 1;", NULL, NULL, NULL);
+        if (rc != SQLITE_OK) {
             sqlite3_close(s->db);
             s->db = NULL;
-            rc = SQLITE_CANTOPEN; /* trigger immutable fallback */
         }
     }
     if (rc != SQLITE_OK) {
         sqlite3_close(s->db); /* no-op if already NULL */
         s->db = NULL;
+        /* Fail closed on lock contention so a live writer is never bypassed
+         * via immutable=1. Everything else still opens that way, so read tools
+         * can report a damaged index instead of "not found" (#3464). */
+        if (!store_probe_allows_immutable_fallback(rc, true)) {
+            return false;
+        }
         /* A genuinely missing DB must return NULL without creating anything —
          * only retry with the immutable URI when the file exists but could not
          * be opened (the read-only-filesystem case). This also keeps the
@@ -1245,6 +1310,7 @@ static bool query_open_first_access(cbm_store_t *s, const char *db_path) {
             s->db = NULL;
             return false;
         }
+        query_warn_if_immutable_skips_wal(db_path);
     }
     return true;
 }
@@ -1510,7 +1576,7 @@ cbm_store_t *cbm_store_open(const char *project) {
     }
     const char *cdir = cbm_resolve_cache_dir();
     if (!cdir) {
-        cdir = cbm_tmpdir();
+        cdir = cbm_shared_tmpdir();
     }
     char path[CBM_SZ_1K];
     snprintf(path, sizeof(path), "%s/%s.db", cdir, project);
@@ -6879,26 +6945,49 @@ static int file_query(cbm_store_t *s, const char *const *parts, int nparts, cons
     return CBM_STORE_OK;
 }
 
+/* The files with an edge into a target file, up to the list of those and after
+ * it. CROSS JOIN pins nodes-first (see the delta snapshot query: the free
+ * planner walks every project edge instead). */
+#define DEPFILE_BY_EDGE                             \
+    "SELECT DISTINCT src.file_path FROM nodes tgt"  \
+    " CROSS JOIN edges e ON e.target_id = tgt.id"   \
+    " CROSS JOIN nodes src ON e.source_id = src.id" \
+    " WHERE tgt.project = ?1 AND tgt.file_path IN ("
+/* Structural containment is not resolution: a Folder/Project container (whose
+ * file_path is a properties placeholder, not a real file) or a CONTAINS_* edge
+ * says nothing about who consumed the target's definitions, and the closure
+ * planner would otherwise decline on a "dependent" no discovery can ever
+ * produce. */
+#define DEPFILE_BY_EDGE_REST                                  \
+    ") AND src.file_path <> '' AND src.file_path IS NOT NULL" \
+    " AND src.label NOT IN ('Folder','Project')"              \
+    " AND e.type NOT IN ('CONTAINS_FILE','CONTAINS_FOLDER')"
+
 int cbm_store_get_dependent_files(cbm_store_t *s, const char *project,
-                                  const char *const *target_files, int target_count, char ***out,
-                                  int *out_count) {
+                                  const char *const *target_files, int target_count,
+                                  bool registrars, char ***out, int *out_count) {
     static const char *const parts[] = {
-        /* CROSS JOIN pins nodes-first (see the delta snapshot query: the
-         * free planner walks every project edge instead). */
-        "SELECT DISTINCT src.file_path FROM nodes tgt"
-        " CROSS JOIN edges e ON e.target_id = tgt.id"
-        " CROSS JOIN nodes src ON e.source_id = src.id"
-        " WHERE tgt.project = ?1 AND tgt.file_path IN (",
-        /* Structural containment is not resolution: a Folder/Project
-         * container (whose file_path is a properties placeholder, not a real
-         * file) or a CONTAINS_* edge says nothing about who consumed the
-         * target's definitions, and the closure planner would otherwise
-         * decline on a "dependent" no discovery can ever produce. */
-        ") AND src.file_path <> '' AND src.file_path IS NOT NULL"
-        " AND src.label NOT IN ('Folder','Project')"
-        " AND e.type NOT IN ('CONTAINS_FILE','CONTAINS_FOLDER')"};
-    return file_query(s, parts, 2, "dependent_files prepare", project, target_files, target_count,
-                      out, out_count);
+        DEPFILE_BY_EDGE,
+        DEPFILE_BY_EDGE_REST
+        /* The files that register a Route with a handler in the file. A
+         * framework may name it in a string ('UserController@show'), and then
+         * no edge leads into the handler's file. Each Route is looked at once,
+         * and each name by its index: every handler against every registration
+         * of its Route would be quadratic in the handlers of one path. The
+         * plus sign keeps the last list off the index of the files, which the
+         * planner takes for the better one when most files hold one node. */
+        " UNION SELECT reg.file_path FROM (SELECT DISTINCT e.target_id AS id FROM nodes h"
+        " CROSS JOIN edges e ON e.source_id = h.id"
+        " WHERE h.project = ?1 AND e.type = 'HANDLES' AND h.file_path IN (",
+        ")) route CROSS JOIN edges e ON e.target_id = route.id AND e.type = 'CALLS'"
+        " CROSS JOIN " CBM_SQL_REGISTERED_HANDLERS " name"
+        " CROSS JOIN nodes h ON h.project = ?1 AND h.qualified_name = name.value"
+        " CROSS JOIN nodes reg ON reg.id = e.source_id WHERE +h.file_path IN (",
+        ")"};
+    static const char *const by_edge[] = {DEPFILE_BY_EDGE, DEPFILE_BY_EDGE_REST};
+    return file_query(s, registrars ? parts : by_edge, registrars ? 4 : PAIR_LEN,
+                      "dependent_files prepare", project, target_files, target_count, out,
+                      out_count);
 }
 
 int cbm_store_get_variant_partner_files(cbm_store_t *s, const char *project,
@@ -6922,8 +7011,39 @@ int cbm_store_get_variant_partner_files(cbm_store_t *s, const char *project,
         " AND src.file_path <> tgt.file_path AND src.file_path <> ''"
         " AND json_array_length(tgt.properties, '$.variants') > 1"
         " AND tgt.file_path IN (",
+        /* The other files of a Module node the file defines too: foo.h and
+         * foo.cc share one module QN, so one node, and the header's
+         * file-scope references hang on it. Directory modules (Go, Java) are
+         * Folder nodes and stay out. */
+        ") UNION SELECT other.file_path FROM nodes f"
+        " CROSS JOIN edges e1 ON e1.source_id = f.id"
+        " CROSS JOIN nodes m ON m.id = e1.target_id"
+        " CROSS JOIN edges e2 ON e2.target_id = m.id"
+        " CROSS JOIN nodes other ON other.id = e2.source_id"
+        " WHERE f.project = ?1 AND f.label = 'File' AND e1.type = 'DEFINES'"
+        " AND m.label = 'Module' AND e2.type = 'DEFINES' AND other.label = 'File'"
+        " AND other.file_path <> f.file_path AND other.file_path <> ''"
+        " AND f.file_path IN (",
+        /* The files that hold methods of a type the file defines: the method's
+         * file makes the DEFINES_METHOD edge (C++ out-of-line definitions, Go
+         * methods in another file of the package), so re-creating the type
+         * alone would lose it. */
+        ") UNION SELECT t.file_path FROM nodes s"
+        " CROSS JOIN edges e ON e.source_id = s.id"
+        " CROSS JOIN nodes t ON t.id = e.target_id"
+        " WHERE s.project = ?1 AND e.type = 'DEFINES_METHOD'"
+        " AND t.file_path <> s.file_path AND t.file_path <> ''"
+        " AND s.file_path IN (",
+        /* The files that implement a trait for a type the file defines, where
+         * the `impl` stands elsewhere: next to the trait or in a third file,
+         * which only the edge itself names. */
+        ") UNION SELECT json_extract(e.properties, '$.impl_file') FROM nodes s"
+        " CROSS JOIN edges e ON e.source_id = s.id"
+        " WHERE s.project = ?1 AND e.type = 'IMPLEMENTS'"
+        " AND json_extract(e.properties, '$.impl_file') IS NOT NULL"
+        " AND s.file_path IN (",
         ")"};
-    return file_query(s, parts, 3, "variant_partner_files prepare", project, files, count, out,
+    return file_query(s, parts, 6, "variant_partner_files prepare", project, files, count, out,
                       out_count);
 }
 
@@ -6946,10 +7066,10 @@ int cbm_store_find_edges_by_url_path(cbm_store_t *s, const char *project, const 
 
     /* Search properties JSON for url_path containing keyword */
     char like_pattern[CBM_SZ_512];
-    snprintf(like_pattern, sizeof(like_pattern), "%%\"url_path\":\"%%%s%%\"%%", keyword);
+    snprintf(like_pattern, sizeof(like_pattern), "%%%s%%", keyword);
 
     const char *sql = "SELECT id, project, source_id, target_id, type, properties FROM edges "
-                      "WHERE project = ?1 AND properties LIKE ?2";
+                      "WHERE project = ?1 AND url_path_gen >= '' AND url_path_gen LIKE ?2";
 
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL);
@@ -7307,24 +7427,41 @@ static char *make_like_hint(const char *literal) {
     return buf;
 }
 
+static bool search_has_degree_filter(const cbm_search_params_t *p) {
+    return p->min_degree >= 0 || p->max_degree >= 0 || p->has_in_degree_filter;
+}
+
 static void search_apply_degree_filter(char *sql, size_t sql_sz, const cbm_search_params_t *p) {
-    bool has_degree_filter = (p->min_degree >= 0 || p->max_degree >= 0);
-    if (!has_degree_filter) {
+    if (!search_has_degree_filter(p)) {
+        return;
+    }
+    /* Filter on the projected counts so the adjacency and SQL paths use
+     * the same predicate for both the total and the requested page. */
+    const struct {
+        const char *predicate;
+        int bound;
+    } filters[] = {
+        {"(in_deg + out_deg) >= ", p->min_degree},
+        {"(in_deg + out_deg) <= ", p->max_degree},
+        {"in_deg >= ", p->has_in_degree_filter ? p->min_in_degree : -1},
+        {"in_deg <= ", p->has_in_degree_filter ? p->max_in_degree : -1},
+    };
+    /* The four fixed predicates, integer bounds and separators fit here.
+     * Advance by the bytes stored, even if a future predicate is longer. */
+    char conditions[CBM_SZ_256] = "";
+    for (size_t i = 0; i < sizeof(filters) / sizeof(filters[0]); i++) {
+        if (filters[i].bound >= 0) {
+            size_t used = strlen(conditions);
+            (void)snprintf(conditions + used, sizeof(conditions) - used, "%s%s%d",
+                           used ? " AND " : "", filters[i].predicate, filters[i].bound);
+        }
+    }
+    if (!conditions[0]) {
         return;
     }
     char inner_sql[CBM_SZ_4K];
     snprintf(inner_sql, sizeof(inner_sql), "%s", sql);
-    if (p->min_degree >= 0 && p->max_degree >= 0) {
-        snprintf(sql, sql_sz,
-                 "SELECT * FROM (%s) WHERE (in_deg + out_deg) >= %d AND (in_deg + out_deg) <= %d",
-                 inner_sql, p->min_degree, p->max_degree);
-    } else if (p->min_degree >= 0) {
-        snprintf(sql, sql_sz, "SELECT * FROM (%s) WHERE (in_deg + out_deg) >= %d", inner_sql,
-                 p->min_degree);
-    } else {
-        snprintf(sql, sql_sz, "SELECT * FROM (%s) WHERE (in_deg + out_deg) <= %d", inner_sql,
-                 p->max_degree);
-    }
+    (void)snprintf(sql, sql_sz, "SELECT * FROM (%s) WHERE %s", inner_sql, conditions);
 }
 
 /* Append a WHERE clause fragment, joining with AND if not the first. */
@@ -7505,13 +7642,22 @@ static void search_where_advanced(const cbm_search_params_t *params, char *where
         where_bind_text(binds, bind_idx, params->relationship);
     }
     if (params->exclude_entry_points) {
-        /* Exclude nodes with no inbound CALLS but at least one outbound CALLS.
-         * Dead code (degree=0) is NOT excluded — only true entry points. */
-        *wlen = where_append(where, where_sz, *wlen, nparams,
-                             "NOT (NOT EXISTS(SELECT 1 FROM edges e WHERE e.target_id = n.id "
-                             "AND e.type = 'CALLS') "
-                             "AND EXISTS(SELECT 1 FROM edges e2 WHERE e2.source_id = n.id "
-                             "AND e2.type = 'CALLS'))");
+        /* Exclude:
+         * 1. Nodes explicitly marked is_entry_point or is_test in properties
+         *    (covers main, JS/TS exports, and test functions even when max_degree=0).
+         * 2. Unmarked call-graph roots with no inbound CALLS and at least one
+         *    outbound CALLS. Unmarked isolated nodes (degree=0) remain visible. */
+        *wlen =
+            where_append(where, where_sz, *wlen, nparams,
+                         "NOT (CASE WHEN n.properties IS NOT NULL AND n.properties != '{}' "
+                         "AND json_valid(n.properties) "
+                         "THEN (COALESCE(json_extract(n.properties, '$.is_entry_point'), 0) = 1 "
+                         "OR COALESCE(json_extract(n.properties, '$.is_test'), 0) = 1) "
+                         "ELSE 0 END) "
+                         "AND NOT (NOT EXISTS(SELECT 1 FROM edges e WHERE e.target_id = n.id "
+                         "AND e.type = 'CALLS') "
+                         "AND EXISTS(SELECT 1 FROM edges e2 WHERE e2.source_id = n.id "
+                         "AND e2.type = 'CALLS'))");
     }
     if (params->exclude_labels) {
         char excl_clause[CBM_SZ_512];
@@ -7564,7 +7710,7 @@ static int search_name_ranges(const cbm_search_params_t *p, search_name_ranges_t
     r->count = 0;
     /* Without the project the index cannot seek the name; degree filters wrap
      * the query in a subselect this rewrite leaves alone. */
-    if (!p->project || !p->name_pattern || p->min_degree >= 0 || p->max_degree >= 0) {
+    if (!p->project || !p->name_pattern || search_has_degree_filter(p)) {
         return 0;
     }
     char prefix[ST_NAME_RANGE_PREFIX];
@@ -7614,12 +7760,6 @@ static int search_name_ranges(const cbm_search_params_t *p, search_name_ranges_t
     return variants;
 }
 
-/* Main and count SQL over the name ranges: one UNION ALL arm per range, each
- * the plain WHERE plus its range, so every arm seeks idx_nodes_name. The arms
- * are disjoint and each yields (name, id) order, so ORDER BY 4, 1 (n.name,
- * n.id) merges them without a sort and the per-row degree subqueries run only
- * for rows the page emits; the count sums the per-range counts. On false
- * (allocation, bind slots) nothing is bound and the plain query runs. */
 /* Append to buf[0..cap) at *len; false (nothing written past cap) when it
  * does not fit. */
 static bool search_sql_append(char *buf, size_t cap, size_t *len, const char *fmt, ...) {
@@ -7637,13 +7777,17 @@ static bool search_sql_append(char *buf, size_t cap, size_t *len, const char *fm
     return true;
 }
 
+/* The disjoint ranges retain the full regex WHERE and sum counts per range.
+ * The plain page merges by (name, id); the ranked page orders only ids by
+ * (tier, name, id). On failure no extra bindings are retained. */
 static bool search_build_ranged_sql(const char *select_cols, const char *where,
                                     const search_name_ranges_t *r, int limit, int offset,
                                     search_bind_t *binds, int *bind_idx, char **out_sql,
-                                    char **out_count_sql) {
+                                    char **out_count_sql, bool rank_ids) {
     if (*bind_idx + (r->count * ST_COL_2) > ST_SEARCH_MAX_BINDS) {
         return false;
     }
+    const char *from_nodes = rank_ids ? "nodes n INDEXED BY idx_nodes_name" : "nodes n";
     size_t cap = (strlen(select_cols) + strlen(where) + ST_NAME_RANGE_ARM_SQL) * (size_t)r->count +
                  ST_NAME_RANGE_ARM_SQL;
     char *sql = cbm_alloc(CBM_MEM_CLASS_STORE, cap);
@@ -7656,15 +7800,16 @@ static bool search_build_ranged_sql(const char *select_cols, const char *where,
         int lo = *bind_idx + SKIP_ONE;
         where_bind_text(binds, bind_idx, r->lo[i]);
         where_bind_text(binds, bind_idx, r->hi[i]);
-        ok = search_sql_append(sql, cap, &sl,
-                               "%s%s FROM nodes n WHERE (%s) AND n.name >= ?%d AND n.name < ?%d",
-                               i > 0 ? " UNION ALL " : "", select_cols, where, lo, lo + SKIP_ONE) &&
+        ok = search_sql_append(
+                 sql, cap, &sl, "%s%s FROM %s WHERE (%s) AND n.name >= ?%d AND n.name < ?%d",
+                 i > 0 ? " UNION ALL " : "", select_cols, from_nodes, where, lo, lo + SKIP_ONE) &&
              search_sql_append(cnt, cap, &cl,
-                               "%s(SELECT COUNT(*) FROM nodes n WHERE (%s) AND n.name >= ?%d AND "
+                               "%s(SELECT COUNT(*) FROM %s WHERE (%s) AND n.name >= ?%d AND "
                                "n.name < ?%d)",
-                               i > 0 ? " + " : "", where, lo, lo + SKIP_ONE);
+                               i > 0 ? " + " : "", from_nodes, where, lo, lo + SKIP_ONE);
     }
-    ok = ok && search_sql_append(sql, cap, &sl, " ORDER BY 4, 1 LIMIT %d OFFSET %d", limit, offset);
+    ok = ok && search_sql_append(sql, cap, &sl, " ORDER BY %s LIMIT %d OFFSET %d",
+                                 rank_ids ? "3, 2, 1" : "4, 1", limit, offset);
     if (!ok) {
         /* Nothing is bound: the caller runs the plain query. */
         *bind_idx = first_bind;
@@ -7674,6 +7819,95 @@ static bool search_build_ranged_sql(const char *select_cols, const char *where,
     }
     *out_sql = sql;
     *out_count_sql = cnt;
+    return true;
+}
+
+enum { ST_TIER_PAGE_MIN_MULTIPLE = 3, ST_RANK_PREFIX_MAX_LIMIT = 16 };
+
+/* Keep this order identical in the prefix, inline, and name-range paths.
+ * A slash-prefixed route must not crowd callable and type-like definitions
+ * out of the editor hook's five-row page. */
+#define ST_SEARCH_TIER_SQL(label)                                                     \
+    "CASE WHEN " label " IN (" CBM_SQL_CALLABLE_OR_TYPE_LABELS ") THEN 0 WHEN " label \
+    " = 'Route' THEN 1 ELSE 2 END"
+
+typedef struct {
+    int64_t ids[ST_RANK_PREFIX_MAX_LIMIT];
+    int count;
+    int total;
+    bool complete;
+} search_rank_prefix_t;
+
+/* The hook's unanchored, project/name-only search has no table predicates.
+ * Keep its count index-only, and leave other filters/patterns on their existing
+ * paths (which may use a different index). */
+static bool search_rank_prefix_eligible(const cbm_search_params_t *p, int limit, int offset) {
+    return limit <= ST_RANK_PREFIX_MAX_LIMIT && offset <= 0 && p->project && p->project[0] &&
+           p->name_pattern && strncmp(p->name_pattern, ".*", 2) == 0 &&
+           (!p->label || !p->label[0]) && !p->qn_pattern && !p->file_pattern && !p->relationship &&
+           !p->exclude_entry_points && !p->exclude_labels && (!p->kind || !p->kind[0]) &&
+           (!p->namespace_name || !p->namespace_name[0]);
+}
+
+/* Count the exact match set and rank a small prefix in a single read snapshot.
+ * The prefix seeks in (name,id) order. If it fills, count only the suffix:
+ * names greater than its last name, plus greater ids with that same name.
+ * Separate predicates let both counts seek the covering project/name index.
+ * The prefix is sufficient if it contains all matches or fills the page with
+ * definitions; otherwise the caller still uses the full ranked page query.
+ * No definitions beyond the prefix can precede its definitions. */
+static bool search_rank_prefix(cbm_store_t *s, const char *where, const search_bind_t *binds,
+                               int bind_idx, int limit, search_rank_prefix_t *out) {
+    int sample = ST_TIER_PAGE_MIN_MULTIPLE * limit;
+    char sql[CBM_SZ_4K];
+    int written = snprintf(
+        sql, sizeof(sql),
+        "WITH prefix AS MATERIALIZED ("
+        "SELECT n.id,n.name FROM nodes n INDEXED BY idx_nodes_name WHERE (%s)"
+        " ORDER BY n.name,n.id LIMIT %d),"
+        " prefix_stats AS MATERIALIZED (SELECT COUNT(*) AS n FROM prefix),"
+        " last AS MATERIALIZED (SELECT name,id FROM prefix ORDER BY name DESC,id DESC LIMIT 1),"
+        " tail AS MATERIALIZED (SELECT CASE WHEN (SELECT n FROM prefix_stats) = %d THEN"
+        " (SELECT COUNT(*) FROM nodes n INDEXED BY idx_nodes_name WHERE (%s)"
+        " AND n.name > (SELECT name FROM last)) +"
+        " (SELECT COUNT(*) FROM nodes n INDEXED BY idx_nodes_name WHERE (%s)"
+        " AND n.name = (SELECT name FROM last) AND n.id > (SELECT id FROM last))"
+        " ELSE 0 END AS n),"
+        " top_ids AS MATERIALIZED (SELECT p.id,p.name," ST_SEARCH_TIER_SQL(
+            "n.label") " AS tier FROM prefix p JOIN nodes n ON p.id=n.id"
+                       " ORDER BY tier,p.name,p.id LIMIT %d)"
+                       " SELECT prefix_stats.n+tail.n,top_ids.id,top_ids.tier FROM prefix_stats"
+                       " CROSS JOIN tail LEFT JOIN top_ids ON 1 ORDER BY "
+                       "top_ids.tier,top_ids.name,top_ids.id",
+        where, sample, sample, where, where, limit);
+    if (written <= 0 || (size_t)written >= sizeof(sql)) {
+        return false;
+    }
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        return false; /* including a missing idx_nodes_name: use the ordinary queries */
+    }
+    for (int i = 0; i < bind_idx; i++) {
+        bind_text(stmt, i + SKIP_ONE, binds[i].text);
+    }
+    int rc;
+    int total = CBM_NOT_FOUND;
+    int count = 0;
+    int last_tier = 1;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        total = sqlite3_column_int(stmt, 0);
+        if (sqlite3_column_type(stmt, SKIP_ONE) != SQLITE_NULL && count < limit) {
+            out->ids[count++] = sqlite3_column_int64(stmt, SKIP_ONE);
+            last_tier = sqlite3_column_int(stmt, ST_COL_2);
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE || total < 0) {
+        return false;
+    }
+    out->total = total;
+    out->count = count;
+    out->complete = total <= sample || (count == limit && last_tier == 0);
     return true;
 }
 
@@ -7699,7 +7933,7 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
      * Functions on the kernel: two B-tree seeks each, 1.9 s per pass). The
      * adjacency layer answers them from RAM; the query is otherwise the same,
      * so filter, order, page and total are unchanged. */
-    bool has_degree_filter = (params->min_degree >= 0 || params->max_degree >= 0);
+    bool has_degree_filter = search_has_degree_filter(params);
     if (has_degree_filter && store_graph_mem(s)) {
         select_cols = "SELECT n.id, n.project, n.label, n.name, n.qualified_name, "
                       "n.file_path, n.start_line, n.end_line, n.properties, "
@@ -7739,44 +7973,245 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
     int offset = params->offset;
     const char *name_col = has_degree_filter ? "name" : "n.name";
     const char *id_col = has_degree_filter ? "id" : "n.id";
-    char order_limit[CBM_SZ_128];
-    /* (name, id) is a unique total order — names are non-unique, and without
-     * the tie-break offset pages are not contractually stable across calls. */
-    snprintf(order_limit, sizeof(order_limit), " ORDER BY %s, %s LIMIT %d OFFSET %d", name_col,
-             id_col, limit, offset);
-    strncat(sql, order_limit, sizeof(sql) - strlen(sql) - 1);
+    const char *tier_sql =
+        has_degree_filter ? ST_SEARCH_TIER_SQL("label") : ST_SEARCH_TIER_SQL("n.label");
+    char page_sql[CBM_SZ_4K];
+    bool prefer_rows = false;
+    if (params->prefer_definitions && !has_degree_filter && nparams > 0) {
+        /* #3062: a caller that shows only a handful of rows (the editor hook
+         * shows five) must not fill them with the alphabetically first
+         * Variable/Module/Section rows a broad pattern matches. The tier is a
+         * primary sort key ahead of (name, id): callables and types first,
+         * routes second, and the remaining labels last. Stable name order
+         * inside each tier keeps pages reproducible.
+         *
+         * One scan ranks only ids/labels/names; the page rows (and their degree
+         * subqueries) are then fetched by primary key, so ranking costs one scan
+         * of the match set while the page pays only for its own rows. The buffer
+         * covers the 2 KB WHERE plus the ORDER BY, so the ranked SQL always
+         * fits; the degree-filtered shape below stays on the inline order. */
+        int written = snprintf(page_sql, sizeof(page_sql),
+                               "SELECT n.id FROM nodes n WHERE %s"
+                               " ORDER BY %s, n.name, n.id LIMIT %d OFFSET %d",
+                               where, tier_sql, limit, offset);
+        prefer_rows = written > 0 && (size_t)written < sizeof(page_sql);
+    }
+    if (!prefer_rows) {
+        char order_limit[CBM_SZ_512];
+        if (params->prefer_definitions) {
+            /* Degree-filtered calls (the query is already wrapped) rank
+             * inline: the outer query built above is reused, only ORDER BY is
+             * appended. */
+            snprintf(order_limit, sizeof(order_limit), " ORDER BY %s, %s, %s LIMIT %d OFFSET %d",
+                     tier_sql, name_col, id_col, limit, offset);
+        } else {
+            /* (name, id) is a unique total order — names are non-unique, and
+             * without the tie-break offset pages are not contractually stable
+             * across calls. */
+            snprintf(order_limit, sizeof(order_limit), " ORDER BY %s, %s LIMIT %d OFFSET %d",
+                     name_col, id_col, limit, offset);
+        }
+        strncat(sql, order_limit, sizeof(sql) - strlen(sql) - 1);
+    }
 
-    /* Anchored name pattern: the same rows through idx_nodes_name seeks. */
+    /* Anchored name patterns restrict both the count and the page to disjoint
+     * name ranges. The ranked variant sorts only the matching range rows and
+     * still defers edge-degree work until the final page is known. */
     search_name_ranges_t name_ranges;
     char *ranged_sql = NULL;
     char *ranged_count_sql = NULL;
-    if (nparams > 0 && search_name_ranges(params, &name_ranges) > 0) {
-        (void)search_build_ranged_sql(select_cols, where, &name_ranges, limit, offset, binds,
-                                      &bind_idx, &ranged_sql, &ranged_count_sql);
+    const int plain_bind_idx = bind_idx;
+    const char *ranked_id_cols = "SELECT n.id, n.name, " ST_SEARCH_TIER_SQL("n.label") " AS tier";
+    if ((!params->prefer_definitions || prefer_rows) && nparams > 0 &&
+        search_name_ranges(params, &name_ranges) > 0) {
+        (void)search_build_ranged_sql(prefer_rows ? ranked_id_cols : select_cols, where,
+                                      &name_ranges, limit, offset, binds, &bind_idx, &ranged_sql,
+                                      &ranged_count_sql, prefer_rows);
     }
-    const char *main_sql = ranged_sql ? ranged_sql : sql;
-    const char *total_sql = ranged_count_sql ? ranged_count_sql : count_sql;
 
-    /* Execute count query */
-    sqlite3_stmt *cnt_stmt = NULL;
-    int rc = sqlite3_prepare_v2(s->db, total_sql, CBM_NOT_FOUND, &cnt_stmt, NULL);
-    cbm_free(CBM_MEM_CLASS_STORE, ranged_count_sql); /* prepare_v2 copies the text */
-    if (rc == SQLITE_OK) {
+    search_rank_prefix_t prefix = {0};
+    bool have_prefix = prefer_rows && !ranged_sql &&
+                       search_rank_prefix_eligible(params, limit, offset) &&
+                       search_rank_prefix(s, where, binds, bind_idx, limit, &prefix);
+    int rc = SQLITE_OK;
+    bool range_fallback = false;
+    if (have_prefix) {
+        out->total = prefix.total;
+    } else {
+        const char *total_sql = ranged_count_sql ? ranged_count_sql : count_sql;
+        /* Execute count query */
+        sqlite3_stmt *cnt_stmt = NULL;
+        rc = sqlite3_prepare_v2(s->db, total_sql, CBM_NOT_FOUND, &cnt_stmt, NULL);
+        /* INDEXED BY is optional for correctness (e.g. bulk writes drop indexes).
+         * If the ranked range cannot be prepared, use the unhinted count and page
+         * and discard the extra range bindings. */
+        range_fallback = prefer_rows && ranged_sql && rc != SQLITE_OK;
+        if (range_fallback) {
+            cbm_free(CBM_MEM_CLASS_STORE, ranged_sql);
+            ranged_sql = NULL;
+            bind_idx = plain_bind_idx;
+            rc = sqlite3_prepare_v2(s->db, count_sql, CBM_NOT_FOUND, &cnt_stmt, NULL);
+        }
+        if (rc == SQLITE_OK) {
+            for (int i = 0; i < bind_idx; i++) {
+                bind_text(cnt_stmt, i + SKIP_ONE, binds[i].text);
+            }
+            if (sqlite3_step(cnt_stmt) == SQLITE_ROW) {
+                out->total = sqlite3_column_int(cnt_stmt, 0);
+            }
+            sqlite3_finalize(cnt_stmt);
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_STORE, ranged_count_sql);
+
+    /* One results buffer serves both page shapes: the generic query grows it
+     * row by row, the ranked page sizes it once for the page. */
+    int cap = ST_INIT_CAP_16;
+    int n = 0;
+    cbm_search_result_t *results = malloc(cap * sizeof(cbm_search_result_t));
+
+    /* Fetch only the ranked page rows by primary key so off-page rows do not
+     * pay for the degree subqueries in select_cols. */
+    if (prefer_rows) {
+        /* The hook requests the first page. Fill it by tier in (name, id)
+         * order; LIMIT 0 skips lower tiers when the page is already full.
+         * Use the label index to seek the middle tier without a full scan for
+         * projects with few or no routes. The exact, unranked total is known.
+         * For sparse matches and nonzero offsets use the generic pagination. */
+        bool prefix_complete = have_prefix && prefix.complete;
+        sqlite3_stmt *ids_stmt = NULL;
+        if (!prefix_complete) {
+            char first_page_sql[CBM_SZ_8K];
+            const char *ids_sql = ranged_sql ? ranged_sql : page_sql;
+            if (!ranged_sql && !range_fallback && params->project && params->project[0] &&
+                offset <= 0 && out->total / limit >= ST_TIER_PAGE_MIN_MULTIPLE) {
+                int written = snprintf(
+                    first_page_sql, sizeof(first_page_sql),
+                    "WITH preferred AS MATERIALIZED ("
+                    "SELECT n.id,n.name FROM nodes n INDEXED BY idx_nodes_name WHERE (%s)"
+                    " AND n.label IN (" CBM_SQL_CALLABLE_OR_TYPE_LABELS
+                    ") ORDER BY n.name,n.id LIMIT %d),"
+                    " routes AS MATERIALIZED ("
+                    "SELECT n.id,n.name FROM nodes n INDEXED BY idx_nodes_label WHERE (%s)"
+                    " AND n.label = 'Route' ORDER BY n.name,n.id"
+                    " LIMIT (%d - (SELECT COUNT(*) FROM preferred))),"
+                    " remaining AS ("
+                    "SELECT n.id,n.name FROM nodes n INDEXED BY idx_nodes_name WHERE (%s)"
+                    " AND n.label NOT IN (" CBM_SQL_DEFINITION_LABELS ") ORDER BY n.name,n.id"
+                    " LIMIT (%d - (SELECT COUNT(*) FROM preferred) - (SELECT COUNT(*) FROM "
+                    "routes)))"
+                    " SELECT id FROM (SELECT id,name,0 AS tier FROM preferred"
+                    " UNION ALL SELECT id,name,1 FROM routes"
+                    " UNION ALL SELECT id,name,2 FROM remaining) ORDER BY tier,name,id",
+                    where, limit, where, limit, where, limit);
+                if (written > 0 && (size_t)written < sizeof(first_page_sql)) {
+                    ids_sql = first_page_sql;
+                }
+            }
+            rc = sqlite3_prepare_v2(s->db, ids_sql, CBM_NOT_FOUND, &ids_stmt, NULL);
+            if (rc != SQLITE_OK && ids_sql != page_sql) {
+                /* Either optimized page may require an index that is absent.
+                 * The generic ranked page uses the same order and plain binds. */
+                bind_idx = plain_bind_idx;
+                rc = sqlite3_prepare_v2(s->db, page_sql, CBM_NOT_FOUND, &ids_stmt, NULL);
+            }
+        }
+        cbm_free(CBM_MEM_CLASS_STORE, ranged_sql);
+        if (rc != SQLITE_OK) {
+            store_set_error_sqlite(s, "search page prepare");
+            out->results = results;
+            out->count = 0;
+            cbm_store_search_free(out);
+            like_pool_free(&like_pool);
+            return CBM_STORE_ERR;
+        }
         for (int i = 0; i < bind_idx; i++) {
-            bind_text(cnt_stmt, i + SKIP_ONE, binds[i].text);
+            bind_text(ids_stmt, i + SKIP_ONE, binds[i].text);
         }
-        if (sqlite3_step(cnt_stmt) == SQLITE_ROW) {
-            out->total = sqlite3_column_int(cnt_stmt, 0);
+        int64_t *page_ids = cbm_alloc(CBM_MEM_CLASS_STORE, (size_t)limit * sizeof(int64_t));
+        int page_count = 0;
+        int step_rc = SQLITE_DONE;
+        if (page_ids) {
+            if (prefix_complete) {
+                page_count = prefix.count;
+                memcpy(page_ids, prefix.ids, (size_t)page_count * sizeof(int64_t));
+            } else {
+                while (page_count < limit && (step_rc = sqlite3_step(ids_stmt)) == SQLITE_ROW) {
+                    page_ids[page_count++] = sqlite3_column_int64(ids_stmt, 0);
+                }
+            }
         }
-        sqlite3_finalize(cnt_stmt);
+        sqlite3_finalize(ids_stmt);
+        if (!page_ids) {
+            out->results = results;
+            out->count = 0;
+            cbm_store_search_free(out);
+            like_pool_free(&like_pool);
+            return CBM_STORE_ERR;
+        }
+        if (step_rc != SQLITE_ROW && step_rc != SQLITE_DONE) {
+            store_set_error_sqlite(s, "search page scan aborted");
+            cbm_free(CBM_MEM_CLASS_STORE, page_ids);
+            out->results = results;
+            out->count = 0;
+            cbm_store_search_free(out);
+            like_pool_free(&like_pool);
+            return CBM_STORE_ERR;
+        }
+
+        char row_sql[CBM_SZ_4K];
+        snprintf(row_sql, sizeof(row_sql), "%s FROM nodes n WHERE n.id = ?1", select_cols);
+        sqlite3_stmt *row_stmt = NULL;
+        rc = sqlite3_prepare_v2(s->db, row_sql, CBM_NOT_FOUND, &row_stmt, NULL);
+        if (rc != SQLITE_OK) {
+            store_set_error_sqlite(s, "search page row prepare");
+            cbm_free(CBM_MEM_CLASS_STORE, page_ids);
+            out->results = results;
+            out->count = 0;
+            cbm_store_search_free(out);
+            like_pool_free(&like_pool);
+            return CBM_STORE_ERR;
+        }
+        if (page_count > cap) {
+            cap = page_count;
+            results = safe_realloc(results, (size_t)cap * sizeof(cbm_search_result_t));
+        }
+        if (results) {
+            for (int i = 0; i < page_count; i++) {
+                sqlite3_reset(row_stmt);
+                sqlite3_bind_int64(row_stmt, SKIP_ONE, page_ids[i]);
+                if (sqlite3_step(row_stmt) != SQLITE_ROW) {
+                    continue; /* row vanished between the two statements */
+                }
+                memset(&results[n], 0, sizeof(cbm_search_result_t));
+                scan_node(row_stmt, &results[n].node);
+                results[n].in_degree = sqlite3_column_int(row_stmt, ST_COL_9);
+                results[n].out_degree = sqlite3_column_int(row_stmt, CBM_DECIMAL_BASE);
+                n++;
+            }
+        }
+        sqlite3_finalize(row_stmt);
+        cbm_free(CBM_MEM_CLASS_STORE, page_ids);
+        if (!results) {
+            like_pool_free(&like_pool);
+            return CBM_STORE_ERR;
+        }
+        like_pool_free(&like_pool);
+        out->results = results;
+        out->count = n;
+        return CBM_STORE_OK;
     }
 
     /* Execute main query */
+    const char *main_sql = ranged_sql ? ranged_sql : sql;
     sqlite3_stmt *main_stmt = NULL;
     rc = sqlite3_prepare_v2(s->db, main_sql, CBM_NOT_FOUND, &main_stmt, NULL);
     cbm_free(CBM_MEM_CLASS_STORE, ranged_sql);
     if (rc != SQLITE_OK) {
         store_set_error_sqlite(s, "search prepare");
+        out->results = results;
+        out->count = 0;
+        cbm_store_search_free(out);
         like_pool_free(&like_pool);
         return CBM_STORE_ERR;
     }
@@ -7784,10 +8219,6 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
     for (int i = 0; i < bind_idx; i++) {
         bind_text(main_stmt, i + SKIP_ONE, binds[i].text);
     }
-
-    int cap = ST_INIT_CAP_16;
-    int n = 0;
-    cbm_search_result_t *results = malloc(cap * sizeof(cbm_search_result_t));
 
     int scan_rc13;
     while ((scan_rc13 = sqlite3_step(main_stmt)) == SQLITE_ROW) {
@@ -11821,7 +12252,17 @@ char *cbm_adr_splice_section(const char *content, const char *name, const char *
             separator = adr_dominant_eol(doc, doc_len);
             ws_len = strlen(separator);
         }
-        size_t total = find.body_start + body_len + ws_len + (doc_len - find.body_end);
+        const char *heading_eol = "";
+        size_t heading_eol_len = 0;
+        /* An EOF heading with no trailing newline ends at body_start. Break
+         * before the new body so it does not fuse onto the heading line. */
+        if (body_len > 0 && find.body_start > 0 && doc[find.body_start - SKIP_ONE] != '\n') {
+            heading_eol =
+                (doc[find.body_start - SKIP_ONE] == '\r') ? "\n" : adr_dominant_eol(doc, doc_len);
+            heading_eol_len = strlen(heading_eol);
+        }
+        size_t total =
+            find.body_start + heading_eol_len + body_len + ws_len + (doc_len - find.body_end);
         out = malloc(total + SKIP_ONE);
         if (!out) {
             return NULL;
@@ -11829,6 +12270,8 @@ char *cbm_adr_splice_section(const char *content, const char *name, const char *
         size_t at = 0;
         memcpy(out, doc, find.body_start);
         at += find.body_start;
+        memcpy(out + at, heading_eol, heading_eol_len);
+        at += heading_eol_len;
         memcpy(out + at, body, body_len);
         at += body_len;
         memcpy(out + at, separator, ws_len);
@@ -12446,6 +12889,53 @@ static int adr_read_row(cbm_store_t *s, sqlite3 *adb, const char *project, cbm_a
     return CBM_STORE_OK;
 }
 
+/* Open an existing ADR sidecar read-only. Because the sidecar uses WAL mode
+ * and SQLite opens lazily, a read-only cache directory/filesystem surfaces
+ * SQLITE_CANTOPEN / SQLITE_READONLY / SQLITE_PERM on the first statement when
+ * SQLite cannot create or open the -shm file. Probe with a trivial read and
+ * reuse store_probe_allows_immutable_fallback(..., false) so only read-only /
+ * permission errors fall back to immutable=1 (lock contention and corrupt
+ * sidecars fail closed), and warn via query_warn_if_immutable_skips_wal() if
+ * an uncheckpointed -wal sidecar would be skipped. */
+static int adr_open_readonly(cbm_store_t *s, const char *raw, const char *api, sqlite3 **out_db) {
+    *out_db = NULL;
+    sqlite3 *ro = NULL;
+    int rc = sqlite3_open_v2(api, &ro, SQLITE_OPEN_READONLY, NULL);
+    if (rc == SQLITE_OK) {
+        (void)sqlite3_busy_timeout(ro, 10000);
+        rc = sqlite3_exec(ro, "SELECT 1 FROM sqlite_master LIMIT 1;", NULL, NULL, NULL);
+    }
+    if (rc == SQLITE_OK) {
+        *out_db = ro;
+        return CBM_STORE_OK;
+    }
+    if (!store_probe_allows_immutable_fallback(rc, false)) {
+        store_set_error_sqlite_on(s, ro, "adr sidecar open (ro)");
+        sqlite3_close_v2(ro);
+        return CBM_STORE_ERR;
+    }
+    sqlite3_close_v2(ro);
+    ro = NULL;
+
+    char uri[ST_QUERY_URI_MAX];
+    if (!build_immutable_uri(raw, uri, sizeof(uri))) {
+        store_set_error(s, "adr sidecar open (ro): immutable URI overflow");
+        return CBM_STORE_ERR;
+    }
+    rc = sqlite3_open_v2(uri, &ro, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL);
+    if (rc == SQLITE_OK) {
+        rc = sqlite3_exec(ro, "SELECT 1 FROM sqlite_master LIMIT 1;", NULL, NULL, NULL);
+    }
+    if (rc != SQLITE_OK) {
+        store_set_error_sqlite_on(s, ro, "adr sidecar open (immutable)");
+        sqlite3_close_v2(ro);
+        return CBM_STORE_ERR;
+    }
+    query_warn_if_immutable_skips_wal(raw);
+    *out_db = ro;
+    return CBM_STORE_OK;
+}
+
 int cbm_store_adr_get(cbm_store_t *s, const char *project, cbm_adr_t *out) {
     if (!s || !s->db || !project || !out) {
         return CBM_STORE_ERR;
@@ -12467,12 +12957,9 @@ int cbm_store_adr_get(cbm_store_t *s, const char *project, cbm_adr_t *out) {
     char api[4096];
     if (adr_sidecar_path(s, raw, sizeof(raw), api, sizeof(api)) && cbm_file_exists(raw)) {
         sqlite3 *ro = NULL;
-        if (sqlite3_open_v2(api, &ro, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
-            store_set_error_sqlite_on(s, ro, "adr sidecar open (ro)");
-            sqlite3_close_v2(ro);
+        if (adr_open_readonly(s, raw, api, &ro) != CBM_STORE_OK) {
             return CBM_STORE_ERR;
         }
-        (void)sqlite3_exec(ro, "PRAGMA busy_timeout = 10000;", NULL, NULL, NULL);
         /* A sidecar that exists but was never marked migrated is half-created:
          * the legacy copy did not commit, so the ADR (if any) still lives only
          * in the graph DB. Fall back to the graph row so a partial sidecar never
@@ -12683,6 +13170,30 @@ void cbm_store_free_nodes(cbm_node_t *nodes, int count) {
     free(nodes);
 }
 
+static bool store_node_typed_only(const cbm_node_t *n) {
+    return n->properties_json &&
+           strstr(n->properties_json, "\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"");
+}
+
+int cbm_store_nodes_prefer_unmarked(cbm_node_t *nodes, int count) {
+    bool unmarked = false;
+    for (int i = 0; i < count && !unmarked; i++) {
+        unmarked = !store_node_typed_only(&nodes[i]);
+    }
+    if (!unmarked) {
+        return count;
+    }
+    int kept = 0;
+    for (int i = 0; i < count; i++) {
+        if (store_node_typed_only(&nodes[i])) {
+            cbm_node_free_fields(&nodes[i]);
+            continue;
+        }
+        nodes[kept++] = nodes[i];
+    }
+    return kept;
+}
+
 void cbm_store_free_edges(cbm_edge_t *edges, int count) {
     if (!edges) {
         return;
@@ -12756,54 +13267,111 @@ void cbm_store_free_vector_results(cbm_vector_result_t *results, int count) {
     free(results);
 }
 
-/* Per-keyword scoring: score each keyword independently against each node
- * vector, then combine using min(cosine_k) across keywords.  This ensures
- * ALL keywords must be relevant, not just the average. */
+/* Vector channel: score each keyword independently against each node vector,
+ * then combine using min(cosine_k) across keywords.  This ensures ALL keywords
+ * must be relevant, not just the average.  The word channel and the fusion
+ * follow below. */
 enum {
-    VS_VEC_DIM = 768,
-    VS_SPARSE_NNZE = 8,
-    VS_RI_SEED = 0x52494E44,
+    VS_VEC_DIM = CBM_SEM_DIM,
     VS_MAX_KW = 32,
+    VS_MAX_TOKENS = 64,   /* index words kept per keyword */
+    VS_LOOKUP_ERROR = -1, /* a token lookup failed: an error, not unknown */
     VS_STR_BUF = 16,
 };
 
-/* Try to look up an enriched int8 vector for `token` in the token_vectors
- * table.  On success, writes the de-quantized float representation to
- * `out` and returns true. */
-static bool vs_load_enriched_vector(cbm_store_t *s, const char *project, const char *token,
-                                    float *out) {
-    sqlite3_stmt *tv_stmt = NULL;
-    const char *tv_sql = "SELECT vector, idf FROM token_vectors"
-                         " WHERE project = ?1 AND token = ?2 LIMIT 1";
-    if (sqlite3_prepare_v2(s->db, tv_sql, SQLITE_AUTO_LEN, &tv_stmt, NULL) != SQLITE_OK) {
-        return false;
-    }
+/* A keyword's index words as cbm_sem_compose reads them: the vector and IDF
+ * the index stored for each (pass_semantic_edges.c, phase 3c). */
+typedef struct {
+    sqlite3_stmt *lookup; /* token_vectors by (project, token) */
+    char **tokens;
+    cbm_sem_vec_t *vec; /* the current token's vector, de-quantized */
+    int *step_error;    /* set to the SQLite code of a lookup that failed */
+} vs_token_src_t;
+
+static bool vs_stored_token(const void *ud, int i, const cbm_sem_vec_t **vec, float *weight) {
+    const vs_token_src_t *src = ud;
+    sqlite3_reset(src->lookup);
+    sqlite3_bind_text(src->lookup, ST_COL_2, src->tokens[i], SQLITE_AUTO_LEN, SQLITE_STATIC);
     bool found = false;
-    sqlite3_bind_text(tv_stmt, SKIP_ONE, project, SQLITE_AUTO_LEN, SQLITE_STATIC);
-    sqlite3_bind_text(tv_stmt, ST_COL_2, token, SQLITE_AUTO_LEN, SQLITE_STATIC);
-    if (sqlite3_step(tv_stmt) == SQLITE_ROW) {
-        const int8_t *vec = (const int8_t *)sqlite3_value_blob(sqlite3_column_value(tv_stmt, 0));
-        int vec_len = sqlite3_column_bytes(tv_stmt, 0);
-        if (vec && vec_len == VS_VEC_DIM) {
+    int step_rc = sqlite3_step(src->lookup);
+    if (step_rc != SQLITE_ROW && step_rc != SQLITE_DONE) {
+        *src->step_error = step_rc; /* busy or damaged: not the same as unknown */
+    }
+    if (step_rc == SQLITE_ROW) {
+        const int8_t *blob = (const int8_t *)sqlite3_column_blob(src->lookup, 0);
+        if (blob && sqlite3_column_bytes(src->lookup, 0) == VS_VEC_DIM) {
             for (int d = 0; d < VS_VEC_DIM; d++) {
-                out[d] = (float)vec[d] / CBM_STORE_INT8_MAX;
+                src->vec->v[d] = (float)blob[d] / CBM_STORE_INT8_MAX;
             }
+            double idf = sqlite3_column_double(src->lookup, SKIP_ONE);
+            *vec = src->vec;
+            *weight = idf > 0.0 ? (float)idf : CBM_STORE_UNIT_POS_F;
             found = true;
         }
     }
-    sqlite3_finalize(tv_stmt);
+    sqlite3_reset(src->lookup);
     return found;
 }
 
-/* Sparse-random-index fallback for tokens not present in the enriched table. */
-static void vs_fill_sparse_random(const char *token, float *out) {
-    uint64_t seed = XXH3_64bits(token, strlen(token));
-    for (int i = 0; i < VS_SPARSE_NNZE; i++) {
-        uint64_t h = XXH3_64bits_withSeed(&i, sizeof(i), seed + VS_RI_SEED);
-        int pos = (int)(h % VS_VEC_DIM);
-        float sign = (h & SKIP_ONE) ? CBM_STORE_UNIT_POS_F : -CBM_STORE_UNIT_POS_F;
-        out[pos] += sign;
+/* English function words a description shares with nearly every symbol's
+ * docstring ("the", "of", "for", ...), from #2783. English only: the tokenizer
+ * keeps nothing but ASCII letters and digits, so no word of another script
+ * reaches this list (#1402). */
+static const char *const vs_stopwords[] = {
+    "a",    "an",  "the",    "of",   "to",  "for",   "in",    "on",    "and",   "or",
+    "so",   "is",  "are",    "be",   "by",  "with",  "from",  "into",  "that",  "this",
+    "it",   "its", "as",     "at",   "how", "what",  "which", "when",  "where", "whether",
+    "only", "can", "cannot", "does", "do",  "using", "use",   "given", "like",  NULL,
+};
+
+static bool vs_is_stopword(const char *word) {
+    for (int i = 0; vs_stopwords[i]; i++) {
+        if (strcmp(word, vs_stopwords[i]) == 0) {
+            return true;
+        }
     }
+    return false;
+}
+
+/* One keyword's query vector: the index's words of it (cbm_sem_tokenize:
+ * snake_case, camelCase, case, abbreviations — url_for is url + for), composed
+ * from the stored vectors of the known ones as a node's vector is. Its stopwords
+ * are left out when another known word of it remains, so "the lock" means
+ * lock, while "for" alone, or "is it", keeps its words. Returns 1, 0 when no
+ * word is known (the keyword then contributes nothing), or -1 when a lookup
+ * failed. */
+static int vs_keyword_vector(sqlite3_stmt *lookup, const char *keyword, cbm_sem_vec_t *out) {
+    char *tokens[VS_MAX_TOKENS];
+    int n = cbm_sem_tokenize(keyword, tokens, VS_MAX_TOKENS);
+    cbm_sem_vec_t scratch;
+    int step_error = SQLITE_OK;
+    vs_token_src_t src = {
+        .lookup = lookup, .tokens = tokens, .vec = &scratch, .step_error = &step_error};
+    char *content[VS_MAX_TOKENS];
+    int nc = 0;
+    for (int i = 0; i < n; i++) {
+        if (!vs_is_stopword(tokens[i])) {
+            content[nc++] = tokens[i];
+        }
+    }
+    memset(out, 0, sizeof(*out));
+    int known = 0;
+    if (nc > 0 && nc < n) {
+        src.tokens = content;
+        known = cbm_sem_compose(out, nc, vs_stored_token, &src);
+    }
+    if (known == 0 && step_error == SQLITE_OK) {
+        memset(out, 0, sizeof(*out));
+        src.tokens = tokens;
+        known = cbm_sem_compose(out, n, vs_stored_token, &src);
+    }
+    for (int i = 0; i < n; i++) {
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, tokens[i]);
+    }
+    if (step_error != SQLITE_OK) {
+        return VS_LOOKUP_ERROR;
+    }
+    return known > 0 ? SKIP_ONE : 0;
 }
 
 /* Clamp one float into the int8 representable range. */
@@ -12836,25 +13404,74 @@ static bool vs_normalize_and_quantize(const float *src, int8_t *dst) {
     return true;
 }
 
-/* Build int8 query vectors for each keyword.  Returns the number of
- * successfully built vectors (may be less than keyword_count when some
- * keywords produce zero-magnitude vectors). */
+/* Whether the store has table `name`: CBM_STORE_OK, CBM_STORE_NOT_FOUND, or
+ * CBM_STORE_ERR when the catalog itself cannot be read. */
+static int vs_probe_table(cbm_store_t *s, const char *name) {
+    sqlite3_stmt *probe = NULL;
+    const char *sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1;";
+    if (sqlite3_prepare_v2(s->db, sql, SQLITE_AUTO_LEN, &probe, NULL) != SQLITE_OK) {
+        (void)fprintf(stderr, "vector_search: %s\n", sqlite3_errmsg(s->db));
+        return CBM_STORE_ERR;
+    }
+    sqlite3_bind_text(probe, SKIP_ONE, name, SQLITE_AUTO_LEN, SQLITE_STATIC);
+    int step_rc = sqlite3_step(probe);
+    sqlite3_finalize(probe);
+    if (step_rc == SQLITE_ROW) {
+        return CBM_STORE_OK;
+    }
+    if (step_rc == SQLITE_DONE) {
+        return CBM_STORE_NOT_FOUND;
+    }
+    (void)fprintf(stderr, "vector_search: %s\n", sqlite3_errmsg(s->db));
+    return CBM_STORE_ERR;
+}
+
+/* Build int8 query vectors for each keyword.  Returns the number of vectors
+ * built, or -1 when the token table exists but cannot be read (busy, damaged):
+ * that is an error, never zero matches.  A keyword none of whose words the
+ * index knows gets no vector (bit k of *unknown, for k < 32); without a token
+ * table no keyword is known, and a query of only such keywords matches nothing. */
 static int vs_build_keyword_vectors(cbm_store_t *s, const char *project, const char **keywords,
-                                    int keyword_count, int8_t (*kw_vecs)[VS_VEC_DIM]) {
+                                    int keyword_count, int8_t (*kw_vecs)[VS_VEC_DIM],
+                                    uint32_t *unknown) {
+    *unknown = 0;
+    int table_rc = vs_probe_table(s, "token_vectors");
+    if (table_rc == CBM_STORE_ERR) {
+        return VS_LOOKUP_ERROR;
+    }
+    sqlite3_stmt *lookup = NULL;
+    if (table_rc == CBM_STORE_OK) {
+        const char *sql = "SELECT vector, idf FROM token_vectors"
+                          " WHERE project = ?1 AND token = ?2 LIMIT 1";
+        if (sqlite3_prepare_v2(s->db, sql, SQLITE_AUTO_LEN, &lookup, NULL) != SQLITE_OK) {
+            (void)fprintf(stderr, "vector_search: %s\n", sqlite3_errmsg(s->db));
+            return VS_LOOKUP_ERROR;
+        }
+        sqlite3_bind_text(lookup, SKIP_ONE, project, SQLITE_AUTO_LEN, SQLITE_STATIC);
+    }
     int actual_kw = 0;
     for (int k = 0; k < keyword_count && actual_kw < VS_MAX_KW; k++) {
         if (!keywords[k] || !keywords[k][0]) {
             continue;
         }
-        float kw_f[VS_VEC_DIM];
-        memset(kw_f, 0, sizeof(kw_f));
-        if (!vs_load_enriched_vector(s, project, keywords[k], kw_f)) {
-            vs_fill_sparse_random(keywords[k], kw_f);
+        cbm_sem_vec_t kw_f;
+        int known = lookup ? vs_keyword_vector(lookup, keywords[k], &kw_f) : 0;
+        if (known < 0) {
+            cbm_log_warn("vector_search.token_error", "msg", sqlite3_errmsg(s->db));
+            sqlite3_finalize(lookup);
+            return VS_LOOKUP_ERROR;
         }
-        if (vs_normalize_and_quantize(kw_f, kw_vecs[actual_kw])) {
+        if (known == 0) {
+            if (k < VS_MAX_KW) {
+                *unknown |= (uint32_t)1 << k;
+            }
+            continue;
+        }
+        if (vs_normalize_and_quantize(kw_f.v, kw_vecs[actual_kw])) {
             actual_kw++;
         }
     }
+    sqlite3_finalize(lookup);
     return actual_kw;
 }
 
@@ -12902,74 +13519,48 @@ static double vs_min_cosine_score(const int8_t *node_vec, int node_vec_len,
     return min_score;
 }
 
-/* Append one candidate row read from the scan statement into `*results`,
- * growing the array geometrically on demand.  Returns CBM_STORE_OK, or
- * CBM_STORE_ERR on allocation failure — in which case `*results` still owns
- * exactly `*count` complete rows (a row is only counted once every string
- * copy succeeded), so the caller's usual free path stays valid. */
-static int vs_append_result(cbm_vector_result_t **results, int *count, int *cap, sqlite3_stmt *stmt,
-                            const int8_t (*kw_vecs)[VS_VEC_DIM], const double *kw_norms,
-                            int actual_kw) {
-    if (*count >= *cap) {
-        int nc = *cap < CBM_SZ_16 ? CBM_SZ_16 : *cap * ST_COL_2;
-        cbm_vector_result_t *grown = realloc(*results, (size_t)nc * sizeof(cbm_vector_result_t));
-        if (!grown) {
-            return CBM_STORE_ERR;
-        }
-        *results = grown;
-        *cap = nc;
-    }
-    cbm_vector_result_t *row = &(*results)[*count];
-    row->node_id = sqlite3_column_int64(stmt, 0);
-    const char *name = (const char *)sqlite3_column_text(stmt, SKIP_ONE);
-    const char *qn = (const char *)sqlite3_column_text(stmt, ST_COL_2);
-    const char *fp = (const char *)sqlite3_column_text(stmt, ST_COL_3);
-    const char *label = (const char *)sqlite3_column_text(stmt, ST_COL_4);
-    row->name = strdup(name ? name : "");
-    row->qualified_name = strdup(qn ? qn : "");
-    row->file_path = strdup(fp ? fp : "");
-    row->label = strdup(label ? label : "");
-    if (!row->name || !row->qualified_name || !row->file_path || !row->label) {
-        free(row->name);
-        free(row->qualified_name);
-        free(row->file_path);
-        free(row->label);
-        return CBM_STORE_ERR;
-    }
-    const int8_t *node_vec = (const int8_t *)sqlite3_column_blob(stmt, ST_COL_6);
-    int node_vec_len = sqlite3_column_bytes(stmt, ST_COL_6);
-    row->score = vs_min_cosine_score(node_vec, node_vec_len, kw_vecs, kw_norms, actual_kw);
-    (*count)++;
-    return CBM_STORE_OK;
-}
-
 /* A lean index carries no node_vectors table at all.  That is an empty
  * semantic universe, not a scan failure, and callers must be able to tell
  * the two apart — so probe the schema before preparing the scan.  Returns
  * CBM_STORE_OK (present), CBM_STORE_NOT_FOUND (absent) or CBM_STORE_ERR. */
 static int vs_probe_node_vectors_table(cbm_store_t *s) {
-    sqlite3_stmt *probe = NULL;
-    const char *sql =
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='node_vectors' LIMIT 1;";
-    if (sqlite3_prepare_v2(s->db, sql, SQLITE_AUTO_LEN, &probe, NULL) != SQLITE_OK) {
-        (void)fprintf(stderr, "vector_search: %s\n", sqlite3_errmsg(s->db));
-        return CBM_STORE_ERR;
-    }
-    int step_rc = sqlite3_step(probe);
-    sqlite3_finalize(probe);
-    if (step_rc == SQLITE_ROW) {
-        return CBM_STORE_OK;
-    }
-    if (step_rc == SQLITE_DONE) {
-        return CBM_STORE_NOT_FOUND;
-    }
-    (void)fprintf(stderr, "vector_search: %s\n", sqlite3_errmsg(s->db));
-    return CBM_STORE_ERR;
+    return vs_probe_table(s, "node_vectors");
 }
 
-static int vs_ranked_result_cmp(const void *lhs, const void *rhs) {
-    const cbm_vector_result_t *a = lhs;
-    const cbm_vector_result_t *b = rhs;
+/* ── Word channel and fusion (#2783) ───────────────────────────────
+ *
+ * Node vectors sit close together, so the vector ranking alone rarely puts a
+ * symbol asked for by name first. A second ranking by the keywords' own words
+ * (BM25 over nodes_fts, with search_graph's column weights) is fused with it by
+ * reciprocal rank (Cormack, Clarke & Buettcher 2009), k = 60 and equal weights.
+ * The window sizes are the ones #2783 proposed. Every candidate is scored before
+ * anything is cut, so each top-K is a prefix of every larger one, as
+ * semantic_offset paging needs. Equal scores are ordered by qualified name and
+ * file path, in each ranking and in the fused order, so that two index runs
+ * of the same tree, which number their nodes differently, give one answer. When the word channel
+ * contributes nothing (no nodes_fts, or no hit) the answer is the vector ranking with its cosines.
+ */
+enum {
+    VS_LEX_INNER = 2000, /* FTS5 rows ranked before the project/label filter */
+    VS_LEX_WINDOW = 50,  /* word-channel ranks that enter the fusion */
+    VS_LEX_WORDS = 64,
+    VS_LEX_WORD_MAX = 64,
+    VS_LEX_MATCH_BUF = 2048,
+};
+static const double VS_RRF_K = 60.0;
+
+/* One ranked candidate. Candidate lists are allocated, grown and freed
+ * through the memory core, class STORE; only the result rows that leave
+ * through cbm_store_free_vector_results use the C allocator. */
+typedef struct {
+    int64_t node_id;
+    double score;
+} vs_cand_t;
+
+/* Highest score first, ties by id. */
+static int vs_cand_score_cmp(const void *lhs, const void *rhs) {
+    const vs_cand_t *a = lhs;
+    const vs_cand_t *b = rhs;
     if (a->score > b->score) {
         return -1;
     }
@@ -12979,11 +13570,569 @@ static int vs_ranked_result_cmp(const void *lhs, const void *rhs) {
     return (a->node_id > b->node_id) - (a->node_id < b->node_id);
 }
 
-int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **keywords,
-                            int keyword_count, int limit, cbm_vector_result_t **out,
-                            int *out_count) {
+/* BM25 ranks: lowest first, ties by id. */
+static int vs_cand_rank_cmp(const void *lhs, const void *rhs) {
+    const vs_cand_t *a = lhs;
+    const vs_cand_t *b = rhs;
+    if (a->score < b->score) {
+        return -1;
+    }
+    if (a->score > b->score) {
+        return 1;
+    }
+    return (a->node_id > b->node_id) - (a->node_id < b->node_id);
+}
+
+static int vs_cand_id_cmp(const void *lhs, const void *rhs) {
+    const vs_cand_t *a = lhs;
+    const vs_cand_t *b = rhs;
+    return (a->node_id > b->node_id) - (a->node_id < b->node_id);
+}
+
+static int vs_cand_push(vs_cand_t **arr, int *count, int *cap, vs_cand_t cand) {
+    if (*count >= *cap) {
+        int nc = *cap < CBM_SZ_16 ? CBM_SZ_16 : *cap * ST_COL_2;
+        vs_cand_t *grown = cbm_realloc(CBM_MEM_CLASS_STORE, *arr, (size_t)nc * sizeof(vs_cand_t));
+        if (!grown) {
+            return CBM_STORE_ERR;
+        }
+        *arr = grown;
+        *cap = nc;
+    }
+    (*arr)[(*count)++] = cand;
+    return CBM_STORE_OK;
+}
+
+/* Keys a tie is broken by. Node ids follow the order in which an index run
+ * wrote its nodes, which differs between two runs of the same tree; the
+ * qualified name and file path do not. */
+typedef struct {
+    vs_cand_t cand;
+    char *qn;
+    char *file;
+} vs_tie_key_t;
+
+static int vs_tie_key_cmp(const void *lhs, const void *rhs) {
+    const vs_tie_key_t *a = lhs;
+    const vs_tie_key_t *b = rhs;
+    int c = strcmp(a->qn, b->qn);
+    if (c == 0) {
+        c = strcmp(a->file, b->file);
+    }
+    if (c == 0) {
+        c = (a->cand.node_id > b->cand.node_id) - (a->cand.node_id < b->cand.node_id);
+    }
+    return c;
+}
+
+static int vs_id_cmp(const void *lhs, const void *rhs) {
+    int64_t a = *(const int64_t *)lhs;
+    int64_t b = *(const int64_t *)rhs;
+    return (a > b) - (a < b);
+}
+
+/* Reorder one run of equal scores by qualified name, then file path. */
+static int vs_order_run(cbm_store_t *s, sqlite3_stmt **stmt, vs_cand_t *run, int len) {
+    if (!*stmt) {
+        const char *sql = "SELECT qualified_name, file_path FROM nodes WHERE id = ?1";
+        if (sqlite3_prepare_v2(s->db, sql, SQLITE_AUTO_LEN, stmt, NULL) != SQLITE_OK) {
+            (void)fprintf(stderr, "vector_search: %s\n", sqlite3_errmsg(s->db));
+            return CBM_STORE_ERR;
+        }
+    }
+    vs_tie_key_t *keys = cbm_calloc(CBM_MEM_CLASS_STORE, (size_t)len * sizeof(*keys));
+    if (!keys) {
+        return CBM_STORE_ERR;
+    }
+    int rc = CBM_STORE_OK;
+    int filled = 0;
+    for (; filled < len && rc == CBM_STORE_OK; filled++) {
+        vs_tie_key_t *k = &keys[filled];
+        k->cand = run[filled];
+        sqlite3_reset(*stmt);
+        sqlite3_bind_int64(*stmt, SKIP_ONE, run[filled].node_id);
+        if (sqlite3_step(*stmt) != SQLITE_ROW) {
+            rc = CBM_STORE_ERR;
+            break;
+        }
+        const char *qn = (const char *)sqlite3_column_text(*stmt, 0);
+        const char *file = (const char *)sqlite3_column_text(*stmt, SKIP_ONE);
+        k->qn = cbm_mem_strdup(CBM_MEM_CLASS_STORE, qn ? qn : "");
+        k->file = cbm_mem_strdup(CBM_MEM_CLASS_STORE, file ? file : "");
+        if (!k->qn || !k->file) {
+            rc = CBM_STORE_ERR;
+        }
+    }
+    if (rc == CBM_STORE_OK) {
+        qsort(keys, (size_t)len, sizeof(*keys), vs_tie_key_cmp);
+        for (int i = 0; i < len; i++) {
+            run[i] = keys[i].cand;
+        }
+    }
+    for (int i = 0; i < len; i++) {
+        cbm_free(CBM_MEM_CLASS_STORE, keys[i].qn);
+        cbm_free(CBM_MEM_CLASS_STORE, keys[i].file);
+    }
+    cbm_free(CBM_MEM_CLASS_STORE, keys);
+    return rc;
+}
+
+/* In the sorted cands[0..n), order every run of equal scores that starts
+ * before position `upto`, or holds one of the sorted `ids`, by qualified name
+ * and file path instead of id. Only the rows of such runs are looked up: a
+ * run further down cannot reach the answer. */
+static int vs_break_ties(cbm_store_t *s, vs_cand_t *cands, int n, int upto, const int64_t *ids,
+                         int nids) {
+    sqlite3_stmt *stmt = NULL;
+    int rc = CBM_STORE_OK;
+    for (int i = 0; i < n && rc == CBM_STORE_OK;) {
+        int j = i + SKIP_ONE;
+        while (j < n && cands[j].score == cands[i].score) {
+            j++;
+        }
+        bool needed = j - i > SKIP_ONE && i < upto;
+        for (int m = i; j - i > SKIP_ONE && !needed && ids && m < j; m++) {
+            needed = bsearch(&cands[m].node_id, ids, (size_t)nids, sizeof(*ids), vs_id_cmp) != NULL;
+        }
+        if (needed) {
+            rc = vs_order_run(s, &stmt, cands + i, j - i);
+        }
+        i = j;
+    }
+    sqlite3_finalize(stmt);
+    return rc;
+}
+
+static bool vs_is_ident_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+typedef struct {
+    char word[VS_LEX_WORDS][VS_LEX_WORD_MAX];
+    int count;
+} vs_lex_words_t;
+
+static void vs_lex_add(vs_lex_words_t *w, const char *word) {
+    for (int i = 0; i < w->count; i++) {
+        if (strcmp(w->word[i], word) == 0) {
+            return;
+        }
+    }
+    if (w->count < VS_LEX_WORDS) {
+        snprintf(w->word[w->count++], VS_LEX_WORD_MAX, "%s", word);
+    }
+}
+
+/* One keyword's words for the word channel: its identifier runs
+ * ([A-Za-z0-9_], the ASCII words of search_graph's query mode), lowercased so that
+ * FTS5's uppercase operators cannot be spelled. `_` stays inside a run: FTS5
+ * tokenizes a bareword itself, so url_for is the phrase "url for". Stopwords
+ * are left out when another word of the keyword remains, as on the vector side. */
+static void vs_keyword_lex_words(const char *keyword, vs_lex_words_t *out) {
+    vs_lex_words_t runs = {.count = 0};
+    bool stop[VS_LEX_WORDS];
+    int content = 0;
+    for (const char *p = keyword; *p && runs.count < VS_LEX_WORDS;) {
+        while (*p && !vs_is_ident_char(*p)) {
+            p++;
+        }
+        const char *start = p;
+        bool alnum = false;
+        while (*p && vs_is_ident_char(*p)) {
+            alnum = alnum || *p != '_';
+            p++;
+        }
+        size_t len = (size_t)(p - start);
+        if (!alnum || len >= VS_LEX_WORD_MAX) {
+            continue;
+        }
+        char w[VS_LEX_WORD_MAX];
+        for (size_t i = 0; i < len; i++) {
+            w[i] = (start[i] >= 'A' && start[i] <= 'Z') ? (char)(start[i] - 'A' + 'a') : start[i];
+        }
+        w[len] = '\0';
+        int before = runs.count;
+        vs_lex_add(&runs, w);
+        if (runs.count > before) {
+            stop[before] = vs_is_stopword(w);
+            content += stop[before] ? 0 : 1;
+        }
+    }
+    for (int i = 0; i < runs.count; i++) {
+        if (content == 0 || !stop[i]) {
+            vs_lex_add(out, runs.word[i]);
+        }
+    }
+}
+
+/* The words joined by OR as an FTS5 MATCH expression; 0 when there is none. */
+static int vs_lex_match(const vs_lex_words_t *w, char *out, size_t out_size) {
+    size_t pos = 0;
+    int emitted = 0;
+    out[0] = '\0';
+    for (int i = 0; i < w->count; i++) {
+        const char *sep = emitted > 0 ? " OR " : "";
+        size_t sep_len = strlen(sep);
+        size_t word_len = strlen(w->word[i]);
+        if (pos + sep_len + word_len + SKIP_ONE > out_size) {
+            break;
+        }
+        memcpy(out + pos, sep, sep_len);
+        memcpy(out + pos + sep_len, w->word[i], word_len + SKIP_ONE);
+        pos += sep_len + word_len;
+        emitted++;
+    }
+    return emitted;
+}
+
+/* Up to `max_hits` callable/type nodes of `project` that MATCH `match`, best
+ * BM25 first (search_graph's column weights; the fifth weight is inert on a
+ * four-column table an older build wrote). A table that cannot be read is
+ * CBM_STORE_ERR, never zero hits. */
+static int vs_lex_scan(cbm_store_t *s, const char *project, const char *match, int max_hits,
+                       bool order_ties, vs_cand_t **out, int *out_count) {
     *out = NULL;
     *out_count = 0;
+    const char *sql = "SELECT n.id, fts.base_rank"
+                      " FROM (SELECT rowid, bm25(nodes_fts, 1.0, 1.0, 1.0, 1.0, 0.3) AS base_rank"
+                      "       FROM nodes_fts WHERE nodes_fts MATCH ?1"
+                      "       ORDER BY base_rank, rowid LIMIT ?3) fts"
+                      " JOIN nodes n ON n.id = fts.rowid"
+                      " WHERE n.project = ?2"
+                      " AND n.label IN (" CBM_SQL_CALLABLE_OR_TYPE_LABELS ")";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(s->db, sql, SQLITE_AUTO_LEN, &stmt, NULL) != SQLITE_OK) {
+        cbm_log_warn("vector_search.lexical_error", "msg", sqlite3_errmsg(s->db));
+        return CBM_STORE_ERR;
+    }
+    sqlite3_bind_text(stmt, SKIP_ONE, match, SQLITE_AUTO_LEN, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, ST_COL_2, project, SQLITE_AUTO_LEN, SQLITE_STATIC);
+    sqlite3_bind_int(stmt, ST_COL_3, VS_LEX_INNER);
+    vs_cand_t *hits = NULL;
+    int count = 0;
+    int cap = 0;
+    int step_rc;
+    while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        vs_cand_t hit = {.node_id = sqlite3_column_int64(stmt, 0),
+                         .score = sqlite3_column_double(stmt, SKIP_ONE)};
+        if (vs_cand_push(&hits, &count, &cap, hit) != CBM_STORE_OK) {
+            step_rc = SQLITE_NOMEM;
+            break;
+        }
+    }
+    if (step_rc != SQLITE_DONE) {
+        cbm_log_warn("vector_search.lexical_error", "msg", sqlite3_errmsg(s->db));
+        sqlite3_finalize(stmt);
+        cbm_free(CBM_MEM_CLASS_STORE, hits);
+        return CBM_STORE_ERR;
+    }
+    sqlite3_finalize(stmt);
+    if (count > 1) {
+        qsort(hits, (size_t)count, sizeof(*hits), vs_cand_rank_cmp);
+    }
+    if (order_ties && vs_break_ties(s, hits, count, max_hits, NULL, 0) != CBM_STORE_OK) {
+        cbm_free(CBM_MEM_CLASS_STORE, hits);
+        return CBM_STORE_ERR;
+    }
+    *out = hits;
+    *out_count = count < max_hits ? count : max_hits;
+    return CBM_STORE_OK;
+}
+
+/* The word channel's ranked window for all keywords, and the keywords it
+ * knows: bit k of *unknown is cleared when keyword k has a hit of its own. */
+static int vs_lexical_search(cbm_store_t *s, const char *project, const char **keywords,
+                             int keyword_count, uint32_t *unknown, vs_cand_t **out,
+                             int *out_count) {
+    *out = NULL;
+    *out_count = 0;
+    vs_lex_words_t all = {.count = 0};
+    for (int k = 0; k < keyword_count; k++) {
+        if (keywords[k] && keywords[k][0]) {
+            vs_keyword_lex_words(keywords[k], &all);
+        }
+    }
+    char match[VS_LEX_MATCH_BUF];
+    if (vs_lex_match(&all, match, sizeof(match)) == 0) {
+        return CBM_STORE_OK;
+    }
+    if (vs_lex_scan(s, project, match, VS_LEX_WINDOW, true, out, out_count) != CBM_STORE_OK) {
+        return CBM_STORE_ERR;
+    }
+    for (int k = 0; k < keyword_count && k < VS_MAX_KW; k++) {
+        if (!(*unknown & ((uint32_t)1 << k))) {
+            continue;
+        }
+        vs_lex_words_t own = {.count = 0};
+        vs_keyword_lex_words(keywords[k], &own);
+        vs_cand_t *probe = NULL;
+        int found = 0;
+        int rc = vs_lex_match(&own, match, sizeof(match)) == 0
+                     ? CBM_STORE_OK
+                     : vs_lex_scan(s, project, match, SKIP_ONE, false, &probe, &found);
+        cbm_free(CBM_MEM_CLASS_STORE, probe);
+        if (rc != CBM_STORE_OK) {
+            cbm_free(CBM_MEM_CLASS_STORE, *out);
+            *out = NULL;
+            *out_count = 0;
+            return CBM_STORE_ERR;
+        }
+        if (found > 0) {
+            *unknown &= ~((uint32_t)1 << k);
+        }
+    }
+    return CBM_STORE_OK;
+}
+
+/* Every callable/type node vector of the project, score = min-cosine over the
+ * keyword vectors, in no particular order. */
+static int vs_vector_scan(cbm_store_t *s, const char *project, const int8_t (*kw_vecs)[VS_VEC_DIM],
+                          int actual_kw, vs_cand_t **out, int *out_count) {
+    *out = NULL;
+    *out_count = 0;
+    double kw_norms[VS_MAX_KW];
+    vs_keyword_norms(kw_vecs, actual_kw, kw_norms);
+    const char *sql = "SELECT v.node_id, v.vector FROM node_vectors v"
+                      " INNER JOIN nodes n ON n.id = v.node_id"
+                      " WHERE v.project = ?1"
+                      " AND n.label IN (" CBM_SQL_CALLABLE_OR_TYPE_LABELS ")";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(s->db, sql, SQLITE_AUTO_LEN, &stmt, NULL) != SQLITE_OK) {
+        (void)fprintf(stderr, "vector_search: %s\n", sqlite3_errmsg(s->db));
+        return CBM_STORE_ERR;
+    }
+    sqlite3_bind_text(stmt, SKIP_ONE, project, SQLITE_AUTO_LEN, SQLITE_STATIC);
+    vs_cand_t *cands = NULL;
+    int count = 0;
+    int cap = 0;
+    int step_rc;
+    while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const int8_t *vec = (const int8_t *)sqlite3_column_blob(stmt, SKIP_ONE);
+        int len = sqlite3_column_bytes(stmt, SKIP_ONE);
+        vs_cand_t cand = {.node_id = sqlite3_column_int64(stmt, 0),
+                          .score = vs_min_cosine_score(vec, len, kw_vecs, kw_norms, actual_kw)};
+        if (vs_cand_push(&cands, &count, &cap, cand) != CBM_STORE_OK) {
+            step_rc = SQLITE_NOMEM;
+            break;
+        }
+    }
+    if (step_rc != SQLITE_DONE) {
+        char rc_buf[VS_STR_BUF];
+        snprintf(rc_buf, sizeof(rc_buf), "%d", step_rc);
+        cbm_log_warn("vector_search.step_error", "rc", rc_buf, "msg", sqlite3_errmsg(s->db));
+        sqlite3_finalize(stmt);
+        cbm_free(CBM_MEM_CLASS_STORE, cands);
+        return CBM_STORE_ERR;
+    }
+    sqlite3_finalize(stmt);
+    *out = cands;
+    *out_count = count;
+    return CBM_STORE_OK;
+}
+
+/* The vector ranking's ties that can reach the answer: those among its
+ * first `upto` places, and those that hold a word hit, whose vector rank
+ * enters its fused score wherever it falls. */
+static int vs_vector_ties(cbm_store_t *s, vs_cand_t *cands, int nvec, int upto,
+                          const vs_cand_t *lex, int nlex) {
+    int64_t *ids = NULL;
+    if (nlex > 0) {
+        ids = cbm_alloc(CBM_MEM_CLASS_STORE, (size_t)nlex * sizeof(*ids));
+        if (!ids) {
+            return CBM_STORE_ERR;
+        }
+        for (int j = 0; j < nlex; j++) {
+            ids[j] = lex[j].node_id;
+        }
+        qsort(ids, (size_t)nlex, sizeof(*ids), vs_id_cmp);
+    }
+    int rc = vs_break_ties(s, cands, nvec, upto, ids, nlex);
+    cbm_free(CBM_MEM_CLASS_STORE, ids);
+    return rc;
+}
+
+/* Fuse the ranked vector candidates (best first) with the ranked word hits.
+ * Without word hits the vector ranking stands with its cosines; otherwise
+ * each ranking adds 1 / (k + rank) and a word hit without a vector joins the
+ * candidates. On success *cands_io holds *out_total candidates sorted by
+ * score, ties by id (the caller orders ties by name). */
+static int vs_rank(vs_cand_t **cands_io, int nvec, const vs_cand_t *lex, int nlex, int *out_total) {
+    vs_cand_t *cands = *cands_io;
+    if (nlex == 0) {
+        *out_total = nvec;
+        return CBM_STORE_OK;
+    }
+    vs_cand_t *grown =
+        cbm_realloc(CBM_MEM_CLASS_STORE, cands, (size_t)(nvec + nlex) * sizeof(*cands));
+    if (!grown) {
+        return CBM_STORE_ERR;
+    }
+    cands = grown;
+    *cands_io = cands;
+    for (int i = 0; i < nvec; i++) {
+        cands[i].score = 1.0 / (VS_RRF_K + (double)(i + SKIP_ONE));
+    }
+    if (nvec > 1) {
+        qsort(cands, (size_t)nvec, sizeof(*cands), vs_cand_id_cmp);
+    }
+    int total = nvec;
+    for (int j = 0; j < nlex; j++) {
+        double part = 1.0 / (VS_RRF_K + (double)(j + SKIP_ONE));
+        vs_cand_t key = {.node_id = lex[j].node_id};
+        vs_cand_t *hit =
+            nvec > 0 ? bsearch(&key, cands, (size_t)nvec, sizeof(*cands), vs_cand_id_cmp) : NULL;
+        if (hit) {
+            hit->score += part;
+        } else {
+            cands[total].node_id = lex[j].node_id;
+            cands[total].score = part;
+            total++;
+        }
+    }
+    if (total > 1) {
+        qsort(cands, (size_t)total, sizeof(*cands), vs_cand_score_cmp);
+    }
+    *out_total = total;
+    return CBM_STORE_OK;
+}
+
+/* Put the ranked cands[0..n) in two groups: the nodes `is_test` calls no
+ * test first, then the tests, each in rank order. Only the first `upto` places
+ * are decided, so nodes are looked up in rank order until `upto` non-tests are
+ * found, and then to the end of the run of equal scores the walk stopped in,
+ * so that its ties can be ordered by name: *out_code non-tests then tests fill
+ * cands[0..*out_walked). Every top-K stays a prefix of every larger one. */
+static int vs_tests_last(cbm_store_t *s, vs_cand_t *cands, int n, int upto,
+                         cbm_node_test_fn is_test, int *out_code, int *out_walked) {
+    *out_code = 0;
+    *out_walked = 0;
+    sqlite3_stmt *stmt = NULL;
+    const char *sql = "SELECT name, file_path, properties FROM nodes WHERE id = ?1";
+    if (sqlite3_prepare_v2(s->db, sql, SQLITE_AUTO_LEN, &stmt, NULL) != SQLITE_OK) {
+        (void)fprintf(stderr, "vector_search: %s\n", sqlite3_errmsg(s->db));
+        return CBM_STORE_ERR;
+    }
+    vs_cand_t *code = cbm_alloc(CBM_MEM_CLASS_STORE, (size_t)(n + SKIP_ONE) * sizeof(*code));
+    vs_cand_t *tests = cbm_alloc(CBM_MEM_CLASS_STORE, (size_t)(n + SKIP_ONE) * sizeof(*tests));
+    int rc = code && tests ? CBM_STORE_OK : CBM_STORE_ERR;
+    int ncode = 0;
+    int ntests = 0;
+    int i = 0;
+    for (; rc == CBM_STORE_OK && i < n &&
+           (ncode < upto || cands[i].score == cands[i - SKIP_ONE].score);
+         i++) {
+        sqlite3_reset(stmt);
+        sqlite3_bind_int64(stmt, SKIP_ONE, cands[i].node_id);
+        if (sqlite3_step(stmt) != SQLITE_ROW) {
+            rc = CBM_STORE_ERR;
+            break;
+        }
+        cbm_node_t node = {
+            .id = cands[i].node_id,
+            .name = (const char *)sqlite3_column_text(stmt, 0),
+            .file_path = (const char *)sqlite3_column_text(stmt, SKIP_ONE),
+            .properties_json = (const char *)sqlite3_column_text(stmt, ST_COL_2),
+        };
+        if (is_test(&node)) {
+            tests[ntests++] = cands[i];
+        } else {
+            code[ncode++] = cands[i];
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (rc == CBM_STORE_OK) {
+        memcpy(cands, code, (size_t)ncode * sizeof(*cands));
+        memcpy(cands + ncode, tests, (size_t)ntests * sizeof(*cands));
+        *out_code = ncode;
+        *out_walked = ncode + ntests;
+    }
+    cbm_free(CBM_MEM_CLASS_STORE, code);
+    cbm_free(CBM_MEM_CLASS_STORE, tests);
+    return rc;
+}
+
+/* Empty searches have no candidate buffer to partition or advance. Break
+ * ties within each group, including equal scores promoted into the top K. */
+static int vs_rank_tests_last(cbm_store_t *s, vs_cand_t *cands, int total, int requested,
+                              cbm_node_test_fn tests_last) {
+    if (total == 0) {
+        return CBM_STORE_OK;
+    }
+    int ncode = 0;
+    int nwalked = 0;
+    int rc = vs_tests_last(s, cands, total, requested, tests_last, &ncode, &nwalked);
+    if (rc == CBM_STORE_OK) {
+        rc = vs_break_ties(s, cands, ncode, requested, NULL, 0);
+    }
+    if (rc == CBM_STORE_OK && ncode < requested) {
+        rc = vs_break_ties(s, cands + ncode, nwalked - ncode, requested - ncode, NULL, 0);
+    }
+    return rc;
+}
+
+/* Display fields for the first `count` ranked candidates. */
+static int vs_materialize(cbm_store_t *s, const vs_cand_t *cands, int count,
+                          cbm_vector_result_t **out) {
+    *out = NULL;
+    if (count == 0) {
+        return CBM_STORE_OK;
+    }
+    cbm_vector_result_t *results = calloc((size_t)count, sizeof(*results));
+    if (!results) {
+        return CBM_STORE_ERR;
+    }
+    sqlite3_stmt *stmt = NULL;
+    const char *sql = "SELECT name, qualified_name, file_path, label FROM nodes WHERE id = ?1";
+    if (sqlite3_prepare_v2(s->db, sql, SQLITE_AUTO_LEN, &stmt, NULL) != SQLITE_OK) {
+        (void)fprintf(stderr, "vector_search: %s\n", sqlite3_errmsg(s->db));
+        free(results);
+        return CBM_STORE_ERR;
+    }
+    int rc = CBM_STORE_OK;
+    int done = 0;
+    for (; done < count; done++) {
+        sqlite3_reset(stmt);
+        sqlite3_bind_int64(stmt, SKIP_ONE, cands[done].node_id);
+        if (sqlite3_step(stmt) != SQLITE_ROW) {
+            rc = CBM_STORE_ERR;
+            break;
+        }
+        cbm_vector_result_t *row = &results[done];
+        row->node_id = cands[done].node_id;
+        row->score = cands[done].score;
+        const char *col[ST_COL_4];
+        for (int c = 0; c < ST_COL_4; c++) {
+            col[c] = (const char *)sqlite3_column_text(stmt, c);
+        }
+        row->name = strdup(col[0] ? col[0] : "");
+        row->qualified_name = strdup(col[SKIP_ONE] ? col[SKIP_ONE] : "");
+        row->file_path = strdup(col[ST_COL_2] ? col[ST_COL_2] : "");
+        row->label = strdup(col[ST_COL_3] ? col[ST_COL_3] : "");
+        if (!row->name || !row->qualified_name || !row->file_path || !row->label) {
+            done++;
+            rc = CBM_STORE_ERR;
+            break;
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (rc != CBM_STORE_OK) {
+        cbm_store_free_vector_results(results, done);
+        return rc;
+    }
+    *out = results;
+    return CBM_STORE_OK;
+}
+
+int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **keywords,
+                            int keyword_count, int limit, cbm_node_test_fn tests_last,
+                            cbm_vector_result_t **out, int *out_count,
+                            cbm_vector_search_info_t *info) {
+    *out = NULL;
+    *out_count = 0;
+    if (info) {
+        info->left_out = 0;
+        info->lexical = false;
+    }
     if (!s || !project || !keywords || keyword_count <= 0) {
         return CBM_STORE_ERR;
     }
@@ -12994,109 +14143,65 @@ int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **ke
     }
 
     int8_t kw_vecs[VS_MAX_KW][VS_VEC_DIM];
-    int actual_kw = vs_build_keyword_vectors(s, project, keywords, keyword_count, kw_vecs);
-    if (actual_kw == 0) {
-        return CBM_STORE_OK;
-    }
-    double kw_norms[VS_MAX_KW];
-    vs_keyword_norms(kw_vecs, actual_kw, kw_norms);
-
-    /* Use the first keyword for a cheap candidate ordering, then score each
-     * materialized candidate by min-cosine across every keyword. */
-    const char *sql = "SELECT n.id, n.name, n.qualified_name, n.file_path, n.label,"
-                      "       cbm_cosine_i8(v.vector, ?1) as score, v.vector"
-                      " FROM node_vectors v"
-                      " INNER JOIN nodes n ON n.id = v.node_id"
-                      " WHERE v.project = ?2"
-                      " AND n.label IN (" CBM_SQL_CALLABLE_OR_TYPE_LABELS ")"
-                      " ORDER BY score DESC, n.id ASC"
-                      " LIMIT ?3";
-
-    sqlite3_stmt *stmt = NULL;
-    int prep_rc = sqlite3_prepare_v2(s->db, sql, SQLITE_AUTO_LEN, &stmt, NULL);
-    if (prep_rc != SQLITE_OK) {
-        (void)fprintf(stderr, "vector_search: %s\n", sqlite3_errmsg(s->db));
+    uint32_t unknown = 0;
+    int actual_kw =
+        vs_build_keyword_vectors(s, project, keywords, keyword_count, kw_vecs, &unknown);
+    if (actual_kw < 0) {
         return CBM_STORE_ERR;
     }
-
-    /* A fixed 5x prefilter is normally ample, but it is not a proof: a later
-     * candidate can have a lower first-keyword score and a much higher
-     * all-keyword min-score. Expand until either the scan is exhausted or the
-     * Kth final score is strictly above the best possible omitted score. This
-     * makes top-K prefixes identical for every requested K, which semantic
-     * offset pagination requires. */
-    int requested_limit = limit > 0 ? limit : CBM_SZ_16;
-    int fetch_limit = requested_limit > INT_MAX / ST_COL_5 ? INT_MAX : requested_limit * ST_COL_5;
-    sqlite3_bind_blob(stmt, SKIP_ONE, kw_vecs[0], VS_VEC_DIM, SQLITE_STATIC);
-    sqlite3_bind_text(stmt, ST_COL_2, project, SQLITE_AUTO_LEN, SQLITE_STATIC);
-
-    cbm_vector_result_t *results = NULL;
-    int count = 0;
-    for (;;) {
-        int cap = 0;
-        int step_rc;
-        double omitted_score_ceiling = 0.0;
-        sqlite3_bind_int(stmt, ST_COL_3, fetch_limit);
-        while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-            omitted_score_ceiling = sqlite3_column_double(stmt, ST_COL_5);
-            if (vs_append_result(&results, &count, &cap, stmt, kw_vecs, kw_norms, actual_kw) !=
-                CBM_STORE_OK) {
-                step_rc = SQLITE_NOMEM;
-                break;
-            }
-        }
-        if (step_rc != SQLITE_DONE) {
-            char rc_buf[VS_STR_BUF];
-            snprintf(rc_buf, sizeof(rc_buf), "%d", step_rc);
-            cbm_log_warn("vector_search.step_error", "rc", rc_buf, "msg", sqlite3_errmsg(s->db));
-            cbm_store_free_vector_results(results, count);
-            sqlite3_finalize(stmt);
-            return CBM_STORE_ERR;
-        }
-
-        if (count > 1) {
-            qsort(results, (size_t)count, sizeof(*results), vs_ranked_result_cmp);
-        }
-        bool scan_exhausted = count < fetch_limit;
-        bool top_k_certified = scan_exhausted || count < requested_limit ||
-                               results[requested_limit - 1].score > omitted_score_ceiling;
-        if (top_k_certified || fetch_limit == INT_MAX) {
-            break;
-        }
-
-        cbm_store_free_vector_results(results, count);
-        results = NULL;
-        count = 0;
-        fetch_limit = fetch_limit > INT_MAX / ST_COL_2 ? INT_MAX : fetch_limit * ST_COL_2;
-        sqlite3_reset(stmt);
+    int fts_rc = vs_probe_table(s, "nodes_fts");
+    if (fts_rc == CBM_STORE_ERR) {
+        return CBM_STORE_ERR;
+    }
+    vs_cand_t *lex = NULL;
+    int nlex = 0;
+    if (fts_rc == CBM_STORE_OK && vs_lexical_search(s, project, keywords, keyword_count, &unknown,
+                                                    &lex, &nlex) != CBM_STORE_OK) {
+        return CBM_STORE_ERR;
+    }
+    if (info) {
+        info->left_out = unknown;
+        info->lexical = fts_rc == CBM_STORE_OK;
     }
 
-    {
-        char kw_buf[VS_STR_BUF];
-        char fl_buf[VS_STR_BUF];
-        char cnt_buf[VS_STR_BUF];
-        snprintf(kw_buf, sizeof(kw_buf), "%d", actual_kw);
-        snprintf(fl_buf, sizeof(fl_buf), "%d", fetch_limit);
-        snprintf(cnt_buf, sizeof(cnt_buf), "%d", count);
-        cbm_log_info("vector_search.done", "kw_count", kw_buf, "fetch_limit", fl_buf, "candidates",
-                     cnt_buf);
+    vs_cand_t *cands = NULL;
+    int nvec = 0;
+    int rc = actual_kw > 0 ? vs_vector_scan(s, project, (const int8_t (*)[VS_VEC_DIM])kw_vecs,
+                                            actual_kw, &cands, &nvec)
+                           : CBM_STORE_OK;
+    int requested = limit > 0 ? limit : CBM_SZ_16;
+    if (rc == CBM_STORE_OK && nvec > 1) {
+        qsort(cands, (size_t)nvec, sizeof(*cands), vs_cand_score_cmp);
+        rc = vs_vector_ties(s, cands, nvec, requested, lex, nlex);
     }
-    sqlite3_finalize(stmt);
-
-    /* Trim to requested limit */
-    int final_limit = requested_limit;
-    if (count > final_limit) {
-        for (int i = final_limit; i < count; i++) {
-            free(results[i].name);
-            free(results[i].qualified_name);
-            free(results[i].file_path);
-            free(results[i].label);
-        }
-        count = final_limit;
+    int total = 0;
+    if (rc == CBM_STORE_OK) {
+        rc = vs_rank(&cands, nvec, lex, nlex, &total);
     }
-
-    *out = results;
-    *out_count = count;
+    if (rc == CBM_STORE_OK && tests_last) {
+        rc = vs_rank_tests_last(s, cands, total, requested, tests_last);
+    } else if (rc == CBM_STORE_OK && nlex > 0) {
+        rc = vs_break_ties(s, cands, total, requested, NULL, 0);
+    }
+    cbm_free(CBM_MEM_CLASS_STORE, lex);
+    int keep = 0;
+    if (rc == CBM_STORE_OK) {
+        keep = total < requested ? total : requested;
+        rc = vs_materialize(s, cands, keep, out);
+    }
+    cbm_free(CBM_MEM_CLASS_STORE, cands);
+    if (rc != CBM_STORE_OK) {
+        return CBM_STORE_ERR;
+    }
+    char kw_buf[VS_STR_BUF];
+    char lex_buf[VS_STR_BUF];
+    char cnt_buf[VS_STR_BUF];
+    snprintf(kw_buf, sizeof(kw_buf), "%d", actual_kw);
+    snprintf(lex_buf, sizeof(lex_buf), "%d", nlex);
+    snprintf(cnt_buf, sizeof(cnt_buf), "%d", total);
+    cbm_log_info("vector_search.done", "kw_count", kw_buf, "word_hits", lex_buf, "candidates",
+                 cnt_buf);
+    *out_count = keep;
     return CBM_STORE_OK;
 }
 

@@ -944,12 +944,14 @@ TEST(c_thread_local_grammar_limit_is_pinned_issue963) {
 }
 
 /* Two error nodes can sit on ONE line. Line 113 of scripts/setup-windows.ps1
- * does exactly that, and the report used to read "113-113,113-113" — the same
+ * did exactly that, and the report used to read "113-113,113-113" — the same
  * line named twice. A line range says nothing new the second time, so repeated
- * or overlapping regions must collapse into one. */
-static const char *PS_TWO_ERRORS_ONE_LINE = "Write-Host \"start\"\n"             /* 1 */
-                                            "wsl.exe -- bash -c $Command 2>&1\n" /* 2 */
-                                            "Write-Host \"end\"\n";              /* 3 */
+ * or overlapping regions must collapse into one. That line (a bare `--` native
+ * argument) parses since tree-sitter-powershell v0.26.6; two comparisons with a
+ * missing right operand (#3259's case) keep two errors on one line. */
+static const char *PS_TWO_ERRORS_ONE_LINE = "Write-Host \"start\"\n"              /* 1 */
+                                            "if (1 -eq) { } elseif (2 -ne) { }\n" /* 2 */
+                                            "Write-Host \"end\"\n";               /* 3 */
 
 /* An error region that runs to the end of the file stops just after the last
  * newline. Tree-sitter calls that position row N, column 0 — a row that holds
@@ -1610,6 +1612,471 @@ TEST(jsx_broken_markup_still_parse_partial_issue1736) {
     PASS();
 }
 
+/* ── TypeScript and TSX: valid shapes the vendored parsers misread ───────────
+ * Both dialects are built from one source, tools/tree-sitter-tsx/define-grammar.js,
+ * with one rule per issue below. Each case must parse completely in .ts and
+ * .tsx, keep its call, and keep the function after it. */
+typedef struct {
+    const char *name;
+    const char *src;
+    const char *callee;
+} ts_refresh_case_t;
+
+static const struct {
+    CBMLanguage lang;
+    const char *path;
+} TS_REFRESH_LANGS[] = {
+    {CBM_LANG_TYPESCRIPT, "src/api.ts"},
+    {CBM_LANG_TSX, "src/api.tsx"},
+};
+
+enum { TS_REFRESH_SRC_CAP = 1024 };
+
+/* The cases that fail in some dialect (each reported); 0 when all pass. */
+static int ts_refresh_failures(const ts_refresh_case_t *cases, size_t nc) {
+    size_t nl = sizeof(TS_REFRESH_LANGS) / sizeof(TS_REFRESH_LANGS[0]);
+    int failures = 0;
+    for (size_t l = 0; l < nl; l++) {
+        for (size_t c = 0; c < nc; c++) {
+            char src[TS_REFRESH_SRC_CAP];
+            snprintf(src, sizeof(src), "%sexport function after() {\n  return 1;\n}\n",
+                     cases[c].src);
+            CBMFileResult *r = do_extract(src, TS_REFRESH_LANGS[l].lang, TS_REFRESH_LANGS[l].path);
+            if (!r) {
+                failures++;
+                continue;
+            }
+            int call = has_call_named(r, cases[c].callee);
+            int after = has_def(r, "after");
+            if (r->parse_incomplete || !call || !after) {
+                fprintf(stderr, "  %s %s: flagged=%d ranges=%s call=%d after=%d\n",
+                        TS_REFRESH_LANGS[l].path, cases[c].name, (int)r->parse_incomplete,
+                        r->error_ranges ? r->error_ranges : "(none)", call, after);
+                failures++;
+            }
+            cbm_free_result(r);
+        }
+    }
+    return failures;
+}
+
+/* #1975: a tagged template with type arguments, db<Row[]>`...` (the
+ * reporter's file), parsed as an ERROR node, so the tag got no CALLS edge. */
+TEST(ts_generic_tagged_template_parses_issue1975) {
+    static const ts_refresh_case_t cases[] = {
+        {"#1975 generic tagged template",
+         "type Row = { id: string }\n"
+         "declare const db: any\n"
+         "export async function withGeneric(): Promise<Row[]> {\n"
+         "  const rows = await db<Row[]>`SELECT id FROM widgets`\n"
+         "  return rows\n"
+         "}\n",
+         "db"},
+    };
+    ASSERT_EQ(ts_refresh_failures(cases, sizeof(cases) / sizeof(cases[0])), 0);
+    PASS();
+}
+
+/* #3248: a call whose type argument is typeof import(...), the reporter's
+ * Vitest shape, fell apart into a comparison and an ERROR node. */
+TEST(ts_typeof_import_type_argument_parses_issue3248) {
+    static const ts_refresh_case_t cases[] = {
+        {"#3248 typeof import type argument",
+         "async function load() {\n"
+         "  const actual = await importOriginal<typeof import('./math')>();\n"
+         "  return actual;\n"
+         "}\n",
+         "importOriginal"},
+    };
+    ASSERT_EQ(ts_refresh_failures(cases, sizeof(cases) / sizeof(cases[0])), 0);
+    PASS();
+}
+
+/* #2576: an import type array, import('./types').Order[], in a generic call's
+ * type argument. In the reporter's file it flagged the file and cost orders
+ * its call to request; alone in a call it flagged the file and lost the
+ * call. #2594 listed the shapes its recovery carve-out left uncovered: a
+ * Unicode identifier, spaces between the tokens, a comment inside import(),
+ * and more properties. */
+TEST(ts_import_type_array_in_type_argument_parses_issue2576) {
+    static const ts_refresh_case_t cases[] = {
+        {"#2576 the reporter's file",
+         "async function request<T>(\n"
+         "): Promise<T> {\n"
+         "}\n"
+         "export const api = {\n"
+         "  login: (user: string, pass: string) =>\n"
+         "    request<{ token: string; user: import('./types').User }>(\n"
+         "    ),\n"
+         "  changePass: (oldPass: string, newPass: string) =>\n"
+         "    request<{ message: string }>('/auth/change', {\n"
+         "    }),\n"
+         "  orders: () =>\n"
+         "    request<{ data: import('./types').Order[] }>('/orders'),\n"
+         "};\n",
+         "request"},
+        {"#2576 alone in a generic call",
+         "export function load() {\n"
+         "  return request<import('./types').Order[]>('/o');\n"
+         "}\n",
+         "request"},
+        {"#2594 Unicode identifier",
+         "export function load() {\n"
+         "  return request<import('./tipos').Pedido_\xc3\xb1[]>('/pedidos');\n"
+         "}\n",
+         "request"},
+        {"#2594 spaces between tokens",
+         "export function load() {\n"
+         "  return request< import ( './types' ) . Order [ ] >('/o');\n"
+         "}\n",
+         "request"},
+        {"#2594 comment inside import()",
+         "export function load() {\n"
+         "  return request<import(/* types */ './types').Order[]>('/o');\n"
+         "}\n",
+         "request"},
+        {"#2594 more properties",
+         "export function load() {\n"
+         "  return request<import('./types').ns.Order[]>('/o');\n"
+         "}\n",
+         "request"},
+    };
+    ASSERT_EQ(ts_refresh_failures(cases, sizeof(cases) / sizeof(cases[0])), 0);
+    PASS();
+}
+
+/* GUARD against an inert test: a broken import type array in the same
+ * position is still flagged in both dialects, so the greens above are the
+ * grammar reading the valid shapes, not the signal being switched off. */
+TEST(ts_import_type_array_broken_still_parse_partial_issue2576) {
+    size_t nl = sizeof(TS_REFRESH_LANGS) / sizeof(TS_REFRESH_LANGS[0]);
+    for (size_t l = 0; l < nl; l++) {
+        const char *src = "export function load() {\n"
+                          "  return request<import('./types').Order[>('/o');\n"
+                          "}\n"
+                          "export function after() {\n  return 1;\n}\n";
+        CBMFileResult *r = do_extract(src, TS_REFRESH_LANGS[l].lang, TS_REFRESH_LANGS[l].path);
+        ASSERT_NOT_NULL(r);
+        bool flagged = r->parse_incomplete;
+        cbm_free_result(r);
+        ASSERT_TRUE(flagged);
+    }
+    PASS();
+}
+
+/* ── JSON, Rust and C++: valid shapes the vendored parsers misread ───────────
+ * json is upstream's newer parser; rust and cpp are built from tools/, one rule
+ * per issue below. Each case must parse completely and keep its definitions. */
+static int g1_parse_failures(CBMLanguage lang, const char *path, const char *src,
+                             const char *const *defs) {
+    CBMFileResult *r = do_extract(src, lang, path);
+    if (!r) {
+        return 1;
+    }
+    int failures = 0;
+    if (r->parse_incomplete || r->error_region_count != 0) {
+        fprintf(stderr, "  %s: flagged=%d ranges=%s\n", path, (int)r->parse_incomplete,
+                r->error_ranges ? r->error_ranges : "(none)");
+        failures++;
+    }
+    for (size_t i = 0; defs && defs[i]; i++) {
+        if (!has_def(r, defs[i])) {
+            fprintf(stderr, "  %s: no definition %s\n", path, defs[i]);
+            failures++;
+        }
+    }
+    cbm_free_result(r);
+    return failures;
+}
+
+/* #3235: a JSON number whose exponent has a plus sign, 3.4028234663852886e+38,
+ * was an ERROR node, so the file was parse_partial. */
+TEST(json_plus_signed_exponent_parses_issue3235) {
+    const char *src = "{\n"
+                      "  \"max\": 3.4028234663852886e+38,\n"
+                      "  \"big\": 1E+5,\n"
+                      "  \"small\": -2.5e-3,\n"
+                      "  \"plain\": 7e2\n"
+                      "}\n";
+    ASSERT_EQ(g1_parse_failures(CBM_LANG_JSON, "config/limits.json", src, NULL), 0);
+    PASS();
+}
+
+/* #3237: an attribute before a tuple element other than the first, Bevy's
+ * add_systems shape, was an ERROR node. */
+TEST(rust_attribute_on_tuple_element_parses_issue3237) {
+    static const char *const defs[] = {"build", "pair", NULL};
+    const char *src = "fn build(app: &mut App) {\n"
+                      "    app.add_systems(Update, (\n"
+                      "        draw,\n"
+                      "        #[cfg(feature = \"dev\")]\n"
+                      "        debug_overlay,\n"
+                      "        draw_status,\n"
+                      "    ));\n"
+                      "}\n"
+                      "fn pair() -> (u8, u8) {\n"
+                      "    (1, #[allow(unused)] 2)\n"
+                      "}\n";
+    ASSERT_EQ(g1_parse_failures(CBM_LANG_RUST, "src/app.rs", src, defs), 0);
+    PASS();
+}
+
+/* #3233: an explicit instantiation of a class template has no declarator,
+ * `template struct ui::Builder<&ui::on_click>;`; it got a MISSING identifier. */
+TEST(cpp_class_explicit_instantiation_parses_issue3233) {
+    static const char *const defs[] = {"on_click", "Builder", "Foo", "run", NULL};
+    const char *src = "namespace ui {\n"
+                      "void on_click() {}\n"
+                      "template <auto F> struct Builder {\n"
+                      "  void build() { F(); }\n"
+                      "};\n"
+                      "}\n"
+                      "template struct ui::Builder<&ui::on_click>;\n"
+                      "template <typename T> class Foo {\n"
+                      " public:\n"
+                      "  void run() {}\n"
+                      "};\n"
+                      "template class Foo<int>;\n"
+                      "extern template class Foo<long>;\n";
+    ASSERT_EQ(g1_parse_failures(CBM_LANG_CPP, "src/builder.cpp", src, defs), 0);
+    PASS();
+}
+
+/* #2482: an empty braced default argument, `Options options = {}`, read as a
+ * compound literal with a MISSING type, so the file was parse_partial, and a
+ * function whose rvalue reference parameter had one was no Function. */
+TEST(cpp_empty_brace_default_argument_parses_issue2482) {
+    static const char *const defs[] = {"configure", "tune", "resize", "main", NULL};
+    const char *src = "struct Options { int level; };\n"
+                      "void configure(Options options = {}) { (void)options; }\n"
+                      "void tune(int a, std::vector<int> values = {}, const Options &b = { }) {}\n"
+                      "void take(Options &&options = {}) {}\n"
+                      "struct Widget {\n"
+                      "  void resize(int width = {}, int height = {}) {}\n"
+                      "};\n"
+                      "int main() {\n"
+                      "  configure();\n"
+                      "  return 0;\n"
+                      "}\n";
+    ASSERT_EQ(g1_parse_failures(CBM_LANG_CPP, "src/options.cpp", src, defs), 0);
+    CBMFileResult *r = do_extract(src, CBM_LANG_CPP, "src/options.cpp");
+    ASSERT_NOT_NULL(r);
+    bool take_is_function = false;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        take_is_function = take_is_function || (d->name && strcmp(d->name, "take") == 0 &&
+                                                d->label && strcmp(d->label, "Function") == 0);
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(take_is_function);
+    PASS();
+}
+
+/* GUARD (#2482): the default argument rule takes only the empty list. This file
+ * has no such default, but its macro line is a parse error. With a full
+ * initializer list as the default, the parser resumed at the `{` of a later
+ * function (`auto state = value ... {`) and lost every definition. */
+TEST(cpp_empty_brace_default_keeps_broken_file_issue2482) {
+    const char *src = "namespace app::config {\n"
+                      "Result<std::vector<int>> read_ports(Value list, std::string_view name) {\n"
+                      "  std::vector<int> ports;\n"
+                      "  for (auto item : list) {\n"
+                      "    ASSIGN_OR_RETURN(auto port, read_int(item, name, \"ports\"));\n"
+                      "    ports.push_back(port);\n"
+                      "  }\n"
+                      "  return ports;\n"
+                      "}\n"
+                      "Result<bool> is_missing(Value& value) {\n"
+                      "  bool missing = false;\n"
+                      "  auto state = value.check().get(missing);\n"
+                      "  return missing;\n"
+                      "}\n"
+                      "int64_t remaining(std::string_view view, size_t pos) {\n"
+                      "  return static_cast<int64_t>(pos == std::string_view::npos\n"
+                      "                                  ? view.size()\n"
+                      "                                  : view.size() - pos - 1);\n"
+                      "}\n"
+                      "}  // namespace app::config\n";
+    CBMFileResult *r = do_extract(src, CBM_LANG_CPP, "src/config.cpp");
+    ASSERT_NOT_NULL(r);
+    bool named = false;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        named = named || (d->name && strcmp(d->name, "read_ports") == 0 && d->qualified_name &&
+                          strstr(d->qualified_name, "app::config.read_ports"));
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(named);
+    PASS();
+}
+
+/* GUARD (#2482): `{}` is one token in that rule. As two tokens, a default with
+ * values, `= {{"key", "value"}}`, was no longer repaired as a missing type: the
+ * class around it and the method disappeared. */
+TEST(cpp_nonempty_brace_default_keeps_class_issue2482) {
+    const char *src = "namespace app {\n"
+                      "class SinkTest : public Base {\n"
+                      "  void add_gauge(const std::string& name, uint64_t value, bool used = true,\n"
+                      "                 const TagVector& tags = {{\"key\", \"value\"}}) {\n"
+                      "    snapshot(name, value);\n"
+                      "  }\n"
+                      "  void after() {}\n"
+                      "};\n"
+                      "}  // namespace app\n";
+    CBMFileResult *r = do_extract(src, CBM_LANG_CPP, "src/sink_test.cpp");
+    ASSERT_NOT_NULL(r);
+    bool cls = has_def(r, "SinkTest");
+    bool method = has_def(r, "add_gauge");
+    bool after = has_def(r, "after");
+    cbm_free_result(r);
+    ASSERT_TRUE(cls);
+    ASSERT_TRUE(method);
+    ASSERT_TRUE(after);
+    PASS();
+}
+
+/* GUARD (#3233, #949): Godot's GDCLASS(Name, Base) line in a class body stays
+ * flagged -- a macro whose expansion can define members the graph does not see
+ * -- while the class and its written members are still read. */
+TEST(cpp_godot_gdclass_line_stays_flagged_issue3233) {
+    const char *src = "class MyNode : public ::godot::Node {\n"
+                      "    GDCLASS(MyNode, ::godot::Node)\n"
+                      "public:\n"
+                      "    void set_speed(int value) { (void)value; }\n"
+                      "};\n";
+    CBMFileResult *r = do_extract(src, CBM_LANG_CPP, "src/my_node.hpp");
+    ASSERT_NOT_NULL(r);
+    bool flagged = r->parse_incomplete;
+    int regions = r->error_region_count;
+    bool ranges_ok = r->error_ranges && strcmp(r->error_ranges, "2-2") == 0;
+    bool cls = has_def(r, "MyNode");
+    bool member = has_def(r, "set_speed");
+    cbm_free_result(r);
+    ASSERT_TRUE(flagged);
+    ASSERT_EQ(regions, 1);
+    ASSERT_TRUE(ranges_ok);
+    ASSERT_TRUE(cls);
+    ASSERT_TRUE(member);
+    PASS();
+}
+
+/* ── CSS and PowerShell: valid shapes the vendored parsers misread ───────────
+ * css is built from tools/ with two rules and a four-line scanner change;
+ * powershell is upstream's v0.26.6 plus one rule. Each case must parse
+ * completely and keep its definitions and the calls after the shape. */
+static int g2_parse_failures(CBMLanguage lang, const char *path, const char *src,
+                             const char *const *defs, const char *const *calls) {
+    CBMFileResult *r = do_extract(src, lang, path);
+    if (!r) {
+        return 1;
+    }
+    int failures = 0;
+    if (r->parse_incomplete || r->error_region_count != 0) {
+        fprintf(stderr, "  %s: flagged=%d ranges=%s\n", path, (int)r->parse_incomplete,
+                r->error_ranges ? r->error_ranges : "(none)");
+        failures++;
+    }
+    for (size_t i = 0; defs && defs[i]; i++) {
+        if (!has_def(r, defs[i])) {
+            fprintf(stderr, "  %s: no definition %s\n", path, defs[i]);
+            failures++;
+        }
+    }
+    for (size_t i = 0; calls && calls[i]; i++) {
+        if (!has_call_named(r, calls[i])) {
+            fprintf(stderr, "  %s: no call %s\n", path, calls[i]);
+            failures++;
+        }
+    }
+    cbm_free_result(r);
+    return failures;
+}
+
+/* #3234: a named container query, `@container sidebar (max-width: 760px)`, was
+ * an ERROR node; the calls inside it and after it must be read. */
+TEST(css_named_container_query_parses_issue3234) {
+    static const char *const calls[] = {"var", "calc", "min", NULL};
+    const char *src = "@container sidebar (max-width: 760px) {\n"
+                      "  .card { color: var(--brand); }\n"
+                      "}\n"
+                      "@container card (min-width: 400px) and (max-width: 800px) {\n"
+                      "  .title { font-size: min(2rem, 5vw); }\n"
+                      "}\n"
+                      ".after { width: calc(100% - 2rem); }\n";
+    ASSERT_EQ(g2_parse_failures(CBM_LANG_CSS, "src/layout.css", src, NULL, calls), 0);
+    PASS();
+}
+
+/* #3234: Tailwind v4's `@custom-variant dark (&:is(.dark *));` was an ERROR
+ * node: the pseudo-class colon is only taken before a `{`. */
+TEST(css_custom_variant_selector_parses_issue3234) {
+    static const char *const calls[] = {"calc", NULL};
+    const char *src = "@custom-variant dark (&:is(.dark *));\n"
+                      "@custom-variant theme-midnight (&:where([data-theme=midnight] *));\n"
+                      ".after { width: calc(100% - 2rem); }\n";
+    ASSERT_EQ(g2_parse_failures(CBM_LANG_CSS, "src/theme.css", src, NULL, calls), 0);
+    PASS();
+}
+
+/* GUARD (#3234): the scanner's new early return sits in the pseudo-class path.
+ * In a block, where a declaration can follow, `a:b;` stays a declaration and
+ * `&:hover { }` / `li:first-child { }` stay nested rules, as before. */
+TEST(css_block_declarations_and_pseudo_classes_unchanged_issue3234) {
+    static const char *const calls[] = {"var", "calc", NULL};
+    const char *src = ".card {\n"
+                      "  color: red;\n"
+                      "  &:hover { color: var(--hover); }\n"
+                      "  a:b;\n"
+                      "  li:first-child { margin: calc(1rem + 2px); }\n"
+                      "}\n";
+    ASSERT_EQ(g2_parse_failures(CBM_LANG_CSS, "src/card.css", src, NULL, calls), 0);
+    PASS();
+}
+
+/* #3236: native-command arguments (a bare `--` or `-`) and an unquoted
+ * Select-Object list before `; return` were ERROR nodes. */
+TEST(powershell_native_arguments_and_comma_list_parse_issue3236) {
+    static const char *const defs[] = {"Invoke-Helper", "Get-Log", "Get-Names", "Use-Names", NULL};
+    static const char *const calls[] = {"git", "tar", "Invoke-Helper", "Get-Names", NULL};
+    const char *src = "function Invoke-Helper {\n"
+                      "    param($Rest)\n"
+                      "    return $Rest\n"
+                      "}\n"
+                      "function Get-Log {\n"
+                      "    git log -- src/app.ps1\n"
+                      "    tar -xf -\n"
+                      "    Invoke-Helper -- --verbose\n"
+                      "}\n"
+                      "function Get-Names {\n"
+                      "    $items = Get-ChildItem . | Select-Object Name, Length; return $items\n"
+                      "}\n"
+                      "function Use-Names {\n"
+                      "    Invoke-Helper (Get-Names)\n"
+                      "}\n";
+    ASSERT_EQ(g2_parse_failures(CBM_LANG_POWERSHELL, "scripts/build.ps1", src, defs, calls), 0);
+    PASS();
+}
+
+/* #3236: -cin, -cnotin, -iin and -inotin, the case-sensitive and -insensitive
+ * forms of -in and -notin, were ERROR nodes. */
+TEST(powershell_case_set_operators_parse_issue3236) {
+    static const char *const defs[] = {"Invoke-Helper", "Test-Case", NULL};
+    static const char *const calls[] = {"Invoke-Helper", NULL};
+    const char *src = "function Invoke-Helper {\n"
+                      "    param($x)\n"
+                      "    return $x\n"
+                      "}\n"
+                      "function Test-Case {\n"
+                      "    param($names)\n"
+                      "    if (\"Bob\" -cin $names) { Invoke-Helper 1 }\n"
+                      "    if (\"x\" -cnotin $names) { Invoke-Helper 2 }\n"
+                      "    if (\"ALICE\" -iin $names) { Invoke-Helper 3 }\n"
+                      "    if (\"eve\" -inotin $names) { Invoke-Helper 4 }\n"
+                      "}\n";
+    ASSERT_EQ(g2_parse_failures(CBM_LANG_POWERSHELL, "scripts/check.ps1", src, defs, calls), 0);
+    PASS();
+}
+
 /* ── #1748: C# 12 collection expressions in conditional branches ─────────────
  * The vendored tree-sitter-c-sharp (pin 88366631d598) predated upstream's
  * collection-expression support (#402, first released in v0.23.4): `[...]` was
@@ -1708,6 +2175,81 @@ TEST(cs_malformed_conditional_remains_partial_issue1748) {
     ASSERT_TRUE(r->parse_incomplete);
     ASSERT_NOT_NULL(r->error_ranges);
     cbm_free_result(r);
+    PASS();
+}
+
+/* ── #1801: an interpolation hole straight after an escaped `{{` ─────────────
+ * In `$"{{{F("x")}}}"` the first two braces are an escaped `{` and the third
+ * opens a hole. The C# scanner read all three as string content. A string
+ * literal in the hole then ended the outer string early (parse_partial), and a
+ * hole without one parsed cleanly but lost its expression. */
+#define CS_1801_STATEMENT(statement)    \
+    "class M\n"                         \
+    "{\n"                               \
+    "    string Go(string[] items)\n"   \
+    "    {\n"                           \
+    "        " statement "\n"           \
+    "    }\n"                           \
+    "    string Head(string x) => x;\n" \
+    "    string Tail(int n) => null;\n" \
+    "    void AfterString() { }\n"      \
+    "}\n"
+
+TEST(cs_hole_after_escaped_brace_is_complete_issue1801) {
+    static const struct {
+        const char *src;
+        const char *call; /* made inside the hole */
+    } cases[] = {
+        /* the reported shapes: a string literal in the hole */
+        {CS_1801_STATEMENT("return $@\"HKLM\\Key\\{{{Head(\"x\")}}}\";"), "Head"},
+        {CS_1801_STATEMENT("return\n            $@\"HKLM\\Key\\{{{Head(\"x\")}}}\";"), "Head"},
+        {CS_1801_STATEMENT("return \"a\" +\n            $\"{{{Head(\", \")}}}\";"), "Head"},
+        {CS_1801_STATEMENT("return $\"a {{{Head(\"x\")}}} b\";"), "Head"},
+        {CS_1801_STATEMENT("return $\"{{{{{Head(\"x\")}}}}}\";"), "Head"},
+        {CS_1801_STATEMENT("return $\"{{{Tail(1)}}} {{{Head(\"x\")}}}\";"), "Head"},
+        /* no string literal: this parsed cleanly, but the call was gone */
+        {CS_1801_STATEMENT("return $\"{{{Tail(1)}}}\";"), "Tail"},
+        {CS_1801_STATEMENT("return $@\"{{{Tail(1)}}}\";"), "Tail"},
+        /* control: a hole with text between it and the escaped brace */
+        {CS_1801_STATEMENT("return $\"{{ {Head(\"x\")} }}\";"), "Head"},
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CBMFileResult *r = do_extract(cases[i].src, CBM_LANG_CSHARP, "M.cs");
+        ASSERT_NOT_NULL(r);
+        bool partial = r->parse_incomplete;
+        bool has_after = has_def(r, "AfterString");
+        bool has_call = has_call_named(r, cases[i].call);
+        if (partial || !has_after || !has_call) {
+            fprintf(stderr, "  case %zu: partial=%d ranges=%s after_def=%d %s_call=%d\n", i,
+                    partial, r->error_ranges ? r->error_ranges : "(none)", has_after, cases[i].call,
+                    has_call);
+            failures++;
+        }
+        cbm_free_result(r);
+    }
+    if (failures != 0) {
+        FAIL("an interpolation hole after an escaped brace must parse completely");
+    }
+    PASS();
+}
+
+/* GUARD: an even run of braces is escaped text only, so it opens no hole. */
+TEST(cs_escaped_braces_open_no_hole_issue1801) {
+    static const char *const sources[] = {
+        CS_1801_STATEMENT("return $\"{{Tail(1)}}\";"),
+        CS_1801_STATEMENT("return $\"{{{{Tail(1)}}}}\";"),
+        CS_1801_STATEMENT("return $@\"{{{{Tail(1)}}}}\";"),
+    };
+    for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); i++) {
+        CBMFileResult *r = do_extract(sources[i], CBM_LANG_CSHARP, "M.cs");
+        ASSERT_NOT_NULL(r);
+        bool partial = r->parse_incomplete;
+        bool has_call = has_call_named(r, "Tail");
+        cbm_free_result(r);
+        ASSERT_FALSE(partial);
+        ASSERT_FALSE(has_call);
+    }
     PASS();
 }
 
@@ -2109,6 +2651,61 @@ TEST(pascal_broken_source_still_flagged_issue2211) {
     PASS();
 }
 
+TEST(java_final_record_pattern_instanceof_issue1409) {
+    const char *src = "import java.util.Arrays;\n"
+                      "record Bazz(byte[] content) {\n"
+                      "  @Override public boolean equals(final Object o) {\n"
+                      "    if (!(o instanceof Bazz(final byte[] otherContent))) return false;\n"
+                      "    return Arrays.equals(content, otherContent);\n"
+                      "  }\n"
+                      "}\n";
+    CBMFileResult *r = do_extract(src, CBM_LANG_JAVA, "Bazz.java");
+    ASSERT_NOT_NULL(r);
+    bool partial = r->parse_incomplete;
+    bool method = has_def(r, "equals");
+    bool call = has_call_named(r, "equals");
+    cbm_free_result(r);
+    ASSERT_FALSE(partial);
+    ASSERT_TRUE(method);
+    ASSERT_TRUE(call);
+    PASS();
+}
+
+TEST(java_final_record_pattern_switch_issue1409) {
+    const char *src = "record Point(int x, int y) {}\n"
+                      "record Box(Point p) {\n"
+                      "  int sum(Object o) {\n"
+                      "    return switch (o) {\n"
+                      "      case Box(Point(\n"
+                      "          int x, final var y)) -> x + y;\n"
+                      "      default -> 0;\n"
+                      "    };\n"
+                      "  }\n"
+                      "}\n";
+    CBMFileResult *r = do_extract(src, CBM_LANG_JAVA, "Box.java");
+    ASSERT_NOT_NULL(r);
+    bool partial = r->parse_incomplete;
+    bool method = has_def(r, "sum");
+    cbm_free_result(r);
+    ASSERT_FALSE(partial);
+    ASSERT_TRUE(method);
+    PASS();
+}
+
+TEST(java_final_record_pattern_missing_binding_issue1409) {
+    const char *src = "record Bazz(byte[] content) {\n"
+                      "  boolean test(Object o) { return o instanceof Bazz(final byte[]); }\n"
+                      "}\n";
+    CBMFileResult *r = do_extract(src, CBM_LANG_JAVA, "Bazz.java");
+    ASSERT_NOT_NULL(r);
+    bool partial = r->parse_incomplete;
+    bool has_ranges = r->error_ranges != NULL;
+    cbm_free_result(r);
+    ASSERT_TRUE(partial);
+    ASSERT_TRUE(has_ranges);
+    PASS();
+}
+
 /* ── VB.NET: the vendored grammar parses real VB.NET (#1178, #1179) ────────
  * tools/tree-sitter-vbnet (tree-sitter-vbnet + CodeGraph's real-world patch)
  * is vendored ahead of VB.NET extraction: no CBMLanguage routes to it yet, so
@@ -2307,6 +2904,89 @@ TEST(vbnet_vendored_grammar_still_flags_broken_source) {
     TSTree *tree = ts_parser_parse_string(parser, NULL, broken, (uint32_t)strlen(broken));
     ASSERT_NOT_NULL(tree);
     ASSERT_TRUE(ts_node_has_error(ts_tree_root_node(tree)));
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    PASS();
+}
+
+/* Generated-code statement forms from the 3E corpus (2026-12-14 audit): a
+ * column-0 `Return` (the REM comment extra used to merge the newline into an
+ * R-initial word), a REM line itself, `ReDim Preserve` of a member, a
+ * null-conditional `?` split from its `.` by a line continuation, `Group By`
+ * without an element list, `Group ... Into` followed by `Select`, the
+ * contextual keyword Aggregate used as a plain called method, a contextual
+ * keyword as an ordinary variable (`Dim x = From.UOMClass`, `From = addr`),
+ * and a relational operator split by whitespace (`< =`). */
+TEST(vbnet_vendored_grammar_parses_statement_and_query_forms) {
+    static const char src[] =
+        "Public Class C\n"
+        "    Public Sub M()\n"
+        "        ReDim Preserve calcSrc.seg(9)\n"
+        "        Dim y = xs.Where(Function(o) o.X = 1) _\n"
+        "            .FirstOrDefault()? _\n"
+        "            .Foo\n"
+        "        REM legacy comment\n"
+        "Return\n"
+        "    End Sub\n"
+        "    Public Sub New(Aggregates As Integer)\n"
+        "        Aggregate(Aggregates)\n"
+        "    End Sub\n"
+        "    Public Sub Q(items As List(Of Integer))\n"
+        "        Dim a = From m In items\n"
+        "                Group By m\n"
+        "                Into Items = Group\n"
+        "        Dim b = From m In items\n"
+        "                Group m By K = m\n"
+        "                Into Items = Group\n"
+        "                Select Items.Count()\n"
+        "    End Sub\n"
+        "    Public Sub R()\n"
+        "        Dim x = From.UOMClass\n"
+        "        From = addr\n"
+        "        f(From, other)\n"
+        "        If 1 < = 2 Then\n"
+        "        End If\n"
+        "    End Sub\n"
+        "End Class\n";
+    TSParser *parser = ts_parser_new();
+    ASSERT_NOT_NULL(parser);
+    ASSERT_TRUE(ts_parser_set_language(parser, tree_sitter_vbnet()));
+    TSTree *tree = ts_parser_parse_string(parser, NULL, src, (uint32_t)strlen(src));
+    ASSERT_NOT_NULL(tree);
+    TSNode root = ts_tree_root_node(tree);
+    ASSERT_FALSE(ts_node_has_error(root));
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    PASS();
+}
+
+/* REM is a comment, valid everywhere a `'` comment is: at the top of a file,
+ * between two methods of a class, and between Case clauses of a Select — not
+ * only where a statement is allowed. */
+TEST(vbnet_vendored_grammar_parses_rem_comment_positions) {
+    static const char src[] =
+        "REM top of file\n"
+        "Public Class C\n"
+        "    Public Sub A()\n"
+        "    End Sub\n"
+        "REM between methods\n"
+        "    Public Sub M(x As Integer)\n"
+        "        Select Case x\n"
+        "            Case 1\n"
+        "                Foo()\n"
+        "REM between cases\n"
+        "            Case 2\n"
+        "                Bar()\n"
+        "        End Select\n"
+        "    End Sub\n"
+        "End Class\n";
+    TSParser *parser = ts_parser_new();
+    ASSERT_NOT_NULL(parser);
+    ASSERT_TRUE(ts_parser_set_language(parser, tree_sitter_vbnet()));
+    TSTree *tree = ts_parser_parse_string(parser, NULL, src, (uint32_t)strlen(src));
+    ASSERT_NOT_NULL(tree);
+    TSNode root = ts_tree_root_node(tree);
+    ASSERT_FALSE(ts_node_has_error(root));
     ts_tree_delete(tree);
     ts_parser_delete(parser);
     PASS();
@@ -2864,9 +3544,27 @@ SUITE(parse_coverage) {
     RUN_TEST(sql_dump_of_many_megabytes_is_indexed_not_timed_out_issue1735);
     RUN_TEST(jsx_lone_ampersand_is_not_parse_partial_issue1736);
     RUN_TEST(jsx_broken_markup_still_parse_partial_issue1736);
+    RUN_TEST(ts_generic_tagged_template_parses_issue1975);
+    RUN_TEST(ts_typeof_import_type_argument_parses_issue3248);
+    RUN_TEST(ts_import_type_array_in_type_argument_parses_issue2576);
+    RUN_TEST(ts_import_type_array_broken_still_parse_partial_issue2576);
+    RUN_TEST(json_plus_signed_exponent_parses_issue3235);
+    RUN_TEST(rust_attribute_on_tuple_element_parses_issue3237);
+    RUN_TEST(cpp_class_explicit_instantiation_parses_issue3233);
+    RUN_TEST(cpp_empty_brace_default_argument_parses_issue2482);
+    RUN_TEST(cpp_empty_brace_default_keeps_broken_file_issue2482);
+    RUN_TEST(cpp_nonempty_brace_default_keeps_class_issue2482);
+    RUN_TEST(cpp_godot_gdclass_line_stays_flagged_issue3233);
+    RUN_TEST(css_named_container_query_parses_issue3234);
+    RUN_TEST(css_custom_variant_selector_parses_issue3234);
+    RUN_TEST(css_block_declarations_and_pseudo_classes_unchanged_issue3234);
+    RUN_TEST(powershell_native_arguments_and_comma_list_parse_issue3236);
+    RUN_TEST(powershell_case_set_operators_parse_issue3236);
     RUN_TEST(cs_collection_expression_in_conditional_is_complete_issue1748);
     RUN_TEST(cs_calls_inside_collection_expression_extracted_issue1748);
     RUN_TEST(cs_malformed_conditional_remains_partial_issue1748);
+    RUN_TEST(cs_hole_after_escaped_brace_is_complete_issue1801);
+    RUN_TEST(cs_escaped_braces_open_no_hole_issue1801);
     RUN_TEST(markdown_unterminated_last_line_is_clean_issue2078);
     RUN_TEST(markdown_terminated_last_line_controls_unchanged_issue2078);
     RUN_TEST(code_without_final_newline_extracts_identically_issue2078);
@@ -2877,9 +3575,16 @@ SUITE(parse_coverage) {
     RUN_TEST(pascal_cyrillic_procedure_name_extracted_issue2211);
     RUN_TEST(pascal_ascii_control_still_clean_issue2211);
     RUN_TEST(pascal_broken_source_still_flagged_issue2211);
+
+    RUN_TEST(java_final_record_pattern_instanceof_issue1409);
+    RUN_TEST(java_final_record_pattern_switch_issue1409);
+    RUN_TEST(java_final_record_pattern_missing_binding_issue1409);
+
     RUN_TEST(vbnet_vendored_grammar_parses_real_vb_clean);
     RUN_TEST(vbnet_vendored_grammar_parses_repeated_target_assembly_block);
     RUN_TEST(vbnet_vendored_grammar_parses_generated_code_quirks);
+    RUN_TEST(vbnet_vendored_grammar_parses_statement_and_query_forms);
+    RUN_TEST(vbnet_vendored_grammar_parses_rem_comment_positions);
     RUN_TEST(vbnet_vendored_grammar_still_flags_broken_source);
     RUN_TEST(vba_vendored_grammar_parses_dual_target_vb6_class_clean);
     RUN_TEST(vba_vendored_grammar_parses_vb6_form_clean);

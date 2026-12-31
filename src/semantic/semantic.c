@@ -494,6 +494,19 @@ void cbm_sem_vec_add_scaled(cbm_sem_vec_t *dst, const cbm_sem_vec_t *src, float 
     }
 }
 
+int cbm_sem_compose(cbm_sem_vec_t *out, int count, cbm_sem_token_vec_fn get, const void *ud) {
+    int known = 0;
+    for (int i = 0; out && get && i < count; i++) {
+        const cbm_sem_vec_t *vec = NULL;
+        float weight = 0.0F;
+        if (get(ud, i, &vec, &weight) && vec) {
+            cbm_sem_vec_add_scaled(out, vec, weight);
+            known++;
+        }
+    }
+    return known;
+}
+
 /* ── Corpus (IDF + Random Indexing enrichment) ───────────────────── */
 
 typedef struct {
@@ -578,9 +591,7 @@ void cbm_sem_corpus_add_doc(cbm_sem_corpus_t *corpus, const char **tokens, int c
     corpus->doc_token_counts[doc_idx] = count;
 
     /* Per-doc unique set for IDF */
-    int *seen =
-        cbm_calloc(CBM_MEM_CLASS_SEMANTIC,
-                   ((size_t)corpus->entry_cap + (size_t)count + CORPUS_INIT_CAP) * sizeof(int));
+    int *seen = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)count * sizeof(int));
     int seen_count = 0;
 
     for (int i = 0; i < count; i++) {

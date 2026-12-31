@@ -98,6 +98,26 @@ require(
     "inherited, so the printed remedy matches the grant (#1856)",
 )
 
+# 5. Pre-logging runtime-settings startup failure in src/main.c must also
+#    append cbm_daemon_ipc_validation_detail() (#2916), instead of printing a
+#    static line that hides which ancestor refused.
+main_c = (root / "src" / "main.c").read_text(encoding="utf-8")
+settings_block = re.search(
+    r"if\s*\(\s*settings_cache\s*&&\s*!cbm_runtime_settings_init\s*\(\s*settings_cache\s*\)\s*\)\s*\{([^}]*)\}",
+    main_c,
+    re.S,
+)
+require(
+    settings_block is not None,
+    "runtime-settings startup failure block not found in src/main.c",
+)
+require(
+    settings_block is not None
+    and "cbm_daemon_ipc_validation_detail()" in settings_block.group(1),
+    "src/main.c must append cbm_daemon_ipc_validation_detail() when "
+    "cbm_runtime_settings_init() fails (#2916)",
+)
+
 if failures:
     print("Activation diagnostic contract FAILED:")
     for failure in failures:

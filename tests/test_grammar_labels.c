@@ -246,6 +246,7 @@ static const LabelGolden LABEL_GOLDENS[] = {
     {"templ", "Class:1,Module:1"},
     {"typst", "Module:1"},
     {"mermaid", "Diagram:1,DiagramElement:2,Module:1"}, /* the fixture's flowchart */
+    {"vb6", "Function:2,Module:1"},
     {NULL, NULL},
 };
 

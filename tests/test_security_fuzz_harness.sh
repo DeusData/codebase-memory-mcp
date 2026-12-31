@@ -18,12 +18,6 @@ exit 0
 EOF
 chmod +x "$INIT_ONLY"
 
-if "$ROOT/scripts/security-fuzz.sh" "$INIT_ONLY" \
-    > "$WORKDIR/init-only.out" 2>&1; then
-    echo "FAIL: security-fuzz accepted a process that never consumed the adversarial payload"
-    exit 1
-fi
-
 ECHO_ONLY="$WORKDIR/echo-only-mcp"
 cat > "$ECHO_ONLY" <<'EOF'
 #!/usr/bin/env bash
@@ -34,12 +28,6 @@ while IFS= read -r line; do
 done
 EOF
 chmod +x "$ECHO_ONLY"
-
-if "$ROOT/scripts/security-fuzz.sh" "$ECHO_ONLY" \
-    > "$WORKDIR/echo-only.out" 2>&1; then
-    echo "FAIL: security-fuzz accepted an echoed request as an acknowledgement"
-    exit 1
-fi
 
 # One python3 process answers the requests; the harness needs python3 for its
 # interactive case anyway.  A shell `read` of the 1 MB request costs seconds
@@ -79,12 +67,38 @@ CALLER_RUNTIME="$WORKDIR/caller-runtime"
 ENV_LOG="$WORKDIR/environment.log"
 mkdir -p "$CALLER_HOME" "$CALLER_CACHE" "$CALLER_RUNTIME"
 
-if ! HOME="$CALLER_HOME" \
+# Run the three independent fixture harnesses concurrently; each creates its
+# own isolated runtime root inside security-fuzz.sh.
+"$ROOT/scripts/security-fuzz.sh" "$INIT_ONLY" > "$WORKDIR/init-only.out" 2>&1 &
+INIT_PID=$!
+
+"$ROOT/scripts/security-fuzz.sh" "$ECHO_ONLY" > "$WORKDIR/echo-only.out" 2>&1 &
+ECHO_PID=$!
+
+HOME="$CALLER_HOME" \
     CBM_CACHE_DIR="$CALLER_CACHE" \
     CBM_RUNTIME_DIR="$CALLER_RUNTIME" \
     CBM_FUZZ_ENV_PROBE="$ENV_LOG" \
     "$ROOT/scripts/security-fuzz.sh" "$ENV_PROBE" \
-    > "$WORKDIR/environment.out" 2>&1; then
+    > "$WORKDIR/environment.out" 2>&1 &
+ENV_PID=$!
+
+init_rc=0
+wait "$INIT_PID" || init_rc=$?
+echo_rc=0
+wait "$ECHO_PID" || echo_rc=$?
+env_rc=0
+wait "$ENV_PID" || env_rc=$?
+
+if [[ $init_rc -eq 0 ]]; then
+    echo "FAIL: security-fuzz accepted a process that never consumed the adversarial payload"
+    exit 1
+fi
+if [[ $echo_rc -eq 0 ]]; then
+    echo "FAIL: security-fuzz accepted an echoed request as an acknowledgement"
+    exit 1
+fi
+if [[ $env_rc -ne 0 ]]; then
     echo "FAIL: environment-probe fixture was rejected"
     cat "$WORKDIR/environment.out"
     exit 1

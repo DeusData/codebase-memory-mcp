@@ -128,7 +128,9 @@ static int collect_fp_entries(cbm_gbuf_t *gbuf, fp_entry_t **out_entries) {
         for (int i = 0; i < node_count; i++) {
             const cbm_gbuf_node_t *n = nodes[i];
             cbm_minhash_t fp;
-            if (!parse_fp_from_props(n->properties_json, &fp)) {
+            /* Pairs and per-node neighbour sets: a node only typed rules reach
+             * takes no part (cbm.h CBM_PROP_TYPED_ONLY). */
+            if (!cbm_gbuf_node_name_lookup(n) || !parse_fp_from_props(n->properties_json, &fp)) {
                 continue;
             }
             if (count >= cap) {

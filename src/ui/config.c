@@ -36,7 +36,7 @@
 void cbm_ui_config_path(char *buf, int bufsz) {
     const char *dir = cbm_resolve_cache_dir();
     if (!dir) {
-        dir = cbm_tmpdir();
+        dir = cbm_shared_tmpdir();
     }
     snprintf(buf, (size_t)bufsz, "%s/config.json", dir);
 }

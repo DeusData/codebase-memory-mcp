@@ -1339,6 +1339,49 @@ TEST(es_named_import_member_survives_compaction) {
     PASS();
 }
 
+TEST(es_reexport_names_and_star_survive_compaction) {
+    CBMFileResult *r = do_extract("export { internal as publicName, plain } from './child.js';\n"
+                                  "export * from './nested.js';\n",
+                                  CBM_LANG_TYPESCRIPT, "barrel.ts");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    cbm_result_compact(r);
+    const CBMImport *renamed = imp_by_local(r, "publicName");
+    const CBMImport *plain = imp_by_local(r, "plain");
+    const CBMImport *star = imp_by_local(r, "*");
+    ASSERT_NOT_NULL(renamed);
+    ASSERT_NOT_NULL(plain);
+    ASSERT_NOT_NULL(star);
+    ASSERT_STR_EQ(renamed->module_path, "./child.js");
+    ASSERT_STR_EQ(renamed->member, "internal");
+    ASSERT_EQ(renamed->reexport, CBM_REEXPORT_NAMED);
+    ASSERT_STR_EQ(plain->member, "plain");
+    ASSERT_EQ(plain->reexport, CBM_REEXPORT_NAMED);
+    ASSERT_STR_EQ(star->module_path, "./nested.js");
+    ASSERT_EQ(star->reexport, CBM_REEXPORT_STAR);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* `export * as ns from './m'` exports one name, `ns` (its `*` sits inside a
+ * namespace_export node, not beside the source): one row naming it, of its
+ * own kind, binding no local name. */
+TEST(es_reexport_namespace_is_one_named_row) {
+    CBMFileResult *r =
+        do_extract("export * as ns from './m.js';\n", CBM_LANG_TYPESCRIPT, "barrel.ts");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMImport *ns = imp_by_local(r, "ns");
+    ASSERT_NOT_NULL(ns);
+    ASSERT_STR_EQ(ns->module_path, "./m.js");
+    ASSERT_EQ(ns->reexport, CBM_REEXPORT_NAMESPACE);
+    ASSERT_TRUE(ns->local_name_synthesized);
+    ASSERT_NULL(ns->member);
+    ASSERT_NULL(imp_by_local(r, "*"));
+    cbm_free_result(r);
+    PASS();
+}
+
 /* #1128: a JS/TS import whose statement binds no local name keeps the path's
  * last segment as local_name (the import map still keys on it) but says so, so
  * the same-module bound-receiver guard does not read `require('node:stream')`
@@ -1392,6 +1435,45 @@ TEST(js_import_local_name_synthesized) {
     ASSERT_STR_EQ(imp_by_path(r, "./side-effect")->local_name, "side-effect");
     ASSERT_STR_EQ(imp_by_path(r, "./kv-store")->local_name, "kv-store");
     cbm_free_result(r);
+    PASS();
+}
+
+/* #3406: only a flat identifier pattern over a relative string require binds
+ * members. Every other shape keeps the ordinary module row and no member row,
+ * and a plain identifier next to a refused entry is not partially bound. */
+TEST(js_require_pattern_refused_shapes_bind_no_members) {
+    static const struct {
+        const char *src;
+        const char *path;
+    } cases[] = {
+        {"const { a, b: { c } } = require('./m');\n", "./m"},
+        {"const { a, ...rest } = require('./m');\n", "./m"},
+        {"const { a, b = 1 } = require('./m');\n", "./m"},
+        {"const { a } = require(`./m`);\n", "`./m`"}, /* extractor keeps the backticks */
+        {"const { a, b: c } = require('lodash');\n", "lodash"},
+        {"function f() { const { a, b: c } = require('./m'); }\n", "./m"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CBMFileResult *r = do_extract(cases[i].src, CBM_LANG_JAVASCRIPT, "refused.js");
+        ASSERT_NOT_NULL(r);
+        int module_rows = 0;
+        int member_rows = 0;
+        for (int j = 0; j < r->imports.count; j++) {
+            const CBMImport *imp = &r->imports.items[j];
+            member_rows += imp->kind == CBM_IMPORT_KIND_REQUIRE_MEMBER ? 1 : 0;
+            module_rows += (imp->module_path && strcmp(imp->module_path, cases[i].path) == 0 &&
+                            imp->kind == CBM_IMPORT_KIND_DEFAULT && !imp->member)
+                               ? 1
+                               : 0;
+        }
+        if (module_rows != 1 || member_rows != 0) {
+            printf("  FAIL [case %zu]: module_rows=%d member_rows=%d\n", i, module_rows,
+                   member_rows);
+        }
+        ASSERT_EQ(module_rows, 1);
+        ASSERT_EQ(member_rows, 0);
+        cbm_free_result(r);
+    }
     PASS();
 }
 
@@ -1501,8 +1583,11 @@ SUITE(extraction_imports) {
 
     /* ES named-import member (call resolution spells calls through it) */
     RUN_TEST(es_named_import_member_survives_compaction);
+    RUN_TEST(es_reexport_names_and_star_survive_compaction);
+    RUN_TEST(es_reexport_namespace_is_one_named_row);
 
     /* #1128 binding facts for the same-module bound-receiver guard */
     RUN_TEST(js_import_local_name_synthesized);
+    RUN_TEST(js_require_pattern_refused_shapes_bind_no_members);
     RUN_TEST(js_amd_dependency_receiver_flag);
 }

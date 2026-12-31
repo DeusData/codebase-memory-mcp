@@ -24,6 +24,7 @@
 #include "store/store.h"
 #include "ui/config.h"
 #include "watcher/watcher.h"
+#include "sqlite3.h"
 
 #include <stdint.h>
 #include <stdatomic.h>
@@ -1730,6 +1731,7 @@ static int app_fake_worker_start(void *opaque, const char *args_json, size_t mem
     atomic_init(&worker->cancelled, false);
     worker->result.exit_code = -1;
     if (worker->attempt < APP_FAKE_MAX_ATTEMPTS) {
+        worker->result.resource_violation = context->resource_violations[worker->attempt];
         (void)snprintf(context->args_json[worker->attempt], APP_FAKE_ARGS_CAP, "%s",
                        args_json ? args_json : "");
         atomic_store(&context->args_captured[worker->attempt], true);
@@ -1763,8 +1765,8 @@ static bool app_wait_for_atomic_bool(atomic_bool *value, bool expected);
 
 static bool app_fake_worker_policy_equals(app_fake_worker_context_t *context, int attempt,
                                           const char *max_files, const char *max_source_mb,
-                                          const char *max_rss_mb,
-                                          const char *max_duration_seconds) {
+                                          const char *max_rss_mb, const char *max_duration_seconds,
+                                          const char *cache_max_mb, const char *min_free_disk_mb) {
     if (!context || attempt < 0 || attempt >= APP_FAKE_MAX_ATTEMPTS) {
         return false;
     }
@@ -1787,12 +1789,21 @@ static bool app_fake_worker_policy_equals(app_fake_worker_context_t *context, in
     yyjson_val *duration = policy && yyjson_is_obj(policy)
                                ? yyjson_obj_get(policy, CBM_INDEX_CONFIG_MAX_DURATION_SECONDS)
                                : NULL;
-    bool equal = files && bytes && rss && duration && yyjson_is_str(files) &&
+    yyjson_val *cache = policy && yyjson_is_obj(policy)
+                            ? yyjson_obj_get(policy, CBM_INDEX_CONFIG_CACHE_MAX_MB)
+                            : NULL;
+    yyjson_val *free_disk = policy && yyjson_is_obj(policy)
+                                ? yyjson_obj_get(policy, CBM_INDEX_CONFIG_MIN_FREE_DISK_MB)
+                                : NULL;
+    bool equal = files && bytes && rss && duration && cache && free_disk && yyjson_is_str(files) &&
                  yyjson_is_str(bytes) && yyjson_is_str(rss) && yyjson_is_str(duration) &&
+                 yyjson_is_str(cache) && yyjson_is_str(free_disk) &&
                  strcmp(yyjson_get_str(files), max_files) == 0 &&
                  strcmp(yyjson_get_str(bytes), max_source_mb) == 0 &&
                  strcmp(yyjson_get_str(rss), max_rss_mb) == 0 &&
-                 strcmp(yyjson_get_str(duration), max_duration_seconds) == 0;
+                 strcmp(yyjson_get_str(duration), max_duration_seconds) == 0 &&
+                 strcmp(yyjson_get_str(cache), cache_max_mb) == 0 &&
+                 strcmp(yyjson_get_str(free_disk), min_free_disk_mb) == 0;
     yyjson_doc_free(document);
     return equal;
 }
@@ -2461,10 +2472,7 @@ TEST(daemon_application_initialize_coalesces_auto_index_for_full_sessions) {
     bool config_ready =
         stored_config && cbm_config_set(stored_config, CBM_CONFIG_AUTO_INDEX, "true") == 0 &&
         cbm_config_set(stored_config, CBM_CONFIG_AUTO_WATCH, "false") == 0 &&
-        cbm_config_set(stored_config, CBM_INDEX_CONFIG_MAX_FILES, "3") == 0 &&
-        cbm_config_set(stored_config, CBM_INDEX_CONFIG_MAX_SOURCE_MB, "4") == 0 &&
-        cbm_config_set(stored_config, CBM_INDEX_CONFIG_MAX_RSS_MB, "64") == 0 &&
-        cbm_config_set(stored_config, CBM_INDEX_CONFIG_MAX_DURATION_SECONDS, "7") == 0;
+        cbm_config_set(stored_config, CBM_INDEX_CONFIG_RESOURCE_PROFILE, "strict") == 0;
     char canonical_root[APP_TEST_PATH_CAP] = {0};
     bool canonical = dirs_ok && cbm_canonical_path(root, canonical_root, sizeof(canonical_root));
     char *project = canonical ? cbm_project_name_from_path(canonical_root) : NULL;
@@ -2483,6 +2491,7 @@ TEST(daemon_application_initialize_coalesces_auto_index_for_full_sessions) {
         .config = stored_config,
         .worker_ops = &worker_ops,
         .update_ops = &update_ops,
+        .aggregate_memory_budget_bytes = UINT64_C(64) * CBM_INDEX_MIB_BYTES,
     };
     cbm_daemon_application_t *application =
         config_ready ? cbm_daemon_application_new(&config) : NULL;
@@ -2510,7 +2519,41 @@ TEST(daemon_application_initialize_coalesces_auto_index_for_full_sessions) {
                        app_wait_for_subscribers(application, project, 1) &&
                        app_wait_for_atomic_int(&fake.starts, 1);
     bool auto_policy_propagated =
-        first_owned && app_fake_worker_policy_equals(&fake, 0, "3", "4", "64", "7");
+        first_owned &&
+        app_fake_worker_policy_equals(&fake, 0, "100000", "4096", "64", "3600", "32768", "4096");
+    char explicit_args[APP_TEST_PATH_CAP + 64];
+    (void)snprintf(explicit_args, sizeof(explicit_args), "{\"repo_path\":\"%s\"}", root);
+    uint8_t *explicit_tool = NULL;
+    uint32_t explicit_tool_length = 0;
+    bool explicit_encoded = app_test_tool_request("index_repository", explicit_args, &explicit_tool,
+                                                  &explicit_tool_length);
+    app_request_thread_t explicit_request = {
+        .callbacks = callbacks,
+        .session = sessions[3],
+        .request = explicit_tool,
+        .request_length = explicit_tool_length,
+    };
+    cbm_thread_t explicit_thread;
+    bool explicit_started =
+        explicit_encoded &&
+        cbm_thread_create(&explicit_thread, 0, app_request_thread, &explicit_request) == 0;
+    bool explicit_coalesced = explicit_started && project &&
+                              app_wait_for_subscribers(application, project, 2) &&
+                              atomic_load(&fake.starts) == 1;
+    if (sessions[3]) {
+        callbacks.session_cancel(callbacks.context, sessions[3]);
+    }
+    if (explicit_started) {
+        (void)cbm_thread_join(&explicit_thread);
+    }
+    free(explicit_request.response);
+    free(explicit_tool);
+    if (sessions[3]) {
+        callbacks.session_close(callbacks.context, sessions[3]);
+        sessions[3] = NULL;
+    }
+    bool explicit_detached =
+        explicit_coalesced && project && app_wait_for_subscribers(application, project, 1);
     bool second_initialized = app_test_initialize_profile(&callbacks, sessions[1], root,
                                                           CBM_MCP_TOOL_PROFILE_ALL, NULL, NULL);
     bool coalesced = first_owned && second_initialized && project &&
@@ -2574,6 +2617,8 @@ TEST(daemon_application_initialize_coalesces_auto_index_for_full_sessions) {
     ASSERT_TRUE(first_owned);
     ASSERT_TRUE(auto_policy_propagated);
     ASSERT_TRUE(fake.background_requests[0]);
+    ASSERT_TRUE(explicit_coalesced);
+    ASSERT_TRUE(explicit_detached);
     ASSERT_TRUE(second_initialized);
     ASSERT_TRUE(coalesced);
     ASSERT_TRUE(restricted_disconnect_kept_job);
@@ -2795,6 +2840,8 @@ TEST(daemon_application_sensitive_root_blocks_watch_but_preserves_controls) {
         application ? app_test_open(&callbacks, 4034) : NULL;
     cbm_daemon_runtime_application_session_t *approved_session =
         application ? app_test_open(&callbacks, 4035) : NULL;
+    cbm_daemon_runtime_application_session_t *repeat_session =
+        application ? app_test_open(&callbacks, 4036) : NULL;
 
     g_app_warn_capture[0] = '\0';
     CBMLogLevel saved_level = cbm_log_get_level();
@@ -2807,6 +2854,21 @@ TEST(daemon_application_sensitive_root_blocks_watch_but_preserves_controls) {
     bool sensitive_blocked = sensitive_initialized && cbm_watcher_watch_count(watcher) == 0;
     /* A session in a protected folder is an expected state, not a warning. */
     bool skip_not_warning = strstr(g_app_warn_capture, "daemon.workspace.skipped") == NULL;
+    /* #2534: a refused root is logged once per session, not on every refresh. */
+    g_app_warn_capture[0] = '\0';
+    cbm_log_set_level(CBM_LOG_INFO);
+    cbm_log_set_sink(app_warn_capture_sink);
+    bool repeat_initialized = app_test_initialize_profile(&callbacks, repeat_session, sensitive,
+                                                          CBM_MCP_TOOL_PROFILE_ALL, NULL, NULL);
+    for (int i = 0; i < 2; i++) {
+        repeat_initialized =
+            repeat_initialized && app_test_initialize_existing_context(&callbacks, repeat_session);
+    }
+    cbm_log_set_sink(NULL);
+    cbm_log_set_level(saved_level);
+    const char *first_skip = strstr(g_app_warn_capture, "daemon.workspace.skipped");
+    bool skip_logged_once = repeat_initialized && first_skip &&
+                            strstr(first_skip + 1, "daemon.workspace.skipped") == NULL;
     bool ordinary_initialized = app_test_initialize_profile(&callbacks, ordinary_session, ordinary,
                                                             CBM_MCP_TOOL_PROFILE_ALL, NULL, NULL);
     bool ordinary_watched = ordinary_initialized && cbm_watcher_watch_count(watcher) == 1;
@@ -2827,6 +2889,9 @@ TEST(daemon_application_sensitive_root_blocks_watch_but_preserves_controls) {
 
     if (sensitive_session) {
         callbacks.session_close(callbacks.context, sensitive_session);
+    }
+    if (repeat_session) {
+        callbacks.session_close(callbacks.context, repeat_session);
     }
     if (approved_session) {
         callbacks.session_close(callbacks.context, approved_session);
@@ -2859,6 +2924,7 @@ TEST(daemon_application_sensitive_root_blocks_watch_but_preserves_controls) {
     ASSERT_TRUE(db_ready);
     ASSERT_TRUE(sensitive_blocked);
     ASSERT_TRUE(skip_not_warning);
+    ASSERT_TRUE(skip_logged_once);
     ASSERT_TRUE(ordinary_watched);
     ASSERT_TRUE(ordinary_released);
     ASSERT_TRUE(approved);
@@ -2996,7 +3062,9 @@ TEST(daemon_application_programmatic_index_injects_resource_policy) {
         stored_config && cbm_config_set(stored_config, CBM_INDEX_CONFIG_MAX_FILES, "5") == 0 &&
         cbm_config_set(stored_config, CBM_INDEX_CONFIG_MAX_SOURCE_MB, "6") == 0 &&
         cbm_config_set(stored_config, CBM_INDEX_CONFIG_MAX_RSS_MB, "64") == 0 &&
-        cbm_config_set(stored_config, CBM_INDEX_CONFIG_MAX_DURATION_SECONDS, "7") == 0;
+        cbm_config_set(stored_config, CBM_INDEX_CONFIG_MAX_DURATION_SECONDS, "7") == 0 &&
+        cbm_config_set(stored_config, CBM_INDEX_CONFIG_CACHE_MAX_MB, "8") == 0 &&
+        cbm_config_set(stored_config, CBM_INDEX_CONFIG_MIN_FREE_DISK_MB, "9") == 0;
 
     app_fake_worker_context_t fake;
     app_fake_worker_context_init(&fake);
@@ -3017,7 +3085,7 @@ TEST(daemon_application_programmatic_index_injects_resource_policy) {
     int index_rc =
         application ? cbm_daemon_application_index(application, "policy-programmatic", root) : -1;
     bool policy_propagated =
-        index_rc == 0 && app_fake_worker_policy_equals(&fake, 0, "5", "6", "64", "7");
+        index_rc == 0 && app_fake_worker_policy_equals(&fake, 0, "5", "6", "64", "7", "8", "9");
     bool stopped = application && cbm_daemon_application_shutdown(application, APP_TEST_TIMEOUT_MS);
 
     cbm_daemon_application_free(application);
@@ -3103,8 +3171,323 @@ TEST(daemon_application_programmatic_index_forwards_set_doc_candidates) {
     PASS();
 }
 
+TEST(daemon_application_controlled_tool_error_completes_background_observation) {
+    char *root_created = th_mktempdir("cbm_app_controlled_error_root");
+    char *root = root_created ? strdup(root_created) : NULL;
+    char *cache_created = th_mktempdir("cbm_app_controlled_error_cache");
+    char *cache = cache_created ? strdup(cache_created) : NULL;
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    bool cache_env = cache && cbm_setenv("CBM_CACHE_DIR", cache, 1) == 0;
+    cbm_config_t *stored_config = cache ? cbm_config_open(cache) : NULL;
+    app_fake_worker_context_t fake;
+    app_fake_worker_context_init(&fake);
+    atomic_store(&fake.scripted, true);
+    fake.outcomes[0] = CBM_PROC_CLEAN;
+    fake.responses[0] = "{\"content\":[{\"type\":\"text\",\"text\":\"{"
+                        "\\\"status\\\":\\\"error\\\","
+                        "\\\"code\\\":\\\"resource_limit_exceeded\\\","
+                        "\\\"stage\\\":\\\"discovery\\\","
+                        "\\\"resource\\\":\\\"entries\\\","
+                        "\\\"observed\\\":11,"
+                        "\\\"limit\\\":10,"
+                        "\\\"unit\\\":\\\"entries\\\"}\"}],\"isError\":true}";
+    cbm_daemon_application_worker_ops_t worker_ops = {
+        .context = &fake,
+        .start = app_fake_worker_start,
+        .poll = app_fake_worker_poll,
+        .cancel = app_fake_worker_cancel,
+        .log_path = app_fake_worker_log_path,
+        .destroy = app_fake_worker_destroy,
+    };
+    cbm_daemon_application_config_t config = {
+        .config = stored_config,
+        .worker_ops = &worker_ops,
+    };
+    cbm_daemon_application_t *application =
+        cache_env && stored_config ? cbm_daemon_application_new(&config) : NULL;
+    int index_rc = application && root
+                       ? cbm_daemon_application_index(application, "ControlledFailureFixture", root)
+                       : -1;
+    char attempt_path[APP_TEST_PATH_CAP];
+    char attempt_record[APP_TEST_PATH_CAP] = {0};
+    (void)snprintf(attempt_path, sizeof(attempt_path), "%s/status/ControlledFailureFixture.json",
+                   cache ? cache : "");
+    app_fake_worker_read_file(attempt_path, attempt_record, sizeof(attempt_record));
+    bool attempt_failed = strstr(attempt_record, "\"state\":\"failed\"") &&
+                          strstr(attempt_record, "\"failure_code\":\"resource_limit_exceeded\"") &&
+                          strstr(attempt_record, "\"resource\":\"entries\"");
+    bool stopped = application && cbm_daemon_application_shutdown(application, APP_TEST_TIMEOUT_MS);
+    int starts = atomic_load(&fake.starts);
+
+    cbm_daemon_application_free(application);
+    cbm_config_close(stored_config);
+    if (saved_cache_copy) {
+        (void)cbm_setenv("CBM_CACHE_DIR", saved_cache_copy, 1);
+    } else {
+        (void)cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    free(saved_cache_copy);
+    th_cleanup(root);
+    th_cleanup(cache);
+    free(root);
+    free(cache);
+
+    ASSERT_EQ(index_rc, -1);
+    ASSERT_TRUE(attempt_failed);
+    ASSERT_EQ(starts, 1);
+    ASSERT_TRUE(stopped);
+    PASS();
+}
+
+typedef struct {
+    const char *project;
+    atomic_int waits;
+} app_attempt_lock_waits_t;
+
+static void app_attempt_lock_wait_seen(const char *project, void *context) {
+    app_attempt_lock_waits_t *waits = context;
+    if (project && strcmp(project, waits->project) == 0) {
+        atomic_fetch_add(&waits->waits, 1);
+    }
+}
+
+/* One project's attempt record lock must never hold up the daemon. Record
+ * I/O waits for a per-project file lock, so it runs on the job thread and
+ * never under application->mutex. The test holds the record lock of one
+ * project itself, so nothing here depends on timing: that project's job
+ * thread waits for the lock, a second request for the same project joins the
+ * job, a watcher change is noted on it, and another project indexes to
+ * completion while the lock is still held. With record I/O under the mutex,
+ * admitting the first request would wait for the lock inside the mutex, and
+ * every later request -- the other project's included -- would wait with it.
+ * Once the lock is released the held project's attempt runs, and its failed
+ * record keeps the watcher mark that arrived while it waited. */
+TEST(daemon_application_held_attempt_record_lock_never_blocks_other_projects) {
+    char *cache_created = th_mktempdir("cbm_app_attempt_lock_cache");
+    char *cache = cache_created ? strdup(cache_created) : NULL;
+    char *held_root_created = th_mktempdir("cbm_app_attempt_lock_held");
+    char *held_root = held_root_created ? strdup(held_root_created) : NULL;
+    char *other_root_created = th_mktempdir("cbm_app_attempt_lock_other");
+    char *other_root = other_root_created ? strdup(other_root_created) : NULL;
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    bool cache_env = cache && cbm_setenv("CBM_CACHE_DIR", cache, 1) == 0;
+    cbm_config_t *stored_config = cache_env ? cbm_config_open(cache) : NULL;
+    app_fake_worker_context_t fake;
+    app_fake_worker_context_init(&fake);
+    /* Attempt 0 is the other project's worker, which runs while the held
+     * project still waits for its record lock. Attempt 1 is the held
+     * project's, after the release; it ends in a controlled failure, so its
+     * record keeps the watcher mark (a completion would clear it). */
+    atomic_store(&fake.scripted, true);
+    fake.outcomes[0] = CBM_PROC_CLEAN;
+    fake.outcomes[1] = CBM_PROC_CLEAN;
+    fake.responses[1] = "{\"content\":[{\"type\":\"text\",\"text\":\"{"
+                        "\\\"status\\\":\\\"error\\\","
+                        "\\\"code\\\":\\\"resource_limit_exceeded\\\","
+                        "\\\"stage\\\":\\\"discovery\\\","
+                        "\\\"resource\\\":\\\"entries\\\","
+                        "\\\"observed\\\":11,"
+                        "\\\"limit\\\":10,"
+                        "\\\"unit\\\":\\\"entries\\\"}\"}],\"isError\":true}";
+    cbm_daemon_application_worker_ops_t worker_ops = {
+        .context = &fake,
+        .start = app_fake_worker_start,
+        .poll = app_fake_worker_poll,
+        .cancel = app_fake_worker_cancel,
+        .log_path = app_fake_worker_log_path,
+        .destroy = app_fake_worker_destroy,
+    };
+    cbm_daemon_application_config_t config = {
+        .config = stored_config,
+        .worker_ops = &worker_ops,
+    };
+    cbm_daemon_application_t *application =
+        stored_config ? cbm_daemon_application_new(&config) : NULL;
+    bool application_ready = application != NULL;
+
+    app_attempt_lock_waits_t waits = {.project = "AttemptLockHeld"};
+    atomic_init(&waits.waits, 0);
+    cbm_mcp_index_attempt_set_lock_wait_hook_for_testing(app_attempt_lock_wait_seen, &waits);
+    void *held =
+        application_ready ? cbm_mcp_index_attempt_lock_hold_for_testing("AttemptLockHeld") : NULL;
+    app_index_thread_t first = {
+        .application = application,
+        .project = "AttemptLockHeld",
+        .root = held_root,
+        .result = 1,
+    };
+    app_index_thread_t second = first;
+    cbm_thread_t first_thread;
+    cbm_thread_t second_thread;
+    bool first_started = held && held_root && other_root &&
+                         cbm_thread_create(&first_thread, 0, app_index_thread, &first) == 0;
+    /* The held project's job thread is waiting for its record lock now. */
+    bool first_waiting = first_started && app_wait_for_atomic_int_at_least(&waits.waits, 1);
+    bool second_started =
+        first_waiting && cbm_thread_create(&second_thread, 0, app_index_thread, &second) == 0;
+    bool second_joined =
+        second_started && app_wait_for_subscribers(application, "AttemptLockHeld", 2);
+    bool watcher_noted = second_joined && cbm_daemon_application_note_watcher_change_for_test(
+                                              application, "AttemptLockHeld");
+    int other_rc = watcher_noted
+                       ? cbm_daemon_application_index(application, "AttemptLockOther", other_root)
+                       : -2;
+    char held_path[APP_TEST_PATH_CAP];
+    char other_path[APP_TEST_PATH_CAP];
+    (void)snprintf(held_path, sizeof(held_path), "%s/status/AttemptLockHeld.json",
+                   cache ? cache : "");
+    (void)snprintf(other_path, sizeof(other_path), "%s/status/AttemptLockOther.json",
+                   cache ? cache : "");
+    char held_while_locked[APP_TEST_PATH_CAP] = {0};
+    char other_record[APP_TEST_PATH_CAP] = {0};
+    app_fake_worker_read_file(held_path, held_while_locked, sizeof(held_while_locked));
+    app_fake_worker_read_file(other_path, other_record, sizeof(other_record));
+    int starts_while_locked = atomic_load(&fake.starts);
+
+    cbm_mcp_index_attempt_lock_release_for_testing(held);
+    if (first_started) {
+        (void)cbm_thread_join(&first_thread);
+    }
+    if (second_started) {
+        (void)cbm_thread_join(&second_thread);
+    }
+    cbm_mcp_index_attempt_set_lock_wait_hook_for_testing(NULL, NULL);
+    char held_record[APP_TEST_PATH_CAP] = {0};
+    app_fake_worker_read_file(held_path, held_record, sizeof(held_record));
+    bool held_failed_with_mark =
+        strstr(held_record, "\"state\":\"failed\"") &&
+        strstr(held_record, "\"failure_code\":\"resource_limit_exceeded\"") &&
+        strstr(held_record, "\"watcher_observed_change\":true");
+    bool stopped = application && cbm_daemon_application_shutdown(application, APP_TEST_TIMEOUT_MS);
+    int starts = atomic_load(&fake.starts);
+    cbm_daemon_application_free(application);
+    cbm_config_close(stored_config);
+    if (saved_cache_copy) {
+        (void)cbm_setenv("CBM_CACHE_DIR", saved_cache_copy, 1);
+    } else {
+        (void)cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    free(saved_cache_copy);
+    th_cleanup(held_root);
+    th_cleanup(other_root);
+    th_cleanup(cache);
+    free(held_root);
+    free(other_root);
+    free(cache);
+
+    ASSERT_TRUE(cache_env);
+    ASSERT_TRUE(application_ready);
+    ASSERT_NOT_NULL(held);
+    ASSERT_TRUE(first_waiting);
+    ASSERT_TRUE(second_joined);
+    ASSERT_TRUE(watcher_noted);
+    ASSERT_EQ(other_rc, 0);
+    ASSERT_NOT_NULL(strstr(other_record, "\"state\":\"completed\""));
+    ASSERT_EQ(held_while_locked[0], '\0'); /* nothing written while the lock was held */
+    ASSERT_EQ(starts_while_locked, 1);
+    ASSERT_EQ(first.result, -1);
+    ASSERT_EQ(second.result, -1);
+    ASSERT_TRUE(held_failed_with_mark);
+    ASSERT_EQ(starts, 2);
+    ASSERT_TRUE(stopped);
+    PASS();
+}
+
+typedef struct {
+    const char *project;
+    atomic_int marks;
+} app_late_watcher_mark_t;
+
+static void app_note_late_watcher_mark(cbm_daemon_application_t *application,
+                                       const char *project_key, void *context) {
+    app_late_watcher_mark_t *late = context;
+    if (project_key && strcmp(project_key, late->project) == 0 &&
+        cbm_daemon_application_note_watcher_change_for_test(application, project_key)) {
+        atomic_fetch_add(&late->marks, 1);
+    }
+}
+
+/* A watcher request can still join a job between its terminal record write
+ * and the moment the job turns terminal under application->mutex. That is the
+ * last request that can join it, and its mark is not lost: it is written onto
+ * the finished record as the flag alone. The record is not reopened -- it
+ * stays completed with its finish time -- and the next attempt's begin
+ * carries the flag forward. */
+TEST(daemon_application_watcher_mark_after_terminal_record_keeps_record_finished) {
+    char *cache_created = th_mktempdir("cbm_app_late_mark_cache");
+    char *cache = cache_created ? strdup(cache_created) : NULL;
+    char *root_created = th_mktempdir("cbm_app_late_mark_root");
+    char *root = root_created ? strdup(root_created) : NULL;
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    bool cache_env = cache && cbm_setenv("CBM_CACHE_DIR", cache, 1) == 0;
+    cbm_config_t *stored_config = cache_env ? cbm_config_open(cache) : NULL;
+    app_fake_worker_context_t fake;
+    app_fake_worker_context_init(&fake);
+    atomic_store(&fake.allow_completion, true);
+    cbm_daemon_application_worker_ops_t worker_ops = {
+        .context = &fake,
+        .start = app_fake_worker_start,
+        .poll = app_fake_worker_poll,
+        .cancel = app_fake_worker_cancel,
+        .log_path = app_fake_worker_log_path,
+        .destroy = app_fake_worker_destroy,
+    };
+    cbm_daemon_application_config_t config = {
+        .config = stored_config,
+        .worker_ops = &worker_ops,
+    };
+    cbm_daemon_application_t *application =
+        stored_config ? cbm_daemon_application_new(&config) : NULL;
+    bool application_ready = application != NULL;
+    app_late_watcher_mark_t late = {.project = "LateMarkFixture"};
+    atomic_init(&late.marks, 0);
+    cbm_daemon_application_after_attempt_terminal_for_test(app_note_late_watcher_mark, &late);
+    int index_rc = application && root
+                       ? cbm_daemon_application_index(application, "LateMarkFixture", root)
+                       : -2;
+    bool stopped = application && cbm_daemon_application_shutdown(application, APP_TEST_TIMEOUT_MS);
+    /* Freeing joins the job thread, which writes the late mark after the
+     * job turned terminal; the record is final from here on. */
+    cbm_daemon_application_free(application);
+    cbm_daemon_application_after_attempt_terminal_for_test(NULL, NULL);
+    char record_path[APP_TEST_PATH_CAP];
+    char record[APP_TEST_PATH_CAP] = {0};
+    (void)snprintf(record_path, sizeof(record_path), "%s/status/LateMarkFixture.json",
+                   cache ? cache : "");
+    app_fake_worker_read_file(record_path, record, sizeof(record));
+    cbm_config_close(stored_config);
+    if (saved_cache_copy) {
+        (void)cbm_setenv("CBM_CACHE_DIR", saved_cache_copy, 1);
+    } else {
+        (void)cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    free(saved_cache_copy);
+    th_cleanup(root);
+    th_cleanup(cache);
+    free(root);
+    free(cache);
+
+    ASSERT_TRUE(cache_env);
+    ASSERT_TRUE(application_ready);
+    ASSERT_EQ(index_rc, 0);
+    ASSERT_EQ(atomic_load(&late.marks), 1);
+    ASSERT_NOT_NULL(strstr(record, "\"state\":\"completed\""));
+    ASSERT_NOT_NULL(strstr(record, "\"finished_at\":"));
+    ASSERT_NOT_NULL(strstr(record, "\"watcher_observed_change\":true"));
+    ASSERT_NULL(strstr(record, "\"failure_code\""));
+    ASSERT_TRUE(stopped);
+    PASS();
+}
+
 TEST(daemon_application_worker_resource_failure_is_structured_and_not_retried) {
-    char *cache = th_mktempdir("cbm_app_worker_resource_cache");
+    char *cache_created = th_mktempdir("cbm_app_worker_resource_cache");
+    char *cache = cache_created ? strdup(cache_created) : NULL;
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    bool cache_env = cache && cbm_setenv("CBM_CACHE_DIR", cache, 1) == 0;
     cbm_config_t *stored_config = cache ? cbm_config_open(cache) : NULL;
     app_fake_worker_context_t fake;
     app_fake_worker_context_init(&fake);
@@ -3138,7 +3521,7 @@ TEST(daemon_application_worker_resource_failure_is_structured_and_not_retried) {
     (void)snprintf(args, sizeof(args),
                    "{\"repo_path\":\"%s\",\"name\":\"DaemonWorkerResourceFixture\"}",
                    root ? root : "");
-    bool setup = cache && stored_config && application && session && root &&
+    bool setup = cache_env && stored_config && application && session && root &&
                  app_test_context_request(root, root, &context, &context_length) &&
                  app_test_tool_request("index_repository", args, &tool, &tool_length);
     uint8_t *response = NULL;
@@ -3160,6 +3543,17 @@ TEST(daemon_application_worker_resource_failure_is_structured_and_not_retried) {
                       strstr((char *)response, "\\\"observed\\\":7001") &&
                       strstr((char *)response, "\\\"limit\\\":7000") &&
                       strstr((char *)response, "\\\"unit\\\":\\\"milliseconds\\\"");
+    char attempt_path[APP_TEST_PATH_CAP];
+    char attempt_record[APP_TEST_PATH_CAP] = {0};
+    (void)snprintf(attempt_path, sizeof(attempt_path), "%s/status/DaemonWorkerResourceFixture.json",
+                   cache ? cache : "");
+    app_fake_worker_read_file(attempt_path, attempt_record, sizeof(attempt_record));
+    bool attempt_visible = strstr(attempt_record, "\"origin\":\"explicit\"") &&
+                           strstr(attempt_record, "\"state\":\"failed\"") &&
+                           strstr(attempt_record, "\"failure_code\":\"resource_limit_exceeded\"") &&
+                           strstr(attempt_record, "\"resource\":\"duration_ms\"") &&
+                           strstr(attempt_record, "\"observed\":7001") &&
+                           strstr(attempt_record, "\"limit\":7000");
     if (session) {
         callbacks.session_close(callbacks.context, session);
     }
@@ -3171,18 +3565,60 @@ TEST(daemon_application_worker_resource_failure_is_structured_and_not_retried) {
     free(response);
     free(context);
     free(tool);
+    if (saved_cache_copy) {
+        (void)cbm_setenv("CBM_CACHE_DIR", saved_cache_copy, 1);
+    } else {
+        (void)cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    free(saved_cache_copy);
     th_cleanup(root);
     th_cleanup(cache);
+    free(cache);
 
     ASSERT_TRUE(setup);
     ASSERT_EQ(status, CBM_DAEMON_RUNTIME_APPLICATION_OK);
     ASSERT_TRUE(structured);
+    ASSERT_TRUE(attempt_visible);
     ASSERT_EQ(starts, 1);
     ASSERT_EQ(destroys, 1);
     ASSERT_TRUE(stopped);
     PASS();
 }
 
+TEST(daemon_application_worker_storage_resource_failure_is_structured_and_not_retried) {
+    app_watch_race_fixture_t fixture;
+    bool ready = app_watch_race_fixture_init(&fixture, 77);
+    atomic_store(&fixture.fake.scripted, true);
+    fixture.fake.outcomes[0] = CBM_PROC_KILLED;
+    fixture.fake.resource_violations[0] = (cbm_index_resource_violation_t){
+        .resource = CBM_INDEX_RESOURCE_TASK_TEMP_BYTES, .observed = 2048, .limit = 1024};
+
+    char args[APP_TEST_PATH_CAP + 32];
+    (void)snprintf(args, sizeof(args), "{\"repo_path\":\"%s\"}", fixture.root);
+    uint8_t *request = NULL;
+    uint32_t request_length = 0;
+    uint8_t *response = NULL;
+    uint32_t response_length = 0;
+    bool encoded =
+        ready && app_test_tool_request("index_repository", args, &request, &request_length);
+    bool completed = encoded && app_test_request(&fixture.callbacks, fixture.session, request,
+                                                 request_length, &response, &response_length) ==
+                                    CBM_DAEMON_RUNTIME_APPLICATION_OK;
+    bool structured =
+        completed && response && strstr((char *)response, "resource_limit_exceeded") &&
+        strstr((char *)response, "task_temp_bytes") && strstr((char *)response, "storage");
+    int starts = atomic_load(&fixture.fake.starts);
+    free(request);
+    free(response);
+    bool cleaned = app_watch_race_fixture_finish(&fixture);
+
+    ASSERT_TRUE(ready);
+    ASSERT_TRUE(completed);
+    ASSERT_TRUE(structured);
+    ASSERT_EQ(starts, 1);
+    ASSERT_TRUE(cleaned);
+    PASS();
+}
 
 /* #1818: the daemon.autoindex.skipped warning must name the effective limit,
  * like the MCP autoindex.skip event does (#1466). The warning is emitted on the
@@ -4838,6 +5274,198 @@ TEST(daemon_application_watcher_job_follows_exact_live_watch_owners) {
     PASS();
 }
 
+typedef struct {
+    const char *db_path;
+    int attempts;
+    bool busy;
+} app_reconnect_index_t;
+
+static int app_reconnect_index(const char *project, const char *root, void *opaque) {
+    app_reconnect_index_t *index = opaque;
+    index->attempts++;
+    if (index->busy) {
+        index->busy = false;
+        return 1;
+    }
+    cbm_pipeline_t *pipeline = cbm_pipeline_new(root, index->db_path, CBM_MODE_FAST);
+    int result = pipeline && cbm_pipeline_set_project_name(pipeline, project)
+                     ? cbm_pipeline_run(pipeline)
+                     : -1;
+    cbm_pipeline_free(pipeline);
+    return result;
+}
+
+static bool app_reconnect_has_symbol(const cbm_daemon_runtime_application_callbacks_t *callbacks,
+                                     cbm_daemon_runtime_application_session_t *session,
+                                     const char *expected, const char *absent) {
+    uint8_t *request = NULL;
+    uint32_t request_length = 0;
+    uint8_t *response = NULL;
+    uint32_t response_length = 0;
+    bool found = app_test_tool_request(
+                     "search_graph",
+                     "{\"name_pattern\":\"^(before_edit|after_edit|local_edit|recovered_edit)$\","
+                     "\"format\":\"json\"}",
+                     &request, &request_length) &&
+                 app_test_request(callbacks, session, request, request_length, &response,
+                                  &response_length) == CBM_DAEMON_RUNTIME_APPLICATION_OK &&
+                 response && strstr((char *)response, expected) &&
+                 !strstr((char *)response, absent);
+    free(request);
+    free(response);
+    return found;
+}
+
+TEST(daemon_application_reconnect_catches_missed_git_commit) {
+    char *cache = cbm_strdup(th_mktempdir("cbm_reconnect_cache"));
+    char *root = cbm_strdup(th_mktempdir("cbm_reconnect_root"));
+    char *other = cbm_strdup(th_mktempdir("cbm_reconnect_other"));
+    ASSERT_NOT_NULL(cache);
+    ASSERT_NOT_NULL(root);
+    ASSERT_NOT_NULL(other);
+    const char *old_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache = old_cache ? cbm_strdup(old_cache) : NULL;
+    ASSERT_EQ(cbm_setenv("CBM_CACHE_DIR", cache, 1), 0);
+
+    char file[APP_TEST_PATH_CAP];
+    snprintf(file, sizeof(file), "%s/example.py", root);
+    ASSERT_EQ(app_test_git(root, "init", "-q", NULL), 0);
+    ASSERT_EQ(app_test_git(root, "config", "user.name", "Test"), 0);
+    ASSERT_EQ(app_test_git(root, "config", "user.email", "test@example.com"), 0);
+    ASSERT_EQ(app_test_git(root, "config", "commit.gpgsign", "false"), 0);
+    ASSERT_EQ(th_write_file(file, "def before_edit(): return 1\n"), 0);
+    ASSERT_EQ(app_test_git(root, "add", "--", "example.py"), 0);
+    ASSERT_EQ(app_test_git(root, "commit", "-qm", "initial"), 0);
+
+    char canonical_root[CBM_SZ_4K];
+    ASSERT_TRUE(cbm_canonical_path(root, canonical_root, sizeof(canonical_root)));
+    char *project = cbm_project_name_from_path(canonical_root);
+    ASSERT_NOT_NULL(project);
+    char db_path[APP_TEST_PATH_CAP];
+    snprintf(db_path, sizeof(db_path), "%s/%s.db", cache, project);
+    app_reconnect_index_t index = {.db_path = db_path};
+    cbm_store_t *store = cbm_store_open_memory();
+    cbm_watcher_t *watcher = cbm_watcher_new(store, app_reconnect_index, &index);
+    cbm_daemon_application_config_t config = {.watcher = watcher};
+    cbm_daemon_application_t *application = cbm_daemon_application_new(&config);
+    cbm_daemon_runtime_application_callbacks_t callbacks =
+        cbm_daemon_application_runtime_callbacks(application);
+    const int64_t poll_ns = INT64_C(5000000000);
+    cbm_watcher_test_set_clock_ns(poll_ns);
+
+    cbm_daemon_runtime_application_session_t *keeper = app_test_open(&callbacks, 1);
+    ASSERT_TRUE(app_test_initialize_profile(&callbacks, keeper, other, CBM_MCP_TOOL_PROFILE_ALL,
+                                            NULL, NULL));
+    cbm_daemon_runtime_application_session_t *session = app_test_open(&callbacks, 2);
+    ASSERT_EQ(app_reconnect_index(project, canonical_root, &index), 0);
+    index.attempts = 0;
+    ASSERT_TRUE(app_test_initialize_profile(&callbacks, session, root, CBM_MCP_TOOL_PROFILE_ALL,
+                                            NULL, NULL));
+    int matching_baseline = cbm_watcher_poll_once(watcher);
+    cbm_watcher_test_set_clock_ns(2 * poll_ns);
+    int matching_poll = cbm_watcher_poll_once(watcher);
+    int matching_attempts = index.attempts;
+
+    callbacks.session_cancel(callbacks.context, session);
+    callbacks.session_close(callbacks.context, session);
+    char *status = app_test_index_status(&callbacks, keeper, project);
+    bool unwatched =
+        app_test_response_has(status, "watched", "false") && cbm_watcher_watch_count(watcher) == 0;
+    free(status);
+    ASSERT_EQ(th_write_file(file, "def after_edit(): return 1\n"), 0);
+    ASSERT_EQ(app_test_git(root, "commit", "-qam", "rename"), 0);
+
+    session = app_test_open(&callbacks, 3);
+    ASSERT_TRUE(app_test_initialize_profile(&callbacks, session, root, CBM_MCP_TOOL_PROFILE_ALL,
+                                            NULL, NULL));
+    index.busy = true;
+    int catchup[3];
+    bool symbols[3];
+    for (int i = 0; i < 3; i++) {
+        cbm_watcher_test_set_clock_ns((3 + i) * poll_ns);
+        catchup[i] = cbm_watcher_poll_once(watcher);
+        symbols[i] =
+            app_reconnect_has_symbol(&callbacks, session, i == 0 ? "before_edit" : "after_edit",
+                                     i == 0 ? "after_edit" : "before_edit");
+    }
+    int catchup_attempts = index.attempts;
+
+    /* Re-register with a matching commit and an already-dirty worktree. */
+    callbacks.session_cancel(callbacks.context, session);
+    callbacks.session_close(callbacks.context, session);
+    ASSERT_EQ(th_write_file(file, "def local_edit(): return 1\n"), 0);
+    session = app_test_open(&callbacks, 4);
+    ASSERT_TRUE(app_test_initialize_profile(&callbacks, session, root, CBM_MCP_TOOL_PROFILE_ALL,
+                                            NULL, NULL));
+    cbm_watcher_test_set_clock_ns(6 * poll_ns);
+    int dirty_baseline = cbm_watcher_poll_once(watcher);
+    cbm_watcher_test_set_clock_ns(7 * poll_ns);
+    int dirty_poll = cbm_watcher_poll_once(watcher);
+    bool dirty_visible = app_reconnect_has_symbol(&callbacks, session, "local_edit", "after_edit");
+
+    callbacks.session_cancel(callbacks.context, session);
+    callbacks.session_close(callbacks.context, session);
+    ASSERT_EQ(th_write_file(file, "def recovered_edit(): return 1\n"), 0);
+    ASSERT_EQ(app_test_git(root, "commit", "-qam", "rename again"), 0);
+    session = app_test_open(&callbacks, 5);
+    ASSERT_TRUE(app_test_initialize_profile(&callbacks, session, root, CBM_MCP_TOOL_PROFILE_ALL,
+                                            NULL, NULL));
+
+    /* A failed initial metadata read must not adopt HEAD permanently. */
+    sqlite3 *writer = NULL;
+    ASSERT_EQ(sqlite3_open(db_path, &writer), SQLITE_OK);
+    ASSERT_EQ(
+        sqlite3_exec(writer, "PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE;", NULL, NULL, NULL),
+        SQLITE_OK);
+    cbm_watcher_test_set_clock_ns(8 * poll_ns);
+    int locked_poll = cbm_watcher_poll_once(watcher);
+    ASSERT_EQ(sqlite3_exec(writer, "COMMIT;", NULL, NULL, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_close(writer), SQLITE_OK);
+    cbm_watcher_test_set_clock_ns(9 * poll_ns);
+    int recovered_poll = cbm_watcher_poll_once(watcher);
+    bool recovered_visible =
+        app_reconnect_has_symbol(&callbacks, session, "recovered_edit", "local_edit");
+
+    callbacks.session_cancel(callbacks.context, session);
+    callbacks.session_close(callbacks.context, session);
+    callbacks.session_cancel(callbacks.context, keeper);
+    callbacks.session_close(callbacks.context, keeper);
+    cbm_watcher_test_set_clock_ns(0);
+    cbm_daemon_application_free(application);
+    cbm_watcher_stop(watcher);
+    cbm_watcher_free(watcher);
+    cbm_store_close(store);
+    if (saved_cache) {
+        (void)cbm_setenv("CBM_CACHE_DIR", saved_cache, 1);
+    } else {
+        (void)cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    free(saved_cache);
+    free(project);
+    th_cleanup(cache);
+    th_cleanup(root);
+    th_cleanup(other);
+    free(cache);
+    free(root);
+    free(other);
+
+    ASSERT_EQ(matching_baseline, 0);
+    ASSERT_EQ(matching_poll, 0);
+    ASSERT_EQ(matching_attempts, 0);
+    ASSERT_TRUE(unwatched);
+    ASSERT_EQ(catchup[0], 0);
+    ASSERT_EQ(catchup[1], 1);
+    ASSERT_EQ(catchup[2], 0);
+    ASSERT_EQ(catchup_attempts, 2);
+    ASSERT_TRUE(symbols[0] && symbols[1] && symbols[2]);
+    ASSERT_EQ(dirty_baseline, 0);
+    ASSERT_EQ(dirty_poll, 1);
+    ASSERT_TRUE(dirty_visible);
+    ASSERT_EQ(locked_poll, 0);
+    ASSERT_EQ(recovered_poll, 1);
+    ASSERT_TRUE(recovered_visible);
+    PASS();
+}
 
 TEST(daemon_application_permanent_watch_survives_disconnect_and_indexes_without_session) {
     app_watch_race_fixture_t fixture;
@@ -6774,6 +7402,11 @@ TEST(daemon_application_cancellation_between_recovery_attempts_stops_retry) {
 }
 
 TEST(daemon_application_thread_start_failure_rolls_back_job_reservation) {
+    char *cache_created = th_mktempdir("cbm_app_thread_start_cache");
+    char *cache = cache_created ? strdup(cache_created) : NULL;
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    bool cache_ready = cache && cbm_setenv("CBM_CACHE_DIR", cache, 1) == 0;
     app_fake_worker_context_t fake;
     app_fake_worker_context_init(&fake);
     atomic_store(&fake.allow_completion, true);
@@ -6786,7 +7419,8 @@ TEST(daemon_application_thread_start_failure_rolls_back_job_reservation) {
         .destroy = app_fake_worker_destroy,
     };
     cbm_daemon_application_config_t config = {.worker_ops = &worker_ops};
-    cbm_daemon_application_t *application = cbm_daemon_application_new(&config);
+    cbm_daemon_application_t *application =
+        cache_ready ? cbm_daemon_application_new(&config) : NULL;
     char root[APP_TEST_PATH_CAP];
     (void)snprintf(root, sizeof(root), "%s/cbm-app-thread-start-XXXXXX", cbm_tmpdir());
     bool root_ok = cbm_mkdtemp(root) != NULL;
@@ -6799,18 +7433,42 @@ TEST(daemon_application_thread_start_failure_rolls_back_job_reservation) {
     size_t active_after_failure = application ? cbm_daemon_application_active_jobs(application) : 1;
     size_t subscribers_after_failure =
         application ? cbm_daemon_application_job_subscribers(application, "thread-start") : 1;
+    char attempt_path[APP_TEST_PATH_CAP];
+    char attempt_record[APP_TEST_PATH_CAP] = {0};
+    (void)snprintf(attempt_path, sizeof(attempt_path), "%s/status/thread-start.json",
+                   cache ? cache : "");
+    /* The attempt record is begun by the job thread, never under the
+     * application mutex; a job whose thread never started recorded nothing,
+     * and its caller was told to retry. */
+    app_fake_worker_read_file(attempt_path, attempt_record, sizeof(attempt_record));
+    bool nothing_recorded = attempt_record[0] == '\0';
     int retried = application && root_ok
                       ? cbm_daemon_application_index(application, "thread-start", root)
                       : -1;
+    char retried_record[APP_TEST_PATH_CAP] = {0};
+    app_fake_worker_read_file(attempt_path, retried_record, sizeof(retried_record));
+    bool retry_recorded = strstr(retried_record, "\"state\":\"completed\"") &&
+                          strstr(retried_record, "\"origin\":\"explicit\"");
     bool stopped = application && cbm_daemon_application_shutdown(application, APP_TEST_TIMEOUT_MS);
     cbm_daemon_application_free(application);
+    if (saved_cache_copy) {
+        (void)cbm_setenv("CBM_CACHE_DIR", saved_cache_copy, 1);
+    } else {
+        (void)cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    free(saved_cache_copy);
     (void)cbm_rmdir(root);
+    th_cleanup(cache);
+    free(cache);
 
+    ASSERT_TRUE(cache_ready);
     ASSERT_TRUE(root_ok);
     ASSERT_LT(failed, 0);
     ASSERT_EQ(active_after_failure, 0);
     ASSERT_EQ(subscribers_after_failure, 0);
+    ASSERT_TRUE(nothing_recorded);
     ASSERT_EQ(retried, 0);
+    ASSERT_TRUE(retry_recorded);
     ASSERT_EQ(atomic_load(&fake.starts), 1);
     ASSERT_EQ(atomic_load(&fake.destroys), 1);
     ASSERT_TRUE(stopped);
@@ -8251,7 +8909,11 @@ SUITE(daemon_application) {
     RUN_TEST(daemon_application_unnamed_async_and_status_refuse_ambiguous_root_issue2134);
     RUN_TEST(daemon_application_programmatic_index_injects_resource_policy);
     RUN_TEST(daemon_application_programmatic_index_forwards_set_doc_candidates);
+    RUN_TEST(daemon_application_controlled_tool_error_completes_background_observation);
+    RUN_TEST(daemon_application_held_attempt_record_lock_never_blocks_other_projects);
+    RUN_TEST(daemon_application_watcher_mark_after_terminal_record_keeps_record_finished);
     RUN_TEST(daemon_application_worker_resource_failure_is_structured_and_not_retried);
+    RUN_TEST(daemon_application_worker_storage_resource_failure_is_structured_and_not_retried);
     RUN_TEST(daemon_application_auto_index_honors_tracked_file_limit);
     RUN_TEST(daemon_application_auto_index_file_count_handles_literal_metacharacter_path);
     RUN_TEST(daemon_application_auto_index_file_count_supports_non_git_roots);
@@ -8271,6 +8933,7 @@ SUITE(daemon_application) {
     RUN_TEST(daemon_application_stale_watcher_callback_is_rejected_at_job_admission);
     RUN_TEST(daemon_application_final_cancel_drains_admitted_watcher_job);
     RUN_TEST(daemon_application_watcher_job_follows_exact_live_watch_owners);
+    RUN_TEST(daemon_application_reconnect_catches_missed_git_commit);
     RUN_TEST(daemon_application_permanent_watch_survives_disconnect_and_indexes_without_session);
     RUN_TEST(daemon_application_permanent_watch_ends_when_project_db_is_deleted);
     RUN_TEST(daemon_application_permanent_watch_kept_while_its_reindex_runs);

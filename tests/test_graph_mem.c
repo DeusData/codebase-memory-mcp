@@ -353,6 +353,12 @@ static int gmt_search_all_shapes(cbm_store_t *sql, cbm_store_t *mem) {
                                          .limit = page == 2 ? 100 : 4,
                                          .offset = page == 1 ? 3 : 0};
                 diverged += !gmt_search_same(sql, mem, p);
+                p.has_in_degree_filter = true;
+                p.min_in_degree = p.min_degree;
+                p.max_in_degree = p.max_degree;
+                p.min_degree = -1;
+                p.max_degree = -1;
+                diverged += !gmt_search_same(sql, mem, p);
             }
         }
     }

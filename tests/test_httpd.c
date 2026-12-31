@@ -1992,6 +1992,92 @@ TEST(ui_server_index_start_refuses_root_outside_allowed) {
     PASS();
 }
 
+static const char *g_th_safe_allowed_root = NULL;
+
+static bool th_safe_allowed_root_resolver(const char *name, const char **value_out) {
+    if (strcmp(name, "CBM_ALLOWED_ROOT") == 0) {
+        *value_out = g_th_safe_allowed_root;
+        return true;
+    }
+    return false;
+}
+
+/* #1165: /api/index must read CBM_ALLOWED_ROOT through cbm_safe_getenv (wide
+ * UTF-8 on Windows, resolver-aware everywhere), not narrow getenv(). Put a
+ * competing decoy root in the real process environment while the resolver
+ * supplies a non-ASCII allowed root so narrow getenv() fails both the positive
+ * and negative assertions. */
+TEST(ui_server_index_start_reads_allowed_root_via_safe_getenv) {
+    char *tmp = th_mktempdir("cbm_httpd_safe_env");
+    ASSERT_NOT_NULL(tmp);
+    char base[256];
+    int n = snprintf(base, sizeof(base), "%s", tmp);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(base));
+    cbm_normalize_path_sep(base);
+
+    char allowed_dir[512];
+    char in_root_repo[640];
+    char decoy_dir[512];
+    char out_of_root_repo[640];
+    char neutral_repo[640];
+    n = snprintf(allowed_dir, sizeof(allowed_dir),
+                 "%s/root_caf\xc3\xa9_\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(allowed_dir));
+    n = snprintf(in_root_repo, sizeof(in_root_repo), "%s/repo", allowed_dir);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(in_root_repo));
+    n = snprintf(decoy_dir, sizeof(decoy_dir), "%s/decoy_other", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(decoy_dir));
+    n = snprintf(out_of_root_repo, sizeof(out_of_root_repo), "%s/repo", decoy_dir);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(out_of_root_repo));
+    n = snprintf(neutral_repo, sizeof(neutral_repo), "%s/neutral/repo", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(neutral_repo));
+
+    ASSERT_EQ(th_mkdir_p(in_root_repo), 0);
+    ASSERT_EQ(th_mkdir_p(out_of_root_repo), 0);
+    ASSERT_EQ(th_mkdir_p(neutral_repo), 0);
+
+    char canonical_allowed[4096];
+    char canonical_decoy[4096];
+    char canonical_in_root[4096];
+    ASSERT_TRUE(cbm_canonical_path(allowed_dir, canonical_allowed, sizeof(canonical_allowed)));
+    ASSERT_TRUE(cbm_canonical_path(decoy_dir, canonical_decoy, sizeof(canonical_decoy)));
+    ASSERT_TRUE(cbm_canonical_path(in_root_repo, canonical_in_root, sizeof(canonical_in_root)));
+
+    th_allowed_root_saved_t saved;
+    th_allowed_root_set(&saved, canonical_decoy);
+
+    g_th_safe_allowed_root = canonical_allowed;
+    cbm_set_environment_resolver(th_safe_allowed_root_resolver);
+    th_ui_index_probe_t in_probe;
+    th_ui_index_probe(&in_probe, in_root_repo, "in-root-nonascii");
+    th_ui_index_probe_t out_probe;
+    th_ui_index_probe(&out_probe, out_of_root_repo, "out-of-root-decoy");
+
+    /* Empty CBM_ALLOWED_ROOT must preserve unrestricted semantics even for a
+     * root outside both the decoy and the previous allowed root. */
+    g_th_safe_allowed_root = "";
+    th_ui_index_probe_t empty_probe;
+    th_ui_index_probe(&empty_probe, neutral_repo, "empty-allowed-root");
+
+    cbm_set_environment_resolver(NULL);
+    g_th_safe_allowed_root = NULL;
+    th_allowed_root_restore(&saved);
+    th_cleanup(base);
+
+    ASSERT_EQ(in_probe.status, 202);
+    ASSERT_TRUE(in_probe.executor_called);
+    ASSERT_STR_EQ(in_probe.executor.root_path, canonical_in_root);
+
+    ASSERT_EQ(out_probe.status, 403);
+    ASSERT_NOT_NULL(strstr(out_probe.response, "outside the allowed root"));
+    ASSERT_EQ(atomic_load(&out_probe.executor.calls), 0);
+    ASSERT_STR_EQ(th_response_body(out_probe.index_status), "[]");
+
+    ASSERT_EQ(empty_probe.status, 202);
+    ASSERT_TRUE(empty_probe.executor_called);
+    PASS();
+}
+
 TEST(ui_server_index_start_stores_resolved_root) {
     char *tmp = th_mktempdir("cbm_httpd_index_root");
     ASSERT_NOT_NULL(tmp);
@@ -2483,6 +2569,222 @@ TEST(ui_server_retained_cache_memory_is_flushed_before_thread_exit) {
     PASS();
 }
 
+static bool th_layout_check_response(const char *resp, int received_len, int port,
+                                     size_t min_body_bytes, yyjson_doc **doc_out,
+                                     size_t *body_len_out) {
+    *doc_out = NULL;
+    *body_len_out = 0;
+    if (received_len <= 0 || th_status(resp) != 200)
+        return false;
+    const char *sep = strstr(resp, "\r\n\r\n");
+    if (!sep)
+        return false;
+    size_t head_len = (size_t)(sep + 4 - resp);
+    const char *body = sep + 4;
+    size_t body_len = (size_t)received_len - head_len;
+    if (body_len != strlen(body) || body_len <= min_body_bytes)
+        return false;
+
+    char allow_origin[128];
+    snprintf(allow_origin, sizeof(allow_origin),
+             "Access-Control-Allow-Origin: http://127.0.0.1:%d\r\n", port);
+    if (!strstr(resp, allow_origin) || strstr(resp, allow_origin) > sep)
+        return false;
+    const char *ct = strstr(resp, "Content-Type: application/json\r\n");
+    if (!ct || ct > sep)
+        return false;
+
+    char expected_cl[64];
+    snprintf(expected_cl, sizeof(expected_cl), "Content-Length: %zu\r\n", body_len);
+    const char *cl = strstr(resp, expected_cl);
+    if (!cl || cl > sep)
+        return false;
+
+    yyjson_doc *doc = yyjson_read(body, body_len, 0);
+    if (!doc)
+        return false;
+    *doc_out = doc;
+    *body_len_out = body_len;
+    return true;
+}
+
+TEST(ui_server_layout_routes_and_large_payloads) {
+    cbm_layout_regions_cache_clear();
+    ui_delete_fixture_t fixture;
+    ASSERT_EQ(ui_delete_fixture_init(&fixture), 0);
+
+    const char *project = "layout-http";
+    char db_path[1024];
+    ui_delete_db_path(&fixture, project, db_path, sizeof(db_path));
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ(cbm_store_upsert_project(store, project, fixture.root_dir), CBM_STORE_OK);
+
+    /* 20 disconnected folder communities x 2 files x 22 functions = 440 nodes.
+     * Every /api/layout path (regions, scope=region:0, graph=missed, full)
+     * exceeds 4096 bytes so replyf's heap-allocation path is exercised. */
+    enum { REGIONS = 20, NODES_PER_REGION = 22, MISSED_FILES = 28 };
+    bool seeded = true;
+    for (int r = 0; r < REGIONS && seeded; r++) {
+        int64_t ids[NODES_PER_REGION];
+        for (int i = 0; i < NODES_PER_REGION; i++) {
+            char name[64], qn[128], file_path[128];
+            snprintf(name, sizeof(name), "mod_%02d_fn_%02d", r, i);
+            snprintf(qn, sizeof(qn), "%s::mod_%02d::fn_%02d", project, r, i);
+            snprintf(file_path, sizeof(file_path), "src/mod_%02d/f%d.c", r,
+                     i < (NODES_PER_REGION / 2) ? 0 : 1);
+            cbm_node_t node = {
+                .project = project,
+                .label = "Function",
+                .name = name,
+                .qualified_name = qn,
+                .file_path = file_path,
+                .start_line = i * 5 + 1,
+                .end_line = i * 5 + 4,
+            };
+            ids[i] = cbm_store_upsert_node(store, &node);
+            if (ids[i] <= 0)
+                seeded = false;
+        }
+        for (int i = 0; i < NODES_PER_REGION && seeded; i++) {
+            cbm_edge_t edge = {
+                .project = project,
+                .source_id = ids[i],
+                .target_id = ids[(i + 1) % NODES_PER_REGION],
+                .type = "CALLS",
+            };
+            if (cbm_store_insert_edge(store, &edge) <= 0)
+                seeded = false;
+        }
+    }
+
+    char missed_project[320];
+    cbm_store_coverage_shadow_project(missed_project, sizeof(missed_project), project);
+    ASSERT_EQ(cbm_store_upsert_project(store, missed_project, fixture.root_dir), CBM_STORE_OK);
+    for (int i = 0; i < MISSED_FILES && seeded; i++) {
+        char name[64], qn[128], file_path[128];
+        snprintf(name, sizeof(name), "missed_%02d.c", i);
+        snprintf(qn, sizeof(qn), "%s::missed_%02d.c", missed_project, i);
+        snprintf(file_path, sizeof(file_path), "vendor/missed_%02d.c", i);
+        cbm_node_t node = {
+            .project = missed_project,
+            .label = "File",
+            .name = name,
+            .qualified_name = qn,
+            .file_path = file_path,
+            .start_line = 1,
+            .end_line = 10,
+        };
+        if (cbm_store_upsert_node(store, &node) <= 0)
+            seeded = false;
+    }
+    cbm_store_close(store);
+    cbm_layout_regions_cache_clear();
+
+    th_server_t server;
+    int started = th_server_start(&server);
+    size_t resp_cap = 512U * 1024U;
+    char *resp = malloc(resp_cap);
+
+    bool regions_ok = false, scoped_ok = false, missed_ok = false, full_ok = false;
+    size_t regions_len = 0, scoped_len = 0, missed_len = 0, full_len = 0;
+
+    if (seeded && started == 0 && resp) {
+        int port = cbm_http_server_port(server.srv);
+        char req[512];
+
+        /* 1. level=regions */
+        snprintf(req, sizeof(req),
+                 "GET /api/layout?project=%s&level=regions HTTP/1.1\r\n"
+                 "Origin: http://127.0.0.1:%d\r\n\r\n",
+                 project, port);
+        int n = th_http(port, req, resp, resp_cap);
+        yyjson_doc *doc = NULL;
+        if (th_layout_check_response(resp, n, port, 4096, &doc, &regions_len)) {
+            yyjson_val *root = yyjson_doc_get_root(doc);
+            const char *lvl = yyjson_get_str(yyjson_obj_get(root, "level"));
+            yyjson_val *regs = yyjson_obj_get(root, "regions");
+            int total = (int)yyjson_get_int(yyjson_obj_get(root, "total_nodes"));
+            regions_ok = lvl && strcmp(lvl, "regions") == 0 && yyjson_is_arr(regs) &&
+                         (int)yyjson_arr_size(regs) == REGIONS &&
+                         total == REGIONS * NODES_PER_REGION;
+            yyjson_doc_free(doc);
+        }
+
+        /* 2. scope=region:0 */
+        snprintf(req, sizeof(req),
+                 "GET /api/layout?project=%s&scope=region:0 HTTP/1.1\r\n"
+                 "Origin: http://127.0.0.1:%d\r\n\r\n",
+                 project, port);
+        n = th_http(port, req, resp, resp_cap);
+        doc = NULL;
+        if (th_layout_check_response(resp, n, port, 4096, &doc, &scoped_len)) {
+            yyjson_val *root = yyjson_doc_get_root(doc);
+            yyjson_val *nodes = yyjson_obj_get(root, "nodes");
+            yyjson_val *edges = yyjson_obj_get(root, "edges");
+            int total = (int)yyjson_get_int(yyjson_obj_get(root, "total_nodes"));
+            scoped_ok = yyjson_is_arr(nodes) && yyjson_is_arr(edges) &&
+                        (int)yyjson_arr_size(nodes) == NODES_PER_REGION &&
+                        total == NODES_PER_REGION;
+            yyjson_doc_free(doc);
+        }
+
+        /* 3. graph=missed (fast path when linked_count == 0) */
+        snprintf(req, sizeof(req),
+                 "GET /api/layout?project=%s&graph=missed HTTP/1.1\r\n"
+                 "Origin: http://127.0.0.1:%d\r\n\r\n",
+                 project, port);
+        n = th_http(port, req, resp, resp_cap);
+        doc = NULL;
+        if (th_layout_check_response(resp, n, port, 4096, &doc, &missed_len)) {
+            yyjson_val *root = yyjson_doc_get_root(doc);
+            yyjson_val *nodes = yyjson_obj_get(root, "nodes");
+            int total = (int)yyjson_get_int(yyjson_obj_get(root, "total_nodes"));
+            missed_ok = yyjson_is_arr(nodes) && (int)yyjson_arr_size(nodes) == MISSED_FILES &&
+                        total == MISSED_FILES && !yyjson_obj_get(root, "missed_graph");
+            yyjson_doc_free(doc);
+        }
+
+        /* 4. Full layout (with missed_graph + linked_projects) */
+        snprintf(req, sizeof(req),
+                 "GET /api/layout?project=%s HTTP/1.1\r\n"
+                 "Origin: http://127.0.0.1:%d\r\n\r\n",
+                 project, port);
+        n = th_http(port, req, resp, resp_cap);
+        doc = NULL;
+        if (th_layout_check_response(resp, n, port, 4096, &doc, &full_len)) {
+            yyjson_val *root = yyjson_doc_get_root(doc);
+            yyjson_val *nodes = yyjson_obj_get(root, "nodes");
+            yyjson_val *mg = yyjson_obj_get(root, "missed_graph");
+            yyjson_val *mg_nodes = mg ? yyjson_obj_get(mg, "nodes") : NULL;
+            yyjson_val *lp = yyjson_obj_get(root, "linked_projects");
+            full_ok = yyjson_is_arr(nodes) &&
+                      (int)yyjson_arr_size(nodes) == REGIONS * NODES_PER_REGION &&
+                      yyjson_is_arr(mg_nodes) && (int)yyjson_arr_size(mg_nodes) == MISSED_FILES &&
+                      yyjson_is_arr(lp);
+            yyjson_doc_free(doc);
+        }
+    }
+
+    if (started == 0)
+        th_server_stop(&server);
+    free(resp);
+    cbm_layout_regions_cache_clear();
+    ui_delete_fixture_cleanup(&fixture);
+
+    ASSERT_TRUE(seeded);
+    ASSERT_EQ(started, 0);
+    ASSERT_TRUE(regions_ok);
+    ASSERT_GT((int)regions_len, 4096);
+    ASSERT_TRUE(scoped_ok);
+    ASSERT_GT((int)scoped_len, 4096);
+    ASSERT_TRUE(missed_ok);
+    ASSERT_GT((int)missed_len, 4096);
+    ASSERT_TRUE(full_ok);
+    ASSERT_GT((int)full_len, 4096);
+    PASS();
+}
+
 TEST(ui_server_oversized_body_rejected) {
     th_server_t ts;
     ASSERT_EQ(th_server_start(&ts), 0);
@@ -2887,6 +3189,35 @@ TEST(ui_server_project_health_timestamp_and_no_watcher) {
     PASS();
 }
 
+TEST(ui_server_project_health_count_failure_not_healthy) {
+    ui_delete_fixture_t fx;
+    ASSERT_EQ(ui_delete_fixture_init(&fx), 0);
+    char db_path[1024];
+    ui_delete_db_path(&fx, "health-counts", db_path, sizeof(db_path));
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ(cbm_store_upsert_project(store, "health-counts", fx.root_dir), CBM_STORE_OK);
+    cbm_store_close(store);
+    sqlite3 *db = NULL;
+    ASSERT_EQ(sqlite3_open(db_path, &db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, "DROP TABLE nodes; DROP TABLE edges;", NULL, NULL, NULL), SQLITE_OK);
+    sqlite3_close(db);
+
+    th_server_t server;
+    ASSERT_EQ(th_server_start(&server), 0);
+    char response[4096];
+    int length = th_http(cbm_http_server_port(server.srv),
+                         "GET /api/project-health?name=health-counts HTTP/1.1\r\n\r\n", response,
+                         sizeof(response));
+    th_server_stop(&server);
+    ui_delete_fixture_cleanup(&fx);
+    ASSERT_GT(length, 0);
+    ASSERT_EQ(th_status(response), 200);
+    ASSERT_NOT_NULL(strstr(response, "\"status\":\"corrupt\""));
+    ASSERT_NULL(strstr(response, "\"nodes\""));
+    PASS();
+}
+
 static void *ui_health_watcher_run(void *opaque) {
     (void)cbm_watcher_run(opaque, 10);
     return NULL;
@@ -2947,6 +3278,132 @@ TEST(ui_server_ui_config_detects_zh_accept_language) {
     ASSERT_NOT_NULL(strstr(resp, "\"lang\":\"zh\""));
 
     th_server_stop(&ts);
+    PASS();
+}
+
+TEST(ui_server_ui_config_negotiates_accept_language_qvalues) {
+    char *td = th_mktempdir("cbm_httpd_ui_lang");
+    ASSERT_NOT_NULL(td);
+
+    char saved_cache_dir[CBM_SZ_4K];
+    const char *env_cache = getenv("CBM_CACHE_DIR");
+    bool had_cache_dir = false;
+    if (env_cache) {
+        int written = snprintf(saved_cache_dir, sizeof(saved_cache_dir), "%s", env_cache);
+        ASSERT_TRUE(written >= 0 && (size_t)written < sizeof(saved_cache_dir));
+        had_cache_dir = true;
+    }
+    cbm_setenv("CBM_CACHE_DIR", td, 1);
+
+    th_server_t ts;
+    int started = th_server_start(&ts);
+    if (started != 0) {
+        if (had_cache_dir) {
+            cbm_setenv("CBM_CACHE_DIR", saved_cache_dir, 1);
+        } else {
+            cbm_unsetenv("CBM_CACHE_DIR");
+        }
+        th_cleanup(td);
+        ASSERT_EQ(started, 0);
+    }
+
+    static const struct {
+        const char *accept_language;
+        const char *want_lang;
+    } cases[] = {
+        {"en-US;q=0.95,zh-CN;q=0.5", "en"},
+        {"en-US,zh-CN;q=0", "en"},
+        {"zh-CN;q=0", "en"},
+        {"en-US;q=0.5,zh-CN;q=0.9", "zh"},
+        {"zh-TW,en-US;q=0.8", "zh"},
+        {"en-US;q=0.8,zh-CN;q=0.8", "en"},
+        {"zh-CN;q=0.8,en-US;q=0.8", "zh"},
+        {"fr-FR,x-zh;q=1", "en"},
+        {"english;q=0.9,zh-Hans;q=0.5", "zh"},
+        {"zh-CN;foo=bar;q=0.2, en;q=0.8", "en"},
+        {"zh-CN;q=abc", "en"},
+        {NULL, "en"},
+    };
+
+    bool ok = true;
+    size_t failed_index = 0;
+    char got_lang[32] = {0};
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char req[512];
+        int req_len = 0;
+        if (cases[i].accept_language) {
+            req_len = snprintf(req, sizeof(req),
+                               "GET /api/ui-config HTTP/1.1\r\n"
+                               "Accept-Language: %s\r\n"
+                               "\r\n",
+                               cases[i].accept_language);
+        } else {
+            req_len = snprintf(req, sizeof(req), "GET /api/ui-config HTTP/1.1\r\n\r\n");
+        }
+        if (req_len <= 0 || (size_t)req_len >= sizeof(req)) {
+            ok = false;
+            failed_index = i;
+            break;
+        }
+
+        char resp[4096];
+        int n = th_http(cbm_http_server_port(ts.srv), req, resp, sizeof(resp));
+        if (n <= 0 || th_status(resp) != 200) {
+            ok = false;
+            failed_index = i;
+            break;
+        }
+
+        const char *body = strstr(resp, "\r\n\r\n");
+        if (!body) {
+            ok = false;
+            failed_index = i;
+            break;
+        }
+        body += 4;
+
+        yyjson_doc *doc = yyjson_read(body, strlen(body), 0);
+        if (!doc) {
+            ok = false;
+            failed_index = i;
+            break;
+        }
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        yyjson_val *lang_val = yyjson_obj_get(root, "lang");
+        const char *lang_str = yyjson_get_str(lang_val);
+        if (!lang_str) {
+            yyjson_doc_free(doc);
+            ok = false;
+            failed_index = i;
+            break;
+        }
+        (void)snprintf(got_lang, sizeof(got_lang), "%s", lang_str);
+        yyjson_doc_free(doc);
+
+        if (strcmp(got_lang, cases[i].want_lang) != 0) {
+            ok = false;
+            failed_index = i;
+            break;
+        }
+    }
+
+    th_server_stop(&ts);
+    if (had_cache_dir) {
+        cbm_setenv("CBM_CACHE_DIR", saved_cache_dir, 1);
+    } else {
+        cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    th_cleanup(td);
+
+    if (!ok) {
+        fprintf(stderr, "ui-config Accept-Language case %zu ('%s'): want '%s', got '%s'\n",
+                failed_index,
+                cases[failed_index].accept_language ? cases[failed_index].accept_language
+                                                    : "<none>",
+                cases[failed_index].want_lang, got_lang);
+    }
+    ASSERT_TRUE(ok);
     PASS();
 }
 
@@ -3361,6 +3818,144 @@ TEST(repo_info_strips_credentials_from_remote) {
     free(scp);
 
     ASSERT_NULL(cbm_ui_git_strip_credentials(NULL));
+    PASS();
+}
+
+TEST(ui_detect_lang_accept_language_matrix) {
+    static const struct {
+        const char *header;
+        const char *want;
+    } cases[] = {
+        /* Reported ordering and q=0 regressions (#1829). */
+        {"en-US;q=0.95,zh-CN;q=0.5", "en"},
+        {"en-US,zh-CN;q=0", "en"},
+        {"zh-CN;q=0", "en"},
+        {"zh-CN;q=0.0", "en"},
+        {"zh-CN;q=0.00", "en"},
+        {"zh-CN;q=0.000", "en"},
+        {"zh-CN;q=0.", "en"},
+        {"en-US;q=0.5,zh-CN;q=0.9", "zh"},
+        {"zh-TW,en-US;q=0.8", "zh"},
+        {"en-US,zh-CN;q=0.8", "en"},
+        {"zh-CN;q=0.8,en-US", "en"},
+        {"en-US;q=0.8,zh-CN", "zh"},
+
+        /* Equal q-value ties break deterministically by order of appearance. */
+        {"en-US;q=0.8,zh-CN;q=0.8", "en"},
+        {"zh-CN;q=0.8,en-US;q=0.8", "zh"},
+        {"en,zh", "en"},
+        {"zh,en", "zh"},
+        {"en-US;q=1.000,zh-CN;q=1", "en"},
+        {"zh-CN;q=1.000,en-US;q=1", "zh"},
+        {"en-US;q=0.999,zh-CN;q=1", "zh"},
+        {"en-US;q=0.999,zh-CN;q=1.", "zh"},
+        {"en-US;q=0.999,zh-CN;q=1.0", "zh"},
+        {"en-US;q=0.999,zh-CN;q=1.00", "zh"},
+        {"en-US;q=0.999,zh-CN;q=1.000", "zh"},
+
+        /* Milli-weight decimal place-value precision (0.001..0.999). */
+        {"zh-CN;q=0.001", "zh"},
+        {"en-US;q=0.05,zh-CN;q=0.5", "zh"},
+        {"zh-CN;q=0.05,en-US;q=0.5", "en"},
+        {"en-US;q=0.005,zh-CN;q=0.05", "zh"},
+        {"en-US;q=0.123,zh-CN;q=0.124", "zh"},
+        {"en-US;q=0.124,zh-CN;q=0.123", "en"},
+
+        /* Tag boundary and BCP 47 subtag validation (negative and positive). */
+        {"z;q=1", "en"},
+        {"e;q=1,zh;q=0.5", "zh"},
+        {"fr-FR,x-zh;q=1", "en"},
+        {"fr-FR, x-zzh;q=0.9", "en"},
+        {"zzh-CN", "en"},
+        {"english;q=0.9,zh-Hans;q=0.5", "zh"},
+        {"zhx;q=1,en;q=0.5", "en"},
+        {"zh_CN;q=1", "en"},
+        {"zh-;q=1", "en"},
+        {"zh-CN-;q=1", "en"},
+        {"zh--CN;q=1", "en"},
+        {"en-;q=1,zh-CN;q=0.5", "zh"},
+        {"en-US-;q=1,zh-CN;q=0.5", "zh"},
+        {"zh-CN extra;q=1", "en"},
+        {"zh-CN!;q=1", "en"},
+        {"zh-CN\r", "en"},
+        {"ZH-Hans-TW;q=0.9,en-US;q=0.5", "zh"},
+        {"zH-cn;q=0.9,eN-us;q=0.5", "zh"},
+        {"EN-GB-oxendict;q=0.9,zh-CN;q=0.5", "en"},
+        {"zh-001;q=0.9,en-001;q=0.5", "zh"},
+        {"en-001;q=0.9,zh-001;q=0.5", "en"},
+
+        /* Whitespace, case-insensitive Q=, and multiple parameters. */
+        {"en-US ; Q = 0.9 , zh-CN ; q = 0.5", "en"},
+        {"\tzh-CN\t;\tQ\t=\t0.9\t,\ten-US\t;\tq\t=\t0.5\t", "zh"},
+        {"zh-CN;foo=bar;q=0.2, en;q=0.8", "en"},
+        {"zh-CN;q=0.9;foo=bar, en;q=0.5", "zh"},
+        {"zh-CN;quality=0.1, en;q=0.5", "zh"},
+        {"zh-CN;foo=q=0.1, en;q=0.5", "zh"},
+        {"zh-CN;ext;q=0.9, en;q=0.5", "zh"},
+        {"zh-CN;;q=0.2, en;q=0.8", "en"},
+        {"zh-CN;, en;q=0.8", "zh"},
+        {"zh-CN,", "zh"},
+        {"zh-CN;q=0.5,", "zh"},
+        {", , zh-CN , ,", "zh"},
+
+        /* Malformed or duplicate q-values ignore the malformed entry cleanly. */
+        {"zh-CN;q=abc", "en"},
+        {"zh-CN;q=1.5", "en"},
+        {"zh-CN;q=1.01", "en"},
+        {"zh-CN;q=1.001", "en"},
+        {"zh-CN;q=1.0a", "en"},
+        {"zh-CN;q=-1", "en"},
+        {"zh-CN;q=+0.5", "en"},
+        {"zh-CN;q=.5", "en"},
+        {"zh-CN;q=0.1234", "en"},
+        {"zh-CN;q=1.0000", "en"},
+        {"zh-CN;q=0.0000", "en"},
+        {"zh-CN;q=00.5", "en"},
+        {"zh-CN;q=10", "en"},
+        {"zh-CN;q=2", "en"},
+        {"zh-CN;q=0.5x", "en"},
+        {"zh-CN;q=0./", "en"},
+        {"zh-CN;q=0.:", "en"},
+        {"zh-CN;q=0.5\r", "en"},
+        {"zh-CN;q=0.5=0.9", "en"},
+        {"zh-CN;q=", "en"},
+        {"zh-CN;q=   ", "en"},
+        {"zh-CN;q", "en"},
+        {"zh-CN;q=0.5;q=0.9", "en"},
+        {"zh-CN;Q=0.5;q=0.9", "en"},
+        {"zh-CN;q=0.9;q=abc", "en"},
+        {"en-US;q=abc,zh-CN;q=0.5", "zh"},
+        {"en-US;q=0.9;q=0.8,zh-CN;q=0.5", "zh"},
+
+        /* Duplicate language tags across entries and exclusion behavior. */
+        {"zh-CN;q=0.2,en;q=0.5,zh-TW;q=0.9", "zh"},
+        {"en-US;q=0.2,zh;q=0.5,en-GB;q=0.9", "en"},
+        {"zh-CN;q=0,fr;q=0.9", "en"},
+        {"zh-CN;q=0,zh-TW;q=0.9", "zh"},
+        {"en-US;q=0,zh-CN;q=0", "en"},
+        {"en-US;q=0,zh-CN;q=0.1", "zh"},
+
+        /* Wildcard, unsupported, empty, and NULL fall back cleanly. */
+        {"*", "en"},
+        {"fr-FR,*;q=0.5", "en"},
+        {"zh-CN;q=0,*;q=0.5", "en"},
+        {"*;q=0.9,zh-CN;q=0.5", "zh"},
+        {"fr-FR,de-DE;q=0.9,ja;q=0.8", "en"},
+        {",,,", "en"},
+        {"", "en"},
+        {"   \t  ", "en"},
+        {NULL, "en"},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const char *got = cbm_ui_detect_lang(cases[i].header);
+        ASSERT_NOT_NULL(got);
+        if (strcmp(got, cases[i].want) != 0) {
+            fprintf(stderr, "cbm_ui_detect_lang case %zu ('%s'): want '%s', got '%s'\n", i,
+                    cases[i].header ? cases[i].header : "<NULL>", cases[i].want, got);
+        }
+        ASSERT_STR_EQ(got, cases[i].want);
+    }
     PASS();
 }
 
@@ -4078,6 +4673,7 @@ SUITE(httpd) {
     RUN_TEST(httpd_deleted_self_spawn_path_follows_platform_ruling);
     RUN_TEST(repo_info_web_base_normalizes_to_https);
     RUN_TEST(repo_info_strips_credentials_from_remote);
+    RUN_TEST(ui_detect_lang_accept_language_matrix);
 
     /* Transport */
     RUN_TEST(httpd_listen_ephemeral_port);
@@ -4110,6 +4706,7 @@ SUITE(httpd) {
     RUN_TEST(ui_log_post_refuses_bad_bodies);
     RUN_TEST(ui_log_rotates_at_configured_size);
     RUN_TEST(ui_server_index_start_refuses_root_outside_allowed);
+    RUN_TEST(ui_server_index_start_reads_allowed_root_via_safe_getenv);
     RUN_TEST(ui_server_index_start_stores_resolved_root);
     RUN_TEST(ui_server_index_start_long_root_not_truncated);
     RUN_TEST(ui_server_index_start_reply_escapes_path);
@@ -4121,6 +4718,7 @@ SUITE(httpd) {
     RUN_TEST(ui_server_rpc_allows_only_ui_read_tools);
     RUN_TEST(ui_server_atlas_routes_are_wired);
     RUN_TEST(ui_server_retained_cache_memory_is_flushed_before_thread_exit);
+    RUN_TEST(ui_server_layout_routes_and_large_payloads);
     RUN_TEST(ui_server_oversized_body_rejected);
     RUN_TEST(ui_server_encoded_slash_not_routed);
     RUN_TEST(ui_server_nul_in_target_rejected);
@@ -4136,8 +4734,10 @@ SUITE(httpd) {
     RUN_TEST(ui_server_delete_project_invalid_name_keeps_watch);
     RUN_TEST(ui_server_delete_project_unlink_failure_keeps_watch);
     RUN_TEST(ui_server_project_health_timestamp_and_no_watcher);
+    RUN_TEST(ui_server_project_health_count_failure_not_healthy);
     RUN_TEST(ui_server_project_health_live_watcher_state);
     RUN_TEST(ui_server_ui_config_detects_zh_accept_language);
+    RUN_TEST(ui_server_ui_config_negotiates_accept_language_qvalues);
     RUN_TEST(ui_server_ui_config_includes_serving_version_issue1820);
     RUN_TEST(ui_server_ui_config_prefers_config_lang);
     RUN_TEST(ui_server_slow_request_hits_deadline);

@@ -13,11 +13,14 @@
 #define SCOPE_BRANCH 6
 #define SCOPE_LEXICAL 7
 #define SCOPE_NAMESPACE 8
+#define SCOPE_VB6_WITH 9
 
 #define MAX_SCOPES 64
 #define INLINE_LEXICAL_SCOPES 64
 #define INLINE_LEXICAL_BINDINGS 64
 #define INLINE_PYTHON_DIRECTIVES 16
+#define CBM_NS_ALIAS_INLINE 16
+#define CBM_NS_ALIAS_SLOT_INLINE 32
 #define INLINE_PY_PARAM_SLOTS 64
 #define INLINE_PY_PARAM_STACK 64
 #define FLAT_LOOKBACK_LEVELS 4
@@ -94,6 +97,9 @@ typedef struct {
     bool prev_dart_in_member_body;
     int prev_loop_depth;
     int prev_branch_depth;
+    bool prev_vb6_with_other;
+    bool prev_vb6_with_outer;
+    uint32_t prev_vb6_with_value_end;
     /* #1912: py_param_stack height on entry. Pop unwinds back to it, so a
      * frame unbinds exactly the parameters it bound and nothing else. */
     int prev_py_param_stack_count;
@@ -130,13 +136,16 @@ typedef struct {
      * the name through this binding, so a bare call of it cannot be placed by
      * short name. Before `name`, it sits in the padding after active_end. */
     bool names_no_definition;
-    const char *name;
+    bool js_local_target : 1;
+    bool js_loader : 1;
     /* What the binding hides: a plain read of its name, and the name of a
      * member access. Both for every language but Dart, whose member accesses
      * are hidden only by the bindings that hid them before its local names
      * were bound (record_lexical_binding). */
     bool hides_reads;
     bool hides_members;
+    uint32_t js_name_byte; /* one-based source position, zero for non-JS */
+    const char *name;
 } CBMLexicalBinding;
 
 /* Dart: a bare call as the walk met it, for the end of the walk to set its
@@ -184,6 +193,25 @@ typedef struct {
     uint8_t kind;
 } CBMPythonDirective;
 
+/* Active C++/CUDA namespace alias (`namespace a = target;`), held in a growable
+ * stack indexed by name so alias count never caps graph content (#2388) and
+ * lookups stay O(1) even in files with many aliases. */
+typedef struct {
+    const char *name;
+    const char *target;
+    uint32_t name_len;
+    uint32_t scope_end;
+    uint32_t hash;
+    int prev_for_name;
+} CBMNsAlias;
+
+typedef struct {
+    const char *name;
+    uint32_t name_len;
+    uint32_t hash;
+    int head; /* index into ns_aliases, or -1 once every entry for name expired */
+} CBMNsAliasSlot;
+
 // The lowest node a usage classifier has climbed from to the root undecided.
 typedef struct {
     TSNode node;
@@ -194,7 +222,7 @@ typedef struct {
 // Replaces parent-chain walks for enclosing_func_qn, import context, etc.
 typedef struct {
     const char *enclosing_func_qn;      // current function QN (module_qn at top level)
-    const char *enclosing_class_qn;     // current class QN (NULL outside class)
+    const char *enclosing_class_qn;     // current class QN; NULL outside class (VB6: file class)
     TSNode enclosing_class_node;        // that class scope's node (null when not known)
     const TSTreeCursor *current_cursor; // unified walk cursor at the current node
     TSTreeCursor *occurrence_cursor;    // reusable parent-preserving classifier cursor
@@ -213,6 +241,14 @@ typedef struct {
      * modelled; class-level code (a field initialiser, a constructor's
      * initialiser list, a parameter's default) is not. Saved per frame. */
     bool dart_in_member_body;
+    /* VB6: the innermost `With obj` around the walk names an object other than
+     * Me (a `.Member` call there is obj's, never the module's own), and the
+     * same for the With around that one, which a `.x` inside this With's own
+     * object expression (before vb6_with_value_end) belongs to. Saved per
+     * frame (SCOPE_VB6_WITH), so a call reads it in constant time. */
+    bool vb6_with_other;
+    bool vb6_with_outer;
+    uint32_t vb6_with_value_end;
 
     CBMArena *arena;
     CBMWalkScope *scopes;
@@ -262,6 +298,14 @@ typedef struct {
     CBMPythonDirective inline_python_directives[INLINE_PYTHON_DIRECTIVES];
     int python_directive_capacity;
     int python_directive_count;
+    CBMNsAlias *ns_aliases;
+    CBMNsAlias inline_ns_aliases[CBM_NS_ALIAS_INLINE];
+    int ns_alias_capacity;
+    int ns_alias_count;
+    CBMNsAliasSlot *ns_alias_slots;
+    CBMNsAliasSlot inline_ns_alias_slots[CBM_NS_ALIAS_SLOT_INLINE];
+    int ns_alias_slot_capacity;
+    int ns_alias_slot_used;
     /* #1912 -- Python bare-call shadowing. A name bound as a parameter by ANY
      * enclosing function or lambda shadows every project function, so a bare
      * `run()` under `def outer(run)` cannot honestly resolve by short name.
@@ -302,6 +346,10 @@ typedef struct {
     os_type_map_t os_type_map; // ObjectScript variable → type mapping
 } WalkState;
 
+const char *cbm_ns_alias_expand(const WalkState *state, CBMArena *arena, const char *name,
+                                uint32_t at);
+void cbm_ns_alias_release(WalkState *state);
+
 /* #1912: is `name` bound as a parameter by a Python function or lambda scope
  * currently open on the walk stack? O(1). Answers false on any failure, so a
  * caller can only ever lose a suppression, never a true edge. */
@@ -332,5 +380,10 @@ void handle_type_assigns(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spe
 // functions for calls/usages/throws/readwrites/type_refs/env_accesses/type_assigns.
 // Definitions and imports stay as separate passes (different recursion patterns).
 void cbm_extract_unified(CBMExtractCtx *ctx);
+
+/* VB6: whether a `.Member` call at `position` sits in a `With obj` whose obj
+ * is not Me (the obj's member, never the module's own; CBMCall.vb6_with_member).
+ * Constant time: the walk keeps the answer per With frame. */
+bool cbm_walk_vb6_with_member(const WalkState *state, uint32_t position);
 
 #endif // CBM_EXTRACT_UNIFIED_H

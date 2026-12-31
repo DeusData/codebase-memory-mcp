@@ -116,6 +116,9 @@ void cbm_daemon_ipc_windows_legacy_guard_release_failures_set_for_test(unsigned 
  * filesystem (tmpfs ENOSPC): the socket binds, the record file is created,
  * and only its data write is refused -- exactly the reporter's failure shape. */
 void cbm_daemon_ipc_posix_record_write_failure_set_for_test(int errno_value);
+/* #3188: minimum age, in seconds, before a listener touch rewrites the published
+ * socket's timestamps. Negative restores the production default. */
+void cbm_daemon_ipc_posix_published_socket_refresh_age_set_for_test(long long seconds);
 
 /* Deterministic-interleaving seam: fires on the Windows startup path once the
  * startup lock is held, before the rendezvous handoff. A test parks here to

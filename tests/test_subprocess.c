@@ -111,6 +111,11 @@ TEST(subprocess_tree_rss_sum_saturates_on_overflow) {
 
 extern const char *cbm_test_program_path;
 
+/* The probes of the environment tests end by themselves; the guard only keeps a
+ * broken one from hanging the suite. It must not decide a verdict: with 5 s a
+ * probe was killed on a Mac under load, which read as exit code -1. */
+enum { ENV_PROBE_GUARD_MS = 120000 };
+
 TEST(subprocess_environment_is_child_local) {
     const char *names[] = {"CBM_ENV_TEST_VALUE", "CBM_ENV_TEST_KEEP", "CBM_ENV_TEST_EMPTY",
                            "CBM_ENV_TEST_NEW"};
@@ -145,7 +150,7 @@ TEST(subprocess_environment_is_child_local) {
     cbm_proc_opts_t opts = {.bin = cbm_test_program_path,
                             .argv = args,
                             .env_overrides = overrides,
-                            .quiet_timeout_ms = 5000};
+                            .quiet_timeout_ms = ENV_PROBE_GUARD_MS};
     cbm_proc_result_t result;
     int rc = cbm_subprocess_run(&opts, &result);
     bool parent_unchanged = strcmp(getenv(names[0]), "parent") == 0 &&
@@ -173,7 +178,7 @@ TEST(subprocess_environment_rejects_invalid_override) {
         cbm_proc_opts_t opts = {.bin = cbm_test_program_path,
                                 .argv = args,
                                 .env_overrides = overrides,
-                                .quiet_timeout_ms = 5000};
+                                .quiet_timeout_ms = ENV_PROBE_GUARD_MS};
         cbm_proc_result_t result;
         ASSERT_EQ(cbm_subprocess_run(&opts, &result), -1);
         ASSERT_EQ(result.outcome, CBM_PROC_SPAWN_FAILED);
@@ -218,7 +223,7 @@ TEST(subprocess_environment_overrides_preserve_git_isolation) {
                             .argv = args,
                             .env_overrides = overrides,
                             .strip_git_repo_env = true,
-                            .quiet_timeout_ms = 5000};
+                            .quiet_timeout_ms = ENV_PROBE_GUARD_MS};
     cbm_proc_result_t result = {0};
     int rc = setup ? cbm_subprocess_run(&opts, &result) : -1;
     bool parent_unchanged = true;
@@ -250,7 +255,7 @@ TEST(subprocess_environment_core_ownership) {
     cbm_proc_opts_t opts = {.bin = cbm_test_program_path,
                             .argv = args,
                             .env_overrides = overrides,
-                            .quiet_timeout_ms = 5000};
+                            .quiet_timeout_ms = ENV_PROBE_GUARD_MS};
     size_t before = cbm_mem_class_live_blocks(CBM_MEM_CLASS_OTHER);
     cbm_subprocess_t *process = NULL;
     int rc = cbm_subprocess_spawn(&opts, &process);
@@ -397,7 +402,7 @@ TEST(subprocess_environment_path_preserves_caller_lookup) {
     const char *args[] = {"cbm-env-probe", child_dir, NULL};
     const char *overrides[] = {path_override, NULL};
     cbm_proc_opts_t opts = {
-        .bin = args[0], .argv = args, .env_overrides = overrides, .quiet_timeout_ms = 5000};
+        .bin = args[0], .argv = args, .env_overrides = overrides, .quiet_timeout_ms = ENV_PROBE_GUARD_MS};
     for (int i = 0; setup && i < 2; i++) {
         FILE *parent_file = fopen(parent_tool, "w");
         FILE *child_file = fopen(child_tool, "w");
@@ -544,10 +549,31 @@ TEST(subprocess_spawn_backoff_resumes_after_eintr) {
     cbm_proc_result_t result = run_sh("exit 0", 0);
     uint64_t elapsed_ms = cbm_now_ms() - started_at;
 
+    /* Block SIGALRM before disarming the interval timer so no asynchronous
+     * delivery can race with teardown; then set SIG_IGN (POSIX mandates
+     * discarding any kernel-pending SIGALRM immediately) and unblock SIGALRM
+     * (flushing any TSan user-space pending SIGALRM against SIG_IGN) before
+     * restoring previous_action. Fully deterministic, zero sleep. */
+    sigset_t alrm_mask;
+    sigset_t saved_mask;
+    (void)sigemptyset(&alrm_mask);
+    (void)sigaddset(&alrm_mask, SIGALRM);
+    bool masked = sigprocmask(SIG_BLOCK, &alrm_mask, &saved_mask) == 0;
     struct itimerval disabled = {0};
     (void)setitimer(ITIMER_REAL, &disabled, NULL);
     if (handler_installed) {
+        struct sigaction ignore_action = {0};
+        ignore_action.sa_handler = SIG_IGN;
+        (void)sigemptyset(&ignore_action.sa_mask);
+        (void)sigaction(SIGALRM, &ignore_action, NULL);
+        if (masked) {
+            (void)sigprocmask(SIG_UNBLOCK, &alrm_mask, NULL);
+            (void)sigprocmask(SIG_BLOCK, &alrm_mask, NULL);
+        }
         (void)sigaction(SIGALRM, &previous_action, NULL);
+    }
+    if (masked) {
+        (void)sigprocmask(SIG_SETMASK, &saved_mask, NULL);
     }
 
     ASSERT_TRUE(handler_installed);
@@ -1380,6 +1406,77 @@ TEST(subprocess_windows_job_object_cancellation_quiesces_descendant_tree) {
     ASSERT_FALSE(result.supervision_failed);
     ASSERT_TRUE(root_gone);
     ASSERT_TRUE(grandchild_gone);
+    PASS();
+#endif
+}
+
+/* The owner must be able to delete a contained child's log, and the log's
+ * folder, while a child still holds its inherited handle. That is the state a
+ * killed descendant is in for a moment after the Job stops counting it (the
+ * count drops before its handle table is closed), and the owner's cleanup
+ * runs right then: search_code's output delete, delete_log_on_exit. Without
+ * delete sharing on the log, the unlink fails with a sharing violation and the
+ * file stays behind. The held state is pinned by construction here: the child
+ * loops until cancelled and is still RUNNING after both deletes. */
+TEST(subprocess_windows_inherited_log_is_deletable_while_a_child_holds_it) {
+#ifndef _WIN32
+    SKIP_PLATFORM("native Windows inherited-handle share mode");
+#else
+    char *made = th_mktempdir("cbm_sublog");
+    ASSERT_NOT_NULL(made);
+    char folder[MAX_PATH];
+    char log_path[MAX_PATH];
+    ASSERT_TRUE(snprintf(folder, sizeof(folder), "%s", made) > 0);
+    ASSERT_TRUE(snprintf(log_path, sizeof(log_path), "%s\\child.log", folder) > 0);
+
+    char system_directory[MAX_PATH];
+    UINT system_length = GetSystemDirectoryA(system_directory, (UINT)sizeof(system_directory));
+    ASSERT_TRUE(system_length > 0 && system_length < sizeof(system_directory));
+    char powershell_path[MAX_PATH];
+    ASSERT_TRUE(snprintf(powershell_path, sizeof(powershell_path),
+                         "%s\\WindowsPowerShell\\v1.0\\powershell.exe", system_directory) > 0);
+    const char *argv[] = {powershell_path, "-NoProfile", "-Command",
+                          "while ($true) { Start-Sleep -Milliseconds 100 }", NULL};
+
+    cbm_proc_opts_t opts = {0};
+    opts.bin = powershell_path;
+    opts.argv = argv;
+    opts.log_file = log_path;
+    opts.cancel_grace_ms = 100;
+    cbm_subprocess_t *process = NULL;
+    ASSERT_EQ(cbm_subprocess_spawn(&opts, &process), 0);
+    ASSERT_NOT_NULL(process);
+
+    /* The child holds the log from its creation on: the handle is inherited
+     * by CreateProcessW, before the child runs a single instruction. */
+    bool unlinked = cbm_unlink(log_path) == 0;
+    bool folder_removed = unlinked && cbm_rmdir(folder) == 0;
+    cbm_proc_result_t result = {0};
+    bool held = cbm_subprocess_poll(process, &result) == CBM_PROC_POLL_RUNNING;
+
+    (void)cbm_subprocess_request_cancel(process);
+    bool terminal = false;
+    uint64_t terminal_deadline = cbm_now_ms() + 60000U; /* hang guard only */
+    while (cbm_now_ms() < terminal_deadline) {
+        cbm_proc_poll_t state = cbm_subprocess_poll(process, &result);
+        if (state == CBM_PROC_POLL_TERMINAL) {
+            terminal = true;
+            break;
+        }
+        if (state == CBM_PROC_POLL_ERROR) {
+            break;
+        }
+        Sleep(10);
+    }
+    if (terminal) {
+        cbm_subprocess_destroy(process);
+    }
+    (void)th_rmtree(folder);
+
+    ASSERT_TRUE(held);
+    ASSERT_TRUE(unlinked);
+    ASSERT_TRUE(folder_removed);
+    ASSERT_TRUE(terminal);
     PASS();
 #endif
 }
@@ -2988,6 +3085,7 @@ SUITE(subprocess) {
     RUN_TEST(subprocess_cancel_is_idempotent_and_kills_ignoring_tree);
     RUN_TEST(subprocess_quiet_timeout_kills_ignoring_tree);
     RUN_TEST(subprocess_windows_job_object_cancellation_quiesces_descendant_tree);
+    RUN_TEST(subprocess_windows_inherited_log_is_deletable_while_a_child_holds_it);
     RUN_TEST(subprocess_windows_job_object_enforces_memory_limit);
     RUN_TEST(subprocess_cancel_grace_is_hard_capped);
     RUN_TEST(subprocess_poll_log_delivery_is_bounded_and_terminal_is_lossless);

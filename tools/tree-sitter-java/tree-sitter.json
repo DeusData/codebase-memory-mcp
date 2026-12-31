@@ -1,0 +1,16 @@
+{
+  "grammars": [
+    {
+      "name": "java",
+      "camelcase": "Java",
+      "scope": "source.java",
+      "path": ".",
+      "file-types": ["java"]
+    }
+  ],
+  "metadata": {
+    "version": "0.23.5-cbm.1",
+    "license": "MIT",
+    "description": "Java grammar with final record pattern components"
+  }
+}

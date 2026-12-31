@@ -6,6 +6,7 @@ enum TokenType {
     DESCENDANT_OP,
     PSEUDO_CLASS_SELECTOR_COLON,
     ERROR_RECOVERY,
+    DECLARATION_COLON, /* cbm (#3234): never emitted, see grammar.js */
 };
 
 static inline void advance(TSLexer *lexer) { lexer->advance(lexer, false); }
@@ -67,6 +68,9 @@ bool tree_sitter_css_external_scanner_scan(void *payload, TSLexer *lexer, const 
             }
             lexer->mark_end(lexer);
             lexer->result_symbol = PSEUDO_CLASS_SELECTOR_COLON;
+            if (!valid_symbols[DECLARATION_COLON]) {
+                return true; /* no declaration can follow: only a pseudo-class */
+            }
 
             // We need a `{` to be a pseudo class selector, a `;` indicates a property.
             // This does not apply if we're in a comment, however.

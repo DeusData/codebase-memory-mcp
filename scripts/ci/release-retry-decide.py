@@ -20,6 +20,9 @@ step is positively known to be retryable. Unknown means stop.
   there is settled by the reconcile step (scripts/ci/rc-reconcile.py), or by
   the maintainer for a stable release. A rejected deployment approval fails
   publish-registries, so a rejection is never retried either.
+* Report-only jobs (the memwaste waste sanitizer) take no part in the decision:
+  they never gate publication, so their failure neither blocks the retry of a
+  failed test leg next to them nor is a reason to retry by itself.
 * Infrastructure steps (job setup, checkout, downloads, toolchain installs,
   uploads, the plan's state collection) and a job that failed without any
   failing step (a lost runner) are retried.
@@ -48,7 +51,15 @@ NEVER_RETRY_FAMILIES = (
     "publish-registries", "publish-final", "publish-mcp-registry",
     "build / select-package", "test / shard-completeness",
 )
-NEVER_RETRY_FAMILY_PREFIXES = ("lint", "security", "codeql", "memwaste")
+NEVER_RETRY_FAMILY_PREFIXES = ("lint", "security", "codeql")
+
+# Report-only jobs: their verdict is evidence for the release notes and never a
+# publication gate (release.yml keeps them out of release-draft's needs). Their
+# failure therefore takes no part in the decision: it neither stops a retry of
+# a failed gate-relevant leg nor causes one. A run whose ONLY failures are
+# report-only is not retried. (`gh run rerun --failed` re-runs them alongside
+# a retried leg; their result stays report-only.)
+REPORT_ONLY_FAMILY_PREFIXES = ("memwaste",)
 
 # Fails only because a test leg it summarizes failed: rerun with that leg.
 DERIVED_FAMILIES = {"test / shard-completeness": "test / "}
@@ -102,6 +113,12 @@ def family_of(job_name):
 def never_retry_family(family):
     return family in NEVER_RETRY_FAMILIES or any(
         family == prefix or family.startswith(prefix + " /") for prefix in NEVER_RETRY_FAMILY_PREFIXES
+    )
+
+
+def report_only_family(family):
+    return any(
+        family == prefix or family.startswith(prefix + " /") for prefix in REPORT_ONLY_FAMILY_PREFIXES
     )
 
 
@@ -164,12 +181,15 @@ def decide(run, jobs, previous_jobs=None):
     if attempt >= MAX_ATTEMPTS:
         return stop(f"attempt {attempt} was the last of {MAX_ATTEMPTS}", attempt)
 
-    current = failures_of(jobs)
+    all_failures = failures_of(jobs)
     for job in jobs:
         if job.get("name") == "publish-final" and job.get("conclusion") == "success":
             return stop("the release is already published; remaining failures are reported", attempt)
-    if not current:
+    if not all_failures:
         return stop("no failed job found", attempt)
+    current = [(job, step) for job, step in all_failures if not report_only_family(family_of(job))]
+    if not current:
+        return stop("only report-only jobs failed; they never gate and are never retried", attempt)
 
     failed_families = {family_of(job) for job, _ in current}
     measurement, infra = [], []

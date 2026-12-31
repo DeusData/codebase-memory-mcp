@@ -31,6 +31,7 @@
 #include "store/store.h"
 #include "foundation/compat.h"
 #include "foundation/log.h"
+#include "sqlite3.h"
 
 #include <math.h>
 #include <stdatomic.h>
@@ -843,6 +844,402 @@ TEST(importance_full_and_incremental_converge_on_same_scores) {
     PASS();
 }
 
+/* Helper: run one SQL statement with optional int64 parameter on a store DB. */
+static int imp_exec_id_sql(cbm_store_t *s, const char *sql, int64_t id) {
+    sqlite3 *db = cbm_store_get_db(s);
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    if (id > 0 && sqlite3_bind_int64(st, 1, id) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return -1;
+    }
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? 0 : -1;
+}
+
+static uint64_t imp_recompute_delta(cbm_store_t *s, const char *project, int *rc_out) {
+    uint64_t before = atomic_load_explicit(&g_importance_store_rows, memory_order_relaxed);
+    *rc_out = cbm_pipeline_importance_recompute_store(s, project);
+    return atomic_load_explicit(&g_importance_store_rows, memory_order_relaxed) - before;
+}
+
+/* REGRESSION (#1889): cbm_pipeline_importance_recompute_store must skip rows
+ * whose formatted %.6f "importance" property is already in place (and rows
+ * whose properties are not a JSON object), updating only rows that actually
+ * change or lack the key. */
+TEST(importance_store_recompute_skips_unchanged_rows) {
+    enum { SYM_COUNT = 20 };
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "proj", "/tmp/proj"), CBM_STORE_OK);
+
+    int64_t ids[SYM_COUNT];
+    for (int i = 0; i < SYM_COUNT; i++) {
+        char name[32];
+        char qn[64];
+        char file[64];
+        snprintf(name, sizeof(name), "f%d", i);
+        snprintf(qn, sizeof(qn), "pkg.f%d", i);
+        snprintf(file, sizeof(file), "pkg/f%d.go", i);
+        const char *props = "{}";
+        if (i == 18) {
+            /* "importance" inside a string VALUE is not a JSON key. */
+            props = "{\"doc\":\"see \\\"importance\\\":0.000000\"}";
+        } else if (i == 19) {
+            /* Non-object properties must be left untouched and skipped. */
+            props = "not json";
+        }
+        cbm_node_t n = {
+            .project = "proj",
+            .label = (i % 3 == 0) ? "Function" : ((i % 3 == 1) ? "Method" : "Class"),
+            .name = name,
+            .qualified_name = qn,
+            .file_path = file,
+            .start_line = 1,
+            .end_line = 2,
+            .properties_json = props,
+        };
+        ids[i] = cbm_store_upsert_node(s, &n);
+        ASSERT_GT(ids[i], 0);
+    }
+    /* Non-symbol node must never be touched. */
+    cbm_node_t file_node = {
+        .project = "proj",
+        .label = "File",
+        .name = "f0.go",
+        .qualified_name = "pkg/f0.go",
+        .file_path = "pkg/f0.go",
+        .properties_json = "{}",
+    };
+    int64_t file_id = cbm_store_upsert_node(s, &file_node);
+    ASSERT_GT(file_id, 0);
+
+    /* Force f17.properties to SQL NULL to cover the NULL -> object path. */
+    ASSERT_EQ(imp_exec_id_sql(s, "UPDATE nodes SET properties = NULL WHERE id = ?1", ids[17]), 0);
+
+    /* f0 gets 4 CALLS (score = 2.0), f1 gets 1 USAGE (score = 1.0). */
+    for (int i = 2; i < 6; i++) {
+        cbm_edge_t e = {
+            .project = "proj",
+            .source_id = ids[i],
+            .target_id = ids[0],
+            .type = "CALLS",
+            .properties_json = "{}",
+        };
+        ASSERT_GT(cbm_store_insert_edge(s, &e), 0);
+    }
+    cbm_edge_t usage = {
+        .project = "proj",
+        .source_id = ids[6],
+        .target_id = ids[1],
+        .type = "USAGE",
+        .properties_json = "{}",
+    };
+    ASSERT_GT(cbm_store_insert_edge(s, &usage), 0);
+
+    /* Run 1: 19 valid/NULL symbol rows need stamping; f19 ("not json") is skipped. */
+    int rc = 0;
+    uint64_t rows1 = imp_recompute_delta(s, "proj", &rc);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ((long long)rows1, 19);
+
+    cbm_node_t got = {0};
+    ASSERT_EQ(cbm_store_find_node_by_id(s, ids[0], &got), CBM_STORE_OK);
+    ASSERT_FLOAT_EQ(imp_value(got.properties_json), 2.0, 1e-6);
+    cbm_node_free_fields(&got);
+
+    ASSERT_EQ(cbm_store_find_node_by_id(s, ids[1], &got), CBM_STORE_OK);
+    ASSERT_FLOAT_EQ(imp_value(got.properties_json), 1.0, 1e-6);
+    cbm_node_free_fields(&got);
+
+    ASSERT_EQ(cbm_store_find_node_by_id(s, ids[17], &got), CBM_STORE_OK);
+    ASSERT_STR_EQ(got.properties_json, "{\"importance\":0.000000}");
+    cbm_node_free_fields(&got);
+
+    ASSERT_EQ(cbm_store_find_node_by_id(s, ids[18], &got), CBM_STORE_OK);
+    ASSERT_STR_EQ(got.properties_json,
+                  "{\"doc\":\"see \\\"importance\\\":0.000000\",\"importance\":0.000000}");
+    cbm_node_free_fields(&got);
+
+    ASSERT_EQ(cbm_store_find_node_by_id(s, ids[19], &got), CBM_STORE_OK);
+    ASSERT_STR_EQ(got.properties_json, "not json");
+    cbm_node_free_fields(&got);
+
+    ASSERT_EQ(cbm_store_find_node_by_id(s, file_id, &got), CBM_STORE_OK);
+    ASSERT_STR_EQ(got.properties_json, "{}");
+    cbm_node_free_fields(&got);
+
+    /* Run 2: warm recompute with zero changes writes 0 rows. */
+    uint64_t rows2 = imp_recompute_delta(s, "proj", &rc);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ((long long)rows2, 0);
+
+    /* Run 3: f0 gains 1 caller (2.0 -> sqrt(5)), f1 loses its only edge (1.0 -> 0.0).
+     * Verifies both score increases and drops to zero (LEFT JOIN intact). */
+    cbm_edge_t add_call = {
+        .project = "proj",
+        .source_id = ids[7],
+        .target_id = ids[0],
+        .type = "CALLS",
+        .properties_json = "{}",
+    };
+    ASSERT_GT(cbm_store_insert_edge(s, &add_call), 0);
+    ASSERT_EQ(imp_exec_id_sql(s, "DELETE FROM edges WHERE target_id = ?1", ids[1]), 0);
+
+    uint64_t rows3 = imp_recompute_delta(s, "proj", &rc);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ((long long)rows3, 2);
+
+    ASSERT_EQ(cbm_store_find_node_by_id(s, ids[0], &got), CBM_STORE_OK);
+    ASSERT_FLOAT_EQ(imp_value(got.properties_json), sqrt(5.0), 1e-6);
+    cbm_node_free_fields(&got);
+
+    ASSERT_EQ(cbm_store_find_node_by_id(s, ids[1], &got), CBM_STORE_OK);
+    ASSERT_FLOAT_EQ(imp_value(got.properties_json), 0.0, 1e-9);
+    cbm_node_free_fields(&got);
+
+    /* Run 4: converged again -> 0 rows. */
+    uint64_t rows4 = imp_recompute_delta(s, "proj", &rc);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ((long long)rows4, 0);
+
+    /* Run 5: formatting & key-position edge cases on 0.0-score symbols.
+     * f2..f4 differ byte-for-byte from set_prop output -> must update (3 rows).
+     * f5 (leading space preserved by set_prop), f6 (middle key, exact value),
+     * and f7 (malformed string value -> set_prop returns NULL) -> must skip. */
+    ASSERT_EQ(imp_exec_id_sql(
+                  s, "UPDATE nodes SET properties = '{\"importance\":0.0}' WHERE id = ?1", ids[2]),
+              0);
+    ASSERT_EQ(
+        imp_exec_id_sql(
+            s, "UPDATE nodes SET properties = '{\"importance\":0.0000000}' WHERE id = ?1", ids[3]),
+        0);
+    ASSERT_EQ(
+        imp_exec_id_sql(
+            s, "UPDATE nodes SET properties = '{\"importance\":0.000000 }' WHERE id = ?1", ids[4]),
+        0);
+    ASSERT_EQ(
+        imp_exec_id_sql(
+            s, "UPDATE nodes SET properties = '{\"importance\": 0.000000}' WHERE id = ?1", ids[5]),
+        0);
+    ASSERT_EQ(
+        imp_exec_id_sql(
+            s, "UPDATE nodes SET properties = '{\"importance\":0.000000,\"tail\":7}' WHERE id = ?1",
+            ids[6]),
+        0);
+    ASSERT_EQ(imp_exec_id_sql(
+                  s,
+                  "UPDATE nodes SET properties = '{\"importance\":\"unterminated}' WHERE id = ?1",
+                  ids[7]),
+              0);
+
+    uint64_t rows5 = imp_recompute_delta(s, "proj", &rc);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ((long long)rows5, 3);
+
+    for (int i = 2; i <= 4; i++) {
+        ASSERT_EQ(cbm_store_find_node_by_id(s, ids[i], &got), CBM_STORE_OK);
+        ASSERT_STR_EQ(got.properties_json, "{\"importance\":0.000000}");
+        cbm_node_free_fields(&got);
+    }
+    ASSERT_EQ(cbm_store_find_node_by_id(s, ids[5], &got), CBM_STORE_OK);
+    ASSERT_STR_EQ(got.properties_json, "{\"importance\": 0.000000}");
+    cbm_node_free_fields(&got);
+
+    ASSERT_EQ(cbm_store_find_node_by_id(s, ids[6], &got), CBM_STORE_OK);
+    ASSERT_STR_EQ(got.properties_json, "{\"importance\":0.000000,\"tail\":7}");
+    cbm_node_free_fields(&got);
+
+    ASSERT_EQ(cbm_store_find_node_by_id(s, ids[7], &got), CBM_STORE_OK);
+    ASSERT_STR_EQ(got.properties_json, "{\"importance\":\"unterminated}");
+    cbm_node_free_fields(&got);
+
+    uint64_t rows6 = imp_recompute_delta(s, "proj", &rc);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ((long long)rows6, 0);
+
+    /* Run 7: generic-name boundary (>= 5 distinct files) updates only that group. */
+    int64_t dup_ids[5];
+    for (int i = 0; i < 5; i++) {
+        char qn[64];
+        char file[64];
+        snprintf(qn, sizeof(qn), "d%d.dup", i);
+        snprintf(file, sizeof(file), "d%d/a.go", i);
+        cbm_node_t n = {
+            .project = "proj",
+            .label = "Function",
+            .name = "dup",
+            .qualified_name = qn,
+            .file_path = file,
+            .properties_json = "{\"importance\":1.000000}",
+        };
+        dup_ids[i] = cbm_store_upsert_node(s, &n);
+        ASSERT_GT(dup_ids[i], 0);
+        cbm_edge_t e = {
+            .project = "proj",
+            .source_id = ids[8],
+            .target_id = dup_ids[i],
+            .type = "CALLS",
+            .properties_json = "{}",
+        };
+        ASSERT_GT(cbm_store_insert_edge(s, &e), 0);
+    }
+
+    uint64_t rows7 = imp_recompute_delta(s, "proj", &rc);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ((long long)rows7, 5);
+    for (int i = 0; i < 5; i++) {
+        ASSERT_EQ(cbm_store_find_node_by_id(s, dup_ids[i], &got), CBM_STORE_OK);
+        ASSERT_FLOAT_EQ(imp_value(got.properties_json), 0.1, 1e-6);
+        cbm_node_free_fields(&got);
+    }
+
+    /* Run 8: another project's unstamped rows are unaffected. */
+    ASSERT_EQ(cbm_store_upsert_project(s, "other", "/tmp/other"), CBM_STORE_OK);
+    cbm_node_t other_node = {
+        .project = "other",
+        .label = "Function",
+        .name = "foreign",
+        .qualified_name = "other.foreign",
+        .file_path = "other/a.go",
+        .properties_json = "{}",
+    };
+    int64_t other_id = cbm_store_upsert_node(s, &other_node);
+    ASSERT_GT(other_id, 0);
+
+    uint64_t rows8 = imp_recompute_delta(s, "proj", &rc);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ((long long)rows8, 0);
+    ASSERT_EQ(cbm_store_find_node_by_id(s, other_id, &got), CBM_STORE_OK);
+    ASSERT_STR_EQ(got.properties_json, "{}");
+    cbm_node_free_fields(&got);
+
+    cbm_store_close(s);
+    PASS();
+}
+
+/* REGRESSION (#1889): end-to-end closure-delta incremental reindex writes only
+ * the symbols whose importance property is missing or changed, not every symbol
+ * in the project, and still matches a cold full index on every symbol. */
+TEST(importance_closure_delta_updates_only_changed_symbols) {
+    enum { CALLERS = 20 };
+    char *tmp = th_mktempdir("cbm_imp_skip");
+    if (!tmp) {
+        FAIL("tmpdir");
+    }
+    char root[512];
+    snprintf(root, sizeof(root), "%s", tmp);
+    char *tmp2 = th_mktempdir("cbm_imp_skipdb");
+    if (!tmp2) {
+        th_rmtree(root);
+        FAIL("tmpdir2");
+    }
+    char dbdir[512];
+    snprintf(dbdir, sizeof(dbdir), "%s", tmp2);
+
+    /* v1: c1..c19 call hot.helper(); c0 imports hot but does not call it yet. */
+    ASSERT_EQ(imp_write_hot_fixture(root, CALLERS, ""), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(root, "c0.py"), "import hot\n\ndef use0():\n    return 1\n"),
+              0);
+
+    char db_incr[600];
+    snprintf(db_incr, sizeof(db_incr), "%s/incr.db", dbdir);
+    cbm_pipeline_t *p1 = cbm_pipeline_new(root, db_incr, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p1);
+    ASSERT_EQ(cbm_pipeline_run(p1), 0);
+    char project[256];
+    snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(p1));
+    cbm_pipeline_free(p1);
+
+    ImpScoreSet v1 = {0};
+    ASSERT_EQ(imp_collect_scores(db_incr, project, &v1), 0);
+    int total_symbols = v1.count;
+    ASSERT_GT(total_symbols, CALLERS);
+    imp_scores_free(&v1);
+
+    /* v2: comment-only edit in hot.py. Only hot.py's 1 symbol is re-inserted
+     * without "importance"; all untouched callers already carry their score. */
+    ASSERT_EQ(th_write_file(TH_PATH(root, "hot.py"), "# comment\ndef helper():\n    return 1\n"),
+              0);
+
+    uint64_t sql0 = atomic_load_explicit(&g_importance_store_rows, memory_order_relaxed);
+    cbm_pipeline_t *p2 = cbm_pipeline_new(root, db_incr, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p2);
+    ASSERT_EQ(cbm_pipeline_run(p2), 0);
+    cbm_incremental_route_t route2 = cbm_pipeline_incremental_test_last_route();
+    cbm_pipeline_free(p2);
+    uint64_t rows_comment =
+        atomic_load_explicit(&g_importance_store_rows, memory_order_relaxed) - sql0;
+    printf("    comment-only edit: route=%d updated=%llu total=%d\n", (int)route2,
+           (unsigned long long)rows_comment, total_symbols);
+    ASSERT_EQ((int)route2, (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ((long long)rows_comment, 1);
+
+    /* v3: body-only edit in c0.py adds a call to hot.helper(). Exactly 2 rows
+     * change: use0 (re-inserted without "importance") and helper (in-degree
+     * increased from 19 to 20). */
+    ASSERT_EQ(th_write_file(TH_PATH(root, "c0.py"),
+                            "import hot\n\ndef use0():\n    return hot.helper()\n"),
+              0);
+
+    sql0 = atomic_load_explicit(&g_importance_store_rows, memory_order_relaxed);
+    cbm_pipeline_t *p3 = cbm_pipeline_new(root, db_incr, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p3);
+    ASSERT_EQ(cbm_pipeline_run(p3), 0);
+    cbm_incremental_route_t route3 = cbm_pipeline_incremental_test_last_route();
+    cbm_pipeline_free(p3);
+    uint64_t rows_call =
+        atomic_load_explicit(&g_importance_store_rows, memory_order_relaxed) - sql0;
+    printf("    body call edit: route=%d updated=%llu total=%d\n", (int)route3,
+           (unsigned long long)rows_call, total_symbols);
+    ASSERT_EQ((int)route3, (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ((long long)rows_call, 2);
+
+    /* A direct warm recompute with no changes writes 0 rows. */
+    cbm_store_t *s = cbm_store_open_path(db_incr);
+    ASSERT_NOT_NULL(s);
+    int rc = 0;
+    uint64_t rows_noop = imp_recompute_delta(s, project, &rc);
+    cbm_store_close(s);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ((long long)rows_noop, 0);
+
+    /* Full-vs-incremental equivalence across every symbol. */
+    char db_full[600];
+    snprintf(db_full, sizeof(db_full), "%s/full.db", dbdir);
+    cbm_pipeline_t *p4 = cbm_pipeline_new(root, db_full, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p4);
+    ASSERT_EQ(cbm_pipeline_run(p4), 0);
+    cbm_pipeline_free(p4);
+
+    ImpScoreSet incr = {0};
+    ImpScoreSet full = {0};
+    ASSERT_EQ(imp_collect_scores(db_incr, project, &incr), 0);
+    ASSERT_EQ(imp_collect_scores(db_full, project, &full), 0);
+
+    int mismatches = 0;
+    for (int i = 0; i < full.count; i++) {
+        double a = full.scores[i];
+        double b = imp_score_of(&incr, full.qns[i]);
+        if (!(fabs(a - b) < 1e-6)) {
+            mismatches++;
+        }
+    }
+    int count_full = full.count;
+    int count_incr = incr.count;
+    imp_scores_free(&incr);
+    imp_scores_free(&full);
+    th_rmtree(root);
+    th_rmtree(dbdir);
+
+    ASSERT_EQ(count_incr, count_full);
+    ASSERT_EQ(mismatches, 0);
+    PASS();
+}
+
 /* ── Cost shape ───────────────────────────────────────────────────────── */
 
 /* The distinct-file count must be computed once per distinct NAME. Computing
@@ -905,6 +1302,8 @@ SUITE(importance) {
     /* Closure-delta route — the store-level recompute. */
     RUN_TEST(importance_closure_delta_keeps_referenced_symbol_sane);
     RUN_TEST(importance_full_and_incremental_converge_on_same_scores);
+    RUN_TEST(importance_store_recompute_skips_unchanged_rows);
+    RUN_TEST(importance_closure_delta_updates_only_changed_symbols);
 
     /* Cost shape. */
     RUN_TEST(importance_distinct_file_count_is_linear_in_group_size);

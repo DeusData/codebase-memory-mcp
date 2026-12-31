@@ -152,6 +152,15 @@ bool gi_zero(gi_guard_t *guard, void *storage, size_t bytes) {
     return true;
 }
 
+/* An odd number of backslashes before a character escapes it. */
+static bool gi_escaped(const char *line, size_t at, gi_guard_t *guard) {
+    size_t first = at;
+    while (first > 0 && gi_work(guard, 1) && line[first - 1] == '\\') {
+        first--;
+    }
+    return (at - first) % 2 != 0;
+}
+
 static bool gi_trim(const char *line, size_t *length, gi_guard_t *guard) {
     while (*length) {
         if (!gi_work(guard, 1)) {
@@ -161,9 +170,12 @@ static bool gi_trim(const char *line, size_t *length, gi_guard_t *guard) {
         if (last != ' ' && last != '\t' && last != '\r') {
             break;
         }
+        if (last == ' ' && gi_escaped(line, *length - 1, guard)) {
+            break;
+        }
         (*length)--;
     }
-    return true;
+    return gi_active(guard);
 }
 
 bool gi_normalize(const char *line, size_t length, gi_view_t *view, gi_guard_t *guard) {

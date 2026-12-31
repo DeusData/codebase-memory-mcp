@@ -31,6 +31,14 @@ int cbm_toml_escape_basic_string(const char *input, char *out, size_t out_size);
  * just after it. Content whose ownership is ambiguous fails closed. */
 int cbm_toml_upsert_managed_block(const char *file_path, const char *begin_marker,
                                   const char *end_marker, const char *block);
+/* Recover a Codex MCP table whose opening marker survived without its closer.
+ * Only a first, contiguous, recognizably owned MCP table is adopted; user
+ * fields and sub-tables are kept and the updated block is published atomically.
+ * Returns 0 with *recovered=1 after recovery, 0 with *recovered=0 when the
+ * normal install path should handle the marker state, or -1 on refusal/error.
+ * Refusal leaves the file untouched; recovered is cleared on every failure. */
+int cbm_toml_recover_codex_mcp(const char *file_path, const char *begin_marker,
+                               const char *end_marker, const char *block, int *recovered);
 /* Removes the whole span between the markers. */
 int cbm_toml_remove_managed_block(const char *file_path, const char *begin_marker,
                                   const char *end_marker);
@@ -51,6 +59,17 @@ int cbm_toml_remove_managed_block_owned(const char *file_path, const char *begin
  * this a successful no-op. */
 int cbm_toml_remove_legacy_table(const char *file_path, const char *table_name,
                                  const char *begin_marker, const char *end_marker);
+
+/* Codex (#2873): as cbm_toml_remove_legacy_table, except that the entry's
+ * tool-approval tables ([<table>.tools.<tool>]) directly below it are part
+ * of it, as an attached table is inside the markers (#2228). Without `wrap`
+ * they are removed with it (uninstall). With `wrap` (install) an owned entry
+ * that has any is not removed: it and they are enclosed in a new marker pair
+ * in the same write, so the managed upsert that follows rewrites that span in
+ * place and keeps them with our entry; one without any is removed as before.
+ * Same return values. */
+int cbm_toml_adopt_legacy_table(const char *file_path, const char *table_name,
+                                const char *begin_marker, const char *end_marker, int wrap);
 
 /* Insert, replace, or remove the array table whose identity assignment equals
  * identity_value. table_name and identity_key must be TOML bare identifiers.

@@ -13,7 +13,10 @@
 #     on two attempts, is deterministic, never retried;
 #   - a test leg that dies before its shard manifest is uploaded also fails
 #     `test / shard-completeness`; that derived failure must not block the
-#     leg's infra retry.
+#     leg's infra retry;
+#   - the first scheduled RC failed a Windows test shard next to the
+#     report-only memwaste job: report-only failures take no part in the
+#     decision, so the test leg is retried.
 # Pinned besides: the attempt cap, the trust checks, never-retry job families
 # (publishing, gates, a rejected approval), infra steps, a lost runner (steps
 # absent or null), the plan's retryable state collection, and that an unknown
@@ -135,9 +138,29 @@ expect("a refusing plan stops", decision(result) == "stop", result)
 # Never-retry families, whatever the step (incl. a rejected approval: publish-registries fails).
 for name in ("build / select-package", "verify", "package-registries", "publish-registries", "release-draft",
              "lint / lint", "security / security-static", "codeql / analyze (c-cpp)", "preflight",
-             "reconcile", "memwaste / event-linux", "test / shard-completeness"):
+             "reconcile", "test / shard-completeness"):
     code, result, _ = decide([job(name, "failure", failing=["Set up job"])])
     expect(f"'{name}' never retries", decision(result) == "stop" and "never retried" in result["reason"], result)
+
+# Report-only jobs (memwaste) take no part in the decision. Real shape: the
+# first scheduled RC (run 47910531169) failed a Windows test shard AND the
+# report-only memwaste job; the decider stopped on memwaste, so the test leg
+# never got its retry.
+MEMWASTE = job("memwaste / event-windows", "failure", failing=["Event lane on this repository"])
+WIN_TEST = job("test / test-windows (windows-latest, CLANG64, x86_64, 1/2)", "failure", failing=["Test"])
+code, result, err = decide(GREEN + [MEMWASTE, WIN_TEST])
+expect("a failed report-only job does not block the test leg's retry",
+       decision(result) == "rerun", f"{code} {result} {err}")
+expect("the retried leg is the test leg only, as measurement", result and result["measurement"] == [
+    {"job": WIN_TEST["name"], "step": "Test"}] and result["infra"] == [], result)
+code, result, _ = decide(GREEN + [MEMWASTE])
+expect("only report-only failures: no retry", decision(result) == "stop" and "report-only" in result["reason"], result)
+code, result, _ = decide(GREEN + [MEMWASTE, job("smoke / smoke-windows (windows-latest, amd64)", "failure",
+                                                  failing=["Security audits"])])
+expect("a gate next to a report-only failure still stops", decision(result) == "stop" and "gate" in result["reason"], result)
+code, result, _ = decide(GREEN + [MEMWASTE, WIN_TEST], previous=GREEN + [MEMWASTE, SOAK_ARM], run_attempt=2)
+expect("a report-only job failing on both attempts is not a repeat failure",
+       decision(result) == "rerun", result)
 
 # A compile step is not on the allowlist: stop.
 code, result, _ = decide(GREEN + [job("build / build-unix (ubuntu-latest, linux, amd64)", "failure", failing=["Build release binary with UI"])])

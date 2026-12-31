@@ -1,0 +1,6 @@
+# Written by `tree-sitter generate`; the tracked copy of the parser is
+# internal/cbm/vendored/grammars/typescript/parser.c (see grammar.js).
+src/parser.c
+src/grammar.json
+src/node-types.json
+src/tree_sitter/

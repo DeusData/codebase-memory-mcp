@@ -40,8 +40,9 @@ typedef struct {
 } CBMIncludeReader;
 
 // Collect conventional export-macro-shaped identifiers (ALL_CAPS ending in
-// _API/_EXPORT/_IMPORT/_DLLEXPORT/_DEPRECATED) from the source, up to max_out
-// unique names. Returns the number of names stored in out.
+// _API/_EXPORT/_IMPORT/_DLLEXPORT/_DEPRECATED, with at most one trailing
+// underscore as in GTEST_API_) from the source, up to max_out unique names.
+// Returns the number of names stored in out.
 int cbm_export_macro_candidates(const char *source, int source_len,
                                 char (*out)[CBM_EXPORT_MACRO_NAME_MAX], int max_out);
 

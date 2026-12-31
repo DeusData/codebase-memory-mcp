@@ -1,0 +1,22 @@
+========================
+A final array component binds inside the record pattern (#1409)
+========================
+
+if (o instanceof Bazz(final byte[] otherContent)) {}
+
+---
+
+(program
+  (if_statement
+    (parenthesized_expression
+      (instanceof_expression
+        (identifier)
+        (record_pattern
+          (identifier)
+          (record_pattern_body
+            (record_pattern_component
+              (array_type
+                (integral_type)
+                (dimensions))
+              (identifier))))))
+    (block)))

@@ -28,6 +28,7 @@
 #define CBM_PIPELINE_PASS_LSP_CROSS_H
 
 #include "cbm.h"
+#include "foundation/mem_core.h"
 /* CBMLSPDef historically lives in lsp/go_lsp.h (not lsp/type_rep.h)
  * — type_rep.h covers the type-representation primitives while
  * go_lsp.h was where the project-wide def descriptor landed first. */
@@ -111,13 +112,18 @@ cbm_type_scope_file_t *cbm_pxc_file_scope(const cbm_pipeline_ctx_t *ctx, CBMLang
                                           int imp_count, const cbm_pxc_packages_t *packages,
                                           CBMArena *scratch);
 
+/* Collector failure distinct from missing configured test-owner definitions.
+ * Every driver must fail the attempt, preserving the serving generation. */
+#define CBM_PXC_DEFS_OVER_BUDGET (-2)
+
 /* Collect a project-wide CBMLSPDef[] from every cached file result.
  * def_modules[i] receives the module QN for files[i] (malloc'd; the
  * caller frees each entry then the array). String fields in the
  * returned CBMLSPDef[] are borrowed from cache[i]->arena and from
  * def_modules[i] — caller must keep both alive while the array is in
  * use. Returns the malloc'd array (free() it) and writes the entry
- * count to *out_count. Returns NULL on alloc failure or when no defs
+ * count to *out_count. A budget refusal returns NULL with
+ * *out_count = CBM_PXC_DEFS_OVER_BUDGET. Returns NULL on alloc failure or when no defs
  * exist. out_def_starts (optional, file_count + 1 entries, caller-owned)
  * receives per-file prefix offsets: file i's defs occupy
  * [out_def_starts[i], out_def_starts[i+1]) — the LSP-surface serializer
@@ -145,6 +151,13 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
                                        int *out_count, int *out_def_starts,
                                        const cbm_pxc_packages_t **out_packages);
 
+/* TypeScript: the one type a field annotation names, for the base-class
+ * resolver: `RendererOptions<HostNode, HostElement>` -> RendererOptions,
+ * `Foo | null` / `Foo | undefined` -> Foo. Anything else (a union of types,
+ * a function or object type, an array, `string`) names no single type of a
+ * project: NULL. */
+const char *cbm_pxc_ts_annotation_type_name(CBMArena *arena, const char *text);
+
 /* Detect TS dialect flags from a relative path. */
 void cbm_pxc_ts_modes(CBMLanguage lang, const char *rel_path, bool *out_js, bool *out_jsx,
                       bool *out_dts);
@@ -157,22 +170,92 @@ void cbm_pxc_ts_modes(CBMLanguage lang, const char *rel_path, bool *out_js, bool
  * allocated empty map. This compatibility projection alone never proves
  * vendor absence: consumers require cbm_pipeline_php_vendor_names_build's
  * separate typed evidence, including completion and full import identities. */
-int cbm_pxc_build_import_map(const cbm_gbuf_t *gbuf, const char *project_name, const char *rel_path,
-                             CBMLanguage lang, const CBMFileResult *result, const char ***out_keys,
+int cbm_pxc_build_import_map(const cbm_gbuf_t *gbuf, const cbm_python_packages_t *packages,
+                             const char *project_name, const char *rel_path, CBMLanguage lang,
+                             const CBMFileResult *result, const char ***out_keys,
                              const char ***out_vals, int *out_count);
 /* As cbm_pxc_build_import_map (which is include_type_only = false, the CALLS
  * map), but with include_type_only also binding annotation-only imports
  * (Python `if TYPE_CHECKING:`), for the consumers that resolve annotations:
  * the Python LSP and the cross-file base/field-type resolution (#1277). */
-int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name,
-                                const char *rel_path, CBMLanguage lang, const CBMFileResult *result,
-                                bool include_type_only, const char ***out_keys,
-                                const char ***out_vals, int *out_count);
+int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const cbm_python_packages_t *packages,
+                                const char *project_name, const char *rel_path, CBMLanguage lang,
+                                const CBMFileResult *result, bool include_type_only,
+                                const char ***out_keys, const char ***out_vals, int *out_count);
+/* The map the parallel route resolves a Python file's CALLS through,
+ * with the reach of the sequential route's CALLS map (pass_calls.c
+ * build_import_map). A value is the node the import resolver named, the
+ * IMPORTS edge's target: for `from pkg import X` re-exported by pkg/__init__.py
+ * that is the package pkg, so every candidate under it is import-reachable,
+ * where cbm_pxc_build_import_map spells pkg.X for the cross-LSP. A local
+ * without an edge reads its definition, else its module, from the extraction
+ * metadata; one the project does not hold gets no entry. Other languages: as
+ * cbm_pxc_build_import_map. Release with cbm_pxc_free_import_map(). */
+int cbm_pxc_build_calls_import_map(const cbm_gbuf_t *gbuf, const cbm_python_packages_t *packages,
+                                   const char *project_name, const char *rel_path, CBMLanguage lang,
+                                   const CBMFileResult *result, const char ***out_keys,
+                                   const char ***out_vals, int *out_count);
 /* True when the file records an annotation-only import (the LSP map then
  * differs from the CALLS map and must be built separately). */
 bool cbm_pxc_result_has_type_only_import(const CBMFileResult *result);
 
 void cbm_pxc_free_import_map(const char **keys, const char **vals, int count);
+
+/* ── JS/TS barrel registry ──
+ *
+ * A JS/TS named import whose IMPORTS edge lands on a barrel (a Folder through
+ * its index file, or a module that only re-exports the name) binds the
+ * definition the barrel's re-export chain reaches. The (barrel, name) ->
+ * definition answers are computed once per pass, after every IMPORTS edge
+ * exists, and the import-map builders of both drivers only read them:
+ *
+ *   new -> scope (per file) and request (per IMPORTS edge, while the edges are created)
+ *       -> resolve (once, all edges exist) -> publish (before resolve starts)
+ *
+ * The published registry is read concurrently by the resolve workers and
+ * freed by the next publish; publish(NULL) at pipeline cleanup frees it. */
+typedef struct CBMTsBarrels CBMTsBarrels;
+
+CBMTsBarrels *cbm_pxc_ts_barrels_new(void);
+void cbm_pxc_ts_barrels_free(CBMTsBarrels *barrels);
+/* Record the member a JS/TS named import binds from `target`, the node its
+ * IMPORTS edge reaches. Default, namespace and re-export records, and other
+ * languages, are ignored. NULL barrels is a no-op. */
+void cbm_pxc_ts_barrels_request(CBMTsBarrels *barrels, const char *rel_path, const CBMImport *imp,
+                                const cbm_gbuf_node_t *target);
+/* One stored edge out of a node: its target (a database id) and properties. */
+typedef struct CBMStoredEdge {
+    int64_t target_id;
+    const char *properties_json;
+} CBMStoredEdge;
+
+/* The edges a closure repair's graph lacks. That repair resolves against
+ * proxies of the unchanged files' nodes, which carry their database ids but
+ * no edges, so the search behind a re-parsed importer reads the IMPORTS of
+ * the unchanged files here, one node at a time as it reaches them. `edges`
+ * writes the `type` edges out of `source_id` into *out (allocated in `arena`,
+ * strings too) and returns their count, -1 on a failure. A partial update that
+ * loads the whole graph lacks only the edges
+ * the purge removed, and uses it for those. NULL in a full build: there the
+ * graph holds every edge. */
+typedef struct CBMTsBarrelStore {
+    int (*edges)(void *ud, int64_t source_id, const char *type, CBMArena *arena,
+                 const CBMStoredEdge **out);
+    void *ud;
+} CBMTsBarrelStore;
+
+/* Keep the import and export lines of a JS/TS file's scope
+ * (CBMFileResult.doc_scope) until the requests are answered. */
+void cbm_pxc_ts_barrels_scope(CBMTsBarrels *barrels, const char *rel_path, const char *scope);
+/* Answer every recorded request from the scopes, this run's and those of
+ * ctx->doc_link_base, and from the IMPORTS edges, the graph's and those of
+ * ctx->ts_barrel_store. */
+void cbm_pxc_ts_barrels_resolve(CBMTsBarrels *barrels, const cbm_pipeline_ctx_t *ctx);
+/* Make `barrels` the registry the import-map builders read (takes ownership
+ * and frees the previous one). */
+void cbm_pxc_ts_barrels_publish(CBMTsBarrels *barrels);
+/* Complexity-gate telemetry: requests answered and walk steps, cumulative. */
+void cbm_pxc_ts_barrel_stats(uint64_t *requests, uint64_t *steps);
 
 /* ── Per-module def index (the gopls "package summary" pattern) ──
  *
@@ -196,16 +279,17 @@ CBMModuleDefIndex *cbm_pxc_build_module_def_index(CBMLSPDef *all_defs, int def_c
 
 void cbm_pxc_free_module_def_index(CBMModuleDefIndex *idx);
 
-/* Return a malloc'd CBMLSPDef[] containing all defs whose
- * def_module_qn matches own_module OR any of imp_qns. For Java/Kotlin
+/* Return a CBM_MEM_CLASS_EXTRACT-allocated CBMLSPDef[] containing all defs
+ * whose def_module_qn matches own_module OR any of imp_qns. For Java/Kotlin
  * callers, also include defs from the same declared package/namespace:
  * JVM same-package references often cross `src/main/java` and
  * `src/main/kotlin` roots without import statements. String fields inside
  * each entry are borrowed from the original all_defs[] arena (caller keeps
- * it alive). Caller frees the returned array with free(). Writes the entry
- * count to *out_count and sets *out_success on every valid selection. A valid
- * empty selection returns NULL with *out_count = 0 and *out_success = true;
- * NULL with *out_success = false means invalid input or allocation failure. */
+ * it alive). Caller frees the returned array with
+ * cbm_free(CBM_MEM_CLASS_EXTRACT, ...). Writes the entry count to *out_count
+ * and sets *out_success on every valid selection. A valid empty selection
+ * returns NULL with *out_count = 0 and *out_success = true; NULL with
+ * *out_success = false means invalid input or allocation failure. */
 CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef *all_defs,
                                         CBMLanguage caller_lang, const char *caller_namespace,
                                         const char *own_module, const char *const *imp_qns,
@@ -215,6 +299,14 @@ CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef 
 /* Work counter for the growth tests: module-entry defs walked and identities
  * followed by the per-file selection's worklist. Test builds only. */
 uint64_t cbm_pxc_test_reach_work(void);
+/* Intervals the Kotlin reach lists keep, summed over runs. Test builds only. */
+uint64_t cbm_pxc_test_kt_intervals(void);
+/* Whether a Kotlin chain's head `name` counts as a top-level property of
+ * `package` (NULL: the default package) for the index: when the package
+ * declares one, and for every name when the set could not be built whole.
+ * Test builds only. */
+bool cbm_pxc_test_kt_package_value(const CBMModuleDefIndex *idx, const char *package,
+                                   const char *name);
 #endif
 
 /* ── Tier 2 full: pre-built per-engine cross-LSP registries ─────
@@ -237,12 +329,19 @@ typedef struct {
 } CBMCrossLspRegistries;
 
 /* Build one row's shared registry over all defs into out->by_engine[engine].
- * False (slot untouched) for a row without an eagerly built registry. */
+ * False (slot untouched) for a row without an eagerly built registry, and
+ * false (slot NULL) when the row builds none for these defs (Kotlin, for a
+ * run without Kotlin definitions). */
 bool cbm_pxc_build_engine_registry(int engine, CBMArena *arena, CBMLSPDef *defs, int def_count,
                                    CBMCrossLspRegistries *out);
 /* Every row's, in row order. */
 void cbm_pxc_build_cross_registries(CBMArena *arena, CBMLSPDef *defs, int def_count,
                                     CBMCrossLspRegistries *out);
+/* Reconcile C++/CUDA CBMLSPDefs after cbm_pipeline_label_cpp_namespace_functions:
+ * a Method relabelled to Function in `gbuf` loses its Method label and synthetic
+ * receiver_type here before cross-LSP registries read it. Call after surface rows
+ * are built so surface hashes remain pure per-file content (#3474). */
+void cbm_pxc_reconcile_cpp_namespace_defs(const cbm_gbuf_t *gbuf, CBMLSPDef *defs, int def_count);
 /* The pre-built registry of the engine serving `lang`, or NULL if none was
  * built (or the language has no engine; r may be NULL). */
 CBMTypeRegistry *cbm_pxc_registry_for_lang(const CBMCrossLspRegistries *r, CBMLanguage lang);

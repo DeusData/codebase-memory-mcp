@@ -1,0 +1,124 @@
+================================================================================
+Generic tagged template with an array type argument (#1975)
+================================================================================
+
+db<Row[]>`SELECT 1`;
+
+--------------------------------------------------------------------------------
+
+(program
+  (expression_statement
+    (call_expression
+      function: (identifier)
+      type_arguments: (type_arguments
+        (array_type
+          (type_identifier)))
+      arguments: (template_string
+        (string_fragment)))))
+
+================================================================================
+Generic tagged template with a substitution (#1975)
+================================================================================
+
+sql<User>`SELECT * FROM users WHERE id = ${id}`;
+
+--------------------------------------------------------------------------------
+
+(program
+  (expression_statement
+    (call_expression
+      function: (identifier)
+      type_arguments: (type_arguments
+        (type_identifier))
+      arguments: (template_string
+        (string_fragment)
+        (template_substitution
+          (identifier))))))
+
+================================================================================
+Generic tagged template on a member, two type arguments (#1975)
+================================================================================
+
+client.query<Order, Params>`a${b}c`;
+
+--------------------------------------------------------------------------------
+
+(program
+  (expression_statement
+    (call_expression
+      function: (member_expression
+        object: (identifier)
+        property: (property_identifier))
+      type_arguments: (type_arguments
+        (type_identifier)
+        (type_identifier))
+      arguments: (template_string
+        (string_fragment)
+        (template_substitution
+          (identifier))
+        (string_fragment)))))
+
+================================================================================
+Control: two comparisons stay binary expressions
+================================================================================
+
+a < b > c;
+
+--------------------------------------------------------------------------------
+
+(program
+  (expression_statement
+    (binary_expression
+      left: (binary_expression
+        left: (identifier)
+        right: (identifier))
+      right: (identifier))))
+
+================================================================================
+Control: a comparison with typeof import stays binary
+================================================================================
+
+a < typeof import('x');
+
+--------------------------------------------------------------------------------
+
+(program
+  (expression_statement
+    (binary_expression
+      left: (identifier)
+      right: (unary_expression
+        argument: (call_expression
+          function: (import)
+          arguments: (arguments
+            (string
+              (string_fragment))))))))
+
+================================================================================
+Control: a plain tagged template keeps its call
+================================================================================
+
+tag`plain`;
+
+--------------------------------------------------------------------------------
+
+(program
+  (expression_statement
+    (call_expression
+      function: (identifier)
+      arguments: (template_string
+        (string_fragment)))))
+
+================================================================================
+Control: a bare instantiation expression stays one
+================================================================================
+
+f<T>;
+
+--------------------------------------------------------------------------------
+
+(program
+  (expression_statement
+    (instantiation_expression
+      (identifier)
+      type_arguments: (type_arguments
+        (type_identifier)))))

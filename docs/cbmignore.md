@@ -28,11 +28,12 @@ comments, and trailing whitespace is trimmed.
 |---|---|
 | `*` | matches any run of characters, except `/` |
 | `?` | matches exactly one character, except `/` |
-| `**` | matches across directory boundaries (`**/name`, `dir/**`, `a/**/b`) |
-| `[abc]`, `[a-z]` | character classes; `[!a-z]` / `[^a-z]` negate the class |
+| `**` | matches across directory boundaries (`**/name`, `dir/**`, `a/**/b`) when it is a whole path component; elsewhere (`src/**.c`) it acts like `*` |
+| `[abc]`, `[a-z]` | character classes; `[!a-z]` / `[^a-z]` negate the class; `[[:digit:]]` and the other POSIX classes work, and a leading `]` is a member (`[]a]`) |
 | trailing `/` | pattern matches **directories only** |
 | `/` anywhere else | anchors the pattern to the repo root |
 | no `/` in pattern | matches the file/directory name at **any depth** |
+| `\` | takes the next character literally (`\#notes`, `\[draft\]`); `\ ` keeps a trailing space |
 | leading `!` | negation — re-includes a previously matched path; the **last matching pattern wins** |
 
 Examples:

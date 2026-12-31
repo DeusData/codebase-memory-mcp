@@ -2,6 +2,7 @@
  * test_platform.c — RED phase tests for foundation/platform.
  */
 #include "test_framework.h"
+#include "test_helpers.h"
 #include "../src/foundation/compat.h" /* cbm_setenv / cbm_unsetenv (Windows-portable) */
 #include "../src/foundation/compat_fs.h"
 #include "../src/foundation/compat_regex.h"
@@ -690,6 +691,93 @@ TEST(platform_file_size) {
     PASS();
 }
 
+TEST(platform_storage_measurement_uses_logical_bytes_without_following_links) {
+    char *root = th_mktempdir("cbm_storage_measure");
+    ASSERT_NOT_NULL(root);
+    ASSERT_TRUE(cbm_mkdir_p(TH_PATH(root, "nested"), 0700));
+    ASSERT_EQ(th_write_file(TH_PATH(root, "first.bin"), "12345"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(root, "nested/second.bin"), "1234567"), 0);
+#ifndef _WIN32
+    ASSERT_EQ(symlink("/dev/null", TH_PATH(root, "external-link")), 0);
+#endif
+    uint64_t bytes = 0;
+    uint64_t free_bytes = 0;
+    ASSERT_TRUE(cbm_directory_size_bytes(root, &bytes));
+    ASSERT_EQ(bytes, 12);
+    ASSERT_TRUE(cbm_filesystem_free_bytes(root, &free_bytes));
+    ASSERT_GT(free_bytes, 0);
+    th_cleanup(root);
+    PASS();
+}
+
+TEST(platform_db_artifact_measurement_saturates_and_counts_sidecars) {
+    char *root = th_mktempdir("cbm_storage_db_artifacts");
+    ASSERT_NOT_NULL(root);
+    char db[CBM_SZ_4K];
+    (void)snprintf(db, sizeof(db), "%s/project.db", root);
+    ASSERT_EQ(th_write_file(db, "12345"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(root, "project.db-wal"), "1234567"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(root, "project.db-shm"), "123"), 0);
+    uint64_t bytes = 0;
+    ASSERT_TRUE(cbm_db_artifact_bytes(db, &bytes));
+    ASSERT_EQ(bytes, 15);
+    ASSERT_EQ(th_write_file(TH_PATH(root, "project.db.stage.task123.ABCDEF"), "12345678901"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(root, "project.db.stage.task123.ABCDEF-wal"), "1234567890123"),
+              0);
+    ASSERT_EQ(th_write_file(TH_PATH(root, "project.db.stage.other456.ABCDEF"), "unrelated"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(root, "worker.log"), "12"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(root, "worker.response"), "123"), 0);
+    ASSERT_TRUE(cbm_index_task_temp_bytes(db, "task123", TH_PATH(root, "worker.log"),
+                                          TH_PATH(root, "worker.response"), &bytes));
+    ASSERT_EQ(bytes, 29);
+    ASSERT_TRUE(cbm_index_staging_cleanup(db, "task123"));
+    ASSERT_FALSE(cbm_file_exists(TH_PATH(root, "project.db.stage.task123.ABCDEF")));
+    ASSERT_FALSE(cbm_file_exists(TH_PATH(root, "project.db.stage.task123.ABCDEF-wal")));
+    ASSERT_TRUE(cbm_file_exists(TH_PATH(root, "project.db.stage.other456.ABCDEF")));
+    ASSERT_TRUE(cbm_file_exists(db));
+    ASSERT_TRUE(cbm_file_exists(TH_PATH(root, "worker.log")));
+    th_cleanup(root);
+    PASS();
+}
+
+#ifndef _WIN32
+TEST(platform_task_temp_measurement_supports_relative_database_paths) {
+    char *root = th_mktempdir("cbm_task_temp_relative");
+    ASSERT_NOT_NULL(root);
+    char saved_cwd[CBM_SZ_4K];
+    ASSERT_NOT_NULL(getcwd(saved_cwd, sizeof(saved_cwd)));
+    ASSERT_EQ(chdir(root), 0);
+
+    int write_rc = th_write_file("project.db.stage.task123.ABCDEF", "12345");
+    int wal_rc = th_write_file("project.db.stage.task123.ABCDEF-wal", "123456");
+    int other_rc = th_write_file("project.db.stage.other456.ABCDEF", "unrelated");
+    int log_rc = th_write_file("worker.log", "123");
+    int response_rc = th_write_file("worker.response", "1234");
+    uint64_t bytes = 0;
+    bool measured =
+        cbm_index_task_temp_bytes("project.db", "task123", "worker.log", "worker.response", &bytes);
+    bool cleaned = cbm_index_staging_cleanup("project.db", "task123");
+    bool own_stage_removed = !cbm_file_exists("project.db.stage.task123.ABCDEF") &&
+                             !cbm_file_exists("project.db.stage.task123.ABCDEF-wal");
+    bool other_stage_preserved = cbm_file_exists("project.db.stage.other456.ABCDEF");
+    int restore_rc = chdir(saved_cwd);
+    th_cleanup(root);
+
+    ASSERT_EQ(write_rc, 0);
+    ASSERT_EQ(wal_rc, 0);
+    ASSERT_EQ(other_rc, 0);
+    ASSERT_EQ(log_rc, 0);
+    ASSERT_EQ(response_rc, 0);
+    ASSERT_TRUE(measured);
+    ASSERT_EQ(bytes, 18);
+    ASSERT_TRUE(cleaned);
+    ASSERT_TRUE(own_stage_removed);
+    ASSERT_TRUE(other_stage_preserved);
+    ASSERT_EQ(restore_rc, 0);
+    PASS();
+}
+#endif
+
 TEST(platform_mmap) {
     /* mmap this test file and verify first bytes */
     size_t sz = 0;
@@ -712,6 +800,7 @@ TEST(platform_mmap_nonexistent) {
 typedef struct {
     const char *home;
     const char *cache;
+    const char *tmpdir;
     atomic_int *ready;
     atomic_int *release;
 } platform_path_thread_result_t;
@@ -720,6 +809,7 @@ static void *platform_capture_path_buffers(void *opaque) {
     platform_path_thread_result_t *result = opaque;
     result->home = cbm_get_home_dir();
     result->cache = cbm_resolve_cache_dir();
+    result->tmpdir = cbm_tmpdir();
     atomic_fetch_add_explicit(result->ready, 1, memory_order_release);
     while (atomic_load_explicit(result->release, memory_order_acquire) == 0) {
         cbm_usleep(1000);
@@ -731,12 +821,26 @@ static void *platform_capture_path_buffers(void *opaque) {
  * retain their historical return-pointer API, but each live thread needs
  * separate storage; process-global mutable buffers are a C data race. */
 TEST(platform_path_helpers_use_per_thread_storage) {
+#ifdef _WIN32
+    const char *tmp_env = "TEMP";
+#else
+    const char *tmp_env = "TMPDIR";
+#endif
     const char *saved_home = getenv("HOME");
     const char *saved_cache = getenv("CBM_CACHE_DIR");
+    const char *saved_tmp = getenv(tmp_env);
     char *saved_home_copy = saved_home ? strdup(saved_home) : NULL;
     char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    char *saved_tmp_copy = saved_tmp ? strdup(saved_tmp) : NULL;
     ASSERT_EQ(cbm_setenv("HOME", "/tmp/cbm-platform-thread-home", 1), 0);
     ASSERT_EQ(cbm_setenv("CBM_CACHE_DIR", "/tmp/cbm-platform-thread-cache", 1), 0);
+#ifdef _WIN32
+    ASSERT_EQ(cbm_setenv(tmp_env, "/tmp/cbm-platform-thread-tmp", 1), 0);
+#else
+    char tmp_thread_dir[256] = "/tmp/cbm-platform-thread-tmp-XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp_thread_dir));
+    ASSERT_EQ(cbm_setenv(tmp_env, tmp_thread_dir, 1), 0);
+#endif
 
     atomic_int ready;
     atomic_int release;
@@ -761,6 +865,8 @@ TEST(platform_path_helpers_use_per_thread_storage) {
         both_ready && results[0].home && results[1].home && results[0].home != results[1].home;
     bool separate_cache =
         both_ready && results[0].cache && results[1].cache && results[0].cache != results[1].cache;
+    bool separate_tmp = both_ready && results[0].tmpdir && results[1].tmpdir &&
+                        results[0].tmpdir != results[1].tmpdir;
     atomic_store_explicit(&release, 1, memory_order_release);
     if (started0) {
         (void)cbm_thread_join(&threads[0]);
@@ -779,16 +885,129 @@ TEST(platform_path_helpers_use_per_thread_storage) {
     } else {
         (void)cbm_unsetenv("CBM_CACHE_DIR");
     }
+    if (saved_tmp_copy) {
+        (void)cbm_setenv(tmp_env, saved_tmp_copy, 1);
+    } else {
+        (void)cbm_unsetenv(tmp_env);
+    }
+#ifndef _WIN32
+    (void)cbm_rmdir(tmp_thread_dir);
+#endif
     free(saved_home_copy);
     free(saved_cache_copy);
+    free(saved_tmp_copy);
 
     ASSERT_TRUE(started0);
     ASSERT_TRUE(started1);
     ASSERT_TRUE(both_ready);
     ASSERT_TRUE(separate_home);
     ASSERT_TRUE(separate_cache);
+    ASSERT_TRUE(separate_tmp);
     PASS();
 }
+
+#ifndef _WIN32
+/* cbm_tmpdir() honors $TMPDIR on POSIX when set, non-empty, absolute, and
+ * within path limits, stripping trailing slashes (like macOS's /var/folders/.../T/)
+ * while preserving "/", and falling back to "/tmp" otherwise. */
+TEST(platform_tmpdir_honors_env_and_sanitizes_posix) {
+    const char *saved = getenv("TMPDIR");
+    char *saved_copy = saved ? strdup(saved) : NULL;
+
+    char real_dir[256] = "/tmp/cbm-tmpdir-test-XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(real_dir));
+    char reg_file[320];
+    snprintf(reg_file, sizeof(reg_file), "%s/not-a-dir", real_dir);
+    FILE *rf = fopen(reg_file, "wb");
+    ASSERT_NOT_NULL(rf);
+    (void)fclose(rf);
+    char nonexistent[320];
+    snprintf(nonexistent, sizeof(nonexistent), "%s/does-not-exist", real_dir);
+    char with_slash[320];
+    snprintf(with_slash, sizeof(with_slash), "%s/", real_dir);
+    char with_slashes[320];
+    snprintf(with_slashes, sizeof(with_slashes), "%s///", real_dir);
+
+    bool unset_ok = false;
+    bool empty_ok = false;
+    bool relative_ok = false;
+    bool nonexistent_ok = false;
+    bool regular_file_ok = false;
+    bool absolute_ok = false;
+    bool shared_stays_fixed_ok = false;
+    bool trailing_ok = false;
+    bool multi_trailing_ok = false;
+    bool root_ok = false;
+    bool multi_root_ok = false;
+    bool oversized_ok = false;
+
+    if (cbm_unsetenv("TMPDIR") == 0) {
+        unset_ok = strcmp(cbm_tmpdir(), "/tmp") == 0;
+    }
+    if (cbm_setenv("TMPDIR", "", 1) == 0) {
+        empty_ok = strcmp(cbm_tmpdir(), "/tmp") == 0;
+    }
+    if (cbm_setenv("TMPDIR", "relative/tmp", 1) == 0) {
+        relative_ok = strcmp(cbm_tmpdir(), "/tmp") == 0;
+    }
+    if (cbm_setenv("TMPDIR", nonexistent, 1) == 0) {
+        nonexistent_ok = strcmp(cbm_tmpdir(), "/tmp") == 0;
+    }
+    if (cbm_setenv("TMPDIR", reg_file, 1) == 0) {
+        regular_file_ok = strcmp(cbm_tmpdir(), "/tmp") == 0;
+    }
+    if (cbm_setenv("TMPDIR", real_dir, 1) == 0) {
+        absolute_ok = strcmp(cbm_tmpdir(), real_dir) == 0;
+        shared_stays_fixed_ok = strcmp(cbm_shared_tmpdir(), "/tmp") == 0;
+    }
+    if (cbm_setenv("TMPDIR", with_slash, 1) == 0) {
+        trailing_ok = strcmp(cbm_tmpdir(), real_dir) == 0;
+    }
+    if (cbm_setenv("TMPDIR", with_slashes, 1) == 0) {
+        multi_trailing_ok = strcmp(cbm_tmpdir(), real_dir) == 0;
+    }
+    if (cbm_setenv("TMPDIR", "/", 1) == 0) {
+        root_ok = strcmp(cbm_tmpdir(), "/") == 0;
+    }
+    if (cbm_setenv("TMPDIR", "///", 1) == 0) {
+        multi_root_ok = strcmp(cbm_tmpdir(), "/") == 0;
+    }
+    size_t oversized_len = 5000U;
+    char *oversized = malloc(oversized_len + 1U);
+    if (oversized) {
+        memcpy(oversized, "/tmp/", 5U);
+        memset(oversized + 5U, 'x', oversized_len - 5U);
+        oversized[oversized_len] = '\0';
+        if (cbm_setenv("TMPDIR", oversized, 1) == 0) {
+            oversized_ok = strcmp(cbm_tmpdir(), "/tmp") == 0;
+        }
+        free(oversized);
+    }
+
+    if (saved_copy) {
+        (void)cbm_setenv("TMPDIR", saved_copy, 1);
+    } else {
+        (void)cbm_unsetenv("TMPDIR");
+    }
+    free(saved_copy);
+    (void)unlink(reg_file);
+    (void)cbm_rmdir(real_dir);
+
+    ASSERT_TRUE(unset_ok);
+    ASSERT_TRUE(empty_ok);
+    ASSERT_TRUE(relative_ok);
+    ASSERT_TRUE(nonexistent_ok);
+    ASSERT_TRUE(regular_file_ok);
+    ASSERT_TRUE(absolute_ok);
+    ASSERT_TRUE(shared_stays_fixed_ok);
+    ASSERT_TRUE(trailing_ok);
+    ASSERT_TRUE(multi_trailing_ok);
+    ASSERT_TRUE(root_ok);
+    ASSERT_TRUE(multi_root_ok);
+    ASSERT_TRUE(oversized_ok);
+    PASS();
+}
+#endif
 
 /* A configured cache root is an identity boundary. Truncating an oversized
  * value and silently using the prefix would admit/log one root while placing
@@ -1488,7 +1707,28 @@ TEST(platform_lower_cpu_priority_nices_the_process) {
 #endif
 }
 
+#ifdef _WIN32
+/* The suites run on the main thread, whose stack main() commits up front
+ * (tf_commit_main_stack in test_main.c): only the last 64 KiB and the guard
+ * page may still be missing. Without that, Windows has committed little more
+ * than the pages used so far. */
+TEST(platform_windows_runner_main_stack_is_committed) {
+    const NT_TIB *tib = (const NT_TIB *)NtCurrentTeb();
+    MEMORY_BASIC_INFORMATION info;
+    ASSERT_TRUE(VirtualQuery((LPCVOID)tib->StackLimit, &info, sizeof(info)) != 0);
+    uintptr_t reserved_low = (uintptr_t)info.AllocationBase;
+    uintptr_t committed_low = (uintptr_t)tib->StackLimit;
+    ASSERT_TRUE(committed_low >= reserved_low);
+    ASSERT_TRUE(committed_low - reserved_low <= (uintptr_t)128 * 1024);
+    ASSERT_TRUE((uintptr_t)tib->StackBase - reserved_low >= (uintptr_t)1024 * 1024);
+    PASS();
+}
+#endif
+
 SUITE(platform) {
+#ifdef _WIN32
+    RUN_TEST(platform_windows_runner_main_stack_is_committed);
+#endif
     RUN_TEST(platform_file_apis_survive_max_path_overflow);
     RUN_TEST(platform_mkdir_p_follows_own_symlink_only_when_opted_in);
     RUN_TEST(platform_mkdir_p_symlink_trust_is_bounded_by_owner_and_mode);
@@ -1508,9 +1748,17 @@ SUITE(platform) {
     RUN_TEST(platform_file_exists);
     RUN_TEST(platform_is_dir);
     RUN_TEST(platform_file_size);
+    RUN_TEST(platform_storage_measurement_uses_logical_bytes_without_following_links);
+    RUN_TEST(platform_db_artifact_measurement_saturates_and_counts_sidecars);
+#ifndef _WIN32
+    RUN_TEST(platform_task_temp_measurement_supports_relative_database_paths);
+#endif
     RUN_TEST(platform_mmap);
     RUN_TEST(platform_mmap_nonexistent);
     RUN_TEST(platform_path_helpers_use_per_thread_storage);
+#ifndef _WIN32
+    RUN_TEST(platform_tmpdir_honors_env_and_sanitizes_posix);
+#endif
     RUN_TEST(platform_cache_dir_rejects_truncated_override);
 #ifdef _WIN32
     RUN_TEST(platform_setenv_preserves_utf8_in_wide_environment);

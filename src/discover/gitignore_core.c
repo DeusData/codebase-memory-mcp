@@ -1,5 +1,8 @@
 #include "discover/gitignore_internal.h"
 
+#include <ctype.h>
+#include <string.h>
+
 /* These recursive functions and annotations move unchanged in identity from
  * gitignore.c. A NULL guard preserves the legacy budget/fallback behavior. */
 static bool glob_match(const char *pat, const char *str, int *budget,
@@ -44,6 +47,44 @@ static bool glob_match_star(const char *pat, const char *str, int *budget,
     }
 }
 
+/* True when ch belongs to the named POSIX class, for ASCII only as in git.
+ * *known reports whether the name exists. */
+static bool posix_class_has(const char *name, size_t length, char ch, bool *known) {
+    static const struct {
+        const char *name;
+        int (*has)(int);
+    } classes[] = {
+        {"alnum", isalnum}, {"alpha", isalpha}, {"blank", isblank}, {"cntrl", iscntrl},
+        {"digit", isdigit}, {"graph", isgraph}, {"lower", islower}, {"print", isprint},
+        {"punct", ispunct}, {"space", isspace}, {"upper", isupper}, {"xdigit", isxdigit},
+    };
+    for (size_t i = 0; i < sizeof(classes) / sizeof(classes[0]); i++) {
+        if (strlen(classes[i].name) == length && memcmp(classes[i].name, name, length) == 0) {
+            *known = true;
+            unsigned char byte = (unsigned char)ch;
+            return byte < 0x80 && classes[i].has(byte) != 0;
+        }
+    }
+    *known = false;
+    return false;
+}
+
+/* pat is after "[:". Returns the ':' of the closing ":]", or NULL when the
+ * next ']' does not close a class name, so the '[' is an ordinary member.
+ * *next_close keeps where that ']' (or the end of the pattern) is, so many "[:"
+ * before the same one look for it once. */
+static const char *posix_class_end(const char *pat, const char **next_close, gi_guard_t *guard) {
+    const char *end = *next_close && *next_close >= pat ? *next_close : pat;
+    while (*end && *end != ']') {
+        if (!gi_work(guard, 1)) {
+            return NULL;
+        }
+        end++;
+    }
+    *next_close = end;
+    return *end && end > pat && end[-1] == ':' ? end - 1 : NULL;
+}
+
 static bool glob_match_charclass(const char *pat, char ch, const char **pat_out,
                                  gi_guard_t *guard) {
     bool negate_class = false;
@@ -53,27 +94,45 @@ static bool glob_match_charclass(const char *pat, char ch, const char **pat_out,
     }
     bool matched = false;
     char prev = 0;
-    while (*pat && *pat != ']') {
+    const char *next_close = NULL;
+    /* A ']' in first position is a member, not the end of the class. */
+    for (bool first = true; *pat && (first || *pat != ']'); first = false) {
         if (!gi_work(guard, 1)) {
             return false;
         }
-        if (*pat == '-' && prev && pat[1] && pat[1] != ']') {
+        const char *name_end =
+            *pat == '[' && pat[1] == ':' ? posix_class_end(pat + 2, &next_close, guard) : NULL;
+        if (name_end) {
+            bool known = false;
+            if (posix_class_has(pat + 2, (size_t)(name_end - pat) - 2, ch, &known)) {
+                matched = true;
+            }
+            if (!known) {
+                return false;
+            }
+            prev = 0;
+            pat = name_end + 2;
+            continue;
+        }
+        bool range = *pat == '-' && prev && pat[1] && pat[1] != ']';
+        if (range) {
             pat++;
             if (!gi_work(guard, 1)) {
                 return false;
             }
-            if (ch >= prev && ch <= *pat) {
-                matched = true;
-            }
-            prev = *pat;
-            pat++;
-        } else {
-            if (ch == *pat) {
-                matched = true;
-            }
-            prev = *pat;
-            pat++;
         }
+        if (*pat == '\\') {
+            pat++;
+            if (!*pat) {
+                return false;
+            }
+        }
+        if (range ? ch >= prev && ch <= *pat : ch == *pat) {
+            matched = true;
+        }
+        /* The end of a range does not start another one. */
+        prev = range ? 0 : *pat;
+        pat++;
     }
     if (*pat != ']') {
         return false;
@@ -83,15 +142,32 @@ static bool glob_match_charclass(const char *pat, char ch, const char **pat_out,
     return negate_class ? !matched : matched;
 }
 
-static bool glob_match_doublestar(const char *pat, const char *str, int *budget,
+/* pat is at a '*'. As in git, a run of two or more stars crosses '/' only when
+ * it is a whole path component; any other run is an ordinary '*'. Like git, an
+ * escaped '/' also ends the component, but the run then matches at least up to
+ * a '/' and never zero directories. */
+static bool glob_match_doublestar(const char *pat, const char *str, bool component_start,
+                                  int *budget,
                                   gi_guard_t *guard) { // NOLINT(misc-no-recursion)
-    if (pat[2] == '/') {
-        return glob_match_doublestar_slash(pat + 3, str, budget, guard);
+    const char *end = pat;
+    while (*end == '*') {
+        if (!gi_work(guard, 1)) {
+            return false;
+        }
+        end++;
     }
-    if (pat[2] == '\0') {
-        return true;
+    if (component_start && end - pat > 1) {
+        if (*end == '\0') {
+            return true;
+        }
+        if (*end == '/') {
+            return glob_match_doublestar_slash(end + 1, str, budget, guard);
+        }
+        if (*end == '\\' && end[1] == '/') {
+            return glob_match_doublestar_any(end, str, budget, guard);
+        }
     }
-    return glob_match_doublestar_any(pat + 2, str, budget, guard);
+    return glob_match_star(end, str, budget, guard);
 }
 
 static bool glob_match(const char *pat, const char *str, int *budget,
@@ -108,17 +184,17 @@ static bool glob_match(const char *pat, const char *str, int *budget,
         }
         guard->depth++;
     }
+    const char *start = pat;
     bool matched = false;
     while (*pat && *str) {
         if (!gi_work(guard, 1)) {
             goto done;
         }
-        if (pat[0] == '*' && pat[1] == '*') {
-            matched = glob_match_doublestar(pat, str, budget, guard);
-            goto done;
-        }
         if (*pat == '*') {
-            matched = glob_match_star(pat + 1, str, budget, guard);
+            /* A recursive call never starts inside a run of stars, so a run at
+             * `start` follows a '/' or begins the pattern. */
+            matched =
+                glob_match_doublestar(pat, str, pat == start || pat[-1] == '/', budget, guard);
             goto done;
         }
         if (*pat == '?') {
@@ -137,6 +213,11 @@ static bool glob_match(const char *pat, const char *str, int *budget,
             pat = next;
             str++;
             continue;
+        }
+        /* A backslash makes the next character literal; a trailing one leaves
+         * the NUL here, which matches nothing. */
+        if (*pat == '\\') {
+            pat++;
         }
         if (*pat != *str) {
             goto done;

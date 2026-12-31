@@ -7,6 +7,7 @@
  * indirectly via the integration test that builds a tmp tsconfig tree.
  */
 #include "test_framework.h"
+#include "test_helpers.h"
 #include "../src/pipeline/path_alias.h"
 #include "../src/foundation/compat.h"
 #include "../src/foundation/compat_fs.h"
@@ -554,6 +555,313 @@ TEST(path_alias_loader_skips_junction) {
     PASS();
 }
 #endif
+/* ── Solution tsconfig referencing sibling configs (#3405) ─────── */
+
+#define SOL_ROOT                                                        \
+    "{\"files\":[],\"references\":[{\"path\":\"./tsconfig.app.json\"}," \
+    "{\"path\":\"tsconfig.tools.json\"},{\"path\":\"./tsconfig.x.json\"}]}"
+#define SOL_APP                                                                             \
+    "{ /* app */ \"compilerOptions\": {\"paths\": {\"@theme/*\": [\"./src/styles/*\"]}},\n" \
+    "  \"include\": [\"./src/\"], }\n"
+#define SOL_TOOLS                                                      \
+    "{\"compilerOptions\":{\"paths\":{\"@theme/*\":[\"./tools/styles/" \
+    "*\"]}},\"include\":[\"tools\"]}"
+
+/* A solution root, the app (src) and tools siblings, and a third sibling x.
+ * src/pages/index.ts exists, so src/pages is a real nested directory. */
+static void sol_write(const char *dir, const char *root, const char *x) {
+    th_write_file(TH_PATH(dir, "tsconfig.json"), root);
+    th_write_file(TH_PATH(dir, "tsconfig.app.json"), SOL_APP);
+    th_write_file(TH_PATH(dir, "tsconfig.tools.json"), SOL_TOOLS);
+    th_write_file(TH_PATH(dir, "tsconfig.x.json"), x);
+    th_write_file(TH_PATH(dir, "src/pages/index.ts"), "export {};");
+    th_write_file(TH_PATH(dir, "tools/a.ts"), "export {};");
+}
+
+static const char *sol_resolve(const cbm_path_alias_collection_t *coll, const char *file,
+                               char *out) {
+    const cbm_path_alias_map_t *m = cbm_path_alias_find_for_file(coll, file);
+    return cbm_path_alias_resolve_into(m, "@theme/p", out, CBM_PATH_ALIAS_RESULT_MAX) ? out : NULL;
+}
+
+/* Each mapped sibling owns only its literal include directory; a disjoint
+ * file include that is not in the snapshot (vite.config.ts) claims nothing. */
+TEST(path_alias_solution_scopes_follow_literal_includes) {
+    char *dir = th_mktempdir("cbm_palias_sol");
+    ASSERT_NOT_NULL(dir);
+    sol_write(dir, SOL_ROOT, "{\"include\":[\"vite.config.ts\"]}");
+    cbm_path_alias_collection_t *coll = cbm_load_path_aliases_excluded(dir, NULL, 0);
+    ASSERT_NOT_NULL(coll);
+    char out[CBM_PATH_ALIAS_RESULT_MAX];
+    ASSERT_STR_EQ(sol_resolve(coll, "src/pages/index.ts", out), "src/styles/p");
+    ASSERT_STR_EQ(sol_resolve(coll, "tools/a.ts", out), "tools/styles/p");
+    ASSERT_NULL(cbm_path_alias_find_for_file(coll, "unrelated/other.ts"));
+    ASSERT_NULL(cbm_path_alias_find_for_file(coll, "vite.config.ts"));
+    ASSERT_EQ(coll->solution_ref_count, 3);
+    cbm_path_alias_collection_free(coll);
+    th_cleanup(dir);
+    PASS();
+}
+
+/* Overlapping or unknown membership of any referenced sibling: no scope for
+ * the whole solution. Only forward-slash include spellings are accepted, so
+ * "src\\pages" (one backslash once parsed) is unproven, not a disjoint
+ * missing path although TypeScript includes src/pages/index.ts there. */
+TEST(path_alias_solution_overlap_and_unknown_membership_yield_nothing) {
+    static const char *const x_configs[] = {
+        "{\"include\":[\"src/pages\"]}",             /* nested in src */
+        "{\"include\":[\"src\\\\pages\"]}",          /* backslash spelling of the same */
+        "{\"include\":[\"src/gen.ts\"]}",            /* absent, inside src */
+        "{\"include\":[\"tools/*\"]}",               /* glob */
+        "{\"include\":[\"x\"],\"exclude\":[\"y\"]}", /* exclude */
+    };
+    for (size_t i = 0; i < sizeof(x_configs) / sizeof(x_configs[0]); i++) {
+        char *dir = th_mktempdir("cbm_palias_ovl");
+        ASSERT_NOT_NULL(dir);
+        sol_write(dir, SOL_ROOT, x_configs[i]);
+        cbm_path_alias_collection_t *coll = cbm_load_path_aliases_excluded(dir, NULL, 0);
+        char out[CBM_PATH_ALIAS_RESULT_MAX];
+        if (coll && (sol_resolve(coll, "src/pages/index.ts", out) ||
+                     sol_resolve(coll, "tools/a.ts", out))) {
+            fprintf(stderr, "  case %zu still supplied an alias\n", i);
+            ASSERT_TRUE(0);
+        }
+        cbm_path_alias_collection_free(coll);
+        th_cleanup(dir);
+    }
+    /* A reference name holding a separator is not a direct sibling. */
+    char *dir = th_mktempdir("cbm_palias_sep");
+    ASSERT_NOT_NULL(dir);
+    sol_write(dir,
+              "{\"files\":[],\"references\":[{\"path\":\"./tsconfig.app.json\"},"
+              "{\"path\":\"sub\\\\tsconfig.tools.json\"}]}",
+              "{}");
+    cbm_path_alias_collection_t *coll = cbm_load_path_aliases_excluded(dir, NULL, 0);
+    ASSERT_NOT_NULL(coll);
+    ASSERT_EQ(coll->solution_ref_count, 1);
+    char out[CBM_PATH_ALIAS_RESULT_MAX];
+    ASSERT_NULL(sol_resolve(coll, "src/pages/index.ts", out));
+    cbm_path_alias_collection_free(coll);
+    th_cleanup(dir);
+    PASS();
+}
+
+/* A real config inside the included directory is nearer and wins; an
+ * excluded directory is never claimed. */
+TEST(path_alias_solution_keeps_nearer_config_and_exclusions) {
+    char *dir = th_mktempdir("cbm_palias_near");
+    ASSERT_NOT_NULL(dir);
+    sol_write(dir, SOL_ROOT, "{\"include\":[\"vite.config.ts\"]}");
+    th_write_file(TH_PATH(dir, "src/pages/tsconfig.json"),
+                  "{\"compilerOptions\":{\"paths\":{\"@theme/*\":[\"./local/*\"]}}}");
+    cbm_path_alias_collection_t *coll = cbm_load_path_aliases_excluded(dir, NULL, 0);
+    ASSERT_NOT_NULL(coll);
+    char out[CBM_PATH_ALIAS_RESULT_MAX];
+    ASSERT_STR_EQ(sol_resolve(coll, "src/pages/a.ts", out), "src/pages/local/p");
+    ASSERT_STR_EQ(sol_resolve(coll, "src/other.ts", out), "src/styles/p");
+    cbm_path_alias_collection_free(coll);
+
+    char *excluded[] = {"src"};
+    coll = cbm_load_path_aliases_excluded(dir, excluded, 1);
+    ASSERT_NULL(coll ? sol_resolve(coll, "src/other.ts", out) : NULL);
+    cbm_path_alias_collection_free(coll);
+    th_cleanup(dir);
+    PASS();
+}
+
+/* #3415: Disjoint tool configs listing several literal files (tsconfig.node.json)
+ * and e2e configs extending a directly referenced sibling (tsconfig.e2e.json) must
+ * keep the app's aliases alive across all four reference combinations, and an
+ * extending sibling without its own paths/baseUrl inherits the parent's map. */
+TEST(path_alias_solution_multiple_includes_and_sibling_extends_issue3415) {
+    static const char *const root_variants[] = {
+        "{\"files\":[],\"references\":[{\"path\":\"./tsconfig.app.json\"}]}",
+        "{\"files\":[],\"references\":[{\"path\":\"./tsconfig.app.json\"},"
+        "{\"path\":\"./tsconfig.node.json\"}]}",
+        "{\"files\":[],\"references\":[{\"path\":\"./tsconfig.app.json\"},"
+        "{\"path\":\"./tsconfig.e2e.json\"}]}",
+        "{\"files\":[],\"references\":[{\"path\":\"./tsconfig.app.json\"},"
+        "{\"path\":\"./tsconfig.node.json\"},{\"path\":\"./tsconfig.e2e.json\"}]}",
+    };
+    for (size_t i = 0; i < sizeof(root_variants) / sizeof(root_variants[0]); i++) {
+        char *dir = th_mktempdir("cbm_palias_3415");
+        ASSERT_NOT_NULL(dir);
+        th_write_file(TH_PATH(dir, "tsconfig.json"), root_variants[i]);
+        th_write_file(TH_PATH(dir, "tsconfig.app.json"),
+                      "{\"compilerOptions\":{\"composite\":true,\"baseUrl\":\".\","
+                      "\"paths\":{\"@/*\":[\"src/*\"]}},\"include\":[\"src\"]}");
+        th_write_file(TH_PATH(dir, "tsconfig.node.json"),
+                      "{\"compilerOptions\":{\"composite\":true},"
+                      "\"include\":[\"vite.config.ts\",\"vitest.config.ts\"]}");
+        th_write_file(TH_PATH(dir, "tsconfig.e2e.json"),
+                      "{\"extends\":\"./tsconfig.app.json\",\"include\":[\"e2e\"]}");
+        th_write_file(TH_PATH(dir, "src/domain/size.ts"), "export type Size = { w: number };\n");
+        th_write_file(TH_PATH(dir, "src/card.ts"), "export {};\n");
+        th_write_file(TH_PATH(dir, "vite.config.ts"), "export {};\n");
+        th_write_file(TH_PATH(dir, "vitest.config.ts"), "export {};\n");
+        th_write_file(TH_PATH(dir, "e2e/check.ts"), "export {};\n");
+
+        cbm_path_alias_collection_t *coll = cbm_load_path_aliases_excluded(dir, NULL, 0);
+        ASSERT_NOT_NULL(coll);
+        char out[CBM_PATH_ALIAS_RESULT_MAX];
+        const cbm_path_alias_map_t *app_map = cbm_path_alias_find_for_file(coll, "src/card.ts");
+        ASSERT_NOT_NULL(app_map);
+        ASSERT_TRUE(cbm_path_alias_resolve_into(app_map, "@/domain/size", out, sizeof(out)));
+        ASSERT_STR_EQ(out, "src/domain/size");
+
+        const cbm_path_alias_map_t *e2e_map = cbm_path_alias_find_for_file(coll, "e2e/check.ts");
+        if (i >= 2) {
+            ASSERT_NOT_NULL(e2e_map);
+            ASSERT_TRUE(cbm_path_alias_resolve_into(e2e_map, "@/domain/size", out, sizeof(out)));
+            ASSERT_STR_EQ(out, "src/domain/size");
+        } else {
+            ASSERT_NULL(e2e_map);
+        }
+        ASSERT_NULL(cbm_path_alias_find_for_file(coll, "vite.config.ts"));
+        ASSERT_NULL(cbm_path_alias_find_for_file(coll, "vitest.config.ts"));
+        cbm_path_alias_collection_free(coll);
+        th_cleanup(dir);
+    }
+
+    /* A mapped sibling with multiple literal directory includes scopes each directory. */
+    char *dir = th_mktempdir("cbm_palias_3415_multi");
+    ASSERT_NOT_NULL(dir);
+    th_write_file(TH_PATH(dir, "tsconfig.json"),
+                  "{\"files\":[],\"references\":[{\"path\":\"./tsconfig.app.json\"}]}");
+    th_write_file(TH_PATH(dir, "tsconfig.app.json"),
+                  "{\"compilerOptions\":{\"paths\":{\"@/*\":[\"src/*\"]}},"
+                  "\"include\":[\"src\",\"shared\"]}");
+    th_write_file(TH_PATH(dir, "src/a.ts"), "export {};\n");
+    th_write_file(TH_PATH(dir, "shared/b.ts"), "export {};\n");
+    cbm_path_alias_collection_t *coll = cbm_load_path_aliases_excluded(dir, NULL, 0);
+    ASSERT_NOT_NULL(coll);
+    char out[CBM_PATH_ALIAS_RESULT_MAX];
+    const cbm_path_alias_map_t *m1 = cbm_path_alias_find_for_file(coll, "src/a.ts");
+    const cbm_path_alias_map_t *m2 = cbm_path_alias_find_for_file(coll, "shared/b.ts");
+    ASSERT_NOT_NULL(m1);
+    ASSERT_NOT_NULL(m2);
+    ASSERT_TRUE(cbm_path_alias_resolve_into(m1, "@/x", out, sizeof(out)));
+    ASSERT_STR_EQ(out, "src/x");
+    ASSERT_TRUE(cbm_path_alias_resolve_into(m2, "@/x", out, sizeof(out)));
+    ASSERT_STR_EQ(out, "src/x");
+    cbm_path_alias_collection_free(coll);
+    th_cleanup(dir);
+    PASS();
+}
+
+/* #3415 controls:
+ * 1) A second literal include overlapping another sibling fails closed.
+ * 2) Extending an unreferenced base config (or a chained extends) fails closed.
+ * 3) A child declaring its own paths or baseUrl does not inherit the parent map,
+ *    while the parent keeps its own.
+ * 4) A parent with a non-dot baseUrl does not lend its paths to an extending child,
+ *    while keeping its own. */
+TEST(path_alias_solution_extends_guards_and_controls_issue3415) {
+    char out[CBM_PATH_ALIAS_RESULT_MAX];
+
+    /* Control 1: second include points inside src/. */
+    {
+        char *dir = th_mktempdir("cbm_palias_3415_c1");
+        ASSERT_NOT_NULL(dir);
+        th_write_file(TH_PATH(dir, "tsconfig.json"),
+                      "{\"files\":[],\"references\":[{\"path\":\"./tsconfig.app.json\"},"
+                      "{\"path\":\"./tsconfig.node.json\"}]}");
+        th_write_file(TH_PATH(dir, "tsconfig.app.json"),
+                      "{\"compilerOptions\":{\"paths\":{\"@/*\":[\"src/*\"]}},"
+                      "\"include\":[\"src\"]}");
+        th_write_file(TH_PATH(dir, "tsconfig.node.json"),
+                      "{\"include\":[\"vite.config.ts\",\"src/extra.ts\"]}");
+        th_write_file(TH_PATH(dir, "src/card.ts"), "export {};\n");
+        th_write_file(TH_PATH(dir, "src/extra.ts"), "export {};\n");
+        th_write_file(TH_PATH(dir, "vite.config.ts"), "export {};\n");
+        cbm_path_alias_collection_t *coll = cbm_load_path_aliases_excluded(dir, NULL, 0);
+        ASSERT_NULL(coll ? cbm_path_alias_find_for_file(coll, "src/card.ts") : NULL);
+        cbm_path_alias_collection_free(coll);
+        th_cleanup(dir);
+    }
+
+    /* Control 2: unreferenced extends (could carry inherited files) and chained extends. */
+    {
+        char *dir = th_mktempdir("cbm_palias_3415_c2");
+        ASSERT_NOT_NULL(dir);
+        th_write_file(TH_PATH(dir, "tsconfig.json"),
+                      "{\"files\":[],\"references\":[{\"path\":\"./tsconfig.app.json\"},"
+                      "{\"path\":\"./tsconfig.e2e.json\"}]}");
+        th_write_file(TH_PATH(dir, "tsconfig.base.json"), "{\"files\":[\"src/card.ts\"]}");
+        th_write_file(TH_PATH(dir, "tsconfig.app.json"),
+                      "{\"compilerOptions\":{\"paths\":{\"@/*\":[\"src/*\"]}},"
+                      "\"include\":[\"src\"]}");
+        th_write_file(TH_PATH(dir, "tsconfig.e2e.json"),
+                      "{\"extends\":\"./tsconfig.base.json\",\"include\":[\"e2e\"]}");
+        th_write_file(TH_PATH(dir, "src/card.ts"), "export {};\n");
+        th_write_file(TH_PATH(dir, "e2e/check.ts"), "export {};\n");
+        cbm_path_alias_collection_t *coll = cbm_load_path_aliases_excluded(dir, NULL, 0);
+        ASSERT_NULL(coll ? cbm_path_alias_find_for_file(coll, "src/card.ts") : NULL);
+        cbm_path_alias_collection_free(coll);
+        th_cleanup(dir);
+    }
+
+    /* Control 3: child with own paths/baseUrl does not inherit parent map; parent keeps its own. */
+    {
+        char *dir = th_mktempdir("cbm_palias_3415_c3");
+        ASSERT_NOT_NULL(dir);
+        th_write_file(TH_PATH(dir, "tsconfig.json"),
+                      "{\"files\":[],\"references\":[{\"path\":\"./tsconfig.app.json\"},"
+                      "{\"path\":\"./tsconfig.e2e.json\"},{\"path\":\"./tsconfig.unit.json\"}]}");
+        th_write_file(TH_PATH(dir, "tsconfig.app.json"),
+                      "{\"compilerOptions\":{\"baseUrl\":\".\","
+                      "\"paths\":{\"@/*\":[\"src/*\"]}},\"include\":[\"src\"]}");
+        th_write_file(TH_PATH(dir, "tsconfig.e2e.json"),
+                      "{\"extends\":\"./tsconfig.app.json\","
+                      "\"compilerOptions\":{\"paths\":{\"@e2e/*\":[\"e2e/*\"]}},"
+                      "\"include\":[\"e2e\"]}");
+        th_write_file(TH_PATH(dir, "tsconfig.unit.json"), "{\"extends\":\"./tsconfig.app.json\","
+                                                          "\"compilerOptions\":{\"baseUrl\":\".\"},"
+                                                          "\"include\":[\"unit\"]}");
+        th_write_file(TH_PATH(dir, "src/card.ts"), "export {};\n");
+        th_write_file(TH_PATH(dir, "e2e/check.ts"), "export {};\n");
+        th_write_file(TH_PATH(dir, "unit/spec.ts"), "export {};\n");
+        cbm_path_alias_collection_t *coll = cbm_load_path_aliases_excluded(dir, NULL, 0);
+        ASSERT_NOT_NULL(coll);
+        const cbm_path_alias_map_t *app_map = cbm_path_alias_find_for_file(coll, "src/card.ts");
+        ASSERT_NOT_NULL(app_map);
+        ASSERT_TRUE(cbm_path_alias_resolve_into(app_map, "@/a", out, sizeof(out)));
+        ASSERT_STR_EQ(out, "src/a");
+        const cbm_path_alias_map_t *e2e_map = cbm_path_alias_find_for_file(coll, "e2e/check.ts");
+        ASSERT_NOT_NULL(e2e_map);
+        ASSERT_FALSE(cbm_path_alias_resolve_into(e2e_map, "@/a", out, sizeof(out)));
+        ASSERT_TRUE(cbm_path_alias_resolve_into(e2e_map, "@e2e/h", out, sizeof(out)));
+        ASSERT_STR_EQ(out, "e2e/h");
+        const cbm_path_alias_map_t *unit_map = cbm_path_alias_find_for_file(coll, "unit/spec.ts");
+        ASSERT_FALSE(cbm_path_alias_resolve_into(unit_map, "@/a", out, sizeof(out)));
+        cbm_path_alias_collection_free(coll);
+        th_cleanup(dir);
+    }
+
+    /* Control 4: parent with non-dot baseUrl keeps its own map; child skips inheriting it. */
+    {
+        char *dir = th_mktempdir("cbm_palias_3415_c4");
+        ASSERT_NOT_NULL(dir);
+        th_write_file(TH_PATH(dir, "tsconfig.json"),
+                      "{\"files\":[],\"references\":[{\"path\":\"./tsconfig.app.json\"},"
+                      "{\"path\":\"./tsconfig.e2e.json\"}]}");
+        th_write_file(TH_PATH(dir, "tsconfig.app.json"),
+                      "{\"compilerOptions\":{\"baseUrl\":\"src\","
+                      "\"paths\":{\"@/*\":[\"domain/*\"]}},\"include\":[\"src\"]}");
+        th_write_file(TH_PATH(dir, "tsconfig.e2e.json"),
+                      "{\"extends\":\"./tsconfig.app.json\",\"include\":[\"e2e\"]}");
+        th_write_file(TH_PATH(dir, "src/card.ts"), "export {};\n");
+        th_write_file(TH_PATH(dir, "e2e/check.ts"), "export {};\n");
+        cbm_path_alias_collection_t *coll = cbm_load_path_aliases_excluded(dir, NULL, 0);
+        ASSERT_NOT_NULL(coll);
+        const cbm_path_alias_map_t *app_map = cbm_path_alias_find_for_file(coll, "src/card.ts");
+        ASSERT_NOT_NULL(app_map);
+        ASSERT_NULL(cbm_path_alias_find_for_file(coll, "e2e/check.ts"));
+        cbm_path_alias_collection_free(coll);
+        th_cleanup(dir);
+    }
+    PASS();
+}
 
 void suite_path_alias(void);
 void suite_path_alias(void) {
@@ -570,6 +878,11 @@ void suite_path_alias(void) {
     RUN_TEST(path_alias_loader_honors_discovery_exclusions);
     RUN_TEST(path_alias_loader_no_configs);
     RUN_TEST(path_alias_loader_skips_linked_directory);
+    RUN_TEST(path_alias_solution_scopes_follow_literal_includes);
+    RUN_TEST(path_alias_solution_overlap_and_unknown_membership_yield_nothing);
+    RUN_TEST(path_alias_solution_keeps_nearer_config_and_exclusions);
+    RUN_TEST(path_alias_solution_multiple_includes_and_sibling_extends_issue3415);
+    RUN_TEST(path_alias_solution_extends_guards_and_controls_issue3415);
 #ifdef _WIN32
     RUN_TEST(path_alias_loader_skips_junction);
 #endif

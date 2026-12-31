@@ -1476,7 +1476,7 @@ static const cbm_gbuf_node_t *jr_node_at(const jr_ctx_t *c, const jr_file_t *f, 
     if (snprintf(qn, sizeof(qn), "%s.%s", f->module_qn, tail) >= (int)sizeof(qn)) {
         return NULL;
     }
-    const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(c->g, qn);
+    const cbm_gbuf_node_t *n = cbm_gbuf_find_named_by_qn(c->g, qn);
     return (n && n->file_path && strcmp(n->file_path, f->rel_path) == 0) ? n : NULL;
 }
 

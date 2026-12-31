@@ -235,6 +235,119 @@ TEST(cv_cpp_class_members) {
     PASS();
 }
 
+static bool cv_check_deep_elif_class_member(int extra_files) {
+    enum { ELIF_ARMS = 19, TOTAL_VARIANTS = 20, MAX_FILES = 64 };
+    if (extra_files < 0 || extra_files + 1 > MAX_FILES) {
+        return false;
+    }
+    char src[4096];
+    size_t pos = 0;
+    int w =
+        snprintf(src + pos, sizeof(src) - pos, "struct P {\n  void alpha() {}\n  void beta() {}\n");
+    bool ok = (w > 0 && pos + (size_t)w < sizeof(src));
+    if (ok) {
+        pos += (size_t)w;
+    }
+    for (int i = 0; i < ELIF_ARMS && ok; i++) {
+        const char *kw = (i == 0) ? "#if" : "#elif";
+        w = snprintf(src + pos, sizeof(src) - pos, "%s A_%d\n  void pick() { alpha(); }\n", kw, i);
+        ok = (w > 0 && pos + (size_t)w < sizeof(src));
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (ok) {
+        w = snprintf(src + pos, sizeof(src) - pos,
+                     "#else\n  void pick() { beta(); }\n"
+                     "  void fallback_only() { beta(); }\n#endif\n"
+                     "  void caller() { pick(); fallback_only(); }\n};\n"
+                     "struct Decoy {\n  void gamma() {}\n  void pick() { gamma(); }\n"
+                     "  void fallback_only() { gamma(); }\n};\n");
+        ok = (w > 0 && pos + (size_t)w < sizeof(src));
+    }
+    if (!ok) {
+        return false;
+    }
+    cv_file_t files[MAX_FILES];
+    char names[MAX_FILES][32];
+    files[0].name = "pick.cpp";
+    files[0].content = src;
+    for (int i = 0; i < extra_files; i++) {
+        snprintf(names[i], sizeof(names[i]), "pad_%02d.cpp", i);
+        files[i + 1].name = names[i];
+        files[i + 1].content = "int pad_anchor(void) { return 0; }\n";
+    }
+    cv_proj_t p;
+    if (!cv_index(&p, files, extra_files + 1)) {
+        cv_cleanup(&p);
+        return false;
+    }
+    char qn_pick[512];
+    char qn_fallback[512];
+    char qn_alpha[512];
+    char qn_beta[512];
+    char qn_caller[512];
+    char qn_decoy_pick[512];
+    char qn_decoy_fallback[512];
+    char qn_decoy_gamma[512];
+    snprintf(qn_pick, sizeof(qn_pick), "%s.pick.P.pick", p.project);
+    snprintf(qn_fallback, sizeof(qn_fallback), "%s.pick.P.fallback_only", p.project);
+    snprintf(qn_alpha, sizeof(qn_alpha), "%s.pick.P.alpha", p.project);
+    snprintf(qn_beta, sizeof(qn_beta), "%s.pick.P.beta", p.project);
+    snprintf(qn_caller, sizeof(qn_caller), "%s.pick.P.caller", p.project);
+    snprintf(qn_decoy_pick, sizeof(qn_decoy_pick), "%s.pick.Decoy.pick", p.project);
+    snprintf(qn_decoy_fallback, sizeof(qn_decoy_fallback), "%s.pick.Decoy.fallback_only",
+             p.project);
+    snprintf(qn_decoy_gamma, sizeof(qn_decoy_gamma), "%s.pick.Decoy.gamma", p.project);
+
+    const char *node_sql =
+        "SELECT COUNT(*) FROM nodes WHERE project=?1 AND qualified_name=?2 AND label='Method'";
+    const char *variants_sql =
+        "SELECT COALESCE(MAX(json_array_length(properties,'$.variants')),0) "
+        "FROM nodes WHERE project=?1 AND qualified_name=?2 AND label='Method'";
+    const char *edge_sql = "SELECT COUNT(*) FROM edges e JOIN nodes s ON s.id=e.source_id "
+                           "JOIN nodes t ON t.id=e.target_id WHERE e.project=?1 AND e.type='CALLS' "
+                           "AND s.qualified_name=?2 AND t.qualified_name=?3";
+
+    int p_nodes = cv_count(&p, node_sql, qn_pick, NULL);
+    int p_variants = cv_count(&p, variants_sql, qn_pick, NULL);
+    int fb_nodes = cv_count(&p, node_sql, qn_fallback, NULL);
+    int to_alpha = cv_count(&p, edge_sql, qn_pick, qn_alpha);
+    int to_beta = cv_count(&p, edge_sql, qn_pick, qn_beta);
+    int fb_to_beta = cv_count(&p, edge_sql, qn_fallback, qn_beta);
+    int caller_to_p = cv_count(&p, edge_sql, qn_caller, qn_pick);
+    int caller_to_fb = cv_count(&p, edge_sql, qn_caller, qn_fallback);
+    int caller_to_decoy = cv_count(&p, edge_sql, qn_caller, qn_decoy_pick);
+    int caller_to_decoy_fb = cv_count(&p, edge_sql, qn_caller, qn_decoy_fallback);
+    int decoy_nodes = cv_count(&p, node_sql, qn_decoy_pick, NULL);
+    int decoy_variants = cv_count(&p, variants_sql, qn_decoy_pick, NULL);
+    int decoy_to_gamma = cv_count(&p, edge_sql, qn_decoy_pick, qn_decoy_gamma);
+
+    ok = (p_nodes == 1 && p_variants == TOTAL_VARIANTS && fb_nodes == 1 && to_alpha == 1 &&
+          to_beta == 1 && fb_to_beta == 1 && caller_to_p == 1 && caller_to_fb == 1 &&
+          caller_to_decoy == 0 && caller_to_decoy_fb == 0 && decoy_nodes == 1 &&
+          decoy_variants == 0 && decoy_to_gamma == 1);
+    if (!ok) {
+        fprintf(stderr,
+                "  [cpp_deep_elif extra=%d] nodes=%d variants=%d (want %d) fb=%d ->alpha=%d "
+                "->beta=%d fb->beta=%d caller->P=%d caller->fb=%d caller->Decoy=%d "
+                "caller->DecoyFb=%d decoy_nodes=%d decoy_variants=%d decoy->gamma=%d\n",
+                extra_files, p_nodes, p_variants, TOTAL_VARIANTS, fb_nodes, to_alpha, to_beta,
+                fb_to_beta, caller_to_p, caller_to_fb, caller_to_decoy, caller_to_decoy_fb,
+                decoy_nodes, decoy_variants, decoy_to_gamma);
+    }
+    cv_cleanup(&p);
+    return ok;
+}
+
+TEST(cv_cpp_class_member_deep_elif_chain) {
+    /* Sequential (<=50 files) and parallel (>50 files) must both keep all 20
+     * variant spans across the #if/#elif/#else chain and wire calls cleanly. */
+    ASSERT_TRUE(cv_check_deep_elif_class_member(0));
+    ASSERT_TRUE(cv_check_deep_elif_class_member(51));
+    PASS();
+}
+
 TEST(cv_objc_methods) {
     CV_ONE("objc", "P.m",
            "@implementation P\n- (void)alpha {}\n- (void)beta {}\n#if TARGET_OS_IPHONE\n"
@@ -818,6 +931,7 @@ SUITE(conditional_variants) {
     RUN_TEST(cv_c_preprocessor);
     RUN_TEST(cv_cpp_elif);
     RUN_TEST(cv_cpp_class_members);
+    RUN_TEST(cv_cpp_class_member_deep_elif_chain);
     RUN_TEST(cv_objc_methods);
     RUN_TEST(cv_cuda);
     RUN_TEST(cv_csharp_class_members);

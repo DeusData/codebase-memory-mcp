@@ -98,3 +98,21 @@ jobs:
           include-hidden-files: true # the graph lives in .codebase-memory/
           retention-days: 30
           if-no-files-found: error
+
+      # Publish the main-built selection engine binary alongside its SHA-256
+      # receipt so PR select-tests can fetch a provenance-verified base engine
+      # directly from this main workflow run (no PR cache scope, no ccache).
+      - name: Stage the main selection engine artifact
+        run: |
+          mkdir -p "$RUNNER_TEMP/engine"
+          cp build/c/codebase-memory-mcp "$RUNNER_TEMP/engine/codebase-memory-mcp"
+          digest="$(sha256sum "$RUNNER_TEMP/engine/codebase-memory-mcp" | awk '{print $1}')"
+          printf '{"commit":"%s","sha256":"%s"}\n' "${{ github.sha }}" "$digest" > "$RUNNER_TEMP/engine/engine.json"
+
+      - name: Upload the main selection engine
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-impact-engine-${{ github.sha }}
+          path: ${{ runner.temp }}/engine
+          retention-days: 30
+          if-no-files-found: error

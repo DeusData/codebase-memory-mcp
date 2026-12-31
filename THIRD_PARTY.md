@@ -77,22 +77,60 @@ License summary:
   smart-coin language, written for this project because no usable public
   grammar exists; its source and corpus tests live in
   `tools/tree-sitter-chialisp/`.
-- Fourteen further grammars (`arkts`, `assembly`, `cfml`, `cfscript`, `dotenv`,
-  `haskell`, `javascript`, `pascal`, `pine`, `qml`, `sql`, `tsx`, `vba`, `vbnet`) are
+- Twenty-one further grammars (`arkts`, `assembly`, `bash`, `cfml`, `cfscript`, `cpp`,
+  `css`, `dotenv`, `haskell`, `java`, `javascript`, `pascal`, `pine`, `powershell`, `qml`,
+  `rust`, `sql`, `tsx`, `typescript`, `vba`, `vbnet`) are
   self-maintained forks that retain their original upstream authors' licenses —
   see the manifest for per-grammar provenance. `arkts` is a first-party derivative of
   [tree-sitter/tree-sitter-typescript](https://github.com/tree-sitter/tree-sitter-typescript)
   (MIT, (c) 2017 Max Brunsfeld; on the
   [tree-sitter-javascript](https://github.com/tree-sitter/tree-sitter-javascript)
   base, MIT, (c) 2014 Max Brunsfeld) with (c) 2026 DeusData ArkTS additions;
-  its grammar source lives in `tools/tree-sitter-arkts/`. `javascript`
+  its grammar source lives in `tools/tree-sitter-arkts/`. `bash`
+  ([tree-sitter/tree-sitter-bash](https://github.com/tree-sitter/tree-sitter-bash),
+  MIT, (c) 2017 Max Brunsfeld) is the upstream grammar with one (c) 2026 DeusData
+  patch to its external scanner, so that a heredoc ends only on a line that is
+  exactly its delimiter; the patch lives in `tools/tree-sitter-bash/patches/`. `java`
+  ([tree-sitter/tree-sitter-java](https://github.com/tree-sitter/tree-sitter-java),
+  MIT, (c) 2017 Ayman Nadeem) includes a (c) 2026 DeusData patch to accept
+  `final` on record pattern components in `tools/tree-sitter-java/`. `javascript`
   ([tree-sitter/tree-sitter-javascript](https://github.com/tree-sitter/tree-sitter-javascript),
   MIT, (c) 2014 Max Brunsfeld) and `tsx`
   ([tree-sitter/tree-sitter-typescript](https://github.com/tree-sitter/tree-sitter-typescript)'s
   `tsx` dialect, MIT, (c) 2017 Max Brunsfeld, on the same javascript base) are
   the upstream grammars with one (c) 2026 DeusData patch that lets a lone `&`
   appear in JSX strings and text; their grammar sources live in
-  `tools/tree-sitter-javascript/` and `tools/tree-sitter-tsx/`. `pascal`
+  `tools/tree-sitter-javascript/` and `tools/tree-sitter-tsx/`. `typescript`
+  (the same upstream's `typescript` dialect, MIT, (c) 2017 Max Brunsfeld) and
+  `tsx` share one grammar source, `tools/tree-sitter-tsx/define-grammar.js`,
+  with three (c) 2026 DeusData rules so that a tagged template with type
+  arguments, a call whose type argument is `typeof import(...)` and an array
+  of an import type in a type argument parse. They were contributed by
+  DavidHLP, Kiborgik and lorenzozanee, the third follows pradipk1978's
+  upstream proposal, and the reports came from dazaiio, Kiborgik and
+  infodao-sys; the `typescript` grammar file lives in
+  `tools/tree-sitter-typescript/`. `rust`
+  ([tree-sitter/tree-sitter-rust](https://github.com/tree-sitter/tree-sitter-rust),
+  MIT, (c) 2017 Maxim Sokolov) is the upstream grammar with one (c) 2026 DeusData
+  rule that accepts an attribute before any tuple element; `cpp`
+  ([tree-sitter/tree-sitter-cpp](https://github.com/tree-sitter/tree-sitter-cpp),
+  MIT, (c) 2014 Max Brunsfeld, on tree-sitter-c's grammar) is the upstream grammar
+  with two (c) 2026 DeusData rules, for the explicit instantiation of a class
+  template and for an empty braced default argument. All three rules were
+  contributed by Kiborgik;
+  their grammar sources live in `tools/tree-sitter-rust/` and `tools/tree-sitter-cpp/`.
+  `css` ([tree-sitter/tree-sitter-css](https://github.com/tree-sitter/tree-sitter-css),
+  MIT, (c) 2018 Max Brunsfeld) is the upstream grammar with two (c) 2026 DeusData rules,
+  for named container queries and Tailwind's `@custom-variant`, and four lines in its
+  external scanner; the scanner marker follows spencer-thompson's idea in
+  tree-sitter/tree-sitter-css#106. `powershell`
+  ([airbus-cert/tree-sitter-powershell](https://github.com/airbus-cert/tree-sitter-powershell),
+  MIT, (c) 2023 Airbus CERT) is upstream's v0.26.6 with one (c) 2026 DeusData rule that
+  adds the -cin, -cnotin, -iin and -inotin operators, the first two also proposed by
+  Abica in airbus-cert/tree-sitter-powershell#69. Both were contributed by Kiborgik;
+  their grammar sources live in `tools/tree-sitter-css/` and
+  `tools/tree-sitter-powershell/`.
+  `pascal`
   ([Isopod/tree-sitter-pascal](https://github.com/Isopod/tree-sitter-pascal),
   MIT, (c) 2018 Benjamin Gray) is the upstream grammar with one (c) 2026
   DeusData patch that accepts non-ASCII letters in identifiers; its grammar
@@ -122,8 +160,8 @@ License summary:
   upstream) and the regeneration recipe live in `tools/tree-sitter-vba/`, and
   the parser is generated in this repository with tree-sitter-cli 0.25.10.
   Upstream's `THIRD_PARTY_LICENSE.md` covers only its test fixtures, none of
-  which is carried here. The grammar is vendored ahead of VB6/VBA extraction
-  (#2564); provenance hashes are in
+  which is carried here. VB6/VBA extraction (#2564) uses it as
+  `CBM_LANG_VB6`; provenance hashes are in
   `internal/cbm/vendored/grammars/MANIFEST.md`.
 
 ### tree-sitter-vbnet (with CodeGraph's real-world VB.NET patch)

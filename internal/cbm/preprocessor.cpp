@@ -305,7 +305,8 @@ static bool has_preprocessor_work(const char *source, int source_len) {
 // ERROR regions entirely). To mirror the real compile line, the preprocessed
 // second pass predefines the conventional export-macro-shaped identifiers found
 // in the file as empty. The shape is deliberately narrow — ALL_CAPS identifier
-// ending in a known export suffix, with a non-trivial prefix — and the list is
+// ending in a known export suffix, with a non-trivial prefix and at most one
+// trailing underscore (googletest's GTEST_API_, #3335) — and the list is
 // capped, so ordinary all-caps identifiers cannot be swept in wholesale.
 static const char *kExportMacroSuffixes[] = {"_API",       "_EXPORT",     "_IMPORT",
                                              "_DLLEXPORT", "_DEPRECATED", NULL};
@@ -321,6 +322,9 @@ static bool is_export_macro_shape(const char *id, size_t len) {
         if (!upper && !digit && c != '_') {
             return false;
         }
+    }
+    if (id[len - 1] == '_') {
+        len--;
     }
     for (int s = 0; kExportMacroSuffixes[s]; s++) {
         size_t slen = strlen(kExportMacroSuffixes[s]);
@@ -677,6 +681,21 @@ static std::string stringify_source_spacing(const simplecpp::TokenList &tokens,
     for (const simplecpp::Token *tok = tokens.cfront(); tok; tok = tok->next) {
         if (tok->location.fileIndex >= first_header_file) {
             continue;
+        }
+        // A `//` comment inside a macro's arguments carries the line of the
+        // macro's use, like the rest of the expansion that follows it there, so
+        // written out it would hide that rest: fmt's two-line
+        // `FMT_ENABLE_IF(a&&  //` + `b)` lost `b), int> = 0` and broke the class
+        // around it (#3498). A real preprocessor turns comments into spaces
+        // before expanding; drop one that other tokens follow on its line.
+        if (tok->comment && tok->str().compare(0, 2, "//") == 0) {
+            const simplecpp::Token *next = tok->next;
+            while (next && next->location.fileIndex >= first_header_file) {
+                next = next->next;
+            }
+            if (next && next->location.sameline(tok->location)) {
+                continue;
+            }
         }
         if (tok->location.line < loc.line || tok->location.fileIndex != loc.fileIndex) {
             ret << "\n#line " << tok->location.line << " \"" << tokens.file(tok->location)

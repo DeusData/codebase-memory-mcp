@@ -354,16 +354,20 @@ static inline int cbm_pipeline_invocation_site_rank(const CBMResolvedCall *resol
 
 /* A resolver row that proves the call's receiver is a type OUTSIDE the project:
  * PHP `$r->m()` / `R::m()` where `R` is imported from a vendor namespace
- * (#1186). When its target has no graph node, it rules out every name-only
- * fallback: the method of a vendor class is not a same-named project method. */
+ * (#1186), or a Python request on the client class of an HTTP library
+ * (`self._client.post()` on an httpx.AsyncClient). When its target has no graph
+ * node, it rules out every name-only fallback: the method of a vendor class is
+ * not a same-named project method. */
 static inline bool cbm_pipeline_lsp_external_receiver(const CBMResolvedCall *resolved) {
     return resolved && resolved->strategy &&
-           strcmp(resolved->strategy, "php_external_receiver") == 0;
+           (strcmp(resolved->strategy, "php_external_receiver") == 0 ||
+            strcmp(resolved->strategy, "py_external_receiver") == 0);
 }
 
 /* The service-pattern name of a call: its callee text, or, when that names no
  * service and the LSP proved the receiver/target is an external client library
- * — PHP vendor class (`GuzzleClient::get` -> `GuzzleHttp.Client.get`, #1186)
+ * — PHP vendor class (`GuzzleClient::get` -> `GuzzleHttp.Client.get`, #1186),
+ * Python client class (`client.get` -> `httpx.AsyncClient.get`)
  * or Rust external crate client (`c.get` -> `reqwest.Client.get`, #3114) —
  * that external QN. For Rust external HTTP targets, require a known HTTP verb
  * suffix so non-request helpers (`reqwest.Url.parse`) do not mint HTTP_CALLS. */
@@ -372,8 +376,8 @@ static inline const char *cbm_pipeline_service_name(const CBMCall *call,
                                                     bool rust_external, cbm_svc_kind_t *kind) {
     *kind = cbm_service_pattern_match(call->callee_name);
     if (*kind == CBM_SVC_NONE && external && external->callee_qn && external->callee_qn[0]) {
-        bool php_ext = cbm_pipeline_lsp_external_receiver(external);
-        if (php_ext || rust_external) {
+        bool vendor = cbm_pipeline_lsp_external_receiver(external);
+        if (vendor || rust_external) {
             cbm_svc_kind_t ext_kind = cbm_service_pattern_match(external->callee_qn);
             if (ext_kind != CBM_SVC_NONE &&
                 (!rust_external || ext_kind != CBM_SVC_HTTP ||
@@ -393,8 +397,10 @@ static inline bool cbm_pipeline_invocation_reason_join_strategy(const char *stra
             strcmp(strategy, "lsp_method_ref_ctor") == 0 ||
             strcmp(strategy, "lsp_method_ref_ctor_synth") == 0 ||
             strcmp(strategy, "lsp_dict_dispatch") == 0 ||
-            strcmp(strategy, "lsp_import_alias") == 0 ||
+            strcmp(strategy, "lsp_import_alias") == 0 || strcmp(strategy, "lsp_reexport") == 0 ||
             strcmp(strategy, "lsp_constructor_init") == 0 ||
+            strcmp(strategy, CBM_LSP_GRPC_STUB) == 0 ||
+            strcmp(strategy, "cs_ctor_synthetic") == 0 ||
             strcmp(strategy, "php_method_dynamic") == 0);
 }
 
@@ -657,6 +663,8 @@ static inline bool cbm_pipeline_reference_reason_matches(const CBMResolvedCall *
                                 strcmp(resolved->strategy, "php_invokable_reference") == 0 ||
                                 strcmp(resolved->strategy, "lsp_callable_alias") == 0 ||
                                 strcmp(resolved->strategy, "lsp_callable_value") == 0 ||
+                                strcmp(resolved->strategy, "lsp_reexport") == 0 ||
+                                strcmp(resolved->strategy, CBM_LSP_GRPC_STUB) == 0 ||
                                 strcmp(resolved->strategy, "lsp_callable_value_reference") == 0;
     return reason_join_strategy &&
            strcmp(cbm_lsp_bare_segment(resolved->reason), reference_leaf) == 0;
@@ -720,6 +728,8 @@ static inline bool cbm_pipeline_java_external_target(CBMLanguage lang, const CBM
  * that merely failed the gbuf lookup is NOT external and keeps the #1085
  * registry fallback, as does every unresolved/unknown-receiver row (those
  * never reach the callers: they sit below CBM_LSP_CONFIDENCE_FLOOR).
+ * `lsp_use_refused` is a path that the project's own `use` items close
+ * (rust_scope.h): no function of the project is its target either.
  * Rust-only: suppressors stay per-language. Pure; unit-tested. */
 static inline bool cbm_pipeline_rust_external_target(CBMLanguage lang, const char *strategy,
                                                      const char *callee_qn,
@@ -730,7 +740,7 @@ static inline bool cbm_pipeline_rust_external_target(CBMLanguage lang, const cha
     }
     static const char *const registered_target_strategies[] = {
         "lsp_method_dispatch", "lsp_trait_dispatch", "lsp_deref_dispatch", "lsp_bound_dispatch",
-        "lsp_direct",          "lsp_ufcs",           "lsp_constructor",
+        "lsp_direct",          "lsp_ufcs",           "lsp_constructor",    "lsp_use_refused",
     };
     bool registered_target = false;
     for (size_t i = 0;
@@ -745,6 +755,72 @@ static inline bool cbm_pipeline_rust_external_target(CBMLanguage lang, const cha
     }
     size_t proj_len = strlen(project_name);
     return !(strncmp(callee_qn, project_name, proj_len) == 0 && callee_qn[proj_len] == '.');
+}
+
+/* Rust: true when the RAW call path is rooted in a standard-library crate
+ * (`std::path::absolute(p)`), so no project function can be its target. This
+ * reads the call text, not the LSP row, on purpose: the LSP emits such a call
+ * as an unresolved row with confidence 0.0, which cbm_pipeline_invocation_row
+ * drops below CBM_LSP_CONFIDENCE_FLOOR, so by the time the textual registry
+ * runs there is no `lsp` row left to inspect and an `lsp && ...` gate can never
+ * fire. Without this the registry bound the call to a same-named project
+ * function (`unique_name`). Boundary: `crate::`, `self::`, `super::` and any
+ * project or workspace-member root are untouched, so the #1085 registry
+ * fallback keeps working for them. A head the file's own use map binds
+ * (`imp_keys`: the imports that resolved to a project node, e.g. `use
+ * crate::core;`) is that binding, not the std crate; a leading `::` always
+ * names the crate. Known limit: the use map is file-wide, while an inline
+ * `mod tests {}` does not inherit the file's top-level `use`; no import or
+ * call row carries its inline module here, so a std path inside one is read
+ * as the binding. Pure; unit-tested. */
+static inline bool cbm_pipeline_rust_external_call_path(CBMLanguage lang, const char *callee_name,
+                                                        const char **imp_keys, int imp_count) {
+    if (lang != CBM_LANG_RUST || !callee_name) {
+        return false;
+    }
+    /* `::std::path::x` is always an external crate in Rust 2018+: skip exactly
+     * one leading separator (`::::x` stays rejected). */
+    const char *const written = callee_name;
+    if (callee_name[0] == ':' && callee_name[1] == ':') {
+        callee_name += 2;
+    }
+    const bool crate_rooted = callee_name != written;
+    const char *sep = strstr(callee_name, "::");
+    if (!sep || sep == callee_name) {
+        return false;
+    }
+    size_t len = (size_t)(sep - callee_name);
+    static const char *const std_roots[] = {"std", "core", "alloc", "proc_macro"};
+    bool std_root = false;
+    for (size_t i = 0; i < sizeof(std_roots) / sizeof(std_roots[0]); i++) {
+        if (strlen(std_roots[i]) == len && strncmp(callee_name, std_roots[i], len) == 0) {
+            std_root = true;
+            break;
+        }
+    }
+    /* Only a std-rooted head can be shadowed: scan the use map for it alone. */
+    for (int i = 0; std_root && !crate_rooted && imp_keys && i < imp_count; i++) {
+        if (imp_keys[i] && strlen(imp_keys[i]) == len &&
+            strncmp(imp_keys[i], callee_name, len) == 0) {
+            return false;
+        }
+    }
+    return std_root;
+}
+
+/* Is a Rust call external for both resolvers (pass_calls.c, pass_parallel.c)?
+ * Either its LSP row names an external target, or its written path is rooted
+ * in a std crate the file's use map does not rebind. One function, so the two
+ * resolvers cannot drift. */
+static inline bool cbm_pipeline_rust_call_external(CBMLanguage lang, const CBMResolvedCall *lsp,
+                                                   const char *project_name,
+                                                   const char *callee_name, const char **imp_keys,
+                                                   int imp_count) {
+    if (lsp &&
+        cbm_pipeline_rust_external_target(lang, lsp->strategy, lsp->callee_qn, project_name)) {
+        return true;
+    }
+    return cbm_pipeline_rust_external_call_path(lang, callee_name, imp_keys, imp_count);
 }
 
 /* Resolvers may report one graph target both project-relative and already

@@ -32,9 +32,12 @@
 #include "foundation/log.h"
 #include "foundation/mem_core.h"
 #include "foundation/sha256.h"
-#include "pipeline/doc_links.h"  /* cbm_doclinks_storable_scope */
+#include "pipeline/doc_links.h" /* cbm_doclinks_storable_scope */
+#include "pipeline/pass_lsp_cross.h"
 #include "pipeline/type_scope.h" /* the type labels identities may name */
 #include "pipeline/worker_pool.h"
+#define XXH_INLINE_ALL
+#include "xxhash/xxhash.h"
 #include "yyjson/yyjson.h"
 
 /* 3: Go defs carry their parsed result list `|`-joined in "ret" (F-G8 D1);
@@ -69,8 +72,73 @@
  * surface has neither: a dependent re-resolved against it would lose the
  * engine answers a full index gives through the identities of that file's
  * Java declarations, and read such a supertype as the raw text or not at all;
- * it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 8 };
+ * it must be re-extracted.
+ * 9: Kotlin defs carry their declared types' identities in "ty" (the Kotlin
+ * row of type_scope.c); "ret" holds a Kotlin function's declared return type,
+ * "spt" a nullable parameter's user type (`t: Foo?`: Foo, not "?"), and "emb"
+ * every segment of a supertype (`: a.b.Base()`: a.b.Base, not "a"); "rt" of a
+ * Kotlin member type is the type whose body declares it, and "mu" marks a
+ * Kotlin type whose declaration meets a region its file did not parse (its
+ * member types are not all listed). A
+ * version-8 surface holds a Kotlin file's defs without them: a dependent
+ * re-resolved against it would lose the engine answers a full index gives
+ * through that file's declared types; it must be re-extracted.
+ * 10: every def carries "gt" and "st", true for a JavaScript or TypeScript
+ * `get` or `set` accessor. A version-9 surface has neither: a dependent
+ * re-resolved against it would take that file's getters for ordinary methods
+ * and register its setters, and lose the calls a full index resolves through
+ * a typed getter (`this.a.b()`); it must be re-extracted.
+ * 11: a C or C++ def carries "tp", its template header's parameter names
+ * ('|'-joined, "?" for an unnamed or non-type one). A version-10 surface has
+ * none: a dependent re-resolved against it would lose the type a full index
+ * gives a call with explicit template arguments (`op->Cast<LogicalGet>()`);
+ * it must be re-extracted.
+ * 12: a VB.NET row carries "vb" — the Field/Property declared types and the
+ * <Extension()> receiver types the cross-file receiver resolution reads
+ * (review #3402). A version-11 surface has none: a change to either was
+ * invisible to the early-cutoff hash and left stale edges in the files that
+ * bound through the member's declared type; it must be re-extracted. A
+ * Field/Property entry also carries "m" when the member is a PUBLIC module
+ * global: a visibility edit (Public -> Private) changes which files may type
+ * a bare receiver through it, so it must change the surface like a type
+ * change. A v12 row written before "m" existed simply mismatches on the
+ * first comparison and declines the repair — the safe direction.
+ * 13: a Rust struct def carries its fields in "fd", each type resolved through
+ * the declaring file's imports (pxc_rust_field_type). A version-12 surface
+ * has none for Rust: a field receiver re-resolved against it in an unchanged
+ * file loses the method dispatch a full index gives (`a.field.method()`
+ * through a field typed by another crate); it must be re-extracted.
+ * 14: a generic Rust free function carries its type parameters in "tp" and
+ * its signature texts ("ret", "spt") resolved through the declaring file's
+ * imports (pxc_rust_resolve_signature). A version-13 row has neither: a call
+ * in an edited file inferring the payload of `map_value(&records, key)` from
+ * an unchanged file's definition would lose the dispatch a full index gives;
+ * it must be re-extracted.
+ * 15: a Rust field typed through a wrapper (`Arc<Session>`, `&'a Config`,
+ * `Option<Box<Node>>`) carries in "fd" the paths inside it resolved through
+ * the declaring file's imports (pxc_rust_field_type). A version-14 row
+ * holds them as written: a call through such a field in an edited file
+ * would miss the dispatch a full index gives; it must be re-extracted.
+ * 16: a C# method carries its own type parameters in "tp" (`T Get<T>()`,
+ * #3457). A version-15 row has none: a call with written type arguments in an
+ * edited file (`var w = reg.Get<Widget>()`) would lose the return type a full
+ * index gives through an unchanged file's method; it must be re-extracted.
+ * 17: a C++ row carries in "cns" the namespaces its file opens and in "inc" a
+ * digest of its #include lines (#3474), both outside the surface hash: they
+ * matter only to the files that include it (closure_add_cpp_includers), not to
+ * every file with an edge into it. A version-16 row has no "cns": an
+ * edited file defining `ns::f()` would not see that an unchanged header opens
+ * `ns`, and keep the function a Method; it must be re-extracted.
+ * 18: every Rust function and method carries its signature texts resolved
+ * through the declaring file's imports, not only a generic one (14), and a
+ * project type in them is its QN, as in "fd" (15). A version-17 row holds them
+ * as written: a call in an edited file on what `table()` of an unchanged file
+ * returns would miss the dispatch a full index gives; it must be
+ * re-extracted.
+ * 19: the "py" facts mark the imports that keep their name (facts version 3,
+ * CBM_PY_NS_SETTLED). A version-18 row has no mark: a package of an unchanged
+ * file would forget names a full index keeps; it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 19 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
@@ -422,6 +490,409 @@ static bool surface_rows_equal_without_identities(yyjson_val *a, yyjson_val *b) 
             }
         }
     }
+}
+
+int cbm_lsp_surface_key_changed(const char *old_json, const char *new_json, const char *key) {
+    yyjson_doc *old_doc = old_json ? yyjson_read(old_json, strlen(old_json), 0) : NULL;
+    yyjson_doc *new_doc = new_json ? yyjson_read(new_json, strlen(new_json), 0) : NULL;
+    if (!old_doc || !new_doc) {
+        yyjson_doc_free(old_doc);
+        yyjson_doc_free(new_doc);
+        return -1;
+    }
+    yyjson_val *ov = yyjson_obj_get(yyjson_doc_get_root(old_doc), key);
+    yyjson_val *nv = yyjson_obj_get(yyjson_doc_get_root(new_doc), key);
+    int changed = (ov == NULL || nv == NULL) ? (ov != nv) : !yyjson_equals(ov, nv);
+    yyjson_doc_free(old_doc);
+    yyjson_doc_free(new_doc);
+    return changed;
+}
+
+/* The defs of a row by qualified name, or NULL; both borrowed from `doc`. */
+static CBMHashTable *surface_defs_by_qn(yyjson_doc *doc) {
+    yyjson_val *lsp = yyjson_obj_get(yyjson_doc_get_root(doc), "lsp");
+    CBMHashTable *defs = cbm_ht_create((uint32_t)yyjson_arr_size(lsp) * PAIR_LEN + CBM_SZ_16);
+    yyjson_arr_iter it = yyjson_arr_iter_with(lsp);
+    for (yyjson_val *d = defs ? yyjson_arr_iter_next(&it) : NULL; d;
+         d = yyjson_arr_iter_next(&it)) {
+        const char *qn = yyjson_get_str(yyjson_obj_get(d, "qn"));
+        if (qn) {
+            cbm_ht_set(defs, qn, d);
+        }
+    }
+    return defs;
+}
+
+static bool surface_go_interface(const CBMHashTable *defs, const char *qn) {
+    yyjson_val *d = qn ? (yyjson_val *)cbm_ht_get(defs, qn) : NULL;
+    yyjson_val *lang = yyjson_obj_get(d, "lg");
+    return yyjson_is_int(lang) && yyjson_get_int(lang) == (int)CBM_LANG_GO &&
+           yyjson_get_bool(yyjson_obj_get(d, "ii"));
+}
+
+/* The QN a def's stored identities ("spelling=QN|...") give the spelling. */
+static const char *surface_identity(CBMArena *a, const char *ty, const char *spelling, size_t len) {
+    for (const char *p = ty; p && *p;) {
+        size_t entry = strcspn(p, "|");
+        if (entry > len && p[len] == '=' && memcmp(p, spelling, len) == 0) {
+            return cbm_arena_strndup(a, p + len + SKIP_ONE, entry - len - SKIP_ONE);
+        }
+        p += entry + (p[entry] == '|' ? SKIP_ONE : 0);
+    }
+    return NULL;
+}
+
+/* An interface and a type it embeds, or an interface and a method of its own. */
+typedef struct {
+    const char *owner;
+    const char *name;
+} go_pair_t;
+
+typedef struct {
+    CBMArena arena;
+    go_pair_t *items;
+    int count;
+    int cap;
+} go_pairs_t;
+
+static bool go_pairs_add(go_pairs_t *p, const char *owner, const char *name) {
+    if (p->count == p->cap) {
+        int cap = p->cap ? p->cap * PAIR_LEN : CBM_SZ_16;
+        go_pair_t *grown = cbm_arena_alloc(&p->arena, (size_t)cap * sizeof(*grown));
+        if (!grown) {
+            return false;
+        }
+        if (p->count) {
+            memcpy(grown, p->items, (size_t)p->count * sizeof(*grown));
+        }
+        p->items = grown;
+        p->cap = cap;
+    }
+    owner = cbm_arena_strdup(&p->arena, owner);
+    name = cbm_arena_strdup(&p->arena, name);
+    p->items[p->count] = (go_pair_t){owner, name};
+    p->count += owner && name;
+    return owner && name;
+}
+
+/* Add the types the interface `def` embeds: a bare name is one of its own
+ * package, and what is outside the project has no QN. */
+static bool surface_go_embeds(go_pairs_t *embeds, yyjson_val *def) {
+    CBMArena *a = &embeds->arena;
+    const char *package = yyjson_get_str(yyjson_obj_get(def, "dm"));
+    const char *ty = yyjson_get_str(yyjson_obj_get(def, "ty"));
+    for (const char *p = yyjson_get_str(yyjson_obj_get(def, "emb")); p && *p;) {
+        size_t len = strcspn(p, "|["); /* without type arguments */
+        const char *qn = NULL;
+        if (memchr(p, '.', len)) {
+            qn = surface_identity(a, ty, p, len);
+        } else if (package) {
+            qn = cbm_arena_sprintf(a, "%s.%.*s", package, (int)len, p);
+        }
+        if (qn && !go_pairs_add(embeds, yyjson_get_str(yyjson_obj_get(def, "qn")), qn)) {
+            return false;
+        }
+        p += strcspn(p, "|");
+        p += *p == '|' ? SKIP_ONE : 0;
+    }
+    return true;
+}
+
+/* The interfaces that have the methods of `qn` by embedding, at any depth. */
+static CBMHashTable *go_outer_interfaces(const go_pairs_t *embeds, const char *qn) {
+    CBMHashTable *outer = cbm_ht_create(CBM_SZ_16);
+    for (bool more = outer != NULL; more;) {
+        more = false;
+        for (int i = 0; i < embeds->count; i++) {
+            const go_pair_t *e = &embeds->items[i];
+            if ((strcmp(e->name, qn) == 0 || cbm_ht_get(outer, e->name)) &&
+                !cbm_ht_get(outer, e->owner)) {
+                cbm_ht_set(outer, e->owner, (void *)e->owner);
+                more = true;
+            }
+        }
+    }
+    return outer;
+}
+
+/* Whether some interface has the `lost` method from another one as well. */
+static const char *go_lost_twin(const go_pair_t *lost, const go_pairs_t *embeds,
+                                const go_pairs_t *methods) {
+    CBMHashTable *outer = go_outer_interfaces(embeds, lost->owner);
+    const char *why = outer ? NULL : "alloc";
+    int twins = why || cbm_ht_count(outer) == 0 ? 0 : methods->count;
+    for (int m = 0; m < twins && !why; m++) {
+        const go_pair_t *twin = &methods->items[m];
+        if (strcmp(twin->name, lost->name) != 0 || strcmp(twin->owner, lost->owner) == 0) {
+            continue;
+        }
+        CBMHashTable *others = go_outer_interfaces(embeds, twin->owner);
+        why = others ? NULL : "alloc";
+        for (int i = 0; i < embeds->count && !why; i++) {
+            const char *owner = embeds->items[i].owner;
+            if (cbm_ht_get(outer, owner) && cbm_ht_get(others, owner)) {
+                why = "go_embedded_method_lost";
+            }
+        }
+        cbm_ht_free(others);
+    }
+    cbm_ht_free(outer);
+    return why;
+}
+
+/* Read what the interfaces of the stored rows embed, and which of them declare a
+ * method of a `lost` name; then ask for each lost one. */
+static const char *surface_go_lost_twin(const go_pair_t *lost, int lost_count,
+                                        const cbm_lsp_surface_row_t *stored, int stored_count) {
+    go_pairs_t embeds = {0};
+    go_pairs_t methods = {0};
+    cbm_arena_init(&embeds.arena);
+    cbm_arena_init(&methods.arena);
+    CBMHashTable *names = cbm_ht_create(CBM_SZ_64);
+    const char *why = names ? NULL : "alloc";
+    for (int i = 0; i < lost_count && !why; i++) {
+        cbm_ht_set(names, lost[i].name, (void *)lost[i].name);
+    }
+    for (int r = 0; r < stored_count && !why; r++) {
+        const char *json = stored[r].defs_json;
+        if (!json || !strstr(json, "\"ii\":true")) {
+            continue;
+        }
+        yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
+        CBMHashTable *defs = doc ? surface_defs_by_qn(doc) : NULL;
+        why = !doc ? "surface_row_unreadable" : !defs ? "alloc" : NULL;
+        yyjson_arr_iter it =
+            yyjson_arr_iter_with(doc ? yyjson_obj_get(yyjson_doc_get_root(doc), "lsp") : NULL);
+        for (yyjson_val *d = why ? NULL : yyjson_arr_iter_next(&it); d && !why;
+             d = yyjson_arr_iter_next(&it)) {
+            const char *owner = yyjson_get_str(yyjson_obj_get(d, "rt"));
+            const char *name = yyjson_get_str(yyjson_obj_get(d, "sn"));
+            bool ok = true;
+            if (surface_go_interface(defs, yyjson_get_str(yyjson_obj_get(d, "qn")))) {
+                ok = surface_go_embeds(&embeds, d);
+            } else if (name && cbm_ht_get(names, name) && surface_go_interface(defs, owner)) {
+                ok = go_pairs_add(&methods, owner, name);
+            }
+            why = ok ? NULL : "alloc";
+        }
+        cbm_ht_free(defs);
+        yyjson_doc_free(doc);
+    }
+    for (int i = 0; i < lost_count && !why; i++) {
+        why = go_lost_twin(&lost[i], &embeds, &methods);
+    }
+    cbm_ht_free(names);
+    cbm_arena_destroy(&embeds.arena);
+    cbm_arena_destroy(&methods.arena);
+    return why;
+}
+
+const char *cbm_lsp_surface_go_interface_decline(const char *old_json, const char *new_json,
+                                                 const cbm_lsp_surface_row_t *stored,
+                                                 int stored_count) {
+    yyjson_doc *old_doc = old_json ? yyjson_read(old_json, strlen(old_json), 0) : NULL;
+    yyjson_doc *new_doc = new_json ? yyjson_read(new_json, strlen(new_json), 0) : NULL;
+    CBMHashTable *before = old_doc ? surface_defs_by_qn(old_doc) : NULL;
+    CBMHashTable *after = new_doc ? surface_defs_by_qn(new_doc) : NULL;
+    const char *why = !old_doc || !new_doc ? "surface_row_unreadable"
+                      : !before || !after  ? "alloc"
+                                           : NULL;
+    yyjson_val *lsp = why ? NULL : yyjson_obj_get(yyjson_doc_get_root(old_doc), "lsp");
+    go_pair_t *lost =
+        why ? NULL
+            : cbm_alloc(CBM_MEM_CLASS_OTHER, (yyjson_arr_size(lsp) + SKIP_ONE) * sizeof(*lost));
+    why = why || lost ? why : "alloc";
+    int lost_count = 0;
+    yyjson_arr_iter it = yyjson_arr_iter_with(lsp);
+    for (yyjson_val *d = why ? NULL : yyjson_arr_iter_next(&it); d && !why;
+         d = yyjson_arr_iter_next(&it)) {
+        const char *qn = yyjson_get_str(yyjson_obj_get(d, "qn"));
+        const char *name = yyjson_get_str(yyjson_obj_get(d, "sn"));
+        const char *owner = yyjson_get_str(yyjson_obj_get(d, "rt")); /* a method's interface */
+        yyjson_val *now = qn ? (yyjson_val *)cbm_ht_get(after, qn) : NULL;
+        if (surface_go_interface(before, owner)) {
+            if (name && !now && surface_go_interface(after, owner)) {
+                lost[lost_count++] = (go_pair_t){owner, name};
+            }
+        } else if (surface_go_interface(before, qn) && surface_go_interface(after, qn) &&
+                   !yyjson_equals(yyjson_obj_get(d, "emb"), yyjson_obj_get(now, "emb"))) {
+            why = "go_interface_embeds_changed";
+        }
+    }
+    if (!why && lost_count > 0) {
+        why = surface_go_lost_twin(lost, lost_count, stored, stored_count);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, lost);
+    cbm_ht_free(before);
+    cbm_ht_free(after);
+    yyjson_doc_free(old_doc);
+    yyjson_doc_free(new_doc);
+    return why;
+}
+
+/* The next `name:type` of a struct's "fd" that holds a handler, from *at on; the
+ * length of its name in *len, or NULL at the end. */
+static const char *surface_next_handler_field(const char **at, size_t *len) {
+    while (*at && **at) {
+        const char *field = *at;
+        size_t entry = strcspn(field, "|");
+        *at = field + entry + (field[entry] == '|' ? SKIP_ONE : 0);
+        const char *type = memchr(field, ':', entry);
+        char text[CBM_SZ_512];
+        size_t n = type ? entry - (size_t)(type + SKIP_ONE - field) : sizeof(text);
+        if (n >= sizeof(text)) {
+            continue;
+        }
+        memcpy(text, type + SKIP_ONE, n);
+        text[n] = '\0';
+        if (cbm_go_type_holds_handler(text)) {
+            *len = (size_t)(type - field);
+            return field;
+        }
+    }
+    return NULL;
+}
+
+/* Whether the fields `fd` have a handler of the name. */
+static bool surface_has_handler_field(const char *fd, const char *name, size_t len) {
+    size_t n = 0;
+    for (const char *f; (f = surface_next_handler_field(&fd, &n)) != NULL;) {
+        if (n == len && memcmp(f, name, len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* How the handler fields of the structs of an old row changed: SURFACE_FIELD_CAME
+ * when a new one has a name some field had, SURFACE_FIELD_WENT when one is gone;
+ * with `other`, one that the struct `other_qn` has in its fields `other` too. */
+enum { SURFACE_FIELD_SAME, SURFACE_FIELD_CAME, SURFACE_FIELD_WENT };
+static int surface_go_handler_change(yyjson_doc *old_doc, const CBMHashTable *after,
+                                     const char *other_qn, const char *other) {
+    int change = SURFACE_FIELD_SAME;
+    yyjson_arr_iter it = yyjson_arr_iter_with(yyjson_obj_get(yyjson_doc_get_root(old_doc), "lsp"));
+    for (yyjson_val *d = yyjson_arr_iter_next(&it); d && change != SURFACE_FIELD_CAME;
+         d = yyjson_arr_iter_next(&it)) {
+        yyjson_val *lang = yyjson_obj_get(d, "lg");
+        const char *qn = yyjson_get_str(yyjson_obj_get(d, "qn"));
+        const char *was = yyjson_get_str(yyjson_obj_get(d, "fd"));
+        const char *is = qn ? yyjson_get_str(yyjson_obj_get(cbm_ht_get(after, qn), "fd")) : NULL;
+        if (!qn || !yyjson_is_int(lang) || yyjson_get_int(lang) != (int)CBM_LANG_GO) {
+            continue;
+        }
+        size_t len = 0;
+        const char *f;
+        for (const char *at = is; (f = surface_next_handler_field(&at, &len)) != NULL && !other;) {
+            if (!surface_has_handler_field(was, f, len)) {
+                change = SURFACE_FIELD_CAME;
+            }
+        }
+        for (const char *at = was; (f = surface_next_handler_field(&at, &len)) != NULL;) {
+            if (change == SURFACE_FIELD_SAME && !surface_has_handler_field(is, f, len) &&
+                (!other ||
+                 (strcmp(other_qn, qn) != 0 && surface_has_handler_field(other, f, len)))) {
+                change = SURFACE_FIELD_WENT;
+            }
+        }
+    }
+    return change;
+}
+
+static bool surface_imports_mux(const cbm_lsp_surface_row_t *stored, int stored_count) {
+    for (int r = 0; r < stored_count; r++) {
+        const char *json = stored[r].defs_json;
+        if (json &&
+            (strstr(json, "github.com/gorilla/mux") || strstr(json, "github.com/minio/mux"))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *cbm_lsp_surface_go_handler_field_decline(const char *old_json, const char *new_json,
+                                                     const cbm_lsp_surface_row_t *stored,
+                                                     int stored_count) {
+    yyjson_doc *old_doc = old_json ? yyjson_read(old_json, strlen(old_json), 0) : NULL;
+    yyjson_doc *new_doc = new_json ? yyjson_read(new_json, strlen(new_json), 0) : NULL;
+    CBMHashTable *after = new_doc ? surface_defs_by_qn(new_doc) : NULL;
+    const char *why = !old_doc || !new_doc ? "surface_row_unreadable" : !after ? "alloc" : NULL;
+    int change = why ? SURFACE_FIELD_SAME : surface_go_handler_change(old_doc, after, NULL, NULL);
+    if (change != SURFACE_FIELD_SAME && !surface_imports_mux(stored, stored_count)) {
+        change = SURFACE_FIELD_SAME;
+    }
+    if (change == SURFACE_FIELD_CAME) {
+        why = "go_handler_field_came";
+    }
+    for (int r = 0; r < stored_count && change == SURFACE_FIELD_WENT && !why; r++) {
+        const char *json = stored[r].defs_json;
+        if (!json || !(strstr(json, ":http.Handler") || strstr(json, "http.ResponseWriter"))) {
+            continue;
+        }
+        yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
+        yyjson_arr_iter it = yyjson_arr_iter_with(yyjson_obj_get(yyjson_doc_get_root(doc), "lsp"));
+        for (yyjson_val *d = yyjson_arr_iter_next(&it); d && !why; d = yyjson_arr_iter_next(&it)) {
+            const char *qn = yyjson_get_str(yyjson_obj_get(d, "qn"));
+            const char *fd = yyjson_get_str(yyjson_obj_get(d, "fd"));
+            if (qn && fd &&
+                surface_go_handler_change(old_doc, after, qn, fd) == SURFACE_FIELD_WENT) {
+                why = "go_handler_field_went";
+            }
+        }
+        yyjson_doc_free(doc);
+    }
+    cbm_ht_free(after);
+    yyjson_doc_free(old_doc);
+    yyjson_doc_free(new_doc);
+    return why;
+}
+
+/* A JS/TS row's key for the type names its file writes (surface_declared). */
+#define SURFACE_DECLARED "see"
+
+/* Whether the definitions of two rows are equal in everything but the two values
+ * that other files decide: the bases ("emb") and the types of the fields ("fd").
+ * A file read alone has a base as written and a field's type not at all;
+ * SURFACE_DECLARED stands for both. */
+static bool surface_same_defs(yyjson_val *old_defs, yyjson_val *new_defs) {
+    bool same = yyjson_arr_size(old_defs) == yyjson_arr_size(new_defs);
+    yyjson_arr_iter was = yyjson_arr_iter_with(old_defs);
+    yyjson_arr_iter now = yyjson_arr_iter_with(new_defs);
+    yyjson_val *old_def;
+    while (same && (old_def = yyjson_arr_iter_next(&was))) {
+        yyjson_val *new_def = yyjson_arr_iter_next(&now);
+        same = yyjson_obj_size(old_def) == yyjson_obj_size(new_def);
+        yyjson_obj_iter it = yyjson_obj_iter_with(old_def);
+        yyjson_val *key;
+        while (same && (key = yyjson_obj_iter_next(&it))) {
+            const char *name = yyjson_get_str(key);
+            same = strcmp(name, "emb") == 0 || strcmp(name, "fd") == 0 ||
+                   yyjson_equals(yyjson_obj_iter_get_val(key), yyjson_obj_get(new_def, name));
+        }
+    }
+    return same;
+}
+
+bool cbm_lsp_surface_same_declarations(const char *old_json, const char *new_json) {
+    yyjson_doc *old_doc = old_json ? yyjson_read(old_json, strlen(old_json), 0) : NULL;
+    yyjson_doc *new_doc = new_json ? yyjson_read(new_json, strlen(new_json), 0) : NULL;
+    yyjson_val *old_root = yyjson_doc_get_root(old_doc);
+    yyjson_val *new_root = yyjson_doc_get_root(new_doc);
+    /* Every key counts, one that the writer gets later as well: a change that
+     * this hides leaves the edges of other files as they were. */
+    bool same = yyjson_obj_get(old_root, SURFACE_DECLARED) &&
+                yyjson_obj_size(old_root) == yyjson_obj_size(new_root);
+    yyjson_obj_iter it = yyjson_obj_iter_with(old_root);
+    yyjson_val *key;
+    while (same && (key = yyjson_obj_iter_next(&it))) {
+        const char *name = yyjson_get_str(key);
+        yyjson_val *was = yyjson_obj_iter_get_val(key);
+        yyjson_val *now = yyjson_obj_get(new_root, name);
+        same = strcmp(name, "lsp") == 0 ? surface_same_defs(was, now) : yyjson_equals(was, now);
+    }
+    yyjson_doc_free(old_doc);
+    yyjson_doc_free(new_doc);
+    return same;
 }
 
 int cbm_lsp_surface_python_change(const char *old_json, const char *new_json) {
@@ -859,14 +1330,55 @@ int cbm_lsp_surface_scope_from_json(CBMArena *arena, const char *json, cbm_lsp_s
     return SKIP_ONE;
 }
 
+static uint64_t surface_declared_text(uint64_t hash, const char *text) {
+    text = text ? text : "";
+    return XXH3_64bits_withSeed(text, strlen(text) + SKIP_ONE, hash);
+}
+
+/* What stands behind the two values of a JS/TS row that other files decide
+ * (surface_same_defs), as the source text has it: the bases of the definitions,
+ * and for each field the name that the fold of the fields looks up
+ * (pxc_field_items). Whether the name can be found is not asked here: a full index
+ * finds `models.User` in ways that this file does not show. A field for which there
+ * is no name to look up (`string`, a union) is in no row and counts for nothing.
+ * The number is hashed with the row: a field that gets a class of another file for
+ * its type is missing from the row of the file read alone, just as it was from the
+ * stored one. */
+static uint64_t surface_declared(const CBMFileResult *result) {
+    uint64_t hash = 0;
+    for (int i = 0; i < result->defs.count; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        for (int b = 0; d->base_classes && d->base_classes[b]; b++) {
+            hash = surface_declared_text(hash, d->qualified_name);
+            hash = surface_declared_text(hash, d->base_classes[b]);
+        }
+    }
+    if (result->field_types.count == 0) {
+        return hash;
+    }
+    CBMArena names;
+    cbm_arena_init(&names);
+    for (int i = 0; i < result->field_types.count; i++) {
+        const CBMFieldType *field = &result->field_types.items[i];
+        const char *type = cbm_pxc_ts_annotation_type_name(&names, field->type_text);
+        if (type) {
+            hash = surface_declared_text(hash, field->class_qn);
+            hash = surface_declared_text(hash, field->field_name);
+            hash = surface_declared_text(hash, type);
+        }
+    }
+    cbm_arena_destroy(&names);
+    return hash;
+}
+
 /* Serialize one file's surface: its slice of all_defs plus the registry-only
  * symbols from its raw extraction defs. Returns the JSON string (malloc'd, or
- * from `alc` when given) and its length. With identities, each def's
- * declared-type identities ("ty") are written as well: the stored row carries
- * them, the hashed bytes do not. */
+ * from `alc` when given) and its length. With `stored`, each def's
+ * declared-type identities ("ty") and the C++ namespaces ("cns") are written as
+ * well: the stored row carries them, the hashed bytes do not. */
 static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage language,
                                   const char *rel_path, const CBMLSPDef *defs, int def_count,
-                                  bool identities, const yyjson_alc *alc, size_t *out_len) {
+                                  bool stored, const yyjson_alc *alc, size_t *out_len) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     if (!doc) {
         return NULL;
@@ -878,6 +1390,13 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         !yyjson_mut_obj_add_int(doc, root, "lang", (int)language)) {
         yyjson_mut_doc_free(doc);
         return NULL;
+    }
+    /* The C++ namespaces the file opens decide the label of `ns::f` in the
+     * files that include it (#3474). Right after "lang", where the reader looks
+     * for it; written only when there are some, so every other row stays as
+     * before. Never hashed (see SURFACE_CODEC_VERSION). */
+    if (stored && result && result->cpp_namespaces) {
+        yyjson_mut_obj_add_str(doc, root, "cns", result->cpp_namespaces);
     }
 
     yyjson_mut_val *lsp = yyjson_mut_arr(doc);
@@ -894,6 +1413,11 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         add_str_or_null(doc, o, "fd", d->field_defs);
         add_str_or_null(doc, o, "mn", d->method_names_str);
         add_str_array_or_null(doc, o, "spt", d->signature_param_types, d->signature_param_count);
+        /* Kotlin's parameter marks, only where a definition has one: every
+         * other row stays as before. */
+        if (d->signature_param_marks) {
+            yyjson_mut_obj_add_str(doc, o, "spm", d->signature_param_marks);
+        }
         yyjson_mut_obj_add_bool(doc, o, "ii", d->is_interface);
         yyjson_mut_obj_add_int(doc, o, "lg", (int)d->lang);
         add_str_or_null(doc, o, "ns", d->namespace_name);
@@ -905,10 +1429,23 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         add_str_or_null(doc, o, "sk", d->supertype_kinds);
         add_str_or_null(doc, o, "mr", d->member_rules);
         yyjson_mut_obj_add_bool(doc, o, "sg", d->is_singleton);
+        if (d->members_unread) {
+            yyjson_mut_obj_add_bool(doc, o, "mu", true);
+        }
+        /* Kotlin's `override`, only where a definition carries it: every
+         * other row stays as before. */
+        if (d->is_override) {
+            yyjson_mut_obj_add_bool(doc, o, "ov", true);
+        }
         add_str_or_null(doc, o, "mx", d->mixin_refs);
+        yyjson_mut_obj_add_bool(doc, o, "gt", d->is_getter);
+        yyjson_mut_obj_add_bool(doc, o, "st", d->is_setter);
+        if (d->type_params) {
+            yyjson_mut_obj_add_str(doc, o, "tp", d->type_params);
+        }
         /* Stored for the routes that resolve against this row without
          * re-extracting it; never hashed (see SURFACE_CODEC_VERSION). */
-        if (identities && d->type_scope) {
+        if (stored && d->type_scope) {
             yyjson_mut_obj_add_str(doc, o, "ty", d->type_scope);
         }
         yyjson_mut_arr_add_val(lsp, o);
@@ -930,6 +1467,69 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         }
     }
     yyjson_mut_obj_add_val(doc, root, "reg", reg);
+
+    if (result && (language == CBM_LANG_JAVASCRIPT || language == CBM_LANG_TYPESCRIPT ||
+                   language == CBM_LANG_TSX)) {
+        yyjson_mut_obj_add_uint(doc, root, SURFACE_DECLARED, surface_declared(result));
+    }
+
+    /* VB.NET declared types the cross-file receiver resolution reads
+     * (review #3402): Field/Property return types and <Extension()>
+     * receiver types. A change in either must change the surface, or
+     * callers that bound through the member's declared type keep stale
+     * edges — the closure planner declines the repair when these differ
+     * (cbm_lsp_surface_key_changed). Written only for .vb files with
+     * such defs: every other file's surface bytes — and so its sha — stay
+     * exactly what they were. The decoder ignores this key; it feeds the
+     * early-cutoff hash and the comparison only. */
+    if (language == CBM_LANG_VISUALBASIC) {
+        yyjson_mut_val *vb = NULL;
+        for (int i = 0; result && i < result->defs.count; i++) {
+            const CBMDefinition *d = &result->defs.items[i];
+            if (!d->label || !d->qualified_name) {
+                continue;
+            }
+            bool member = (strcmp(d->label, "Field") == 0 || strcmp(d->label, "Property") == 0) &&
+                          d->return_type && d->return_type[0];
+            bool ext = false;
+            const char *recv = NULL;
+            if (!member && (strcmp(d->label, "Method") == 0 || strcmp(d->label, "Function") == 0)) {
+                for (const char **kv = d->extra_props; kv && kv[0] && kv[1]; kv += 2) {
+                    if (strcmp(kv[0], "extension") == 0 && strcmp(kv[1], "true") == 0) {
+                        ext = true;
+                    } else if (strcmp(kv[0], "extension_recv") == 0) {
+                        recv = kv[1];
+                    }
+                }
+            }
+            if (!member && !ext) {
+                continue;
+            }
+            if (!vb) {
+                vb = yyjson_mut_arr(doc);
+            }
+            yyjson_mut_val *o = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, o, "q", d->qualified_name);
+            if (member) {
+                yyjson_mut_obj_add_str(doc, o, "t", d->return_type);
+                /* A module global's visibility decides whether other files
+                 * may type a bare receiver through it; a Public -> Private
+                 * edit must change the surface like a type change does. */
+                for (const char **kv = d->extra_props; kv && kv[0] && kv[1]; kv += 2) {
+                    if (strcmp(kv[0], "vb_module") == 0 && strcmp(kv[1], "true") == 0) {
+                        yyjson_mut_obj_add_int(doc, o, "m", 1);
+                        break;
+                    }
+                }
+            } else {
+                yyjson_mut_obj_add_str(doc, o, "e", recv ? recv : "");
+            }
+            yyjson_mut_arr_add_val(vb, o);
+        }
+        if (vb) {
+            yyjson_mut_obj_add_val(doc, root, "vb", vb);
+        }
+    }
 
     yyjson_mut_val *swift = NULL;
     for (int i = 0; result && i < result->defs.count; i++) {
@@ -979,6 +1579,42 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         yyjson_mut_obj_add_val(doc, root, "http", http);
     }
 
+    /* A generated Go or Python client's proto service keys the Route of every
+     * call made through it (emit_grpc_edge, cbm_pipeline_emit_grpc_stub), so a
+     * changed proto package changes edges of other files
+     * (cbm_lsp_surface_key_changed). So do the services a type serves and the
+     * methods of a generated server base: they decide the HANDLES of methods that
+     * may be in any file of the package (create_grpc_handles). And a constant
+     * with such a name, which goes with its own: two may swap theirs. Written
+     * only when a file has one of these. */
+    bool python = language == CBM_LANG_PYTHON;
+    bool grpc_language = language == CBM_LANG_GO || python;
+    yyjson_mut_val *grpc = NULL;
+    for (int i = 0; result && grpc_language && i < result->defs.count; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        const char *owner = d->parent_class ? strrchr(d->parent_class, '.') : NULL;
+        if (owner && d->name &&
+            (python ? cbm_py_grpc_server_base(d->parent_class)
+                    : cbm_go_grpc_server_base(owner + 1))) {
+            grpc = grpc ? grpc : yyjson_mut_arr(doc);
+            yyjson_mut_arr_add_str(doc, grpc, d->name);
+        }
+        for (const char **kv = d->extra_props; kv && kv[0] && kv[1]; kv += 2) {
+            if (strcmp(kv[0], CBM_PROP_GRPC_SERVICE) != 0 &&
+                strcmp(kv[0], CBM_PROP_GRPC_SERVES) != 0) {
+                continue;
+            }
+            grpc = grpc ? grpc : yyjson_mut_arr(doc);
+            if (d->label && d->name && strcmp(d->label, "Variable") == 0) {
+                yyjson_mut_arr_add_str(doc, grpc, d->name);
+            }
+            yyjson_mut_arr_add_str(doc, grpc, kv[1]);
+        }
+    }
+    if (grpc) {
+        yyjson_mut_obj_add_val(doc, root, "grpc", grpc);
+    }
+
     /* The doc-link scope (doclink.h): what other files' doc-comment
      * references resolve against -- namespaces, usings, type and member
      * declarations -- without line numbers, so a body edit keeps it. A
@@ -1001,6 +1637,12 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         }
         yyjson_mut_obj_add_strcpy(doc, root, "dl", portable);
         cbm_free(CBM_MEM_CLASS_OTHER, portable);
+    }
+
+    /* The package of a file that has no doc-link scope to hold it: an import in
+     * another file finds the file by it, or no longer does, without an edge. */
+    if (result && result->namespace_name && cbm_package_for_jvm_only(language)) {
+        yyjson_mut_obj_add_str(doc, root, "pkg", result->namespace_name);
     }
 
     if (!surface_add_python_namespace(doc, root, result, language, rel_path)) {
@@ -1070,6 +1712,32 @@ static char *surface_row_included_files(const CBMFileResult *fr) {
     return out;
 }
 
+/* A C++ file's row `json` with the digest of the file's #include lines ("inc")
+ * added: a header that gains or loses one changes what its includers see
+ * (closure_add_cpp_includers). Made after the hash is taken, which leaves it
+ * out: the includes of a file are no part of its surface. */
+static char *surface_row_with_includes(const char *json, size_t len, const CBMFileResult *fr) {
+    cbm_sha256_ctx sha;
+    cbm_sha256_init(&sha);
+    for (int i = 0; i < fr->imports.count; i++) {
+        const char *path = fr->imports.items[i].module_path;
+        if (path) {
+            cbm_sha256_update(&sha, path, strlen(path) + 1);
+        }
+    }
+    uint8_t digest[CBM_SHA256_DIGEST_LEN];
+    cbm_sha256_final(&sha, digest);
+    unsigned long long head = 0;
+    memcpy(&head, digest, sizeof(head));
+    char *out = surface_row_alloc(len + CBM_SZ_64);
+    if (out) {
+        memcpy(out, json, len);
+        /* over the closing brace */
+        (void)snprintf(out + len - 1, CBM_SZ_64, ",\"inc\":\"%016llx\"}", head);
+    }
+    return out;
+}
+
 static void surface_row_build(int i, void *arg) {
     surface_job_t *job = (surface_job_t *)arg;
     if (atomic_load_explicit(&job->failed, memory_order_relaxed)) {
@@ -1087,25 +1755,34 @@ static void surface_row_build(int i, void *arg) {
     int start = job->def_starts ? job->def_starts[i] : 0;
     int end = job->def_starts ? job->def_starts[i + 1] : 0;
     const CBMLSPDef *slice = job->all_defs ? job->all_defs + start : NULL;
-    bool identities = false;
-    for (int d = 0; slice && d < end - start && !identities; d++) {
-        identities = slice[d].type_scope != NULL;
+    bool unhashed = fr->cpp_namespaces != NULL;
+    for (int d = 0; slice && d < end - start && !unhashed; d++) {
+        unhashed = slice[d].type_scope != NULL;
     }
+    CBMLanguage lang = job->files[i].language;
+    bool includes = (lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) && fr->imports.count > 0;
     size_t json_len = 0;
-    /* The hash covers the row without identities; a row that has some is
-     * written a second time with them, for storage (the hashed text is then
-     * a memory-core buffer, released here). */
-    char *json =
-        surface_file_to_json(fr, job->files[i].language, job->files[i].rel_path, slice, end - start,
-                             false, identities ? cbm_json_writer_allocator() : NULL, &json_len);
+    /* The hash covers the row without identities and C++ namespaces; a row that
+     * has some is written a second time with them, for storage, and one with
+     * includes is copied (the text before is then a memory-core buffer, released here). */
+    char *json = surface_file_to_json(
+        fr, job->files[i].language, job->files[i].rel_path, slice, end - start, false,
+        unhashed || includes ? cbm_json_writer_allocator() : NULL, &json_len);
     char sha[CBM_SHA256_HEX_LEN + 1];
     if (json) {
         cbm_sha256_hex(json, json_len, sha);
     }
-    if (json && identities) {
+    if (json && unhashed) {
         size_t stored_len = 0;
-        char *stored = surface_file_to_json(fr, job->files[i].language, job->files[i].rel_path,
-                                            slice, end - start, true, NULL, &stored_len);
+        char *stored = surface_file_to_json(
+            fr, job->files[i].language, job->files[i].rel_path, slice, end - start, true,
+            includes ? cbm_json_writer_allocator() : NULL, &stored_len);
+        cbm_free(CBM_MEM_CLASS_OTHER, json);
+        json = stored;
+        json_len = stored_len;
+    }
+    if (json && includes) {
+        char *stored = surface_row_with_includes(json, json_len, fr);
         cbm_free(CBM_MEM_CLASS_OTHER, json);
         json = stored;
     }
@@ -1223,6 +1900,19 @@ int cbm_lsp_surface_build_rows(const cbm_pipeline_ctx_t *ctx, const char *projec
     return 0;
 }
 
+const char *cbm_lsp_surface_cpp_namespaces(const char *defs_json) {
+    static const char lang[] = "\"lang\":";
+    static const char key[] = ",\"cns\":\"";
+    const char *at = defs_json ? strstr(defs_json, lang) : NULL;
+    if (!at) {
+        return NULL;
+    }
+    at += sizeof(lang) - 1;
+    at += strspn(at, "0123456789");
+    /* C++ identifiers need no JSON escape. */
+    return strncmp(at, key, sizeof(key) - 1) == 0 ? at + sizeof(key) - 1 : NULL;
+}
+
 static const char *arena_str_or_null(CBMArena *arena, yyjson_val *v) {
     if (!v || yyjson_is_null(v)) {
         return NULL;
@@ -1312,6 +2002,9 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->method_names_str = arena_str_or_null(arena, yyjson_obj_get(o, "mn"));
         d->signature_param_types =
             arena_str_array(arena, yyjson_obj_get(o, "spt"), false, &d->signature_param_count);
+        /* Read as stored: marks that are not one per entry leave the shape
+         * unknown to the registrar (kotlin_lsp.c kt_apply_param_marks). */
+        d->signature_param_marks = arena_str_or_null(arena, yyjson_obj_get(o, "spm"));
         d->is_interface = yyjson_get_bool(yyjson_obj_get(o, "ii"));
         d->lang = (CBMLanguage)yyjson_get_int(yyjson_obj_get(o, "lg"));
         d->namespace_name = arena_str_or_null(arena, yyjson_obj_get(o, "ns"));
@@ -1322,10 +2015,15 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->decorators = arena_str_array(arena, yyjson_obj_get(o, "dec"), true, &dec_count);
         d->alias_target = arena_str_or_null(arena, yyjson_obj_get(o, "al"));
         d->is_singleton = yyjson_get_bool(yyjson_obj_get(o, "sg"));
+        d->members_unread = yyjson_get_bool(yyjson_obj_get(o, "mu"));
+        d->is_override = yyjson_get_bool(yyjson_obj_get(o, "ov"));
         d->mixin_refs = arena_str_or_null(arena, yyjson_obj_get(o, "mx"));
+        d->type_params = arena_str_or_null(arena, yyjson_obj_get(o, "tp"));
         d->type_scope = arena_str_or_null(arena, yyjson_obj_get(o, "ty"));
         d->supertype_kinds = arena_str_or_null(arena, yyjson_obj_get(o, "sk"));
         d->member_rules = arena_str_or_null(arena, yyjson_obj_get(o, "mr"));
+        d->is_getter = yyjson_get_bool(yyjson_obj_get(o, "gt"));
+        d->is_setter = yyjson_get_bool(yyjson_obj_get(o, "st"));
         if (!d->qualified_name || !d->short_name || !d->label) {
             /* A def the writer could not have produced: qn/sn/label are
              * unconditionally present in build_lsp_def output. Corrupt row. */

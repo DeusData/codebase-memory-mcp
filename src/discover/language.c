@@ -122,7 +122,8 @@ static const ext_entry_t EXT_TABLE[] = {
     {".fsi", CBM_LANG_FSHARP},
     {".fsx", CBM_LANG_FSHARP},
 
-    /* FORM */
+    /* FORM (.frm collides with VB6 forms — content-disambiguated in
+     * cbm_disambiguate_frm()) */
     {".frm", CBM_LANG_FORM},
     {".prc", CBM_LANG_FORM},
 
@@ -408,8 +409,13 @@ static const ext_entry_t EXT_TABLE[] = {
     /* Cap'n Proto */
     {".capnp", CBM_LANG_CAPNP},
 
-    /* Apex */
+    /* Apex (.cls collides with VB6 class modules — content-disambiguated in
+     * cbm_disambiguate_cls()) */
     {".cls", CBM_LANG_APEX},
+
+    /* Visual Basic 6 / VBA has no row here: .bas, .ctl, .dsr and .pag name no
+     * language until the head says VB6 (lang_vb6_named_text in
+     * cbm_language_classify_with); .cls / .frm are sniffed. */
 
     /* Crystal */
     {".cr", CBM_LANG_CRYSTAL},
@@ -956,6 +962,7 @@ static const char *LANG_NAMES[CBM_LANG_COUNT] = {
     [CBM_LANG_PLSQL] = "PL/SQL",
     [CBM_LANG_VISUALBASIC] = "VB.NET",
     [CBM_LANG_ST] = "Structured Text",
+    [CBM_LANG_VB6] = "Visual Basic 6",
 
 };
 
@@ -1437,6 +1444,29 @@ CBMLanguage cbm_disambiguate_m(const char *path) {
     return lang_m_text(buf);
 }
 
+/* Where a VB6 export's first line starts: past a UTF-8 byte-order mark and
+ * any blank lines. Every line-1 rule of the six VB6 names reads from here. A
+ * UTF-16 export has a NUL among its first bytes, so its head text ends before
+ * any marker and the file stays what it is without VB6 (unindexed, FORM or
+ * Apex); the grammar reads UTF-8 and could not parse it anyway. */
+static const char *lang_vb6_first_line(const char *buf) {
+    if ((unsigned char)buf[0] == 0xEF && (unsigned char)buf[1] == 0xBB &&
+        (unsigned char)buf[2] == 0xBF) {
+        buf += SLEN("\xEF\xBB\xBF");
+    }
+    while (*buf == '\r' || *buf == '\n' || *buf == ' ' || *buf == '\t') {
+        buf++;
+    }
+    return buf;
+}
+
+/* "VERSION x.yy" on line 1: a form, user control, designer or property page. */
+static bool lang_vb6_version_line(const char *buf) {
+    const char *line = lang_vb6_first_line(buf);
+    return strncmp(line, "VERSION ", SLEN("VERSION ")) == 0 &&
+           isdigit((unsigned char)line[SLEN("VERSION ")]);
+}
+
 /* Visual Basic 6 / VBA source exports are recognisable from their header (#721):
  * every module carries `Attribute VB_Name = "..."`, class modules open with
  * `VERSION 1.0 CLASS`, forms/controls with `VERSION 5.00` + `Begin VB.Form` /
@@ -1448,17 +1478,15 @@ static bool has_vb6_markers(const char *buf) {
 }
 
 /* Disambiguate .frm files: shared by the FORM symbolic-manipulation language
- * and Visual Basic 6 forms (#721). There is no Visual Basic language yet, so a
- * VB6 form is reported as unsupported (CBM_LANG_COUNT) rather than handed to
- * the FORM grammar, which yields no defs and stray junk nodes. Defaults to
- * FORM on any doubt (preserves existing behaviour). */
+ * and Visual Basic 6 forms (#721). A VB6 form routes to the tree-sitter-vba
+ * grammar (CBM_LANG_VB6) rather than to FORM, which yields no defs and stray
+ * junk nodes. Defaults to FORM on any doubt (preserves existing behaviour). */
 static CBMLanguage lang_frm_text(const char *buf) {
     /* VB6 form files open with "VERSION x.yy" on line 1. */
-    if (strncmp(buf, "VERSION ", SLEN("VERSION ")) == 0 &&
-        isdigit((unsigned char)buf[SLEN("VERSION ")])) {
-        return CBM_LANG_COUNT;
+    if (lang_vb6_version_line(buf)) {
+        return CBM_LANG_VB6;
     }
-    return has_vb6_markers(buf) ? CBM_LANG_COUNT : CBM_LANG_FORM;
+    return has_vb6_markers(buf) ? CBM_LANG_VB6 : CBM_LANG_FORM;
 }
 
 CBMLanguage cbm_disambiguate_frm(const char *path) {
@@ -1595,11 +1623,11 @@ CBMLanguage cbm_disambiguate_d(const char *path) {
 /* Disambiguate .cls files: shared by InterSystems ObjectScript UDL, Salesforce
  * Apex and Visual Basic 6 class modules (#721). ObjectScript class files begin
  * with a line of the form "Class <UppercasePackage>..."; VB6 class modules
- * carry the VB6 header markers and are reported as unsupported (CBM_LANG_COUNT)
- * until a Visual Basic grammar exists. Defaults to Apex on any doubt. */
+ * carry the VB6 header markers and route to CBM_LANG_VB6. Defaults to Apex
+ * on any doubt. */
 static CBMLanguage lang_cls_text(const char *buf) {
     if (has_vb6_markers(buf)) {
-        return CBM_LANG_COUNT;
+        return CBM_LANG_VB6;
     }
 
     const char *line = buf;
@@ -2014,13 +2042,51 @@ static CBMLanguage lang_st_gate(CBMLanguage lang, const unsigned char *head, siz
     return lang_st_text(buf);
 }
 
+/* The Visual Basic 6 / VBA names no row of EXT_TABLE claims; .cls and .frm
+ * are decided by content (lang_cls_text, lang_frm_text). */
+static const char *const VB6_NAMED_EXTS[] = {".bas", ".ctl", ".dsr", ".pag", NULL};
+
+static bool lang_vb6_named(const char *filename) {
+    const char *dot = strrchr(filename, '.');
+    return dot && lang_name_in(dot, VB6_NAMED_EXTS);
+}
+
+CBMLanguage cbm_language_for_indexed_filename(const char *filename) {
+    CBMLanguage lang = cbm_language_for_filename(filename);
+    /* .bas/.ctl/.dsr/.pag name no language: discovery indexes such a file as
+     * Visual Basic 6 on the evidence of its head (lang_vb6_named_text), or, with
+     * a shebang and no VB6 head, as the script language the shebang names. The
+     * second is rare; this answer calls it VB6 all the same, so such a script
+     * (a Python `tool.bas`) loses its references into itself to the
+     * cross-language guard. Accepted (#2564): telling it apart needs
+     * the file's recorded language at every guard site. */
+    return lang == CBM_LANG_COUNT && filename && lang_vb6_named(filename) ? CBM_LANG_VB6 : lang;
+}
+
+/* .bas, .ctl, .dsr and .pag are Visual Basic 6 / VBA only on evidence in the
+ * head (#721). The IDE writes `Attribute VB_Name = "..."` as the first line of
+ * every standard module (.bas) and of every module VBA exports; a user control
+ * (.ctl), designer (.dsr) or property page (.pag) opens with "VERSION x.yy" on
+ * line 1, as a form does. FreeBASIC, QB64 and QuickBASIC share .bas, and
+ * SQL*Loader control files share .ctl; none writes either marker, and without
+ * one the file is classified exactly as before VB6 had a grammar (the shebang
+ * probe of an unknown name; a Dockerfile.ctl stays a Dockerfile). */
+static CBMLanguage lang_vb6_named_text(const char *buf, bool standard_module) {
+    if (strncmp(lang_vb6_first_line(buf), "Attribute VB_Name", SLEN("Attribute VB_Name")) == 0 ||
+        str_contains(buf, "\nAttribute VB_Name")) {
+        return CBM_LANG_VB6;
+    }
+    return !standard_module && lang_vb6_version_line(buf) ? CBM_LANG_VB6 : CBM_LANG_COUNT;
+}
+
 size_t cbm_language_probe_bytes_with(const cbm_userconfig_t *config, const char *filename) {
     if (!filename) {
         return 0;
     }
     CBMLanguage lang = lang_for_filename(config, filename);
     if (lang == CBM_LANG_COUNT) {
-        return LANG_PROBE_LINE; /* the shebang fallback */
+        /* the shebang fallback; a VB6 name reads its header (lang_vb6_named_text) */
+        return lang_vb6_named(filename) ? LANG_PROBE_HEAD : LANG_PROBE_LINE;
     }
     const char *ext = lang_probe_extension(filename);
     if (ext) {
@@ -2049,6 +2115,15 @@ CBMLanguage cbm_language_classify_with(const cbm_userconfig_t *config, const cha
     if (lang == CBM_LANG_COUNT) {
         /* The name says nothing: a conservative shebang probe, so extensionless
          * scripts get indexed (#1199). The name stays authoritative otherwise. */
+        if (readable && lang_vb6_named(filename)) {
+            /* .bas/.ctl/.dsr/.pag: VB6 on its own evidence only (#721) */
+            char buf[LANG_PROBE_HEAD + SKIP_ONE];
+            lang_head_text(buf, LANG_PROBE_HEAD, head, head_len);
+            const char *dot = strrchr(filename, '.');
+            if (lang_vb6_named_text(buf, strcmp(dot, ".bas") == 0) == CBM_LANG_VB6) {
+                return CBM_LANG_VB6;
+            }
+        }
         return readable ? lang_shebang(head, head_len, more) : CBM_LANG_COUNT;
     }
     const char *ext = lang_probe_extension(filename);

@@ -265,6 +265,7 @@ static void cr_walk_def(cr_ctx_t *c, CBMDefinition *d) {
     cr_list(c, &d->param_names);
     cr_list(c, &d->param_types);
     cr_counted_list(c, &d->signature_param_types, d->signature_param_count);
+    cr_str(c, &d->signature_param_marks);
     cr_list(c, &d->return_types);
     cr_str(c, &d->route_path);
     cr_str(c, &d->route_method);
@@ -280,6 +281,7 @@ static void cr_walk_def(cr_ctx_t *c, CBMDefinition *d) {
     cr_str(c, &d->call_selector);
     cr_list(c, &d->extra_props);
     cr_str(c, &d->decl_namespace);
+    cr_str(c, &d->decl_owner);
     cr_str(c, &d->variant_key);
     cr_str(c, &d->alias_target);
     cr_str(c, &d->mixin_refs);
@@ -304,6 +306,7 @@ static void cr_walk_call(cr_ctx_t *c, CBMCall *call) {
     cr_str(c, &call->callee_name);
     cr_str(c, &call->enclosing_func_qn);
     cr_str(c, &call->first_string_arg);
+    cr_str(c, &call->http_method);
     cr_str(c, &call->second_arg_name);
     int argc = call->arg_count;
     if (argc > CBM_MAX_CALL_ARGS) {
@@ -386,6 +389,23 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
     for (int i = 0; i < r->calls.count && r->calls.items; i++) {
         cr_walk_call(c, &r->calls.items[i]);
     }
+    /* The VB side arrays (strings sit in the arena like any other). */
+    cr_array(c, (void **)&r->vb_call_receivers.items, r->vb_call_receivers.count,
+             sizeof(CBMVbCallReceiver));
+    for (int i = 0; i < r->vb_call_receivers.count && r->vb_call_receivers.items; i++) {
+        cr_str(c, &r->vb_call_receivers.items[i].receiver_type);
+    }
+    cr_array(c, (void **)&r->vb_usage_members.items, r->vb_usage_members.count,
+             sizeof(CBMVbUsageMember));
+    for (int i = 0; i < r->vb_usage_members.count && r->vb_usage_members.items; i++) {
+        cr_str(c, &r->vb_usage_members.items[i].ref.receiver);
+        cr_str(c, &r->vb_usage_members.items[i].ref.receiver_type);
+    }
+    cr_array(c, (void **)&r->vb_rw_members.items, r->vb_rw_members.count, sizeof(CBMVbRwMember));
+    for (int i = 0; i < r->vb_rw_members.count && r->vb_rw_members.items; i++) {
+        cr_str(c, &r->vb_rw_members.items[i].ref.receiver);
+        cr_str(c, &r->vb_rw_members.items[i].ref.receiver_type);
+    }
     cr_array(c, (void **)&r->imports.items, r->imports.count, sizeof(CBMImport));
     for (int i = 0; i < r->imports.count && r->imports.items; i++) {
         cr_str(c, &r->imports.items[i].local_name);
@@ -401,6 +421,11 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
     for (int i = 0; i < r->scope.count && r->scope.items; i++) {
         cr_str(c, &r->scope.items[i].name);
         cr_str(c, &r->scope.items[i].qual);
+    }
+    cr_array(c, (void **)&r->scope_moves.items, r->scope_moves.count, sizeof(CBMScopeMove));
+    for (int i = 0; i < r->scope_moves.count && r->scope_moves.items; i++) {
+        cr_str(c, &r->scope_moves.items[i].from);
+        cr_str(c, &r->scope_moves.items[i].to);
     }
     cr_array(c, (void **)&r->usages.items, r->usages.count, sizeof(CBMUsage));
     for (int i = 0; i < r->usages.count && r->usages.items; i++) {
@@ -488,6 +513,7 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
     cr_list(c, &r->global_vars);
     cr_list(c, &r->macros);
     cr_list(c, &r->included_files);
+    cr_str(c, &r->cpp_namespaces);
     cr_str(c, &r->error_msg);
     cr_str(c, &r->error_ranges);
     cr_str(c, &r->module_doc);

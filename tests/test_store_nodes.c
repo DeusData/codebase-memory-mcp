@@ -12,6 +12,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <time.h>
 
 typedef struct {
     int calls;
@@ -46,6 +47,7 @@ TEST(sql_label_allowlists_match_cbm_label_is_type_like) {
         snprintf(quoted, sizeof(quoted), "'%s'", type_like[i]);
         ASSERT_NOT_NULL(strstr(CBM_SQL_TYPE_LIKE_LABELS, quoted));
         ASSERT_NOT_NULL(strstr(CBM_SQL_CALLABLE_OR_TYPE_LABELS, quoted));
+        ASSERT_NOT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, quoted));
     }
     /* And nothing the predicate rejects may be smuggled into the type-like
      * fragment — otherwise the SQL would widen past the C contract. */
@@ -56,10 +58,17 @@ TEST(sql_label_allowlists_match_cbm_label_is_type_like) {
         char quoted[64];
         snprintf(quoted, sizeof(quoted), "'%s'", not_type_like[i]);
         ASSERT_NULL(strstr(CBM_SQL_TYPE_LIKE_LABELS, quoted));
+        if (strcmp(not_type_like[i], "Function") != 0 && strcmp(not_type_like[i], "Method") != 0) {
+            ASSERT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, quoted));
+        }
     }
     /* The callable fragment carries exactly Function and Method on top. */
     ASSERT_NOT_NULL(strstr(CBM_SQL_CALLABLE_OR_TYPE_LABELS, "'Function'"));
     ASSERT_NOT_NULL(strstr(CBM_SQL_CALLABLE_OR_TYPE_LABELS, "'Method'"));
+    ASSERT_NOT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, "'Function'"));
+    ASSERT_NOT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, "'Method'"));
+    ASSERT_NOT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, "'Route'"));
+    ASSERT_NULL(strstr(CBM_SQL_CALLABLE_OR_TYPE_LABELS, "'Route'"));
     PASS();
 }
 
@@ -79,6 +88,7 @@ TEST(sql_relation_labels_match_cbm_label_is_relation) {
         /* Relations must NOT ride in the callable/type fragments — the arch
          * queries opt in explicitly by appending CBM_SQL_RELATION_LABELS. */
         ASSERT_NULL(strstr(CBM_SQL_CALLABLE_OR_TYPE_LABELS, quoted));
+        ASSERT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, quoted));
     }
     /* cbm_label_is_registry_symbol covers exactly the seeded families. */
     ASSERT_TRUE(cbm_label_is_registry_symbol("Function"));
@@ -1063,7 +1073,7 @@ TEST(store_dependent_files_lookup) {
     const char *targets[] = {"b.py"};
     char **deps = NULL;
     int dep_count = 0;
-    ASSERT_EQ(cbm_store_get_dependent_files(s, "test", targets, 1, &deps, &dep_count),
+    ASSERT_EQ(cbm_store_get_dependent_files(s, "test", targets, 1, true, &deps, &dep_count),
               CBM_STORE_OK);
     ASSERT_EQ(dep_count, 2);
     bool saw_a = false;
@@ -1077,7 +1087,7 @@ TEST(store_dependent_files_lookup) {
 
     /* No inbound edges: an isolated target has no dependents. */
     const char *targets_d[] = {"d.py"};
-    ASSERT_EQ(cbm_store_get_dependent_files(s, "test", targets_d, 1, &deps, &dep_count),
+    ASSERT_EQ(cbm_store_get_dependent_files(s, "test", targets_d, 1, true, &deps, &dep_count),
               CBM_STORE_OK);
     ASSERT_EQ(dep_count, 0);
     cbm_store_free_dependent_files(deps, dep_count);
@@ -1085,7 +1095,7 @@ TEST(store_dependent_files_lookup) {
     /* A target list already containing the dependent excludes it: asking for
      * dependents of {a.py, b.py} returns only c.py. */
     const char *targets_ab[] = {"a.py", "b.py"};
-    ASSERT_EQ(cbm_store_get_dependent_files(s, "test", targets_ab, 2, &deps, &dep_count),
+    ASSERT_EQ(cbm_store_get_dependent_files(s, "test", targets_ab, 2, true, &deps, &dep_count),
               CBM_STORE_OK);
     ASSERT_EQ(dep_count, 1);
     ASSERT_STR_EQ(deps[0], "c.py");
@@ -1532,6 +1542,169 @@ TEST(store_find_edges_by_url_path) {
     rc = cbm_store_find_edges_by_url_path(s, "test", "users", &edges, &count);
     ASSERT_EQ(rc, CBM_STORE_OK);
     ASSERT_EQ(count, 0);
+    cbm_store_free_edges(edges, count);
+
+    cbm_store_close(s);
+    PASS();
+}
+
+typedef struct {
+    char sql[512];
+    int vm_steps;
+    int calls;
+} url_path_trace_t;
+
+static int url_path_trace_cb(unsigned reason, void *ctx, void *p, void *x) {
+    (void)x;
+    if (reason != SQLITE_TRACE_PROFILE) {
+        return 0;
+    }
+    url_path_trace_t *t = ctx;
+    sqlite3_stmt *stmt = p;
+    const char *sql = sqlite3_sql(stmt);
+    if (sql) {
+        snprintf(t->sql, sizeof(t->sql), "%s", sql);
+    }
+    t->vm_steps += sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_VM_STEP, 0);
+    t->calls++;
+    return 0;
+}
+
+TEST(store_find_edges_by_url_path_uses_index_and_handles_edge_cases) {
+    enum { NODE_COUNT = 200, TARGET_COUNT = 100, CALLS_COUNT = 20000 };
+
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "test", "/tmp/test"), CBM_STORE_OK);
+
+    cbm_node_t *nodes = calloc(NODE_COUNT, sizeof(cbm_node_t));
+    int64_t *node_ids = calloc(NODE_COUNT, sizeof(int64_t));
+    char (*names)[32] = calloc(NODE_COUNT, sizeof(*names));
+    char (*qns)[64] = calloc(NODE_COUNT, sizeof(*qns));
+    ASSERT_NOT_NULL(nodes);
+    ASSERT_NOT_NULL(node_ids);
+    ASSERT_NOT_NULL(names);
+    ASSERT_NOT_NULL(qns);
+
+    for (int i = 0; i < NODE_COUNT; i++) {
+        snprintf(names[i], sizeof(names[i]), "fn_%d", i);
+        snprintf(qns[i], sizeof(qns[i]), "test.fn_%d", i);
+        nodes[i] = (cbm_node_t){
+            .project = "test",
+            .label = "Function",
+            .name = names[i],
+            .qualified_name = qns[i],
+        };
+    }
+    ASSERT_EQ(cbm_store_upsert_node_batch(s, nodes, NODE_COUNT, node_ids), CBM_STORE_OK);
+
+    cbm_edge_t *calls = calloc(CALLS_COUNT, sizeof(cbm_edge_t));
+    ASSERT_NOT_NULL(calls);
+    for (int i = 0; i < CALLS_COUNT; i++) {
+        calls[i] = (cbm_edge_t){
+            .project = "test",
+            .source_id = node_ids[i / TARGET_COUNT],
+            .target_id = node_ids[i % TARGET_COUNT],
+            .type = "CALLS",
+        };
+    }
+    ASSERT_EQ(cbm_store_insert_edge_batch(s, calls, CALLS_COUNT), CBM_STORE_OK);
+    free(calls);
+
+    cbm_edge_t http_edges[] = {
+        {.project = "test",
+         .source_id = node_ids[0],
+         .target_id = node_ids[1],
+         .type = "HTTP_CALLS",
+         .properties_json = "{\"url_path\":\"/api/orders/create\",\"confidence\":0.8}"},
+        {.project = "test",
+         .source_id = node_ids[0],
+         .target_id = node_ids[2],
+         .type = "HTTP_CALLS",
+         .properties_json = "{\"url_path\": \"/api/v1/users\"}"},
+        {.project = "test",
+         .source_id = node_ids[0],
+         .target_id = node_ids[3],
+         .type = "HTTP_CALLS",
+         .properties_json = "{\"url_path\":\"\"}"},
+        {.project = "test",
+         .source_id = node_ids[0],
+         .target_id = node_ids[4],
+         .type = "HTTP_CALLS",
+         .properties_json = "{\"url_path\":null}"},
+        {.project = "test",
+         .source_id = node_ids[0],
+         .target_id = node_ids[5],
+         .type = "HTTP_CALLS",
+         .properties_json = "{\"url_path\":\"/api/100%_off\"}"},
+    };
+    ASSERT_EQ(cbm_store_insert_edge_batch(s, http_edges, 5), CBM_STORE_OK);
+    free(nodes);
+    free(node_ids);
+    free(names);
+    free(qns);
+
+    url_path_trace_t trace = {0};
+    sqlite3 *db = cbm_store_get_db(s);
+    sqlite3_trace_v2(db, SQLITE_TRACE_PROFILE, url_path_trace_cb, &trace);
+
+    cbm_edge_t *edges = NULL;
+    int count = 0;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int rc = cbm_store_find_edges_by_url_path(s, "test", "v1", &edges, &count);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    sqlite3_trace_v2(db, 0, NULL, NULL);
+
+    double elapsed_us =
+        (double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e3;
+
+    ASSERT_EQ(rc, CBM_STORE_OK);
+    ASSERT_EQ(trace.calls, 1);
+
+    char eqp_sql[600];
+    snprintf(eqp_sql, sizeof(eqp_sql), "EXPLAIN QUERY PLAN %s", trace.sql);
+    sqlite3_stmt *eqp_stmt = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(db, eqp_sql, -1, &eqp_stmt, NULL), SQLITE_OK);
+    char eqp_buf[512] = "";
+    while (sqlite3_step(eqp_stmt) == SQLITE_ROW) {
+        const char *detail = (const char *)sqlite3_column_text(eqp_stmt, 3);
+        if (detail) {
+            size_t len = strlen(eqp_buf);
+            snprintf(eqp_buf + len, sizeof(eqp_buf) - len, "%s%s", len ? " | " : "", detail);
+        }
+    }
+    sqlite3_finalize(eqp_stmt);
+
+    printf("    [url_path] eqp=\"%s\" vm_steps=%d elapsed_us=%.1f count=%d\n", eqp_buf,
+           trace.vm_steps, elapsed_us, count);
+
+    /* Spaced JSON must match */
+    ASSERT_EQ(count, 1);
+    ASSERT_NOT_NULL(strstr(edges[0].properties_json, "/api/v1/users"));
+    cbm_store_free_edges(edges, count);
+
+    /* Must seek idx_edges_url_path on (project, url_path_gen) and skip the 20,000 NULL rows */
+    ASSERT_NOT_NULL(strstr(eqp_buf, "idx_edges_url_path"));
+    ASSERT_NOT_NULL(strstr(eqp_buf, "url_path_gen"));
+    ASSERT_LT(trace.vm_steps, 1000);
+
+    /* Compact JSON */
+    rc = cbm_store_find_edges_by_url_path(s, "test", "orders", &edges, &count);
+    ASSERT_EQ(rc, CBM_STORE_OK);
+    ASSERT_EQ(count, 1);
+    cbm_store_free_edges(edges, count);
+
+    /* Empty keyword matches all non-null url_path strings, excluding 20,000 CALLS and null */
+    rc = cbm_store_find_edges_by_url_path(s, "test", "", &edges, &count);
+    ASSERT_EQ(rc, CBM_STORE_OK);
+    ASSERT_EQ(count, 4);
+    cbm_store_free_edges(edges, count);
+
+    /* Wildcard characters in keyword retain LIKE semantics */
+    rc = cbm_store_find_edges_by_url_path(s, "test", "100%", &edges, &count);
+    ASSERT_EQ(rc, CBM_STORE_OK);
+    ASSERT_EQ(count, 1);
     cbm_store_free_edges(edges, count);
 
     cbm_store_close(s);
@@ -2861,6 +3034,7 @@ SUITE(store_nodes) {
     RUN_TEST(store_file_hash_batch);
     RUN_TEST(store_file_hash_batch_equals_loop);
     RUN_TEST(store_find_edges_by_url_path);
+    RUN_TEST(store_find_edges_by_url_path_uses_index_and_handles_edge_cases);
     RUN_TEST(store_restore_from);
     RUN_TEST(store_pragma_settings);
     RUN_TEST(store_find_node_ids_by_qns);

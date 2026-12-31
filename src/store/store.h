@@ -190,24 +190,37 @@ int cbm_store_get_lsp_surfaces(cbm_store_t *s, const char *project, cbm_lsp_surf
 int cbm_store_delete_lsp_surfaces(cbm_store_t *s, const char *project);
 void cbm_store_free_lsp_surfaces(cbm_lsp_surface_row_t *rows, int count);
 
+/* For a FROM clause: one row for each name in the `handlers` of the edges row
+ * `e`, the CALLS edge of a route registration (cbm_gbuf_note_handler).
+ * json_each stops the whole statement on a text that is no JSON, and SQLite
+ * does not promise in which order it tests the terms of a WHERE; a CASE does. */
+#define CBM_SQL_REGISTERED_HANDLERS                                                              \
+    "json_each(CASE WHEN instr(e.properties, '\"handlers\":[') > 0 AND json_valid(e.properties)" \
+    " THEN e.properties ELSE '{}' END, '$.handlers')"
+
 /* Reverse-dependency lookup for closure-repair routing: the DISTINCT
  * file_paths of nodes with at least one edge INTO a node of any file in
- * target_files, excluding the target files themselves. This is "who consumed
- * these files' definitions" as recorded by the previous generation — served
- * by idx_edges_target + idx_nodes_file, so cost tracks the result size, not
- * the graph size. out gets a malloc'd array of malloc'd strings; free with
+ * target_files or, with `registrars`, with a route registration that names a
+ * handler there, excluding the target files themselves. This is "who consumed
+ * these files' definitions" as recorded by the previous generation — served by
+ * idx_edges_target + idx_nodes_file, so cost tracks the result size, not the
+ * graph size. out gets a malloc'd array of malloc'd strings; free with
  * cbm_store_free_dependent_files. */
 int cbm_store_get_dependent_files(cbm_store_t *s, const char *project,
-                                  const char *const *target_files, int target_count, char ***out,
-                                  int *out_count);
+                                  const char *const *target_files, int target_count,
+                                  bool registrars, char ***out, int *out_count);
 void cbm_store_free_dependent_files(char **files, int count);
 
 /* Variant partners for closure-repair routing: the files that write another
  * variant of a definition written in any of `files` (one node for a
  * definition's platform files, header declaration and source definition, Go
- * build-tagged files; a DEFINES edge from each file's File node). Excludes
- * `files` themselves; served by idx_nodes_file + the edge source/target
- * indexes. Free with cbm_store_free_dependent_files. */
+ * build-tagged files; a DEFINES edge from each file's File node), the other
+ * files of a Module node one of `files` defines too (foo.h and foo.cc), the
+ * files holding methods (DEFINES_METHOD targets) of a definition in one of
+ * `files`, and the files an IMPLEMENTS edge of such a definition names as its
+ * `impl_file`. Each of them writes edges onto a node the repair re-creates.
+ * Excludes `files` themselves; served by idx_nodes_file + the edge
+ * source/target indexes. Free with cbm_store_free_dependent_files. */
 int cbm_store_get_variant_partner_files(cbm_store_t *s, const char *project,
                                         const char *const *files, int count, char ***out,
                                         int *out_count);
@@ -252,6 +265,16 @@ typedef struct {
     const char **exclude_labels; /* NULL-terminated array, or NULL */
     const char *kind;            /* a Resource's kind property ("Deployment"), NULL = any */
     const char *namespace_name;  /* the namespace of a Resource's obj_key, NULL = any */
+    /* Opt-in ordering for callers that show only a handful of rows (#3062):
+     * rank callables and type-like definitions first, routes second, and
+     * other labels last. Use (name, id) within each tier, even without other
+     * filters. Off by default, so existing callers retain plain name order. */
+    bool prefer_definitions;
+    /* Zero-initialized callers leave incoming degree unconstrained. When
+     * enabled, each bound is inclusive and -1 means no bound on that side. */
+    bool has_in_degree_filter;
+    int min_in_degree;
+    int max_in_degree;
 } cbm_search_params_t;
 
 typedef struct {
@@ -416,6 +439,7 @@ cbm_store_t *cbm_store_open_path_query(const char *db_path);
  * section (after the first read, the process-wide lock still held) until the
  * hook is cleared with NULL. Test builds only. */
 void cbm_store_query_first_access_hook_for_testing(void (*hook)(void *ctx), void *ctx);
+bool cbm_store_probe_allows_immutable_for_testing(int rc, bool allow_damaged);
 #endif
 
 /* Validate and seal an existing DB for atomic replacement without creating or
@@ -634,6 +658,17 @@ int cbm_store_find_nodes_by_name(cbm_store_t *s, const char *project, const char
 /* Find nodes by name across all projects. Returns allocated array, caller frees. */
 int cbm_store_find_nodes_by_name_any(cbm_store_t *s, const char *name, cbm_node_t **out,
                                      int *count);
+
+/* Unmarked nodes first. A lookup that resolves ONE node from a bare name, or
+ * from a QN suffix or base spelled by the caller, prefers a node without the
+ * typed-only mark (cbm.h CBM_PROP_TYPED_ONLY; a marked node is one only typed
+ * rules reach, such as a signature): when an unmarked node is among its rows,
+ * the marked rows are dropped. A marked node is returned only when nothing else has the name,
+ * and its qualified name always reaches it. Listings show both and do not ask
+ * this; a marked row carries its mark. Frees the dropped rows' fields, keeps
+ * the order of the rest and returns their count (cbm_store_free_nodes takes
+ * it). */
+int cbm_store_nodes_prefer_unmarked(cbm_node_t *nodes, int count);
 
 /* Find nodes by label. */
 int cbm_store_find_nodes_by_label(cbm_store_t *s, const char *project, const char *label,
@@ -1382,17 +1417,36 @@ typedef struct {
     double score;
 } cbm_vector_result_t;
 
-/* Search for nodes similar to the given query keywords using stored RI vectors.
- * Builds a merged query vector from the keywords, then does cosine scan via
- * the cbm_cosine_i8 SQL function joined with the nodes table.
- * Returns CBM_STORE_OK with results sorted by score DESC (possibly zero),
+/* The caller's rule for which nodes are test code. The store fills in id,
+ * name, file_path and properties_json only. */
+typedef bool (*cbm_node_test_fn)(const cbm_node_t *node);
+
+/* What a vector search could use of its keywords, for the caller's hint. */
+typedef struct {
+    uint32_t left_out; /* bit k (k < 32): keyword k was used by neither ranking */
+    bool lexical;      /* the store has nodes_fts, so the word ranking took part */
+} cbm_vector_search_info_t;
+
+/* Search callables and types for the given query keywords with two rankings
+ * fused by reciprocal rank (k = 60, equal weights): the stored RI vectors —
+ * each keyword split into the index's own words (cbm_sem_tokenize), its vector
+ * composed from the stored vectors of the known ones, each node scoring the
+ * minimum cosine (cbm_cosine_i8) over the keyword vectors — and BM25 over
+ * nodes_fts on the keywords' identifier words. Without a word hit (or without
+ * nodes_fts) the vector ranking stands alone, score = cosine; otherwise score
+ * = the fused score. A keyword that neither ranking can use sets bit k of
+ * info->left_out (info may be NULL); with no usable keyword the result is
+ * empty. Returns CBM_STORE_OK with results best first (possibly zero),
  * CBM_STORE_NOT_FOUND when the store carries no node_vectors table (lean
- * index — an empty universe, not a fault), or CBM_STORE_ERR when the scan
- * itself failed; callers must not render CBM_STORE_ERR as zero matches.
+ * index — an empty universe, not a fault), or CBM_STORE_ERR when a table
+ * exists but could not be read; callers must not render CBM_STORE_ERR as zero
+ * matches. With `tests_last` the answer comes in two groups, first the nodes
+ * it calls no test, then the tests, each in rank order, scores unchanged.
  * Caller must free with cbm_store_free_vector_results. */
 int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **keywords,
-                            int keyword_count, int limit, cbm_vector_result_t **out,
-                            int *out_count);
+                            int keyword_count, int limit, cbm_node_test_fn tests_last,
+                            cbm_vector_result_t **out, int *out_count,
+                            cbm_vector_search_info_t *info);
 
 /* Free vector search results. */
 void cbm_store_free_vector_results(cbm_vector_result_t *results, int count);

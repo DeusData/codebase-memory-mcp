@@ -238,9 +238,15 @@ static bool scan_heredoc_end_identifier(Heredoc *heredoc, TSLexer *lexer) {
         }
     }
     array_push(&heredoc->current_leading_word, '\0');
-    return heredoc->delimiter.size == 0
-               ? false
-               : strcmp(heredoc->current_leading_word.contents, heredoc->delimiter.contents) == 0;
+    if (heredoc->delimiter.size == 0 ||
+        strcmp(heredoc->current_leading_word.contents, heredoc->delimiter.contents) != 0) {
+        return false;
+    }
+    // cbm patch (tools/tree-sitter-bash/patches/heredoc-end-whole-line.patch):
+    // the delimiter must be the whole line. A line that only starts with it
+    // (`PYPI = 1` inside a `<<'PY'` heredoc) is heredoc content; a CRLF line
+    // ending still ends the heredoc.
+    return lexer->lookahead == '\n' || lexer->lookahead == '\r' || lexer->eof(lexer);
 }
 
 static bool scan_heredoc_content(Scanner *scanner, TSLexer *lexer, enum TokenType middle_type,

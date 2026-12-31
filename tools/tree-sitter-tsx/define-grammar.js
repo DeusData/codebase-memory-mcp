@@ -63,8 +63,6 @@ module.exports = function defineGrammar(dialect) {
       [$.decorator_call_expression, $.decorator],
       [$.literal_type, $.pattern],
       [$.predefined_type, $.pattern],
-      [$.call_expression, $._type_query_call_expression],
-      [$.call_expression, $._type_query_call_expression_in_type_annotation],
       [$.new_expression, $.primary_expression],
       [$.meta_property, $.primary_expression],
       [$.construct_signature, $._property_name],
@@ -111,6 +109,13 @@ module.exports = function defineGrammar(dialect) {
       [$.array_pattern, $.tuple_type],
 
       [$.template_literal_type, $.template_string],
+
+      // cbm (#3248, after Kiborgik's #3264; upstream tree-sitter-typescript
+      // #383/#385): a declared conflict, not a precedence, so that a call whose
+      // type argument holds an import type, importOriginal<typeof import('./x')>(),
+      // keeps its call reading instead of falling apart into comparisons.
+      [$.call_expression, $._type_query_call_expression],
+      [$.call_expression, $._type_query_call_expression_in_type_annotation],
     ]).concat(
       dialect === 'typescript' ? [
         [$.primary_type, $.type_parameter],
@@ -175,6 +180,13 @@ module.exports = function defineGrammar(dialect) {
           field('function', choice($.expression, $.import)),
           field('type_arguments', optional($.type_arguments)),
           field('arguments', $.arguments),
+        )),
+        // cbm (#1975, after DavidHLP's #3418): a tagged template with type
+        // arguments, db<Row[]>`SELECT 1`, is a call of the tag.
+        prec('call', seq(
+          field('function', $.expression),
+          field('type_arguments', $.type_arguments),
+          field('arguments', $.template_string),
         )),
         prec('template_call', seq(
           field('function', choice($.primary_expression, $.new_expression)),
@@ -726,8 +738,6 @@ module.exports = function defineGrammar(dialect) {
         $.readonly_type,
         $.constructor_type,
         $.infer_type,
-        prec(-1, alias($._type_query_member_expression_in_type_annotation, $.member_expression)),
-        prec(-1, alias($._type_query_call_expression_in_type_annotation, $.call_expression)),
       ),
 
       tuple_parameter: $ => seq(
@@ -782,6 +792,15 @@ module.exports = function defineGrammar(dialect) {
         $.intersection_type,
         $.union_type,
         'const',
+        // cbm (#2576/#2594, after upstream tree-sitter-typescript #384 by
+        // pradipk1978; reproduction and shapes by infodao-sys and lorenzozanee):
+        // an import type in a type annotation, import('./types').Order, is a
+        // primary type, so it can be an array element (import('./types').Order[]),
+        // the operand of keyof, or a union member. As a plain `type` it could
+        // only stand alone, and inside a generic call's type argument the array
+        // form fell back to two comparisons and lost the call.
+        prec(-1, alias($._type_query_member_expression_in_type_annotation, $.member_expression)),
+        prec(-1, alias($._type_query_call_expression_in_type_annotation, $.call_expression)),
       ),
 
       template_type: $ => seq('${', choice($.primary_type, $.infer_type), '}'),

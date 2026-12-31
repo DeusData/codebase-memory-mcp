@@ -143,6 +143,11 @@ static CBMHashTable *op_functions_by_file(const cbm_gbuf_t *gb) {
             continue;
         }
         for (int i = 0; i < count; i++) {
+            /* Line ranges are looked up here: never a node only typed rules
+             * reach (cbm_gbuf_node_name_lookup). */
+            if (!cbm_gbuf_node_name_lookup(nodes[i])) {
+                continue;
+            }
             op_index_ctx_t c = {by_file, nodes[i]};
             cbm_gbuf_foreach_span(gb, nodes[i], op_index_span, &c);
         }
@@ -306,8 +311,8 @@ static CBMHashTable *op_types_by_dir(const cbm_gbuf_t *gb) {
             continue;
         }
         for (int i = 0; i < count; i++) {
-            if (!nodes[i]->file_path || !nodes[i]->name) {
-                continue;
+            if (!nodes[i]->file_path || !nodes[i]->name || !cbm_gbuf_node_name_lookup(nodes[i])) {
+                continue; /* looked up by name: never a node only typed rules reach */
             }
             char dir[CBM_SZ_1K];
             char key[PAIR_LEN * CBM_SZ_1K];

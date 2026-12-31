@@ -84,6 +84,11 @@ typedef struct {
      * Trait uses resolve here only (php_settle_trait). NULL until built. */
     struct CBMHashTable *type_fqns;
 
+    /* Shared project-wide PHP cross-registry (read-only, built once per run)
+     * for O(1) same-namespace and FQN lookups without copying namespace defs
+     * into every file. NULL in single-file or per-file-defs mode. */
+    const struct CBMPHPCrossRegistry *shared_cross;
+
     /* Debug mode (CBM_LSP_DEBUG env). */
     bool debug;
 } PHPLSPContext;
@@ -161,6 +166,38 @@ void cbm_run_php_lsp_cross_with_bindings(CBMArena *arena, const char *source, in
                                          int import_count,
                                          TSTree *cached_tree, /* NULL = parse internally */
                                          CBMResolvedCallArray *out,
+                                         const CBMPHPImportBindings *bindings);
+
+/* --- Shared cross-file registry ---
+ *
+ * A PHP file sees the other classes and functions of its own namespace without
+ * a `use` statement. Copying a namespace's defs into every file scales as
+ * files x defs_per_namespace; indexing all PHP defs once into a sealed,
+ * read-only registry plus arena-allocated FQN hash tables keeps cross-file
+ * resolution O(1) per lookup and linear in corpus size. */
+typedef struct CBMPHPCrossRegistry {
+    CBMTypeRegistry reg; /* MUST be first: engine slot is CBMTypeRegistry* */
+    const char **type_fqn_keys;
+    const char **type_fqn_qns;
+    uint32_t type_fqn_mask;
+    const char **func_fqn_keys;
+    const char **func_fqn_qns;
+    uint32_t func_fqn_mask;
+} CBMPHPCrossRegistry;
+
+/* Build the shared PHP cross-registry from all project defs (filtering to
+ * CBM_LANG_PHP only). Returns NULL when there are no PHP defs or on OOM. */
+CBMPHPCrossRegistry *cbm_php_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, int def_count);
+
+/* Resolve one PHP file against a per-file overlay registry chained to `shared`
+ * (overlay->fallback == &shared->reg). `defs` holds only the file's own and
+ * explicitly imported defs; same-namespace resolution queries `shared` in O(1). */
+void cbm_run_php_lsp_cross_with_registry(CBMArena *arena, const char *source, int source_len,
+                                         const char *module_qn, CBMTypeRegistry *overlay_reg,
+                                         const CBMPHPCrossRegistry *shared, CBMLSPDef *defs,
+                                         int def_count, const char **import_names,
+                                         const char **import_qns, int import_count,
+                                         TSTree *cached_tree, CBMResolvedCallArray *out,
                                          const CBMPHPImportBindings *bindings);
 
 /* --- Batch cross-file LSP --- */

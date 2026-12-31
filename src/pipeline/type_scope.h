@@ -14,7 +14,9 @@
  * engine registers. A name that is not found, is ambiguous, is shadowed by a
  * scope the step cannot see into, or is bound to anything outside the project
  * keeps no identity, and the engine keeps doing what it did before. There is
- * no project-wide name match here.
+ * no project-wide name match here. Go is the exception to "outside": its import
+ * spells the package's path, so `pkg.T` of another module is
+ * "<import path>.T", as the engine names it in the importing file itself.
  *
  * The result is stored with the definition (CBMLSPDef.type_scope, persisted in
  * the file's LSP surface) as "spelling=QN|spelling=QN", the spelling exactly
@@ -68,6 +70,10 @@ typedef enum {
  * rest), answered through cbm_type_scope_t.open_package, instead of a module
  * or a type QN. */
 #define CBM_TYPE_SCOPE_OPEN_PACKAGE '\x1c'
+/* The same for the file's own package (the caller opens its other modules):
+ * where the own module defines the name as no type (types_own_namespace),
+ * the own package still answers and an open import's package does not. */
+#define CBM_TYPE_SCOPE_OWN_PACKAGE '\x1d'
 
 /* How one language writes type names, and what its engine consumes. */
 typedef struct {
@@ -121,13 +127,24 @@ typedef struct {
      * supertype declares is not seen: past an enclosing type with a supertype
      * the answer is a possible type, not a proven one. */
     bool nested_types;
-    /* Types have a namespace of their own (Java, JLS 6.5): in the nested
-     * walk only a definition of a type label declares a name, so a
+    /* Types have a namespace of their own (Java, JLS 6.5; Kotlin): only a
+     * definition of a type label declares a name. In the nested walk a
      * constructor or method named like its class leaves the class's own name
-     * written inside it naming the class (javac decides the shapes;
-     * test_java_type_scope.c 37, 38). Without it a definition of any label
-     * declares the name. */
+     * written inside it naming the class (javac and kotlinc decide the
+     * shapes; test_java_type_scope.c 37, 38, test_kotlin_type_scope.c 11).
+     * At the own module's `<module>.<head>` a top-level function or property
+     * named like a type leaves the name to an import, the own package or a
+     * package split (test_kotlin_type_scope.c part 2), not to an open
+     * import's package (CBM_TYPE_SCOPE_OWN_PACKAGE). Without it a definition
+     * of any label declares the name. */
     bool types_own_namespace;
+    /* A fully qualified name needs no import (Kotlin): a dotted spelling
+     * whose head no binding of the file names is read as `<package>.<Name>`
+     * through the run's package table, the one split whose package declares
+     * the rest (kotlinc reads such a head as a package;
+     * test_kotlin_type_scope.c 12). Without it such a spelling has no
+     * identity. */
+    bool qualified_names;
     /* Type parameters (Java): a bare name the file declares as a type
      * parameter of a class, interface, method or constructor
      * (CBMDefTypeFacts.type_params) gets no identity anywhere in the file;
@@ -155,6 +172,11 @@ typedef struct {
     const char *const *imp_keys;
     const char *const *imp_vals;
     int imp_count;
+    /* Go only: the file's import statements, for a package the map above does
+     * not bind, and the packages the project's manifests name. NULL: a name
+     * from outside the project has no identity. */
+    const CBMImportArray *file_imports;
+    const CBMHashTable *indexed_packages;
     /* lexical_scopes (and type_params_shadow): the file's extraction
      * definitions, in any order (their QNs, labels and type facts); NULL with
      * def_count 0 = none. */
@@ -204,11 +226,13 @@ void cbm_type_scope_attach(cbm_type_scope_file_t *file, CBMArena *arena, CBMLSPD
 
 /* The calling file's own identity table: each local name the file's named
  * imports bind, with the type identity it resolves to in the file's scope
- * (one answer of a label the engine registers, as for a declared type), in
- * import-map order, each local once. An engine resolving a bare name at a
- * call site reads it instead of an import's unverified target. The arrays
- * and strings are owned by the file state (valid until file_end). Returns
- * the count (0: none). */
+ * (one answer of a label the engine registers, resolved as a declared type
+ * is: a type position), in import-map order, each local once. An engine
+ * resolving a bare name at a call site reads it instead of an import's
+ * unverified target. Only Java's runs read it; a reader at value positions
+ * of a row with types_own_namespace, where a function of the own module
+ * binds the name, needs a rule of its own. The arrays and strings are owned
+ * by the file state (valid until file_end). Returns the count (0: none). */
 int cbm_type_scope_file_imports(cbm_type_scope_file_t *file, const char *const **out_locals,
                                 const char *const **out_qns);
 

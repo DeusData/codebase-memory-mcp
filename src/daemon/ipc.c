@@ -9,10 +9,14 @@
 #include "foundation/compat_thread.h"
 #include "foundation/log.h"
 #include "foundation/macos_acl.h"
+#include "foundation/mem_core.h"
 #include "foundation/platform.h"
 #include "foundation/private_file_lock_internal.h"
 #include "foundation/sha256.h"
 #include "foundation/secure_random.h"
+#ifdef _WIN32
+#include "foundation/win_utf8.h"
+#endif
 
 #include <errno.h>
 #include <limits.h>
@@ -255,6 +259,15 @@ void cbm_daemon_ipc_windows_legacy_guard_release_failures_set_for_test(unsigned 
 #ifndef _WIN32
 static atomic_int g_posix_record_write_failure_errno_for_test;
 #endif
+
+/* Negative keeps the production refresh age; tests set 0 because a socket's
+ * ctime cannot be aged back by utimensat. */
+static atomic_llong g_posix_published_socket_refresh_age_for_test = -1;
+
+void cbm_daemon_ipc_posix_published_socket_refresh_age_set_for_test(long long seconds) {
+    atomic_store_explicit(&g_posix_published_socket_refresh_age_for_test, seconds,
+                          memory_order_release);
+}
 
 void cbm_daemon_ipc_posix_record_write_failure_set_for_test(int errno_value) {
 #ifndef _WIN32
@@ -2020,18 +2033,27 @@ static bool posix_directory_transition_secure(int parent_fd, int child_fd, const
     return true;
 }
 
-/* #3014: where the system has O_PATH, the walk holds each directory by an
- * O_PATH handle. Every check below reads the handle (fstat, fstatfs), so the
- * ownership, mode and symlink rules are unchanged, and a process confined by
- * Landlock can validate ancestors it is not allowed to list: an O_RDONLY
+/* #3014 / #2916: where the system has O_PATH (Linux) or O_SEARCH (macOS), the
+ * walk holds each directory by a traversal-only handle. Every check below
+ * reads the handle (fstat, fstatfs, acl_get_fd_np), so the ownership, mode,
+ * ACL and symlink rules are unchanged, and a process confined by Landlock or
+ * macOS Seatbelt can validate ancestors it is not allowed to list: an O_RDONLY
  * directory open needs the read-directory right on "/" and on every ancestor,
- * an O_PATH open needs none. A handle that is chmod'ed or handed to the caller
- * is first reopened through itself, which cannot name another directory. */
+ * while O_PATH/O_SEARCH needs none. A handle that is chmod'ed or handed to the
+ * caller is first reopened through itself, which cannot name another
+ * directory. */
 #if defined(__linux__) && !defined(O_PATH)
 #error "O_PATH is not visible; the private-directory walk needs it on Linux"
 #endif
+#if defined(__APPLE__) && !defined(O_SEARCH)
+#error "O_SEARCH is not visible; the private-directory walk needs it on macOS"
+#endif
 #ifdef O_PATH
 #define PRIVATE_DIRECTORY_WALK_OPEN (O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+#define PRIVATE_DIRECTORY_WALK_NEEDS_REOPEN 1
+#elif defined(__APPLE__) && defined(O_SEARCH)
+#define PRIVATE_DIRECTORY_WALK_OPEN (O_SEARCH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+#define PRIVATE_DIRECTORY_WALK_NEEDS_REOPEN 1
 #else
 #define PRIVATE_DIRECTORY_WALK_OPEN (O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
 #endif
@@ -2039,7 +2061,7 @@ static bool posix_directory_transition_secure(int parent_fd, int child_fd, const
 /* Replace a walk handle with an ordinary directory descriptor for the same
  * directory. False leaves *directory_fd as it was. */
 static bool private_directory_walk_reopen(int *directory_fd) {
-#ifdef O_PATH
+#ifdef PRIVATE_DIRECTORY_WALK_NEEDS_REOPEN
     int opened = openat(*directory_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (opened < 0 || !fd_set_cloexec(opened)) {
         if (opened >= 0) {
@@ -2057,7 +2079,36 @@ static bool private_directory_walk_reopen(int *directory_fd) {
     return true;
 }
 
-static int private_directory_tree_open(const char *directory_path) {
+static void posix_walk_syscall_detail_set(const char *op, const char *target_path, int errnum) {
+    char tail[sizeof(ipc_validation_detail_buffer)];
+    int tail_length =
+        snprintf(tail, sizeof(tail), " failed (errno %d: %s)", errnum, strerror(errnum));
+    if (tail_length < 0) {
+        return;
+    }
+    size_t tail_used = (size_t)tail_length < sizeof(tail) ? (size_t)tail_length : sizeof(tail) - 1;
+    size_t prefix_length = strlen(op) + 1;
+    size_t used = prefix_length + tail_used;
+    size_t room = used < sizeof(ipc_validation_detail_buffer)
+                      ? sizeof(ipc_validation_detail_buffer) - 1 - used
+                      : 0;
+    size_t path_length = strlen(target_path);
+    const char *ellipsis = "";
+    const char *shown = target_path;
+    if (path_length > room) {
+        ellipsis = "...";
+        shown = target_path + path_length - (room > 3 ? room - 3 : 0);
+    }
+    ipc_validation_detail_set("%s %s%s%s", op, ellipsis, shown, tail);
+}
+
+/* harden=true creates missing components and leaves the final directory 0700
+ * with no extended ACL. harden=false (verify-only) changes nothing: every
+ * component must already exist, and the final directory must already be
+ * owner-only. Verify-only never chmods the final directory and never hands its
+ * descriptor to a caller, so it keeps the traversal-only walk handle and never
+ * needs the right to list the directory. */
+static int private_directory_tree_walk(const char *directory_path, bool harden) {
     if (!directory_path || !directory_path[0] || O_DIRECTORY == 0 || O_NOFOLLOW == 0) {
         return -1;
     }
@@ -2066,8 +2117,12 @@ static int private_directory_tree_open(const char *directory_path) {
         return -1;
     }
     bool absolute = path[0] == '/';
-    int current_fd = open(absolute ? "/" : ".", PRIVATE_DIRECTORY_WALK_OPEN);
+    const char *walk_root = absolute ? "/" : ".";
+    int current_fd = open(walk_root, PRIVATE_DIRECTORY_WALK_OPEN);
     bool ok = current_fd >= 0 && fd_set_cloexec(current_fd);
+    if (!ok) {
+        posix_walk_syscall_detail_set("open", walk_root, errno);
+    }
     char *cursor = path;
     while (ok && *cursor == '/') {
         cursor++;
@@ -2117,13 +2172,26 @@ static int private_directory_tree_open(const char *directory_path) {
                         directory_path, component, component);
                 }
             }
-            bool created = ok && mkdirat(current_fd, component, 0700) == 0;
-            if (!created && errno != EEXIST) {
+            /* A verify-only walk never creates: a missing component fails the
+             * openat below, which names it. */
+            bool created = ok && harden && mkdirat(current_fd, component, 0700) == 0;
+            if (ok && harden && !created && errno != EEXIST) {
+                posix_walk_syscall_detail_set("mkdir", path, errno);
                 ok = false;
             }
             int next_fd = ok ? openat(current_fd, component, PRIVATE_DIRECTORY_WALK_OPEN) : -1;
+            if (ok && next_fd < 0) {
+                if (harden) {
+                    posix_walk_syscall_detail_set("open", path, errno);
+                } else {
+                    ipc_validation_detail_set("%s: '%s' cannot be opened (errno %d), and a "
+                                              "verify-only check never creates it",
+                                              directory_path, component, errno);
+                }
+                ok = false;
+            }
             struct stat status;
-            ok = next_fd >= 0 && fd_set_cloexec(next_fd) && fstat(next_fd, &status) == 0 &&
+            ok = ok && next_fd >= 0 && fd_set_cloexec(next_fd) && fstat(next_fd, &status) == 0 &&
                  S_ISDIR(status.st_mode) &&
                  posix_directory_transition_secure(current_fd, next_fd, path);
             if (ok && created) {
@@ -2167,22 +2235,23 @@ static int private_directory_tree_open(const char *directory_path) {
                                   (long)final_status.st_uid, (long)geteuid());
         ok = false;
     }
-    if (ok && !private_directory_walk_reopen(&current_fd)) {
+    if (ok && harden && !private_directory_walk_reopen(&current_fd)) {
         ipc_validation_detail_set("%s: could not reopen the directory to set its mode (errno %d; "
                                   "it needs owner execute permission and, in a sandbox, the "
                                   "right to list it)",
                                   directory_path, errno);
         ok = false;
     }
-    if (ok && fchmod(current_fd, 0700) != 0) {
+    if (ok && harden && fchmod(current_fd, 0700) != 0) {
         ipc_validation_detail_set("%s: chmod 0700 failed (errno %d)", directory_path, errno);
         ok = false;
     }
-    if (ok && !cbm_macos_extended_acl_fd_clear(current_fd)) {
+    if (ok && harden && !cbm_macos_extended_acl_fd_clear(current_fd)) {
         ipc_validation_detail_set("%s: extended ACL not clearable", directory_path);
         ok = false;
     }
-    if (ok && (fstat(current_fd, &final_status) != 0 || (final_status.st_mode & 07777) != 0700)) {
+    if (ok && harden &&
+        (fstat(current_fd, &final_status) != 0 || (final_status.st_mode & 07777) != 0700)) {
         /* #1687: DrvFs without `metadata` ignores chmod; name the remedy. */
         bool drvfs = posix_fd_on_wsl_drvfs(current_fd);
         ipc_validation_detail_set("%s: mode 0%o survived chmod, expected 0700%s%s", directory_path,
@@ -2190,8 +2259,19 @@ static int private_directory_tree_open(const char *directory_path) {
                                   drvfs ? POSIX_WSL_DRVFS_REMEDY : "");
         ok = false;
     }
+    /* Verify-only accepts any owner-only mode, 0500 included: a read-only
+     * mount or snapshot cannot be made 0700, and need not be. */
+    if (ok && !harden && (final_status.st_mode & 077) != 0) {
+        ipc_validation_detail_set("%s: mode 0%o grants group or other access, and a verify-only "
+                                  "check never changes it",
+                                  directory_path, (unsigned)(final_status.st_mode & 07777));
+        ok = false;
+    }
     if (ok && !cbm_macos_extended_acl_fd_is_empty(current_fd)) {
-        ipc_validation_detail_set("%s: extended ACL still present after clear", directory_path);
+        ipc_validation_detail_set("%s: %s", directory_path,
+                                  harden ? "extended ACL still present after clear"
+                                         : "carries an extended ACL, and a verify-only check "
+                                           "never clears it");
         ok = false;
     }
     free(path);
@@ -2204,9 +2284,13 @@ static int private_directory_tree_open(const char *directory_path) {
     return current_fd;
 }
 
-bool cbm_daemon_ipc_private_directory_secure(const char *directory_path) {
+static int private_directory_tree_open(const char *directory_path) {
+    return private_directory_tree_walk(directory_path, true);
+}
+
+static bool private_directory_check(const char *directory_path, bool harden) {
     ipc_validation_detail_set("%s", "");
-    int directory_fd = private_directory_tree_open(directory_path);
+    int directory_fd = private_directory_tree_walk(directory_path, harden);
     if (directory_fd < 0) {
         if (!ipc_validation_detail_buffer[0]) {
             ipc_validation_detail_set("%s: ancestry component validation failed (errno %d)",
@@ -2215,6 +2299,14 @@ bool cbm_daemon_ipc_private_directory_secure(const char *directory_path) {
         return false;
     }
     return close(directory_fd) == 0;
+}
+
+bool cbm_daemon_ipc_private_directory_secure(const char *directory_path) {
+    return private_directory_check(directory_path, true);
+}
+
+bool cbm_daemon_ipc_private_directory_verify(const char *directory_path) {
+    return private_directory_check(directory_path, false);
 }
 
 static int private_log_file_open(int directory_fd, const char *base_name, struct stat *status_out) {
@@ -2755,19 +2847,19 @@ static int posix_socket_record_identity_corroborated(
         posix_socket_record_rebase_device(&identity, record_device, &anchor);
     }
 
+    bool published_pair = stable_state == 1 && anchor_state == 1 && stable_status.st_nlink == 2 &&
+                          anchor_status.st_nlink == 2 &&
+                          posix_socket_identity_equal(&identity, &stable) &&
+                          posix_socket_identity_equal(&identity, &anchor);
     if (memcmp(magic, POSIX_SOCKET_PENDING_MAGIC, POSIX_SOCKET_RECORD_MAGIC_SIZE) == 0) {
-        return stable_state == 0 && anchor_state == 1 && anchor_status.st_nlink == 1 &&
-                       posix_socket_identity_equal(&identity, &anchor)
-                   ? 1
-                   : 0;
+        /* Written before the stable link by listen, and for the published
+         * pair by the heartbeat refresh. */
+        bool anchor_only = stable_state == 0 && anchor_state == 1 && anchor_status.st_nlink == 1 &&
+                           posix_socket_identity_equal(&identity, &anchor);
+        return anchor_only || published_pair ? 1 : 0;
     }
     if (memcmp(magic, POSIX_SOCKET_MARKER_MAGIC, POSIX_SOCKET_RECORD_MAGIC_SIZE) == 0) {
-        return stable_state == 1 && anchor_state == 1 && stable_status.st_nlink == 2 &&
-                       anchor_status.st_nlink == 2 &&
-                       posix_socket_identity_equal(&identity, &stable) &&
-                       posix_socket_identity_equal(&identity, &anchor)
-                   ? 1
-                   : 0;
+        return published_pair ? 1 : 0;
     }
     return -1;
 }
@@ -3508,13 +3600,10 @@ cbm_daemon_ipc_listener_t *cbm_daemon_ipc_listen(const cbm_daemon_ipc_endpoint_t
     return listener;
 }
 
-static void posix_listener_artifacts_remove_if_matches(cbm_daemon_ipc_listener_t *listener) {
-    if (!listener || listener->dir_fd < 0 || !listener->socket_name ||
-        !listener->socket_anchor_name || !listener->socket_identity_name ||
-        !listener->socket_pending_name || listener->owner_pid != getpid()) {
-        return;
-    }
-    cbm_daemon_ipc_endpoint_t view = {
+/* The listener's runtime names, in the shape the record helpers take. */
+static cbm_daemon_ipc_endpoint_t posix_listener_endpoint_view(
+    const cbm_daemon_ipc_listener_t *listener) {
+    return (cbm_daemon_ipc_endpoint_t){
         .runtime_dir = listener->runtime_dir,
         .dir_device = listener->dir_device,
         .dir_inode = listener->dir_inode,
@@ -3524,6 +3613,15 @@ static void posix_listener_artifacts_remove_if_matches(cbm_daemon_ipc_listener_t
         .socket_pending_name = listener->socket_pending_name,
         .dir_fd = listener->dir_fd,
     };
+}
+
+static void posix_listener_artifacts_remove_if_matches(cbm_daemon_ipc_listener_t *listener) {
+    if (!listener || listener->dir_fd < 0 || !listener->socket_name ||
+        !listener->socket_anchor_name || !listener->socket_identity_name ||
+        !listener->socket_pending_name || listener->owner_pid != getpid()) {
+        return;
+    }
+    cbm_daemon_ipc_endpoint_t view = posix_listener_endpoint_view(listener);
     posix_socket_record_t marker = {0};
     posix_socket_record_t pending = {0};
     struct stat marker_status = {0};
@@ -3616,21 +3714,54 @@ void cbm_daemon_ipc_listener_close(cbm_daemon_ipc_listener_t *listener) {
  * file), -1 transient (a still-valid file could not be refreshed). Touch
  * through the held descriptor only after proving the path still names it:
  * refreshing by path would keep a replacement inode fresh and hide the loss
- * (#2178). */
+ * (#2178). The published socket is the exception (#3188): futimens on the
+ * listening fd succeeds without updating the filesystem inode tmpfiles ages
+ * (that fd is a different sockfs inode), so the name is refreshed by path,
+ * and only while it still names our inode. */
 static int posix_touch_fold(int result, int next) {
     return result == 0 || next == 0 ? 0 : (result < 0 || next < 0 ? -1 : 1);
 }
 
-/* Whether base_name still names the regular file (device, inode): 1 yes,
- * 0 proven not (absent, another inode, a symlink or other non-regular
- * entry), -1 undetermined (any other lookup failure, e.g. EIO or ESTALE). */
-static int posix_path_names_inode(int directory_fd, const char *base_name, dev_t device,
-                                  ino_t inode) {
+/* Whether base_name still names inode (device, inode) of filesystem type
+ * (S_IFREG, S_IFSOCK, ...): 1 yes, 0 proven not (absent, another inode, a
+ * symlink or other type), -1 undetermined (any other lookup failure, e.g.
+ * EIO or ESTALE). */
+static int posix_path_names_typed_inode(int directory_fd, const char *base_name, dev_t device,
+                                        ino_t inode, mode_t type) {
     struct stat by_path;
     if (fstatat(directory_fd, base_name, &by_path, AT_SYMLINK_NOFOLLOW) != 0) {
         return errno == ENOENT ? 0 : -1;
     }
-    return S_ISREG(by_path.st_mode) && by_path.st_dev == device && by_path.st_ino == inode ? 1 : 0;
+    return (by_path.st_mode & S_IFMT) == type && by_path.st_dev == device && by_path.st_ino == inode
+               ? 1
+               : 0;
+}
+
+/* Whether base_name still names the regular file (device, inode). */
+static int posix_path_names_inode(int directory_fd, const char *base_name, dev_t device,
+                                  ino_t inode) {
+    return posix_path_names_typed_inode(directory_fd, base_name, device, inode, S_IFREG);
+}
+
+/* utimensat changes the socket ctime recorded in .sock.identity for close and
+ * stale cleanup. futimens on the listening fd fails on macOS and does not
+ * refresh the published filesystem entry on Linux. */
+static int posix_touch_verify_socket_pair(const cbm_daemon_ipc_listener_t *listener) {
+    const char *names[] = {listener->socket_name, listener->socket_anchor_name};
+    int result = 1;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        struct stat status;
+        posix_socket_identity_t identity;
+        int intact;
+        if (fstatat(listener->dir_fd, names[i], &status, AT_SYMLINK_NOFOLLOW) != 0) {
+            intact = errno == ENOENT || errno == ENOTDIR ? 0 : -1;
+        } else {
+            intact = status.st_nlink == 2 && posix_socket_identity_from_stat(&status, &identity) &&
+                     posix_socket_identity_equal(&identity, &listener->socket_identity);
+        }
+        result = posix_touch_fold(result, intact);
+    }
+    return result;
 }
 
 static int posix_held_file_touch(int directory_fd, const char *base_name, int fd) {
@@ -3679,6 +3810,151 @@ static int posix_identity_marker_touch(const cbm_daemon_ipc_listener_t *listener
     return result;
 }
 
+/* Well below the shortest age a tmpfiles sweep removes a /tmp entry at (10 days by default). */
+#define POSIX_PUBLISHED_SOCKET_REFRESH_AGE_SECONDS ((time_t)3600)
+
+/* utimensat on the socket moves its ctime, which the identity marker pins,
+ * and the new value is unknown until after the call. So the marker is swapped
+ * for a pending record around the touch:
+ *
+ *   1. publish .sock.pending with the current identity;
+ *   2. remove the marker and sync the directory;
+ *   3. touch the published name and read its identity back;
+ *   4. publish the new marker, then remove .sock.pending.
+ *
+ * A crash at any point leaves a state stale-generation cleanup already
+ * handles: the old marker with an untouched socket, no marker with a pending
+ * record (which cleanup completes by dev+ino), or the new marker. */
+static int posix_published_socket_refresh(cbm_daemon_ipc_listener_t *listener,
+                                          const struct stat *current) {
+    cbm_daemon_ipc_endpoint_t view = posix_listener_endpoint_view(listener);
+    posix_socket_record_t marker = {0};
+    struct stat marker_status = {0};
+    posix_record_state_t marker_state = posix_socket_record_read(
+        &view, listener->socket_identity_name, POSIX_SOCKET_MARKER_MAGIC, &marker, &marker_status);
+    if (marker_state == POSIX_RECORD_UNSAFE) {
+        return -1;
+    }
+    if (marker_state != POSIX_RECORD_VALID || marker_status.st_dev != listener->identity_device ||
+        marker_status.st_ino != listener->identity_inode ||
+        !posix_socket_inode_equal(&marker.identity, &listener->socket_identity)) {
+        return 0;
+    }
+
+    posix_socket_record_t pending = {0};
+    if (!posix_socket_identity_from_stat(current, &pending.identity)) {
+        return -1;
+    }
+    (void)snprintf(pending.anchor_name, sizeof(pending.anchor_name), "%s",
+                   listener->socket_anchor_name);
+    /* An earlier refresh may have failed to remove its pending record. */
+    posix_socket_record_t leftover = {0};
+    struct stat leftover_status = {0};
+    if (posix_socket_record_read(&view, listener->socket_pending_name, POSIX_SOCKET_PENDING_MAGIC,
+                                 &leftover, &leftover_status) == POSIX_RECORD_VALID &&
+        posix_socket_inode_equal(&leftover.identity, &listener->socket_identity)) {
+        (void)posix_path_unlink_regular_if_matches(listener->dir_fd, listener->socket_pending_name,
+                                                   leftover_status.st_dev, leftover_status.st_ino,
+                                                   1);
+    }
+    dev_t pending_device = 0;
+    ino_t pending_inode = 0;
+    if (!posix_socket_record_publish(&view, listener->socket_pending_name,
+                                     POSIX_SOCKET_PENDING_MAGIC, &pending, &pending_device,
+                                     &pending_inode)) {
+        return -1;
+    }
+    if (!posix_path_unlink_regular_if_matches(listener->dir_fd, listener->socket_identity_name,
+                                              listener->identity_device, listener->identity_inode,
+                                              1)) {
+        (void)posix_path_unlink_regular_if_matches(listener->dir_fd, listener->socket_pending_name,
+                                                   pending_device, pending_inode, 1);
+        return -1;
+    }
+
+    /* Touch only once the removal is durable. A marker is published again
+     * either way, so a failure here does not leave the listener without one. */
+    bool touched =
+        posix_directory_sync(listener->dir_fd) &&
+        utimensat(listener->dir_fd, listener->socket_name, NULL, AT_SYMLINK_NOFOLLOW) == 0;
+
+    struct stat refreshed;
+    if (fstatat(listener->dir_fd, listener->socket_name, &refreshed, AT_SYMLINK_NOFOLLOW) != 0) {
+        return errno == ENOENT ? 0 : -1;
+    }
+    posix_socket_record_t updated = pending;
+    if (!S_ISSOCK(refreshed.st_mode) || refreshed.st_dev != listener->socket_identity.device ||
+        refreshed.st_ino != listener->socket_identity.inode) {
+        return 0;
+    }
+    if (!posix_socket_identity_from_stat(&refreshed, &updated.identity)) {
+        return -1;
+    }
+    /* The touch above changed the socket's stat: the listener follows it
+     * whether or not the marker below is published. */
+    listener->socket_identity = updated.identity;
+    dev_t marker_device = 0;
+    ino_t marker_inode = 0;
+    if (!posix_socket_record_publish(&view, listener->socket_identity_name,
+                                     POSIX_SOCKET_MARKER_MAGIC, &updated, &marker_device,
+                                     &marker_inode)) {
+        /* The pending record stays: the next start completes it. */
+        return -1;
+    }
+    listener->identity_device = marker_device;
+    listener->identity_inode = marker_inode;
+    if (!posix_path_unlink_regular_if_matches(listener->dir_fd, listener->socket_pending_name,
+                                              pending_device, pending_inode, 1) ||
+        !posix_directory_sync(listener->dir_fd)) {
+        return -1;
+    }
+    return touched ? 1 : -1;
+}
+
+/* Refresh the published rendezvous inode (#3188) after proving the name
+ * still refers to the socket this listener bound. A missing name or a
+ * replacement inode is loss and is not touched. */
+static int posix_published_socket_touch(cbm_daemon_ipc_listener_t *listener) {
+    if (!listener) {
+        return 0;
+    }
+    /* listen_reserved never stores a NULL name, so this is not loss. */
+    if (!listener->socket_name || !listener->socket_identity_name ||
+        !listener->socket_anchor_name || !listener->socket_pending_name) {
+        return -1;
+    }
+    int named = posix_path_names_typed_inode(listener->dir_fd, listener->socket_name,
+                                             listener->socket_identity.device,
+                                             listener->socket_identity.inode, S_IFSOCK);
+    if (named <= 0) {
+        return named;
+    }
+    /* Every refresh writes and fsyncs two records, so refresh only
+     * once the newest timestamp is old enough to matter to a sweeper. */
+    struct stat current;
+    if (fstatat(listener->dir_fd, listener->socket_name, &current, AT_SYMLINK_NOFOLLOW) != 0) {
+        return errno == ENOENT ? 0 : -1;
+    }
+    time_t newest = current.st_atime;
+    if (current.st_mtime > newest) {
+        newest = current.st_mtime;
+    }
+    if (current.st_ctime > newest) {
+        newest = current.st_ctime;
+    }
+    time_t refresh_age = POSIX_PUBLISHED_SOCKET_REFRESH_AGE_SECONDS;
+    long long age_override =
+        atomic_load_explicit(&g_posix_published_socket_refresh_age_for_test, memory_order_acquire);
+    if (age_override >= 0) {
+        refresh_age = (time_t)age_override;
+    }
+    time_t now = time(NULL);
+    if (now != (time_t)-1 && newest + refresh_age > now) {
+        return 1;
+    }
+    return posix_published_socket_refresh(listener, &current);
+}
+
 int cbm_daemon_ipc_listener_touch(cbm_daemon_ipc_listener_t *listener,
                                   cbm_daemon_ipc_participant_guard_t *external_guard) {
     if (!listener || listener->dir_fd < 0 || listener->owner_pid != getpid() ||
@@ -3697,7 +3973,11 @@ int cbm_daemon_ipc_listener_touch(cbm_daemon_ipc_listener_t *listener,
                                                                     guards[i]->legacy_fd));
         }
     }
-    return posix_touch_fold(result, posix_identity_marker_touch(listener));
+    result = posix_touch_fold(result, posix_identity_marker_touch(listener));
+    /* Refresh the published socket first: it re-reads and updates the recorded
+     * identity, which the pair check below then compares against. */
+    result = posix_touch_fold(result, posix_published_socket_touch(listener));
+    return posix_touch_fold(result, posix_touch_verify_socket_pair(listener));
 }
 
 int cbm_daemon_ipc_accept(cbm_daemon_ipc_listener_t *listener, uint32_t timeout_ms,
@@ -3913,9 +4193,34 @@ void cbm_daemon_ipc_connection_drain(cbm_daemon_ipc_connection_t *connection, ui
     (void)timeout_ms;
 }
 
+bool cbm_daemon_ipc_connection_peek_empty_response(cbm_daemon_ipc_connection_t *connection,
+                                                   uint16_t flags) {
+    if (!connection || connection->fd < 0 ||
+        atomic_load_explicit(&connection->poisoned, memory_order_acquire)) {
+        return false;
+    }
+    uint8_t header[CBM_DAEMON_FRAME_HEADER_SIZE];
+    ssize_t available = recv(connection->fd, header, sizeof(header), MSG_PEEK | MSG_DONTWAIT);
+    if (available != (ssize_t)sizeof(header)) {
+        return false;
+    }
+    cbm_daemon_frame_t frame;
+    if (!cbm_daemon_frame_header_decode(header, &frame) ||
+        frame.type != CBM_DAEMON_FRAME_RESPONSE || frame.flags != flags || frame.length != 0) {
+        return false;
+    }
+    return true;
+}
+
 void cbm_daemon_ipc_connection_interrupt(cbm_daemon_ipc_connection_t *connection) {
     if (connection && connection->fd >= 0) {
         (void)shutdown(connection->fd, SHUT_RDWR);
+    }
+}
+
+void cbm_daemon_ipc_connection_interrupt_read(cbm_daemon_ipc_connection_t *connection) {
+    if (connection && connection->fd >= 0) {
+        (void)shutdown(connection->fd, SHUT_RD);
     }
 }
 
@@ -5494,7 +5799,59 @@ static bool win_directory_component_secure(win_security_t *security, const wchar
     return valid;
 }
 
-static bool win_private_directory_tree_secure(const wchar_t *directory_path) {
+/* The verify-only counterpart of win_runtime_directory_secure(): opened for
+ * reading only, never created, never re-owned, its DACL never rewritten. It
+ * must already be what that function leaves behind -- owned by this account
+ * with an owner-only DACL (win_file_dacl_is_owner_only). The general
+ * win_file_security_secure() test is not enough here: it only looks for
+ * untrusted MUTATION rights, so it would accept a DACL that lets other
+ * accounts read the directory, where the POSIX check refuses any group or
+ * other mode bit. */
+static bool win_private_directory_verify_final(const wchar_t *directory_path) {
+    win_security_t security;
+    if (!win_security_init(&security)) {
+        return false;
+    }
+    HANDLE directory =
+        CreateFileW(directory_path, FILE_READ_ATTRIBUTES | READ_CONTROL,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    DWORD open_error = directory == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    BY_HANDLE_FILE_INFORMATION info;
+    bool plain_directory = directory != INVALID_HANDLE_VALUE &&
+                           GetFileInformationByHandle(directory, &info) != 0 &&
+                           (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                           (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+    /* win_file_owner_secure() names a wrong owner in the detail itself. */
+    bool owner_exact = plain_directory && win_file_owner_secure(&security, directory, true);
+    bool private_directory = owner_exact && win_file_dacl_is_owner_only(&security, directory);
+    if (!plain_directory) {
+        char message[128];
+        (void)snprintf(message, sizeof(message),
+                       "is not a plain directory that can be opened for reading (Windows error "
+                       "%lu)",
+                       (unsigned long)(open_error != ERROR_SUCCESS ? open_error : GetLastError()));
+        ipc_validation_detail_set_for_path(directory_path, message);
+    } else if (!owner_exact) {
+        char inner[sizeof(ipc_validation_detail_buffer) + 64];
+        (void)snprintf(inner, sizeof(inner), "%s, and a verify-only check never re-owns it",
+                       ipc_validation_detail_buffer);
+        ipc_validation_detail_set_for_path(directory_path, inner);
+    } else if (!private_directory) {
+        ipc_validation_detail_set_for_path(
+            directory_path, "has a DACL that is not owner-only (another account has access, or "
+                            "it is inherited), and a verify-only check never rewrites it");
+    }
+    if (directory != INVALID_HANDLE_VALUE) {
+        (void)CloseHandle(directory);
+    }
+    win_security_destroy(&security);
+    return private_directory;
+}
+
+/* See private_directory_tree_walk() for harden; verify-only never calls
+ * CreateDirectoryW and never repairs the final directory. */
+static bool win_private_directory_tree_walk(const wchar_t *directory_path, bool harden) {
     if (!directory_path) {
         return false;
     }
@@ -5510,10 +5867,19 @@ static bool win_private_directory_tree_secure(const wchar_t *directory_path) {
          * absolute drive path. */
         return false;
     }
-    wchar_t *path = wide_copy(directory_path);
+    /* Prefix the already validated drive-absolute spelling without resolving
+     * dot components: the component walk must still reject those itself. */
+    bool extended = length >= 240U;
+    size_t prefix_length = extended ? 4U : 0U;
+    wchar_t *path = cbm_calloc(CBM_MEM_CLASS_OTHER, (length + prefix_length + 1U) * sizeof(*path));
     if (!path) {
         return false;
     }
+    if (extended) {
+        wmemcpy(path, L"\\\\?\\", prefix_length);
+    }
+    wmemcpy(path + prefix_length, directory_path, length + 1U);
+    length = wcslen(path);
     for (size_t i = 0; i < length; i++) {
         if (path[i] == L'/') {
             path[i] = L'\\';
@@ -5521,11 +5887,11 @@ static bool win_private_directory_tree_secure(const wchar_t *directory_path) {
     }
     win_security_t security;
     if (!win_security_init(&security)) {
-        free(path);
+        cbm_free(CBM_MEM_CLASS_OTHER, path);
         return false;
     }
     bool ok = true;
-    size_t component_start = 3;
+    size_t component_start = 3U + prefix_length;
     for (size_t i = component_start; ok && i <= length; i++) {
         if (i < length && path[i] != L'\\') {
             continue;
@@ -5544,7 +5910,7 @@ static bool win_private_directory_tree_secure(const wchar_t *directory_path) {
             if (attributes == INVALID_FILE_ATTRIBUTES) {
                 DWORD error = GetLastError();
                 bool absent = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
-                if (absent) {
+                if (absent && harden) {
                     ipc_win_directory_create_hook_run(path);
                     /* Several processes first-starting together all observe
                      * this component absent; one CreateDirectoryW wins and
@@ -5562,13 +5928,16 @@ static bool win_private_directory_tree_secure(const wchar_t *directory_path) {
                         absent = error == ERROR_ALREADY_EXISTS;
                     }
                 }
-                ok = absent;
+                ok = absent && harden;
                 if (!ok) {
                     /* Never a bare "(endpoint)": name the component and the
                      * Windows error that refused it. */
-                    char message[96];
+                    char message[128];
                     (void)snprintf(message, sizeof(message),
-                                   "could not create or inspect the directory (Windows error %lu)",
+                                   harden ? "could not create or inspect the directory (Windows "
+                                            "error %lu)"
+                                          : "cannot be inspected (Windows error %lu), and a "
+                                            "verify-only check never creates it",
                                    (unsigned long)error);
                     ipc_validation_detail_set_for_path(path, message);
                 }
@@ -5592,21 +5961,33 @@ static bool win_private_directory_tree_secure(const wchar_t *directory_path) {
     }
     win_security_destroy(&security);
     if (ok) {
-        ok = win_runtime_directory_secure(path);
+        ok = harden ? win_runtime_directory_secure(path) : win_private_directory_verify_final(path);
     }
-    free(path);
+    cbm_free(CBM_MEM_CLASS_OTHER, path);
     return ok;
 }
 
-bool cbm_daemon_ipc_private_directory_secure(const char *directory_path) {
+static bool win_private_directory_tree_secure(const wchar_t *directory_path) {
+    return win_private_directory_tree_walk(directory_path, true);
+}
+
+static bool win_private_directory_check(const char *directory_path, bool harden) {
     ipc_validation_detail_set("%s", "");
     if (!directory_path || !directory_path[0]) {
         return false;
     }
     wchar_t *wide_directory = utf8_to_wide(directory_path);
-    bool secure = wide_directory && win_private_directory_tree_secure(wide_directory);
+    bool secure = wide_directory && win_private_directory_tree_walk(wide_directory, harden);
     free(wide_directory);
     return secure;
+}
+
+bool cbm_daemon_ipc_private_directory_secure(const char *directory_path) {
+    return win_private_directory_check(directory_path, true);
+}
+
+bool cbm_daemon_ipc_private_directory_verify(const char *directory_path) {
+    return win_private_directory_check(directory_path, false);
 }
 
 static bool private_log_base_name_valid(const char *base_name) {
@@ -5662,8 +6043,8 @@ FILE *cbm_daemon_ipc_private_log_open(const char *directory_path, const char *ba
     wchar_t *wide_directory = utf8_to_wide(directory_path);
     char *path = string_format("%s/%s", directory_path, base_name);
     char *rotated_path = path ? string_format("%s.1", path) : NULL;
-    wchar_t *wide_path = path ? utf8_to_wide(path) : NULL;
-    wchar_t *wide_rotated = rotated_path ? utf8_to_wide(rotated_path) : NULL;
+    wchar_t *wide_path = path ? cbm_path_to_wide(path) : NULL;
+    wchar_t *wide_rotated = rotated_path ? cbm_path_to_wide(rotated_path) : NULL;
     if (!wide_directory || !path || !rotated_path || !wide_path || !wide_rotated ||
         !win_private_directory_tree_secure(wide_directory)) {
         free(wide_directory);
@@ -6980,6 +7361,23 @@ void cbm_daemon_ipc_connection_close(cbm_daemon_ipc_connection_t *connection) {
 static int win_io_once(cbm_daemon_ipc_connection_t *connection, void *buffer, DWORD length,
                        bool writing, uint64_t deadline_ms, DWORD *transferred_out);
 
+bool cbm_daemon_ipc_connection_peek_empty_response(cbm_daemon_ipc_connection_t *connection,
+                                                   uint16_t flags) {
+    if (!connection || connection->handle == INVALID_HANDLE_VALUE ||
+        atomic_load_explicit(&connection->poisoned, memory_order_acquire)) {
+        return false;
+    }
+    uint8_t header[CBM_DAEMON_FRAME_HEADER_SIZE];
+    cbm_daemon_frame_t frame;
+    DWORD transferred = 0;
+    if (!PeekNamedPipe(connection->handle, header, sizeof(header), &transferred, NULL, NULL) ||
+        transferred != sizeof(header) || !cbm_daemon_frame_header_decode(header, &frame) ||
+        frame.type != CBM_DAEMON_FRAME_RESPONSE || frame.flags != flags || frame.length != 0) {
+        return false;
+    }
+    return true;
+}
+
 void cbm_daemon_ipc_connection_drain(cbm_daemon_ipc_connection_t *connection, uint32_t timeout_ms) {
     if (!connection || connection->handle == INVALID_HANDLE_VALUE ||
         connection->role != CBM_DAEMON_IPC_PIPE_ROLE_ACCEPTED_SERVER ||
@@ -7012,6 +7410,42 @@ void cbm_daemon_ipc_connection_interrupt(cbm_daemon_ipc_connection_t *connection
     if (connection->role == CBM_DAEMON_IPC_PIPE_ROLE_ACCEPTED_SERVER) {
         (void)DisconnectNamedPipe(connection->handle);
     }
+}
+
+void cbm_daemon_ipc_connection_interrupt_read(cbm_daemon_ipc_connection_t *connection) {
+    if (connection && connection->handle != INVALID_HANDLE_VALUE) {
+        (void)CancelIoEx(connection->handle, NULL);
+    }
+}
+
+bool cbm_daemon_ipc_connection_drain_evicted(cbm_daemon_ipc_connection_t *connection) {
+    if (!connection || connection->handle == INVALID_HANDLE_VALUE ||
+        connection->role != CBM_DAEMON_IPC_PIPE_ROLE_ACCEPTED_SERVER) {
+        return true;
+    }
+    DWORD available = 0;
+    if (!PeekNamedPipe(connection->handle, NULL, 0, NULL, &available, NULL)) {
+        DWORD error = GetLastError();
+        return error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA ||
+               error == ERROR_PIPE_NOT_CONNECTED;
+    }
+    if (available == 0) {
+        return false;
+    }
+    uint8_t discard[8 * 1024];
+    DWORD length = available < sizeof(discard) ? available : (DWORD)sizeof(discard);
+    DWORD transferred = 0;
+    int result =
+        win_io_once(connection, discard, length, false, ipc_deadline_after(0), &transferred);
+    if (result == 1) {
+        return transferred == 0;
+    }
+    if (result == 0 || PeekNamedPipe(connection->handle, NULL, 0, NULL, NULL, NULL)) {
+        return false;
+    }
+    DWORD error = GetLastError();
+    return error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA ||
+           error == ERROR_PIPE_NOT_CONNECTED;
 }
 
 uint64_t cbm_daemon_ipc_connection_peer_pid(const cbm_daemon_ipc_connection_t *connection) {
@@ -7457,6 +7891,17 @@ bool cbm_daemon_ipc_send_frame(cbm_daemon_ipc_connection_t *connection,
         return false;
     }
     return true;
+}
+
+bool cbm_daemon_ipc_send_terminal_response(cbm_daemon_ipc_connection_t *connection,
+                                           uint16_t flags) {
+    if (!connection) {
+        return false;
+    }
+    atomic_store_explicit(&connection->poisoned, false, memory_order_release);
+    bool sent = cbm_daemon_ipc_send_frame(connection, CBM_DAEMON_FRAME_RESPONSE, flags, NULL, 0);
+    atomic_store_explicit(&connection->poisoned, true, memory_order_release);
+    return sent;
 }
 
 int cbm_daemon_ipc_receive_frame_bounded(cbm_daemon_ipc_connection_t *connection,

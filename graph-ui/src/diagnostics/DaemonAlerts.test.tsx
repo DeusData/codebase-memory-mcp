@@ -79,8 +79,21 @@ describe('Shared persistent daemon event feed', () => {
         const onDiagnose = vi.fn();
         const coverage = buildCoverageIndex({ scopes: [{ requestedScope: '.', scope: '.', total: 2, status: 'complete', hasMore: false, entries: [{ path: 'broken.ts', kind: 'parse_partial', detail: '3-5' }, { path: 'vendor/', kind: 'not_indexed_dir', detail: 'gitignore' }] }] });
         await act(async () => root.render(<DaemonAlerts reading={{ data: readLogs({ lines: [], records: [], total: 0, persistent: true }), updatedAt: null, loading: false, error: null }} coverage={coverage} coverageKnown onDiagnose={onDiagnose} />));
-        expect(container.querySelector('.daemon-coverage-summary')?.textContent).toContain('1 partially parsed paths · 0 skipped · 1 intentionally excluded');
+        expect(container.querySelector('.daemon-coverage-summary')?.textContent).toBe('Index coverage: 1 partially parsed paths · 0 skipped · 1 intentionally excluded.');
         expect(container.textContent).not.toMatch(/\d+%/); expect(onDiagnose).not.toHaveBeenCalled();
+    });
+    it('reports paths with unresolved calls in the coverage summary when present', async () => {
+        const coverage = buildCoverageIndex({
+            scopes: [{
+                requestedScope: '.', scope: '.', total: 2, status: 'complete', hasMore: false,
+                entries: [
+                    { path: 'src/Order.java', kind: 'unresolved_calls', detail: '[{"leaf":"externalPay","line":14}]' },
+                    { path: 'src/Billing.java', kind: 'unresolved_calls', detail: '[{"leaf":"charge","line":8}]' },
+                ],
+            }],
+        });
+        await act(async () => root.render(<DaemonAlerts reading={{ data: readLogs({ lines: [], records: [], total: 0, persistent: true }), updatedAt: null, loading: false, error: null }} coverage={coverage} coverageKnown />));
+        expect(container.querySelector('.daemon-coverage-summary')?.textContent).toBe('Index coverage: 0 partially parsed paths · 0 skipped · 0 intentionally excluded · 2 with unresolved calls.');
     });
     it('shows the actual JSON message ahead of receipt metadata and retains raw evidence', async () => {
         const raw = JSON.stringify({ received: '2026-09-09T12:00:00Z', session: 'session-id', message: 'Parser failed in src/broken.ts' });

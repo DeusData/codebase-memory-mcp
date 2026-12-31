@@ -62,13 +62,13 @@
     "playwright": "1.62.1",
     "three-stdlib": "2.36.1",
     "typescript": "5.9.3",
-    "vite": "6.4.5",
+    "vite": "6.4.6",
     "vitest": "4.1.12"
   },
   "overrides": {
     "sharp": "$sharp",
     "monaco-editor": {
-      "dompurify": "3.4.16"
+      "dompurify": "3.5.0"
     },
     "onnxruntime-node@1.24.3": {
       "adm-zip": "0.6.1",
