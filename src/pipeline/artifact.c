@@ -12,6 +12,7 @@ enum {
     ART_ZSTD_BEST = 9,
     ART_RATIO_SCALE = 10,    /* multiply ratio by 10 for integer logging */
     ART_NUL = 1,             /* NUL terminator byte */
+    ART_TEMP_ATTEMPTS = 64,  /* names to try for one temporary file */
     ART_OID_SHA1_LEN = 40,   /* hex length of a SHA-1 git object id */
     ART_OID_SHA256_LEN = 64, /* hex length of a SHA-256 git object id */
 };
@@ -40,12 +41,19 @@ enum {
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <process.h>
+#define ART_PROCESS_ID _getpid
+#else
+#define ART_PROCESS_ID getpid
+#endif
 
 /* ── Helpers ──────────────────────────────────────────────────────── */
 
@@ -167,24 +175,43 @@ static char *read_file_alloc(const char *path, size_t *out_len) {
     return buf;
 }
 
+/* Create a temporary file of our own next to `path`; its name goes to `tmp`.
+ * Every write gets a new name, so two exports never share a temporary file, and
+ * the "x" mode creates the file or fails: a name that is taken is skipped.
+ * cbm_fopen: wide paths on Windows. The ANSI CRT fopen mangled a repo path
+ * outside the active code page (a CJK checkout), so every persistent export
+ * failed there (#1171). */
+static FILE *open_temp_file(const char *path, char *tmp, size_t tmp_size,
+                            artifact_file_error_t *out_err) {
+    static atomic_uint sequence;
+    for (int attempt = 0; attempt < ART_TEMP_ATTEMPTS; attempt++) {
+        unsigned id = atomic_fetch_add_explicit(&sequence, 1U, memory_order_relaxed);
+        int n = snprintf(tmp, tmp_size, "%s.%ld-%u.tmp", path, (long)ART_PROCESS_ID(), id);
+        if (n < 0 || (size_t)n >= tmp_size) {
+            file_error_set(out_err, "path_too_long", 0);
+            return NULL;
+        }
+        errno = 0;
+        FILE *fp = cbm_fopen(tmp, "wbx");
+        if (fp) {
+            return fp;
+        }
+        if (errno != EEXIST) {
+            break;
+        }
+    }
+    file_error_set(out_err, "open_temp", errno);
+    return NULL;
+}
+
 /* Write buffer to file atomically (write to tmp, rename). Returns 0 on success. */
 static int write_file_atomic(const char *path, const char *data, size_t len,
                              artifact_file_error_t *out_err) {
     file_error_clear(out_err);
 
     char tmp[CBM_SZ_4K];
-    int n = snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    if (n < 0 || (size_t)n >= sizeof(tmp)) {
-        file_error_set(out_err, "path_too_long", 0);
-        return CBM_NOT_FOUND;
-    }
-
-    /* cbm_fopen / cbm_rename_replace: wide paths on Windows. The ANSI CRT fopen
-     * and MoveFileExA mangled a repo path outside the active code page (a CJK
-     * checkout), so every persistent export failed there (#1171). */
-    FILE *fp = cbm_fopen(tmp, "wb");
+    FILE *fp = open_temp_file(path, tmp, sizeof(tmp), out_err);
     if (!fp) {
-        file_error_set(out_err, "open_temp", errno);
         return CBM_NOT_FOUND;
     }
 

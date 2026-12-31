@@ -507,11 +507,6 @@ static void find_alias_files(const char *abs_dir, const char *rel_dir, alias_con
             continue;
         }
         const char *name = ent->name;
-        if (name[0] == '.' || strcmp(name, "node_modules") == 0 || strcmp(name, "dist") == 0 ||
-            strcmp(name, "build") == 0 || strcmp(name, ".next") == 0 ||
-            strcmp(name, "coverage") == 0 || strcmp(name, "target") == 0 /* Rust */) {
-            continue;
-        }
         char child_abs[CBM_SZ_512];
         char child_rel[CBM_SZ_256];
         snprintf(child_abs, sizeof(child_abs), "%s/%s", abs_dir, name);
@@ -520,7 +515,7 @@ static void find_alias_files(const char *abs_dir, const char *rel_dir, alias_con
         } else {
             snprintf(child_rel, sizeof(child_rel), "%s/%s", rel_dir, name);
         }
-        if (cbm_pipeline_relpath_is_excluded(child_rel, excluded_dirs, excluded_count)) {
+        if (cbm_pipeline_walk_skips_dir(name, child_rel, excluded_dirs, excluded_count)) {
             continue;
         }
         /* A link is not followed, as discovery does not follow one. is_dir is

@@ -2200,6 +2200,43 @@ TEST(kotlin_class) {
     PASS();
 }
 
+/* Issue #1557: the grammar parses `interface X` as a class_declaration, told
+ * apart only by its keyword token. Every spelling of an interface is one; an
+ * annotation, enum, data, sealed or abstract class and an object are not, nor
+ * is a class that only holds an interface. */
+TEST(kotlin_interface_label) {
+    CBMFileResult *r = extract("interface Repo {\n    fun find(id: String): String\n}\n"
+                               "interface Marker\n"
+                               "fun interface Mapper {\n    fun map(x: Int): Int\n}\n"
+                               "sealed interface Shape\n"
+                               "internal interface Source<out T> : Marker {\n    fun next(): T\n}\n"
+                               "annotation class Fancy\n"
+                               "enum class Color { RED, GREEN }\n"
+                               "data class Point(val x: Int) : Shape\n"
+                               "sealed class Tree\n"
+                               "abstract class Base\n"
+                               "object Single : Marker\n"
+                               "class Outer {\n    interface Inner {\n        fun go()\n    }\n}\n",
+                               CBM_LANG_KOTLIN, "t", "Kinds.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const char *const interfaces[] = {"Repo",  "Marker", "Mapper",
+                                             "Shape", "Source", "Inner"};
+    for (size_t i = 0; i < sizeof(interfaces) / sizeof(interfaces[0]); i++) {
+        ASSERT(has_def(r, "Interface", interfaces[i]));
+        ASSERT_FALSE(has_def(r, "Class", interfaces[i]));
+    }
+    static const char *const classes[] = {"Fancy", "Color",  "Point", "Tree",
+                                          "Base",  "Single", "Outer"};
+    for (size_t i = 0; i < sizeof(classes) / sizeof(classes[0]); i++) {
+        ASSERT(has_def(r, "Class", classes[i]));
+        ASSERT_FALSE(has_def(r, "Interface", classes[i]));
+    }
+    ASSERT(has_def(r, "Method", "find"));
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Scala --- */
 TEST(scala_function) {
     CBMFileResult *r =
@@ -10596,6 +10633,38 @@ TEST(c_imports_inside_preprocessor_blocks) {
     ASSERT_EQ(r->imports.count, 2);
     ASSERT(has_import(r, "top.h"));
     ASSERT(has_import(r, "extra.h"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* `require` at any depth is an import beside `use` (issue #2949): a bare module
+ * name or a literal path, never a variable, a version or an interpolated path. */
+TEST(perl_use_and_require_imports) {
+    CBMFileResult *r = extract("package My::A;\n"
+                               "use My::Used;\n"
+                               "require My::Top;\n"
+                               "sub a {\n"
+                               "    require 'My/Path.pm';\n"
+                               "    eval { require My::Maybe; 1 } or die;\n"
+                               "    require My::Cond if $x;\n"
+                               "    require $class;\n"
+                               "    require 5.010;\n"
+                               "    require \"$dir/dyn.pl\";\n"
+                               "}\n"
+                               "package My::B { use My::Inner; }\n"
+                               "1;\n",
+                               CBM_LANG_PERL, "t", "A.pm");
+    ASSERT_NOT_NULL(r);
+    static const char *const want[][2] = {
+        {"Used", "My::Used"},   {"Top", "My::Top"},   {"Path", "My/Path.pm"},
+        {"Maybe", "My::Maybe"}, {"Cond", "My::Cond"}, {"Inner", "My::Inner"},
+    };
+    int n = (int)(sizeof(want) / sizeof(want[0]));
+    ASSERT_EQ(r->imports.count, n);
+    for (int i = 0; i < n; i++) {
+        ASSERT_STR_EQ(r->imports.items[i].local_name, want[i][0]);
+        ASSERT_STR_EQ(r->imports.items[i].module_path, want[i][1]);
+    }
     cbm_free_result(r);
     PASS();
 }
@@ -25690,6 +25759,7 @@ SUITE(extraction) {
     RUN_TEST(swift_protocol);
     RUN_TEST(kotlin_function);
     RUN_TEST(kotlin_class);
+    RUN_TEST(kotlin_interface_label);
     RUN_TEST(scala_function);
     RUN_TEST(scala_class);
     RUN_TEST(extract_scala_named_infix_call_names_its_receiver);
@@ -25991,6 +26061,7 @@ SUITE(extraction) {
     RUN_TEST(rust_imports);
     RUN_TEST(c_imports);
     RUN_TEST(c_imports_inside_preprocessor_blocks);
+    RUN_TEST(perl_use_and_require_imports);
     RUN_TEST(ruby_imports);
     RUN_TEST(lua_imports);
     RUN_TEST(import_stress_go);

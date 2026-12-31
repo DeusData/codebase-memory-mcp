@@ -40538,6 +40538,84 @@ TEST(incremental_repair_restores_no_edge_between_repaired_chunks) {
     PASS();
 }
 
+static char g_delta_purge_log[8192];
+static atomic_flag g_delta_purge_spin = ATOMIC_FLAG_INIT;
+
+/* Keeps the lines of the closure repair's purge; worker threads log too. */
+static void delta_purge_log_sink(const char *line) {
+    if (!line || (!strstr(line, "msg=delta.purge") && !strstr(line, "msg=delta.snapshot_purge"))) {
+        return;
+    }
+    while (atomic_flag_test_and_set_explicit(&g_delta_purge_spin, memory_order_acquire)) {}
+    size_t used = strlen(g_delta_purge_log);
+    (void)snprintf(g_delta_purge_log + used, sizeof(g_delta_purge_log) - used, "%s\n", line);
+    atomic_flag_clear_explicit(&g_delta_purge_spin, memory_order_release);
+}
+
+static void delta_purge_write(const char *repo, const char *stem, int count, const char *tail) {
+    for (int i = 0; i < count; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "%s_%02d.py", stem, i);
+        snprintf(body, sizeof(body), "def %s_%02d():\n    return %d%s\n", stem, i, i, tail);
+        write_temp_file(repo, name, body);
+    }
+}
+
+/* #1300: the closure repair logged its purge only when it was over, so a stall
+ * in it left no trace. It announces its counts and reports progress per chunk
+ * of paths, at most 20 lines plus the last however many chunks there are. */
+TEST(pipeline_closure_repair_reports_purge_progress_issue1300) {
+    enum { EDITED = 25, FILLER = 65, MAX_LINES = 21 };
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_delta_purge_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char repo[512];
+    char db[512];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(db, sizeof(db), "%s/inc.db", tmp);
+    delta_purge_write(repo, "edited", EDITED, "");
+    delta_purge_write(repo, "filler", FILLER, "");
+    int base_rc = dsi_index(repo, db);
+    delta_purge_write(repo, "edited", EDITED, " + 1");
+
+    CBMLogLevel saved_level = cbm_log_get_level();
+    CBMLogFormat saved_format = cbm_log_get_format();
+    cbm_log_set_level(CBM_LOG_INFO);
+    cbm_log_set_format(CBM_LOG_FORMAT_TEXT);
+    g_delta_purge_log[0] = '\0';
+    cbm_pipeline_incremental_test_reset_faults();
+    cbm_delta_test_set_in_chunk(1); /* one path per chunk: 25 chunks */
+    cbm_log_set_sink_ex(delta_purge_log_sink, CBM_LOG_SINK_TEE);
+    int repair_rc = dsi_index(repo, db);
+    cbm_log_set_sink(NULL);
+    cbm_delta_test_set_in_chunk(0);
+    cbm_log_set_level(saved_level);
+    cbm_log_set_format(saved_format);
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+    th_rmtree(tmp);
+
+    ASSERT_EQ(base_rc, 0);
+    ASSERT_EQ(repair_rc, 0);
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    const char *start = strstr(g_delta_purge_log, "msg=delta.purge.start files=25 deleted=0");
+    const char *first = strstr(g_delta_purge_log, "msg=delta.purge.progress");
+    const char *last = strstr(g_delta_purge_log, "files_done=25 files_total=25");
+    const char *end = strstr(g_delta_purge_log, "msg=delta.snapshot_purge");
+    ASSERT_NOT_NULL(start);
+    ASSERT_NOT_NULL(first);
+    ASSERT_NOT_NULL(last);
+    ASSERT_NOT_NULL(end);
+    ASSERT_TRUE(start < first && first < last && last < end);
+    int lines = 0;
+    for (const char *p = first; p; p = strstr(p + 1, "msg=delta.purge.progress")) {
+        lines++;
+    }
+    ASSERT_GT(lines, 1);
+    ASSERT_LTE(lines, MAX_LINES);
+    PASS();
+}
+
 /* The partner: the imported base is a library the index does not hold
  * (`from libext import Transform`), above the module's own later Transform.
  * The import map has no answer, so the base must stay unknown -- never the
@@ -42261,6 +42339,32 @@ static void nextjs_run(const char *repo, const char *db_path, nextjs_run_t *run)
     run->rc = nextjs_index(repo, db_path);
     run->route = cbm_pipeline_incremental_test_last_route();
     run->read = nextjs_route_tuples(db_path, run->tuples, sizeof(run->tuples));
+}
+
+/* #1219: a moderate index keeps an App Router handler below app/api/assets,
+ * its source and its Route, though "assets" is a fast-mode skip name. */
+TEST(pipeline_nextjs_moderate_keeps_api_assets_route_issue1219) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_nextjs_assets_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "app/api/assets/[assetId]/route.ts",
+                    "export function GET() {\n  return 1;\n}\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/nextjs.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_MODERATE);
+    ASSERT_NOT_NULL(p);
+    (void)cbm_pipeline_set_project_name(p, "nextjs");
+    int rc = cbm_pipeline_run(p);
+    cbm_pipeline_free(p);
+    char tuples[1024] = "";
+    bool read = nextjs_route_tuples(db_path, tuples, sizeof(tuples));
+    th_rmtree(tmp);
+    ASSERT_EQ(rc, 0);
+    ASSERT_TRUE(read);
+    ASSERT_STR_EQ(tuples, "GET /api/assets/:assetId __route__GET__/api/assets/{} "
+                          "app/api/assets/[assetId]/route.ts "
+                          "nextjs.app.api.assets.[assetId].route.GET");
+    PASS();
 }
 
 /* #759: the HTTP verb Functions a Next.js route file exports HANDLE the Routes
@@ -49368,6 +49472,133 @@ TEST(pkgmap_scan_repo_honors_discovery_exclusions) {
     cbm_pkg_entries_free(&entries);
 
     th_rmtree(tmpdir);
+    PASS();
+}
+
+/* One walk rule for every walker (#802). Writes dir with a source file, a
+ * package.json naming @org/<name> and a tsconfig.json with an alias. */
+static void walk_rule_write_dir(const char *root, const char *dir, const char *name) {
+    char rel[CBM_SZ_256];
+    char text[CBM_SZ_256];
+    snprintf(rel, sizeof(rel), "%s/index.ts", dir);
+    write_temp_file(root, rel, "export function walked() { return 1; }\n");
+    snprintf(rel, sizeof(rel), "%s/package.json", dir);
+    snprintf(text, sizeof(text), "{\"name\":\"@org/%s\",\"main\":\"index.ts\"}\n", name);
+    write_temp_file(root, rel, text);
+    snprintf(rel, sizeof(rel), "%s/tsconfig.json", dir);
+    write_temp_file(root, rel, "{\"compilerOptions\":{\"paths\":{\"@x/*\":[\"./src/*\"]}}}\n");
+}
+
+enum { WALK_DISCOVERY = 1, WALK_ALIASES = 2, WALK_PACKAGES = 4, WALK_MANIFEST = 8, WALK_ALL = 15 };
+
+/* Which walkers reached dir, as a set of WALK_*; -1 when a walk failed. All of
+ * them get the exclusion list of one discovery run, as in the pipeline. */
+static int walk_rule_reached(const char *root, const char *dir, const char *name) {
+    cbm_discover_opts_t opts = {.mode = CBM_MODE_FULL};
+    cbm_file_info_t *files = NULL;
+    int count = 0;
+    char **excluded = NULL;
+    int excluded_count = 0;
+    if (cbm_discover_ex(root, &opts, &files, &count, &excluded, &excluded_count) != 0) {
+        return -1;
+    }
+    int reached = 0;
+    char rel[CBM_SZ_256];
+    snprintf(rel, sizeof(rel), "%s/index.ts", dir);
+    for (int i = 0; i < count; i++) {
+        reached |= strcmp(files[i].rel_path, rel) == 0 ? WALK_DISCOVERY : 0;
+    }
+    cbm_path_alias_collection_t *aliases =
+        cbm_load_path_aliases_excluded(root, excluded, excluded_count);
+    for (int i = 0; aliases && i < aliases->count; i++) {
+        reached |= strcmp(aliases->scopes[i].dir_prefix, dir) == 0 ? WALK_ALIASES : 0;
+    }
+    cbm_path_alias_collection_free(aliases);
+    cbm_pkg_entries_t entries;
+    cbm_pkg_entries_init(&entries);
+    cbm_pkgmap_scan_repo(root, &entries, excluded, excluded_count);
+    snprintf(rel, sizeof(rel), "@org/%s", name);
+    reached |= pkg_entries_has_name(&entries, rel) ? WALK_PACKAGES : 0;
+    cbm_pkg_entries_free(&entries);
+    cbm_file_hash_t *manifest = NULL;
+    int manifest_count = 0;
+    int rc = cbm_pipeline_build_semantic_manifest(NULL, "walk-rule", root, files, count, excluded,
+                                                  excluded_count, NULL, NULL, &manifest,
+                                                  &manifest_count);
+    snprintf(rel, sizeof(rel), "%s/package.json", dir);
+    for (int i = 0; i < manifest_count; i++) {
+        reached |= strcmp(manifest[i].rel_path, rel) == 0 ? WALK_MANIFEST : 0;
+    }
+    cbm_pipeline_free_semantic_manifest(manifest, manifest_count);
+    cbm_discover_free(files, count);
+    cbm_discover_free_excluded(excluded, excluded_count);
+    return rc == 0 ? reached : -1;
+}
+
+/* A .cbmignore negation holds for every walker: the directory is reached by
+ * discovery, the path-alias walk, the package-map walk and the manifest walk
+ * of incremental runs, or by none of them. The safety core stays skipped. */
+TEST(walkers_share_one_exclusion_rule) {
+    static const struct {
+        const char *dir;
+        const char *name;
+        int reached;
+    } dirs[] = {
+        {"dist/lib", "dist", WALK_ALL}, /* negated built-in skips */
+        {"vendor/lib", "vendor", WALK_ALL},
+        {"deploy/web", "deploy", WALK_ALL}, /* negated: walked in full */
+        {"build/lib", "build", WALK_ALL},   /* discovery walks these in full mode */
+        {".storybook", "storybook", WALK_ALL},
+        {"src/main/java/com/acme/target", "jvm", WALK_ALL}, /* a package, not build output */
+        {"target/lib", "target", 0},                        /* not negated */
+        {"ignored/lib", "ignored", 0},                      /* a .cbmignore rule */
+        {"node_modules/dep", "nm", 0},                      /* negated, but in the safety core */
+        {".worktrees/wt", "wt", 0},
+        {".claude-worktrees/wt", "cwt", 0},
+    };
+    enum { DIRS = sizeof(dirs) / sizeof(dirs[0]) };
+    char root[256];
+    snprintf(root, sizeof(root), "/tmp/cbm_walk_rule_XXXXXX");
+    if (!cbm_mkdtemp(root)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(root, ".cbmignore",
+                    "!dist/\n!vendor/\n!deploy/\nignored/\n"
+                    "!node_modules/\n!.worktrees/\n!.claude-worktrees/\n");
+    for (int i = 0; i < DIRS; i++) {
+        walk_rule_write_dir(root, dirs[i].dir, dirs[i].name);
+    }
+    int wrong = 0;
+    for (int i = 0; i < DIRS; i++) {
+        int reached = walk_rule_reached(root, dirs[i].dir, dirs[i].name);
+        if (reached != dirs[i].reached) {
+            printf("    %s: reached %d, expected %d\n", dirs[i].dir, reached, dirs[i].reached);
+            wrong++;
+        }
+    }
+    th_rmtree(root);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* A discovery run that excluded nothing still says so: its empty list is not
+ * "no list", for which the walkers fall back to the built-in names. */
+TEST(walkers_honor_negation_when_nothing_is_excluded) {
+    char root[256];
+    snprintf(root, sizeof(root), "/tmp/cbm_walk_none_XXXXXX");
+    if (!cbm_mkdtemp(root)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(root, ".cbmignore", "!vendor/\n");
+    walk_rule_write_dir(root, "vendor/lib", "vendor");
+    int reached = walk_rule_reached(root, "vendor/lib", "vendor");
+    /* no discovery run: the built-in names decide */
+    cbm_path_alias_collection_t *aliases = cbm_load_path_aliases_excluded(root, NULL, 0);
+    bool unlisted = aliases != NULL;
+    cbm_path_alias_collection_free(aliases);
+    th_rmtree(root);
+    ASSERT_EQ(reached, WALK_ALL);
+    ASSERT_FALSE(unlisted);
     PASS();
 }
 
@@ -62305,6 +62536,7 @@ SUITE(pipeline_b) {
     RUN_TEST(pipeline_semantic_version_3_index_is_rebuilt_in_full_c1);
     RUN_TEST(pipeline_semantic_version_5_index_is_rebuilt_in_full_c1);
     RUN_TEST(pipeline_nextjs_persisted_route_contract_issue759);
+    RUN_TEST(pipeline_nextjs_moderate_keeps_api_assets_route_issue1219);
     RUN_TEST(pipeline_nextjs_persisted_route_contract_parallel_issue759);
     RUN_TEST(pipeline_nextjs_incremental_lifecycle_issue759);
     RUN_TEST(pipeline_nextjs_semantic_upgrade_issue759);
@@ -62354,6 +62586,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_python_annotated_fields_base_work_is_linear);
     RUN_TEST(pipeline_python_old_codec_surface_not_reused);
     RUN_TEST(incremental_repair_restores_no_edge_between_repaired_chunks);
+    RUN_TEST(pipeline_closure_repair_reports_purge_progress_issue1300);
     RUN_TEST(pipeline_python_base_import_not_in_index);
     RUN_TEST(pipeline_python_base_import_not_in_index_parallel);
     RUN_TEST(pipeline_python_base_rebound_in_try_is_a_stated_limit);
@@ -62502,6 +62735,8 @@ SUITE(pipeline_c) {
     /* Discovery-exclusion plumbing in auxiliary repo walks (#792) */
     RUN_TEST(pipeline_relpath_excluded_boundary);
     RUN_TEST(pkgmap_scan_repo_honors_discovery_exclusions);
+    RUN_TEST(walkers_share_one_exclusion_rule);
+    RUN_TEST(walkers_honor_negation_when_nothing_is_excluded);
     /* Function registry / resolver */
     RUN_TEST(registry_resolve_single_candidate);
     RUN_TEST(registry_fuzzy_nonexistent);

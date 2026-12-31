@@ -41,6 +41,7 @@
 #include "foundation/hash_table.h"
 #include "foundation/mem_core.h"
 #include "foundation/log.h"
+#include "foundation/platform.h" /* cbm_now_ms */
 #include "sqlite3.h"
 #include "store/store.h"
 
@@ -428,6 +429,28 @@ struct CBMTsBarrelStore *cbm_delta_barrel_store_new(cbm_store_t *store, const ch
     return &bs->iface;
 }
 
+/* #1300: a purge of many files can run long; its end was all it logged. Counts
+ * only, after a chunk of `step` paths: at most DELTA_PURGE_PROGRESS_STEPS lines
+ * plus the last one, however many chunks there are. */
+enum { DELTA_PURGE_PROGRESS_STEPS = 20 };
+
+static void delta_purge_progress(int done, int total, int step, uint64_t start_ms) {
+    int chunks_done = (done + step - SKIP_ONE) / step;
+    int chunks = (total + step - SKIP_ONE) / step;
+    int stride = (chunks + DELTA_PURGE_PROGRESS_STEPS - SKIP_ONE) / DELTA_PURGE_PROGRESS_STEPS;
+    if (chunks_done % stride != 0 && done != total) {
+        return;
+    }
+    char done_buf[CBM_SZ_32];
+    char total_buf[CBM_SZ_32];
+    char ms_buf[CBM_SZ_32];
+    snprintf(done_buf, sizeof(done_buf), "%d", done);
+    snprintf(total_buf, sizeof(total_buf), "%d", total);
+    snprintf(ms_buf, sizeof(ms_buf), "%llu", (unsigned long long)(cbm_now_ms() - start_ms));
+    cbm_log_info("delta.purge.progress", "files_done", done_buf, "files_total", total_buf,
+                 "elapsed_ms", ms_buf);
+}
+
 int cbm_delta_purge(cbm_store_t *store, const char *project, const char *const *paths,
                     int path_count) {
     if (path_count <= 0) {
@@ -440,6 +463,7 @@ int cbm_delta_purge(cbm_store_t *store, const char *project, const char *const *
     /* Each chunk deletes its own paths: the chunks together delete the whole
      * set, so this loop needs no set-wide view. */
     int step = delta_in_chunk();
+    uint64_t start_ms = cbm_now_ms();
     for (int off = 0; off < path_count; off += step) {
         int chunk = path_count - off < step ? path_count - off : step;
         char ph[2 * DELTA_IN_CHUNK + 1];
@@ -463,6 +487,7 @@ int cbm_delta_purge(cbm_store_t *store, const char *project, const char *const *
         if (rc != SQLITE_DONE) {
             return CBM_NOT_FOUND;
         }
+        delta_purge_progress(off + chunk, path_count, step, start_ms);
     }
     return 0;
 }

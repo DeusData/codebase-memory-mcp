@@ -147,6 +147,7 @@ struct cbm_store {
     bool graph_mem_tried;
     cbm_graph_mem_t *graph_mem;
     cbm_graph_mem_types_t graph_mem_degree_mask; /* search's in_deg/out_deg types */
+    uint8_t *test_sources; /* lazy per-store bitset, only for sealed query stores */
 
     /* Prepared statements (lazily initialized, cached for lifetime) */
     sqlite3_stmt *stmt_upsert_node;
@@ -1641,6 +1642,7 @@ void cbm_store_close(cbm_store_t *s) {
      * Prevents ASan false-positive leaks from sqlite3 internal state. */
     sqlite3_close_v2(s->db);
     cbm_graph_mem_release(s->graph_mem);
+    cbm_free(CBM_MEM_CLASS_STORE, s->test_sources);
     /* ADR sidecar: checkpoint + close its own connection (file stores only). */
     if (s->adr_db) {
         (void)sqlite3_wal_checkpoint_v2(s->adr_db, NULL, SQLITE_CHECKPOINT_PASSIVE, NULL, NULL);
@@ -4964,26 +4966,25 @@ static int index_checkout_write(cbm_store_t *s, const char *project, const char 
 
 /* Materialize once at publication, after replacement and deleted-file pruning.
  * json_each sees a safe marker array for malformed/legacy non-array payloads.
- * The side table cascades with its authoritative coverage rows. */
+ * Keep the producer's candidate (when present) under its existing key and add
+ * a namespaced bare-leaf key for inbound trace diagnostics. The namespace is
+ * intentionally outside qualified-name syntax, so coverage candidate lookups
+ * retain their historical semantics. The side table cascades with its
+ * authoritative coverage rows. */
 static int coverage_index_unresolved_candidates(cbm_store_t *s, const char *project) {
     static const char sql[] =
         "INSERT OR IGNORE INTO index_unresolved_candidates(project, candidate, rel_path) "
-        "SELECT c.project, CASE WHEN j.type != 'object' OR "
-        "json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '$.truncated') = 1 "
-        "THEN '' "
-        "ELSE json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '$.candidate') "
-        "END, c.rel_path "
+        "SELECT c.project, refs.value, c.rel_path "
         "FROM index_coverage c, json_each(CASE "
         "WHEN json_valid(c.detail) THEN CASE WHEN json_type(c.detail) = 'array' "
         "THEN c.detail ELSE '[{\"truncated\":true}]' END "
-        "ELSE '[{\"truncated\":true}]' END) j "
-        "WHERE c.project = ?1 AND c.kind = 'unresolved_calls' AND "
-        "(j.type != 'object' OR json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' "
-        "END, '$.truncated') = 1 OR "
-        "(json_type(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '$.candidate') = "
-        "'text' AND "
-        "length(json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, "
-        "'$.candidate')) > 0));";
+        "ELSE '[{\"truncated\":true}]' END) j, "
+        "json_each(CASE WHEN j.type != 'object' THEN '[\"\"]' "
+        "WHEN json_extract(j.value, '$.truncated') = 1 THEN '[\"\"]' "
+        "ELSE json_array(NULLIF(json_extract(j.value, '$.candidate'), ''), "
+        "CASE WHEN json_type(j.value, '$.leaf') = 'text' THEN "
+        "'@cbm_bare_leaf:' || NULLIF(json_extract(j.value, '$.leaf'), '') END) END) refs "
+        "WHERE c.project = ?1 AND c.kind = 'unresolved_calls' AND refs.type = 'text';";
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
         store_set_error_sqlite(s, "unresolved candidate index prepare");
@@ -4997,6 +4998,143 @@ static int coverage_index_unresolved_candidates(cbm_store_t *s, const char *proj
         return CBM_STORE_ERR;
     }
     return CBM_STORE_OK;
+}
+
+static int unresolved_leaf_count(cbm_store_t *s, const char *project, const char *leaf,
+                                 bool include_tests, const char *from_where, int *total) {
+    char sql[ST_SQL_BUF];
+    sqlite3_stmt *stmt = NULL;
+    /* A pre-upgrade index can contain diagnostic rows but no bare-name
+     * keys. Never report a definitive zero from such a generation. */
+    (void)snprintf(sql, sizeof(sql),
+                   "SELECT CASE WHEN COUNT(*)=0 AND EXISTS (SELECT 1 FROM index_coverage "
+                   "WHERE project=?1 AND kind='unresolved_calls') AND NOT EXISTS (SELECT 1 "
+                   "FROM index_unresolved_candidates WHERE project=?1 AND candidate GLOB "
+                   "'@cbm_bare_leaf:*') THEN -1 ELSE COUNT(*) END %s;",
+                   from_where);
+    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        store_set_error_sqlite(s, "unresolved leaf count prepare");
+        return CBM_STORE_ERR;
+    }
+    bind_text(stmt, SKIP_ONE, project);
+    bind_text(stmt, ST_COL_2, leaf);
+    sqlite3_bind_int(stmt, ST_COL_3, include_tests);
+    int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+        *total = sqlite3_column_int(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_ROW) {
+        store_set_error_sqlite(s, "unresolved leaf count");
+        return CBM_STORE_ERR;
+    }
+    if (*total < 0) {
+        *total = 0;
+        return CBM_STORE_NOT_FOUND;
+    }
+    return CBM_STORE_OK;
+}
+
+int cbm_store_unresolved_calls_by_leaf(cbm_store_t *s, const char *project, const char *leaf,
+                                       bool include_tests, int offset, int cap,
+                                       cbm_unresolved_call_t **out, int *count, int *total) {
+    if (!out || !count || !total) {
+        return CBM_STORE_ERR;
+    }
+    *out = NULL;
+    *count = 0;
+    *total = 0;
+    if (!s || !s->db || !project || !leaf || !leaf[0] || offset < 0 || cap < 0) {
+        return CBM_STORE_ERR;
+    }
+    if (cap > CBM_UNRESOLVED_PAGE_LIMIT) {
+        cap = CBM_UNRESOLVED_PAGE_LIMIT;
+    }
+
+    /* The candidate index turns this into an indexed file lookup. Only the
+     * matching files' bounded JSON diagnostics are expanded below; unrelated
+     * coverage rows never enter either the count or page query. */
+    static const char from_where[] =
+        "FROM index_unresolved_candidates idx "
+        "JOIN index_coverage c ON c.project = idx.project AND c.rel_path = idx.rel_path "
+        "AND c.kind = 'unresolved_calls' "
+        "JOIN json_each(CASE WHEN json_valid(c.detail) THEN CASE "
+        "WHEN json_type(c.detail) = 'array' THEN c.detail ELSE '[]' END "
+        "ELSE '[]' END) j "
+        "WHERE idx.project = ?1 AND idx.candidate = '@cbm_bare_leaf:' || ?2 "
+        "AND idx.kind = 'unresolved_calls' "
+        "AND CASE WHEN j.type = 'object' THEN json_extract(j.value, '$.leaf') END = ?2 "
+        "AND (?3 OR NOT EXISTS (SELECT 1 FROM nodes caller WHERE caller.project = c.project "
+        "AND caller.qualified_name = CASE WHEN j.type = 'object' THEN "
+        "json_extract(j.value, '$.caller') END "
+        "AND CASE WHEN json_valid(caller.properties) THEN "
+        "json_extract(caller.properties, '$.is_test') IN (1, 'true') OR "
+        "json_extract(caller.properties, '$.test_role') IN ('case', 'suite', 'helper') END))";
+    int rc = unresolved_leaf_count(s, project, leaf, include_tests, from_where, total);
+    if (rc != CBM_STORE_OK || cap == 0 || offset >= *total) {
+        return rc;
+    }
+    char sql[ST_SQL_BUF];
+    sqlite3_stmt *stmt = NULL;
+    (void)snprintf(sql, sizeof(sql),
+                   "SELECT json_extract(j.value, '$.caller'), c.rel_path, "
+                   "json_extract(j.value, '$.reason'), json_extract(j.value, '$.line'), "
+                   "json_extract(j.value, '$.start_byte'), json_extract(j.value, '$.end_byte') "
+                   "%s ORDER BY c.rel_path, j.key LIMIT ?4 OFFSET ?5;",
+                   from_where);
+    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        store_set_error_sqlite(s, "unresolved leaf rows prepare");
+        return CBM_STORE_ERR;
+    }
+    bind_text(stmt, SKIP_ONE, project);
+    bind_text(stmt, ST_COL_2, leaf);
+    sqlite3_bind_int(stmt, ST_COL_3, include_tests);
+    sqlite3_bind_int(stmt, ST_COL_4, cap);
+    sqlite3_bind_int(stmt, ST_COL_5, offset);
+    cbm_unresolved_call_t *rows = cbm_calloc(CBM_MEM_CLASS_STORE, (size_t)cap * sizeof(*rows));
+    if (!rows) {
+        sqlite3_finalize(stmt);
+        return CBM_STORE_ERR;
+    }
+    int n = 0;
+    while (n < cap && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const char *caller = (const char *)sqlite3_column_text(stmt, 0);
+        const char *rel_path = (const char *)sqlite3_column_text(stmt, SKIP_ONE);
+        const char *reason = (const char *)sqlite3_column_text(stmt, ST_COL_2);
+        rows[n].caller_qn = cbm_mem_strdup(CBM_MEM_CLASS_STORE, caller ? caller : "");
+        rows[n].rel_path = cbm_mem_strdup(CBM_MEM_CLASS_STORE, rel_path ? rel_path : "");
+        rows[n].reason = cbm_mem_strdup(CBM_MEM_CLASS_STORE, reason ? reason : "");
+        rows[n].line = sqlite3_column_int(stmt, ST_COL_3);
+        rows[n].start_byte = (uint32_t)sqlite3_column_int64(stmt, ST_COL_4);
+        rows[n].end_byte = (uint32_t)sqlite3_column_int64(stmt, ST_COL_5);
+        if (!rows[n].caller_qn || !rows[n].rel_path || !rows[n].reason) {
+            rc = SQLITE_NOMEM;
+            n++;
+            break;
+        }
+        n++;
+    }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+        cbm_store_unresolved_calls_free(rows, n);
+        store_set_error_sqlite(s, "unresolved leaf rows");
+        return CBM_STORE_ERR;
+    }
+    *out = rows;
+    *count = n;
+    return CBM_STORE_OK;
+}
+
+void cbm_store_unresolved_calls_free(cbm_unresolved_call_t *rows, int count) {
+    if (!rows) {
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        cbm_free(CBM_MEM_CLASS_STORE, rows[i].caller_qn);
+        cbm_free(CBM_MEM_CLASS_STORE, rows[i].rel_path);
+        cbm_free(CBM_MEM_CLASS_STORE, rows[i].reason);
+    }
+    cbm_free(CBM_MEM_CLASS_STORE, rows);
 }
 
 /* The caller owns the coverage transaction and rolls it back on failure. */
@@ -7087,11 +7225,55 @@ static const char *const st_degree_types[] = {"CALLS", "USAGE", "CALL_REFERENCE"
 /* cbm_adj_degree(id, inbound): the in-memory twin of search's two
  * correlated COUNT(*) subqueries over st_degree_types. */
 static void sqlite_graph_mem_degree(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
-    (void)argc;
     const cbm_store_t *s = sqlite3_user_data(ctx);
+    /* cbm_adj_non_test_in_degree(id) shares the normal degree type mask. */
+    bool ignore_tests = argc == ST_COL_1;
+    bool inbound = ignore_tests || sqlite3_value_int(argv[SKIP_ONE]) != 0;
     sqlite3_result_int(ctx, cbm_graph_mem_degree(s->graph_mem, sqlite3_value_int64(argv[0]),
-                                                 sqlite3_value_int(argv[SKIP_ONE]) != 0,
-                                                 s->graph_mem_degree_mask));
+                                                 inbound, s->graph_mem_degree_mask,
+                                                 ignore_tests ? s->test_sources : NULL));
+}
+
+/* A source can be a test helper in a production file. Use the indexed
+ * metadata on the caller and keep sources without usable metadata. */
+#define ST_TEST_SOURCE                                           \
+    "CASE WHEN json_valid(src.properties) THEN "                 \
+    "json_extract(src.properties,'$.is_test') IN (1,'true') OR " \
+    "json_extract(src.properties,'$.test_role') IN ('case','suite','helper') END"
+
+/* Only called with a read-only adjacency layer. Classify sources once, so
+ * neither the total nor the page needs a SQL lookup per candidate. A refused
+ * allocation or interrupted scan leaves the ordinary SQL fallback available. */
+static bool store_prepare_test_sources(cbm_store_t *s) {
+    if (s->test_sources) {
+        return true;
+    }
+    size_t ids = cbm_graph_mem_id_count(s->graph_mem);
+    uint8_t *bits = cbm_calloc(CBM_MEM_CLASS_STORE, (ids / CHAR_BIT) + SKIP_ONE);
+    if (!bits) {
+        return false;
+    }
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(s->db, "SELECT src.id FROM nodes src WHERE " ST_TEST_SOURCE,
+                                CBM_NOT_FOUND, &stmt, NULL);
+    if (rc == SQLITE_OK) {
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            int64_t id = sqlite3_column_int64(stmt, 0);
+            if (id >= 0 && (uint64_t)id < ids) {
+                bits[id / CHAR_BIT] |= (uint8_t)(CBM_GRAPH_MEM_LOW_BIT << (id % CHAR_BIT));
+            }
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE ||
+        sqlite3_create_function(s->db, "cbm_adj_non_test_in_degree", ST_COL_1,
+                                SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_DIRECTONLY, s,
+                                sqlite_graph_mem_degree, NULL, NULL) != SQLITE_OK) {
+        cbm_free(CBM_MEM_CLASS_STORE, bits);
+        return false;
+    }
+    s->test_sources = bits;
+    return true;
 }
 
 static uint32_t st_be32(const unsigned char *p) {
@@ -7376,24 +7558,41 @@ static char *make_like_hint(const char *literal) {
     return buf;
 }
 
+static bool search_has_degree_filter(const cbm_search_params_t *p) {
+    return p->min_degree >= 0 || p->max_degree >= 0 || p->has_in_degree_filter;
+}
+
 static void search_apply_degree_filter(char *sql, size_t sql_sz, const cbm_search_params_t *p) {
-    bool has_degree_filter = (p->min_degree >= 0 || p->max_degree >= 0);
-    if (!has_degree_filter) {
+    if (!search_has_degree_filter(p)) {
+        return;
+    }
+    /* Filter on the projected counts so the adjacency and SQL paths use
+     * the same predicate for both the total and the requested page. */
+    const struct {
+        const char *predicate;
+        int bound;
+    } filters[] = {
+        {"(in_deg + out_deg) >= ", p->min_degree},
+        {"(in_deg + out_deg) <= ", p->max_degree},
+        {"in_deg >= ", p->has_in_degree_filter ? p->min_in_degree : -1},
+        {"in_deg <= ", p->has_in_degree_filter ? p->max_in_degree : -1},
+    };
+    /* The four fixed predicates, integer bounds and separators fit here.
+     * Advance by the bytes stored, even if a future predicate is longer. */
+    char conditions[CBM_SZ_256] = "";
+    for (size_t i = 0; i < sizeof(filters) / sizeof(filters[0]); i++) {
+        if (filters[i].bound >= 0) {
+            size_t used = strlen(conditions);
+            (void)snprintf(conditions + used, sizeof(conditions) - used, "%s%s%d",
+                           used ? " AND " : "", filters[i].predicate, filters[i].bound);
+        }
+    }
+    if (!conditions[0]) {
         return;
     }
     char inner_sql[CBM_SZ_4K];
     snprintf(inner_sql, sizeof(inner_sql), "%s", sql);
-    if (p->min_degree >= 0 && p->max_degree >= 0) {
-        snprintf(sql, sql_sz,
-                 "SELECT * FROM (%s) WHERE (in_deg + out_deg) >= %d AND (in_deg + out_deg) <= %d",
-                 inner_sql, p->min_degree, p->max_degree);
-    } else if (p->min_degree >= 0) {
-        snprintf(sql, sql_sz, "SELECT * FROM (%s) WHERE (in_deg + out_deg) >= %d", inner_sql,
-                 p->min_degree);
-    } else {
-        snprintf(sql, sql_sz, "SELECT * FROM (%s) WHERE (in_deg + out_deg) <= %d", inner_sql,
-                 p->max_degree);
-    }
+    (void)snprintf(sql, sql_sz, "SELECT * FROM (%s) WHERE %s", inner_sql, conditions);
 }
 
 /* Append a WHERE clause fragment, joining with AND if not the first. */
@@ -7642,7 +7841,7 @@ static int search_name_ranges(const cbm_search_params_t *p, search_name_ranges_t
     r->count = 0;
     /* Without the project the index cannot seek the name; degree filters wrap
      * the query in a subselect this rewrite leaves alone. */
-    if (!p->project || !p->name_pattern || p->min_degree >= 0 || p->max_degree >= 0) {
+    if (!p->project || !p->name_pattern || search_has_degree_filter(p)) {
         return 0;
     }
     char prefix[ST_NAME_RANGE_PREFIX];
@@ -7843,6 +8042,37 @@ static bool search_rank_prefix(cbm_store_t *s, const char *where, const search_b
     return true;
 }
 
+#define ST_SEARCH_NODES                                           \
+    "SELECT n.id, n.project, n.label, n.name, n.qualified_name, " \
+    "n.file_path, n.start_line, n.end_line, n.properties, "
+#define ST_DEGREE_TYPES "('CALLS', 'USAGE', 'CALL_REFERENCE', 'INHERITS', 'IMPLEMENTS')"
+#define ST_SQL_IN_DEGREE \
+    "(SELECT COUNT(*) FROM edges e WHERE e.target_id = n.id AND e.type IN " ST_DEGREE_TYPES
+#define ST_SQL_OUT_DEGREE                                                                   \
+    "(SELECT COUNT(*) FROM edges e WHERE e.source_id = n.id AND e.type IN " ST_DEGREE_TYPES \
+    ") AS out_deg "
+
+static const char *search_sql_columns(bool exclude_test_callers) {
+    if (exclude_test_callers) {
+        return ST_SEARCH_NODES ST_SQL_IN_DEGREE
+            " AND NOT EXISTS (SELECT 1 FROM nodes src WHERE src.id = e.source_id "
+            "AND " ST_TEST_SOURCE ")) AS in_deg, " ST_SQL_OUT_DEGREE;
+    }
+    return ST_SEARCH_NODES ST_SQL_IN_DEGREE ") AS in_deg, " ST_SQL_OUT_DEGREE;
+}
+
+static const char *search_adjacency_columns(cbm_store_t *s, bool exclude_test_callers) {
+    if (!exclude_test_callers) {
+        return ST_SEARCH_NODES
+            "cbm_adj_degree(n.id, 1) AS in_deg, cbm_adj_degree(n.id, 0) AS out_deg ";
+    }
+    if (!store_prepare_test_sources(s)) {
+        return search_sql_columns(true);
+    }
+    return ST_SEARCH_NODES
+        "cbm_adj_non_test_in_degree(n.id) AS in_deg, cbm_adj_degree(n.id, 0) AS out_deg ";
+}
+
 int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_search_output_t *out) {
     memset(out, 0, sizeof(*out));
     if (!s || !s->db) {
@@ -7853,23 +8083,14 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
     char count_sql[CBM_SZ_4K];
     int bind_idx = 0;
 
-    const char *select_cols = "SELECT n.id, n.project, n.label, n.name, n.qualified_name, "
-                              "n.file_path, n.start_line, n.end_line, n.properties, "
-                              "(SELECT COUNT(*) FROM edges e WHERE e.target_id = n.id AND "
-                              "e.type IN ('CALLS', 'USAGE', 'CALL_REFERENCE', 'INHERITS', "
-                              "'IMPLEMENTS')) AS in_deg, "
-                              "(SELECT COUNT(*) FROM edges e WHERE e.source_id = n.id AND "
-                              "e.type IN ('CALLS', 'USAGE', 'CALL_REFERENCE', 'INHERITS', "
-                              "'IMPLEMENTS')) AS out_deg ";
+    const char *select_cols = search_sql_columns(params->exclude_test_callers);
     /* A degree filter evaluates both counts for EVERY candidate row (787k
      * Functions on the kernel: two B-tree seeks each, 1.9 s per pass). The
      * adjacency layer answers them from RAM; the query is otherwise the same,
      * so filter, order, page and total are unchanged. */
-    bool has_degree_filter = (params->min_degree >= 0 || params->max_degree >= 0);
+    bool has_degree_filter = search_has_degree_filter(params);
     if (has_degree_filter && store_graph_mem(s)) {
-        select_cols = "SELECT n.id, n.project, n.label, n.name, n.qualified_name, "
-                      "n.file_path, n.start_line, n.end_line, n.properties, "
-                      "cbm_adj_degree(n.id, 1) AS in_deg, cbm_adj_degree(n.id, 0) AS out_deg ";
+        select_cols = search_adjacency_columns(s, params->exclude_test_callers);
     }
 
     char where[CBM_SZ_2K] = "";
@@ -13656,7 +13877,7 @@ static void vs_lex_add(vs_lex_words_t *w, const char *word) {
 }
 
 /* One keyword's words for the word channel: its identifier runs
- * ([A-Za-z0-9_], as search_graph's query mode reads them), lowercased so that
+ * ([A-Za-z0-9_], the ASCII words of search_graph's query mode), lowercased so that
  * FTS5's uppercase operators cannot be spelled. `_` stays inside a run: FTS5
  * tokenizes a bareword itself, so url_for is the phrase "url for". Stopwords
  * are left out when another word of the keyword remains, as on the vector side. */
@@ -13983,6 +14204,25 @@ static int vs_tests_last(cbm_store_t *s, vs_cand_t *cands, int n, int upto,
     return rc;
 }
 
+/* Empty searches have no candidate buffer to partition or advance. Break
+ * ties within each group, including equal scores promoted into the top K. */
+static int vs_rank_tests_last(cbm_store_t *s, vs_cand_t *cands, int total, int requested,
+                              cbm_node_test_fn tests_last) {
+    if (total == 0) {
+        return CBM_STORE_OK;
+    }
+    int ncode = 0;
+    int nwalked = 0;
+    int rc = vs_tests_last(s, cands, total, requested, tests_last, &ncode, &nwalked);
+    if (rc == CBM_STORE_OK) {
+        rc = vs_break_ties(s, cands, ncode, requested, NULL, 0);
+    }
+    if (rc == CBM_STORE_OK && ncode < requested) {
+        rc = vs_break_ties(s, cands + ncode, nwalked - ncode, requested - ncode, NULL, 0);
+    }
+    return rc;
+}
+
 /* Display fields for the first `count` ranked candidates. */
 static int vs_materialize(cbm_store_t *s, const vs_cand_t *cands, int count,
                           cbm_vector_result_t **out) {
@@ -14092,17 +14332,7 @@ int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **ke
         rc = vs_rank(&cands, nvec, lex, nlex, &total);
     }
     if (rc == CBM_STORE_OK && tests_last) {
-        /* Ties are ordered within each group: tests leaving the top can bring
-         * up a run of equal scores that lay below it. */
-        int ncode = 0;
-        int nwalked = 0;
-        rc = vs_tests_last(s, cands, total, requested, tests_last, &ncode, &nwalked);
-        if (rc == CBM_STORE_OK) {
-            rc = vs_break_ties(s, cands, ncode, requested, NULL, 0);
-        }
-        if (rc == CBM_STORE_OK && ncode < requested) {
-            rc = vs_break_ties(s, cands + ncode, nwalked - ncode, requested - ncode, NULL, 0);
-        }
+        rc = vs_rank_tests_last(s, cands, total, requested, tests_last);
     } else if (rc == CBM_STORE_OK && nlex > 0) {
         rc = vs_break_ties(s, cands, total, requested, NULL, 0);
     }

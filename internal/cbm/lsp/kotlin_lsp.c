@@ -2560,27 +2560,60 @@ static const char *kt_materialized_constructor_qn(KotlinLSPContext *ctx, const c
     return init ? kt_join_dot(ctx->arena, class_qn, class_name) : NULL;
 }
 
+/* Look up a property/field on a class, walking the super-chain depth-first
+ * in declaration order. Iterative with a visited set: a class registered as
+ * its own supertype (`class Foo : Foo()` with no import of the base) or two
+ * classes that extend each other used to recurse until the stack overflowed.
+ * At most KT_SUPER_CAP types are visited, as in the other super walks. */
 const CBMType *kotlin_lookup_property_type(KotlinLSPContext *ctx, const char *class_qn,
                                            const char *prop_name) {
     if (!ctx || !class_qn || !prop_name || !ctx->registry) {
         return cbm_type_unknown();
     }
-    const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, class_qn);
-    if (!rt) {
-        return cbm_type_unknown();
-    }
-    if (rt->field_names && rt->field_types) {
-        for (int i = 0; rt->field_names[i]; i++) {
-            if (strcmp(rt->field_names[i], prop_name) == 0) {
-                return rt->field_types[i];
+    const char *stack[KT_SUPER_CAP];
+    const char *seen[KT_SUPER_CAP];
+    int sp = 0;
+    int seen_count = 0;
+    stack[sp++] = class_qn;
+    while (sp > 0 && seen_count < KT_SUPER_CAP) {
+        const char *cur = stack[--sp];
+        bool visited = false;
+        for (int i = 0; i < seen_count && !visited; i++) {
+            visited = strcmp(seen[i], cur) == 0;
+        }
+        if (visited) {
+            continue;
+        }
+        seen[seen_count++] = cur;
+        const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, cur);
+        if (!rt) {
+            continue;
+        }
+        bool declared = false;
+        if (rt->field_names && rt->field_types) {
+            for (int i = 0; rt->field_names[i] && !declared; i++) {
+                if (strcmp(rt->field_names[i], prop_name) == 0) {
+                    /* The class itself answers even with an unknown type; a
+                     * supertype's unknown answer ends only its own branch. */
+                    if (seen_count == 1 || !cbm_type_is_unknown(rt->field_types[i])) {
+                        return rt->field_types[i];
+                    }
+                    declared = true;
+                }
             }
         }
-    }
-    if (rt->embedded_types) {
-        for (int i = 0; rt->embedded_types[i]; i++) {
-            const CBMType *t = kotlin_lookup_property_type(ctx, rt->embedded_types[i], prop_name);
-            if (!cbm_type_is_unknown(t)) {
-                return t;
+        if (!declared && rt->embedded_types) {
+            int n = 0;
+            while (rt->embedded_types[n]) {
+                n++;
+            }
+            /* Push the first supertypes that fit, last one first, so the
+             * first supertype is walked next, as the recursion did. */
+            if (n > KT_SUPER_CAP - sp) {
+                n = KT_SUPER_CAP - sp;
+            }
+            for (int i = n - 1; i >= 0; i--) {
+                stack[sp++] = rt->embedded_types[i];
             }
         }
     }
