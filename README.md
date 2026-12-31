@@ -346,6 +346,7 @@ The install script placed beside the binary is **reported, not deleted**: uninst
 - **Structural search** (`search_graph`): regex name patterns, label filters, min/max degree, file scoping
   Use `min_in_degree` and `max_in_degree` to bound incoming links independently of total degree. For example, `search_graph(label="Function", max_in_degree=0)` includes functions that call other code but have no incoming links. Both counts use `CALLS`, `USAGE`, `CALL_REFERENCE`, `INHERITS` and `IMPLEMENTS`. Bounds are inclusive and apply before pagination. Omit the BM25 `query` parameter when using these filters.
 - **Code search** (`search_code`): graph-augmented grep over indexed files only
+- **Test callers** — `search_graph(exclude_test_callers=true)` ignores incoming links from nodes marked as tests, test suites or test helpers. The displayed incoming count and degree filters use that count. Test symbols remain searchable and outgoing counts stay unchanged. This option applies to structural searches with no BM25 `query`.
 
 ### Documentation connected to code
 

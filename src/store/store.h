@@ -259,6 +259,7 @@ typedef struct {
     int limit;                /* 0 = default (10) */
     int offset;
     bool exclude_entry_points;
+    bool exclude_test_callers; /* omit incoming links from test nodes, keep outgoing links */
     bool include_connected;
     const char *sort_by; /* "relevance" / "name" / "degree", NULL = relevance */
     bool case_sensitive;

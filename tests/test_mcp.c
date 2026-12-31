@@ -3229,6 +3229,54 @@ TEST(tool_search_graph_basic) {
     PASS();
 }
 
+TEST(tool_search_graph_exclude_test_callers) {
+    mcp_search_cache_t cache;
+    ASSERT_TRUE(mcp_search_cache_open(&cache, "cbm-test-callers"));
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    cbm_store_t *store = srv ? cbm_mcp_server_store(srv) : NULL;
+    bool seeded = store && cbm_store_upsert_project(store, "caller", cache.path) == CBM_STORE_OK;
+    char *normal = NULL;
+    char *filtered = NULL;
+    if (seeded) {
+        cbm_mcp_server_set_project(srv, "caller");
+        cbm_node_t source = {.project = "caller",
+                             .label = "Function",
+                             .name = "check",
+                             .qualified_name = "caller.check",
+                             .file_path = "module.rs",
+                             .properties_json = "{\"is_test\":true}"};
+        cbm_node_t target = {.project = "caller",
+                             .label = "Function",
+                             .name = "worker",
+                             .qualified_name = "caller.worker",
+                             .file_path = "module.rs"};
+        cbm_edge_t edge = {.project = "caller",
+                           .source_id = cbm_store_upsert_node(store, &source),
+                           .target_id = cbm_store_upsert_node(store, &target),
+                           .type = "CALLS"};
+        seeded =
+            edge.source_id > 0 && edge.target_id > 0 && cbm_store_insert_edge(store, &edge) > 0;
+        normal = cbm_mcp_handle_tool(srv, "search_graph",
+                                     "{\"project\":\"caller\",\"name_pattern\":\"^worker$\","
+                                     "\"max_degree\":0}");
+        filtered = cbm_mcp_handle_tool(srv, "search_graph",
+                                       "{\"project\":\"caller\",\"name_pattern\":\"^worker$\","
+                                       "\"max_degree\":0,\"exclude_test_callers\":true}");
+    }
+    cbm_mcp_server_free(srv);
+    bool cleaned = mcp_search_cache_close(&cache);
+    ASSERT_TRUE(seeded);
+    ASSERT_TRUE(cleaned);
+    ASSERT_NOT_NULL(normal);
+    ASSERT_NOT_NULL(filtered);
+    ASSERT_NOT_NULL(strstr(normal, "total: 0"));
+    ASSERT_NOT_NULL(strstr(filtered, "total: 1"));
+    ASSERT_NOT_NULL(strstr(filtered, "worker"));
+    free(normal);
+    free(filtered);
+    PASS();
+}
+
 /* Forward declarations for helpers defined later in this file */
 static cbm_mcp_server_t *setup_snippet_server(char *tmp_dir, size_t tmp_sz);
 static void cleanup_snippet_dir(const char *tmp_dir);
@@ -35782,6 +35830,7 @@ SUITE(mcp) {
     RUN_TEST(tool_get_file_outline_shows_doc_candidates_of_file_and_folders);
     RUN_TEST(tool_get_file_outline_validates_json_path_limit_and_cancel_issue469);
     RUN_TEST(tool_search_graph_basic);
+    RUN_TEST(tool_search_graph_exclude_test_callers);
     RUN_TEST(tool_search_graph_empty_hint_describes_combined_filters_issue1366);
     RUN_TEST(tool_search_graph_invalid_in_degree);
     RUN_TEST(tool_search_graph_semantic_only_skips_structural_results_issue1295);
