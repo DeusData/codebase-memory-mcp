@@ -1499,28 +1499,103 @@ static bool py_declares_member(PyLSPContext *ctx, const char *type_qn, const cha
     return false;
 }
 
-/* Whether every `<text>.<member>` below `root` names a member of the class;
- * `text` is the source of an attribute expression or a name. */
-static bool py_members_all_of(PyLSPContext *ctx, TSNode root, const char *text,
-                              const char *class_qn) {
-    TSTreeCursor cursor = ts_tree_cursor_new(root);
-    bool all = true;
+/* One `<object>.<member>` of a function, or `<name> = <object>` (assigned). */
+typedef struct {
+    uint32_t start, len; /* the object's text */
+    TSNode member;       /* the member, or the name assigned to */
+    bool assigned;
+    /* On the first row of an object: the last class asked about, and the answer. */
+    const char *asked;
+    bool fits;
+} PyMemberUse;
+
+/* The member uses of one function, from one walk: by object text (keyed by its
+ * length and its end, compared in full), and by the object's node. */
+struct PyMemberUses {
+    TSNode func;
+    PyMemberUse *items;
+    int count, cap;
+    CBMNameRows by_text, by_node;
+};
+
+static const char *py_use_key(PyLSPContext *ctx, uint32_t start, uint32_t len) {
+    enum { KEY_END = 24 };
+    uint32_t skip = len > KEY_END ? len - KEY_END : 0;
+    return cbm_arena_strndup(ctx->arena, ctx->source + start + skip, len - skip);
+}
+
+static bool py_member_use_add(PyLSPContext *ctx, struct PyMemberUses *uses, TSNode object,
+                              TSNode member, bool assigned) {
+    if (uses->count == uses->cap) {
+        int cap = uses->cap ? uses->cap * 2 : 64;
+        PyMemberUse *grown =
+            (PyMemberUse *)cbm_arena_alloc(ctx->arena, (size_t)cap * sizeof(PyMemberUse));
+        if (!grown)
+            return false;
+        if (uses->count)
+            memcpy(grown, uses->items, (size_t)uses->count * sizeof(PyMemberUse));
+        uses->items = grown;
+        uses->cap = cap;
+    }
+    uint32_t start = ts_node_start_byte(object);
+    uint32_t len = ts_node_end_byte(object) - start;
+    int row = uses->count;
+    uses->items[row] =
+        (PyMemberUse){.start = start, .len = len, .member = member, .assigned = assigned};
+    CBM_LSP_WORK(1);
+    if (!cbm_name_rows_add(ctx->arena, &uses->by_node, object.id, "", row))
+        return false;
+    /* An assignment is no member of the object: it is found by its node only. */
+    const char *key = assigned ? "" : py_use_key(ctx, start, len);
+    const void *scope = assigned ? (const void *)uses : (const void *)(uintptr_t)len;
+    if (!key || !cbm_name_rows_add(ctx->arena, &uses->by_text, scope, key, row))
+        return false;
+    uses->count++;
+    return true;
+}
+
+/* The member uses of the function around `node`, or NULL outside of one. */
+static struct PyMemberUses *py_member_uses(PyLSPContext *ctx, TSNode node) {
+    TSNode func = ctx->func_node;
+    if (ts_node_is_null(func) || ts_node_start_byte(node) < ts_node_start_byte(func) ||
+        ts_node_end_byte(node) > ts_node_end_byte(func)) {
+        func = node; /* before the functions are walked: the fields of a class */
+        while (!ts_node_is_null(func) && strcmp(ts_node_type(func), "function_definition") != 0)
+            func = ts_node_parent(func);
+    }
+    if (ts_node_is_null(func))
+        return NULL;
+    if (ctx->member_uses && ts_node_eq(ctx->member_uses->func, func))
+        return ctx->member_uses;
+    ctx->member_uses = NULL;
+    struct PyMemberUses *uses =
+        (struct PyMemberUses *)cbm_arena_alloc(ctx->arena, sizeof(struct PyMemberUses));
+    if (!uses)
+        return NULL;
+    memset(uses, 0, sizeof(*uses));
+    uses->func = func;
+    TSTreeCursor cursor = ts_tree_cursor_new(func);
+    bool filed = true;
     bool down = true;
     int depth = 0;
-    while (all) {
+    while (filed) {
         if (down) {
-            TSNode node = ts_tree_cursor_current_node(&cursor);
-            if (strcmp(ts_node_type(node), "attribute") == 0) {
-                TSNode object = ts_node_child_by_field_name(node, "object", 6);
-                TSNode attribute = ts_node_child_by_field_name(node, "attribute", 9);
-                if (!ts_node_is_null(object) && !ts_node_is_null(attribute) &&
-                    ts_node_end_byte(object) - ts_node_start_byte(object) == strlen(text) &&
-                    memcmp(ctx->source + ts_node_start_byte(object), text, strlen(text)) == 0) {
-                    const char *member = py_node_text(ctx, attribute);
-                    all = member && py_declares_member(ctx, class_qn, member, 0);
-                }
+            TSNode at = ts_tree_cursor_current_node(&cursor);
+            const char *kind = ts_node_type(at);
+            if (strcmp(kind, "attribute") == 0) {
+                TSNode object = ts_node_child_by_field_name(at, "object", 6);
+                TSNode member = ts_node_child_by_field_name(at, "attribute", 9);
+                if (!ts_node_is_null(object) && !ts_node_is_null(member))
+                    filed = py_member_use_add(ctx, uses, object, member, false);
+            } else if (strcmp(kind, "assignment") == 0) {
+                TSNode left = ts_node_child_by_field_name(at, "left", 4);
+                TSNode right = ts_node_child_by_field_name(at, "right", 5);
+                if (!ts_node_is_null(left) && !ts_node_is_null(right) &&
+                    strcmp(ts_node_type(left), "identifier") == 0 &&
+                    strcmp(ts_node_type(right), "attribute") == 0)
+                    filed = py_member_use_add(ctx, uses, right, left, true);
             }
-            if (all && ts_tree_cursor_goto_first_child(&cursor)) {
+            if (filed && ts_tree_cursor_goto_first_child(&cursor)) {
                 depth++;
                 continue;
             }
@@ -1535,6 +1610,37 @@ static bool py_members_all_of(PyLSPContext *ctx, TSNode root, const char *text,
         down = false;
     }
     ts_tree_cursor_delete(&cursor);
+    ctx->member_uses = filed ? uses : NULL;
+    return ctx->member_uses;
+}
+
+/* Whether every `<object>.<member>` of the function names a member of the class;
+ * the object is given by its text. */
+static bool py_members_all_of(PyLSPContext *ctx, struct PyMemberUses *uses, uint32_t start,
+                              uint32_t len, const char *class_qn) {
+    const char *key = py_use_key(ctx, start, len);
+    if (!key)
+        return false;
+    PyMemberUse *first = NULL;
+    bool all = true;
+    for (int row = cbm_name_rows_lookup(&uses->by_text, (const void *)(uintptr_t)len, key);
+         row >= 0 && all; row = uses->by_text.next[row]) {
+        CBM_LSP_WORK(1);
+        PyMemberUse *use = &uses->items[row];
+        if (memcmp(ctx->source + use->start, ctx->source + start, len) != 0)
+            continue;
+        if (!first) {
+            first = use;
+            if (use->asked && strcmp(use->asked, class_qn) == 0)
+                return use->fits;
+        }
+        const char *member = py_node_text(ctx, use->member);
+        all = member && py_declares_member(ctx, class_qn, member, 0);
+    }
+    if (first) {
+        first->asked = class_qn;
+        first->fits = all;
+    }
     return all;
 }
 
@@ -1549,43 +1655,25 @@ static const CBMType *py_type_argument_attribute(PyLSPContext *ctx, TSNode node,
     if (receiver->data.template_type.arg_count != 1 || !args || !args[0] ||
         args[0]->kind != CBM_TYPE_NAMED)
         return NULL;
-    TSNode use = ts_node_parent(node);
-    if (ts_node_is_null(use))
-        return NULL;
-    const char *name = NULL;
-    if (strcmp(ts_node_type(use), "assignment") == 0) {
-        TSNode left = ts_node_child_by_field_name(use, "left", 4);
-        if (ts_node_is_null(left) || strcmp(ts_node_type(left), "identifier") != 0)
-            return NULL;
-        name = py_node_text(ctx, left);
-        if (!name)
-            return NULL;
-    } else if (strcmp(ts_node_type(use), "attribute") != 0) {
-        return NULL;
-    }
     const char *class_qn = args[0]->data.named.qualified_name;
     size_t project = ctx->module_qn ? strcspn(ctx->module_qn, ".") : 0;
     if (!class_qn || project == 0 || strncmp(class_qn, ctx->module_qn, project) != 0 ||
         class_qn[project] != '.' || !cbm_registry_lookup_type(ctx->registry, class_qn))
         return NULL;
-    TSNode func = use;
-    while (!ts_node_is_null(func) && strcmp(ts_node_type(func), "function_definition") != 0)
-        func = ts_node_parent(func);
-    const char *text = py_node_text(ctx, node);
-    if (ts_node_is_null(func) || !text)
+    struct PyMemberUses *uses = py_member_uses(ctx, node);
+    int row = uses ? cbm_name_rows_lookup(&uses->by_node, node.id, "") : -1;
+    if (row < 0)
         return NULL;
-    /* One entry: the uses of one attribute in one function come together. */
-    if (!ctx->type_arg_text || ctx->type_arg_func != ts_node_start_byte(func) ||
-        strcmp(ctx->type_arg_text, text) != 0 || strcmp(ctx->type_arg_class, class_qn) != 0) {
-        ctx->type_arg_text = text;
-        ctx->type_arg_class = class_qn;
-        ctx->type_arg_func = ts_node_start_byte(func);
-        ctx->type_arg_fits =
-            py_names_library_class(ctx, receiver->data.template_type.template_name) &&
-            py_members_all_of(ctx, func, text, class_qn);
+    const PyMemberUse *use = &uses->items[row];
+    if (!py_members_all_of(ctx, uses, use->start, use->len, class_qn))
+        return NULL;
+    if (use->assigned) {
+        uint32_t start = ts_node_start_byte(use->member);
+        uint32_t len = ts_node_end_byte(use->member) - start;
+        if (!py_members_all_of(ctx, uses, start, len, class_qn))
+            return NULL;
     }
-    return ctx->type_arg_fits && (!name || py_members_all_of(ctx, func, name, class_qn)) ? args[0]
-                                                                                         : NULL;
+    return py_names_library_class(ctx, receiver->data.template_type.template_name) ? args[0] : NULL;
 }
 
 /* The class of a call `<module>.<name>(...)` when that is a gRPC client. */
@@ -5594,6 +5682,8 @@ static void py_process_function(PyLSPContext *ctx, TSNode func_node, const char 
         return;
 
     const char *prev_func = ctx->enclosing_func_qn;
+    TSNode prev_func_node = ctx->func_node;
+    ctx->func_node = func_node;
     const char *base_qn = container_qn ? container_qn : ctx->module_qn;
     ctx->enclosing_func_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", base_qn, fname);
 
@@ -5622,6 +5712,7 @@ static void py_process_function(PyLSPContext *ctx, TSNode func_node, const char 
     }
 
     py_scope_restore(ctx, saved);
+    ctx->func_node = prev_func_node;
     ctx->enclosing_func_qn = prev_func;
 }
 
