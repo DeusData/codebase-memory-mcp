@@ -4035,7 +4035,7 @@ static void go_mux_route(CBMExtractCtx *ctx, TSNode node, TSNode args, CBMCall *
 static const char *route_path_with_group_prefix(CBMExtractCtx *ctx, TSNode node,
                                                 const char *callee_name, const char *path) {
     if (ctx->language == CBM_LANG_PYTHON) {
-        return cbm_py_router_route_path(ctx->arena, node, ctx->source, path);
+        return cbm_py_router_route_path(ctx, node, path);
     }
     if (!path || path[0] != '/' || !callee_name ||
         cbm_service_pattern_route_method(callee_name) == NULL) {

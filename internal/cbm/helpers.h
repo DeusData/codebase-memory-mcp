@@ -509,7 +509,6 @@ const char *cbm_template_string_text(CBMArena *a, TSNode node, const char *sourc
  * names, or NULL when no path was read from it; an empty string argument then
  * stands for the prefix itself. Returns `path` when the router has no prefix or
  * the source does not state it as a plain string. */
-const char *cbm_py_router_route_path(CBMArena *a, TSNode call, const char *source,
-                                     const char *path);
+const char *cbm_py_router_route_path(CBMExtractCtx *ctx, TSNode call, const char *path);
 
 #endif // CBM_HELPERS_H

@@ -3889,8 +3889,10 @@ static bool try_drf_action_decorator(CBMArena *a, TSNode dchild, const char *sou
 // path-shaped is not a route -- unittest.mock's `@patch("subprocess.run")`
 // shares its name with the HTTP verb and used to mint a PATCH "/" handler for
 // every mocked test function (distilled from PR #1245).
-static bool try_route_from_decorator_call(CBMArena *a, TSNode dchild, const char *source,
-                                          const char **out_path, const char **out_method) {
+static bool try_route_from_decorator_call(CBMExtractCtx *ctx, TSNode dchild, const char **out_path,
+                                          const char **out_method) {
+    CBMArena *a = ctx->arena;
+    const char *source = ctx->source;
     TSNode fn = ts_node_child_by_field_name(dchild, TS_FIELD("function"));
     if (ts_node_is_null(fn)) {
         fn = ts_node_named_child(dchild, 0);
@@ -3908,7 +3910,7 @@ static bool try_route_from_decorator_call(CBMArena *a, TSNode dchild, const char
     TSNode args = find_decorator_args(dchild);
     if (!ts_node_is_null(args)) {
         const char *path = extract_route_path_from_args(a, args, source, false);
-        path = cbm_py_router_route_path(a, dchild, source, path);
+        path = cbm_py_router_route_path(ctx, dchild, path);
         if (path) {
             *out_path = path;
             *out_method = method;
@@ -4275,9 +4277,11 @@ static void proto_http_route(CBMArena *a, TSNode rpc, const char *source, const 
     }
 }
 
-static void extract_route_from_decorators(CBMArena *a, TSNode func_node, const char *source,
+static void extract_route_from_decorators(CBMExtractCtx *ctx, TSNode func_node,
                                           const CBMLangSpec *spec, const char **out_path,
                                           const char **out_method) {
+    CBMArena *a = ctx->arena;
+    const char *source = ctx->source;
     *out_path = NULL;
     *out_method = NULL;
 
@@ -4304,7 +4308,7 @@ static void extract_route_from_decorators(CBMArena *a, TSNode func_node, const c
             if (strcmp(ts_node_type(dchild), "call") != 0) {
                 continue;
             }
-            if (try_route_from_decorator_call(a, dchild, source, out_path, out_method)) {
+            if (try_route_from_decorator_call(ctx, dchild, out_path, out_method)) {
                 return;
             }
             if (try_drf_action_decorator(a, dchild, source, func_node, out_path, out_method)) {
@@ -10214,7 +10218,7 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
 
     // Decorators + route extraction from decorator AST
     def.decorators = extract_decorators(a, node, ctx->source, ctx->language, spec);
-    extract_route_from_decorators(a, node, ctx->source, spec, &def.route_path, &def.route_method);
+    extract_route_from_decorators(ctx, node, spec, &def.route_path, &def.route_method);
     if (ctx->language == CBM_LANG_PYTHON) {
         def_set_type_params(a, &def, py_type_param_names(a, node, ctx->source));
         def_set_global_names(a, &def, py_body_global_names(a, node, ctx->source));
@@ -12934,7 +12938,7 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
     }
 
     def.decorators = extract_decorators(a, child, ctx->source, ctx->language, spec);
-    extract_route_from_decorators(a, child, ctx->source, spec, &def.route_path, &def.route_method);
+    extract_route_from_decorators(ctx, child, spec, &def.route_path, &def.route_method);
     if (ctx->language == CBM_LANG_VISUALBASIC) {
         vb_set_extension_props(a, child, ctx->source, &def);
     }

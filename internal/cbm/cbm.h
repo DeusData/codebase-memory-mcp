@@ -1833,6 +1833,10 @@ typedef struct {
      * (extract_defs.c php_names_at); NULL until a class uses a trait;
      * allocated in `scratch`. */
     void *php_names;
+    /* Python: the calls that register on a router with a prefix (helpers.c
+     * cbm_py_router_route_path), NULL until a route call asks; allocated in
+     * `scratch` and tied to the `source` it was built for. */
+    void *py_router_calls;
     const char *cpp_namespace_names;
 } CBMExtractCtx;
 

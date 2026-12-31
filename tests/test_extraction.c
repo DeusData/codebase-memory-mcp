@@ -12155,12 +12155,19 @@ TEST(extract_python_apirouter_prefix_issue678) {
                                "    def on_local():\n"
                                "        pass\n"
                                "    return router\n\n"
+                               "@router.patch(\"/kept\")\n"
+                               "def kept():\n"
+                               "    pass\n\n"
                                "router = APIRouter(prefix=\"/teams\")\n\n"
                                "@router.websocket(\"/ws\")\n"
                                "async def team_socket(ws):\n"
                                "    pass\n\n"
                                "@router.delete(\"/{team_id}\")\n"
                                "def delete_team(team_id: int):\n"
+                               "    pass\n\n"
+                               "router = make()\n\n"
+                               "@router.get(\"/unknown\")\n"
+                               "def unknown():\n"
                                "    pass\n",
                                CBM_LANG_PYTHON, "t", "users.py");
     ASSERT_NOT_NULL(r);
@@ -12173,7 +12180,7 @@ TEST(extract_python_apirouter_prefix_issue678) {
         {"get_user", "/users/{user_id}"},    {"create_user", "/users"}, {"list_users", "/users/"},
         {"put_typed", "/typed/a"},           {"health", "/health"},     {"get_plain", "/plain"},
         {"get_computed", "/computed"},       {"on_param", "/param"},    {"on_local", "/local/x"},
-        {"delete_team", "/teams/{team_id}"},
+        {"delete_team", "/teams/{team_id}"}, {"kept", "/users/kept"},   {"unknown", "/unknown"},
     };
     for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
         const CBMDefinition *d = find_def_by_name(r, want[i].name);
