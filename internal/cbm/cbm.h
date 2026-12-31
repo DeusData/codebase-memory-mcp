@@ -681,6 +681,10 @@ typedef struct {
      * and can only be a declaration of another file. Not set when a name is
      * anything else (a variable, a parameter, an expression). Default false. */
     bool go_kit_grpc_client : 1;
+    /* Objective-C and Dart: the callee is `Type.method`, written with the
+     * declared type of its receiver (typed_callee, extract_calls.c). The
+     * resolver takes it only where Type owns the method. */
+    bool typed_receiver : 1;
     /* Dart only (CBM_CALL_CLASS_UNKNOWN for every other language): the
      * class-like declaration around a call inside one of its members' bodies,
      * whatever node the call is later sourced to (a method, a local function

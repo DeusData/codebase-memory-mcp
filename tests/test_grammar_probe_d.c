@@ -2197,6 +2197,71 @@ TEST(probe_dart_call_on_typed_receiver) {
     PASS();
 }
 
+/* Objective-C: a method the receiver's class inherits is not one of its own.
+ * `[self wait]` and `[s wait]` keep the edge the selector alone finds. */
+TEST(probe_objc_typed_receiver_inherited_method) {
+    const GpdFile files[] = {
+        {"m.m",
+         "#import <Foundation/Foundation.h>\n"
+         "@interface Base : NSObject\n"
+         "@end\n"
+         "@implementation Base\n"
+         "- (void)wait { }\n"
+         "@end\n"
+         "@interface Sub : Base\n"
+         "@end\n"
+         "@implementation Sub\n"
+         "- (void)run { [self wait]; }\n"
+         "@end\n"
+         "void outside(Sub *s) {\n"
+         "    [s wait];\n"
+         "}\n"},
+    };
+    const GpdCall calls[] = {
+        {"run", ".Base.wait", 1},
+        {"outside", ".Base.wait", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Dart: a type that does not itself define the method (inherited, an
+ * interface's, a generic bound's) names no other class's method of that name. */
+TEST(probe_dart_typed_receiver_without_own_method) {
+    const GpdFile files[] = {
+        {"m.dart",
+         "class Shape {\n"
+         "  int area() { return 0; }\n"
+         "}\n"
+         "class Square extends Shape {}\n"
+         "class Circle {\n"
+         "  int area() { return 1; }\n"
+         "}\n"
+         "abstract class Repo {\n"
+         "  int load();\n"
+         "}\n"
+         "class Other {\n"
+         "  int load() { return 3; }\n"
+         "}\n"
+         "int inherited(Square s) {\n"
+         "  return s.area();\n"
+         "}\n"
+         "int bound<T extends Shape>(T t) {\n"
+         "  return t.area();\n"
+         "}\n"
+         "int contract(Repo r) {\n"
+         "  return r.load();\n"
+         "}\n"},
+    };
+    const GpdCall calls[] = {
+        {"inherited", ".Circle.area", 0},
+        {"bound", ".Circle.area", 0},
+        {"contract", ".Other.load", 0},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
 /* Fortran: `c%area()` runs the procedure its type binds to `area`. */
 TEST(probe_fortran_type_bound_call) {
     const GpdFile files[] = {
@@ -2382,5 +2447,7 @@ SUITE(grammar_probe_d) {
 
     RUN_TEST(probe_objc_message_to_typed_receiver);
     RUN_TEST(probe_dart_call_on_typed_receiver);
+    RUN_TEST(probe_objc_typed_receiver_inherited_method);
+    RUN_TEST(probe_dart_typed_receiver_without_own_method);
     RUN_TEST(probe_fortran_type_bound_call);
 }

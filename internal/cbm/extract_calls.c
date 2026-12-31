@@ -6329,6 +6329,7 @@ typedef struct {
     const char *name;
     TSNode expr;
     TSNode leaf;
+    bool typed_receiver; /* name is `Type.method` (typed_callee) */
 } CBMPrimaryCalleeSelection;
 
 static bool node_kind_is_one_of(TSNode node, const char *const *kinds) {
@@ -6650,6 +6651,15 @@ typedef struct {
     int cap;
 } receiver_types_t;
 
+/* The tables of the functions around the current call, outermost first. Calls
+ * arrive in document order, so a function's table is built once, however
+ * often a closure inside it is entered and left. */
+typedef struct {
+    receiver_types_t *items;
+    int count;
+    int cap;
+} receiver_type_stack_t;
+
 static const char *receiver_key(CBMArena *a, CBMLanguage lang, TSNode node, const char *source) {
     char *text = ts_node_is_null(node) ? NULL : cbm_node_text(a, node, source);
     for (char *c = lang == CBM_LANG_FORTRAN ? text : NULL; c && *c; c++) {
@@ -6742,20 +6752,39 @@ static void receiver_types_visit(CBMExtractCtx *ctx, receiver_types_t *t, TSNode
     ts_tree_cursor_delete(&cursor);
 }
 
-/* The table of the function around a call. Calls arrive in document order, so
- * keeping the last one builds each function's table once. */
-static receiver_types_t *receiver_types_for(CBMExtractCtx *ctx, TSNode scope) {
-    receiver_types_t *t = ctx->receiver_types;
-    if (t && ts_node_eq(t->scope, scope)) {
-        return t;
-    }
-    if (!t) {
-        t = cbm_arena_alloc(ctx->arena, sizeof(*t));
-        if (!t) {
+/* The table of `scope`, a function around the call at `position`. Tables of
+ * functions that end before `position` are done with. */
+static receiver_types_t *receiver_types_for(CBMExtractCtx *ctx, TSNode scope, uint32_t position) {
+    receiver_type_stack_t *s = ctx->receiver_types;
+    if (!s) {
+        s = cbm_arena_alloc(ctx->arena, sizeof(*s));
+        if (!s) {
             return NULL;
         }
-        ctx->receiver_types = t;
+        memset(s, 0, sizeof(*s));
+        ctx->receiver_types = s;
     }
+    while (s->count > 0 && ts_node_end_byte(s->items[s->count - SKIP_ONE].scope) <= position) {
+        s->count--;
+    }
+    for (int i = s->count - SKIP_ONE; i >= 0; i--) {
+        if (ts_node_eq(s->items[i].scope, scope)) {
+            return &s->items[i];
+        }
+    }
+    if (s->count >= s->cap) {
+        int want = s->cap ? s->cap * 2 : 8;
+        receiver_types_t *grown = cbm_arena_alloc(ctx->arena, (size_t)want * sizeof(*grown));
+        if (!grown) {
+            return NULL;
+        }
+        if (s->count) {
+            memcpy(grown, s->items, (size_t)s->count * sizeof(*grown));
+        }
+        s->items = grown;
+        s->cap = want;
+    }
+    receiver_types_t *t = &s->items[s->count++];
     memset(t, 0, sizeof(*t));
     t->scope = scope;
     TSTreeCursor cursor = ts_tree_cursor_new(scope);
@@ -6796,7 +6825,9 @@ static const char *receiver_declared_type(CBMExtractCtx *ctx, TSNode receiver) {
         scope = ts_node_parent(scope);
     }
     const char *name = receiver_key(ctx->arena, ctx->language, receiver, ctx->source);
-    receiver_types_t *t = ts_node_is_null(scope) || !name ? NULL : receiver_types_for(ctx, scope);
+    receiver_types_t *t = ts_node_is_null(scope) || !name
+                              ? NULL
+                              : receiver_types_for(ctx, scope, ts_node_start_byte(receiver));
     const char *found = NULL;
     for (int i = 0; t && i < t->count; i++) {
         if (strcmp(t->items[i].name, name) == 0) {
@@ -6821,7 +6852,8 @@ static const char *dart_receiver_type(CBMExtractCtx *ctx, TSNode receiver) {
         return type;
     }
     const char *name = cbm_node_text(ctx->arena, receiver, ctx->source);
-    receiver_types_t *t = name ? receiver_types_for(ctx, signature) : NULL;
+    receiver_types_t *t =
+        name ? receiver_types_for(ctx, signature, ts_node_start_byte(receiver)) : NULL;
     for (int i = 0; t && i < t->count; i++) {
         if (strcmp(t->items[i].name, name) == 0) {
             return t->items[i].type;
@@ -6887,7 +6919,8 @@ static const char *fortran_bound_procedure(CBMExtractCtx *ctx, TSNode node, cons
     return NULL;
 }
 
-static const char *typed_callee(CBMExtractCtx *ctx, TSNode node, const char *callee) {
+static const char *typed_callee(CBMExtractCtx *ctx, TSNode node, const char *callee,
+                                bool *typed) {
     const char *kind = ts_node_type(node);
     if (ctx->language == CBM_LANG_OBJC && callee && strcmp(kind, "message_expression") == 0) {
         TSNode receiver = ts_node_child_by_field_name(node, TS_FIELD("receiver"));
@@ -6910,10 +6943,10 @@ static const char *typed_callee(CBMExtractCtx *ctx, TSNode node, const char *cal
             type = ts_node_is_null(own) ? NULL : cbm_node_text(ctx->arena, own, ctx->source);
         }
         TSNode method = ts_node_child_by_field_name(node, TS_FIELD("method"));
-        return type && !ts_node_is_null(method)
-                   ? cbm_arena_sprintf(ctx->arena, "%s.%s", type,
-                                       cbm_node_text(ctx->arena, method, ctx->source))
-                   : callee;
+        *typed = type && !ts_node_is_null(method);
+        return *typed ? cbm_arena_sprintf(ctx->arena, "%s.%s", type,
+                                          cbm_node_text(ctx->arena, method, ctx->source))
+                      : callee;
     }
     /* `s.area()`: identifier, selector `.area`, selector `()` */
     if (ctx->language == CBM_LANG_DART && !callee && strcmp(kind, "selector") == 0 &&
@@ -6930,6 +6963,7 @@ static const char *typed_callee(CBMExtractCtx *ctx, TSNode node, const char *cal
             return callee;
         }
         const char *type = dart_receiver_type(ctx, receiver);
+        *typed = type != NULL;
         return type ? cbm_arena_sprintf(ctx->arena, "%s.%s", type,
                                         cbm_node_text(ctx->arena, name, ctx->source))
                     : callee;
@@ -6962,7 +6996,7 @@ static CBMPrimaryCalleeSelection select_primary_callee(CBMExtractCtx *ctx, TSNod
     selection.name = extract_callee_name(ctx->arena, node, ctx->source, ctx->language);
     selection.name = resolve_objectscript_callee(ctx, node, state, selection.name);
     selection.name = resolve_swift_delegating_init(ctx, state, selection.name);
-    selection.name = typed_callee(ctx, node, selection.name);
+    selection.name = typed_callee(ctx, node, selection.name, &selection.typed_receiver);
     if (!selection.name || !selection.name[0]) {
         return selection;
     }
@@ -7404,6 +7438,7 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
              * with the call below. */
             const char *vb_receiver_type = NULL;
             call.callee_name = callee.name;
+            call.typed_receiver = callee.typed_receiver;
             call.callee_name =
                 ns_alias_expand_at(state, ctx->arena, call.callee_name, ts_node_start_byte(node));
             call.enclosing_func_qn = state->enclosing_func_qn;
