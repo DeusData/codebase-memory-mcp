@@ -15345,9 +15345,8 @@ static bool build_index_success_response(cbm_mcp_server_t *srv, yyjson_mut_doc *
         yyjson_mut_obj_add_str(doc, root, "warning",
                                "Node count mismatch: the stored graph does not hold the "
                                "expected_nodes this run wrote, so symbols may be missing or stale. "
-                               "To rebuild it, run delete_project (this also deletes its ADR; "
-                               "export it with manage_adr first if you want to keep it), then "
-                               "index_repository(repo_path=...).");
+                               "Run index_repository again. If this warning stays, tell the user; "
+                               "do not delete the project without asking, its ADR would go too.");
         cbm_log_warn("dump.verify", "reason", "count_mismatch", "expected_nodes", exp_buf,
                      "persisted_nodes", got_buf);
     }
