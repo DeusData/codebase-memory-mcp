@@ -1,0 +1,41 @@
+# Throwaway probe, never merged: how long does powershell.exe take on this image?
+name: probe-win-arm-powershell
+on:
+  push:
+    branches: [probe/win-arm-powershell]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-11-arm, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: PowerShell start times
+        shell: bash
+        run: |
+          mkdir -p /tmp/t && printf 'NEEDLE one\n' > /tmp/t/a.txt
+          W=$(cygpath -w /tmp/t)
+          t() { local l="$1"; shift; local s=$(date +%s%N); timeout 90 "$@" >/tmp/out 2>&1 </dev/null; local rc=$?; echo "$(( ($(date +%s%N)-s)/1000000 )) ms rc=$rc :: $l :: $(head -c 160 /tmp/out | tr '\r\n' '  ')"; }
+          for i in 1 2 3; do
+            t "noprofile exit" powershell -NoProfile -Command "exit 0"
+            t "profile exit" powershell -Command "exit 0"
+            t "noprofile gci|sls" powershell -NoProfile -Command "Get-ChildItem -Recurse -Path '$W\*' -File | Select-String -Pattern NEEDLE | ForEach-Object { \$_.Path }"
+            t "profile gci|sls" powershell -Command "Get-ChildItem -Recurse -Path '$W\*' -File | Select-String -Pattern NEEDLE | ForEach-Object { \$_.Path }"
+            t "gci only" powershell -NoProfile -Command "(Get-ChildItem -Recurse -Path '$W\*' -File).Count"
+            t "start-process" powershell -NoProfile -Command "(Start-Process cmd.exe -ArgumentList '/c','exit' -WindowStyle Hidden -PassThru).Id"
+          done
+          t "where profiles" powershell -NoProfile -Command "\$PROFILE | Format-List -Force; \$PSVersionTable.PSVersion.ToString(); \$env:PSModulePath"
+          cmd //c "sc query WinDefend" | head -4 || true
+      - name: VirusTotal gate contract
+        shell: bash
+        run: |
+          for i in 1 2 3; do s=$(date +%s); bash tests/test_vt_gate_policy_contract.sh > /tmp/g 2>&1; echo "rc=$? $(( $(date +%s)-s ))s :: $(tail -1 /tmp/g)"; done
+          s=$(date +%s%N); python3 -c pass; echo "python3 start $(( ($(date +%s%N)-s)/1000000 )) ms"
+          s=$(date +%s%N); bash -c :; echo "bash start $(( ($(date +%s%N)-s)/1000000 )) ms"
