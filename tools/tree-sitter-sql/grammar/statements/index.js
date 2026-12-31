@@ -41,8 +41,19 @@ export default {
       $._dml_write,
       optional_parenthesis($._dml_read),
       $.while_statement,
+      $.do_statement,
     ),
   ),
+
+  // cbm fork (#1598): the scanner matches the tags. The code is a string
+  // in the selected language, not a sequence of top-level SQL statements.
+  do_statement: $ => {
+    const code = alias($._dollar_quoted_string, $.literal);
+    return seq($.keyword_do, choice(
+      seq(optional($.function_language), code),
+      seq(code, $.function_language),
+    ));
+  },
 
   while_statement: $ => prec.left(seq(
     $.keyword_while,

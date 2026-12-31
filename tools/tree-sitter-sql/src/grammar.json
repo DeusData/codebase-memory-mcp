@@ -117,6 +117,10 @@
       "type": "PATTERN",
       "value": "[sS][eE][tT]"
     },
+    "keyword_search_path": {
+      "type": "PATTERN",
+      "value": "[sS][eE][aA][rR][cC][hH][__][pP][aA][tT][hH]"
+    },
     "keyword_from": {
       "type": "PATTERN",
       "value": "[fF][rR][oO][mM]"
@@ -9374,6 +9378,68 @@
             {
               "type": "SYMBOL",
               "name": "while_statement"
+            },
+            {
+              "type": "SYMBOL",
+              "name": "do_statement"
+            }
+          ]
+        }
+      ]
+    },
+    "do_statement": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "SYMBOL",
+          "name": "keyword_do"
+        },
+        {
+          "type": "CHOICE",
+          "members": [
+            {
+              "type": "SEQ",
+              "members": [
+                {
+                  "type": "CHOICE",
+                  "members": [
+                    {
+                      "type": "SYMBOL",
+                      "name": "function_language"
+                    },
+                    {
+                      "type": "BLANK"
+                    }
+                  ]
+                },
+                {
+                  "type": "ALIAS",
+                  "content": {
+                    "type": "SYMBOL",
+                    "name": "_dollar_quoted_string"
+                  },
+                  "named": true,
+                  "value": "literal"
+                }
+              ]
+            },
+            {
+              "type": "SEQ",
+              "members": [
+                {
+                  "type": "ALIAS",
+                  "content": {
+                    "type": "SYMBOL",
+                    "name": "_dollar_quoted_string"
+                  },
+                  "named": true,
+                  "value": "literal"
+                },
+                {
+                  "type": "SYMBOL",
+                  "name": "function_language"
+                }
+              ]
             }
           ]
         }
@@ -11805,6 +11871,10 @@
               {
                 "type": "SYMBOL",
                 "name": "function_support"
+              },
+              {
+                "type": "SYMBOL",
+                "name": "function_search_path"
               }
             ]
           }
@@ -11853,6 +11923,10 @@
               {
                 "type": "SYMBOL",
                 "name": "function_support"
+              },
+              {
+                "type": "SYMBOL",
+                "name": "function_search_path"
               }
             ]
           }
@@ -12576,6 +12650,117 @@
           },
           "named": true,
           "value": "literal"
+        }
+      ]
+    },
+    "function_search_path": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "SYMBOL",
+          "name": "keyword_set"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "keyword_search_path"
+        },
+        {
+          "type": "CHOICE",
+          "members": [
+            {
+              "type": "SEQ",
+              "members": [
+                {
+                  "type": "SYMBOL",
+                  "name": "keyword_from"
+                },
+                {
+                  "type": "SYMBOL",
+                  "name": "keyword_current"
+                }
+              ]
+            },
+            {
+              "type": "SEQ",
+              "members": [
+                {
+                  "type": "CHOICE",
+                  "members": [
+                    {
+                      "type": "SYMBOL",
+                      "name": "keyword_to"
+                    },
+                    {
+                      "type": "STRING",
+                      "value": "="
+                    }
+                  ]
+                },
+                {
+                  "type": "CHOICE",
+                  "members": [
+                    {
+                      "type": "SYMBOL",
+                      "name": "keyword_default"
+                    },
+                    {
+                      "type": "SEQ",
+                      "members": [
+                        {
+                          "type": "CHOICE",
+                          "members": [
+                            {
+                              "type": "SYMBOL",
+                              "name": "identifier"
+                            },
+                            {
+                              "type": "ALIAS",
+                              "content": {
+                                "type": "SYMBOL",
+                                "name": "_single_quote_string"
+                              },
+                              "named": true,
+                              "value": "literal"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "REPEAT",
+                          "content": {
+                            "type": "SEQ",
+                            "members": [
+                              {
+                                "type": "STRING",
+                                "value": ","
+                              },
+                              {
+                                "type": "CHOICE",
+                                "members": [
+                                  {
+                                    "type": "SYMBOL",
+                                    "name": "identifier"
+                                  },
+                                  {
+                                    "type": "ALIAS",
+                                    "content": {
+                                      "type": "SYMBOL",
+                                      "name": "_single_quote_string"
+                                    },
+                                    "named": true,
+                                    "value": "literal"
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
         }
       ]
     },
@@ -22829,6 +23014,9 @@
     }
   ],
   "conflicts": [
+    [
+      "create_function"
+    ],
     [
       "object_reference",
       "_qualified_field"

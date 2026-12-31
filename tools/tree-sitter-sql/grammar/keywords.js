@@ -17,6 +17,7 @@ export default {
   keyword_value: _ => make_keyword("value"),
   keyword_matched: _ => make_keyword("matched"),
   keyword_set: _ => make_keyword("set"),
+  keyword_search_path: _ => make_keyword("search_path"), // cbm fork (#1598)
   keyword_from: _ => make_keyword("from"),
   keyword_left: _ => make_keyword("left"),
   keyword_right: _ => make_keyword("right"),

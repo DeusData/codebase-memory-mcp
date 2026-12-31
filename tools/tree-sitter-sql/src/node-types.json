@@ -4378,6 +4378,10 @@
           "named": true
         },
         {
+          "type": "function_search_path",
+          "named": true
+        },
+        {
           "type": "function_security",
           "named": true
         },
@@ -6439,6 +6443,29 @@
     }
   },
   {
+    "type": "do_statement",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "function_language",
+          "named": true
+        },
+        {
+          "type": "keyword_do",
+          "named": true
+        },
+        {
+          "type": "literal",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
     "type": "double",
     "named": true,
     "fields": {
@@ -8250,6 +8277,49 @@
         },
         {
           "type": "keyword_unsafe",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "function_search_path",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "identifier",
+          "named": true
+        },
+        {
+          "type": "keyword_current",
+          "named": true
+        },
+        {
+          "type": "keyword_default",
+          "named": true
+        },
+        {
+          "type": "keyword_from",
+          "named": true
+        },
+        {
+          "type": "keyword_search_path",
+          "named": true
+        },
+        {
+          "type": "keyword_set",
+          "named": true
+        },
+        {
+          "type": "keyword_to",
+          "named": true
+        },
+        {
+          "type": "literal",
           "named": true
         }
       ]
@@ -11384,6 +11454,10 @@
         },
         {
           "type": "delete",
+          "named": true
+        },
+        {
+          "type": "do_statement",
           "named": true
         },
         {
@@ -15296,6 +15370,10 @@
   },
   {
     "type": "keyword_schema",
+    "named": true
+  },
+  {
+    "type": "keyword_search_path",
     "named": true
   },
   {

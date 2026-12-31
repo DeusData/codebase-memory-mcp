@@ -1,4 +1,4 @@
-import { paren_list, wrapped_in_parenthesis } from "../helpers.js";
+import { comma_list, paren_list, wrapped_in_parenthesis } from "../helpers.js";
 
 export default {
 
@@ -31,6 +31,7 @@ export default {
         $.function_cost,
         $.function_rows,
         $.function_support,
+        $.function_search_path,
       ),
     ),
     // ensure that there's only one function body -- other specifiers are less
@@ -47,6 +48,7 @@ export default {
         $.function_cost,
         $.function_rows,
         $.function_support,
+        $.function_search_path,
       ),
     ),
   ),
@@ -241,6 +243,22 @@ export default {
   function_support: $ => seq(
     $.keyword_support,
     alias($._literal_string, $.literal),
+  ),
+
+  // cbm fork (#1598): a function option, not a standalone SET statement.
+  function_search_path: $ => seq(
+    $.keyword_set,
+    $.keyword_search_path,
+    choice(
+      seq($.keyword_from, $.keyword_current),
+      seq(
+        choice($.keyword_to, '='),
+        choice(
+          $.keyword_default,
+          comma_list(choice($.identifier, alias($._single_quote_string, $.literal)), true),
+        ),
+      ),
+    ),
   ),
 
 };

@@ -1,0 +1,98 @@
+diff --git a/grammar.js b/grammar.js
+index eea8deca823c6e937b2204cc42405c350499aa48..d9e85aa1770bcd11149df25203edfc86d05c5f81 100644
+--- a/grammar.js
++++ b/grammar.js
+@@ -23,6 +23,9 @@
+   ],
+
+   conflicts: $ => [
++    // cbm fork (#1598): in a block without statement terminators, SET after
++    // a function body may instead begin the next statement.
++    [$.create_function],
+     [$.object_reference, $._qualified_field],
+     [$.field, $._qualified_field],
+     [$._column, $._qualified_field],
+diff --git a/grammar/keywords.js b/grammar/keywords.js
+index a88aef4e2b85037c56f9eb4d2f27b57846b7fdb4..9facf971790b698b9bd31c71fa78245b2dea14a4 100644
+--- a/grammar/keywords.js
++++ b/grammar/keywords.js
+@@ -17,6 +17,7 @@ export default {
+   keyword_value: _ => make_keyword("value"),
+   keyword_matched: _ => make_keyword("matched"),
+   keyword_set: _ => make_keyword("set"),
++  keyword_search_path: _ => make_keyword("search_path"), // cbm fork (#1598)
+   keyword_from: _ => make_keyword("from"),
+   keyword_left: _ => make_keyword("left"),
+   keyword_right: _ => make_keyword("right"),
+diff --git a/grammar/statements/create-function.js b/grammar/statements/create-function.js
+index 283881a5d43e08f360aba4099f684a1242beaf14..4bf9d64404e570e54b9b967b45ba6600e97d7023 100644
+--- a/grammar/statements/create-function.js
++++ b/grammar/statements/create-function.js
+@@ -1,4 +1,4 @@
+-import { paren_list, wrapped_in_parenthesis } from "../helpers.js";
++import { comma_list, paren_list, wrapped_in_parenthesis } from "../helpers.js";
+
+ export default {
+
+@@ -31,6 +31,7 @@ export default {
+         $.function_cost,
+         $.function_rows,
+         $.function_support,
++        $.function_search_path,
+       ),
+     ),
+     // ensure that there's only one function body -- other specifiers are less
+@@ -47,6 +48,7 @@ export default {
+         $.function_cost,
+         $.function_rows,
+         $.function_support,
++        $.function_search_path,
+       ),
+     ),
+   ),
+@@ -243,4 +245,20 @@ export default {
+     alias($._literal_string, $.literal),
+   ),
+
++  // cbm fork (#1598): a function option, not a standalone SET statement.
++  function_search_path: $ => seq(
++    $.keyword_set,
++    $.keyword_search_path,
++    choice(
++      seq($.keyword_from, $.keyword_current),
++      seq(
++        choice($.keyword_to, '='),
++        choice(
++          $.keyword_default,
++          comma_list(choice($.identifier, alias($._single_quote_string, $.literal)), true),
++        ),
++      ),
++    ),
++  ),
++
+ };
+diff --git a/grammar/statements/index.js b/grammar/statements/index.js
+index 8f15fbd249086005255a4aee01acbf6f007f4ba4..2324d4ea7ebf9e17c0fee8fded060c08effce2cc 100644
+--- a/grammar/statements/index.js
++++ b/grammar/statements/index.js
+@@ -41,9 +41,20 @@ export default {
+       $._dml_write,
+       optional_parenthesis($._dml_read),
+       $.while_statement,
++      $.do_statement,
+     ),
+   ),
+
++  // cbm fork (#1598): the scanner matches the tags. The code is a string
++  // in the selected language, not a sequence of top-level SQL statements.
++  do_statement: $ => {
++    const code = alias($._dollar_quoted_string, $.literal);
++    return seq($.keyword_do, choice(
++      seq(optional($.function_language), code),
++      seq(code, $.function_language),
++    ));
++  },
++
+   while_statement: $ => prec.left(seq(
+     $.keyword_while,
+     optional_parenthesis($._expression),

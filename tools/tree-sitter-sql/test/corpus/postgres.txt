@@ -1,0 +1,103 @@
+================================================================================
+PostgreSQL: search_path before a function body
+================================================================================
+
+CREATE FUNCTION f() RETURNS int LANGUAGE sql SET search_path = '' AS 'select 1';
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (create_function
+      (keyword_create)
+      (keyword_function)
+      (object_reference (identifier))
+      (function_arguments)
+      (keyword_returns)
+      (int (keyword_int))
+      (function_language (keyword_language) (identifier))
+      (function_search_path (keyword_set) (keyword_search_path) (literal))
+      (function_body (keyword_as) (literal)))))
+
+================================================================================
+PostgreSQL: search_path after a function body
+================================================================================
+
+CREATE FUNCTION f() RETURNS int AS 'select 1' SET search_path TO "$user", public, pg_temp;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (create_function
+      (keyword_create)
+      (keyword_function)
+      (object_reference (identifier))
+      (function_arguments)
+      (keyword_returns)
+      (int (keyword_int))
+      (function_body (keyword_as) (literal))
+      (function_search_path
+        (keyword_set)
+        (keyword_search_path)
+        (keyword_to)
+        (identifier)
+        (identifier)
+        (identifier)))))
+
+================================================================================
+PostgreSQL: DO code is a dollar-quoted string, with optional LANGUAGE
+================================================================================
+
+DO $$ BEGIN NULL; END $$;
+DO LANGUAGE plpgsql $block$ BEGIN PERFORM $$inner$$; END $block$;
+DO $body$ BEGIN NULL; END; $body$ LANGUAGE plpgsql;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (do_statement (keyword_do) (literal)))
+  (statement
+    (do_statement
+      (keyword_do)
+      (function_language (keyword_language) (identifier))
+      (literal)))
+  (statement
+    (do_statement
+      (keyword_do)
+      (literal)
+      (function_language (keyword_language) (identifier)))))
+
+================================================================================
+A SET statement after a function in a block without terminators
+================================================================================
+
+WHILE 1 BEGIN
+  CREATE FUNCTION f() RETURNS int AS 'select 1'
+  SET statement_timeout = 100
+END;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (while_statement
+      (keyword_while)
+      (literal)
+      (keyword_begin)
+      (statement
+        (create_function
+          (keyword_create)
+          (keyword_function)
+          (object_reference (identifier))
+          (function_arguments)
+          (keyword_returns)
+          (int (keyword_int))
+          (function_body (keyword_as) (literal))))
+      (statement
+        (set_statement
+          (keyword_set)
+          (object_reference (identifier))
+          (literal)))
+      (keyword_end))))
