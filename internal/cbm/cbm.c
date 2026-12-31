@@ -4537,7 +4537,7 @@ static const char *bash_mask_heredocs(CBMArena *a, const char *source, int sourc
     int unended = 0;
     int line_end = 0;
     int separator = -SKIP_ONE; /* the line's last */
-    int next = 0; /* where the line after this one, or its next heredoc body, starts */
+    int next = 0;              /* where the line after this one, or its next heredoc body, starts */
     for (int i = 0; i + PAIR_LEN < source_len && unended < BASH_HEREDOC_MAX_UNENDED; i++) {
         if (i >= line_end) {
             i = next > i ? next : i;
