@@ -537,6 +537,41 @@ TEST(update_repair_cpp_member_types_parallel) {
     PASS();
 }
 
+/* A re-resolved file that names the member of a kept base without an object: the
+ * first index of a small project and its update take different routes. */
+static const ur_file_t cpp_bare_files[] = {
+    {"base.hpp", "#pragma once\nstruct Base { int total; };\n"},
+    {"area.hpp", "#pragma once\nstruct Area { int total; };\n"},
+    {"sum.hpp", "#pragma once\n#include \"base.hpp\"\n"
+                "struct Sum : Base { int rest; int get() const; void put(); };\n"},
+    {"sum.cpp", "#include \"sum.hpp\"\nint Sum::get() const { return total; }\n"
+                "void Sum::put() { total = 1; }\n"},
+};
+static const char *const cpp_bare_wanted[] = {"USAGE urinc.sum.Sum.get>urinc.base.Base.total\n",
+                                              "WRITES urinc.sum.Sum.put>urinc.base.Base.total\n",
+                                              NULL};
+static const ur_case_t cpp_bare_case = {
+    cpp_bare_files,
+    UR_COUNT(cpp_bare_files),
+    "sum.hpp",
+    "#pragma once\n#include \"base.hpp\"\n"
+    "struct Sum : Base { long rest; int get() const; void put(); };\n",
+    "pad%d.cpp",
+    "int pad%d() { return %d; }\n",
+    false,
+    cpp_bare_wanted,
+    0};
+
+TEST(update_repair_cpp_bare_member) {
+    ASSERT_TRUE(ur_case_run(&cpp_bare_case, false));
+    PASS();
+}
+
+TEST(update_repair_cpp_bare_member_parallel) {
+    ASSERT_TRUE(ur_case_run(&cpp_bare_case, true));
+    PASS();
+}
+
 /* ── Rust: a trait implementation over a kept default (a removal falls
  *    back to a full rebuild in Rust, a re-typed definition repairs) ── */
 
@@ -1010,6 +1045,8 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_cpp_parallel);
     RUN_TEST(update_repair_cpp_member_types);
     RUN_TEST(update_repair_cpp_member_types_parallel);
+    RUN_TEST(update_repair_cpp_bare_member);
+    RUN_TEST(update_repair_cpp_bare_member_parallel);
     RUN_TEST(update_repair_java);
     RUN_TEST(update_repair_java_parallel);
     RUN_TEST(update_repair_csharp);

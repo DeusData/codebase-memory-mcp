@@ -2566,6 +2566,101 @@ TEST(ei_cpp_fields_bind_by_object_type_parallel) {
     PASS();
 }
 
+/* Several objects with the same member in one function, and names that look like a
+ * member of the class: each access goes to its own field. */
+static const EILangFile ei_cpp_access_files[] = {
+    {"cpp/deck.h", "#pragma once\nstruct Area { int revision; };\n"
+                   "struct Deck {\n  int revision;\n"
+                   "  void push(Area& a) { a.revision = revision; }\n};\n"
+                   "struct Card {\n  int suit;\n  Card(Card&& other) : suit(other.suit) {"
+                   " other.suit = 0; }\n};\nstruct Suit { int suit; };\n"
+                   "struct Rank {\n  int suit;\n"
+                   "  void take(Unseen& u) { u.suit = suit; }\n};\n"},
+    {"cpp/zone.cpp",
+     "template <class T> struct Arr { T& operator()(int i); };\n"
+     "struct Zone { Arr<double> grid; void (*fire)(int); };\n"
+     "class Pane {\n  Arr<double> grid;\n  void (*fire)(int);\n"
+     "  void step(Zone& o) { grid(0); o.grid(1); }\n"
+     "  void call(Zone& o) { if (fire) o.fire(1); }\n};\n"
+     "struct Inner { int x; };\nstruct Outer { Inner x; };\n"
+     "void put(Outer& a) { a.x.x = 1; }\n"},
+    {"cpp/names.cpp",
+     "struct Defaults { static int width; };\nstruct Frame { int height; };\n"
+     "template <class T> struct Traits { typedef void (*Callback)(int); };\n"
+     "class View : public Frame {\n  int width;\n  int height;\n  Traits<int>::Callback done;\n"
+     "  void reset() { width = Defaults::width; }\n"
+     "  int inherited() { return Frame::height; }\n"
+     "  void finish() { done(1); }\n};\n"},
+    {"cpp/base.h", "#pragma once\nstruct Base { int total; };\n"},
+    {"cpp/a/other.h", "#pragma once\nstruct Other { int total; };\n"},
+    {"cpp/sum.h", "#pragma once\n#include \"base.h\"\n"
+                  "struct Sum : Base { int get() const; void put(); };\n"},
+    /* nothing but names without an object */
+    {"cpp/sum.cpp", "#include \"sum.h\"\nint Sum::get() const { return total; }\n"
+                    "void Sum::put() { total = 1; }\n"},
+};
+static const EIEdgeRow ei_cpp_access_rows[] = {
+    {"WRITES", "cpp.deck.Deck.push", "cpp.deck.Area.revision", false},
+    {"WRITES", "cpp.deck.Deck.push", "cpp.deck.Deck.revision", true},
+    {"USAGE", "cpp.deck.Deck.push", "cpp.deck.Deck.revision", false},
+    {"USAGE", "cpp.deck.Card.Card", "cpp.deck.Card.suit", false},
+    {"USAGE", "cpp.deck.Rank.take", "cpp.deck.Rank.suit", false},
+    {"WRITES", "cpp.deck.Rank.take", "cpp.deck.Rank.suit", true},
+    {"USAGE", "cpp.zone.Pane.step", "cpp.zone.Pane.grid", false},
+    {"USAGE", "cpp.zone.Pane.step", "cpp.zone.Zone.grid", false},
+    {"CALLS", "cpp.zone.Pane.call", "cpp.zone.Zone.fire", false},
+    {"CALLS", "cpp.zone.Pane.call", "cpp.zone.Pane.fire", true},
+    {"WRITES", "cpp.zone.put", "cpp.zone.Inner.x", false},
+    {"WRITES", "cpp.zone.put", "cpp.zone.Outer.x", true},
+    {"USAGE", "cpp.names.View.reset", "cpp.names.Defaults.width", false},
+    {"USAGE", "cpp.names.View.reset", "cpp.names.View.width", true},
+    {"WRITES", "cpp.names.View.reset", "cpp.names.View.width", false},
+    {"USAGE", "cpp.names.View.inherited", "cpp.names.Frame.height", false},
+    {"USAGE", "cpp.names.View.inherited", "cpp.names.View.height", true},
+    {"CALLS", "cpp.names.View.finish", "cpp.names.View.done", false},
+    {"USAGE", "cpp.sum.Sum.get", "cpp.base.Base.total", false},
+    {"USAGE", "cpp.sum.Sum.get", "cpp.a.other.Other.total", true},
+    {"WRITES", "cpp.sum.Sum.put", "cpp.base.Base.total", false},
+    {"WRITES", "cpp.sum.Sum.put", "cpp.a.other.Other.total", true},
+};
+
+TEST(ei_cpp_each_access_has_its_own_field) {
+    ASSERT_TRUE(ei_edge_table("cpp-access", ei_cpp_access_files, EI_COUNT(ei_cpp_access_files),
+                              ei_cpp_access_rows, EI_COUNT(ei_cpp_access_rows), 0));
+    PASS();
+}
+
+TEST(ei_cpp_each_access_has_its_own_field_parallel) {
+    ASSERT_TRUE(ei_edge_table("cpp-access", ei_cpp_access_files, EI_COUNT(ei_cpp_access_files),
+                              ei_cpp_access_rows, EI_COUNT(ei_cpp_access_rows), 60));
+    PASS();
+}
+
+/* A field that only a literal names, of a type of another file. */
+static const EILangFile ei_rust_named_files[] = {
+    {"Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+    {"src/lib.rs", "pub mod area;\npub mod deck;\npub mod make;\n"},
+    {"src/area.rs", "pub struct Area {\n    pub total: i32,\n}\n"},
+    {"src/deck.rs", "pub struct Deck {\n    pub total: i32,\n}\n"},
+    {"src/make.rs", "use crate::deck::Deck;\n\npub fn make(total: i32) -> Deck {\n    Deck { total }\n}\n"},
+};
+static const EIEdgeRow ei_rust_named_rows[] = {
+    {"USAGE", "src.make.make", "src.deck.Deck.total", false},
+    {"USAGE", "src.make.make", "src.area.Area.total", true},
+};
+
+TEST(ei_rust_named_fields_of_other_files) {
+    ASSERT_TRUE(ei_edge_table("rust-named", ei_rust_named_files, EI_COUNT(ei_rust_named_files),
+                              ei_rust_named_rows, EI_COUNT(ei_rust_named_rows), 0));
+    PASS();
+}
+
+TEST(ei_rust_named_fields_of_other_files_parallel) {
+    ASSERT_TRUE(ei_edge_table("rust-named", ei_rust_named_files, EI_COUNT(ei_rust_named_files),
+                              ei_rust_named_rows, EI_COUNT(ei_rust_named_rows), 60));
+    PASS();
+}
+
 static const EILangFile ei_rust_field_files[] = {
     {"Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
     {"src/lib.rs", "pub mod deck;\npub mod gate;\npub mod track;\n"},
@@ -5906,6 +6001,10 @@ SUITE(edge_imports) {
     RUN_TEST(ei_own_members_go_before_imported_ones_parallel);
     RUN_TEST(ei_cpp_fields_bind_by_object_type);
     RUN_TEST(ei_cpp_fields_bind_by_object_type_parallel);
+    RUN_TEST(ei_cpp_each_access_has_its_own_field);
+    RUN_TEST(ei_cpp_each_access_has_its_own_field_parallel);
+    RUN_TEST(ei_rust_named_fields_of_other_files);
+    RUN_TEST(ei_rust_named_fields_of_other_files_parallel);
     RUN_TEST(ei_rust_fields_bind_by_object_type);
     RUN_TEST(ei_rust_fields_bind_by_object_type_parallel);
     RUN_TEST(ei_import_reaches_whole_names);

@@ -72,6 +72,19 @@ typedef struct {
     int field_ref_seen_cap;
     int field_ref_seen_count;
 
+    // Who declares a member named without an object, by (class, name): the names of
+    // a method body are asked for at every occurrence. An entry with an empty name
+    // says whether the class and its bases are all known. Same ownership.
+    struct CMemberOwner *member_owners;
+    int member_owner_cap; // power-of-two; 0 until the first entry
+    int member_owner_count;
+    // The end of the qualified name being walked: `width` in `Defaults::width` is no
+    // member of the enclosing class.
+    uint32_t qualified_end;
+    // The walked method belongs to a class that no file known here declares.
+    bool class_unknown;
+    bool open_member_names; // see CBMFileResult.open_member_names
+
     // The type an initializer_list is about to initialize, handed from the
     // declarator / compound literal / enclosing list that knows it to the walk
     // of that list. Bound to the list's node id: a hint nothing consumed must

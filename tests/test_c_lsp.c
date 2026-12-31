@@ -17748,7 +17748,96 @@ TEST(clsp_qualified_type_annotations_skip_dead_registry_lookup) {
     PASS();
 }
 
+static int count_field_rows(const CBMFileResult *r, const char *caller, const char *target) {
+    int n = 0;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *row = &r->resolved_calls.items[i];
+        n += row->kind == CBM_RESOLVED_FIELD_REFERENCE && strstr(row->caller_qn, caller) &&
+             strstr(row->callee_qn, target);
+    }
+    return n;
+}
+
+/* A name of a method body is looked up in the fields of its class once, not at
+ * every occurrence. */
+TEST(clsp_bare_member_names_are_looked_up_once) {
+    enum { FIELDS = 400, USES = 400, CAP = 40000 };
+    char *src = malloc(CAP);
+    ASSERT_NOT_NULL(src);
+    int pos = snprintf(src, CAP, "struct Wide {\n");
+    for (int i = 0; i < FIELDS; i++) {
+        pos += snprintf(src + pos, (size_t)(CAP - pos), "  int f%d;\n", i);
+    }
+    pos += snprintf(src + pos, (size_t)(CAP - pos), "  void run() {\n");
+    for (int i = 0; i < USES; i++) {
+        pos += snprintf(src + pos, (size_t)(CAP - pos), "    use(kUnit, f%d);\n", FIELDS - 1);
+    }
+    (void)snprintf(src + pos, (size_t)(CAP - pos), "  }\n};\n");
+    (void)cbm_lsp_work_take();
+    CBMFileResult *r = extract_cpp(src);
+    uint64_t work = cbm_lsp_work_take();
+    free(src);
+    ASSERT_NOT_NULL(r);
+    int rows = count_field_rows(r, "Wide.run", "Wide.f399");
+    cbm_free_result(r);
+    printf("    bare_names (%d fields, %d uses): work=%llu\n", FIELDS, USES,
+           (unsigned long long)work);
+    ASSERT_EQ(rows, USES);
+    ASSERT_LT(work, (uint64_t)20000);
+    PASS();
+}
+
+/* Bases that share their bases: a name is asked for once in every class, not once on
+ * every way to it. */
+TEST(clsp_bare_member_names_walk_each_base_once) {
+    enum { LAYERS = 5, WIDE = 10, CAP = 40000 };
+    char *src = malloc(CAP);
+    ASSERT_NOT_NULL(src);
+    int pos = snprintf(src, CAP, "struct Root { int deep; };\n");
+    for (int layer = 0; layer < LAYERS; layer++) {
+        for (int i = 0; i < WIDE; i++) {
+            pos += snprintf(src + pos, (size_t)(CAP - pos), "struct L%d_%d : ", layer, i);
+            for (int k = 0; k < (layer ? WIDE : 1); k++) {
+                pos += layer ? snprintf(src + pos, (size_t)(CAP - pos), "%sL%d_%d", k ? ", " : "",
+                                        layer - 1, k)
+                             : snprintf(src + pos, (size_t)(CAP - pos), "Root");
+            }
+            pos += snprintf(src + pos, (size_t)(CAP - pos), " { int own%d; };\n", i);
+        }
+    }
+    (void)snprintf(src + pos, (size_t)(CAP - pos),
+                   "struct Top : L4_0 { void run() { use(deep, kUnit, kOther); } };\n");
+    (void)cbm_lsp_work_take();
+    CBMFileResult *r = extract_cpp(src);
+    uint64_t work = cbm_lsp_work_take();
+    free(src);
+    ASSERT_NOT_NULL(r);
+    int rows = count_field_rows(r, "Top.run", "Root.deep");
+    cbm_free_result(r);
+    printf("    layered_bases (%d x %d): work=%llu\n", LAYERS, WIDE, (unsigned long long)work);
+    ASSERT_EQ(rows, 1);
+    ASSERT_LT(work, (uint64_t)20000);
+    PASS();
+}
+
+/* A capture with an initializer is a local of the lambda, whatever its type. */
+TEST(clsp_init_capture_hides_the_member) {
+    CBMFileResult *r = extract_cpp("struct Pane {\n  int grid;\n"
+                                   "  void go() { auto f = [grid = unseen()] { use(grid); }; f(); }\n"
+                                   "  void plain() { auto f = [this] { use(grid); }; f(); }\n};\n");
+    ASSERT_NOT_NULL(r);
+    int hidden = count_field_rows(r, "Pane.go", "Pane.grid");
+    int plain = count_field_rows(r, "Pane.plain", "Pane.grid");
+    cbm_free_result(r);
+    ASSERT_EQ(hidden, 0);
+    ASSERT_EQ(plain, 1);
+    PASS();
+}
+
 SUITE(c_lsp) {
+    RUN_TEST(clsp_bare_member_names_are_looked_up_once);
+    RUN_TEST(clsp_bare_member_names_walk_each_base_once);
+    RUN_TEST(clsp_init_capture_hides_the_member);
     RUN_TEST(clsp_qualified_type_annotations_skip_dead_registry_lookup);
     RUN_TEST(clsp_issue1527_depth_failure_reports_all_entry_points);
     RUN_TEST(scope_issue1527_recovery_sizes_from_all_bindings);

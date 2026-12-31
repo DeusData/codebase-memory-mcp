@@ -3143,6 +3143,10 @@ static void c_u64_set_free(uint64_t **table, int *cap, int *count) {
 static void c_neg_memo_free(CLSPContext *ctx) {
     c_u64_set_free(&ctx->neg_memo, &ctx->neg_memo_cap, &ctx->neg_memo_count);
     c_u64_set_free(&ctx->field_ref_seen, &ctx->field_ref_seen_cap, &ctx->field_ref_seen_count);
+    free(ctx->member_owners);
+    ctx->member_owners = NULL;
+    ctx->member_owner_cap = 0;
+    ctx->member_owner_count = 0;
 }
 
 static const char *c_short_name_candidate(CBMTypeShortIter *it, const char *shortn,
@@ -4584,6 +4588,8 @@ static uint64_t c_field_ref_hash(const char *caller_qn, const char *type_qn,
  * matched by position. An object whose type is unknown publishes nothing. */
 static void c_publish_field_owner(CLSPContext *ctx, const char *type_qn, const char *field_name,
                                   TSNode site);
+static void c_push_field_row(CLSPContext *ctx, const CBMRegisteredType *owner,
+                             const char *field_name, TSNode site);
 
 static void c_emit_field_reference(CLSPContext *ctx, TSNode node) {
     if (!ctx->resolved_calls || !ctx->enclosing_func_qn)
@@ -4643,6 +4649,12 @@ static void c_publish_field_owner(CLSPContext *ctx, const char *type_qn, const c
          * are not all registered on it. */
         owner = c_resolve_field_owner_type(ctx, type_qn);
     }
+    c_push_field_row(ctx, owner, field_name, site);
+}
+
+/* The row that says: this access means the member `field_name` of `owner`. */
+static void c_push_field_row(CLSPContext *ctx, const CBMRegisteredType *owner,
+                             const char *field_name, TSNode site) {
     if (!owner || !owner->qualified_name)
         return;
 
@@ -4659,6 +4671,140 @@ static void c_publish_field_owner(CLSPContext *ctx, const char *type_qn, const c
     }
     if (resolved.callee_qn)
         c_publish_resolved_call(ctx, resolved);
+}
+
+/* ── Members named without an object ─────────────────────────────── */
+
+struct CMemberOwner {
+    uint64_t key;                   /* 0: empty */
+    const CBMRegisteredType *owner; /* NULL: no such member; for the empty name: not all known */
+};
+
+enum { C_MEMBER_OWNERS_MIN = 256, C_MEMBER_BASES_DEEP = 64 };
+
+/* The slot of `key`: its entry, or the empty one it goes into. NULL without memory. */
+static struct CMemberOwner *c_member_owner_slot(CLSPContext *ctx, uint64_t key) {
+    if ((ctx->member_owner_count + 1) * 2 > ctx->member_owner_cap) {
+        int cap = ctx->member_owner_cap > 0 ? ctx->member_owner_cap * 2 : C_MEMBER_OWNERS_MIN;
+        struct CMemberOwner *grown = calloc((size_t)cap, sizeof(*grown));
+        if (!grown && ctx->member_owner_count + 1 >= ctx->member_owner_cap) {
+            return NULL;
+        }
+        for (int i = 0; grown && i < ctx->member_owner_cap; i++) {
+            if (ctx->member_owners[i].key != 0) {
+                uint64_t at = ctx->member_owners[i].key & (uint64_t)(cap - 1);
+                while (grown[at].key != 0) {
+                    at = (at + 1) & (uint64_t)(cap - 1);
+                }
+                grown[at] = ctx->member_owners[i];
+            }
+        }
+        if (grown) {
+            free(ctx->member_owners);
+            ctx->member_owners = grown;
+            ctx->member_owner_cap = cap;
+        }
+    }
+    uint64_t at = key & (uint64_t)(ctx->member_owner_cap - 1);
+    while (ctx->member_owners[at].key != 0 && ctx->member_owners[at].key != key) {
+        at = (at + 1) & (uint64_t)(ctx->member_owner_cap - 1);
+    }
+    return &ctx->member_owners[at];
+}
+
+/* The class that declares the member `name` of the class `type_qn`: itself or the
+ * first base that has it. For the empty name: the class if it and all its bases are
+ * known here. Each class is asked once for a name, however many derive from it; one
+ * that derives from itself finds its own open entry. */
+static const CBMRegisteredType *c_member_owner(CLSPContext *ctx, const char *type_qn,
+                                               const char *name, int depth) {
+    const uint64_t key = c_neg_memo_hash(type_qn, name);
+    struct CMemberOwner *slot = c_member_owner_slot(ctx, key);
+    if (!slot || slot->key != 0 || depth > C_MEMBER_BASES_DEEP) {
+        return slot && slot->key != 0 ? slot->owner : NULL;
+    }
+    slot->key = key;
+    ctx->member_owner_count++;
+    const CBMRegisteredType *type = c_resolve_field_owner_type(ctx, type_qn);
+    const CBMRegisteredType *owner = NULL;
+    if (type && type->alias_of) {
+        owner = c_member_owner(ctx, type->alias_of, name, depth + 1);
+    } else if (type) {
+        const char **field = type->field_names;
+        for (; name[0] && field && *field && !owner; field++) {
+            CBM_LSP_WORK(1);
+            owner = strcmp(*field, name) == 0 ? type : NULL;
+        }
+        if (!name[0] && !type->is_undeclared) {
+            owner = type;
+        }
+        const char **base = type->embedded_types;
+        for (; base && *base && !owner == (name[0] != '\0'); base++) {
+            const CBMRegisteredType *of_base = c_member_owner(ctx, *base, name, depth + 1);
+            owner = name[0] || !of_base ? of_base : owner;
+        }
+    }
+    slot = c_member_owner_slot(ctx, key); /* the bases may have moved the table */
+    if (slot) {
+        slot->owner = owner;
+    }
+    return owner;
+}
+
+/* The member `name` of the class `type_qn`, named at `site` without an object. */
+static void c_publish_member_name(CLSPContext *ctx, const char *type_qn, const char *name,
+                                  TSNode site) {
+    const CBMRegisteredType *owner = c_member_owner(ctx, type_qn, name, 0);
+    if (owner) {
+        c_push_field_row(ctx, owner, name, site);
+    } else if (!ctx->open_member_names && !c_member_owner(ctx, type_qn, "", 0)) {
+        ctx->open_member_names = true;
+    }
+}
+
+/* `total` in a method: a member of the class or of a base of it, unless a local has
+ * the name. */
+static void c_walk_bare_name(CLSPContext *ctx, TSNode node) {
+    if (!ctx->resolved_calls || !ctx->enclosing_func_qn ||
+        (!ctx->enclosing_class_qn && !ctx->class_unknown) ||
+        ts_node_end_byte(node) == ctx->qualified_end) {
+        return;
+    }
+    const char *name = c_node_text(ctx, node);
+    if (!name || !name[0] || cbm_scope_lookup_binding(ctx->current_scope, name)) {
+        return;
+    }
+    if (ctx->class_unknown) {
+        ctx->open_member_names = true;
+    } else {
+        c_publish_member_name(ctx, ctx->enclosing_class_qn, name, node);
+    }
+}
+
+/* `Defaults::width` names a member of Defaults, wherever it stands. */
+static void c_walk_qualified_name(CLSPContext *ctx, TSNode node) {
+    const uint32_t saved_end = ctx->qualified_end;
+    const uint32_t end = ts_node_end_byte(node);
+    char *scope = ctx->resolved_calls && ctx->enclosing_func_qn && end != saved_end
+                      ? c_node_text(ctx, node)
+                      : NULL;
+    char *last = NULL;
+    for (char *p = scope ? strstr(scope, "::") : NULL; p; p = strstr(p + 2, "::")) {
+        last = p;
+    }
+    if (last && last > scope) {
+        *last = '\0';
+        c_publish_member_name(ctx, c_build_qn(ctx, scope), last + 2, node);
+    }
+    ctx->qualified_end = end;
+    TSTreeCursor cursor = ts_tree_cursor_new(node);
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        do {
+            c_resolve_calls_in_node(ctx, ts_tree_cursor_current_node(&cursor));
+        } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    }
+    ts_tree_cursor_delete(&cursor);
+    ctx->qualified_end = saved_end;
 }
 
 /* ── Designated initializers ─────────────────────────────────────────
@@ -4895,11 +5041,11 @@ static void c_resolve_calls_in_node_inner(CLSPContext *ctx, TSNode node) {
     // --- Member access: publish which type owns the field ---
     if (strcmp(kind, "field_expression") == 0) {
         c_emit_field_reference(ctx, node);
-    } else if (ctx->cpp_mode && ctx->enclosing_class_qn && strcmp(kind, "identifier") == 0) {
-        const char *name = c_node_text(ctx, node);
-        if (name && !cbm_scope_lookup_binding(ctx->current_scope, name) &&
-            c_lookup_field_owner(ctx, ctx->enclosing_class_qn, name, 0))
-            c_publish_field_owner(ctx, ctx->enclosing_class_qn, name, node);
+    } else if (ctx->cpp_mode && strcmp(kind, "identifier") == 0) {
+        c_walk_bare_name(ctx, node);
+    } else if (ctx->cpp_mode && strcmp(kind, "qualified_identifier") == 0) {
+        c_walk_qualified_name(ctx, node);
+        return;
     }
 
     // --- Resolve call expressions ---
@@ -5725,7 +5871,7 @@ recurse:;
                         if (!ts_node_is_null(name_node) && !ts_node_is_null(val_node)) {
                             char *cap_name = c_node_text(ctx, name_node);
                             const CBMType *cap_type = c_eval_expr_type(ctx, val_node);
-                            if (cap_name && !cbm_type_is_unknown(cap_type)) {
+                            if (cap_name) {
                                 cbm_scope_bind(ctx->current_scope, cap_name, cap_type);
                             }
                         }
@@ -5879,6 +6025,8 @@ static void c_process_function_in_namespace(CLSPContext *ctx, TSNode func_node) 
     char *func_name = NULL;
     const char *saved_class_qn = ctx->enclosing_class_qn;
     const char *saved_func_qn = ctx->enclosing_func_qn;
+    const bool saved_class_unknown = ctx->class_unknown;
+    ctx->class_unknown = false;
     TSNode params_node = (TSNode){0};
     TSNode macro_arg = (TSNode){0};
     const char *owner_qn = NULL;
@@ -5962,6 +6110,7 @@ static void c_process_function_in_namespace(CLSPContext *ctx, TSNode func_node) 
                     const CBMRegisteredType *owner = c_resolve_field_owner_type(ctx, owner_qn);
                     if (owner)
                         ctx->enclosing_class_qn = owner->qualified_name;
+                    ctx->class_unknown = !owner;
                 }
             }
             break;
@@ -6125,6 +6274,7 @@ static void c_process_function_in_namespace(CLSPContext *ctx, TSNode func_node) 
 
     // Restore
     ctx->current_scope = saved_scope;
+    ctx->class_unknown = saved_class_unknown;
     ctx->enclosing_class_qn = saved_class_qn;
     ctx->enclosing_func_qn = saved_func_qn;
 }
@@ -7276,6 +7426,7 @@ static bool c_lsp_file_run(CBMArena *arena, CBMFileResult *result, const char *s
                     // Extract short name
                     const char *dot = strrchr(d->parent_class, '.');
                     auto_type.short_name = dot ? dot + 1 : d->parent_class;
+                    auto_type.is_undeclared = true;
                     c_add_type_indexed(&reg, &first_ix, &idx_arena, auto_type);
                 }
             }
@@ -7306,6 +7457,7 @@ static bool c_lsp_file_run(CBMArena *arena, CBMFileResult *result, const char *s
                       source_origin == CBM_SOURCE_ORIGIN_PREPROCESSED ? "preprocessed" : "raw");
 
     c_lsp_process_file(&ctx, root);
+    result->open_member_names = result->open_member_names || ctx.open_member_names;
     bool owners_complete;
     if (ctx.eval_failure) {
         /* The walk stopped early and dropped its output (#1527). The failure
