@@ -3584,7 +3584,8 @@ static bool closure_same_text(const char *a, const char *b) {
 
 /* The same for C#: a call can go through a member without an edge into the file
  * that writes its type: `Maker.Make().Prop.Go()` names neither the class of
- * Prop nor its type. And `Maker.Make().Go(1)` goes to the base's Go until the
+ * Prop nor its type, and which class that type is depends on the usings of
+ * that file. And `Maker.Make().Go(1)` goes to the base's Go until the
  * class's own one can take a single argument. */
 static bool closure_csharp_types_decline(const char *rel_path, const char *stored_json,
                                          const char *fresh_json) {
@@ -3610,6 +3611,7 @@ static bool closure_csharp_types_decline(const char *rel_path, const char *store
         }
         same = closure_same_text(was->qualified_name, is->qualified_name) &&
                closure_same_text(was->field_defs, is->field_defs) &&
+               (!is->field_defs || closure_same_text(was->usings, is->usings)) &&
                closure_same_text(was->signature_param_marks, is->signature_param_marks);
     }
     cbm_arena_destroy(&a);

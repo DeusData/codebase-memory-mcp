@@ -834,6 +834,14 @@ TEST(update_repair_java_generated_class_parallel) {
  *    through that member. `Via` names neither the class of Prop nor its type,
  *    and a class nearer to it has a member of that name. ────────── */
 #define UR_CS_TOOL(ns) "namespace N." ns ";\n\npublic class Tool\n{\n    public void Go() { }\n}\n"
+#define UR_CS_MAKER                               \
+    "namespace N.Mid;\n\npublic class Maker\n{\n" \
+    "    public static Shown Make() { return null; }\n}\n"
+#define UR_CS_NEAR \
+    "namespace N.Use;\n\npublic class Near\n{\n    public int Prop { get; set; }\n}\n"
+#define UR_CS_VIA                                               \
+    "using N.Mid;\n\nnamespace N.Use;\n\npublic class Via\n{\n" \
+    "    public void Call() { Maker.Make().Prop.Go(); }\n}\n"
 #define UR_CS_SHOWN(ns) \
     "namespace N.Mid;\n\npublic class Shown\n{\n    public N." ns ".Tool Prop { get; set; }\n}\n"
 #define UR_CS_CASE(files, name, edited, wanted)                                              \
@@ -841,27 +849,45 @@ TEST(update_repair_java_generated_class_parallel) {
      edited, "pad/Pad%d.cs",  "namespace P%d;\n\npublic class Pad\n{\n    int v = %d;\n}\n", \
      true,   wanted,          20}
 static const ur_file_t cs_via_files[] = {
-    {"a/Alpha.cs", UR_CS_TOOL("Alpha")},
-    {"a/Zeta.cs", UR_CS_TOOL("Zeta")},
-    {"m/Maker.cs", "namespace N.Mid;\n\npublic class Maker\n{\n"
-                   "    public static Shown Make() { return null; }\n}\n"},
-    {"m/Shown.cs", UR_CS_SHOWN("Zeta")},
-    {"u/Near.cs",
-     "namespace N.Use;\n\npublic class Near\n{\n    public int Prop { get; set; }\n}\n"},
-    {"u/Via.cs", "using N.Mid;\n\nnamespace N.Use;\n\npublic class Via\n{\n"
-                 "    public void Call() { Maker.Make().Prop.Go(); }\n}\n"}};
+    {"a/Alpha.cs", UR_CS_TOOL("Alpha")}, {"a/Zeta.cs", UR_CS_TOOL("Zeta")},
+    {"m/Maker.cs", UR_CS_MAKER},         {"m/Shown.cs", UR_CS_SHOWN("Zeta")},
+    {"u/Near.cs", UR_CS_NEAR},           {"u/Via.cs", UR_CS_VIA}};
 static const char *const cs_via_wanted[] = {"CALLS urinc.u.Via.Via.Call>urinc.a.Alpha.Tool.Go\n",
                                             NULL};
 static const ur_case_t cs_via_case =
     UR_CS_CASE(cs_via_files, "m/Shown.cs", UR_CS_SHOWN("Alpha"), cs_via_wanted);
 
+/* The same when only a using or an alias of the member's file changes. */
+#define UR_CS_NAMED(head) \
+    head "\nnamespace N.Mid;\n\npublic class Shown\n{\n    public Tool Prop { get; set; }\n}\n"
+#define UR_CS_NAMED_FILES(head)                                                 \
+    {                                                                           \
+        {"a/Alpha.cs", UR_CS_TOOL("Alpha")}, {"a/Zeta.cs", UR_CS_TOOL("Zeta")}, \
+            {"m/Maker.cs", UR_CS_MAKER}, {"m/Shown.cs", UR_CS_NAMED(head)},     \
+            {"u/Near.cs", UR_CS_NEAR}, {                                        \
+            "u/Via.cs", UR_CS_VIA                                               \
+        }                                                                       \
+    }
+static const ur_file_t cs_using_files[] = UR_CS_NAMED_FILES("using N.Zeta;\n");
+static const ur_file_t cs_alias_files[] = UR_CS_NAMED_FILES("using Tool = N.Zeta.Tool;\n");
+static const ur_case_t cs_using_case =
+    UR_CS_CASE(cs_using_files, "m/Shown.cs", UR_CS_NAMED("using N.Alpha;\n"), cs_via_wanted);
+static const ur_case_t cs_alias_case = UR_CS_CASE(
+    cs_alias_files, "m/Shown.cs", UR_CS_NAMED("using Tool = N.Alpha.Tool;\n"), cs_via_wanted);
+
+static bool ur_csharp_member_cases(bool parallel) {
+    bool type = ur_case_run(&cs_via_case, parallel);
+    bool named = ur_case_run(&cs_using_case, parallel);
+    return ur_case_run(&cs_alias_case, parallel) && type && named;
+}
+
 TEST(update_repair_csharp_member_type) {
-    ASSERT_TRUE(ur_case_run(&cs_via_case, false));
+    ASSERT_TRUE(ur_csharp_member_cases(false));
     PASS();
 }
 
 TEST(update_repair_csharp_member_type_parallel) {
-    ASSERT_TRUE(ur_case_run(&cs_via_case, true));
+    ASSERT_TRUE(ur_csharp_member_cases(true));
     PASS();
 }
 
