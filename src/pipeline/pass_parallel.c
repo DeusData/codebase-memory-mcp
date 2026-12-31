@@ -4647,6 +4647,15 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                     continue;
                 }
             }
+            /* `grid(i)` on a C++ array member reads the array; it calls
+             * nothing. MUST match pass_calls.c. */
+            if (lang == CBM_LANG_CPP && target_node->label &&
+                strcmp(target_node->label, "Field") == 0 &&
+                !cbm_cpp_field_node_callable(target_node)) {
+                cbm_pipeline_emit_field_call_usage(ws->local_edge_buf, source_node, target_node,
+                                                   call, vb_receiver_type);
+                continue;
+            }
         }
         /* C++ bare call resolved by name alone onto an unrelated class Method
          * (#3475). MUST match pass_calls.c exactly. */

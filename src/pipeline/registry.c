@@ -1958,6 +1958,72 @@ bool cbm_suppress_bare_field_ref(CBMLanguage lang, bool is_member_access,
     return strcmp(target_label, "Field") == 0;
 }
 
+/* Class templates whose objects are functions: `std::function<void()>`,
+ * `std::move_only_function`, `absl::FunctionRef`, `llvm::function_ref`,
+ * `fu2::unique_function`, `folly::Function`, `boost::signals2::signal`,
+ * `etl::delegate`. */
+static bool cpp_template_names_function(const char *name, size_t len) {
+    static const char *const words[] = {"function", "delegate", "callback", "signal", "bind"};
+    for (size_t w = 0; w < sizeof(words) / sizeof(words[0]); w++) {
+        size_t n = strlen(words[w]);
+        for (size_t i = 0; i + n <= len; i++) {
+            if (strncasecmp(name + i, words[w], n) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool cbm_cpp_field_type_callable(const char *type_text) {
+    if (!type_text || !type_text[0]) {
+        return true;
+    }
+    static const char *const qualifiers[] = {"const",  "volatile", "mutable",
+                                             "static", "inline",   "constexpr"};
+    static const char *const numbers[] = {"bool",  "char",   "short",  "int",     "long",
+                                          "float", "double", "signed", "unsigned"};
+    const char *p = type_text;
+    for (;;) {
+        while (*p == ' ') {
+            p++;
+        }
+        size_t n = strcspn(p, " <(*&");
+        bool skipped = false;
+        for (size_t i = 0; i < sizeof(qualifiers) / sizeof(qualifiers[0]); i++) {
+            if (strlen(qualifiers[i]) == n && strncmp(p, qualifiers[i], n) == 0) {
+                p += n;
+                skipped = true;
+                break;
+            }
+        }
+        if (skipped) {
+            continue;
+        }
+        /* Whatever the type starts with, a parameter list outside the template
+         * arguments makes it a function pointer: `int (*)(void)`. */
+        int depth = 0;
+        for (const char *q = p; *q; q++) {
+            if (*q == '<') {
+                depth++;
+            } else if (*q == '>') {
+                depth--;
+            } else if (*q == '(' && depth == 0) {
+                return true;
+            }
+        }
+        if (p[n] == '<') {
+            return cpp_template_names_function(p, n);
+        }
+        for (size_t i = 0; i < sizeof(numbers) / sizeof(numbers[0]); i++) {
+            if (strlen(numbers[i]) == n && strncmp(p, numbers[i], n) == 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
 cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, const char *callee_text,
                                                    const char *target_label,
                                                    const char *target_file_path,

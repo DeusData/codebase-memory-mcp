@@ -1062,9 +1062,10 @@ void cbm_pipeline_emit_field_call_usage(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t 
     char props[CBM_SZ_512];
     /* Evidence for the Field read (TZ member-access-resolution 3.3): the
      * occurrence's shape (member-access or bare) and its line. */
-    /* member_access: a dotted receiver, or a Me.X() self-call reduced to the
+    /* member_access: a dotted or arrow receiver, or a Me.X() self-call reduced to the
      * bare member name (its empty marker in the VB side array). */
-    bool member_access = (call->callee_name && strchr(call->callee_name, '.')) ||
+    bool member_access = (call->callee_name &&
+                          (strchr(call->callee_name, '.') || strstr(call->callee_name, "->"))) ||
                          (vb_receiver_type && vb_receiver_type[0] == '\0');
     snprintf(props, sizeof(props), "{\"callee\":\"%s\",\"member_access\":%s,\"line\":%d}", esc_ref,
              member_access ? "true" : "false", call->start_line);
@@ -1101,6 +1102,14 @@ static const cbm_gbuf_node_t *calls_field_target(cbm_pipeline_ctx_t *ctx, const 
         break;
     case CBM_FIELD_CALL_KEEP:
         break;
+    }
+    /* `grid(i)` on a C++ array member reads the array; it calls nothing. MUST
+     * match pass_parallel.c. */
+    if (lang == CBM_LANG_CPP && target_node->label && strcmp(target_node->label, "Field") == 0 &&
+        !cbm_cpp_field_node_callable(target_node)) {
+        cbm_pipeline_emit_field_call_usage(ctx->gbuf, source_node, target_node, call,
+                                           vb_receiver_type);
+        return NULL;
     }
     return target_node;
 }
