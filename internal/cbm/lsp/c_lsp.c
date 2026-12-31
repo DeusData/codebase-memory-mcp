@@ -1292,10 +1292,6 @@ const CBMType *c_parse_type_node(CLSPContext *ctx, TSNode node) {
         }
 
         const char *qn = c_build_qn(ctx, text);
-        // Check registry
-        const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, qn);
-        if (rt)
-            return cbm_type_named(ctx->arena, qn);
         return cbm_type_named(ctx->arena, qn);
     }
 
@@ -4728,11 +4724,12 @@ static uint64_t c_field_ref_hash(const char *caller_qn, const char *type_qn,
  * lookup of `b` returns whichever Field happens to be called `b`. Publish the
  * owner here so they bind the member through its object's type.
  *
- * One row per (enclosing function, object type, field): the pipeline edge is
- * function -> Field, so repeating the row for every occurrence would add a
- * record per member access in the corpus and no edge. An object whose type is
- * unknown, or whose type declares no such field, publishes nothing. */
-static void c_publish_field_owner(CLSPContext *ctx, const char *type_qn, const char *field_name);
+ * C: one row per (enclosing function, object type, field): the pipeline edge
+ * is function -> Field, so repeating the row for every occurrence would add a
+ * record per member access in the corpus and no edge. C++: one row per access,
+ * matched by position. An object whose type is unknown publishes nothing. */
+static void c_publish_field_owner(CLSPContext *ctx, const char *type_qn, const char *field_name,
+                                  TSNode site);
 
 static void c_emit_field_reference(CLSPContext *ctx, TSNode node) {
     if (!ctx->resolved_calls || !ctx->enclosing_func_qn)
@@ -4745,6 +4742,12 @@ static void c_emit_field_reference(CLSPContext *ctx, TSNode node) {
     char *field_name = c_node_text(ctx, field_node);
     if (!field_name || !field_name[0])
         return;
+    const CBMVarBinding *local =
+        ctx->cpp_mode && strcmp(ts_node_type(arg_node), "identifier") == 0
+            ? cbm_scope_lookup_binding(ctx->current_scope, c_node_text(ctx, arg_node))
+            : NULL;
+    if (local && cbm_type_is_unknown(local->type))
+        return;
 
     const CBMType *obj_type = c_eval_expr_type(ctx, arg_node);
     if (cbm_type_is_unknown(obj_type))
@@ -4755,21 +4758,25 @@ static void c_emit_field_reference(CLSPContext *ctx, TSNode node) {
         TSNode child = ts_node_child(node, i);
         is_arrow = !ts_node_is_named(child) && strcmp(ts_node_type(child), "->") == 0;
     }
-    c_publish_field_owner(ctx, type_to_qn(c_simplify_type(ctx, obj_type, is_arrow)), field_name);
+    c_publish_field_owner(ctx, type_to_qn(c_simplify_type(ctx, obj_type, is_arrow)), field_name,
+                          node);
 }
 
 /* Publish the owner of member `field_name` of the type `type_qn` for the
  * enclosing function (the module, at file scope). */
-static void c_publish_field_owner(CLSPContext *ctx, const char *type_qn, const char *field_name) {
+static void c_publish_field_owner(CLSPContext *ctx, const char *type_qn, const char *field_name,
+                                  TSNode site) {
     if (!ctx->resolved_calls || !ctx->enclosing_func_qn || !type_qn || !field_name ||
         !field_name[0])
         return;
 
-    /* Decided once per (function, type, field), hit or miss: the owner lookup
-     * below formats a module-qualified name on its way. */
+    /* Decided once per (function, type, field), in C++ once per access, hit or
+     * miss: the owner lookup below formats a module-qualified name on its way. */
+    uint64_t seen = c_field_ref_hash(ctx->enclosing_func_qn, type_qn, field_name);
+    if (ctx->cpp_mode)
+        seen = ((seen ^ ts_node_end_byte(site)) * 1099511628211ULL) | 1ULL;
     if (!c_u64_set_insert(&ctx->field_ref_seen, &ctx->field_ref_seen_cap,
-                          &ctx->field_ref_seen_count,
-                          c_field_ref_hash(ctx->enclosing_func_qn, type_qn, field_name)))
+                          &ctx->field_ref_seen_count, seen))
         return;
 
     const CBMRegisteredType *owner = c_lookup_field_owner(ctx, type_qn, field_name, 0);
@@ -4792,6 +4799,10 @@ static void c_publish_field_owner(CLSPContext *ctx, const char *type_qn, const c
     resolved.confidence = 0.95f;
     resolved.kind = CBM_RESOLVED_FIELD_REFERENCE;
     resolved.source_origin = ctx->source_origin;
+    if (ctx->cpp_mode) {
+        resolved.site_start_byte = ts_node_start_byte(site);
+        resolved.site_end_byte = ts_node_end_byte(site);
+    }
     if (resolved.callee_qn)
         c_publish_resolved_call(ctx, resolved);
 }
@@ -4849,7 +4860,7 @@ static const CBMType *c_designate_member(CLSPContext *ctx, const CBMType *type, 
     char *name = c_node_text(ctx, name_node);
     if (!type_qn || !name || !name[0])
         return NULL;
-    c_publish_field_owner(ctx, type_qn, name);
+    c_publish_field_owner(ctx, type_qn, name, name_node);
     return c_lookup_field_type(ctx, type_qn, name, 0);
 }
 
@@ -5030,6 +5041,11 @@ static void c_resolve_calls_in_node_inner(CLSPContext *ctx, TSNode node) {
     // --- Member access: publish which type owns the field ---
     if (strcmp(kind, "field_expression") == 0) {
         c_emit_field_reference(ctx, node);
+    } else if (ctx->cpp_mode && ctx->enclosing_class_qn && strcmp(kind, "identifier") == 0) {
+        const char *name = c_node_text(ctx, node);
+        if (name && !cbm_scope_lookup_binding(ctx->current_scope, name) &&
+            c_lookup_field_owner(ctx, ctx->enclosing_class_qn, name, 0))
+            c_publish_field_owner(ctx, ctx->enclosing_class_qn, name, node);
     }
 
     // --- Resolve call expressions ---
@@ -6089,6 +6105,10 @@ static void c_process_function_in_namespace(CLSPContext *ctx, TSNode func_node) 
                 } else if (cbm_registry_lookup_type(ctx->registry, path)) {
                     ctx->enclosing_class_qn = path;
                     owner_qn = path;
+                } else {
+                    const CBMRegisteredType *owner = c_resolve_field_owner_type(ctx, owner_qn);
+                    if (owner)
+                        ctx->enclosing_class_qn = owner->qualified_name;
                 }
             }
             break;
@@ -6460,7 +6480,7 @@ static void c_process_namespace(CLSPContext *ctx, TSNode ns_node) {
 
     TSNode name_node = ts_node_child_by_field_name(ns_node, "name", 4);
     if (!ts_node_is_null(name_node)) {
-        char *ns_name = c_node_text(ctx, name_node);
+        char *ns_name = cbm_cpp_namespace_segments(ctx->arena, c_node_text(ctx, name_node));
         if (ns_name) {
             if (saved_ns) {
                 ctx->current_namespace = cbm_arena_sprintf(ctx->arena, "%s.%s", saved_ns, ns_name);
@@ -7931,24 +7951,35 @@ static const char *c_scoped_after_module(const char *qn, const char *mod, CBMLan
  *      defs, with no unplaced type sharing its short name (matching #3490).
  *   4. Only one defining module defines that method name on that class (avoids
  *      order-dependent aliasing across platform/test-double implementations). */
+typedef struct {
+    const char *def_module_qn;
+    bool conflict;
+} c_ool_claim_t;
+
+typedef struct {
+    int def_idx;
+    const char *owner_qn;
+    c_ool_claim_t *claim;
+} c_ool_cand_t;
+
 void cbm_c_resolve_out_of_line_methods(CBMLSPDef *defs, int def_count) {
     if (!defs || def_count <= 0) {
         return;
     }
     bool has_type = false;
-    bool has_method = false;
+    int method_count = 0;
     for (int i = 0; i < def_count; i++) {
         if ((defs[i].lang == CBM_LANG_CPP || defs[i].lang == CBM_LANG_CUDA) && defs[i].label &&
             strcmp(defs[i].label, "Method") == 0) {
             defs[i].cpp_decl_owner_qn = NULL;
             if (defs[i].receiver_type && defs[i].def_module_qn && defs[i].short_name) {
-                has_method = true;
+                method_count++;
             }
         } else if (!has_type && c_base_def_is_cpp_type(&defs[i])) {
             has_type = true;
         }
     }
-    if (!has_type || !has_method) {
+    if (!has_type || method_count == 0) {
         return;
     }
 
@@ -7957,9 +7988,11 @@ void cbm_c_resolve_out_of_line_methods(CBMLSPDef *defs, int def_count) {
                          cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0)};
     CBMHashTable *ns_names = cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0);
     CBMHashTable *method_claims = cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0);
+    c_ool_cand_t *cands =
+        (c_ool_cand_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, (size_t)method_count * sizeof(*cands));
     CBMArena tmp;
     cbm_arena_init(&tmp);
-    bool ok = ix.types && ix.scoped && ix.unplaced && ns_names && method_claims;
+    bool ok = ix.types && ix.scoped && ix.unplaced && ns_names && method_claims && cands;
 
     for (int i = 0; ok && i < def_count; i++) {
         ok = c_base_index_add(&ix, &tmp, &defs[i]);
@@ -7969,7 +8002,7 @@ void cbm_c_resolve_out_of_line_methods(CBMLSPDef *defs, int def_count) {
      * namespace name (e.g. `db` from `proj.a.db.Parser`, `util` from
      * `proj.a.util.Helper`), so an out-of-line namespace function stored as
      * Method (`void util::Log() {}`) is never aliased onto a class named
-     * `util`. */
+     * `util`. Lookups use stack buffers; arena copies happen only on insert. */
     for (int i = 0; ok && i < def_count; i++) {
         const CBMLSPDef *d = &defs[i];
         if ((d->lang != CBM_LANG_CPP && d->lang != CBM_LANG_CUDA) || !d->qualified_name ||
@@ -7989,13 +8022,38 @@ void cbm_c_resolve_out_of_line_methods(CBMLSPDef *defs, int def_count) {
         for (const char *dot = strchr(scoped, '.'); dot; dot = strchr(dot + 1, '.')) {
             size_t pref_len = (size_t)(dot - scoped);
             size_t full_len = mod_prefix_len + 1 + pref_len;
-            char *full = cbm_arena_strndup(&tmp, d->qualified_name, full_len);
-            if (!full) {
-                ok = false;
-                break;
+            char full_buf[C_BASE_QN_CAP];
+            const char *full = NULL;
+            if (full_len < sizeof(full_buf)) {
+                memcpy(full_buf, d->qualified_name, full_len);
+                full_buf[full_len] = '\0';
+                full = full_buf;
+            } else {
+                full = cbm_arena_strndup(&tmp, d->qualified_name, full_len);
+                if (!full) {
+                    ok = false;
+                    break;
+                }
             }
-            if (!cbm_ht_get(ix.types, full)) {
-                char *ns_key = cbm_arena_strndup(&tmp, scoped, pref_len);
+            if (cbm_ht_get(ix.types, full)) {
+                continue;
+            }
+            char ns_buf[C_BASE_QN_CAP];
+            const char *ns_probe = NULL;
+            if (pref_len < sizeof(ns_buf)) {
+                memcpy(ns_buf, scoped, pref_len);
+                ns_buf[pref_len] = '\0';
+                ns_probe = ns_buf;
+            } else {
+                ns_probe = cbm_arena_strndup(&tmp, scoped, pref_len);
+                if (!ns_probe) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!cbm_ht_get(ns_names, ns_probe)) {
+                char *ns_key = (ns_probe == ns_buf) ? cbm_arena_strndup(&tmp, scoped, pref_len)
+                                                    : (char *)ns_probe;
                 if (!ns_key) {
                     ok = false;
                     break;
@@ -8005,11 +8063,9 @@ void cbm_c_resolve_out_of_line_methods(CBMLSPDef *defs, int def_count) {
         }
     }
 
-    /* Sentinel indicating >1 defining module claimed (class_qn, method_name). */
-    static const char k_method_claim_conflict = 1;
-    const void *conflict_val = &k_method_claim_conflict;
-
-    /* Pass 1: track defining-module claims per (declaring_class_qn, short_name). */
+    /* Pass 1: track defining-module claims per (declaring_class_qn, short_name)
+     * using stack-buffer lookups and recording candidates once for Pass 2. */
+    int cand_count = 0;
     for (int i = 0; ok && i < def_count; i++) {
         const CBMLSPDef *d = &defs[i];
         if ((d->lang != CBM_LANG_CPP && d->lang != CBM_LANG_CUDA) || !d->label ||
@@ -8034,51 +8090,44 @@ void cbm_c_resolve_out_of_line_methods(CBMLSPDef *defs, int def_count) {
         if (cbm_ht_get(ix.unplaced, short_cls)) {
             continue;
         }
-        char *key = cbm_arena_sprintf(&tmp, "%s\x1f%s", slot->qn, d->short_name);
-        if (!key) {
-            ok = false;
-            break;
+        char key_buf[C_BASE_QN_CAP];
+        int key_len = snprintf(key_buf, sizeof(key_buf), "%s\x1f%s", slot->qn, d->short_name);
+        if (key_len < 0) {
+            continue;
         }
-        const void *prev = cbm_ht_get(method_claims, key);
-        if (!prev) {
-            cbm_ht_set(method_claims, key, (void *)d->def_module_qn);
-        } else if (prev != conflict_val && strcmp((const char *)prev, d->def_module_qn) != 0) {
-            cbm_ht_set(method_claims, key, (void *)conflict_val);
+        const char *key_probe = NULL;
+        if ((size_t)key_len < sizeof(key_buf)) {
+            key_probe = key_buf;
+        } else {
+            key_probe = cbm_arena_sprintf(&tmp, "%s\x1f%s", slot->qn, d->short_name);
+            if (!key_probe) {
+                ok = false;
+                break;
+            }
         }
+        c_ool_claim_t *claim = (c_ool_claim_t *)cbm_ht_get(method_claims, key_probe);
+        if (!claim) {
+            char *stored_key = (key_probe == key_buf)
+                                   ? cbm_arena_strndup(&tmp, key_buf, (size_t)key_len)
+                                   : (char *)key_probe;
+            claim = (c_ool_claim_t *)cbm_arena_alloc(&tmp, sizeof(*claim));
+            if (!stored_key || !claim) {
+                ok = false;
+                break;
+            }
+            claim->def_module_qn = d->def_module_qn;
+            claim->conflict = false;
+            cbm_ht_set(method_claims, stored_key, claim);
+        } else if (!claim->conflict && strcmp(claim->def_module_qn, d->def_module_qn) != 0) {
+            claim->conflict = true;
+        }
+        cands[cand_count++] = (c_ool_cand_t){i, slot->qn, claim};
     }
 
     /* Pass 2: assign cpp_decl_owner_qn only to unambiguous single-module claims. */
-    for (int i = 0; ok && i < def_count; i++) {
-        CBMLSPDef *d = &defs[i];
-        if ((d->lang != CBM_LANG_CPP && d->lang != CBM_LANG_CUDA) || !d->label ||
-            strcmp(d->label, "Method") != 0 || !d->receiver_type || !d->def_module_qn ||
-            !d->short_name) {
-            continue;
-        }
-        if (cbm_ht_get(ix.types, d->receiver_type)) {
-            continue;
-        }
-        const char *scoped = c_scoped_after_module(d->receiver_type, d->def_module_qn, d->lang);
-        if (!scoped || cbm_ht_get(ns_names, scoped)) {
-            continue;
-        }
-        const c_base_slot_t *slot = (const c_base_slot_t *)cbm_ht_get(ix.scoped, scoped);
-        if (!slot || !slot->qn || slot->other || slot->more ||
-            strcmp(slot->qn, d->receiver_type) == 0) {
-            continue;
-        }
-        const char *short_cls = strrchr(scoped, '.');
-        short_cls = short_cls ? short_cls + 1 : scoped;
-        if (cbm_ht_get(ix.unplaced, short_cls)) {
-            continue;
-        }
-        char *key = cbm_arena_sprintf(&tmp, "%s\x1f%s", slot->qn, d->short_name);
-        if (!key) {
-            break;
-        }
-        const void *claim = cbm_ht_get(method_claims, key);
-        if (claim && claim != conflict_val) {
-            d->cpp_decl_owner_qn = slot->qn;
+    for (int k = 0; ok && k < cand_count; k++) {
+        if (!cands[k].claim->conflict) {
+            defs[cands[k].def_idx].cpp_decl_owner_qn = cands[k].owner_qn;
         }
     }
 
@@ -8087,6 +8136,7 @@ void cbm_c_resolve_out_of_line_methods(CBMLSPDef *defs, int def_count) {
     cbm_ht_free(ix.unplaced);
     cbm_ht_free(ns_names);
     cbm_ht_free(method_claims);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, cands);
     cbm_arena_destroy(&tmp);
 }
 

@@ -3327,7 +3327,10 @@ static const char *extract_module_doc(CBMExtractCtx *ctx) {
     return ctx->language == CBM_LANG_RUST ? doc_rust_inner(ctx) : NULL;
 }
 
+static const char *jvm_wrapper_kind(CBMLanguage lang);
 static int find_jvm_modifiers(TSNode node, CBMLanguage lang, TSNode *out, int max);
+static TSNode *wrapper_nodes(CBMArena *a, TSNode node, const char *kind, TSNode *inline_nodes,
+                             int *count);
 
 /* HTTP method names recognized in decorator calls (e.g., @router.post → "POST") */
 static const char *decorator_method_name(const char *attr_text) {
@@ -4591,8 +4594,9 @@ static void aspnet_note_attr(CBMArena *a, TSNode attr, const char *source, aspne
 
 static void aspnet_scan_attrs(CBMArena *a, TSNode owner, const char *source, aspnet_attrs_t *out) {
     memset(out, 0, sizeof(*out));
-    TSNode wrappers[MAX_ATTR_WRAPPERS];
-    int wn = find_jvm_modifiers(owner, CBM_LANG_CSHARP, wrappers, MAX_ATTR_WRAPPERS);
+    TSNode inline_wrappers[MAX_ATTR_WRAPPERS];
+    int wn = 0;
+    TSNode *wrappers = wrapper_nodes(a, owner, "attribute_list", inline_wrappers, &wn);
     for (int w = 0; w < wn; w++) {
         uint32_t cc = ts_node_named_child_count(wrappers[w]);
         for (uint32_t ci = 0; ci < cc; ci++) {
@@ -4807,23 +4811,49 @@ static int count_modifier_annotations(TSNode modifiers, const CBMLangSpec *spec)
 // it here silently dropped every attribute after the first bracket group
 // (#1692). Scanning all children by kind fixes that for C#/PHP and is a
 // no-op change for Java/Kotlin/Swift, where `modifiers` never repeats.
-// Writes up to `max` wrapper nodes into `out`; returns how many were found.
-static int find_jvm_modifiers(TSNode node, CBMLanguage lang, TSNode *out, int max) {
-    const char *wrapper = NULL;
+static const char *jvm_wrapper_kind(CBMLanguage lang) {
     switch (lang) {
     case CBM_LANG_JAVA:
     case CBM_LANG_KOTLIN:
     case CBM_LANG_SWIFT:
-        wrapper = "modifiers";
-        break;
+        return "modifiers";
     case CBM_LANG_CSHARP:
     case CBM_LANG_PHP:
-        wrapper = "attribute_list";
-        break;
+        return "attribute_list";
     default:
-        return 0;
+        return NULL;
     }
-    return cbm_find_children_by_kind(node, wrapper, out, max);
+}
+
+/* Writes up to `max` wrapper nodes into `out`; returns how many were found. */
+static int find_jvm_modifiers(TSNode node, CBMLanguage lang, TSNode *out, int max) {
+    const char *wrapper = jvm_wrapper_kind(lang);
+    return wrapper ? cbm_find_children_by_kind(node, wrapper, out, max) : 0;
+}
+
+/* Every `kind` wrapper of a declaration, however many are stacked. A stack
+ * that fits the caller's MAX_ATTR_WRAPPERS inline slots costs one walk; a
+ * longer one is counted and read into an arena array, so the number of
+ * attribute lists in front of an attribute never decides graph content
+ * (#2388). Only a failed arena allocation (the arena is already out of
+ * memory) falls back to the inline slots. */
+static TSNode *wrapper_nodes(CBMArena *a, TSNode node, const char *kind, TSNode *inline_nodes,
+                             int *count) {
+    int room = MAX_ATTR_WRAPPERS;
+    *count = kind ? cbm_find_children_by_kind(node, kind, inline_nodes, room) : 0;
+    if (*count < room) {
+        return inline_nodes;
+    }
+    int total = cbm_find_children_by_kind(node, kind, NULL, INT_MAX);
+    if (total > room) {
+        TSNode *out = (TSNode *)cbm_arena_alloc(a, sizeof(TSNode) * (size_t)total);
+        if (!out) {
+            return inline_nodes;
+        }
+        *count = cbm_find_children_by_kind(node, kind, out, total);
+        return out;
+    }
+    return inline_nodes;
 }
 
 static bool node_text_is(TSNode n, const char *source, const char *word) {
@@ -4989,12 +5019,13 @@ static const char **extract_decorators(CBMArena *a, TSNode node, const char *sou
         prev = ts_node_prev_sibling(prev);
     }
 
-    TSNode wrappers[MAX_ATTR_WRAPPERS];
+    TSNode inline_wrappers[MAX_ATTR_WRAPPERS];
+    TSNode *wrappers = inline_wrappers;
     int wn = 0;
     int mod_count = 0;
     int child_count = 0;
     if (count == 0) {
-        wn = find_jvm_modifiers(node, lang, wrappers, MAX_ATTR_WRAPPERS);
+        wrappers = wrapper_nodes(a, node, jvm_wrapper_kind(lang), inline_wrappers, &wn);
         for (int w = 0; w < wn; w++) {
             mod_count += count_modifier_annotations(wrappers[w], spec);
         }
@@ -11743,9 +11774,12 @@ static void extract_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec
     if (ts_node_is_null(name_node) && ctx->language == CBM_LANG_OBJC) {
         name_node = cbm_find_child_by_kind(node, "identifier");
     }
-    // Dart: a mixin's name is its first identifier child (no "name" field).
+    // Dart: mixin_declaration and type_alias carry no "name" field.
     if (ts_node_is_null(name_node)) {
         name_node = cbm_dart_mixin_name(ctx->language, node);
+    }
+    if (ts_node_is_null(name_node)) {
+        name_node = cbm_dart_type_alias_name(ctx->language, node);
     }
     // ObjectScript UDL: class name is a `class_name` child (no "name" field).
     if (ts_node_is_null(name_node) && ctx->language == CBM_LANG_OBJECTSCRIPT_UDL) {
@@ -14664,6 +14698,28 @@ static void extract_go_vars(CBMExtractCtx *ctx, TSNode node, CBMArena *a) {
     }
 }
 
+/* Python: the type text of a module's variable (CBMDefTypeFacts.value_type), or
+ * NULL when neither an annotation nor a call of a name gives one. */
+static const char *py_value_type_text(CBMArena *a, TSNode assignment, const char *source) {
+    TSNode type = ts_node_child_by_field_name(assignment, TS_FIELD("type"));
+    if (!ts_node_is_null(type)) {
+        return cbm_node_text(a, type, source);
+    }
+    TSNode value = ts_node_child_by_field_name(assignment, TS_FIELD("right"));
+    if (ts_node_is_null(value) || strcmp(ts_node_type(value), "call") != 0) {
+        return NULL;
+    }
+    TSNode callee = ts_node_child_by_field_name(value, TS_FIELD("function"));
+    TSNode head = callee;
+    while (!ts_node_is_null(head) && strcmp(ts_node_type(head), "attribute") == 0) {
+        head = ts_node_child_by_field_name(head, TS_FIELD("object"));
+    }
+    if (ts_node_is_null(head) || strcmp(ts_node_type(head), "identifier") != 0) {
+        return NULL;
+    }
+    return cbm_arena_sprintf(a, "%s()", cbm_node_text(a, callee, source));
+}
+
 static void extract_vars_mainstream(CBMExtractCtx *ctx, TSNode node, CBMArena *a,
                                     const char *kind) {
     (void)kind;
@@ -14675,7 +14731,16 @@ static void extract_vars_mainstream(CBMExtractCtx *ctx, TSNode node, CBMArena *a
         }
         const char *lt = ts_node_type(left);
         if (strcmp(lt, "identifier") == 0) {
+            int before = ctx->result->defs.count;
             push_var_def(ctx, cbm_node_text(a, left, ctx->source), node);
+            const char *type = ctx->result->defs.count == before + 1 && !ctx->var_parent_class
+                                   ? py_value_type_text(a, node, ctx->source)
+                                   : NULL;
+            CBMDefTypeFacts *facts =
+                type ? def_type_facts(a, &ctx->result->defs.items[before]) : NULL;
+            if (facts) {
+                facts->value_type = type;
+            }
         } else if (strcmp(lt, "pattern_list") == 0 || strcmp(lt, "tuple_pattern") == 0 ||
                    strcmp(lt, "list_pattern") == 0) {
             /* Tuple/list unpacking: `x, y = f()` — emit a Variable def for each
@@ -16127,8 +16192,9 @@ static char *vb_as_clause_type(CBMArena *a, TSNode as_clause, const char *source
  * for a receiver outside the index. */
 static void vb_set_extension_props(CBMArena *a, TSNode decl, const char *source,
                                    CBMDefinition *def) {
-    TSNode wrappers[MAX_ATTR_WRAPPERS];
-    int nw = cbm_find_children_by_kind(decl, "attribute_list", wrappers, MAX_ATTR_WRAPPERS);
+    TSNode inline_wrappers[MAX_ATTR_WRAPPERS];
+    int nw = 0;
+    TSNode *wrappers = wrapper_nodes(a, decl, "attribute_list", inline_wrappers, &nw);
     bool is_ext = false;
     for (int i = 0; i < nw && !is_ext; i++) {
         uint32_t n = ts_node_named_child_count(wrappers[i]);
@@ -17247,6 +17313,9 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const char 
     if (ts_node_is_null(name_node)) {
         name_node = cbm_dart_mixin_name(ctx->language, node);
     }
+    if (ts_node_is_null(name_node)) {
+        name_node = cbm_dart_type_alias_name(ctx->language, node);
+    }
     if (ts_node_is_null(name_node) && ctx->language == CBM_LANG_SWIFT) {
         name_node = cbm_find_child_by_kind(node, "type_identifier");
     }
@@ -17258,6 +17327,9 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const char 
     }
     if (!ts_node_is_null(name_node)) {
         char *cname = cbm_node_text(ctx->arena, name_node, ctx->source);
+        if (cbm_is_namespace_scope_kind(ctx->language, ts_node_type(node))) {
+            cname = cbm_cpp_namespace_segments(ctx->arena, cname);
+        }
         /* C#: the enclosing scope of a generic type's members and nested
          * types is X`1, the QN emit_class_def gives the type (#3357). */
         int arity = ctx->language == CBM_LANG_CSHARP ? cbm_csharp_type_arity(node) : 0;
@@ -18062,6 +18134,49 @@ static void walk_defs(CBMExtractCtx *ctx, TSNode root, const CBMLangSpec *spec, 
     }
 }
 
+/* Counts in `count` the names of a '|'-joined list. */
+static void py_count_names(CBMArena *a, CBMHashTable *count, const char *names) {
+    for (const char *p = names; p && *p;) {
+        const char *bar = strchr(p, '|');
+        size_t len = bar ? (size_t)(bar - p) : strlen(p);
+        const char *name = cbm_arena_strndup(a, p, len);
+        if (name) {
+            cbm_ht_set(count, name, (void *)((uintptr_t)cbm_ht_get(count, name) + 1));
+        }
+        p = bar ? bar + 1 : p + len;
+    }
+}
+
+/* Python: a variable that anything else in the file binds too, in the module or
+ * through `global`, may hold another value than the call before it made. Its
+ * type is dropped; an annotation holds for every binding and stays. */
+static void py_drop_rebound_value_types(CBMExtractCtx *ctx, int first) {
+    const CBMDefArray *defs = &ctx->result->defs;
+    bool any = false;
+    for (int i = first; i < defs->count && !any; i++) {
+        const CBMDefTypeFacts *f = defs->items[i].type_facts;
+        any = f && f->value_type && strchr(f->value_type, '(');
+    }
+    CBMHashTable *count = any ? cbm_ht_create(64) : NULL;
+    if (count) {
+        tf_names_t bound = {.a = ctx->arena, .module = true};
+        py_bind_block(&bound, ctx->root, ctx->source, 0);
+        py_count_names(ctx->arena, count, bound.buf);
+        for (int i = 0; i < first; i++) {
+            const CBMDefTypeFacts *f = defs->items[i].type_facts;
+            py_count_names(ctx->arena, count, f ? f->global_names : NULL);
+        }
+    }
+    for (int i = first; any && i < defs->count; i++) {
+        CBMDefinition *d = &defs->items[i];
+        const char *type = d->type_facts ? d->type_facts->value_type : NULL;
+        if (type && strchr(type, '(') && (!count || (uintptr_t)cbm_ht_get(count, d->name) != 1)) {
+            def_type_facts(ctx->arena, d)->value_type = NULL;
+        }
+    }
+    cbm_ht_free(count);
+}
+
 void cbm_extract_definitions_without_module(CBMExtractCtx *ctx) {
     const CBMLangSpec *spec = cbm_lang_spec(ctx->language);
     if (!spec) {
@@ -18078,7 +18193,13 @@ void cbm_extract_definitions_without_module(CBMExtractCtx *ctx) {
     }
 
     // Extract module-level variables
-    extract_variables(ctx, ctx->root, spec);
+    if (ctx->language == CBM_LANG_PYTHON) {
+        int first = ctx->result->defs.count;
+        extract_variables(ctx, ctx->root, spec);
+        py_drop_rebound_value_types(ctx, first);
+    } else {
+        extract_variables(ctx, ctx->root, spec);
+    }
 
     // Rust methods live in separate impl_item nodes extracted after their
     // struct, so the per-class-body fence cannot see a field/method name

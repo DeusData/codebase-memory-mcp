@@ -184,12 +184,14 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
         /* A C member name binds through the type of its object, published by
          * the C LSP as field-owner rows, and through nothing else: the bare
          * member name must never reach the short-name registry below. */
+        bool by_owner =
+            cbm_c_member_binds_by_owner(cbm_c_member_rule_file(lang, rel), usage->is_member_access);
         if (usage->kind == CBM_USAGE_VALUE &&
-            cbm_c_member_binds_by_owner(cbm_c_member_rule_file(lang, rel),
-                                        usage->is_member_access)) {
+            (by_owner || lang == CBM_LANG_CPP || lang == CBM_LANG_RUST)) {
             cbm_pipeline_lsp_field_cursor_t owners = cbm_pipeline_lsp_field_cursor(
                 &result->resolved_calls, field_index_ready ? &field_index : NULL,
                 usage->enclosing_func_qn, usage->ref_name);
+            owners.site_end_byte = by_owner ? 0 : usage->site_end_byte;
             char member_esc[CBM_SZ_256];
             cbm_json_escape(member_esc, sizeof(member_esc), usage->ref_name);
             char member_props[CBM_SZ_512];
@@ -197,16 +199,17 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
             const CBMResolvedCall *owner;
             bool typed = false;
             while ((owner = cbm_pipeline_lsp_field_next(&owners)) != NULL) {
-                typed = true;
                 const cbm_gbuf_node_t *field =
                     cbm_pipeline_lsp_field_node(ctx->gbuf, ctx->project_name, owner);
+                typed = typed || by_owner || field ||
+                        !cbm_str_starts_with(owner->callee_qn, ctx->project_name);
                 if (!field || field->id == src->id) {
                     continue;
                 }
                 cbm_gbuf_insert_edge(ctx->gbuf, src->id, field->id, "USAGE", member_props);
                 resolved++;
             }
-            if (!typed) {
+            if (!typed && by_owner) {
                 /* The LSP could not type the object: only a member name the
                  * project holds exactly once may still bind. */
                 const char *only = cbm_registry_unique_field_qn(ctx->registry, usage->ref_name);
@@ -218,7 +221,9 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
                     resolved++;
                 }
             }
-            continue;
+            if (typed || by_owner) {
+                continue;
+            }
         }
 
         const cbm_gbuf_node_t *tgt = NULL;
@@ -297,9 +302,10 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
                 (lang == CBM_LANG_SQL)
                     ? cbm_registry_resolve_lineage(ctx->registry, usage->ref_name, module_qn,
                                                    imp_keys, imp_vals, imp_count)
-                    : cbm_registry_resolve_ref(ctx->registry, usage->ref_name, module_qn, imp_keys,
-                                               imp_vals, imp_count, lang,
-                                               cbm_pipeline_caller_is_test(src, rel, lang));
+                    : cbm_registry_resolve_ref_scoped(
+                          ctx->registry, ctx->gbuf, usage->ref_name, cbm_usage_own_first(usage),
+                          usage->enclosing_func_qn, module_qn, imp_keys, imp_vals, imp_count, lang,
+                          cbm_pipeline_caller_is_test(src, rel, lang));
             if (!res.qualified_name || res.qualified_name[0] == '\0') {
                 continue;
             }
@@ -463,24 +469,28 @@ static int resolve_rw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result
         }
 
         /* C member read/write: same owner join as resolve_usage_edges. */
-        if (cbm_c_member_binds_by_owner(cbm_c_member_rule_file(lang, rel), rw->is_member_access)) {
+        bool by_owner =
+            cbm_c_member_binds_by_owner(cbm_c_member_rule_file(lang, rel), rw->is_member_access);
+        if (by_owner || lang == CBM_LANG_CPP || (lang == CBM_LANG_RUST && rw->is_member_access)) {
             cbm_pipeline_lsp_field_cursor_t owners = cbm_pipeline_lsp_field_cursor(
                 &result->resolved_calls, field_index_ready ? &field_index : NULL,
                 rw->enclosing_func_qn, rw->var_name);
+            owners.site_start_byte = by_owner ? 0 : rw->site_start_byte;
             const char *member_edge = rw->is_write ? "WRITES" : "READS";
             const CBMResolvedCall *owner;
             bool typed = false;
             while ((owner = cbm_pipeline_lsp_field_next(&owners)) != NULL) {
-                typed = true;
                 const cbm_gbuf_node_t *field =
                     cbm_pipeline_lsp_field_node(ctx->gbuf, ctx->project_name, owner);
+                typed = typed || by_owner || field ||
+                        !cbm_str_starts_with(owner->callee_qn, ctx->project_name);
                 if (!field || field->id == src->id) {
                     continue;
                 }
                 cbm_gbuf_insert_edge(ctx->gbuf, src->id, field->id, member_edge, "{}");
                 resolved++;
             }
-            if (!typed) {
+            if (!typed && by_owner) {
                 const char *only = cbm_registry_unique_field_qn(ctx->registry, rw->var_name);
                 const cbm_gbuf_node_t *field = only ? cbm_gbuf_find_by_qn(ctx->gbuf, only) : NULL;
                 if (field && field->id != src->id &&
@@ -490,12 +500,15 @@ static int resolve_rw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result
                     resolved++;
                 }
             }
-            continue;
+            if (typed || by_owner) {
+                continue;
+            }
         }
 
-        cbm_resolution_t res =
-            cbm_registry_resolve_ref(ctx->registry, rw->var_name, module_qn, imp_keys, imp_vals,
-                                     imp_count, lang, cbm_pipeline_caller_is_test(src, rel, lang));
+        cbm_resolution_t res = cbm_registry_resolve_ref_scoped(
+            ctx->registry, ctx->gbuf, rw->var_name, !rw->of_other_type, rw->enclosing_func_qn,
+            module_qn, imp_keys, imp_vals, imp_count, lang,
+            cbm_pipeline_caller_is_test(src, rel, lang));
         if (!res.qualified_name || res.qualified_name[0] == '\0') {
             continue;
         }

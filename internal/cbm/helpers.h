@@ -278,6 +278,11 @@ TSNode cbm_cpp_class_template_scope(TSNode scope, const char *source);
 
 bool cbm_cpp_namespace_listed(const char *list, const char *name, size_t len);
 size_t cbm_cpp_namespace_names_fill(const CBMExtractCtx *ctx, char *out, size_t cap);
+
+/* Java and Kotlin, `receiver.name`: whether the receiver is written like a type
+ * (names joined by dots, the last with a capital first letter) that is none of
+ * the classes around `scope_qn`, the definition it stands in. */
+bool cbm_jvm_other_type(const CBMExtractCtx *ctx, TSNode receiver, const char *scope_qn);
 bool cbm_cpp_file_declares_namespace(CBMExtractCtx *ctx, const char *name);
 /* The dotted path of every namespace the file opens, separated by spaces
  * (CBMFileResult.cpp_namespaces); NULL when the file opens no named namespace. */
@@ -303,6 +308,10 @@ TSNode cbm_find_child_by_kind(TSNode parent, const char *kind);
 // the grammar gives no `name` field: its first identifier child. A null node
 // for every other node and language.
 TSNode cbm_dart_mixin_name(CBMLanguage lang, TSNode node);
+/* Dart `type_alias` carries no `name` field. Return the declared alias
+ * `type_identifier` for both modern (`typedef Name<T> = RHS;`) and legacy
+ * function-typedef (`typedef [Ret] Name<T>(...);`) forms, else null. */
+TSNode cbm_dart_type_alias_name(CBMLanguage lang, TSNode node);
 
 // ObjectScript `Do obj.M()` / `Job obj.M()`: grammar v1.9.15+ hides the old
 // `method_call` wrapper, so its receiver and `oref_method` sit directly under
@@ -311,10 +320,10 @@ TSNode cbm_dart_mixin_name(CBMLanguage lang, TSNode node);
 bool cbm_objectscript_is_instance_call(TSNode node);
 
 // Find every child node matching `kind` (unlike cbm_find_child_by_kind,
-// which stops at the first match). Writes up to `max` nodes into `out`;
-// returns how many were found. Repeated sibling nodes of the same kind are
-// common in some grammars (e.g. C#/PHP stack each `[Attr]` as its own
-// attribute_list child) — see #1692.
+// which stops at the first match). Writes up to `max` nodes into `out` (NULL
+// only counts); returns how many were found. Repeated sibling nodes of the
+// same kind are common in some grammars (e.g. C#/PHP stack each `[Attr]` as
+// its own attribute_list child), see #1692.
 int cbm_find_children_by_kind(TSNode parent, const char *kind, TSNode *out, int max);
 
 /* --- Lisp-family shared gates ---------------------------------------------
@@ -359,6 +368,10 @@ bool cbm_is_call_site(CBMLanguage lang, TSNode node, const char **call_types);
  * turning their children into class methods. Shared by definition and unified
  * walks so TS/TSX scope attribution cannot drift. */
 bool cbm_is_namespace_scope_kind(CBMLanguage lang, const char *kind);
+/* The QN segments a C++ namespace_definition's `name` text opens: `a::b` and
+ * `a::inline b` are `a.b`, as `namespace a { namespace b {} }` spells it. A
+ * name without "::" is returned as it is. */
+char *cbm_cpp_namespace_segments(CBMArena *a, char *name);
 /* OCaml module_binding: its module_name child (null node otherwise). */
 TSNode cbm_ocaml_module_binding_name(CBMLanguage lang, TSNode node);
 

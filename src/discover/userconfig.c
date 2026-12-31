@@ -7,6 +7,8 @@
  *            (falls back to ~/.config/codebase-memory-mcp/config.json)
  *   Project: {repo_root}/.codebase-memory.json
  *
+ * The project file can also have public_paths (cbm_userconfig_public_paths).
+ *
  * Project config wins over global. Unknown language values warn and are
  * skipped (fail-open). Missing files are silently ignored.
  */
@@ -530,6 +532,73 @@ cbm_userconfig_source_state_t cbm_userconfig_project_source(const cbm_userconfig
             *len = source->len;
     }
     return source->state;
+}
+
+/* Project setting read by cbm_userconfig_public_paths. */
+#define PUBLIC_PATHS_KEY "public_paths"
+
+/* A path is copied as a C string, so a NUL would cut it to another path. */
+static bool is_url_path(yyjson_val *val) {
+    const char *text = yyjson_get_str(val);
+    size_t len = yyjson_get_len(val);
+    if (!text || text[0] != '/') {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        if ((unsigned char)text[i] < ' ') {
+            return false;
+        }
+    }
+    return true;
+}
+
+int cbm_userconfig_public_paths(const char *repo_path, CBMArena *arena, cbm_public_path_t **out,
+                                cbm_userconfig_warn_fn warn, const void *warn_ctx) {
+    *out = NULL;
+    if (!repo_path || !repo_path[0]) {
+        return 0;
+    }
+    cbm_userconfig_t *cfg = cbm_userconfig_load_with_source(repo_path);
+    if (!cfg) {
+        return CBM_NOT_FOUND;
+    }
+    const char *bytes = NULL;
+    size_t len = 0;
+    (void)cbm_userconfig_project_source(cfg, &bytes, &len);
+    yyjson_doc *doc = bytes ? yyjson_read(bytes, len, 0) : NULL;
+    yyjson_val *paths = yyjson_obj_get(yyjson_doc_get_root(doc), PUBLIC_PATHS_KEY);
+    if (paths && !yyjson_is_obj(paths) && warn) {
+        warn(warn_ctx, "public_paths_not_an_object", NULL);
+    }
+    int count = 0;
+    size_t size = yyjson_obj_size(paths);
+    if (size > 0) {
+        *out = cbm_arena_alloc(arena, size * sizeof(**out));
+        count = *out ? 0 : CBM_NOT_FOUND;
+    }
+    yyjson_obj_iter iter = yyjson_obj_iter_with(paths);
+    yyjson_val *key;
+    while (count >= 0 && (key = yyjson_obj_iter_next(&iter)) != NULL) {
+        const char *public_path = yyjson_get_str(key);
+        yyjson_val *local = yyjson_obj_iter_get_val(key);
+        const char *local_path = yyjson_get_str(local);
+        if (!is_url_path(key) || !is_url_path(local)) {
+            if (warn) {
+                warn(warn_ctx, "public_path_invalid", public_path);
+            }
+            continue;
+        }
+        cbm_public_path_t one = {.public_path = cbm_arena_strdup(arena, public_path),
+                                 .local_path = cbm_arena_strdup(arena, local_path)};
+        if (one.public_path && one.local_path) {
+            (*out)[count++] = one;
+        } else {
+            count = CBM_NOT_FOUND;
+        }
+    }
+    yyjson_doc_free(doc);
+    cbm_userconfig_free(cfg);
+    return count;
 }
 
 CBMLanguage cbm_userconfig_lookup(const cbm_userconfig_t *cfg, const char *ext) {

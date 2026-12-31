@@ -591,9 +591,7 @@ void cbm_sem_corpus_add_doc(cbm_sem_corpus_t *corpus, const char **tokens, int c
     corpus->doc_token_counts[doc_idx] = count;
 
     /* Per-doc unique set for IDF */
-    int *seen =
-        cbm_calloc(CBM_MEM_CLASS_SEMANTIC,
-                   ((size_t)corpus->entry_cap + (size_t)count + CORPUS_INIT_CAP) * sizeof(int));
+    int *seen = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)count * sizeof(int));
     int seen_count = 0;
 
     for (int i = 0; i < count; i++) {

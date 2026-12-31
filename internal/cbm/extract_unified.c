@@ -1494,10 +1494,12 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const WalkS
     if (ts_node_is_null(name_node) && ctx->language == CBM_LANG_OBJC) {
         name_node = cbm_find_child_by_kind(node, "identifier");
     }
-    /* Dart: a mixin's name has no `name` field either (cbm_dart_mixin_name),
-     * the same hole for the same reason. */
+    /* Dart: mixin_declaration and type_alias carry no `name` field. */
     if (ts_node_is_null(name_node)) {
         name_node = cbm_dart_mixin_name(ctx->language, node);
+    }
+    if (ts_node_is_null(name_node)) {
+        name_node = cbm_dart_type_alias_name(ctx->language, node);
     }
     /* Rust: impl_item has no `name` field; the implementing type is in the `type`
      * field (`impl Calc {...}` / `impl Trait for Calc {...}` both -> Calc). The
@@ -1534,6 +1536,10 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const WalkS
         if (lt) {
             *lt = '\0';
         }
+    }
+
+    if (cbm_is_namespace_scope_kind(ctx->language, ts_node_type(node))) {
+        name = cbm_cpp_namespace_segments(ctx->arena, name);
     }
 
     /* C#: a generic type's QN carries its arity (X`1), as the def walk names
@@ -3508,6 +3514,10 @@ void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope) {
     state.scope_capacity = MAX_SCOPES;
     state.lexical_scopes = state.inline_lexical_scopes;
     state.lexical_scope_capacity = INLINE_LEXICAL_SCOPES;
+    state.ns_aliases = state.inline_ns_aliases;
+    state.ns_alias_capacity = CBM_NS_ALIAS_INLINE;
+    state.ns_alias_slots = state.inline_ns_alias_slots;
+    state.ns_alias_slot_capacity = CBM_NS_ALIAS_SLOT_INLINE;
     state.py_param_slots = state.inline_py_param_slots;
     state.py_param_slot_capacity = INLINE_PY_PARAM_SLOTS;
     state.py_param_slot_used = 0;
@@ -3654,6 +3664,7 @@ void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope) {
          * alone from the node the budget stopped at */
         cbm_scope_walk_rest(scope, &cursor, depth);
     }
+    cbm_ns_alias_release(&state);
     ts_tree_cursor_delete(&occurrence_cursor);
     ts_tree_cursor_delete(&cursor);
 }

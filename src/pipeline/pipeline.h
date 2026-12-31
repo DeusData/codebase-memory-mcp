@@ -648,6 +648,15 @@ bool cbm_go_suppress_bare_init_bind(bool is_go, bool is_member, const char *name
 bool cbm_go_suppress_non_test_to_test(CBMLanguage lang, const char *caller_file,
                                       const char *target_file, const char *strategy);
 
+/* Python: a guess by name alone (suffix_match / unique_name / field_type_hint /
+ * fuzzy) from production code onto a definition in a test file
+ * (cbm_is_test_file). Production code does not call its tests, and one that
+ * does imports them, which is no guess. `caller_is_test`:
+ * cbm_pipeline_caller_is_test of the caller. Pure; unit-tested in
+ * test_registry.c; wired in pass_calls.c and pass_parallel.c. */
+bool cbm_python_suppress_guess_into_tests(CBMLanguage lang, bool caller_is_test,
+                                          const char *target_file, const char *strategy);
+
 /* Import-binding counterpart (#2127). True when the callee's root identifier
  * is bound by an import of this file whose module chain contradicts the
  * resolved target (`from unittest.mock import patch; patch()` must not bind a
@@ -688,6 +697,15 @@ bool cbm_vb6_same_file_ref(CBMLanguage caller_lang, const char *caller_rel,
  * which every `.h` is parsed as) legitimately reference their own members
  * bare inside method bodies. Pure; unit-tested in test_registry.c. */
 bool cbm_suppress_bare_field_ref(CBMLanguage lang, bool is_member_access, const char *target_label);
+
+/* False when `type_text`, the declared type of a C++ data member, says that
+ * the member cannot be a function: a number, or a class template such as
+ * `Array1D<double>`. `grid(i)` on such a member reads an element through
+ * operator(), as VB indexing does; it does not call the member. True for a
+ * function pointer, for `std::function<...>` and its kin, and for a plain type
+ * name, which may be a typedef of either. Pure; unit-tested in
+ * test_registry.c. */
+bool cbm_cpp_field_type_callable(const char *type_text);
 
 /* What to do with a call whose registry resolution landed on a Field node.
  * Pure; unit-tested in test_registry.c. */
@@ -816,9 +834,10 @@ int cbm_registry_size(const cbm_registry_t *r);
  * Returns count of matches. */
 int cbm_registry_find_ending_with(const cbm_registry_t *r, const char *suffix, const char ***out);
 
-/* Check if candidate QN's module prefix is reachable via any import value. */
+/* Check if candidate QN's module prefix is reachable via any import value of a
+ * file in `lang`. */
 bool cbm_registry_is_import_reachable(const char *candidate_qn, const char **import_vals,
-                                      int import_count);
+                                      int import_count, CBMLanguage lang);
 
 /* Fuzzy resolve: match callee by bare function name (last segment after dots).
  * Returns result with ok=true if found, ok=false if not.

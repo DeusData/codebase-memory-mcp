@@ -6894,26 +6894,49 @@ static int file_query(cbm_store_t *s, const char *const *parts, int nparts, cons
     return CBM_STORE_OK;
 }
 
+/* The files with an edge into a target file, up to the list of those and after
+ * it. CROSS JOIN pins nodes-first (see the delta snapshot query: the free
+ * planner walks every project edge instead). */
+#define DEPFILE_BY_EDGE                             \
+    "SELECT DISTINCT src.file_path FROM nodes tgt"  \
+    " CROSS JOIN edges e ON e.target_id = tgt.id"   \
+    " CROSS JOIN nodes src ON e.source_id = src.id" \
+    " WHERE tgt.project = ?1 AND tgt.file_path IN ("
+/* Structural containment is not resolution: a Folder/Project container (whose
+ * file_path is a properties placeholder, not a real file) or a CONTAINS_* edge
+ * says nothing about who consumed the target's definitions, and the closure
+ * planner would otherwise decline on a "dependent" no discovery can ever
+ * produce. */
+#define DEPFILE_BY_EDGE_REST                                  \
+    ") AND src.file_path <> '' AND src.file_path IS NOT NULL" \
+    " AND src.label NOT IN ('Folder','Project')"              \
+    " AND e.type NOT IN ('CONTAINS_FILE','CONTAINS_FOLDER')"
+
 int cbm_store_get_dependent_files(cbm_store_t *s, const char *project,
-                                  const char *const *target_files, int target_count, char ***out,
-                                  int *out_count) {
+                                  const char *const *target_files, int target_count,
+                                  bool registrars, char ***out, int *out_count) {
     static const char *const parts[] = {
-        /* CROSS JOIN pins nodes-first (see the delta snapshot query: the
-         * free planner walks every project edge instead). */
-        "SELECT DISTINCT src.file_path FROM nodes tgt"
-        " CROSS JOIN edges e ON e.target_id = tgt.id"
-        " CROSS JOIN nodes src ON e.source_id = src.id"
-        " WHERE tgt.project = ?1 AND tgt.file_path IN (",
-        /* Structural containment is not resolution: a Folder/Project
-         * container (whose file_path is a properties placeholder, not a real
-         * file) or a CONTAINS_* edge says nothing about who consumed the
-         * target's definitions, and the closure planner would otherwise
-         * decline on a "dependent" no discovery can ever produce. */
-        ") AND src.file_path <> '' AND src.file_path IS NOT NULL"
-        " AND src.label NOT IN ('Folder','Project')"
-        " AND e.type NOT IN ('CONTAINS_FILE','CONTAINS_FOLDER')"};
-    return file_query(s, parts, 2, "dependent_files prepare", project, target_files, target_count,
-                      out, out_count);
+        DEPFILE_BY_EDGE,
+        DEPFILE_BY_EDGE_REST
+        /* The files that register a Route with a handler in the file. A
+         * framework may name it in a string ('UserController@show'), and then
+         * no edge leads into the handler's file. Each Route is looked at once,
+         * and each name by its index: every handler against every registration
+         * of its Route would be quadratic in the handlers of one path. The
+         * plus sign keeps the last list off the index of the files, which the
+         * planner takes for the better one when most files hold one node. */
+        " UNION SELECT reg.file_path FROM (SELECT DISTINCT e.target_id AS id FROM nodes h"
+        " CROSS JOIN edges e ON e.source_id = h.id"
+        " WHERE h.project = ?1 AND e.type = 'HANDLES' AND h.file_path IN (",
+        ")) route CROSS JOIN edges e ON e.target_id = route.id AND e.type = 'CALLS'"
+        " CROSS JOIN " CBM_SQL_REGISTERED_HANDLERS " name"
+        " CROSS JOIN nodes h ON h.project = ?1 AND h.qualified_name = name.value"
+        " CROSS JOIN nodes reg ON reg.id = e.source_id WHERE +h.file_path IN (",
+        ")"};
+    static const char *const by_edge[] = {DEPFILE_BY_EDGE, DEPFILE_BY_EDGE_REST};
+    return file_query(s, registrars ? parts : by_edge, registrars ? 4 : PAIR_LEN,
+                      "dependent_files prepare", project, target_files, target_count, out,
+                      out_count);
 }
 
 int cbm_store_get_variant_partner_files(cbm_store_t *s, const char *project,
@@ -6992,10 +7015,10 @@ int cbm_store_find_edges_by_url_path(cbm_store_t *s, const char *project, const 
 
     /* Search properties JSON for url_path containing keyword */
     char like_pattern[CBM_SZ_512];
-    snprintf(like_pattern, sizeof(like_pattern), "%%\"url_path\":\"%%%s%%\"%%", keyword);
+    snprintf(like_pattern, sizeof(like_pattern), "%%%s%%", keyword);
 
     const char *sql = "SELECT id, project, source_id, target_id, type, properties FROM edges "
-                      "WHERE project = ?1 AND properties LIKE ?2";
+                      "WHERE project = ?1 AND url_path_gen >= '' AND url_path_gen LIKE ?2";
 
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL);
@@ -7353,24 +7376,41 @@ static char *make_like_hint(const char *literal) {
     return buf;
 }
 
+static bool search_has_degree_filter(const cbm_search_params_t *p) {
+    return p->min_degree >= 0 || p->max_degree >= 0 || p->has_in_degree_filter;
+}
+
 static void search_apply_degree_filter(char *sql, size_t sql_sz, const cbm_search_params_t *p) {
-    bool has_degree_filter = (p->min_degree >= 0 || p->max_degree >= 0);
-    if (!has_degree_filter) {
+    if (!search_has_degree_filter(p)) {
+        return;
+    }
+    /* Filter on the projected counts so the adjacency and SQL paths use
+     * the same predicate for both the total and the requested page. */
+    const struct {
+        const char *predicate;
+        int bound;
+    } filters[] = {
+        {"(in_deg + out_deg) >= ", p->min_degree},
+        {"(in_deg + out_deg) <= ", p->max_degree},
+        {"in_deg >= ", p->has_in_degree_filter ? p->min_in_degree : -1},
+        {"in_deg <= ", p->has_in_degree_filter ? p->max_in_degree : -1},
+    };
+    /* The four fixed predicates, integer bounds and separators fit here.
+     * Advance by the bytes stored, even if a future predicate is longer. */
+    char conditions[CBM_SZ_256] = "";
+    for (size_t i = 0; i < sizeof(filters) / sizeof(filters[0]); i++) {
+        if (filters[i].bound >= 0) {
+            size_t used = strlen(conditions);
+            (void)snprintf(conditions + used, sizeof(conditions) - used, "%s%s%d",
+                           used ? " AND " : "", filters[i].predicate, filters[i].bound);
+        }
+    }
+    if (!conditions[0]) {
         return;
     }
     char inner_sql[CBM_SZ_4K];
     snprintf(inner_sql, sizeof(inner_sql), "%s", sql);
-    if (p->min_degree >= 0 && p->max_degree >= 0) {
-        snprintf(sql, sql_sz,
-                 "SELECT * FROM (%s) WHERE (in_deg + out_deg) >= %d AND (in_deg + out_deg) <= %d",
-                 inner_sql, p->min_degree, p->max_degree);
-    } else if (p->min_degree >= 0) {
-        snprintf(sql, sql_sz, "SELECT * FROM (%s) WHERE (in_deg + out_deg) >= %d", inner_sql,
-                 p->min_degree);
-    } else {
-        snprintf(sql, sql_sz, "SELECT * FROM (%s) WHERE (in_deg + out_deg) <= %d", inner_sql,
-                 p->max_degree);
-    }
+    (void)snprintf(sql, sql_sz, "SELECT * FROM (%s) WHERE %s", inner_sql, conditions);
 }
 
 /* Append a WHERE clause fragment, joining with AND if not the first. */
@@ -7551,13 +7591,22 @@ static void search_where_advanced(const cbm_search_params_t *params, char *where
         where_bind_text(binds, bind_idx, params->relationship);
     }
     if (params->exclude_entry_points) {
-        /* Exclude nodes with no inbound CALLS but at least one outbound CALLS.
-         * Dead code (degree=0) is NOT excluded — only true entry points. */
-        *wlen = where_append(where, where_sz, *wlen, nparams,
-                             "NOT (NOT EXISTS(SELECT 1 FROM edges e WHERE e.target_id = n.id "
-                             "AND e.type = 'CALLS') "
-                             "AND EXISTS(SELECT 1 FROM edges e2 WHERE e2.source_id = n.id "
-                             "AND e2.type = 'CALLS'))");
+        /* Exclude:
+         * 1. Nodes explicitly marked is_entry_point or is_test in properties
+         *    (covers main, JS/TS exports, and test functions even when max_degree=0).
+         * 2. Unmarked call-graph roots with no inbound CALLS and at least one
+         *    outbound CALLS. Unmarked isolated nodes (degree=0) remain visible. */
+        *wlen =
+            where_append(where, where_sz, *wlen, nparams,
+                         "NOT (CASE WHEN n.properties IS NOT NULL AND n.properties != '{}' "
+                         "AND json_valid(n.properties) "
+                         "THEN (COALESCE(json_extract(n.properties, '$.is_entry_point'), 0) = 1 "
+                         "OR COALESCE(json_extract(n.properties, '$.is_test'), 0) = 1) "
+                         "ELSE 0 END) "
+                         "AND NOT (NOT EXISTS(SELECT 1 FROM edges e WHERE e.target_id = n.id "
+                         "AND e.type = 'CALLS') "
+                         "AND EXISTS(SELECT 1 FROM edges e2 WHERE e2.source_id = n.id "
+                         "AND e2.type = 'CALLS'))");
     }
     if (params->exclude_labels) {
         char excl_clause[CBM_SZ_512];
@@ -7610,7 +7659,7 @@ static int search_name_ranges(const cbm_search_params_t *p, search_name_ranges_t
     r->count = 0;
     /* Without the project the index cannot seek the name; degree filters wrap
      * the query in a subselect this rewrite leaves alone. */
-    if (!p->project || !p->name_pattern || p->min_degree >= 0 || p->max_degree >= 0) {
+    if (!p->project || !p->name_pattern || search_has_degree_filter(p)) {
         return 0;
     }
     char prefix[ST_NAME_RANGE_PREFIX];
@@ -7833,7 +7882,7 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
      * Functions on the kernel: two B-tree seeks each, 1.9 s per pass). The
      * adjacency layer answers them from RAM; the query is otherwise the same,
      * so filter, order, page and total are unchanged. */
-    bool has_degree_filter = (params->min_degree >= 0 || params->max_degree >= 0);
+    bool has_degree_filter = search_has_degree_filter(params);
     if (has_degree_filter && store_graph_mem(s)) {
         select_cols = "SELECT n.id, n.project, n.label, n.name, n.qualified_name, "
                       "n.file_path, n.start_line, n.end_line, n.properties, "
@@ -13624,7 +13673,7 @@ static void vs_lex_add(vs_lex_words_t *w, const char *word) {
 }
 
 /* One keyword's words for the word channel: its identifier runs
- * ([A-Za-z0-9_], as search_graph's query mode reads them), lowercased so that
+ * ([A-Za-z0-9_], the ASCII words of search_graph's query mode), lowercased so that
  * FTS5's uppercase operators cannot be spelled. `_` stays inside a run: FTS5
  * tokenizes a bareword itself, so url_for is the phrase "url for". Stopwords
  * are left out when another word of the keyword remains, as on the vector side. */
@@ -13951,6 +14000,25 @@ static int vs_tests_last(cbm_store_t *s, vs_cand_t *cands, int n, int upto,
     return rc;
 }
 
+/* Empty searches have no candidate buffer to partition or advance. Break
+ * ties within each group, including equal scores promoted into the top K. */
+static int vs_rank_tests_last(cbm_store_t *s, vs_cand_t *cands, int total, int requested,
+                              cbm_node_test_fn tests_last) {
+    if (total == 0) {
+        return CBM_STORE_OK;
+    }
+    int ncode = 0;
+    int nwalked = 0;
+    int rc = vs_tests_last(s, cands, total, requested, tests_last, &ncode, &nwalked);
+    if (rc == CBM_STORE_OK) {
+        rc = vs_break_ties(s, cands, ncode, requested, NULL, 0);
+    }
+    if (rc == CBM_STORE_OK && ncode < requested) {
+        rc = vs_break_ties(s, cands + ncode, nwalked - ncode, requested - ncode, NULL, 0);
+    }
+    return rc;
+}
+
 /* Display fields for the first `count` ranked candidates. */
 static int vs_materialize(cbm_store_t *s, const vs_cand_t *cands, int count,
                           cbm_vector_result_t **out) {
@@ -14060,17 +14128,7 @@ int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **ke
         rc = vs_rank(&cands, nvec, lex, nlex, &total);
     }
     if (rc == CBM_STORE_OK && tests_last) {
-        /* Ties are ordered within each group: tests leaving the top can bring
-         * up a run of equal scores that lay below it. */
-        int ncode = 0;
-        int nwalked = 0;
-        rc = vs_tests_last(s, cands, total, requested, tests_last, &ncode, &nwalked);
-        if (rc == CBM_STORE_OK) {
-            rc = vs_break_ties(s, cands, ncode, requested, NULL, 0);
-        }
-        if (rc == CBM_STORE_OK && ncode < requested) {
-            rc = vs_break_ties(s, cands + ncode, nwalked - ncode, requested - ncode, NULL, 0);
-        }
+        rc = vs_rank_tests_last(s, cands, total, requested, tests_last);
     } else if (rc == CBM_STORE_OK && nlex > 0) {
         rc = vs_break_ties(s, cands, total, requested, NULL, 0);
     }

@@ -2332,7 +2332,7 @@ static void handle_layout(cbm_http_conn_t *c, const cbm_http_req_t *req) {
             cbm_http_replyf(c, 500, g_cors_json, "{\"error\":\"region computation failed\"}");
             return;
         }
-        cbm_http_replyf(c, 200, g_cors_json, "%s", regions_json);
+        cbm_http_reply_buf(c, 200, g_cors_json, regions_json, strlen(regions_json));
         cbm_free(CBM_MEM_CLASS_OTHER, regions_json);
         return;
     }
@@ -2363,7 +2363,7 @@ static void handle_layout(cbm_http_conn_t *c, const cbm_http_req_t *req) {
             cbm_http_replyf(c, 500, g_cors_json, "{\"error\":\"JSON serialization failed\"}");
             return;
         }
-        cbm_http_replyf(c, 200, g_cors_json, "%s", scoped_json);
+        cbm_http_reply_buf(c, 200, g_cors_json, scoped_json, strlen(scoped_json));
         cbm_layout_free_json(scoped_json);
         return;
     }
@@ -2399,7 +2399,7 @@ static void handle_layout(cbm_http_conn_t *c, const cbm_http_req_t *req) {
      * the CODE graph — a graph=missed request already IS the miss graph. */
     if (linked_count == 0 && missed_graph) {
         cbm_store_close(store);
-        cbm_http_replyf(c, 200, g_cors_json, "%s", primary_json);
+        cbm_http_reply_buf(c, 200, g_cors_json, primary_json, strlen(primary_json));
         cbm_layout_free_json(primary_json);
         return;
     }
@@ -2526,7 +2526,9 @@ static void handle_layout(cbm_http_conn_t *c, const cbm_http_req_t *req) {
                 sqlite3_bind_text(eq, 2, linked[li], -1, SQLITE_STATIC);
 
                 sqlite3_stmt *lookup = NULL;
-                sqlite3_prepare_v2(lp_db, "SELECT id FROM nodes WHERE qualified_name = ?1 LIMIT 1",
+                sqlite3_prepare_v2(lp_db,
+                                   "SELECT id FROM nodes WHERE project = ?2 "
+                                   "AND qualified_name = ?1 LIMIT 1",
                                    -1, &lookup, NULL);
 
                 while (sqlite3_step(eq) == SQLITE_ROW) {
@@ -2539,6 +2541,7 @@ static void handle_layout(cbm_http_conn_t *c, const cbm_http_req_t *req) {
                     sqlite3_reset(lookup);
                     sqlite3_clear_bindings(lookup);
                     sqlite3_bind_text(lookup, 1, qn, -1, SQLITE_STATIC);
+                    sqlite3_bind_text(lookup, 2, linked[li], -1, SQLITE_STATIC);
                     if (sqlite3_step(lookup) != SQLITE_ROW) {
                         continue;
                     }
@@ -2573,7 +2576,7 @@ static void handle_layout(cbm_http_conn_t *c, const cbm_http_req_t *req) {
     yyjson_mut_doc_free(mdoc);
 
     if (final_json) {
-        cbm_http_replyf(c, 200, g_cors_json, "%s", final_json);
+        cbm_http_reply_buf(c, 200, g_cors_json, final_json, len);
         free(final_json);
     } else {
         cbm_http_replyf(c, 500, g_cors_json, "{\"error\":\"JSON write failed\"}");

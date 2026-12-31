@@ -42,8 +42,10 @@ typedef struct cbm_store_read_scope cbm_store_read_scope_t;
  *      re-extract.
  *   7  #2993: lsp_surface rows record the repository files a C-family file's
  *      #include lookup read (`included_files`); an incremental run
- *      re-extracts the file when one of them changes. */
-#define CBM_INDEX_FORMAT_VERSION 7
+ *      re-extracts the file when one of them changes.
+ *   8  C++ `namespace a::b {}` opens two QN segments (<file>.a.b.f), as
+ *      `namespace a { namespace b {} }` does -- no longer <file>.a::b.f. */
+#define CBM_INDEX_FORMAT_VERSION 8
 #define CBM_STORE_CANCELLED (-3)
 #define CBM_STORE_SCAN_LIMIT (-4)
 #define CBM_STORE_CALLBACK_ERR (-5)
@@ -190,16 +192,25 @@ int cbm_store_get_lsp_surfaces(cbm_store_t *s, const char *project, cbm_lsp_surf
 int cbm_store_delete_lsp_surfaces(cbm_store_t *s, const char *project);
 void cbm_store_free_lsp_surfaces(cbm_lsp_surface_row_t *rows, int count);
 
+/* For a FROM clause: one row for each name in the `handlers` of the edges row
+ * `e`, the CALLS edge of a route registration (cbm_gbuf_note_handler).
+ * json_each stops the whole statement on a text that is no JSON, and SQLite
+ * does not promise in which order it tests the terms of a WHERE; a CASE does. */
+#define CBM_SQL_REGISTERED_HANDLERS                                                              \
+    "json_each(CASE WHEN instr(e.properties, '\"handlers\":[') > 0 AND json_valid(e.properties)" \
+    " THEN e.properties ELSE '{}' END, '$.handlers')"
+
 /* Reverse-dependency lookup for closure-repair routing: the DISTINCT
  * file_paths of nodes with at least one edge INTO a node of any file in
- * target_files, excluding the target files themselves. This is "who consumed
- * these files' definitions" as recorded by the previous generation — served
- * by idx_edges_target + idx_nodes_file, so cost tracks the result size, not
- * the graph size. out gets a malloc'd array of malloc'd strings; free with
+ * target_files or, with `registrars`, with a route registration that names a
+ * handler there, excluding the target files themselves. This is "who consumed
+ * these files' definitions" as recorded by the previous generation — served by
+ * idx_edges_target + idx_nodes_file, so cost tracks the result size, not the
+ * graph size. out gets a malloc'd array of malloc'd strings; free with
  * cbm_store_free_dependent_files. */
 int cbm_store_get_dependent_files(cbm_store_t *s, const char *project,
-                                  const char *const *target_files, int target_count, char ***out,
-                                  int *out_count);
+                                  const char *const *target_files, int target_count,
+                                  bool registrars, char ***out, int *out_count);
 void cbm_store_free_dependent_files(char **files, int count);
 
 /* Variant partners for closure-repair routing: the files that write another
@@ -261,6 +272,11 @@ typedef struct {
      * other labels last. Use (name, id) within each tier, even without other
      * filters. Off by default, so existing callers retain plain name order. */
     bool prefer_definitions;
+    /* Zero-initialized callers leave incoming degree unconstrained. When
+     * enabled, each bound is inclusive and -1 means no bound on that side. */
+    bool has_in_degree_filter;
+    int min_in_degree;
+    int max_in_degree;
 } cbm_search_params_t;
 
 typedef struct {

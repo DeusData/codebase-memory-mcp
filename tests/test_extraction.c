@@ -377,6 +377,253 @@ TEST(extract_cpp_namespace_alias_call_is_named_by_its_target) {
     PASS();
 }
 
+/* #2388: namespace alias expansion must not stop after 16 aliases. Test the
+ * exact boundary (15..18) plus a 200-alias file (both LF and CRLF) with
+ * chained aliases and prefix/global-qualifier decoys that must stay untouched. */
+static int check_cpp_ns_alias_count(int n, const char *eol) {
+    size_t cap = (size_t)(n + 16) * 160;
+    char *src = (char *)malloc(cap);
+    ASSERT_NOT_NULL(src);
+    size_t pos = 0;
+    for (int i = 0; i < n; i++) {
+        int w = snprintf(src + pos, cap - pos, "namespace a%d = ns%d;%s", i, i, eol);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+        pos += (size_t)w;
+    }
+    int w = snprintf(src + pos, cap - pos,
+                     "namespace chain = a%d::sub;%s"
+                     "namespace bare_chain = a%d;%s"
+                     "int go() {%s",
+                     n - 1, eol, n - 1, eol, eol);
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+    pos += (size_t)w;
+    for (int i = 0; i < n; i++) {
+        w = snprintf(src + pos, cap - pos, "  a%d::target();%s", i, eol);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+        pos += (size_t)w;
+    }
+    w = snprintf(src + pos, cap - pos,
+                 "  chain::leaf();%s"
+                 "  bare_chain::direct();%s"
+                 "  a0_extra::target();%s"
+                 "  ::a0::target();%s"
+                 "  elsewhere::target();%s"
+                 "  return 0;%s}%s",
+                 eol, eol, eol, eol, eol, eol, eol);
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "proj", "src/many_aliases.cpp");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->calls.count, n + 5);
+    for (int i = 0; i < n; i++) {
+        char want[64];
+        char raw[64];
+        snprintf(want, sizeof(want), "ns%d::target", i);
+        snprintf(raw, sizeof(raw), "a%d::target", i);
+        ASSERT_EQ(count_calls_named(r, want), 1);
+        ASSERT_EQ(count_calls_named(r, raw), 0);
+    }
+    char want_chain[64];
+    char want_bare[64];
+    snprintf(want_chain, sizeof(want_chain), "ns%d::sub::leaf", n - 1);
+    snprintf(want_bare, sizeof(want_bare), "ns%d::direct", n - 1);
+    ASSERT_EQ(count_calls_named(r, want_chain), 1);
+    ASSERT_EQ(count_calls_named(r, "chain::leaf"), 0);
+    ASSERT_EQ(count_calls_named(r, want_bare), 1);
+    ASSERT_EQ(count_calls_named(r, "bare_chain::direct"), 0);
+    ASSERT_EQ(count_calls_named(r, "a0_extra::target"), 1);
+    ASSERT_EQ(count_calls_named(r, "::a0::target"), 1);
+    ASSERT_EQ(count_calls_named(r, "elsewhere::target"), 1);
+    cbm_free_result(r);
+    return 0;
+}
+
+TEST(extract_cpp_namespace_aliases_past_sixteen_boundary) {
+    static const int counts[] = {15, 16, 17, 18, 200};
+    for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); i++) {
+        if (check_cpp_ns_alias_count(counts[i], "\n") != 0) {
+            return 1;
+        }
+    }
+    if (check_cpp_ns_alias_count(200, "\r\n") != 0) {
+        return 1;
+    }
+    PASS();
+}
+
+/* Each `namespace a = a::b;` would name a longer target than the one before; the
+ * expanded name stops growing at a fixed length. */
+TEST(extract_cpp_self_extending_namespace_alias_stays_short) {
+    enum { N = 2000 };
+    size_t cap = (size_t)N * 20 + 128;
+    char *src = malloc(cap);
+    ASSERT_NOT_NULL(src);
+    size_t pos = 0;
+    for (int i = 0; i < N; i++) {
+        pos += (size_t)snprintf(src + pos, cap - pos, "namespace a = a::b;\n");
+    }
+    (void)snprintf(src + pos, cap - pos, "void f() { a::g(); }\n");
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "a.cpp");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(r->calls.count, 1);
+    ASSERT_LT((int)strlen(r->calls.items[0].callee_name), 1100);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_cpp_scoped_namespace_aliases_retire_and_restore_past_sixteen) {
+    enum { SEQ_FUNCS = 24, PAD_ALIASES = 18 };
+    size_t cap = 16384;
+    char *src = (char *)malloc(cap);
+    ASSERT_NOT_NULL(src);
+    size_t pos = 0;
+    int w = snprintf(src + pos, cap - pos, "namespace shared = outer_ns;\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+    pos += (size_t)w;
+    for (int i = 0; i < SEQ_FUNCS; i++) {
+        w = snprintf(src + pos, cap - pos,
+                     "int fn_%d() { namespace loc_%d = tgt_%d; return loc_%d::run(); }\n", i, i, i,
+                     i);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+        pos += (size_t)w;
+    }
+    for (int i = 0; i < PAD_ALIASES; i++) {
+        w = snprintf(src + pos, cap - pos, "namespace pad_%d = pns_%d;\n", i, i);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+        pos += (size_t)w;
+    }
+    w = snprintf(src + pos, cap - pos,
+                 "int leaked() { loc_0::run(); return loc_23::run(); }\n"
+                 "int shadowed() {\n"
+                 "  {\n"
+                 "    namespace shared = inner_ns;\n"
+                 "    shared::inner_hit();\n"
+                 "  }\n"
+                 "  shared::outer_restored();\n"
+                 "  {\n"
+                 "    namespace shared = shared::nested;\n"
+                 "    shared::self_hit();\n"
+                 "  }\n"
+                 "  shared::after_self();\n"
+                 "  {\n"
+                 "    namespace shared = grow_ns;\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+    pos += (size_t)w;
+    for (int i = 0; i < 40; i++) {
+        w = snprintf(src + pos, cap - pos, "    namespace blk_%d = bns_%d;\n", i, i);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+        pos += (size_t)w;
+    }
+    w = snprintf(src + pos, cap - pos,
+                 "    shared::during_grow();\n"
+                 "    blk_39::inside_grow();\n"
+                 "  }\n"
+                 "  shared::after_grow();\n"
+                 "  blk_39::after_grow();\n"
+                 "  return pad_17::done();\n"
+                 "}\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "proj", "src/scoped_aliases.cpp");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    for (int i = 0; i < SEQ_FUNCS; i++) {
+        char want[64];
+        snprintf(want, sizeof(want), "tgt_%d::run", i);
+        ASSERT_EQ(count_calls_named(r, want), 1);
+    }
+    ASSERT_EQ(count_calls_named(r, "loc_0::run"), 1);
+    ASSERT_EQ(count_calls_named(r, "loc_23::run"), 1);
+    ASSERT_EQ(count_calls_named(r, "inner_ns::inner_hit"), 1);
+    ASSERT_EQ(count_calls_named(r, "outer_ns::inner_hit"), 0);
+    ASSERT_EQ(count_calls_named(r, "outer_ns::outer_restored"), 1);
+    ASSERT_EQ(count_calls_named(r, "inner_ns::outer_restored"), 0);
+    ASSERT_EQ(count_calls_named(r, "outer_ns::nested::self_hit"), 1);
+    ASSERT_EQ(count_calls_named(r, "outer_ns::after_self"), 1);
+    ASSERT_EQ(count_calls_named(r, "grow_ns::during_grow"), 1);
+    ASSERT_EQ(count_calls_named(r, "bns_39::inside_grow"), 1);
+    ASSERT_EQ(count_calls_named(r, "outer_ns::after_grow"), 1);
+    ASSERT_EQ(count_calls_named(r, "grow_ns::after_grow"), 0);
+    ASSERT_EQ(count_calls_named(r, "blk_39::after_grow"), 1);
+    ASSERT_EQ(count_calls_named(r, "pns_17::done"), 1);
+    ASSERT_EQ(count_calls_named(r, "pad_17::done"), 0);
+    ASSERT_EQ(r->calls.count, SEQ_FUNCS + 11);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_cuda_namespace_aliases_past_sixteen) {
+    enum { N = 20 };
+    char src[4096];
+    size_t pos = 0;
+    for (int i = 0; i < N; i++) {
+        int w = snprintf(src + pos, sizeof(src) - pos, "namespace g%d = gpu%d;\n", i, i);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < sizeof(src));
+        pos += (size_t)w;
+    }
+    int w = snprintf(src + pos, sizeof(src) - pos,
+                     "namespace ch = g19::sub;\n"
+                     "__global__ void run() {\n"
+                     "  g0::launch();\n"
+                     "  g16::launch();\n"
+                     "  g19::launch();\n"
+                     "  ch::launch();\n"
+                     "  g19_other::launch();\n"
+                     "}\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < sizeof(src));
+    CBMFileResult *r = extract(src, CBM_LANG_CUDA, "proj", "src/kernel.cu");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->calls.count, 5);
+    ASSERT_EQ(count_calls_named(r, "gpu0::launch"), 1);
+    ASSERT_EQ(count_calls_named(r, "gpu16::launch"), 1);
+    ASSERT_EQ(count_calls_named(r, "gpu19::launch"), 1);
+    ASSERT_EQ(count_calls_named(r, "gpu19::sub::launch"), 1);
+    ASSERT_EQ(count_calls_named(r, "g19::launch"), 0);
+    ASSERT_EQ(count_calls_named(r, "g19_other::launch"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_cpp_namespace_alias_ignores_comments_and_broken_target) {
+    CBMFileResult *r = extract("namespace /* before */ c1 = target_one::sub;\n"
+                               "namespace c2 = target_two::sub /* after */;\n"
+                               "namespace /* a */ c3 /* b */ = /* c */ target_three // eol\n"
+                               ";\n"
+                               "namespace dup = first_ns;\n"
+                               "namespace dup = second_ns;\n"
+                               "int ok() {\n"
+                               "  c1::go();\n"
+                               "  c2::go();\n"
+                               "  c3::go();\n"
+                               "  dup::go();\n"
+                               "  return 0;\n"
+                               "}\n",
+                               CBM_LANG_CPP, "proj", "src/comment_alias.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->calls.count, 4);
+    ASSERT_EQ(count_calls_named(r, "target_one::sub::go"), 1);
+    ASSERT_EQ(count_calls_named(r, "target_two::sub::go"), 1);
+    ASSERT_EQ(count_calls_named(r, "target_three::go"), 1);
+    ASSERT_EQ(count_calls_named(r, "second_ns::go"), 1);
+    ASSERT_EQ(count_calls_named(r, "first_ns::go"), 0);
+    ASSERT_EQ(count_calls_named(r, "c1::go"), 0);
+    ASSERT_EQ(count_calls_named(r, "/* after */::go"), 0);
+    cbm_free_result(r);
+
+    CBMFileResult *broken = extract("namespace bad /* comment */ = ;\n"
+                                    "int keep() { return bad::go(); }\n",
+                                    CBM_LANG_CPP, "proj", "src/broken_alias.cpp");
+    ASSERT_NOT_NULL(broken);
+    ASSERT_EQ(count_calls_named(broken, "bad::go"), 1);
+    ASSERT_EQ(count_calls_named(broken, "/* comment */::go"), 0);
+    cbm_free_result(broken);
+    PASS();
+}
+
 TEST(extract_cpp_macros_issue375) {
     CBMFileResult *r = extract("#define MAX(a, b) ((a) > (b) ? (a) : (b))\n"
                                "#define PI 3.14159\n"
@@ -2208,6 +2455,62 @@ TEST(dart_mixin_members) {
     PASS();
 }
 
+/* #3011: Dart typedef declarations (modern `typedef Name = RHS;` and legacy
+ * function typedefs `typedef [Ret] Name<T>(...);`) are indexed as Type nodes,
+ * never misread as the return type, and do not emit a self-USAGE on the
+ * declared alias name while keeping RHS type references intact. */
+TEST(dart_typedef_extraction_issue3011) {
+    const char *src = "class Payload {}\n"
+                      "class Result {}\n"
+                      "/// Handles incoming messages.\n"
+                      "typedef Handler = void Function(String message);\n"
+                      "typedef JsonMap<T> = Map<String, T>;\n"
+                      "typedef PayloadList = List<Payload>;\n"
+                      "typedef void VoidCallback(String msg);\n"
+                      "typedef Result Transform<T>(Payload input, T extra);\n"
+                      "typedef BareCallback(int x);\n";
+    CBMFileResult *r = extract(src, CBM_LANG_DART, "t", "lib/repro.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+
+    static const char *const want_types[] = {
+        "Handler", "JsonMap", "PayloadList", "VoidCallback", "Transform", "BareCallback",
+    };
+    for (size_t i = 0; i < sizeof(want_types) / sizeof(want_types[0]); i++) {
+        ASSERT(has_def(r, "Type", want_types[i]));
+    }
+    /* Return types must never be emitted as typedef names. */
+    ASSERT_FALSE(has_def(r, "Type", "Result"));
+    ASSERT_FALSE(has_def(r, "Type", "void"));
+    ASSERT_FALSE(has_def(r, "Type", "int"));
+    /* Qualified names follow the file's module prefix. */
+    bool handler_qn_ok = false;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && strcmp(d->name, "Handler") == 0) {
+            ASSERT_STR_EQ(d->label, "Type");
+            ASSERT_STR_EQ(d->qualified_name, "t.lib.repro.Handler");
+            handler_qn_ok = true;
+        }
+    }
+    ASSERT_TRUE(handler_qn_ok);
+    /* Declared typedef names must not emit self-USAGE entries, while RHS
+     * references to Payload/Result remain present. */
+    bool payload_used = false;
+    for (int i = 0; i < r->usages.count; i++) {
+        const char *rn = r->usages.items[i].ref_name;
+        for (size_t k = 0; k < sizeof(want_types) / sizeof(want_types[0]); k++) {
+            ASSERT_FALSE(rn && strcmp(rn, want_types[k]) == 0);
+        }
+        if (rn && strcmp(rn, "Payload") == 0) {
+            payload_used = true;
+        }
+    }
+    ASSERT_TRUE(payload_used);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* The call named `callee` that starts on `line`, or NULL. */
 static const CBMCall *dart_call_at(const CBMFileResult *r, const char *callee, int line) {
     for (int i = 0; i < r->calls.count; i++) {
@@ -2367,11 +2670,7 @@ TEST(dart_call_bound_with_and_without_an_error) {
         uint64_t fallbacks = cbm_usage_slow_parent_fallback_test_count();
         ASSERT_NOT_NULL(r);
         ASSERT_EQ(r->tree_has_error, k == 1);
-        if (k == 0) {
-            ASSERT_EQ(fallbacks, 0);
-        } else {
-            ASSERT_TRUE(fallbacks > 0);
-        }
+        ASSERT_EQ(fallbacks, 0);
         for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
             const CBMCall *c = dart_call_at(r, want[i].callee, want[i].line);
             ASSERT_NOT_NULL(c);
@@ -4147,6 +4446,83 @@ TEST(bash_heredoc_line_starting_with_delimiter_is_content) {
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
     ASSERT_FALSE(r->parse_incomplete);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #1626: a block opened on the heredoc's own line starts after the heredoc. The
+ * grammar read the heredoc text as the block's commands and never closed the
+ * heredoc, so every later function was missing, often with no parse gap. */
+TEST(bash_heredoc_before_open_block_issue1626) {
+    static const char *const heads[] = {
+        "python3 <<PY | while IFS='|' read -r name value; do\n"
+        "for i in range(3):\n    print(f\"item{i}|{i}\")\nPY\n"
+        "  consume \"$name\"\ndone\n",
+        "cat <<'PY' | while read -r name\n$(ghost) it's\nPY\ndo\n  consume \"$name\"\ndone\n",
+        "cat <<PY | {\nghost (\nPY\n  consume x\n}\n",
+        "cat <<PY && {\nghost (\nPY\n  consume x\n}\n",
+        "cat <<PY || (\nghost (\nPY\n  consume x\n)\n",
+        "if cat <<PY; then\nghost (\nPY\n  consume x\nfi\n",
+        "cat <<PY | if read -r n; then\nghost (\nPY\n  consume x\nfi\n",
+        "cat <<PY |\nghost (\nPY\n  consume x\n",
+        "run() {\n\tcat <<-PY | while read -r n; do\n\t\tghost (\n\tPY\n\t\tconsume x\n\tdone\n}\n",
+        "cat <<PY 3<<\"B\" | while read n; do\nghost (\nPY\nghost )\nB\n  consume x\ndone\n",
+        "cat <<PY | while read -r n; do\r\nghost (\r\nPY\r\n  consume x\r\ndone\r\n",
+    };
+    for (size_t i = 0; i < sizeof(heads) / sizeof(heads[0]); i++) {
+        char source[1024];
+        snprintf(source, sizeof(source), "%safter() {\n  tail_call\n}\n", heads[i]);
+        CBMFileResult *r = extract(source, CBM_LANG_BASH, "t", "feed.sh");
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        ASSERT_FALSE(r->parse_incomplete);
+        ASSERT_FALSE(r->parse_unusable);
+        ASSERT(has_def(r, "Function", "after"));
+        ASSERT(has_call(r, "consume"));
+        ASSERT(has_call(r, "tail_call"));
+        ASSERT_FALSE(has_call(r, "ghost"));
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
+/* The heredoc view keeps what bash runs inside a body, and leaves heredocs that
+ * already parse, and `<<` that is only text, alone. */
+TEST(bash_heredoc_view_keeps_the_rest_issue1626) {
+    CBMFileResult *r = extract("# usage: cat <<EOF | feed.sh\n"
+                               "before() {\n"
+                               "  cat <<EOF\n"
+                               "plain $(in_plain)\n"
+                               "EOF\n"
+                               "}\n"
+                               "cat <<EOF | while read -r n; do\n"
+                               "text $(in_piped a) \\$(ghost) $((1 + 2)) $(outer \"$(inner)\")\n"
+                               "at ${BRACED}/x$PLAIN\n"
+                               "$FIRST\n"
+                               "EOF\n"
+                               "  consume \"$n\"\n"
+                               "done\n"
+                               "wc -c <<<\"$n\" | cat\n"
+                               "after() {\n"
+                               "  echo ok\n"
+                               "}\n",
+                               CBM_LANG_BASH, "t", "feed.sh");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT(has_def(r, "Function", "before"));
+    ASSERT(has_def(r, "Function", "after"));
+    ASSERT(has_call(r, "in_plain"));
+    ASSERT(has_call(r, "in_piped"));
+    ASSERT(has_call(r, "outer"));
+    ASSERT(has_call(r, "inner"));
+    ASSERT_FALSE(has_call(r, "ghost"));
+    ASSERT(count_usages_named(r, "BRACED"));
+    ASSERT(count_usages_named(r, "PLAIN"));
+    for (int i = 0; i < r->defs.count; i++) {
+        if (r->defs.items[i].name && strcmp(r->defs.items[i].name, "after") == 0) {
+            ASSERT_EQ(r->defs.items[i].start_line, 15);
+        }
+    }
     cbm_free_result(r);
     PASS();
 }
@@ -9195,6 +9571,39 @@ TEST(cpp_variadic_and_template_template_class_methods_belong_to_the_class) {
         ASSERT_STR_EQ(parent, owner_qn);
     }
     cbm_free_result(r);
+    PASS();
+}
+
+/* `namespace a::b {}` is `namespace a { namespace b {} }`: both spellings give
+ * the members, and the calls in their bodies, the same qualified name. */
+TEST(cpp_joined_namespace_is_one_scope_per_name) {
+    static const char *const sources[] = {
+        "namespace a { namespace b { void f() {} void g() { f(); } struct S { void m(); }; } }\n",
+        "namespace a::b { void f() {} void g() { f(); } struct S { void m(); }; }\n",
+        "namespace a :: b { void f() {} void g() { f(); } struct S { void m(); }; }\n",
+        "namespace a::inline b { void f() {} void g() { f(); } struct S { void m(); }; }\n",
+    };
+    for (size_t s = 0; s < sizeof(sources) / sizeof(sources[0]); s++) {
+        CBMFileResult *r = extract(sources[s], CBM_LANG_CPP, "t", "m.cpp");
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        int function = 0;
+        int type = 0;
+        int caller = 0;
+        for (int i = 0; i < r->defs.count; i++) {
+            const char *qn = r->defs.items[i].qualified_name;
+            function += qn && strcmp(qn, "t.m.a.b.f") == 0;
+            type += qn && strcmp(qn, "t.m.a.b.S") == 0;
+        }
+        for (int i = 0; i < r->calls.count; i++) {
+            const char *owner = r->calls.items[i].enclosing_func_qn;
+            caller += owner && strcmp(owner, "t.m.a.b.g") == 0;
+        }
+        cbm_free_result(r);
+        ASSERT_EQ(function, 1);
+        ASSERT_EQ(type, 1);
+        ASSERT_EQ(caller, 1);
+    }
     PASS();
 }
 
@@ -14971,8 +15380,10 @@ TEST(extract_flag_exempt_method_call_not_flagged_is_method) {
 /* Python receiver-aware flag (#1276; same intent as the Perl and TS/JS flags).
  * Pins BOTH directions: an unknown receiver (a parameter, or an attribute of
  * self) IS flagged so the resolver can suppress a weak short-name match, while
- * self/cls/super() and import-bound receivers — Python's canonical cross-file
- * call shape — are NOT, so their true edges survive. */
+ * self/cls and import-bound receivers — Python's canonical cross-file call
+ * shape — are NOT, so their true edges survive. super() is flagged: the LSP
+ * answers it for a base class of the project, and a base of a library has no
+ * member here. */
 TEST(extract_python_member_call_flags_is_method) {
     CBMFileResult *r = extract("from pkg import helper\n"
                                "import tools as toolkit\n"
@@ -15011,7 +15422,7 @@ TEST(extract_python_member_call_flags_is_method) {
             ASSERT_FALSE(r->calls.items[i].is_method);
         } else if (strstr(cn, "render") != NULL) {
             super_call++;
-            ASSERT_FALSE(r->calls.items[i].is_method);
+            ASSERT_TRUE(r->calls.items[i].is_method);
         } else if (strcmp(cn, "helper.compute") == 0) {
             imported_module++;
             ASSERT_FALSE(r->calls.items[i].is_method);
@@ -19689,6 +20100,69 @@ TEST(extract_python_deep_default_parent_climbs_are_linear) {
     ASSERT_LTE(slow_parents[1], slow_parents[0] * 3U + 64U);
     PASS();
 }
+
+/* Recording a binding climbs from its name three times, to the function around it
+ * or to the root: is it a parameter, a function's name, a class's name? With
+ * ts_node_parent each step descends from the ROOT, so in a chain
+ * `n0 = n1 = ... = 1`, whose names stand each a level deeper than the one before,
+ * a line of 8.5 KB took 34 s and one of 31 KB did not end. The climb takes the
+ * walk's own path, with an error in the file too; the counter records every climb
+ * that does not. */
+TEST(extract_binding_climbs_use_the_walk_cursor) {
+    enum { NAMES = 200 };
+    static const struct {
+        CBMLanguage language;
+        const char *file;
+        const char *before;
+        const char *after;
+    } cases[] = {
+        {CBM_LANG_PYTHON, "chain.py", "def f():\n    ", " = 1\n    show(n0, n199)\n"},
+        {CBM_LANG_RUBY, "chain.rb", "def f\n  ", " = 1\n  show(n0, n199)\nend\n"},
+        {CBM_LANG_ELIXIR, "chain.ex", "defmodule A do\n  def f do\n    ",
+         " = 1\n    show(n0, n199)\n  end\nend\n"},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (int error = 0; error <= 1; error++) {
+            char source[4096];
+            size_t length = strlen(cases[i].before);
+            memcpy(source, cases[i].before, length);
+            for (int n = 0; n < NAMES; n++) {
+                char name[16];
+                size_t part = (size_t)snprintf(name, sizeof(name), "%sn%d", n ? " = " : "", n);
+                memcpy(source + length, name, part);
+                length += part;
+            }
+            const char *const tail[] = {cases[i].after, error ? "x = (\n" : ""};
+            for (int k = 0; k < 2; k++) {
+                memcpy(source + length, tail[k], strlen(tail[k]) + 1U);
+                length += strlen(tail[k]);
+            }
+            cbm_usage_field_lookup_test_reset();
+            CBMFileResult *r = cbm_extract_file(source, (int)length, cases[i].language, "proj",
+                                                cases[i].file, 0, NULL, NULL);
+            ASSERT_NOT_NULL(r);
+            uint64_t slow = cbm_usage_slow_parent_fallback_test_count();
+            /* Anti-vacuous: the chain's first and last name are bound here. */
+            int bound = 0;
+            for (int u = 0; u < r->usages.count; u++) {
+                const CBMUsage *usage = &r->usages.items[u];
+                bound +=
+                    usage->ref_name && usage->semantic_reference_local_shadow &&
+                    (strcmp(usage->ref_name, "n0") == 0 || strcmp(usage->ref_name, "n199") == 0);
+            }
+            bool ok = r->tree_has_error == (error != 0) && bound == 2 && slow == 0;
+            if (!ok) {
+                printf("  %s: error %d, bound %d, slow climbs %llu\n", cases[i].file,
+                       r->tree_has_error, bound, (unsigned long long)slow);
+                wrong++;
+            }
+            cbm_free_result(r);
+        }
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
 #endif
 
 /* ===================================================================
@@ -20579,6 +21053,52 @@ TEST(iris_export_xml_multi_class) {
     ASSERT(count == 2);
     ASSERT(strstr(udl[0], "Test.First") != NULL || strstr(udl[1], "Test.First") != NULL);
     ASSERT(strstr(udl[0], "Test.Second") != NULL || strstr(udl[1], "Test.Second") != NULL);
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+static __attribute__((noinline)) unsigned char iris_dirty_stack_for_test(void) {
+    unsigned char pad[24576];
+    volatile unsigned char *p = pad;
+    for (size_t i = 0; i < sizeof(pad); i++)
+        p[i] = 'Z';
+    return p[sizeof(pad) - 1];
+}
+
+TEST(iris_export_xml_long_property_parameter_nul_terminated) {
+    char body[301];
+    memset(body, 'A', 300);
+    body[300] = '\0';
+
+    char xml[1024];
+    int xml_len = snprintf(xml, sizeof(xml),
+                           "<?xml version=\"1.0\"?>\n"
+                           "<Export generator=\"Cache\" version=\"25\">\n"
+                           "<Class name=\"Test.LongParam\">\n"
+                           "<Property name=\"P\">\n"
+                           "<Parameter name=\"BIG\">%s</Parameter>\n"
+                           "</Property>\n"
+                           "</Class>\n"
+                           "</Export>\n",
+                           body);
+    ASSERT(xml_len > 0 && xml_len < (int)sizeof(xml));
+
+    ASSERT(iris_dirty_stack_for_test() == 'Z');
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    int count = 0;
+    char **udl = cbm_iris_export_to_udl(&arena, xml, xml_len, &count);
+    ASSERT_NOT_NULL(udl);
+    ASSERT(count == 1);
+
+    char val255[256];
+    memset(val255, 'A', 255);
+    val255[255] = '\0';
+    char expected[280];
+    snprintf(expected, sizeof(expected), "Property P(BIG = %s);", val255);
+    ASSERT(strstr(udl[0], expected) != NULL);
+
     cbm_arena_destroy(&arena);
     PASS();
 }
@@ -22556,6 +23076,296 @@ TEST(python_namespace_facts_distinguish_all_operations_and_unknowns) {
     PASS();
 }
 
+/* An import keeps its name past a statement that runs code when nothing in the
+ * module can take the name away (extract_imports.c, "Imports that keep their
+ * name"). Each source follows `from .m import F`; the answer is for F. */
+static int py_facts_settled(const CBMFileResult *r, CBMPyNamespaceFactKind kind, const char *name) {
+    for (int i = 0; r && i < r->py_namespace.count; i++) {
+        const CBMPyNamespaceFact *f = &r->py_namespace.items[i];
+        if (f->kind == kind && (!name || (f->local_name && strcmp(f->local_name, name) == 0)))
+            return (f->flags & CBM_PY_NS_SETTLED) != 0;
+    }
+    return -1;
+}
+
+TEST(python_namespace_facts_settled_imports) {
+    static const char *const kept[] = {
+        "logger = logging.getLogger(__name__)\n",
+        "class E(Exception):\n    F = 1\n",
+        "def g(x: Optional[int], F=None):\n    F = 1\n    return F\n",
+        "names = a + b\n__all__ = names + ['c']\n",
+        "for i in range(3):\n    print(i)\n",
+        "try:\n    import json\nexcept ImportError as e:\n    json = None\n",
+        "with open('x') as fh:\n    data = fh.read()\n",
+        "print(F=1)\nC.F = 1\n",
+        "x = [F for F in range(3)]\n",
+        "x = globals()['F'], globals().get('F'), 'F' in globals()\n",
+        "names = locals()\nfor n in __all__:\n    setattr(names[n], '__module__', 'p')\n",
+        "x = '%(F)s' % globals()\ny = dict(**globals())\nprint(sorted(globals()))\n",
+        "exec('F = 1', {})\n",
+        "x = sys.modules[__name__].F\ny = getattr(sys.modules[__name__], 'F')\n",
+        "x = sys.modules[__name__].__dict__['F']\n",
+        "x = sys._getframe(0).f_globals['F']\n",
+        "sys.modules['other'] = None\nsys.modules.setdefault('a.b', None)\n",
+        "class M(B):\n    locals()['F'] = 1\n    def g(self, k):\n        self.modules[k] = 1\n",
+        "x = importlib.import_module('other')\nx.F = 1\n",
+        ("print(1)\ndef g(globals=None):\n    ns = globals or f(1).f_globals\n"
+         "    n = ns and ns.get('n') or 'x'\n    print(f'{n}')\n"),
+        "print(1)\ndef g(o):\n    vars(o)['F'] = 1\n    locals()['F'] = 2\n",
+        "print(1)\ndef g():\n    global H\n    H = 1\n",
+        "print(1)\ndef __getattr__(name):\n    raise AttributeError(name)\n",
+        "print(1)\nF: object\n",
+        "def go(names):\n    pass\ngo(locals())\nlogger = f()\n", /* a call proved harmless */
+        "exec('F = 1', globals={})\n",
+        "x = inspect.getmembers(sys.modules[__name__])\ny = builtins.len(globals())\n",
+        "if x:\n    import pkg.sub as m\n    m.F = 1\n",
+        "from .m import modules, load as import_module\nmodules.a = import_module('x')\n",
+        "vars = f()\nprint(vars)\n",
+        "m = sys.modules\nx = m['other']\nx.F = 1\ndel m['a.b']\nprint(m[__name__].F)\n",
+        "from sys import modules as m\nm['other'].F = 1\nfor k in list(m):\n    print(k)\n",
+        "print(1)\nclass C:\n    def __init__(self, modules):\n        self.modules = modules\n",
+        "print(sys)\nclass C:\n    modules = app.modules\n",
+        "print(1)\ndef g(vars, c):\n    x = vars\n    return eval(c, {'x': x})\n",
+        /* a lazy import that keeps what it was asked for: never a name that is there */
+        ("print(1)\ndef __getattr__(name):\n    if name not in LAZY:\n"
+         "        raise AttributeError(name)\n    globals()[name] = v = load(name)\n    return "
+         "v\n"),
+        ("print(1)\ndef __getattr__(name):\n    def keep(v):\n        globals()[name] = v\n"
+         "    keep(load(name))\n"),
+        ("print(1)\ndef __getattr__(key: str):\n    v = load(key=LAZY[key]).key\n"
+         "    globals()[key] = v\n    return v\n"),
+    };
+    static const char *const open[] = {
+        "globals()['x'] = 1\n",
+        "globals().update({})\n",
+        "g(globals())\n",
+        "d = globals()\nd['x'] = 1\n",
+        "d = globals()\n(d or {})['x'] = 1\n",
+        "d = globals()\nd |= {'x': 1}\n",
+        "d = globals()\ne = d\ndel e['x']\n",
+        "a = b = globals()\n",
+        "x = [globals()]\n",
+        "locals()['x'] = 1\n",
+        "vars()['x'] = 1\n",
+        "vars(sys.modules[__name__])['x'] = 1\n",
+        "class C:\n    globals()['x'] = 1\n",
+        "print(1)\ndef g():\n    return globals()\n",
+        "print(1)\ndef g(ns=None):\n    ns = ns or globals()\n    ns['F'] = 1\n",
+        "print(1)\ndef g(ns=None):\n    (globals() if ns is None else ns)['F'] = 1\n",
+        "print(1)\ndef g(globals):\n    pass\nh = globals\n",
+        "exec('x = 1')\n",
+        "exec('x = 1', globals())\n",
+        "print(1)\ndef g(c):\n    eval(c)\n",
+        "setattr(sys.modules[__name__], 'x', 1)\n",
+        "sys.modules[__name__].__setattr__('x', 1)\n",
+        "getattr(sys.modules[__name__], '__dict__')['x'] = 1\n",
+        "getattr(sys.modules[__name__], name)('x', 1)\n",
+        "getattr(globals(), 'update')(x=1)\n",
+        "getattr(sys.modules[__name__])\n",
+        "sys.modules[__name__].x = 1\n",
+        "sys.modules[__name__] = object()\n",
+        "me = sys.modules[__name__]\nme.x = 1\n",
+        "g(sys.modules[__name__])\n",
+        "sys.modules[__name__].__dict__.update(x=1)\n",
+        "importlib.import_module(__name__).x = 1\n",
+        "sys._getframe(0).f_globals['x'] = 1\n",
+        "g.__globals__['x'] = 1\n",
+        "g = globals\ng()['x'] = 1\n",
+        "builtins.exec('x = 1')\n",
+        "six.exec_('x = 1')\n",
+        "inspect.getmodule(g).x = 1\n",
+        "sys.modules.get(__name__).x = 1\n",
+        "sys.modules.update(x)\n",
+        "importlib.import_module('a.pkg').x = 1\n",
+        "import pkg\npkg.x = 1\n",
+        "print(1)\ndef g():\n    global F\n    F = 1\n",
+        "print(1)\nF = None\n",
+        "print(1)\nF += 1\n",
+        "print(1)\ndel F\n",
+        "print(1)\nimport F\n",
+        "print(1)\nimport os as F\n",
+        "print(1)\nfrom .m import F\n",
+        "try:\n    from .m2 import F\nexcept ImportError:\n    pass\n",
+        "if x:\n    pass\nelse:\n    F = None\n",
+        "if x:\n    def F():\n        pass\n",
+        "if x:\n    from .m2 import *\n",
+        "for i, F in y:\n    pass\n",
+        "with y as F:\n    pass\n",
+        "with (y as F):\n    pass\n",
+        "with (y as F,):\n    pass\n",
+        "try:\n    pass\nexcept ValueError as F:\n    pass\n",
+        "print(F := 1)\n",
+        "x = [(F := i) for i in y]\n",
+        "match y:\n    case int() as F:\n        pass\n",
+        "match y:\n    case F:\n        pass\n",
+        "a, *F = y()\n",
+        "exec('x = 1', None)\n",
+        "exec('x = 1', locals={})\n",
+        "exec('x = 1', globals=None)\n",
+        "eval(c, *d)\n",
+        "v = vars\nv()['x'] = 1\n",
+        "v = locals\nv()['x'] = 1\n",
+        "m = sys.modules\nm[__name__].x = 1\n",
+        "from sys import modules as m\nm[__name__].x = 1\n",
+        "m = sys.modules\nn = m\nme = n[__name__]\nme.x = 1\n",
+        "m = sys.modules\nm.update(x)\n",
+        "m = sys.modules\nC.mods = m\nC.mods[__name__].x = 1\n",
+        "print(1)\nclass C:\n    mods = sys.modules\nC.mods[__name__].x = 1\n",
+        "print(1)\ndef g(o):\n    o.mods = sys.modules\n    o.mods[__name__].x = 1\n",
+        "from importlib import import_module as load\nload(__name__).x = 1\n",
+        "from builtins import globals as g\ng()['x'] = 1\n",
+        "sys.modules.__getitem__(__name__).x = 1\n",
+        "importlib.import_module(__package__).x = 1\n",
+        "importlib.import_module('.', __name__).x = 1\n",
+        "reader.dict(globals())\n",
+        "g.getattr(sys.modules[__name__], 'x')\n",
+        "if x:\n    import pkg\n    pkg.x = 1\n",
+        "try:\n    import pkg as me\nexcept ImportError:\n    me = None\nme.x = 1\n",
+        "print(1)\ndef g():\n    import pkg\n    pkg.x = 1\n",
+        "class C:\n    ns = globals()\nC.ns['x'] = 1\n",
+        "class C:\n    me = sys.modules[__name__]\nC.me.x = 1\n",
+        "import pkg.sub\npkg.x = 1\n",
+        "__import__('pkg.sub').x = 1\n",
+        /* no lazy import of what is asked for: another key, function or use */
+        "print(1)\ndef __getattr__(name):\n    globals()['x'] = 1\n",
+        "print(1)\ndef __getattr__(name):\n    del globals()[name]\n",
+        "print(1)\ndef __getattr__(name):\n    globals()[name].x = globals()\n",
+        "print(1)\ndef load(name):\n    globals()[name] = 1\n",
+        "print(1)\ndef __getattr__(a, name):\n    globals()[name] = 1\n",
+        "@once\ndef __getattr__(name):\n    globals()[name] = 1\n",
+        "class C:\n    def __getattr__(name):\n        globals()[name] = 1\n",
+        "print(1)\ndef __getattr__(name):\n    name = 'x'\n    globals()[name] = 1\n",
+        "print(1)\ndef __getattr__(name):\n    name += 'x'\n    globals()[name] = 1\n",
+        "print(1)\ndef __getattr__(name):\n    for name in LAZY:\n        globals()[name] = 1\n",
+        ("print(1)\ndef __getattr__(name):\n    def g():\n        nonlocal name\n"
+         "        name = 'x'\n    g()\n    globals()[name] = 1\n"),
+        ("print(1)\ndef __getattr__(name):\n    def put(name):\n        globals()[name] = 1\n"
+         "    put('x')\n"),
+        "print(1)\ndef __getattr__(name):\n    globals()[name] = 1\nload = __getattr__\n",
+    };
+    enum { KEPT = sizeof(kept) / sizeof(kept[0]), OPEN = sizeof(open) / sizeof(open[0]) };
+    int wrong = 0;
+    for (int i = 0; i < KEPT + OPEN; i++) {
+        const char *tail = i < KEPT ? kept[i] : open[i - KEPT];
+        char source[512];
+        snprintf(source, sizeof(source), "from .m import F\n%s", tail);
+        CBMFileResult *r = extract(source, CBM_LANG_PYTHON, "t", "pkg/__init__.py");
+        int got = py_facts_valid_complete(r)
+                      ? py_facts_settled(r, CBM_PY_NS_IMPORT_NAME, "F")
+                      : CBM_NOT_FOUND;
+        if (got != (i < KEPT)) {
+            printf("  settled %d, want %d after:\n%s", got, i < KEPT, tail);
+            wrong++;
+        }
+        if (r)
+            cbm_free_result(r);
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* What an import of the module itself is depends on the file's name. */
+TEST(python_namespace_facts_settled_by_file_name) {
+    static const struct {
+        const char *path;
+        const char *source;
+        const char *name;
+        int settled;
+    } cases[] = {
+        /* what is called is no module: this setup is not setup.py */
+        {"setup.py", "from setuptools import setup\nsetup(name='x')\n", "setup", 1},
+        /* a module redis.py that imports redis means another one */
+        {"lib/redis.py", "from .m import F\nimport redis\nredis.F = 1\n", "F", 1},
+        {"lib/redis/__init__.py", "from .m import F\nimport redis\nredis.F = 1\n", "F", 0},
+        /* own/__init__.py: `import own.sub` binds own; in own.py that is another */
+        {"lib/redis/__init__.py", "from .m import F\nimport redis.a\nredis.F = 1\n", "F", 0},
+        {"lib/redis.py", "from .m import F\nimport redis.a\nredis.F = 1\n", "F", 1},
+        {"lib/redis.py", "from .m import F\n__import__('redis.a').F = 1\n", "F", 1},
+        {"lib/redis/__init__.py", "from .m import F\n__import__('a.b').F = 1\n", "F", 1},
+        /* the package of a module is not the module */
+        {"lib/redis.py", "from .m import F\nimport_module(__package__).F = 1\n", "F", 1},
+        {"lib/mod.py", "from .m import F\nfrom lib import mod\nmod.F = 1\n", "F", 0},
+        {"lib/mod.py", "from .m import F\nimport lib.mod as me\nme.F = 1\n", "F", 0},
+        /* no import can name this file, nor its names */
+        {"lib/0001_initial.py", "from .m import F\nprint(1)\n", "F", 0},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CBMFileResult *r = extract(cases[i].source, CBM_LANG_PYTHON, "t", cases[i].path);
+        int got = py_facts_valid_complete(r)
+                      ? py_facts_settled(r, CBM_PY_NS_IMPORT_NAME, cases[i].name)
+                      : CBM_NOT_FOUND;
+        if (got != cases[i].settled) {
+            printf("  settled %d, want %d in %s:\n%s", got, cases[i].settled, cases[i].path,
+                   cases[i].source);
+            wrong++;
+        }
+        if (r)
+            cbm_free_result(r);
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* A star import lists what the module also binds in another way; a literal
+ * __all__ is settled while top-level assignments alone write it. */
+TEST(python_namespace_facts_settled_star_and_all) {
+    static const struct {
+        const char *source;
+        CBMPyNamespaceFactKind kind;
+        int settled;
+        const char *names; /* what the star leaves to the module, in order */
+    } cases[] = {
+        {"from .m import *\nprint(1)\n", CBM_PY_NS_IMPORT_STAR, 1, ""},
+        {"from .m import *\ntry:\n    from .m2 import F\nexcept ImportError:\n    F = None\n"
+         "def own():\n    pass\nx = 1\n",
+         CBM_PY_NS_IMPORT_STAR, 1, "F x"},
+        {"from .m import *\nglobals()['x'] = 1\n", CBM_PY_NS_IMPORT_STAR, 0, ""},
+        /* a name two imports bind: the later one after the star decides, after
+         * both the star does; a second star asks nothing new */
+        {"from .a import F\nfrom .m import *\nfrom .b import F\nprint(1)\n", CBM_PY_NS_IMPORT_STAR,
+         1, "F"},
+        {"from .a import F\nfrom .b import F\nfrom .m import *\nprint(1)\n", CBM_PY_NS_IMPORT_STAR,
+         1, ""},
+        {"from .m import *\nif TYPE_CHECKING:\n    from .a import F\nfrom .b import F\nprint(1)\n",
+         CBM_PY_NS_IMPORT_STAR, 1, "F"},
+        {"from .m import *\nfrom .a import F\nfrom .a import F\nfrom .n import *\nprint(1)\n",
+         CBM_PY_NS_IMPORT_STAR, 1, "F"},
+        {"from .m import *\nfrom .a import F\nprint(1)\n", CBM_PY_NS_IMPORT_STAR, 1, ""},
+        {"from .m import *\nx = 1\n", CBM_PY_NS_IMPORT_STAR, 0, ""}, /* nothing to outlive */
+        {"__all__ = ['a']\nprint(1)\n", CBM_PY_NS_ALL_SET, 1, NULL},
+        {"__all__ = ['a']\nprint(1)\n__all__ += ['b']\n", CBM_PY_NS_ALL_APPEND, 1, NULL},
+        {"__all__ = ['a']\nfor n in __all__:\n    print(n)\n", CBM_PY_NS_ALL_SET, 1, NULL},
+        {"__all__ = ['a']\n__all__.append('b')\n", CBM_PY_NS_ALL_SET, 0, NULL},
+        {"__all__ = ['a']\nextend(__all__)\n", CBM_PY_NS_ALL_SET, 0, NULL},
+        {"__all__ = ['a']\nif x:\n    __all__ += ['b']\n", CBM_PY_NS_ALL_SET, 0, NULL},
+        {"__all__ = ['a']\nprint(1)\ndef g(f):\n    __all__.append(f)\n", CBM_PY_NS_ALL_SET, 0, NULL},
+        {"__all__ = ['a']\nglobals()['x'] = 1\n", CBM_PY_NS_ALL_SET, 0, NULL},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CBMFileResult *r = extract(cases[i].source, CBM_LANG_PYTHON, "t", "pkg/__init__.py");
+        int got = py_facts_valid_complete(r) ? py_facts_settled(r, cases[i].kind, NULL)
+                                             : CBM_NOT_FOUND;
+        char names[64] = "";
+        const CBMPyNamespaceFact *f = got >= 0 ? r->py_namespace.items : NULL;
+        while (f && f->kind != cases[i].kind)
+            f++;
+        for (int k = 0; f && cases[i].names && k < f->name_count; k++)
+            snprintf(names + strlen(names), sizeof(names) - strlen(names), "%s%s", k ? " " : "",
+                     f->names[k]);
+        if (got != cases[i].settled || (cases[i].names && strcmp(names, cases[i].names) != 0)) {
+            printf("  settled %d (%s), want %d (%s) in:\n%s", got, names, cases[i].settled,
+                   cases[i].names ? cases[i].names : "", cases[i].source);
+            wrong++;
+        }
+        if (r)
+            cbm_free_result(r);
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 TEST(python_namespace_facts_unknown_effects_and_body_stability) {
     static const char one[] = "from pkg import Item\ndef f():\n    return 1\n";
     static const char two[] =
@@ -23853,6 +24663,155 @@ TEST(vb_extension_method_marks_extension_props) {
     PASS();
 }
 
+/* Stacked attribute lists on one declaration: a C#/VB/PHP declaration carries
+ * one attribute_list per bracket group, and no count of them may decide graph
+ * content (#2388). Lists are built as `[Late00]`/`[Late01]`/... lines. */
+enum { WRAP_LISTS = 40 };
+
+static size_t wrap_lists(char *buf, size_t cap, size_t pos, const char *open, const char *close,
+                         const char *stem, int n, const char *eol) {
+    for (int i = 0; i < n; i++) {
+        int w = snprintf(buf + pos, cap - pos, "    %s%s%02d%s%s", open, stem, i, close, eol);
+        if (w < 0 || pos + (size_t)w >= cap) {
+            return cap;
+        }
+        pos += (size_t)w;
+    }
+    return pos;
+}
+
+static int wrap_decorator_count(const CBMDefinition *d) {
+    int n = 0;
+    while (d && d->decorators && d->decorators[n]) {
+        n++;
+    }
+    return n;
+}
+
+TEST(csharp_decorators_keep_every_stacked_attribute_list) {
+    char src[8192];
+    size_t pos = (size_t)snprintf(src, sizeof(src), "class C {\n");
+    pos = wrap_lists(src, sizeof(src), pos, "[", "]", "Late", WRAP_LISTS, "\n");
+    int w = snprintf(src + pos, sizeof(src) - pos,
+                     "    [PairA, PairB]\n"
+                     "    public void Stacked() {}\n"
+                     "    [Early0]\n    [Early1]\n    public void Decoy() {}\n}\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < sizeof(src));
+    CBMFileResult *r = extract(src, CBM_LANG_CSHARP, "t", "C.cs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *stacked = find_def_by_name(r, "Stacked");
+    const CBMDefinition *decoy = find_def_by_name(r, "Decoy");
+    ASSERT_NOT_NULL(stacked);
+    ASSERT_NOT_NULL(decoy);
+    ASSERT_EQ(wrap_decorator_count(stacked), WRAP_LISTS + 2);
+    ASSERT_TRUE(decorators_contain(stacked, "Late00"));
+    ASSERT_TRUE(decorators_contain(stacked, "Late39"));
+    ASSERT_TRUE(decorators_contain(stacked, "PairB"));
+    ASSERT_EQ(wrap_decorator_count(decoy), 2);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The inline/arena switch sits at MAX_ATTR_WRAPPERS (16) lists. */
+TEST(csharp_decorators_count_is_exact_around_sixteen_lists) {
+    for (int n = 15; n <= 18; n++) {
+        char src[4096];
+        size_t pos = (size_t)snprintf(src, sizeof(src), "class C {\n");
+        pos = wrap_lists(src, sizeof(src), pos, "[", "]", "Edge", n, "\r\n");
+        int w = snprintf(src + pos, sizeof(src) - pos, "    public void Stacked() {}\n}\n");
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < sizeof(src));
+        CBMFileResult *r = extract(src, CBM_LANG_CSHARP, "t", "C.cs");
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        const CBMDefinition *stacked = find_def_by_name(r, "Stacked");
+        ASSERT_NOT_NULL(stacked);
+        ASSERT_EQ(wrap_decorator_count(stacked), n);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
+TEST(php_decorators_keep_every_stacked_attribute_list) {
+    char src[8192];
+    size_t pos = (size_t)snprintf(src, sizeof(src), "<?php\nclass C {\n");
+    pos = wrap_lists(src, sizeof(src), pos, "#[", "]", "Late", WRAP_LISTS, "\n");
+    int w = snprintf(src + pos, sizeof(src) - pos,
+                     "    public function stacked() {}\n"
+                     "    #[Early0]\n    public function decoy() {}\n}\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < sizeof(src));
+    CBMFileResult *r = extract(src, CBM_LANG_PHP, "t", "C.php");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *stacked = find_def_by_name(r, "stacked");
+    const CBMDefinition *decoy = find_def_by_name(r, "decoy");
+    ASSERT_NOT_NULL(stacked);
+    ASSERT_NOT_NULL(decoy);
+    ASSERT_EQ(wrap_decorator_count(stacked), WRAP_LISTS);
+    ASSERT_TRUE(decorators_contain(stacked, "Late39"));
+    ASSERT_EQ(wrap_decorator_count(decoy), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(csharp_aspnet_route_attributes_read_past_sixteen_lists) {
+    char src[8192];
+    size_t pos = (size_t)snprintf(src, sizeof(src), "class ItemsController : ControllerBase {\n");
+    pos = wrap_lists(src, sizeof(src), pos, "[", "]", "Filter", 17, "\n");
+    int w = snprintf(src + pos, sizeof(src) - pos,
+                     "    [HttpGet(\"late/{id}\")]\n"
+                     "    public IActionResult Stacked(int id) {}\n"
+                     "    [HttpGet(\"early\")]\n"
+                     "    public IActionResult Decoy() {}\n}\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < sizeof(src));
+    CBMFileResult *r = extract(src, CBM_LANG_CSHARP, "t", "ItemsController.cs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *stacked = find_def_by_name(r, "Stacked");
+    const CBMDefinition *decoy = find_def_by_name(r, "Decoy");
+    ASSERT_NOT_NULL(stacked);
+    ASSERT_NOT_NULL(decoy);
+    ASSERT_STR_EQ(stacked->route_path, "/late/{id}");
+    ASSERT_STR_EQ(stacked->route_method, "GET");
+    ASSERT_STR_EQ(decoy->route_path, "/early");
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A VB module whose <Extension()> sits behind 17 other attribute lists. */
+static bool vb_stacked_extension_found(const char *eol) {
+    char src[8192];
+    size_t pos = (size_t)snprintf(src, sizeof(src), "Module M%s", eol);
+    pos = wrap_lists(src, sizeof(src), pos, "<", "()>", "Mark", 17, eol);
+    int w = snprintf(src + pos, sizeof(src) - pos,
+                     "    <Extension()>%s"
+                     "    Public Function Stacked(value As String) As String%s"
+                     "        Return value%s    End Function%s"
+                     "    Public Function Decoy(value As String) As String%s"
+                     "        Return value%s    End Function%sEnd Module%s",
+                     eol, eol, eol, eol, eol, eol, eol, eol);
+    if (w <= 0 || pos + (size_t)w >= sizeof(src)) {
+        return false;
+    }
+    CBMFileResult *r = extract(src, CBM_LANG_VISUALBASIC, "t", "M.vb");
+    if (!r) {
+        return false;
+    }
+    const CBMDefinition *stacked = find_def_by_name(r, "Stacked");
+    const CBMDefinition *decoy = find_def_by_name(r, "Decoy");
+    bool ok = !r->has_error && stacked && decoy && vb_def_has_prop(stacked, "extension", "true") &&
+              vb_def_has_prop(stacked, "extension_recv", "String") &&
+              !vb_def_has_prop(decoy, "extension", "true");
+    cbm_free_result(r);
+    return ok;
+}
+
+TEST(vb_extension_marker_found_past_sixteen_attribute_lists) {
+    ASSERT_TRUE(vb_stacked_extension_found("\n"));
+    ASSERT_TRUE(vb_stacked_extension_found("\r\n"));
+    PASS();
+}
+
 TEST(vb_receiver_type_untyped_dim_does_not_hide_typed_one) {
     /* An untyped declaration answers nothing, so the search moved on and a
      * later typed declaration of the same name could win (review #3367). */
@@ -24535,6 +25494,9 @@ SUITE(extraction) {
     RUN_TEST(python_namespace_facts_preserve_order_and_import_provenance);
     RUN_TEST(python_namespace_facts_distinguish_all_operations_and_unknowns);
     RUN_TEST(python_namespace_facts_unknown_effects_and_body_stability);
+    RUN_TEST(python_namespace_facts_settled_imports);
+    RUN_TEST(python_namespace_facts_settled_by_file_name);
+    RUN_TEST(python_namespace_facts_settled_star_and_all);
     RUN_TEST(python_namespace_facts_parse_errors_are_complete_unknown);
     RUN_TEST(python_namespace_facts_type_checking_alternatives);
     RUN_TEST(python_namespace_facts_string_statements_and_future_imports);
@@ -24555,6 +25517,7 @@ SUITE(extraction) {
     RUN_TEST(extract_csharp_argument_values_use_the_walk_cursor);
     RUN_TEST(extract_rescript_let_bindings_use_the_walk_cursor);
     RUN_TEST(extract_python_deep_default_parent_climbs_are_linear);
+    RUN_TEST(extract_binding_climbs_use_the_walk_cursor);
 #endif
 
     /* Perl call-graph noise (#459 follow-up) */
@@ -24658,6 +25621,11 @@ SUITE(extraction) {
     RUN_TEST(vb_receiver_type_cast_root);
     RUN_TEST(vb_receiver_type_cast_root_member_chain);
     RUN_TEST(vb_extension_method_marks_extension_props);
+    RUN_TEST(csharp_decorators_keep_every_stacked_attribute_list);
+    RUN_TEST(csharp_decorators_count_is_exact_around_sixteen_lists);
+    RUN_TEST(php_decorators_keep_every_stacked_attribute_list);
+    RUN_TEST(csharp_aspnet_route_attributes_read_past_sixteen_lists);
+    RUN_TEST(vb_extension_marker_found_past_sixteen_attribute_lists);
     RUN_TEST(vb_receiver_type_bare_call_absent);
     RUN_TEST(vb_receiver_type_mybase_from_inherits);
     RUN_TEST(vb_receiver_type_mybase_without_inherits_absent);
@@ -24681,6 +25649,7 @@ SUITE(extraction) {
     RUN_TEST(iris_export_xml_property_parameter_index);
     RUN_TEST(iris_export_xml_calls_extracted);
     RUN_TEST(iris_export_xml_multi_class);
+    RUN_TEST(iris_export_xml_long_property_parameter_nul_terminated);
 
     /* R box-module imports + member calls */
     RUN_TEST(extract_r_box_use_imports_issue218);
@@ -24691,6 +25660,11 @@ SUITE(extraction) {
     RUN_TEST(extract_c_macros_issue375);
     RUN_TEST(extract_cpp_inc_linkage_and_callback);
     RUN_TEST(extract_cpp_namespace_alias_call_is_named_by_its_target);
+    RUN_TEST(extract_cpp_namespace_aliases_past_sixteen_boundary);
+    RUN_TEST(extract_cpp_self_extending_namespace_alias_stays_short);
+    RUN_TEST(extract_cpp_scoped_namespace_aliases_retire_and_restore_past_sixteen);
+    RUN_TEST(extract_cuda_namespace_aliases_past_sixteen);
+    RUN_TEST(extract_cpp_namespace_alias_ignores_comments_and_broken_target);
     RUN_TEST(extract_cpp_macros_issue375);
     RUN_TEST(extract_cpp_functionlike_macro_type_arg_no_false_parse_partial_issue1071);
     RUN_TEST(extract_cpp_real_in_body_error_still_flagged_issue1071);
@@ -24761,6 +25735,7 @@ SUITE(extraction) {
     RUN_TEST(dart_class);
     RUN_TEST(dart_extension_members);
     RUN_TEST(dart_mixin_members);
+    RUN_TEST(dart_typedef_extraction_issue3011);
     RUN_TEST(dart_call_bare_shape);
     RUN_TEST(dart_call_locally_bound);
     RUN_TEST(dart_call_bound_with_and_without_an_error);
@@ -24812,6 +25787,8 @@ SUITE(extraction) {
     RUN_TEST(lua_function);
     RUN_TEST(bash_function);
     RUN_TEST(bash_heredoc_line_starting_with_delimiter_is_content);
+    RUN_TEST(bash_heredoc_before_open_block_issue1626);
+    RUN_TEST(bash_heredoc_view_keeps_the_rest_issue1626);
     RUN_TEST(perl_function);
     RUN_TEST(r_function);
 
@@ -25003,6 +25980,7 @@ SUITE(extraction) {
     RUN_TEST(cpp_template_out_of_line_method_is_a_method_of_its_class);
     RUN_TEST(cpp_partial_specialization_out_of_line_method_belongs_to_its_specialization);
     RUN_TEST(cpp_variadic_and_template_template_class_methods_belong_to_the_class);
+    RUN_TEST(cpp_joined_namespace_is_one_scope_per_name);
     RUN_TEST(cpp_namespace_qualified_definition_stays_a_function);
     RUN_TEST(cpp_nested_and_namespaced_out_of_line_methods_belong_to_their_class);
     RUN_TEST(cpp_namespace_opened_after_many_sibling_blocks_stays_a_function);

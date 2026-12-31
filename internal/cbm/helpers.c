@@ -1022,6 +1022,28 @@ TSNode cbm_dart_mixin_name(CBMLanguage lang, TSNode node) {
     return cbm_find_child_by_kind(node, "identifier");
 }
 
+TSNode cbm_dart_type_alias_name(CBMLanguage lang, TSNode node) {
+    if (lang != CBM_LANG_DART || strcmp(ts_node_type(node), "type_alias") != 0) {
+        return (TSNode){0};
+    }
+    TSNode last_tid = {0};
+    uint32_t count = ts_node_child_count(node);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode child = ts_node_child(node, i);
+        const char *ck = ts_node_type(child);
+        if (!ts_node_is_named(child) && strcmp(ck, "=") == 0) {
+            return last_tid;
+        }
+        if (ts_node_is_named(child) && strcmp(ck, "formal_parameter_list") == 0) {
+            return last_tid;
+        }
+        if (ts_node_is_named(child) && strcmp(ck, "type_identifier") == 0) {
+            last_tid = child;
+        }
+    }
+    return (TSNode){0};
+}
+
 bool cbm_objectscript_is_instance_call(TSNode node) {
     const char *kind = ts_node_type(node);
     if (strcmp(kind, "method_call") == 0) {
@@ -1041,14 +1063,23 @@ bool cbm_is_call_site(CBMLanguage lang, TSNode node, const char **call_types) {
 }
 
 int cbm_find_children_by_kind(TSNode parent, const char *kind, TSNode *out, int max) {
-    int n = 0;
-    uint32_t count = ts_node_child_count(parent);
-    for (uint32_t i = 0; i < count && n < max; i++) {
-        TSNode child = ts_node_child(parent, i);
-        if (strcmp(ts_node_type(child), kind) == 0) {
-            out[n++] = child;
-        }
+    if (ts_node_is_null(parent) || max <= 0) {
+        return 0;
     }
+    int n = 0;
+    TSTreeCursor cur = ts_tree_cursor_new(parent);
+    bool more = ts_tree_cursor_goto_first_child(&cur);
+    while (more && n < max) {
+        TSNode child = ts_tree_cursor_current_node(&cur);
+        if (strcmp(ts_node_type(child), kind) == 0) {
+            if (out) {
+                out[n] = child;
+            }
+            n++;
+        }
+        more = ts_tree_cursor_goto_next_sibling(&cur);
+    }
+    ts_tree_cursor_delete(&cur);
     return n;
 }
 
@@ -1159,6 +1190,43 @@ bool cbm_kind_in_set(TSNode node, const char **types) {
         }
     }
     return kind_in_set_strcmp(node, (const char *const *)types);
+}
+
+static bool cpp_namespace_name_byte(unsigned char c) {
+    enum { NON_ASCII = 0x80 };
+    return isalnum(c) || c == '_' || c == '$' || c >= NON_ASCII;
+}
+
+char *cbm_cpp_namespace_segments(CBMArena *a, char *name) {
+    if (!name || !strstr(name, "::")) {
+        return name;
+    }
+    char *out = cbm_arena_alloc(a, strlen(name) + 1); /* "::" shrinks to "." */
+    if (!out) {
+        return name;
+    }
+    size_t len = 0;
+    for (const char *at = name; *at;) {
+        if (!cpp_namespace_name_byte((unsigned char)*at)) {
+            at++;
+            continue;
+        }
+        const char *word = at;
+        while (cpp_namespace_name_byte((unsigned char)*at)) {
+            at++;
+        }
+        size_t word_len = (size_t)(at - word);
+        if (word_len == strlen("inline") && memcmp(word, "inline", word_len) == 0) {
+            continue;
+        }
+        if (len) {
+            out[len++] = '.';
+        }
+        memcpy(out + len, word, word_len);
+        len += word_len;
+    }
+    out[len] = '\0';
+    return len ? out : name;
 }
 
 bool cbm_is_namespace_scope_kind(CBMLanguage lang, const char *kind) {
@@ -1311,6 +1379,35 @@ bool cbm_is_loop_node_type(const char *kind) {
         }
     }
     return false;
+}
+
+bool cbm_jvm_other_type(const CBMExtractCtx *ctx, TSNode receiver, const char *scope_qn) {
+    if (ts_node_is_null(receiver)) {
+        return false;
+    }
+    const char *text = ctx->source + ts_node_start_byte(receiver);
+    size_t len = ts_node_end_byte(receiver) - ts_node_start_byte(receiver);
+    size_t last = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)text[i];
+        if (ch == '.') {
+            last = i + 1;
+        } else if (!isalnum(ch) && ch != '_' && ch != '$' && ch < 0x80) {
+            return false; /* a call, an element, a cast */
+        }
+    }
+    if (last == len || !isupper((unsigned char)text[last])) {
+        return false;
+    }
+    size_t name_len = len - last;
+    for (const char *seg = scope_qn; seg; seg = strchr(seg, '.')) {
+        seg += *seg == '.';
+        if (strncmp(seg, text + last, name_len) == 0 &&
+            (seg[name_len] == '.' || seg[name_len] == '\0')) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // Is `kind` a chained member/subscript access node? Language-agnostic generic

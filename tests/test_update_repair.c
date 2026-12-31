@@ -660,6 +660,176 @@ TEST(update_repair_keeps_package_file_order_parallel) {
     PASS();
 }
 
+/* ── An import names a declaration: an edit that adds, takes away or moves the
+ *    declared name changes the importer's edge, though the importer is not
+ *    edited. The route is the update's choice ─────────────────────── */
+
+#define UR_TWO_CLASSES "package com.x.dto;\n\npublic class Beta {}\n\nclass Late {}\n"
+#define UR_ONE_CLASS "package com.x.dto;\n\npublic class Beta {}\n"
+#define UR_LATE_EDGE "IMPORTS urinc.app.Main.java.__file__>urinc.dto.Beta.java.__file__\n"
+#define UR_IMPORT_FILES(beta)                                                                    \
+    {{"dto/Alpha.java", "package com.x.dto;\n\npublic class Alpha {}\n"},                       \
+     {"dto/Beta.java", beta},                                                                    \
+     {"app/Main.java", "package com.x.app;\n\nimport com.x.dto.Late;\n\npublic class Main {\n"   \
+                       "    Late late;\n}\n"}}
+static const ur_file_t import_add_files[] = UR_IMPORT_FILES(UR_ONE_CLASS);
+static const ur_file_t import_remove_files[] = UR_IMPORT_FILES(UR_TWO_CLASSES);
+static const char *const import_edge_wanted[] = {UR_LATE_EDGE, NULL};
+static const char *const import_none_wanted[] = {NULL};
+#define UR_IMPORT_CASE(files, edited, wanted)                                                    \
+    {files, UR_COUNT(files), "dto/Beta.java", edited, "pad/Pad%d.java",                          \
+     "package com.x.pad;\n\nclass Pad%d {\n    int v = %d;\n}\n", true, wanted, 0}
+static const ur_case_t import_add_case =
+    UR_IMPORT_CASE(import_add_files, UR_TWO_CLASSES, import_edge_wanted);
+static const ur_case_t import_remove_case =
+    UR_IMPORT_CASE(import_remove_files, UR_ONE_CLASS, import_none_wanted);
+static const ur_case_t import_move_case =
+    UR_IMPORT_CASE(import_remove_files,
+                   "package com.x.moved;\n\npublic class Beta {}\n\nclass Late {}\n",
+                   import_none_wanted);
+
+TEST(update_repair_import_follows_the_declaration) {
+    ASSERT_TRUE(ur_case_run(&import_add_case, false));
+    ASSERT_TRUE(ur_case_run(&import_remove_case, false));
+    ASSERT_TRUE(ur_case_run(&import_move_case, false));
+    PASS();
+}
+
+TEST(update_repair_import_follows_the_declaration_parallel) {
+    ASSERT_TRUE(ur_case_run(&import_add_case, true));
+    ASSERT_TRUE(ur_case_run(&import_remove_case, true));
+    ASSERT_TRUE(ur_case_run(&import_move_case, true));
+    PASS();
+}
+
+/* ── Java: a field a base gains in another file takes over the uses of its
+ *    name in the class that extends it, from a class the file imports ── */
+
+#define UR_BASE(fields) "package com.x.a;\n\nclass Base {\n" fields "}\n"
+static const ur_file_t base_field_files[] = {
+    {"a/Base.java", UR_BASE("  int other;\n")},
+    {"b/Extra.java", "package com.x.b;\n\npublic class Extra {\n  public int total;\n}\n"},
+    {"b/More.java", "package com.x.b;\n\npublic class More {\n  public int total;\n}\n"},
+    {"a/Main.java", "package com.x.a;\n\nimport com.x.b.Extra;\n\npublic class Main extends Base {\n"
+                    "  int go() { return total; }\n}\n"}};
+static const char *const base_field_wanted[] = {"USAGE urinc.a.Main.go>urinc.a.Base.total\n", NULL};
+static const ur_case_t base_field_case = {base_field_files,
+                                          UR_COUNT(base_field_files),
+                                          "a/Base.java",
+                                          UR_BASE("  int other;\n  int total;\n"),
+                                          "pad/Pad%d.java",
+                                          "package com.x.pad;\n\nclass Pad%d {\n    int v = %d;\n}\n",
+                                          true,
+                                          base_field_wanted,
+                                          0};
+
+TEST(update_repair_java_base_field) {
+    ASSERT_TRUE(ur_case_run(&base_field_case, false));
+    PASS();
+}
+
+TEST(update_repair_java_base_field_parallel) {
+    ASSERT_TRUE(ur_case_run(&base_field_case, true));
+    PASS();
+}
+
+/* ── Java: a message a .proto gains is the target of the import of the class
+ *    generated from it ─────────────────────────────────────────── */
+
+#define UR_PROTO(more)                                                                             \
+    "syntax = \"proto3\";\noption java_package = \"com.x.proto\";\nmessage Order {\n  int32 id = " \
+    "1;\n}\n" more
+static const ur_file_t proto_files[] = {
+    {"p/a.proto", UR_PROTO("")},
+    {"p/b.proto", "syntax = \"proto3\";\noption java_package = \"com.x.proto\";\nmessage Other {\n"
+                  "  int32 id = 1;\n}\n"},
+    {"app/Main.java", "package com.x.app;\n\nimport com.x.proto.Late;\n\npublic class Main {\n"
+                      "    Object one;\n}\n"}};
+static const char *const proto_wanted[] = {"IMPORTS urinc.app.Main.java.__file__>urinc.p.a.proto.",
+                                           NULL};
+static const ur_case_t proto_case = {proto_files,
+                                     UR_COUNT(proto_files),
+                                     "p/a.proto",
+                                     UR_PROTO("message Late {\n  int32 id = 1;\n}\n"),
+                                     "pad/Pad%d.java",
+                                     "package com.x.pad;\n\nclass Pad%d {\n    int v = %d;\n}\n",
+                                     true,
+                                     proto_wanted,
+                                     0};
+/* The importer is edited, the .proto is not: its package comes from the store. */
+static const ur_case_t proto_kept_case = {
+    proto_files,
+    UR_COUNT(proto_files),
+    "app/Main.java",
+    "package com.x.app;\n\nimport com.x.proto.Order;\n\npublic class Main {\n    Object one;\n}\n",
+    "pad/Pad%d.java",
+    "package com.x.pad;\n\nclass Pad%d {\n    int v = %d;\n}\n",
+    false,
+    proto_wanted,
+    20};
+
+/* The package of a .proto or a Groovy file changes: an import in a file without
+ * an edge into it finds the class now. The option can be new, and the file can
+ * be nearer to the importer than the one that had the package before. */
+#define UR_ORDER(head) "syntax = \"proto3\";\n" head "message Order {\n  int32 id = 1;\n}\n"
+#define UR_OPTION(package) "option java_package = \"" package "\";\n"
+#define UR_IMPORTER(name) \
+    {"app/U.java", "package com.x.app;\n\nimport " name ";\n\npublic class U {\n}\n"}
+static const ur_file_t option_files[] = {UR_IMPORTER("com.pr.Order"),
+                                         {"p/o.proto", UR_ORDER(UR_OPTION("com.old"))}};
+static const ur_file_t no_option_files[] = {UR_IMPORTER("com.pr.Order"),
+                                            {"p/o.proto", UR_ORDER("package x.y;\n")}};
+static const ur_file_t nearer_files[] = {UR_IMPORTER("com.pr.Order"),
+                                         {"app/o.proto", UR_ORDER(UR_OPTION("com.old"))},
+                                         {"p/o.proto", UR_ORDER(UR_OPTION("com.pr"))}};
+static const ur_file_t groovy_files[] = {UR_IMPORTER("com.pr.Gr"),
+                                         {"g/Gr.groovy", "package com.old\n\nclass Gr {\n}\n"}};
+#define UR_IMPORT(target) "IMPORTS urinc.app.U.java.__file__>urinc." target ".__file__\n"
+static const char *const option_wanted[] = {UR_IMPORT("p.o.proto"), NULL};
+static const char *const nearer_wanted[] = {UR_IMPORT("app.o.proto"), NULL};
+static const char *const groovy_wanted[] = {UR_IMPORT("g.Gr.groovy"), NULL};
+#define UR_PACKAGE_CASE(files, name, edited, wanted)                                        \
+    {files,  UR_COUNT(files),  name,                                                        \
+     edited, "pad/Pad%d.java", "package com.x.pad;\n\nclass Pad%d {\n    int v = %d;\n}\n", \
+     true,   wanted,           20}
+static const ur_case_t package_cases[] = {
+    UR_PACKAGE_CASE(option_files, "p/o.proto", UR_ORDER(UR_OPTION("com.pr")), option_wanted),
+    UR_PACKAGE_CASE(no_option_files, "p/o.proto", UR_ORDER("package x.y;\n" UR_OPTION("com.pr")),
+                    option_wanted),
+    UR_PACKAGE_CASE(nearer_files, "app/o.proto", UR_ORDER(UR_OPTION("com.pr")), nearer_wanted),
+    UR_PACKAGE_CASE(groovy_files, "g/Gr.groovy", "package com.pr\n\nclass Gr {\n}\n",
+                    groovy_wanted)};
+
+static bool ur_package_cases(bool parallel) {
+    bool ok = true;
+    for (int i = 0; i < UR_COUNT(package_cases); i++) {
+        ok = ur_case_run(&package_cases[i], parallel) && ok;
+    }
+    return ok;
+}
+
+TEST(update_repair_package_of_another_language) {
+    ASSERT_TRUE(ur_package_cases(false));
+    PASS();
+}
+
+TEST(update_repair_package_of_another_language_parallel) {
+    ASSERT_TRUE(ur_package_cases(true));
+    PASS();
+}
+
+TEST(update_repair_java_generated_class) {
+    ASSERT_TRUE(ur_case_run(&proto_case, false));
+    ASSERT_TRUE(ur_case_run(&proto_kept_case, false));
+    PASS();
+}
+
+TEST(update_repair_java_generated_class_parallel) {
+    ASSERT_TRUE(ur_case_run(&proto_case, true));
+    ASSERT_TRUE(ur_case_run(&proto_kept_case, true));
+    PASS();
+}
+
 /* ── Python: no edit found that takes the repair route (removals,
  *    re-typed definitions and body edits rebuild in full), so the graph is
  *    compared whatever the route ─────────────────────────────────── */
@@ -826,6 +996,14 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_keeps_candidate_order_after_update_parallel);
     RUN_TEST(update_repair_keeps_package_file_order);
     RUN_TEST(update_repair_keeps_package_file_order_parallel);
+    RUN_TEST(update_repair_import_follows_the_declaration);
+    RUN_TEST(update_repair_import_follows_the_declaration_parallel);
+    RUN_TEST(update_repair_java_base_field);
+    RUN_TEST(update_repair_java_base_field_parallel);
+    RUN_TEST(update_repair_package_of_another_language);
+    RUN_TEST(update_repair_package_of_another_language_parallel);
+    RUN_TEST(update_repair_java_generated_class);
+    RUN_TEST(update_repair_java_generated_class_parallel);
     RUN_TEST(update_repair_python);
     RUN_TEST(update_repair_python_parallel);
 }

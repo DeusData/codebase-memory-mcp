@@ -1562,7 +1562,8 @@ TEST(reach_cache_memo_matches_uncached_across_files) {
         int nimports = io ? 1 : 2;
         bool expect[NCANDS];
         for (int i = 0; i < NCANDS; i++) {
-            expect[i] = cbm_registry_is_import_reachable(cands[i], imports, nimports);
+            expect[i] =
+                cbm_registry_is_import_reachable(cands[i], imports, nimports, CBM_LANG_COUNT);
         }
         /* the uncached answers really differ between the files */
         ASSERT_EQ(expect[0], io);
@@ -1571,7 +1572,9 @@ TEST(reach_cache_memo_matches_uncached_across_files) {
         cbm_registry_reach_cache_begin(8);
         for (int pass = 0; pass < 2; pass++) { /* the second pass is served by the memo */
             for (int i = 0; i < NCANDS; i++) {
-                ASSERT_EQ(cbm_registry_is_import_reachable(cands[i], imports, nimports), expect[i]);
+                ASSERT_EQ(
+                    cbm_registry_is_import_reachable(cands[i], imports, nimports, CBM_LANG_COUNT),
+                    expect[i]);
             }
         }
         cbm_registry_reach_cache_end();
@@ -2265,6 +2268,27 @@ TEST(go_bare_init_never_binds_init_namesake) {
     PASS();
 }
 
+TEST(python_guess_into_tests_is_production_code_and_name_only) {
+    ASSERT_TRUE(cbm_python_suppress_guess_into_tests(CBM_LANG_PYTHON, false, "tests/test_db.py",
+                                                     "unique_name"));
+    ASSERT_TRUE(cbm_python_suppress_guess_into_tests(CBM_LANG_PYTHON, false, "shop/test_db.py",
+                                                     "suffix_match"));
+    /* A test may use test code; an import or a type is no guess. */
+    ASSERT_FALSE(cbm_python_suppress_guess_into_tests(CBM_LANG_PYTHON, true, "tests/test_db.py",
+                                                      "unique_name"));
+    ASSERT_FALSE(cbm_python_suppress_guess_into_tests(CBM_LANG_PYTHON, false, "tests/test_db.py",
+                                                      "import_map"));
+    ASSERT_FALSE(cbm_python_suppress_guess_into_tests(CBM_LANG_PYTHON, false, "tests/test_db.py",
+                                                      "lsp_method"));
+    ASSERT_FALSE(
+        cbm_python_suppress_guess_into_tests(CBM_LANG_PYTHON, false, "shop/db.py", "unique_name"));
+    ASSERT_FALSE(
+        cbm_python_suppress_guess_into_tests(CBM_LANG_RUBY, false, "test/db.rb", "unique_name"));
+    ASSERT_FALSE(cbm_python_suppress_guess_into_tests(CBM_LANG_PYTHON, false, NULL, "unique_name"));
+    ASSERT_FALSE(cbm_python_suppress_guess_into_tests(CBM_LANG_PYTHON, false, "tests/a.py", NULL));
+    PASS();
+}
+
 TEST(go_non_test_never_binds_test_file) {
     /* #2037: non-_test.go files cannot reference symbols in _test.go files. */
     ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "pkg/prod_test.go",
@@ -2568,6 +2592,53 @@ TEST(registry_receiver_gate_judges_type_roots_at_import_fallback) {
     PASS();
 }
 
+/* Python: the same exit in a file with imports. The receiver names a class, so
+ * a method of another class that only shares the name is no answer. Whatever
+ * the imports reach, a value as the receiver, a class that is the method's
+ * own, and every other language without a gate keep their pick. */
+TEST(registry_python_type_root_judged_at_import_fallback) {
+    const char *mod = "proj.shop.views";
+    const char *order = "proj.shop.models.Order.create";
+    const char *keys[] = {"Form"};
+    const char *elsewhere[] = {"proj.forms.Form"};
+    const char *models[] = {"proj.shop.models.Order"};
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add_lang(r, "create", order, "Method", CBM_LANG_PYTHON, false);
+    cbm_registry_add_lang(r, "create", "proj.jobs.queue.Queue.create", "Method", CBM_LANG_PYTHON,
+                          false);
+    static const struct {
+        const char *callee;
+        bool reaches; /* the file imports what the pick belongs to */
+        CBMLanguage lang;
+        bool bound;
+    } cases[] = {
+        {"Author.objects.create", false, CBM_LANG_PYTHON, false},
+        {"Author.create", false, CBM_LANG_PYTHON, false},
+        {"Order.objects.create", false, CBM_LANG_PYTHON, true},
+        {"Author.objects.create", true, CBM_LANG_PYTHON, true},
+        {"author.create", false, CBM_LANG_PYTHON, true},
+        {"AUTHOR_SET.create", false, CBM_LANG_PYTHON, true},
+        {"Author.objects.create", false, CBM_LANG_KOTLIN, true},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cbm_resolution_t res = cbm_registry_resolve_call_lang(
+            r, cases[i].callee, mod, keys, cases[i].reaches ? models : elsewhere, 1, cases[i].lang);
+        if (cases[i].bound ? !gate_bound(&res, order) : !gate_empty(&res)) {
+            printf("  case %d: %s\n", (int)i, res.qualified_name ? res.qualified_name : "(none)");
+            wrong++;
+        }
+    }
+    /* The reference resolver keeps its answer. */
+    cbm_resolution_t ref = cbm_registry_resolve_lang(r, "Author.objects.create", mod, keys,
+                                                     elsewhere, 1, CBM_LANG_PYTHON);
+    bool kept = gate_bound(&ref, order);
+    cbm_registry_free(r);
+    ASSERT_EQ(wrong, 0);
+    ASSERT_TRUE(kept);
+    PASS();
+}
+
 /* Scala: a method declared in the calling file outranks an imported namesake.
  * Since Scala imports resolve (#2360), Strategy 4 keeps only the
  * import-reachable candidates, and a method of the calling file itself is
@@ -2667,6 +2738,25 @@ TEST(call_onto_field_follows_language_and_shape) {
  * by a weak name-only pick is a phantom (`list.Add(x)` bound
  * CmHomeConstBase.ADD — 6,115 bogus USAGE edges); bare indexing and
  * receiver/module-aware binds keep their USAGE. */
+TEST(cpp_field_type_says_whether_it_can_be_called) {
+    ASSERT_FALSE(cbm_cpp_field_type_callable("Array1D<double>"));
+    ASSERT_FALSE(cbm_cpp_field_type_callable("const Array2D<std::pair<int, int>> &"));
+    ASSERT_FALSE(cbm_cpp_field_type_callable("std::vector<std::function<void()>>"));
+    ASSERT_FALSE(cbm_cpp_field_type_callable("unsigned long"));
+    ASSERT_FALSE(cbm_cpp_field_type_callable("mutable int"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable("void (*)(int)"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable("std::vector<int> (*)(int)"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable("std::function<void(int)>"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable("llvm::function_ref<bool(int)>"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable("folly::Function<void()>"));
+    /* A plain name may be a typedef of a function type. */
+    ASSERT_TRUE(cbm_cpp_field_type_callable("close_cb"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable("interval_t"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable(""));
+    ASSERT_TRUE(cbm_cpp_field_type_callable(NULL));
+    PASS();
+}
+
 TEST(visual_basic_member_call_onto_field_drops_weak_name_picks) {
     ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "list.Add", "Field", "src/a.vb",
                                          NULL, NULL, "suffix_match"),
@@ -5636,7 +5726,37 @@ TEST(registry_relabel_changes_one_symbol) {
     PASS();
 }
 
+/* A Java or Kotlin import reaches a candidate by whole segments of the names,
+ * an import of another language also by a part of one. */
+TEST(import_reach_ends_at_segments) {
+    const CBMLanguage jvm[] = {CBM_LANG_JAVA, CBM_LANG_KOTLIN};
+    const char *order[] = {"proj.p.Order"};
+    const char *part[] = {"p.Order"};
+    /* The value can be the longer name, and can be a part of the path. */
+    const char *file[] = {"proj.p.Order.__file__"};
+    const char *package[] = {"com.x.p"};
+    for (int i = 0; i < 2; i++) {
+        ASSERT_TRUE(cbm_registry_is_import_reachable("proj.p.Order.id", order, 1, jvm[i]));
+        ASSERT_TRUE(cbm_registry_is_import_reachable("proj.p.Order.Line.id", order, 1, jvm[i]));
+        ASSERT_FALSE(cbm_registry_is_import_reachable("proj.p.OrderItem.id", order, 1, jvm[i]));
+        ASSERT_TRUE(cbm_registry_is_import_reachable("proj.p.Order.id", part, 1, jvm[i]));
+        ASSERT_FALSE(cbm_registry_is_import_reachable("proj.pp.Order.id", part, 1, jvm[i]));
+        ASSERT_TRUE(cbm_registry_is_import_reachable("proj.p.Order.id", file, 1, jvm[i]));
+        ASSERT_FALSE(cbm_registry_is_import_reachable("proj.p.Ord.id", file, 1, jvm[i]));
+        ASSERT_TRUE(
+            cbm_registry_is_import_reachable("proj.src.com.x.p.Order.id", package, 1, jvm[i]));
+        ASSERT_FALSE(
+            cbm_registry_is_import_reachable("proj.src.com.x.pay.Order.id", package, 1, jvm[i]));
+        /* The first place the text stands in is not a whole name, a later one is. */
+        ASSERT_TRUE(cbm_registry_is_import_reachable("proj.com.x.pay.com.x.p.Order.id", package, 1,
+                                                     jvm[i]));
+    }
+    ASSERT_TRUE(cbm_registry_is_import_reachable("proj.p.OrderItem.id", order, 1, CBM_LANG_RUST));
+    PASS();
+}
+
 SUITE(registry) {
+    RUN_TEST(import_reach_ends_at_segments);
     RUN_TEST(python_symbol_scope_len_preserves_file_identity);
     RUN_TEST(registry_python_package_scope_is_explicit);
     RUN_TEST(registry_python_scope_keeps_import_precedence_and_raw_scoring);
@@ -5765,13 +5885,16 @@ SUITE(registry) {
     RUN_TEST(resolve_vb6_own_class_first);
     RUN_TEST(go_bare_ref_never_binds_field);
     RUN_TEST(go_bare_init_never_binds_init_namesake);
+    RUN_TEST(python_guess_into_tests_is_production_code_and_name_only);
     RUN_TEST(go_non_test_never_binds_test_file);
     RUN_TEST(c_bare_ref_never_binds_field);
     RUN_TEST(registry_receiver_gate_judges_value_receivers);
     RUN_TEST(registry_receiver_gate_runs_by_measured_language);
     RUN_TEST(registry_receiver_gate_judges_type_roots_at_import_fallback);
+    RUN_TEST(registry_python_type_root_judged_at_import_fallback);
     RUN_TEST(registry_scala_same_file_candidate_outranks_imported_namesake);
     RUN_TEST(call_onto_field_follows_language_and_shape);
+    RUN_TEST(cpp_field_type_says_whether_it_can_be_called);
     RUN_TEST(visual_basic_member_call_onto_field_drops_weak_name_picks);
     RUN_TEST(visual_basic_member_access_field_ref_suppression);
     RUN_TEST(c_bare_call_does_not_weigh_field_namesakes);

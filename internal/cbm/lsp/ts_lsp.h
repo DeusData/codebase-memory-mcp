@@ -87,7 +87,14 @@ typedef struct {
     // first completed eval; see TsEvalMemo in ts_lsp.c). Kills the exponential
     // re-evaluation of shared subexpressions under overload resolution.
     struct TsEvalMemo *eval_memo;
+    /* While a file is processed: what it passes for the untyped parameters of its
+     * functions, by function name (TsLiteralArgs in ts_lsp.c); NULL otherwise. */
+    struct CBMHashTable *literal_args;
 } TSLSPContext;
+
+/* The type word of the TypeScript language that `text` is (`string`, `any`, ...), or
+ * NULL. Where a type is written, such a word never means a class or interface. */
+const char *cbm_ts_type_keyword(const char *text, size_t len);
 
 /* The imports with this local name, in table order (lsp_name_rows.h). */
 static inline int ts_import_first(TSLSPContext *ctx, const char *name) {

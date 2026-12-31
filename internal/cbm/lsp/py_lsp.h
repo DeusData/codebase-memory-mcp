@@ -8,6 +8,10 @@
 #include "../cbm.h"
 #include "go_lsp.h" // CBMLSPDef, CBMResolvedCallArray reused across languages
 
+// The method_names_str of a PyStarImport record that leaves out the same names
+// as the module's star record before it (pass_lsp_cross.c writes them once).
+#define CBM_PY_STAR_SAME_NAMES "|"
+
 // Lambda body record. When a lambda is assigned to a name (`fn =
 // lambda x: x.method()`), we stash its parameter list + body so the
 // next call site (`fn(arg)`) can do call-site driven inference.
@@ -84,6 +88,9 @@ typedef struct {
     CBMNameRows import_rows; // import_local_names by name, rows in table order
     // During one file's walk: the items of its import statements by the names they bind.
     struct PyImportJoin *import_join;
+    /* per first row of a name: the row that tells its package (py_import_root_row) */
+    int *import_roots;
+    int import_root_count;
 
     // Current function/class context for resolving `self`/`cls` and emitting
     // caller QNs.
@@ -117,6 +124,11 @@ typedef struct {
     CBMLambdaEntry *lambdas;
     int lambda_count;
     int lambda_cap;
+
+    // The function being walked, and the members it uses through its attributes
+    // (py_member_uses).
+    TSNode func_node;
+    struct PyMemberUses *member_uses;
 
     // Dict-literal-as-dispatch-table tracking.
     CBMDictLiteralEntry *dict_literals;
