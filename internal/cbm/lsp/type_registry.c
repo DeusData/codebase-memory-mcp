@@ -1127,8 +1127,8 @@ const CBMRegisteredFunc *cbm_registry_lookup_func(const CBMTypeRegistry *reg,
     return NULL;
 }
 
-/* lookup_func_self_vis's walk, collecting every match (see
- * cbm_registry_lookup_funcs). */
+/* lookup_func_self_vis's walk, collecting the matches up to one more than
+ * `cap` (see cbm_registry_lookup_funcs). */
 static int lookup_funcs_self_vis(const CBMTypeRegistry *reg, const char *qualified_name,
                                  const CBMRegistryVisibility *vis, const CBMRegisteredFunc **out,
                                  int cap) {
@@ -1139,6 +1139,8 @@ static int lookup_funcs_self_vis(const CBMTypeRegistry *reg, const char *qualifi
         for (int idx = reg->func_qn_buckets[slot]; idx >= 0;
              idx = reg->func_qn_entries[idx].next_index) {
             CBM_LSP_WORK(1);
+            if (n > cap)
+                return n;
             if (reg->func_qn_entries[idx].hash != h)
                 continue;
             int p = reg->func_qn_entries[idx].payload_index;
@@ -1150,8 +1152,8 @@ static int lookup_funcs_self_vis(const CBMTypeRegistry *reg, const char *qualifi
                 n++;
             }
         }
-        for (int row = tail_first_func(reg, reg->func_qn_entry_count, qualified_name); row >= 0;
-             row = tail_first_func(reg, row + 1, qualified_name)) {
+        for (int row = tail_first_func(reg, reg->func_qn_entry_count, qualified_name);
+             row >= 0 && n <= cap; row = tail_first_func(reg, row + 1, qualified_name)) {
             if (registry_entry_visible(vis, reg->funcs[row].origin_module)) {
                 if (n < cap)
                     out[n] = &reg->funcs[row];
@@ -1160,7 +1162,7 @@ static int lookup_funcs_self_vis(const CBMTypeRegistry *reg, const char *qualifi
         }
         return n;
     }
-    for (int row = tail_first_func(reg, 0, qualified_name); row >= 0;
+    for (int row = tail_first_func(reg, 0, qualified_name); row >= 0 && n <= cap;
          row = tail_first_func(reg, row + 1, qualified_name)) {
         if (registry_entry_visible(vis, reg->funcs[row].origin_module)) {
             if (n < cap)

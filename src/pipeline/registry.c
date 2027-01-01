@@ -935,6 +935,25 @@ bool cbm_fsharp_suppress_dotnet_member(bool enabled, const char *callee_name,
     return false;
 }
 
+/* In PHP `count($xs)` never calls a method named count, and `$x->render()` never a
+ * function render. The name chain knows no such border, so its answer of the other
+ * kind is refused, whatever step found it. A veto, never a re-pick: the call stays
+ * unresolved.
+ *
+ * Only a member's label refuses `f()`. A variable, a class and a function of one name
+ * at the top level of one file share a QN, and the registry holds one label for the
+ * three, so those labels decide nothing. A member's QN holds its class too; a function
+ * shares it only where a file a/X.php stands beside a file a.php with a class X. */
+bool cbm_call_names_other_kind(uint8_t call_form, const char *target_label) {
+    if (!target_label) {
+        return false;
+    }
+    if (call_form == CBM_CALL_FORM_FUNCTION) {
+        return strcmp(target_label, "Method") == 0 || strcmp(target_label, "Field") == 0;
+    }
+    return call_form == CBM_CALL_FORM_METHOD && strcmp(target_label, "Function") == 0;
+}
+
 /* ── Python builtin-type members ─────────────────────────────────────────
  * Methods of Python's builtin types (str, bytes, list, dict, set, file objects)
  * plus the builtin functions that appear as attribute calls. Like PERL_BUILTINS
@@ -2730,18 +2749,33 @@ static const char *registry_intern_label(cbm_registry_t *r, const char *label) {
     return interned;
 }
 
+/* The value of a member signature in the typed_only set; any other definition
+ * in it has its name there. */
+static char registry_signature_mark;
+#define REGISTRY_SIGNATURE ((void *)&registry_signature_mark)
+
 /* Record `qualified_name` in the exact map. Returns the registry's owned copy
- * of the QN, or NULL when it is already registered or cannot be recorded. */
+ * of the QN, or NULL when it is already registered or cannot be recorded. One
+ * registered as a member signature so far counts as new and loses that mark
+ * (cbm_registry_add_typed_only). */
 static const char *registry_add_exact(cbm_registry_t *r, const char *qualified_name,
                                       const char *label) {
     /* Check for duplicate */
-    if (cbm_ht_get(r->exact, qualified_name)) {
-        return NULL;
+    const char *known = cbm_ht_get_key(r->exact, qualified_name);
+    if (known) {
+        if (!r->typed_only || cbm_ht_get(r->typed_only, known) != REGISTRY_SIGNATURE) {
+            return NULL;
+        }
+        (void)cbm_ht_delete(r->typed_only, known);
     }
 
     const char *interned = registry_intern_label(r, label);
     if (!interned) {
         return NULL; /* pool exhausted (cannot happen with sane label sets) */
+    }
+    if (known) {
+        cbm_ht_set(r->exact, known, (void *)interned);
+        return known;
     }
 
     /* Store in exact map: QN → interned label. The key is the registry's ONE
@@ -3077,8 +3111,12 @@ void cbm_registry_add_qn_only(cbm_registry_t *r, const char *qualified_name, con
  * strategies that read the exact map (import map, same module) a lookup that
  * lands on it is a miss, so each goes on to its own fallback
  * (import_map_suffix, the suffix retry). The name strategies therefore answer
- * exactly as they do without the node, in every language. */
-void cbm_registry_add_typed_only(cbm_registry_t *r, const char *qualified_name, const char *label) {
+ * exactly as they do without the node, in every language. A `signature` (a
+ * TypeScript member declared without a body) yields to another file's definition
+ * of its QN, whichever comes first (registry_add_exact): the graph keeps that
+ * definition's node (graph_buffer.c gb_name_claim). */
+void cbm_registry_add_typed_only(cbm_registry_t *r, const char *qualified_name, const char *label,
+                                 bool signature) {
     if (!r || !qualified_name || !label) {
         return;
     }
@@ -3092,7 +3130,7 @@ void cbm_registry_add_typed_only(cbm_registry_t *r, const char *qualified_name, 
             return;
         }
     }
-    cbm_ht_set(r->typed_only, owned, (void *)owned);
+    cbm_ht_set(r->typed_only, owned, signature ? REGISTRY_SIGNATURE : (void *)owned);
 }
 
 static bool registry_is_typed_only(const cbm_registry_t *r, const char *qualified_name) {
@@ -3210,6 +3248,20 @@ bool cbm_node_props_typed_only(const char *properties_json) {
     /* The key as the definition passes write it: "typed_only":"true". */
     return properties_json && strstr(properties_json, "\"" CBM_PROP_TYPED_ONLY
                                                       "\":\"" CBM_TYPED_ONLY_TRUE "\"") != NULL;
+}
+
+bool cbm_def_props_signature(const char *const *extra_props) {
+    for (const char *const *kv = extra_props; kv && kv[0] && kv[SKIP_ONE]; kv += PAIR_LEN) {
+        if (strcmp(kv[0], CBM_PROP_GENERATED) == 0 && strcmp(kv[SKIP_ONE], "signature") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool cbm_node_props_signature(const char *properties_json) {
+    return properties_json &&
+           strstr(properties_json, "\"" CBM_PROP_GENERATED "\":\"signature\"") != NULL;
 }
 
 bool cbm_def_props_generated(const char *const *extra_props) {
@@ -5042,6 +5094,12 @@ static cbm_resolution_t registry_resolve_chain(const cbm_registry_t *r, const ch
      * exactly as it does without the definition (cbm_registry_add_typed_only). */
     cbm_resolution_t res =
         resolve_import_map(r, prefix, suffix, import_map_keys, import_map_vals, import_map_count);
+    /* Haskell: `S` of `import qualified Data.Tool as S` names the module, and
+     * only in `S.f`. A bare `S x` is the constructor S. */
+    if (file_lang == CBM_LANG_HASKELL && !suffix && res.qualified_name && res.qualified_name[0] &&
+        strcmp(simple_name(res.qualified_name), prefix) != 0) {
+        res = empty_result();
+    }
     /* An index file's definitions leave its stem out (lang_scope_len), so
      * their scope is the directory. A Python package (`__init__`) keeps its
      * one scope unfiltered, as before. */

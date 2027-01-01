@@ -5840,6 +5840,27 @@ static void extract_kotlin_desugared_calls(CBMExtractCtx *ctx, TSNode node, cons
     }
 }
 
+static CBMCallForm php_call_form(TSNode node) {
+    const char *kind = ts_node_type(node);
+    bool function = strcmp(kind, "function_call_expression") == 0;
+    if (!function && strcmp(kind, "member_call_expression") != 0 &&
+        strcmp(kind, "nullsafe_member_call_expression") != 0 &&
+        strcmp(kind, "scoped_call_expression") != 0) {
+        return CBM_CALL_FORM_OTHER;
+    }
+    TSNode name = function ? ts_node_child_by_field_name(node, TS_FIELD("function"))
+                           : ts_node_child_by_field_name(node, TS_FIELD("name"));
+    if (ts_node_is_null(name)) {
+        return CBM_CALL_FORM_OTHER;
+    }
+    const char *nk = ts_node_type(name);
+    if (strcmp(nk, "name") != 0 &&
+        !(function && (strcmp(nk, "qualified_name") == 0 || strcmp(nk, "relative_name") == 0))) {
+        return CBM_CALL_FORM_OTHER;
+    }
+    return function ? CBM_CALL_FORM_FUNCTION : CBM_CALL_FORM_METHOD;
+}
+
 static bool php_is_first_class_callable(TSNode node) {
     TSNode args = ts_node_child_by_field_name(node, TS_FIELD("arguments"));
     if (ts_node_is_null(args)) {
@@ -7169,6 +7190,9 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
                     strcmp(ts_node_type(gofn), "selector_expression") == 0) {
                     call.is_method = true;
                 }
+            }
+            if (ctx->language == CBM_LANG_PHP) {
+                call.call_form = (uint8_t)php_call_form(node);
             }
             // Swift initializer guard (#2379; same direction). Flag `T.init(...)`,
             // as written or as a rewritten super.init. Nearly every type has an

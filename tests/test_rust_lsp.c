@@ -77,6 +77,24 @@ static int count_resolved(const CBMFileResult *r, const char *callerSub,
     return n;
 }
 
+/* Match either a successful edge (reason == NULL) or an exact diagnostic.
+ * This deliberately does not use find_resolved: unresolved rows share the
+ * same array and must not satisfy the iterator-chain assertions. */
+static int count_call_with_reason(const CBMFileResult *r, const char *callerSub,
+                                  const char *calleeQn, const char *reason) {
+    int n = 0;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        bool reason_matches =
+            reason ? (rc->reason && strcmp(rc->reason, reason) == 0) : (rc->reason == NULL);
+        if (reason_matches && rc->caller_qn && strstr(rc->caller_qn, callerSub) && rc->callee_qn &&
+            (!calleeQn || strcmp(rc->callee_qn, calleeQn) == 0)) {
+            n++;
+        }
+    }
+    return n;
+}
+
 static bool rustlsp_definition_has_decorator(const CBMFileResult *result,
                                              const char *definition_name,
                                              const char *decorator_text) {
@@ -5543,6 +5561,61 @@ TEST(rustlsp_gap_bound_supertrait_method) {
     cbm_free_result(r); PASS();
 }
 
+TEST(rustlsp_slice_array_iterator_chain) {
+    CBMFileResult *r = extract_rust("pub fn with_slice(codes: &[u32], code: u32) -> usize {\n"
+                                    "    codes.iter().filter(|o| **o == code).count()\n"
+                                    "}\n"
+                                    "pub fn with_vec(codes: Vec<u32>, code: u32) -> usize {\n"
+                                    "    codes.iter().filter(|o| **o == code).count()\n"
+                                    "}\n"
+                                    "pub fn with_array(code: u32) -> usize {\n"
+                                    "    let codes = [1u32, 2u32];\n"
+                                    "    codes.iter().filter(|o| **o == code).count()\n"
+                                    "}\n");
+    ASSERT_NOT_NULL(r);
+    const char *callers[] = {"with_slice", "with_vec", "with_array"};
+    for (int i = 0; i < 3; i++) {
+        ASSERT_GTE(count_call_with_reason(r, callers[i], "core.iter.Iterator.filter", NULL), 1);
+        ASSERT_GTE(count_call_with_reason(r, callers[i], "core.iter.Iterator.count", NULL), 1);
+        ASSERT_EQ(count_call_with_reason(r, callers[i], NULL, "unknown_receiver_type"), 0);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(rustlsp_slice_iterator_item_and_unknown_guard) {
+    CBMFileResult *r = extract_rust("struct Item;\n"
+                                    "fn collect_slice<'a>(items: &'a [Item]) -> Vec<&'a Item> {\n"
+                                    "    items.iter().map(|item: &Item| item).collect()\n"
+                                    "}\n"
+                                    "fn unknown_receiver() { let f = |x| x.custom_method(); }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(count_call_with_reason(r, "collect_slice", "core.iter.Iterator.map", NULL), 1);
+    ASSERT_GTE(count_call_with_reason(r, "collect_slice", "core.iter.Iterator.collect", NULL), 1);
+    ASSERT_EQ(count_call_with_reason(r, "collect_slice", NULL, "unknown_receiver_type"), 0);
+    ASSERT_GTE(count_call_with_reason(r, "unknown_receiver", NULL, "unknown_receiver_type"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* map() makes another item: a method of the item after it is not one of the item
+ * before it, and the chain itself goes on. */
+TEST(rustlsp_map_changes_the_item) {
+    CBMFileResult *r =
+        extract_rust("struct Item;\nstruct Label;\n"
+                     "impl Item { fn name(&self) -> Label { Label } fn show(&self) {} }\n"
+                     "impl Label { fn show(&self) {} }\n"
+                     "fn mapped(v: &[Item]) { v.iter().map(|i| i.name()).next().unwrap().show(); }\n"
+                     "fn plain(v: &[Item]) { v.iter().next().unwrap().show(); }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(count_call_with_reason(r, "mapped", "core.iter.Iterator.map", NULL), 1);
+    ASSERT_GTE(count_call_with_reason(r, "mapped", "core.iter.Iterator.next", NULL), 1);
+    ASSERT_EQ(count_resolved(r, "mapped", "Item.show"), 0);
+    ASSERT_GTE(count_resolved(r, "plain", "Item.show"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(rustlsp_gap_bound_iterator_chain_ok) {
     CBMFileResult *r = extract_rust(
         "fn run<T: Clone, I: Iterator<Item = T>>(it: I) -> Vec<T> {\n"
@@ -8208,6 +8281,9 @@ void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_gap_bound_impl_trait_param);
     RUN_TEST(rustlsp_gap_bound_two_impls_disambig);
     RUN_TEST(rustlsp_gap_bound_supertrait_method);
+    RUN_TEST(rustlsp_slice_array_iterator_chain);
+    RUN_TEST(rustlsp_slice_iterator_item_and_unknown_guard);
+    RUN_TEST(rustlsp_map_changes_the_item);
     RUN_TEST(rustlsp_gap_bound_iterator_chain_ok);
     RUN_TEST(rustlsp_gap_bound_assoc_type_call);
     RUN_TEST(rustlsp_gap_bound_generic_struct_method);

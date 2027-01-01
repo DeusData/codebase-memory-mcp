@@ -89,6 +89,9 @@ enum {
 #define SLEN(s) (sizeof(s) - 1)
 #include "store/store.h"
 #include "store/graph_mem.h"
+#include "store/coverage_detail.h"
+
+#include <yyjson/yyjson.h>
 
 #include <stdatomic.h>
 #include "foundation/compat_fs.h"
@@ -891,6 +894,32 @@ static bool camel_should_split(const char *input, int i) {
     return false;
 }
 
+/* cbm_unresolved_sites(detail): the documented JSON array of an unresolved_calls
+ * row (store/coverage_detail.h) for either stored form, or an empty array when
+ * the text is no JSON array. A compact row that cannot be read is an error: its
+ * sites are unknown, not absent. */
+static void sqlite_unresolved_sites(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void)argc;
+    const char *stored = (const char *)sqlite3_value_text(argv[0]);
+    char *documented = cbm_unresolved_detail_text(stored, CBM_MEM_CLASS_STORE, NULL);
+    if (documented) {
+        sqlite3_result_text(ctx, documented, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+        cbm_free(CBM_MEM_CLASS_STORE, documented);
+        return;
+    }
+    if (cbm_unresolved_detail_is_compact(stored)) {
+        sqlite3_result_error(ctx, "unreadable unresolved_calls row", CBM_NOT_FOUND);
+        return;
+    }
+    yyjson_doc *doc = stored ? yyjson_read(stored, strlen(stored), 0) : NULL;
+    if (yyjson_is_arr(yyjson_doc_get_root(doc))) {
+        sqlite3_result_value(ctx, argv[0]);
+    } else {
+        sqlite3_result_text(ctx, "[]", CBM_NOT_FOUND, SQLITE_STATIC);
+    }
+    yyjson_doc_free(doc);
+}
+
 static void sqlite_camel_split(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     (void)argc;
     const char *input = (const char *)sqlite3_value_text(argv[0]);
@@ -1084,6 +1113,10 @@ static cbm_store_t *store_open_internal(const char *path, bool in_memory, bool c
     /* camelCase splitter for FTS5 BM25 indexing */
     sqlite3_create_function(s->db, "cbm_camel_split", SKIP_ONE, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
                             NULL, sqlite_camel_split, NULL, NULL);
+    /* The documented sites of an unresolved_calls row, whichever form it is stored in */
+    sqlite3_create_function(s->db, "cbm_unresolved_sites", SKIP_ONE,
+                            SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, sqlite_unresolved_sites, NULL,
+                            NULL);
 
     if (configure_pragmas(s, in_memory, false) != CBM_STORE_OK || init_schema(s) != CBM_STORE_OK ||
         create_user_indexes(s) != CBM_STORE_OK) {
@@ -1376,6 +1409,10 @@ cbm_store_t *cbm_store_open_path_query(const char *db_path) {
                             NULL, sqlite_cosine_i8, NULL, NULL);
     sqlite3_create_function(s->db, "cbm_camel_split", SKIP_ONE, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
                             NULL, sqlite_camel_split, NULL, NULL);
+    /* The documented sites of an unresolved_calls row, whichever form it is stored in */
+    sqlite3_create_function(s->db, "cbm_unresolved_sites", SKIP_ONE,
+                            SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, sqlite_unresolved_sites, NULL,
+                            NULL);
 
     if (configure_pragmas(s, false, true) != CBM_STORE_OK) {
         sqlite3_close(s->db);
@@ -4718,6 +4755,9 @@ static void cov_dir_ids_free(CBMHashTable *ht) {
     cbm_ht_free(ht);
 }
 
+static int coverage_get_miss_rows(cbm_store_t *s, const char *project, cbm_coverage_row_t **out,
+                                  int *count);
+
 static int cov_rebuild_shadow_graph(cbm_store_t *s, const char *project) {
     char covproj[CBM_SZ_512];
     cbm_store_coverage_shadow_project(covproj, sizeof(covproj), project);
@@ -4726,7 +4766,7 @@ static int cov_rebuild_shadow_graph(cbm_store_t *s, const char *project) {
      * wipe entirely and the existing shadow stays byte-identical. */
     cbm_coverage_row_t *fp_rows = NULL;
     int fp_count = 0;
-    if (cbm_store_coverage_get(s, project, &fp_rows, &fp_count) != CBM_STORE_OK) {
+    if (coverage_get_miss_rows(s, project, &fp_rows, &fp_count) != CBM_STORE_OK) {
         cbm_store_free_coverage(fp_rows, fp_count);
         return CBM_STORE_ERR;
     }
@@ -4774,7 +4814,7 @@ static int cov_rebuild_shadow_graph(cbm_store_t *s, const char *project) {
 
     cbm_coverage_row_t *rows = NULL;
     int count = 0;
-    if (cbm_store_coverage_get(s, project, &rows, &count) != CBM_STORE_OK) {
+    if (coverage_get_miss_rows(s, project, &rows, &count) != CBM_STORE_OK) {
         cbm_store_free_coverage(rows, count);
         return CBM_STORE_ERR;
     }
@@ -4964,27 +5004,126 @@ static int index_checkout_write(cbm_store_t *s, const char *project, const char 
     return CBM_STORE_OK;
 }
 
+int cbm_store_update_git_context_metadata(cbm_store_t *s, const char *project,
+                                          const char *branch_qn, const char *branch_name,
+                                          const char *branch_props_json,
+                                          const char *indexed_checkout_sha,
+                                          const char *manifest_rel_path,
+                                          const char *manifest_sha256) {
+    if (!s || !s->db || !project || !branch_qn || !branch_name || !branch_props_json ||
+        !manifest_rel_path || !manifest_sha256) {
+        return CBM_STORE_ERR;
+    }
+    sqlite3_stmt *probe = NULL;
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT 1 FROM nodes WHERE project=?1 AND label='Branch' "
+                           "AND qualified_name=?2;",
+                           CBM_NOT_FOUND, &probe, NULL) != SQLITE_OK) {
+        store_set_error_sqlite(s, "git context branch probe prepare");
+        sqlite3_finalize(probe);
+        return CBM_STORE_ERR;
+    }
+    bind_text(probe, SKIP_ONE, project);
+    bind_text(probe, ST_COL_2, branch_qn);
+    int probe_rc = sqlite3_step(probe);
+    sqlite3_finalize(probe);
+    if (probe_rc != SQLITE_ROW) {
+        return probe_rc == SQLITE_DONE ? CBM_STORE_NOT_FOUND : CBM_STORE_ERR;
+    }
+
+    static const char savepoint[] = "SAVEPOINT cbm_git_context_meta;";
+    static const char rollback[] = "ROLLBACK TO cbm_git_context_meta;";
+    static const char release[] = "RELEASE cbm_git_context_meta;";
+    if (exec_sql(s, savepoint) != CBM_STORE_OK) {
+        return CBM_STORE_ERR;
+    }
+
+    sqlite3_stmt *upd = NULL;
+    if (sqlite3_prepare_v2(s->db,
+                           "UPDATE nodes SET properties=?1, name=?4 WHERE project=?2 AND "
+                           "label='Branch' AND qualified_name=?3;",
+                           CBM_NOT_FOUND, &upd, NULL) != SQLITE_OK) {
+        store_set_error_sqlite(s, "git context branch update prepare");
+        goto done;
+    }
+    bind_text(upd, SKIP_ONE, branch_props_json);
+    bind_text(upd, ST_COL_2, project);
+    bind_text(upd, ST_COL_3, branch_qn);
+    bind_text(upd, ST_COL_4, branch_name);
+    if (sqlite3_step(upd) != SQLITE_DONE) {
+        store_set_error_sqlite(s, "git context branch update");
+        goto done;
+    }
+    sqlite3_finalize(upd);
+    upd = NULL;
+
+    if (index_checkout_write(s, project, indexed_checkout_sha) != CBM_STORE_OK ||
+        cbm_store_upsert_file_hash(s, project, manifest_rel_path, manifest_sha256, 0, 0) !=
+            CBM_STORE_OK ||
+        cbm_store_generation_advance(s) != CBM_STORE_OK) {
+        goto done;
+    }
+    if (exec_sql(s, release) != CBM_STORE_OK) {
+        goto done;
+    }
+    return CBM_STORE_OK;
+
+done:
+    sqlite3_finalize(upd);
+    return rollback_savepoint_preserving_error(s, rollback, release);
+}
+
 /* Materialize once at publication, after replacement and deleted-file pruning.
  * json_each sees a safe marker array for malformed/legacy non-array payloads.
- * Keep the producer's candidate (when present) under its existing key and add
- * a namespaced bare-leaf key for inbound trace diagnostics. The namespace is
+ * Each site gives its candidate (when present) under its own key and its bare
+ * leaf under a namespaced key for inbound trace diagnostics. The namespace is
  * intentionally outside qualified-name syntax, so coverage candidate lookups
- * retain their historical semantics. The side table cascades with its
- * authoritative coverage rows. */
+ * never meet it.
+ * A row in the compact form (store/coverage_detail.h) lists its distinct
+ * candidates and leaves in its header; of its other entries only a marker
+ * counts, and its header carries neither a site's keys nor a marker key. A
+ * compact row whose header says it lists every candidate and leaf of its file
+ * ("all":1, also the dropped sites') needs no marker entry: its marker does not
+ * mean "may be any". Its leaves also get a key that says their file's list is
+ * cut (cbm_store_unresolved_leaf_incomplete). The form is decided once per row (MATERIALIZED): a
+ * flattened subquery would parse the whole row again for each of its sites.
+ * The side table cascades with its authoritative coverage rows. */
 static int coverage_index_unresolved_candidates(cbm_store_t *s, const char *project) {
     static const char sql[] =
-        "INSERT OR IGNORE INTO index_unresolved_candidates(project, candidate, rel_path) "
-        "SELECT c.project, refs.value, c.rel_path "
-        "FROM index_coverage c, json_each(CASE "
+        "WITH r AS MATERIALIZED (SELECT n.project AS project, n.rel_path AS rel_path, "
+        "n.detail AS detail, (IFNULL(json_type(n.detail, '$[0].v'), '') = 'integer' AND "
+        "json_extract(n.detail, '$[0].v') = 2) AS compact, "
+        "(IFNULL(json_type(n.detail, '$[0].v'), '') = 'integer' AND "
+        "json_extract(n.detail, '$[0].v') = 2 AND "
+        "IFNULL(json_type(n.detail, '$[0].all'), '') = 'integer' AND "
+        "json_extract(n.detail, '$[0].all') = 1) AS complete, "
+        "IFNULL(json_extract(n.detail, '$[#-1].truncated'), 0) = 1 AS cut "
+        "FROM (SELECT c.project AS project, c.rel_path AS rel_path, CASE "
         "WHEN json_valid(c.detail) THEN CASE WHEN json_type(c.detail) = 'array' "
         "THEN c.detail ELSE '[{\"truncated\":true}]' END "
-        "ELSE '[{\"truncated\":true}]' END) j, "
+        "ELSE '[{\"truncated\":true}]' END AS detail "
+        "FROM index_coverage c WHERE c.project = ?1 AND c.kind = 'unresolved_calls') n) "
+        "INSERT OR IGNORE INTO index_unresolved_candidates(project, candidate, rel_path) "
+        "SELECT r.project, h.value, r.rel_path FROM r, json_each(r.detail, '$[0].candidates') h "
+        "WHERE r.compact AND h.type = 'text' AND length(h.value) > 0 "
+        "UNION ALL "
+        "SELECT r.project, '@cbm_bare_leaf:' || h.value, r.rel_path "
+        "FROM r, json_each(r.detail, '$[0].leaves') h "
+        "WHERE r.compact AND h.type = 'text' AND length(h.value) > 0 "
+        "UNION ALL "
+        "SELECT r.project, '@cbm_cut_leaf:' || h.value, r.rel_path "
+        "FROM r, json_each(r.detail, '$[0].leaves') h "
+        "WHERE r.complete AND r.cut AND h.type = 'text' AND length(h.value) > 0 "
+        "UNION ALL "
+        "SELECT r.project, refs.value, r.rel_path "
+        "FROM r, json_each(r.detail) j, "
         "json_each(CASE WHEN j.type != 'object' THEN '[\"\"]' "
         "WHEN json_extract(j.value, '$.truncated') = 1 THEN '[\"\"]' "
         "ELSE json_array(NULLIF(json_extract(j.value, '$.candidate'), ''), "
         "CASE WHEN json_type(j.value, '$.leaf') = 'text' THEN "
         "'@cbm_bare_leaf:' || NULLIF(json_extract(j.value, '$.leaf'), '') END) END) refs "
-        "WHERE c.project = ?1 AND c.kind = 'unresolved_calls' AND refs.type = 'text';";
+        "WHERE (NOT r.compact OR (j.type = 'object' AND NOT r.complete)) "
+        "AND refs.type = 'text';";
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
         store_set_error_sqlite(s, "unresolved candidate index prepare");
@@ -5058,9 +5197,7 @@ int cbm_store_unresolved_calls_by_leaf(cbm_store_t *s, const char *project, cons
         "FROM index_unresolved_candidates idx "
         "JOIN index_coverage c ON c.project = idx.project AND c.rel_path = idx.rel_path "
         "AND c.kind = 'unresolved_calls' "
-        "JOIN json_each(CASE WHEN json_valid(c.detail) THEN CASE "
-        "WHEN json_type(c.detail) = 'array' THEN c.detail ELSE '[]' END "
-        "ELSE '[]' END) j "
+        "JOIN json_each(cbm_unresolved_sites(c.detail)) j "
         "WHERE idx.project = ?1 AND idx.candidate = '@cbm_bare_leaf:' || ?2 "
         "AND idx.kind = 'unresolved_calls' "
         "AND CASE WHEN j.type = 'object' THEN json_extract(j.value, '$.leaf') END = ?2 "
@@ -5355,6 +5492,21 @@ int cbm_store_coverage_replace(cbm_store_t *s, const char *project, const cbm_co
     return cbm_store_coverage_replace_ex(s, project, rows, count, NULL);
 }
 
+/* A targeted read returns an unresolved_calls row as its documented text
+ * (store/coverage_detail.h), whichever form it is stored in; a compact row that
+ * cannot be read is a row whose sites are all missing. */
+static char *coverage_documented_detail(const char *kind, const char *stored) {
+    char *documented = NULL;
+    if (kind && stored && strcmp(kind, "unresolved_calls") == 0 &&
+        cbm_unresolved_detail_is_compact(stored)) {
+        documented = cbm_unresolved_detail_text(stored, CBM_MEM_CLASS_STORE, NULL);
+        stored = "[{\"truncated\":true}]";
+    }
+    char *copy = heap_strdup(documented ? documented : stored);
+    cbm_free(CBM_MEM_CLASS_STORE, documented);
+    return copy;
+}
+
 static int coverage_query_rows(cbm_store_t *s, const char *project, const char *selector,
                                const char *sql, cbm_coverage_row_t **out, int *count) {
     if (!out || !count) {
@@ -5390,7 +5542,8 @@ static int coverage_query_rows(cbm_store_t *s, const char *project, const char *
         memset(&arr[n], 0, sizeof(arr[n]));
         arr[n].rel_path = heap_strdup((const char *)sqlite3_column_text(stmt, 0));
         arr[n].kind = heap_strdup((const char *)sqlite3_column_text(stmt, SKIP_ONE));
-        arr[n].detail = heap_strdup((const char *)sqlite3_column_text(stmt, ST_COL_2));
+        arr[n].detail = coverage_documented_detail(
+            arr[n].kind, (const char *)sqlite3_column_text(stmt, ST_COL_2));
         if (!arr[n].rel_path || !arr[n].kind || !arr[n].detail) {
             sqlite3_finalize(stmt);
             cbm_store_free_coverage(arr, n + 1);
@@ -5443,6 +5596,30 @@ int cbm_store_coverage_get_unresolved_path(cbm_store_t *s, const char *project,
     return coverage_query_rows(s, project, rel_path, sql, out, count);
 }
 
+/* Whether a stored key, `prefix` + `name` or the empty "may be any" one, exists:
+ * one probe of the candidate index, whatever the rows hold. */
+static int unresolved_key_exists(cbm_store_t *s, const char *project, const char *prefix,
+                                 const char *name, bool *out) {
+    static const char sql[] = "SELECT 1 FROM index_unresolved_candidates "
+                              "WHERE project = ?1 AND candidate IN ('', ?2 || ?3) LIMIT 1;";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        store_set_error_sqlite(s, "unresolved candidate lookup prepare");
+        return CBM_STORE_ERR;
+    }
+    bind_text(stmt, SKIP_ONE, project);
+    bind_text(stmt, ST_COL_2, prefix);
+    bind_text(stmt, ST_COL_3, name);
+    int rc = sqlite3_step(stmt);
+    *out = rc == SQLITE_ROW;
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+        store_set_error_sqlite(s, "unresolved candidate lookup");
+        return CBM_STORE_ERR;
+    }
+    return CBM_STORE_OK;
+}
+
 int cbm_store_coverage_has_unresolved_candidate(cbm_store_t *s, const char *project,
                                                 const char *candidate, bool *out) {
     if (!out) {
@@ -5452,23 +5629,21 @@ int cbm_store_coverage_has_unresolved_candidate(cbm_store_t *s, const char *proj
     if (!s || !s->db || !project || !candidate) {
         return CBM_STORE_ERR;
     }
-    static const char sql[] = "SELECT 1 FROM index_unresolved_candidates "
-                              "WHERE project = ?1 AND candidate IN ('', ?2) LIMIT 1;";
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
-        store_set_error_sqlite(s, "unresolved candidate lookup prepare");
+    return unresolved_key_exists(s, project, "", candidate, out);
+}
+
+int cbm_store_unresolved_leaf_incomplete(cbm_store_t *s, const char *project, const char *leaf,
+                                         bool *out) {
+    if (!out) {
         return CBM_STORE_ERR;
     }
-    bind_text(stmt, SKIP_ONE, project);
-    bind_text(stmt, ST_COL_2, candidate);
-    int rc = sqlite3_step(stmt);
-    *out = rc == SQLITE_ROW;
-    sqlite3_finalize(stmt);
-    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
-        store_set_error_sqlite(s, "unresolved candidate lookup");
+    *out = true;
+    if (!s || !s->db || !project || !leaf) {
         return CBM_STORE_ERR;
     }
-    return CBM_STORE_OK;
+    int rc = unresolved_key_exists(s, project, "@cbm_cut_leaf:", leaf, out);
+    *out = *out || rc != CBM_STORE_OK;
+    return rc;
 }
 
 void cbm_store_coverage_meta_clear(cbm_coverage_meta_t *meta) {
@@ -5575,18 +5750,15 @@ int cbm_store_coverage_meta_get(cbm_store_t *s, const char *project, cbm_coverag
     return CBM_STORE_NOT_FOUND;
 }
 
-int cbm_store_coverage_get(cbm_store_t *s, const char *project, cbm_coverage_row_t **out,
-                           int *count) {
+static int coverage_get_rows(cbm_store_t *s, const char *project, const char *sql,
+                             cbm_coverage_row_t **out, int *count) {
     *out = NULL;
     *count = 0;
     if (!s || !s->db || !project) {
         return CBM_STORE_ERR;
     }
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(s->db,
-                           "SELECT rel_path, kind, detail FROM index_coverage "
-                           "WHERE project = ?1 ORDER BY rel_path, kind;",
-                           CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
         store_set_error_sqlite(s, "coverage get prepare");
         return CBM_STORE_ERR;
     }
@@ -5617,6 +5789,25 @@ int cbm_store_coverage_get(cbm_store_t *s, const char *project, cbm_coverage_row
     *out = arr;
     *count = n;
     return CBM_STORE_OK;
+}
+
+int cbm_store_coverage_get(cbm_store_t *s, const char *project, cbm_coverage_row_t **out,
+                           int *count) {
+    return coverage_get_rows(s, project,
+                             "SELECT rel_path, kind, detail FROM index_coverage "
+                             "WHERE project = ?1 ORDER BY rel_path, kind;",
+                             out, count);
+}
+
+/* The rows the shadow miss graph derives from: unresolved_calls rows never
+ * reach it (cov_kind_outside_miss_graph), so they are not read for it. */
+static int coverage_get_miss_rows(cbm_store_t *s, const char *project, cbm_coverage_row_t **out,
+                                  int *count) {
+    return coverage_get_rows(s, project,
+                             "SELECT rel_path, kind, detail FROM index_coverage "
+                             "WHERE project = ?1 AND kind != 'unresolved_calls' "
+                             "ORDER BY rel_path, kind;",
+                             out, count);
 }
 
 void cbm_store_free_coverage(cbm_coverage_row_t *rows, int count) {
