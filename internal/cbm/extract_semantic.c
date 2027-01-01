@@ -389,7 +389,6 @@ void handle_readwrites(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                 rw.of_other_type =
                     is_member && writes_other_type(ctx, left, state->enclosing_func_qn);
                 rw.java_owner = is_member ? cbm_walk_java_owner(ctx, state, left) : 0;
-                rw.local_shadow = rw.java_owner == CBM_JAVA_OWNER_UNKNOWN;
                 rw.site_start_byte = ts_node_start_byte(left);
                 /* VB.NET member-access LHS: keep the receiver text for the
                  * Field guard (see CBMVbMemberRef.receiver), and its declared type

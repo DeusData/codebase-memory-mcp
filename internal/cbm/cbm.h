@@ -1079,7 +1079,8 @@ typedef enum {
     CBM_JAVA_OWNER_THIS = 1, /* the class around; one more for each class further out */
     CBM_JAVA_OWNER_FARTHEST = 5,
     CBM_JAVA_OWNER_SUPER = 6,  /* what the class around inherits */
-    CBM_JAVA_OWNER_UNKNOWN = 7 /* an anonymous or a local class: no node of the graph */
+    CBM_JAVA_OWNER_UNKNOWN = 7 /* an anonymous or a local class: no node of the graph, but
+                                * what it inherits may have one */
 } CBMJavaOwner;
 
 typedef struct {

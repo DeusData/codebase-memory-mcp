@@ -7575,16 +7575,20 @@ bool cbm_registry_php_class_declares(const cbm_registry_t *r, const cbm_gbuf_t *
 }
 
 /* cbm_registry_resolve_own_member for the class that `java_owner` means; `*owner_len`
- * gets the length of its name at the start of `scope_qn`, 0 when it is not known. */
+ * gets the length of its name at the start of `scope_qn`, 0 when it is not known, and
+ * `*inherits` whether it names a base. For an anonymous or a local class that is the
+ * class around it, which is not asked. */
 static cbm_resolution_t own_member_of(const cbm_registry_t *r, const cbm_gbuf_t *gb,
                                       const char *name, bool call, uint8_t java_owner,
                                       const char *scope_qn, const char *module_qn,
                                       const char **import_map_keys, const char **import_map_vals,
-                                      int import_map_count, CBMLanguage lang, size_t *owner_len) {
+                                      int import_map_count, CBMLanguage lang, size_t *owner_len,
+                                      bool *inherits) {
     int farther = java_owner > CBM_JAVA_OWNER_THIS && java_owner <= CBM_JAVA_OWNER_FARTHEST
                       ? java_owner - CBM_JAVA_OWNER_THIS
                       : 0;
     *owner_len = 0;
+    *inherits = true;
     char scope[CBM_SZ_512];
     size_t len = scope_qn ? strlen(scope_qn) : 0;
     size_t floor = module_qn ? strlen(module_qn) : 0;
@@ -7601,6 +7605,9 @@ static cbm_resolution_t own_member_of(const cbm_registry_t *r, const cbm_gbuf_t 
             continue;
         }
         *owner_len = strlen(scope);
+        if (java_owner == CBM_JAVA_OWNER_UNKNOWN) {
+            break;
+        }
         const char *hit =
             java_owner == CBM_JAVA_OWNER_SUPER ? NULL : member_named(r, scope, name, call);
         const cbm_gbuf_node_t *node = hit || !gb ? NULL : cbm_gbuf_find_by_qn(gb, scope);
@@ -7608,6 +7615,7 @@ static cbm_resolution_t own_member_of(const cbm_registry_t *r, const cbm_gbuf_t 
                                 ? strstr(node->properties_json, "\"base_classes\":[")
                                 : NULL;
         bases = bases ? strchr(bases, '[') : NULL;
+        *inherits = bases || !node;
         char base[CBM_SZ_256];
         while (!hit && next_base_class(&bases, base, sizeof(base))) {
             const char *owner = cbm_registry_nested_type(r, base, scope, module_qn);
@@ -7642,12 +7650,15 @@ cbm_resolution_t cbm_registry_resolve_own_member(const cbm_registry_t *r, const 
                                                  const char **import_map_vals, int import_map_count,
                                                  CBMLanguage lang) {
     size_t owner_len;
+    bool inherits;
     return own_member_of(r, gb, name, call, CBM_JAVA_OWNER_NONE, scope_qn, module_qn,
-                         import_map_keys, import_map_vals, import_map_count, lang, &owner_len);
+                         import_map_keys, import_map_vals, import_map_count, lang, &owner_len,
+                         &inherits);
 }
 
 /* Java: whether the field `qn` is one that `this.x` cannot mean: a field of a class
- * outside the one meant (`owner`, of `len` bytes), or for `super.x` one of its own. */
+ * outside the one meant (`owner`, of `len` bytes), for `super.x` and in an anonymous
+ * or a local class also one of `owner` itself. */
 static bool field_of_outer_class(const char *qn, const char *owner, size_t len,
                                  uint8_t java_owner) {
     const char *dot = qn ? strrchr(qn, '.') : NULL;
@@ -7655,7 +7666,7 @@ static bool field_of_outer_class(const char *qn, const char *owner, size_t len,
     if (of == 0 || of > len || strncmp(qn, owner, of) != 0) {
         return false;
     }
-    return of < len ? owner[of] == '.' : java_owner == CBM_JAVA_OWNER_SUPER;
+    return of < len ? owner[of] == '.' : java_owner >= CBM_JAVA_OWNER_SUPER;
 }
 
 cbm_resolution_t cbm_registry_resolve_ref_scoped(
@@ -7663,12 +7674,16 @@ cbm_resolution_t cbm_registry_resolve_ref_scoped(
     uint8_t java_owner, const char *scope_qn, const char *module_qn, const char **import_map_keys,
     const char **import_map_vals, int import_map_count, CBMLanguage lang, bool caller_test) {
     size_t owner_len = 0;
+    bool inherits = true;
     if ((lang == CBM_LANG_JAVA || lang == CBM_LANG_KOTLIN) && own_first) {
         cbm_resolution_t own =
             own_member_of(r, gb, ref_name, false, java_owner, scope_qn, module_qn, import_map_keys,
-                          import_map_vals, import_map_count, lang, &owner_len);
+                          import_map_vals, import_map_count, lang, &owner_len, &inherits);
         if (own.qualified_name) {
             return own;
+        }
+        if (java_owner != CBM_JAVA_OWNER_NONE && !inherits) {
+            return empty_result();
         }
     }
     cbm_resolution_t res =

@@ -300,7 +300,7 @@ static inline bool cbm_usage_own_first(const CBMUsage *usage) {
  * cbm_registry_resolve_ref. `own_first` is wrong for a member of another type
  * (CBMUsage.of_other_type) and for a reference to a callable. `java_owner`
  * (CBMJavaOwner) says which class `this.x` and its like mean: no class outside
- * that one has the field. */
+ * that one has the field, and a class that inherits nothing has only its own. */
 cbm_resolution_t cbm_registry_resolve_ref_scoped(
     const cbm_registry_t *r, const cbm_gbuf_t *gb, const char *ref_name, bool own_first,
     uint8_t java_owner, const char *scope_qn, const char *module_qn, const char **import_map_keys,

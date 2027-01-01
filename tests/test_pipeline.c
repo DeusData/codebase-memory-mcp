@@ -47779,8 +47779,14 @@ static void java_probe_local_bodies(cbm_store_t *s, const char *proj, bool *out)
              cs_arity_edge(s, proj, "p.T.N.near", "p.T.N.item", "USAGE") &&
              !cs_arity_edge(s, proj, "p.T.N.near", "p.T.item", "USAGE") &&
              !cs_arity_edge(s, proj, "p.T.E.none", "p.T.item", "USAGE") &&
+             !cs_arity_edge(s, proj, "p.T.C.none", "p.B.worth", "USAGE") &&
              cs_arity_edge(s, proj, "p.S2.up", "p.T.item", "USAGE") &&
              !cs_arity_edge(s, proj, "p.S2.up", "p.S2.item", "USAGE");
+    /* what an anonymous or a local class inherits from a class of the graph */
+    out[0] = out[0] && cs_arity_edge(s, proj, "p.S3.anonymous", "p.B.worth", "USAGE") &&
+             cs_arity_edge(s, proj, "p.S3.local", "p.B.worth", "WRITES") &&
+             !cs_arity_edge(s, proj, "p.S3.declared", "p.B.worth", "USAGE") &&
+             !cs_arity_edge(s, proj, "p.S3.declared", "p.B.worth", "WRITES");
     for (int i = 0; i < JAVA_LOCAL_BODIES; i++) {
         char method[64];
         snprintf(method, sizeof(method), "p.T.m%d", i);
@@ -47807,7 +47813,8 @@ TEST(pipeline_java_local_name_is_not_the_field) {
                          "        void far() { Tool item = null; use(T.this.item); }\n"
                          "        void put() { Tool item = null; T.this.item = item; }\n"
                          "        void near() { Tool item = null; use(this.item); }\n    }\n"
-                         "    class E { void none() { use(this.item); } }\n");
+                         "    class E { void none() { use(this.item); } }\n"
+                         "    record C(Tool worth) { void none() { use(this.worth); } }\n");
     for (int i = 0; i < JAVA_LOCAL_BODIES; i++) {
         len += (size_t)snprintf(
             src + len, sizeof(src) - len,
@@ -47816,17 +47823,27 @@ TEST(pipeline_java_local_name_is_not_the_field) {
     }
     ASSERT(len < sizeof(src) - 8);
     snprintf(src + len, sizeof(src) - len, "}\n");
-    const char *files[] = {"p/T.java", "p/Tool.java", "p/S.java", "p/S2.java"};
-    const char *contents[] = {src, "package p;\n\npublic class Tool {\n    void go() { }\n}\n",
+    const char *files[] = {"p/T.java",  "p/Tool.java", "p/S.java",
+                           "p/S2.java", "p/S3.java",   "p/B.java"};
+    const char *contents[] = {src,
+                              "package p;\n\npublic class Tool {\n    void go() { }\n}\n",
                               "package p;\n\npublic class S extends T {\n"
                               "    void up() { Tool item = null; use(super.item); }\n"
                               "    void outer() { Tool item = null; use(S.super.item); }\n}\n",
                               "package p;\n\npublic class S2 extends T {\n    Tool item;\n"
-                              "    void up() { use(super.item); }\n}\n"};
+                              "    void up() { use(super.item); }\n}\n",
+                              "package p;\n\npublic class S3 {\n"
+                              "    void anonymous() { new B() { { use(this.worth); } }; }\n"
+                              "    void local() { class L extends B { { this.worth = null; } } }\n"
+                              "    void declared() {\n"
+                              "        new B() { Tool worth; { use(this.worth); } };\n"
+                              "        class L extends B { Tool worth; { this.worth = null; } }\n"
+                              "    }\n}\n",
+                              "package p;\n\npublic class B {\n    Tool worth;\n}\n"};
     bool seq = false;
     bool par = false;
-    ASSERT_EQ(cs_index_on_route(files, contents, 4, false, java_probe_local_bodies, &seq), 0);
-    ASSERT_EQ(cs_index_on_route(files, contents, 4, true, java_probe_local_bodies, &par), 0);
+    ASSERT_EQ(cs_index_on_route(files, contents, 6, false, java_probe_local_bodies, &seq), 0);
+    ASSERT_EQ(cs_index_on_route(files, contents, 6, true, java_probe_local_bodies, &par), 0);
     ASSERT_TRUE(seq);
     ASSERT_TRUE(par);
     PASS();

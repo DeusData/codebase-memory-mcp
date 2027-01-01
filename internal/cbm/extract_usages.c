@@ -2928,6 +2928,9 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
             java_bind_inner_member(state, around, java_class, name);
             return;
         }
+        hides_members = false;
+    } else if (java_local) {
+        hides_members = false;
     }
 
     uint32_t current_id = active_lexical_scope_id(state);
@@ -3274,7 +3277,7 @@ static void java_bind_range(void *context, const cbm_java_pattern_var_t *var, ui
     char *raw = cbm_node_text(sink->ctx->arena, var->name, sink->ctx->source);
     const char *name = raw ? lexical_binding_key(sink->ctx, sink->state, raw) : NULL;
     if (name && name[0]) {
-        append_lexical_binding(sink->state, sink->scope_id, from, to, name, true, true);
+        append_lexical_binding(sink->state, sink->scope_id, from, to, name, true, false);
     }
 }
 
@@ -4176,6 +4179,27 @@ static bool name_locally_bound(CBMExtractCtx *ctx, WalkState *state, const char 
     return scope && scope->kind != CBM_LEXICAL_SCOPE_MODULE;
 }
 
+/* Java: whether the x of `this.x` in an anonymous or a local class cannot be one that
+ * the class inherits from a class of the graph, because it declares x itself. Its
+ * methods have no node, the file makes their references, and there nothing tells the
+ * classes around from the others: then a field x of any class in the file counts. */
+static bool java_inherits_no(CBMExtractCtx *ctx, WalkState *state, const char *name,
+                             uint32_t position, const char *enclosing_qn) {
+    const char *key = lexical_binding_key(ctx, state, name);
+    const CBMLexicalScope *own =
+        key ? lexical_binding_scope_at(state, lexical_scope_at(state, position), key, position,
+                                       true)
+            : NULL;
+    if (own && own->kind != CBM_LEXICAL_SCOPE_MODULE) {
+        return true;
+    }
+    const CBMLexicalScope *file = usage_lexical_scope(state, state->root_lexical_scope_id);
+    bool of_file = enclosing_qn && ctx->module_qn && strcmp(enclosing_qn, ctx->module_qn) == 0;
+    return key && of_file && file && file->end_byte > 0 &&
+           lexical_binding_active_at(state, state->root_lexical_scope_id, key, file->end_byte - 1,
+                                     true);
+}
+
 /* VB6: a bare call whose name a local or a parameter binds (`Dim DayState()
  * As Long` ... `DayState(1)`) indexes or reads that local and calls nothing
  * (CBMCall.callee_is_locally_bound). A procedure's own name on the left of its
@@ -4225,8 +4249,13 @@ static void flag_local_writes(CBMExtractCtx *ctx, WalkState *state) {
     }
     for (int i = 0; i < ctx->result->rw.count; i++) {
         CBMReadWrite *rw = &ctx->result->rw.items[i];
-        if (rw->var_name && rw->var_name[0] && !rw->is_member_access && rw->site_start_byte != 0) {
-            rw->local_shadow = name_locally_bound(ctx, state, rw->var_name, rw->site_start_byte);
+        bool unknown = rw->java_owner == CBM_JAVA_OWNER_UNKNOWN;
+        if (rw->var_name && rw->var_name[0] && (unknown || !rw->is_member_access) &&
+            rw->site_start_byte != 0) {
+            rw->local_shadow =
+                unknown ? java_inherits_no(ctx, state, rw->var_name, rw->site_start_byte,
+                                           rw->enclosing_func_qn)
+                        : name_locally_bound(ctx, state, rw->var_name, rw->site_start_byte);
         }
     }
 }
@@ -4286,6 +4315,12 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
         CBMUsage *usage = &ctx->result->usages.items[i];
         if (!usage->ref_name || !usage->ref_name[0] || usage_is_element_part(usage)) {
             continue;
+        }
+        if (usage->java_owner == CBM_JAVA_OWNER_UNKNOWN &&
+            java_inherits_no(ctx, state, usage->ref_name, usage->site_start_byte,
+                             usage->enclosing_func_qn)) {
+            usage->semantic_reference_blocked = true;
+            usage->semantic_reference_local_shadow = true;
         }
         /* VB.NET: `M.Attachments` reads a member, whatever local a name
          * without case matches (a parameter `attachments`). Java: `this.x`. */
@@ -4647,10 +4682,6 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
                                  is_dart_member_half(ctx, state, node) ||
                                  usage.java_owner != CBM_JAVA_OWNER_NONE;
         usage.of_other_type = is_member_of_other_type(ctx, state, node);
-        if (usage.java_owner == CBM_JAVA_OWNER_UNKNOWN) { /* no field that the graph knows */
-            usage.semantic_reference_blocked = true;
-            usage.semantic_reference_local_shadow = true;
-        }
         /* VB.NET: the member half of a member_access_expression
          * (`x.Count`, `list.Add`) — with the receiver's source text, so the
          * resolve passes can keep qualified references (`RMHomeConst.ADD`)
