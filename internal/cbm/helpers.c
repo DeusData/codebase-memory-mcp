@@ -33,6 +33,7 @@ enum {
 #include <ctype.h>
 #include <stdio.h>
 #include "foundation/hash_table.h"
+#include "lsp/lsp_work.h" // CBM_LSP_WORK: a counter in test builds only
 
 // --- Portable substring search ---
 
@@ -3696,6 +3697,7 @@ static void py_read_router_calls(py_router_walk_t *w, TSNode root) {
     uint32_t depth = 0;
     bool more = true;
     while (more && py_enter_node(w, ts_tree_cursor_current_node(&cur), depth)) {
+        CBM_LSP_WORK(1);
         if (ts_tree_cursor_goto_first_child(&cur)) {
             depth++;
             continue;

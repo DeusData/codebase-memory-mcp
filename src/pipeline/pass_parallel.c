@@ -4511,9 +4511,9 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * call the LSP bound before it gets here. */
         CBMCall with_url;
         char imported_url[CBM_SZ_512];
-        if (!lsp_target && cbm_pipeline_imported_call_url(rc->main_gbuf, rc->project_name, rel,
-                                                          result, c, imp_keys, imp_vals, imp_count,
-                                                          imported_url, sizeof(imported_url))) {
+        if (!lsp_target && cbm_pipeline_imported_call_url(
+                               rc->main_gbuf, rc->project_name, rel, result, c, imp_keys, imp_vals,
+                               imp_count, &ext_imports, imported_url, sizeof(imported_url))) {
             with_url = *call;
             with_url.first_string_arg = imported_url;
             call = &with_url;

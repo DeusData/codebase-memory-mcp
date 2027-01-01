@@ -1751,6 +1751,8 @@ typedef struct {
     CBMStringConstantMap string_constants;       // module-level NAME = "value" pairs
     bool fold_import_refs;                       // cbm_url_fold_import_ref is folding
     bool fold_import_ref_seen;                   // ... and met an imported name
+    void *fold_import_names;                     // the import names by name (extract_url_fold.c),
+                                                 // NULL until a URL asks; in `scratch`
     const CBMMacroTable *macro_table;            // ObjectScript $$$macro table (NULL if none)
     const CBMReturnTypeTable *return_type_table; // ObjectScript method return types (NULL if none)
     /* Set by extract_class_variables around its extract_var_names calls, so a
@@ -2197,6 +2199,9 @@ const char *cbm_vb_call_receiver_type(const CBMFileResult *result, int call_inde
 void cbm_call_url_ref_push(CBMCallUrlRefArray *arr, CBMArena *a, uint32_t call_index,
                            const char *url);
 const char *cbm_call_url_ref(const CBMFileResult *result, int call_index);
+/* Whether a URL is a secret itself: a webhook address, or one that carries a
+ * token or a key. Next to the other checks for secrets, in pass_infrascan.c. */
+bool cbm_is_secret_url(const char *url);
 /* VB.NET member-evidence side arrays (CBMVbUsageMember / CBMVbRwMember):
  * record the receiver pair for the usage/rw record about to occupy the given
  * index, and read it back. Entries are pushed in increasing record-index

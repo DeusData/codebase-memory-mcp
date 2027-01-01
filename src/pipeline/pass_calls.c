@@ -43,6 +43,9 @@ enum { PC_CSHARP_M_PREFIX_LEN = 2 };
 #include "extract_url_fold.h"
 
 #include "foundation/compat_regex.h"
+#include "foundation/arena.h"
+#include "foundation/mem_core.h"
+#include "lsp/lsp_name_rows.h" /* CBMNameRows: rows found by name */
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -524,29 +527,96 @@ bool cbm_pipeline_http_client_call_url(const cbm_gbuf_t *gbuf, const char *proje
 
 /* ── #1147: URLs over constants of another module ─────────────────── */
 
-/* The URL that the constant's node `n` keeps for `member` ("" for the constant
- * itself): one entry of CBM_PROP_URL_CONSTANTS. */
-static bool pc_url_constant(const cbm_gbuf_node_t *n, const char *member, char *out,
-                            size_t out_sz) {
-    static const char key[] = "\"" CBM_PROP_URL_CONSTANTS "\":\"";
-    const char *p = n && n->properties_json ? strstr(n->properties_json, key) : NULL;
-    if (!p) {
-        return false;
+/* The constants a file names in its URLs. A node's list is read once, when the
+ * first URL names one of its members, and the imports are found by name. */
+typedef struct pc_url_constants {
+    CBMArena arena;
+    CBMNameRows members; /* (node, member) -> a row of `values` */
+    const char **values;
+    int count;
+    int cap;
+    CBMNameRows keys;         /* the file's IMPORTS edges by local name */
+    const char **local_names; /* the local name of each import, NULL for none */
+    CBMNameRows locals;       /* ... found by name */
+} pc_url_constants_t;
+
+static pc_url_constants_t *pc_url_constants(cbm_external_import_index_t *known,
+                                            const CBMImportArray *imports) {
+    enum { FIRST_BLOCK = 4096 };
+    pc_url_constants_t *c = known->constants;
+    if (c) {
+        return c;
     }
-    p += sizeof(key) - SKIP_ONE;
-    size_t mlen = strlen(member);
-    for (;;) {
-        size_t len = strcspn(p, " \"");
-        if (len > mlen && p[mlen] == '=' && strncmp(p, member, mlen) == 0) {
-            int w =
-                snprintf(out, out_sz, "%.*s", (int)(len - mlen - SKIP_ONE), p + mlen + SKIP_ONE);
-            return w > 0 && (size_t)w < out_sz;
-        }
-        if (p[len] != ' ') {
+    c = cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(*c));
+    if (!c) {
+        return NULL;
+    }
+    cbm_arena_init_lazy(&c->arena, FIRST_BLOCK);
+    c->local_names =
+        cbm_arena_calloc(&c->arena, ((size_t)imports->count + SKIP_ONE) * sizeof(*c->local_names));
+    for (int i = 0; c->local_names && i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        c->local_names[i] = cbm_import_binds_local(imp) ? imp->local_name : NULL;
+    }
+    known->constants = c;
+    return c;
+}
+
+/* One more member of the node `n`; `value` NULL marks the node as read. */
+static bool pc_add_member(pc_url_constants_t *c, const void *n, const char *member,
+                          const char *value) {
+    enum { FIRST_CAP = 32 };
+    if (c->count == c->cap) {
+        int cap = c->cap ? c->cap * PAIR_LEN : FIRST_CAP;
+        const char **values = cbm_arena_alloc(&c->arena, (size_t)cap * sizeof(*values));
+        if (!values) {
             return false;
         }
-        p += len + SKIP_ONE;
+        if (c->count > 0) {
+            memcpy(values, c->values, (size_t)c->count * sizeof(*values));
+        }
+        c->values = values;
+        c->cap = cap;
     }
+    if (!member || !cbm_name_rows_add(&c->arena, &c->members, n, member, c->count)) {
+        return false;
+    }
+    c->values[c->count++] = value;
+    return true;
+}
+
+/* The URL that the constant's node `n` keeps for `member` ("" for the constant
+ * itself): one entry of CBM_PROP_URL_CONSTANTS, "member=url" with a space
+ * between two. */
+static const char *pc_url_constant(pc_url_constants_t *c, const cbm_gbuf_node_t *n,
+                                   const char *member) {
+    static const char key[] = "\"" CBM_PROP_URL_CONSTANTS "\":\"";
+    static const char is_read[] = " "; /* no member has this name */
+    if (!n) {
+        return NULL;
+    }
+    if (cbm_name_rows_lookup(&c->members, n, is_read) < 0) {
+        const char *p = n->properties_json ? strstr(n->properties_json, key) : NULL;
+        p = p && pc_add_member(c, n, is_read, NULL) ? p + sizeof(key) - SKIP_ONE : "";
+        while (*p && *p != '"') {
+            size_t len = strcspn(p, " \"");
+            const char *equals = memchr(p, '=', len);
+            CBM_LSP_WORK(1);
+            if (!equals ||
+                !pc_add_member(c, n, cbm_arena_strndup(&c->arena, p, equals - p),
+                               cbm_arena_strndup(&c->arena, equals + SKIP_ONE,
+                                                 len - (size_t)(equals - p) - SKIP_ONE))) {
+                break;
+            }
+            p += len + (p[len] == ' ' ? SKIP_ONE : 0);
+        }
+        if (cbm_name_rows_lookup(&c->members, n, is_read) < 0) {
+            (void)pc_add_member(c, n, is_read, NULL); /* a node without a list */
+        }
+    }
+    CBM_LSP_WORK(1);
+    int row = cbm_name_rows_lookup(&c->members, n, member);
+    return row >= 0 ? c->values[row] : NULL;
 }
 
 typedef struct {
@@ -556,68 +626,70 @@ typedef struct {
     const char **imp_keys;
     const char **imp_vals;
     int imp_count;
+    pc_url_constants_t *known;
 } pc_url_imports_t;
 
-/* cbm_url_constant_fn: `name` is what the importing file writes. A named import
- * is the constant, a namespace import the module that holds it; what a default
- * import brings is not recorded. */
-static bool pc_imported_constant(const void *ud, const char *name, char *out, size_t out_sz) {
-    const pc_url_imports_t *in = ud;
+/* What an importing file writes as `name`. A named import is the constant, a
+ * namespace import the module that holds it; what a default import brings is
+ * not recorded. */
+static const char *pc_imported_constant(const pc_url_imports_t *in, const char *name) {
+    pc_url_constants_t *c = in->known;
     char local[CBM_SZ_256];
     size_t len = strcspn(name, ".");
     if (len >= sizeof(local)) {
-        return false;
+        return NULL;
     }
     memcpy(local, name, len);
     local[len] = '\0';
     const char *member = name + len + (name[len] ? SKIP_ONE : 0);
+    const char *const *keys = (const char *const *)in->imp_keys;
     const cbm_gbuf_node_t *t = NULL;
-    for (int i = 0; i < in->imp_count && !t; i++) {
-        if (in->imp_keys[i] && in->imp_vals[i] && strcmp(in->imp_keys[i], local) == 0) {
-            t = cbm_gbuf_find_named_by_qn(in->gbuf, in->imp_vals[i]);
-        }
+    for (int i = cbm_name_rows_first(&c->keys, &c->arena, keys, in->imp_count, local); i >= 0 && !t;
+         i = cbm_name_rows_next(&c->keys, keys, in->imp_count, local, i)) {
+        t = in->imp_vals[i] ? cbm_gbuf_find_named_by_qn(in->gbuf, in->imp_vals[i]) : NULL;
     }
     bool folder = t && t->label && strcmp(t->label, "Folder") == 0;
     if (!folder && (!t || !t->label || strcmp(t->label, "Module") != 0)) {
-        return pc_url_constant(t, member, out, out_sz);
+        return pc_url_constant(c, t, member);
     }
     /* A folder stands for its index file, whose extension is no part of a QN. */
     char file[CBM_SZ_1K];
     int flen = snprintf(file, sizeof(file), "%s%s", t->file_path ? t->file_path : "",
                         folder ? "/index.ts" : "");
-    if (flen <= 0 || (size_t)flen >= sizeof(file)) {
-        return false;
+    if (flen <= 0 || (size_t)flen >= sizeof(file) || !c->local_names) {
+        return NULL;
     }
-    for (int i = 0; i < in->result->imports.count; i++) {
-        const CBMImport *imp = &in->result->imports.items[i];
-        if (!cbm_import_binds_local(imp) || !imp->local_name ||
-            strcmp(imp->local_name, local) != 0) {
-            continue;
-        }
-        if (imp->is_default) {
-            return false;
-        }
-        const char *constant = imp->member;
-        if (!constant || !constant[0]) {
-            len = strcspn(member, ".");
-            if (len >= sizeof(local)) {
-                return false;
-            }
-            memcpy(local, member, len);
-            local[len] = '\0';
-            member += len + (member[len] ? SKIP_ONE : 0);
-            constant = local;
-        }
-        return pc_url_constant(pc_module_var(in->gbuf, in->project, file, constant), member, out,
-                               out_sz);
+    int at = cbm_name_rows_first(&c->locals, &c->arena, c->local_names, in->result->imports.count,
+                                 local);
+    const CBMImport *imp = at >= 0 ? &in->result->imports.items[at] : NULL;
+    if (!imp || imp->is_default) {
+        return NULL;
     }
-    return false;
+    const char *constant = imp->member;
+    if (!constant || !constant[0]) {
+        len = strcspn(member, ".");
+        if (len >= sizeof(local)) {
+            return NULL;
+        }
+        memcpy(local, member, len);
+        local[len] = '\0';
+        member += len + (member[len] ? SKIP_ONE : 0);
+        constant = local;
+    }
+    return pc_url_constant(c, pc_module_var(in->gbuf, in->project, file, constant), member);
+}
+
+/* cbm_url_constant_fn over pc_imported_constant. */
+static bool pc_constant_value(const void *ud, const char *name, char *out, size_t out_sz) {
+    const char *value = pc_imported_constant(ud, name);
+    int n = value ? snprintf(out, out_sz, "%s", value) : 0;
+    return n > 0 && (size_t)n < out_sz;
 }
 
 bool cbm_pipeline_imported_call_url(const cbm_gbuf_t *gbuf, const char *project, const char *rel,
                                     const CBMFileResult *result, int call_index,
                                     const char **imp_keys, const char **imp_vals, int imp_count,
-                                    char *out, size_t out_sz) {
+                                    cbm_external_import_index_t *known, char *out, size_t out_sz) {
     const char *url = cbm_call_url_ref(result, call_index);
     if (!url) {
         return false;
@@ -635,8 +707,14 @@ bool cbm_pipeline_imported_call_url(const cbm_gbuf_t *gbuf, const char *project,
             return false;
         }
     }
-    pc_url_imports_t in = {gbuf, project, result, imp_keys, imp_vals, imp_count};
-    return cbm_url_fold_resolve_refs(url, pc_imported_constant, &in, out, out_sz);
+    pc_url_imports_t in = {gbuf,
+                           project,
+                           result,
+                           imp_keys,
+                           imp_vals,
+                           imp_count,
+                           pc_url_constants(known, &result->imports)};
+    return in.known && cbm_url_fold_resolve_refs(url, pc_constant_value, &in, out, out_sz);
 }
 
 /* ── Calls through an import of an external library ─────────────────
@@ -771,6 +849,11 @@ static void pc_external_import_index_build(cbm_external_import_index_t *index,
 }
 
 void cbm_pipeline_external_import_index_free(cbm_external_import_index_t *index) {
+    if (index && index->constants) {
+        cbm_arena_destroy(&index->constants->arena);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, index->constants);
+        index->constants = NULL;
+    }
     if (!index) {
         return;
     }
@@ -1695,9 +1778,9 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * the file's array. MUST match pass_parallel.c. */
     CBMCall with_url;
     char imported_url[CBM_SZ_512];
-    if (cbm_pipeline_imported_call_url(ctx->gbuf, ctx->project_name, rel, result,
-                                       (int)(call - result->calls.items), imp_keys, imp_vals,
-                                       imp_count, imported_url, sizeof(imported_url))) {
+    if (cbm_pipeline_imported_call_url(
+            ctx->gbuf, ctx->project_name, rel, result, (int)(call - result->calls.items), imp_keys,
+            imp_vals, imp_count, ext_imports, imported_url, sizeof(imported_url))) {
         with_url = *call;
         with_url.first_string_arg = imported_url;
         call = &with_url;

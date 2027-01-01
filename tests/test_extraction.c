@@ -6,6 +6,7 @@
  * verifying definitions, calls, and imports are correctly extracted.
  */
 #include "test_framework.h"
+#include "lsp/lsp_work.h"
 #include "cbm.h"
 #include "foundation/platform.h"
 #include "foundation/constants.h"     /* CBM_SZ_* */
@@ -14250,6 +14251,125 @@ TEST(extract_ts_const_template_url_issue1147) {
  * unknown object, an env-only base, and an unresolvable base followed only by
  * an unresolvable tail carry no literal path, so none may be fabricated (the
  * last one used to come out as "/{}"). */
+/* The URLs kept for the importers of a constant. */
+static const char *url_constants_prop(CBMFileResult *r, const char *name) {
+    const CBMDefinition *d = find_def_by_name(r, name);
+    for (const char **kv = d ? d->extra_props : NULL; kv && kv[0]; kv += 2) {
+        if (strcmp(kv[0], CBM_PROP_URL_CONSTANTS) == 0) {
+            return kv[1];
+        }
+    }
+    return NULL;
+}
+
+/* What a constant keeps for its importers is bounded: a member with a name no
+ * reference can spell is left out, and the list ends at 64 KB. */
+TEST(extract_ts_url_constants_are_bounded_issue1147) {
+    enum { MEMBERS = 250, PATH_LEN = 400, KEY_LEN = 300, LIST_MAX = 64 * 1024 };
+    size_t size = (size_t)MEMBERS * (PATH_LEN + 32) + KEY_LEN + 256;
+    char *src = malloc(size);
+    ASSERT_NOT_NULL(src);
+    size_t at = (size_t)snprintf(src, size, "export const API = {\n  SHORT: '/api/short',\n  ");
+    memset(src + at, 'k', KEY_LEN);
+    at += KEY_LEN;
+    at += (size_t)snprintf(src + at, size - at, ": '/api/long',\n");
+    for (int i = 0; i < MEMBERS; i++) {
+        at += (size_t)snprintf(src + at, size - at, "  M%d: '/m%d/%0*d',\n", i, i, PATH_LEN, 0);
+    }
+    snprintf(src + at, size - at, "};\n");
+    CBMFileResult *r = extract(src, CBM_LANG_TYPESCRIPT, "t", "ends.ts");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    const char *list = url_constants_prop(r, "API");
+    ASSERT_NOT_NULL(list);
+    ASSERT_NOT_NULL(strstr(list, "SHORT=/api/short M0=/m0/"));
+    ASSERT_NULL(strstr(list, "/api/long"));
+    ASSERT_NOT_NULL(strstr(list, " M100=/m100/"));
+    ASSERT_NULL(strstr(list, " M249="));
+    ASSERT_LTE((int)strlen(list), LIST_MAX + 64);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* An address that lets its holder in is no constant for the graph. */
+TEST(extract_ts_url_constants_hold_no_secret_issue1147) {
+    CBMFileResult *r =
+        extract("export const HOOK = 'https://hooks.example.com/services/T0/B0/x1';\n"
+                "export const POST_TO = 'https://chat.example.com/api/webhooks/1/x';\n"
+                "export const QUERY = 'https://api.example.com/v1/list?access_token=abc';\n"
+                "export const RANDOM = 'https://api.example.com/u/aB3dE5fG7hI9jK1lM3nO5pQ7';\n"
+                "export const HEX = '/u/0123456789abcdef0123456789abcdef/list';\n"
+                "export const PLAIN = '/api/v1/subscription-groups-by-customer-2/list';\n"
+                "export const DIGITS = '/api/00000000000000000000000000000000000001/x';\n"
+                "export const SEARCH = '/api/search?q=';\n",
+                CBM_LANG_TYPESCRIPT, "t", "ends.ts");
+    ASSERT_NOT_NULL(r);
+    static const char *const secret[] = {"HOOK", "POST_TO", "QUERY", "RANDOM", "HEX"};
+    for (size_t i = 0; i < sizeof(secret) / sizeof(secret[0]); i++) {
+        ASSERT_NOT_NULL(find_def_by_name(r, secret[i]));
+        ASSERT_NULL(url_constants_prop(r, secret[i]));
+    }
+    ASSERT_NOT_NULL(url_constants_prop(r, "PLAIN"));
+    ASSERT_NOT_NULL(url_constants_prop(r, "DIGITS"));
+    ASSERT_NOT_NULL(url_constants_prop(r, "SEARCH"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Steps of one extraction, the engine's included. */
+static uint64_t extract_work(const char *src, CBMLanguage lang, const char *path,
+                             CBMFileResult **out) {
+    (void)cbm_lsp_work_take();
+    *out = extract(src, lang, "t", path);
+    return cbm_lsp_work_take();
+}
+
+/* `n` routes of one router, then `n` calls that build a URL from one of `n`
+ * imports: twice of either costs about twice. */
+TEST(extract_router_prefix_and_import_names_work_is_linear) {
+    enum { LINE = 160 };
+    uint64_t work[2][2];
+    for (int k = 0; k < 2; k++) {
+        int n = 400 << k;
+        size_t size = (size_t)n * 2 * LINE + 256;
+        char *src = malloc(size);
+        ASSERT_NOT_NULL(src);
+        size_t at = (size_t)snprintf(src, size,
+                                     "from fastapi import APIRouter\n"
+                                     "router = APIRouter(prefix=\"/v1\")\n");
+        for (int i = 0; i < n; i++) {
+            at += (size_t)snprintf(src + at, size - at,
+                                   "\n@router.get(\"/a%d\")\ndef f%d():\n    pass\n", i, i);
+        }
+        CBMFileResult *r = NULL;
+        work[0][k] = extract_work(src, CBM_LANG_PYTHON, "app.py", &r);
+        ASSERT_NOT_NULL(r);
+        const CBMDefinition *last = find_def_by_name(r, k ? "f799" : "f399");
+        ASSERT_NOT_NULL(last);
+        ASSERT_STR_EQ(last->route_path, k ? "/v1/a799" : "/v1/a399");
+        cbm_free_result(r);
+        at = 0;
+        for (int i = 0; i < n; i++) {
+            at += (size_t)snprintf(src + at, size - at, "import { U%d } from './e%d';\n", i, i);
+        }
+        for (int i = 0; i < n; i++) {
+            at += (size_t)snprintf(src + at, size - at, "fetch(`${U%d}/x`);\n", i);
+        }
+        work[1][k] = extract_work(src, CBM_LANG_TYPESCRIPT, "c.ts", &r);
+        free(src);
+        ASSERT_NOT_NULL(r);
+        ASSERT_EQ(r->call_url_refs.count, n);
+        cbm_free_result(r);
+    }
+    for (int what = 0; what < 2; what++) {
+        printf("    %s 400 -> 800: work %llu -> %llu\n", what ? "imports" : "routes",
+               (unsigned long long)work[what][0], (unsigned long long)work[what][1]);
+        ASSERT_GT(work[what][0], 0);
+        ASSERT(work[what][1] * 10 <= work[what][0] * 25); /* ratio <= 2.5 */
+    }
+    PASS();
+}
+
 TEST(extract_ts_url_fold_no_fabrication_issue1147) {
     CBMFileResult *r =
         extract("const HEALTH_BASE = process.env.HEALTH_BASE\n"
@@ -26190,6 +26310,9 @@ SUITE(extraction) {
     RUN_TEST(extract_py_prefixed_string_url_controls_issue523);
     RUN_TEST(extract_ts_const_template_url_issue1147);
     RUN_TEST(extract_ts_url_fold_no_fabrication_issue1147);
+    RUN_TEST(extract_ts_url_constants_are_bounded_issue1147);
+    RUN_TEST(extract_ts_url_constants_hold_no_secret_issue1147);
+    RUN_TEST(extract_router_prefix_and_import_names_work_is_linear);
     RUN_TEST(extract_rust_url_helper_fold_issue3115);
     RUN_TEST(extract_rust_url_helper_no_fabrication_issue3115);
     RUN_TEST(extract_ts_folded_topics_keep_raw_identity);

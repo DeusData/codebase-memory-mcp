@@ -1165,11 +1165,14 @@ bool cbm_pipeline_http_client_call_url(const cbm_gbuf_t *gbuf, const char *proje
  * imports. Only for an HTTP client, a global fetch or an axios instance: any
  * other call keeps the arguments the extractor read. Both call resolvers ask
  * before their service patterns and then see the call with this URL as its
- * first argument. False when no constant is known. */
+ * first argument. False when no constant is known. `known` keeps what the
+ * calls of the file have read so far. */
+struct cbm_external_import_index;
 bool cbm_pipeline_imported_call_url(const cbm_gbuf_t *gbuf, const char *project, const char *rel,
                                     const CBMFileResult *result, int call_index,
                                     const char **imp_keys, const char **imp_vals, int imp_count,
-                                    char *out, size_t out_sz);
+                                    struct cbm_external_import_index *known, char *out,
+                                    size_t out_sz);
 
 /* Finish a call edge's props: `props` is a CBM_SZ_2K buffer holding `n` bytes
  * of an unclosed JSON object. Appends the call's ,"args":[...] (and, when
@@ -1218,9 +1221,10 @@ void cbm_pipeline_mux_route_next(CBMCall *one, const char **rest, char *buf, siz
  * lookup per call after that. Zero-initialize, pass to
  * cbm_pipeline_external_import_service for every call of ONE file, then
  * release with cbm_pipeline_external_import_index_free. */
-typedef struct {
+typedef struct cbm_external_import_index {
     CBMHashTable *by_local;
     bool built;
+    struct pc_url_constants *constants; /* cbm_pipeline_imported_call_url's, on its first URL */
 } cbm_external_import_index_t;
 
 void cbm_pipeline_external_import_index_free(cbm_external_import_index_t *index);

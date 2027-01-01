@@ -168,6 +168,44 @@ bool cbm_is_secret_value(const char *value) {
     return false;
 }
 
+/* A run of letters, digits, `_` and `-` that no one writes by hand: 20 or more
+ * with upper case, lower case and digits, or 32 or more hexadecimal digits with
+ * letters among them. */
+static bool has_random_run(const char *text) {
+    enum { MIXED_MIN = 20, HEX_MIN = 32 };
+    while (*text) {
+        size_t len = 0;
+        size_t hex = 0;
+        bool upper = false;
+        bool lower = false;
+        bool digit = false;
+        for (; isalnum((unsigned char)text[len]) || text[len] == '_' || text[len] == '-'; len++) {
+            unsigned char c = (unsigned char)text[len];
+            upper = upper || isupper(c);
+            lower = lower || islower(c);
+            digit = digit || isdigit(c);
+            hex += isxdigit(c) ? SKIP_ONE : 0;
+        }
+        if (digit && ((len >= MIXED_MIN && upper && lower) ||
+                      (len >= HEX_MIN && hex == len && (upper || lower)))) {
+            return true;
+        }
+        text += len ? len : SKIP_ONE;
+    }
+    return false;
+}
+
+bool cbm_is_secret_url(const char *url) {
+    if (!url) {
+        return false;
+    }
+    const char *query = strchr(url, '?');
+    bool web = strstr(url, "://") != NULL;
+    return cbm_is_secret_value(url) || (query && key_is_secret(query)) ||
+           (web && (ci_strstr(url, "://hooks.") || ci_strstr(url, "webhook"))) ||
+           has_random_run(url);
+}
+
 bool cbm_is_secret_binding(const char *key, const char *value) {
     if (key && key_is_secret(key)) {
         return true;

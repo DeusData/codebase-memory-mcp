@@ -5,6 +5,7 @@
 #include "foundation/arena.h" // cbm_arena_strdup, cbm_arena_strndup, cbm_arena_sprintf
 #include "helpers.h"
 #include "foundation/constants.h"
+#include "lsp/lsp_name_rows.h" // CBMNameRows: the file's import names, found by name
 #include <ctype.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -15,6 +16,10 @@
  * recursion of nested `a + b + c` chains and templates; object-literal endpoint
  * maps are followed at most FOLD_MAX_OBJ_DEPTH levels deep. */
 enum { FOLD_BUF = 512, FOLD_MAX_DEPTH = 16, FOLD_MAX_OBJ_DEPTH = 4, FOLD_NAME_BUF = 256 };
+
+/* The room for all URLs of one constant on its node; what comes later in the
+ * source is left out. Far above any endpoint map written by hand. */
+enum { URL_LIST_MAX = 64 * 1024 };
 
 static const char k_unknown[] = "{}";
 static const char k_ref_open[] = "{@"; /* "{@NAME.KEY}": CBMCallUrlRef */
@@ -185,7 +190,7 @@ static const char *fold_string_like(CBMExtractCtx *ctx, TSNode node, int depth, 
     fold_buf_t b = {.len = 0, .url = url};
     b.text[0] = '\0';
     uint32_t nc = ts_node_named_child_count(node);
-    for (uint32_t i = 0; i < nc; i++) {
+    for (uint32_t i = 0; i < nc && !b.overflow; i++) { /* finish() has no use for the rest */
         TSNode c = ts_node_named_child(node, i);
         const char *k = ts_node_type(c);
         if (strcmp(k, "template_substitution") == 0 || strcmp(k, "interpolation") == 0) {
@@ -232,7 +237,7 @@ static const char *fold_implicit_concat(CBMExtractCtx *ctx, TSNode node, int dep
     fold_buf_t b = {.len = 0, .url = url};
     b.text[0] = '\0';
     uint32_t nc = ts_node_named_child_count(node);
-    for (uint32_t i = 0; i < nc; i++) {
+    for (uint32_t i = 0; i < nc && !b.overflow; i++) {
         fold_part(ctx, &b, ts_node_named_child(node, i), depth);
     }
     return finish(ctx, &b);
@@ -261,17 +266,39 @@ static bool dotted_name(CBMExtractCtx *ctx, TSNode node, char *out, size_t cap, 
 }
 
 /* The first segment of a dotted name is bound by an import of the file. */
-static bool is_imported_name(const CBMExtractCtx *ctx, const char *name) {
-    size_t root = strcspn(name, ".");
+static bool is_imported_name(CBMExtractCtx *ctx, const char *name) {
+    typedef struct {
+        CBMNameRows rows;
+        const char **names; /* the local name of each import, NULL for none */
+        int count;
+    } import_names_t;
+    CBMArena *a = ctx->scratch ? ctx->scratch : ctx->arena;
     const CBMImportArray *imports = &ctx->result->imports;
-    for (int i = 0; i < imports->count; i++) {
-        const CBMImport *imp = &imports->items[i];
-        if (cbm_import_binds_local(imp) && imp->local_name && strlen(imp->local_name) == root &&
-            memcmp(imp->local_name, name, root) == 0) {
-            return true;
+    import_names_t *known = ctx->fold_import_names;
+    if (!known || known->count != imports->count) {
+        known = cbm_arena_calloc(a, sizeof(*known));
+        const char **names =
+            known ? cbm_arena_calloc(a, ((size_t)imports->count + SKIP_ONE) * sizeof(*names))
+                  : NULL;
+        if (!names) {
+            return false;
         }
+        for (int i = 0; i < imports->count; i++) {
+            const CBMImport *imp = &imports->items[i];
+            names[i] = cbm_import_binds_local(imp) ? imp->local_name : NULL;
+        }
+        known->names = names;
+        known->count = imports->count;
+        ctx->fold_import_names = known;
     }
-    return false;
+    char root[FOLD_NAME_BUF];
+    size_t len = strcspn(name, ".");
+    if (len >= sizeof(root)) {
+        return false;
+    }
+    memcpy(root, name, len);
+    root[len] = '\0';
+    return cbm_name_rows_first(&known->rows, a, known->names, known->count, root) >= 0;
 }
 
 static const char *fold_reference(CBMExtractCtx *ctx, TSNode node, bool url) {
@@ -359,24 +386,31 @@ static const char *pair_key(CBMExtractCtx *ctx, TSNode pair) {
     return NULL;
 }
 
+/* "prefix.key", or NULL when it is longer than any reference that is read
+ * (fold_reference): nothing could name it. */
+static const char *member_name(CBMExtractCtx *ctx, const char *prefix, const char *key) {
+    return key && key[0] && strlen(prefix) + strlen(key) + SKIP_ONE < FOLD_NAME_BUF
+               ? cbm_arena_sprintf(ctx->arena, "%s.%s", prefix, key)
+               : NULL;
+}
+
 static void record_object(CBMExtractCtx *ctx, const char *prefix, TSNode obj, int depth) {
     uint32_t nc = ts_node_named_child_count(obj);
     for (uint32_t i = 0; i < nc; i++) {
         TSNode member = ts_node_named_child(obj, i);
         const char *k = ts_node_type(member);
         if (strcmp(k, "pair") == 0) {
-            const char *key = pair_key(ctx, member);
+            const char *name = member_name(ctx, prefix, pair_key(ctx, member));
             TSNode value = ts_node_child_by_field_name(member, TS_FIELD("value"));
-            if (key && key[0] && !ts_node_is_null(value)) {
-                record_value(ctx, cbm_arena_sprintf(ctx->arena, "%s.%s", prefix, key), value,
-                             depth + SKIP_ONE);
+            if (name && !ts_node_is_null(value)) {
+                record_value(ctx, name, value, depth + SKIP_ONE);
             }
         } else if (strcmp(k, "shorthand_property_identifier") == 0) {
             /* `{ BASE }` carries the constant of the same name. */
             const char *key = cbm_node_text(ctx->arena, member, ctx->source);
             const char *v = key ? lookup_constant(ctx, key, false) : NULL;
             if (v) {
-                push_constant(ctx, cbm_arena_sprintf(ctx->arena, "%s.%s", prefix, key), v,
+                push_constant(ctx, member_name(ctx, prefix, key), v,
                               lookup_constant(ctx, key, true));
             }
         }
@@ -639,13 +673,17 @@ const char *cbm_url_fold_import_ref(CBMExtractCtx *ctx, TSNode arg) {
 
 /* A value worth keeping for the importers: a path, a relative path of two
  * segments or more, or a web address without a user part. Any other string
- * (a label, a key, a connection string) stays out of the graph. A space or a
- * quote would also break the property's plain list. */
+ * (a label, a key, a connection string) stays out of the graph, and so does an
+ * address that lets its holder in (cbm_is_secret_url). A space or a quote
+ * would also break the property's plain list. */
 static bool is_url_constant(const char *v) {
     for (const char *p = v; *p; p++) {
         if (iscntrl((unsigned char)*p) || strchr(" \"\\", *p)) {
             return false;
         }
+    }
+    if (cbm_is_secret_url(v)) {
+        return false;
     }
     if (strstr(v, "://")) {
         return strncmp(v, "http", strlen("http")) == 0 && !strchr(v, '@');
@@ -682,14 +720,19 @@ static const char *url_constants_of(CBMExtractCtx *ctx, const char *name) {
     const CBMStringConstantMap *map = &ctx->string_constants;
     const char *value = NULL;
     size_t size = 0;
-    for (int i = 0; i < map->count; i++) {
-        const char *member = url_constant_member(map, i, name, &value);
+    int end = 0;
+    for (; end < map->count; end++) {
+        const char *member = url_constant_member(map, end, name, &value);
         /* '=' and the space or the end behind it */
-        size += member ? strlen(member) + strlen(value) + PAIR_LEN : 0;
+        size_t more = member ? strlen(member) + strlen(value) + PAIR_LEN : 0;
+        if (size + more > URL_LIST_MAX) {
+            break;
+        }
+        size += more;
     }
     char *list = size ? cbm_arena_alloc(ctx->arena, size) : NULL;
     char *at = list;
-    for (int i = 0; list && i < map->count; i++) {
+    for (int i = 0; list && i < end; i++) {
         const char *member = url_constant_member(map, i, name, &value);
         if (member) {
             at = at == list ? at : append_text(at, " ");
@@ -724,7 +767,7 @@ bool cbm_url_fold_resolve_refs(const char *url, cbm_url_constant_fn constant, co
     fold_buf_t b = {.len = 0, .url = true};
     b.text[0] = '\0';
     bool known = false;
-    for (const char *p = url; *p;) {
+    for (const char *p = url; *p && !b.overflow;) {
         const char *close = strncmp(p, k_ref_open, PAIR_LEN) == 0 ? strchr(p, '}') : NULL;
         const char *text = close ? p + PAIR_LEN : p;
         const char *end = close ? close : strstr(p + SKIP_ONE, k_ref_open);
