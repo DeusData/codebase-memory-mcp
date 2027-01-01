@@ -8298,6 +8298,38 @@ TEST(cpp_gtest_same_name_collision_issue1266) {
 }
 
 /* #1266: TEST_F fixture macro also produces unique names. */
+/* Below src/ the name test_* marks no test file, but what a file says itself
+ * does: a GoogleTest macro and Rust's #[test]. The function beside it is none. */
+TEST(test_marked_by_content_below_src) {
+    static const struct {
+        const char *source;
+        CBMLanguage language;
+        const char *path;
+        const char *test;
+        const char *other;
+    } files[] = {{"#include <gtest/gtest.h>\nint twice(int x) { return 2 * x; }\n"
+                  "TEST(Engine, Runs) { twice(1); }\n",
+                  CBM_LANG_CPP, "src/test_engine.cpp", "TEST_Engine_Runs", "twice"},
+                 {"fn twice(x: i32) -> i32 { 2 * x }\n\n#[test]\nfn runs() { twice(1); }\n",
+                  CBM_LANG_RUST, "src/test_utils.rs", "runs", "twice"}};
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        CBMFileResult *r = extract(files[i].source, files[i].language, "t", files[i].path);
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->is_test_file);
+        int tests = 0;
+        int others = 0;
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            tests += strcmp(def->name, files[i].test) == 0 && def->is_test;
+            others += strcmp(def->name, files[i].other) == 0 && !def->is_test;
+        }
+        ASSERT_EQ(tests, 1);
+        ASSERT_EQ(others, 1);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
 TEST(cpp_gtest_f_unique_name_issue1266) {
     CBMFileResult *r = extract("TEST_F(MyFixture, FirstTest) { doStuff(); }\n"
                                "TEST_F(MyFixture, SecondTest) { doOtherStuff(); }\n",
@@ -25952,6 +25984,7 @@ SUITE(extraction) {
     RUN_TEST(cpp_function);
     RUN_TEST(cpp_gtest_same_name_collision_issue1266);
     RUN_TEST(cpp_gtest_f_unique_name_issue1266);
+    RUN_TEST(test_marked_by_content_below_src);
     RUN_TEST(cpp_gtest_body_caller_is_test_node);
     RUN_TEST(cpp_gtest_preprocessed_view_names_the_raw_test);
     RUN_TEST(cpp_gtest_preprocessed_view_one_line_pair);

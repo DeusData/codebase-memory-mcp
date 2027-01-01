@@ -34156,8 +34156,8 @@ TEST(testdetect_is_test_file) {
 }
 
 TEST(testdetect_non_python_test_prefix_not_test) {
-    /* Only Python test_*.py uses the bare test_ filename prefix outside a test
-     * directory. Both cbm_is_test_path() and cbm_is_test_file() agree on all
+    /* Below a source folder only Python uses the bare test_ filename prefix for
+     * tests; elsewhere (the kernel's lib/test_bitmap.c) every language does. Both cbm_is_test_path() and cbm_is_test_file() agree on all
      * explicit-extension path rules below; cbm_is_test_file() additionally
      * preserves language-aware rules when a resolved CBMLanguage is known
      * (MATLAB test_*.m without misclassifying Objective-C .m, and extensionless
@@ -34175,14 +34175,26 @@ TEST(testdetect_non_python_test_prefix_not_test) {
         {"src/discover/test_conventions.h", CBM_LANG_C, false},
         {"src/test_foo.h", CBM_LANG_C, false},
         {"src/test_foo.hpp", CBM_LANG_CPP, false},
-        {"test_config.c", CBM_LANG_C, false},
         {"src/test_engine.cpp", CBM_LANG_CPP, false},
         {"src/test_runner.rs", CBM_LANG_RUST, false},
         {"src/test_utils.ts", CBM_LANG_TYPESCRIPT, false},
         {"src/test_view.tsx", CBM_LANG_TSX, false},
         {"src/test_page.ets", CBM_LANG_ARKTS, false},
         {"src/test_helper.js", CBM_LANG_JAVASCRIPT, false},
-        {"lib/test_helper.rb", CBM_LANG_RUBY, false},
+        {"app/src/test_helper.rb", CBM_LANG_RUBY, false},
+
+        /* The same prefix outside a source folder is a test */
+        {"test_config.c", CBM_LANG_C, true},
+        {"lib/test_bitmap.c", CBM_LANG_C, true},
+        {"drivers/rtc/test_rtc_lib.c", CBM_LANG_C, true},
+        {"lib/test_fpu.h", CBM_LANG_C, true},
+        {"libsrc/test_engine.cpp", CBM_LANG_CPP, true},
+        {"examples/test_runner.rs", CBM_LANG_RUST, true},
+        {"lib/test_helper.rb", CBM_LANG_RUBY, true},
+        {"web/test_view.tsx", CBM_LANG_TSX, true},
+        /* and a test folder counts before the source folder, in either order */
+        {"src/tests/test_x.c", CBM_LANG_C, true},
+        {"tests/src/test_x.c", CBM_LANG_C, true},
 
         /* Edge lengths and empty string */
         {"", CBM_LANG_C, false},
