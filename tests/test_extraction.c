@@ -15860,6 +15860,70 @@ TEST(extract_python_bare_call_flags_locally_bound_callee) {
     PASS();
 }
 
+/* #1355: a bare JS/TS call is flagged unbound when no scope around it binds the
+ * name in any form: a member can only be called bare through such a binding. */
+TEST(extract_ts_bare_call_flags_unbound_callee) {
+    CBMFileResult *r = extract(
+        "import { imported } from './lib';\n"
+        "const { modMember, sub: { deepMember } } = api;\n"
+        "const { required } = require('./other');\n"
+        "function here({ paramMember, dflt = 1 }, plain) {\n"
+        "  const { localMember, key: renamed, key2: other = 1, ...rest } = api;\n"
+        "  const alias = api.alias;\n"
+        "  for (const { loopMember } of api) { loopMember(); }\n"
+        "  try { imported(); } catch ({ caught }) { caught(); }\n"
+        "  modMember(); deepMember(); required(); paramMember(); dflt(); plain();\n"
+        "  localMember(); renamed(); other(); rest(); alias(); late();\n"
+        "  const { late } = api;\n"
+        "  describe?.('x'); it<string>('y');\n"
+        "  (0, api.commaMember)(); api.dotted(); api[0].indexed(); new Built();\n"
+        "}\n"
+        "function elsewhere() { gone(); const f = () => { const { gone } = api; }; return f; }\n",
+        CBM_LANG_TYPESCRIPT, "t", "use.ts");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    struct {
+        const char *callee;
+        bool unbound;
+        int seen;
+    } cases[] = {
+        {"imported", false, 0},    {"loopMember", false, 0}, {"caught", false, 0},
+        {"modMember", false, 0},   {"deepMember", false, 0}, {"required", false, 0},
+        {"paramMember", false, 0}, {"dflt", false, 0},       {"plain", false, 0},
+        {"localMember", false, 0}, {"renamed", false, 0},    {"other", false, 0},
+        {"rest", false, 0},        {"alias", false, 0},      {"late", false, 0},
+        {"api.dotted", false, 0},  {"Built", false, 0},      {"describe", true, 0},
+        {"it", true, 0},           {"gone", true, 0},
+    };
+    const int case_count = (int)(sizeof(cases) / sizeof(cases[0]));
+    int unbound = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *call = &r->calls.items[i];
+        unbound += call->js_callee_unbound;
+        for (int c = 0; c < case_count; c++) {
+            if (call->callee_name && strcmp(call->callee_name, cases[c].callee) == 0) {
+                cases[c].seen++;
+                if (call->js_callee_unbound != cases[c].unbound) {
+                    printf("  %s(): unbound is %d\n", call->callee_name, call->js_callee_unbound);
+                }
+                ASSERT_EQ(call->js_callee_unbound, cases[c].unbound);
+            }
+        }
+    }
+    int want_unbound = 0;
+    for (int c = 0; c < case_count; c++) {
+        want_unbound += cases[c].unbound;
+        if (cases[c].seen != 1) {
+            printf("  %s() extracted %d times\n", cases[c].callee, cases[c].seen);
+        }
+        ASSERT_EQ(cases[c].seen, 1);
+    }
+    /* No other call of the file (a comma, an index, a member) is flagged. */
+    ASSERT_EQ(unbound, want_unbound);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* #1355: the JS/TS twin of the Python flag above. A bare call is flagged when
  * its nearest binding is a local that names no definition of the project: a
  * parameter, a declarator whose initializer clearly makes a value
@@ -25806,11 +25870,163 @@ TEST(grpc_go_client_carries_its_service_issue953) {
     PASS();
 }
 
+static const char *axios_base_url_of(const CBMFileResult *r, const char *name) {
+    if (!r) {
+        return NULL;
+    }
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && strcmp(d->name, name) == 0 && d->http_client) {
+            return d->http_base_url ? d->http_base_url : "";
+        }
+    }
+    return NULL;
+}
+
+/* #3366: a constant is known from its line on, however many stand between it and the
+ * client; one that is declared twice is not known, nor is one used before its line. */
+TEST(axios_baseurl_constants_in_file_order_issue3366) {
+    const char *src = "import axios from 'axios';\n"
+                      "const early = late;\n"
+                      "const late = '/late', c0 = '/c';\n"
+                      "const c1 = c0; const c2 = c1; const c3 = c2; const c4 = c3;\n"
+                      "const c5 = c4; const c6 = c5; const c7 = c6; const c8 = `${c7}/8`;\n"
+                      "const origin = `${process.env.HOST}/v1`;\n"
+                      "const twice = '/one';\n"
+                      "const twice = '/two';\n"
+                      "export const chain = axios.create({ baseURL: c8 });\n"
+                      "export const second = axios.create({ baseURL: late });\n"
+                      "export const before = axios.create({ baseURL: early });\n"
+                      "export const both = axios.create({ baseURL: twice });\n"
+                      "export const behind = axios.create({ baseURL: origin });\n"
+                      "export const inside = axios.create({ baseURL: `${origin}/x` });\n";
+    CBMFileResult *r = extract(src, CBM_LANG_TYPESCRIPT, "t", "src/order.ts");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(axios_base_url_of(r, "chain"), "/c/8");
+    ASSERT_STR_EQ(axios_base_url_of(r, "second"), "/late");
+    ASSERT_STR_EQ(axios_base_url_of(r, "before"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "both"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "behind"), "/v1");
+    ASSERT_STR_EQ(axios_base_url_of(r, "inside"), "/x");
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The work for N clients that name N constants, each made of the one before it, and of a
+ * long text that many constants name. */
+static uint64_t axios_base_url_work(int n) {
+    enum { LINE = 128, LONG = 4000 };
+    size_t cap = (size_t)n * LINE * 3 + LONG + LINE;
+    char *src = malloc(cap);
+    if (!src) {
+        return 0;
+    }
+    size_t at =
+        (size_t)snprintf(src, cap, "import axios from 'axios';\nconst c0 = '/v';\nconst big = '/");
+    memset(src + at, 'x', LONG);
+    at += LONG;
+    at += (size_t)snprintf(src + at, cap - at, "';\n");
+    for (int i = 1; i <= n; i++) {
+        at += (size_t)snprintf(src + at, cap - at,
+                               "const c%d = c%d;\nconst b%d = big + '';\n"
+                               "export const k%d = axios.create({ baseURL: c%d });\n",
+                               i, i - 1, i, i, i);
+    }
+    uint64_t before = cbm_extract_test_js_base_url_work();
+    CBMFileResult *r = extract(src, CBM_LANG_TYPESCRIPT, "t", "src/many.ts");
+    uint64_t work = cbm_extract_test_js_base_url_work() - before;
+    char last[32];
+    snprintf(last, sizeof(last), "k%d", n);
+    const char *url = axios_base_url_of(r, last);
+    bool ok = url && strcmp(url, "/v") == 0;
+    cbm_free_result(r);
+    free(src);
+    return ok ? work : 0;
+}
+
+/* Twice the clients and constants are twice the work: each constant is worked out once,
+ * and a text that is too long for a base URL is not read at all. */
+TEST(axios_baseurl_constants_are_read_once) {
+    uint64_t one = axios_base_url_work(200);
+    uint64_t two = axios_base_url_work(400);
+    printf("  [base url] work %llu, twice the file %llu\n", (unsigned long long)one,
+           (unsigned long long)two);
+    ASSERT_GT(one, 200);
+    ASSERT_LT(two, one * 5 / 2);
+    ASSERT_LT(one, 200 * 20);
+    PASS();
+}
+
+/* #3366: static baseURL resolution for axios.create({ baseURL: ... }). */
+TEST(axios_baseurl_static_expressions_issue3366) {
+    const char *src =
+        "import axios from 'axios';\n"
+        "const API_PREFIX = '/api';\n"
+        "export const ORIGIN = 'https://api.example.com';\n"
+        "const baseURL = '/shorthand';\n"
+        "let MUTABLE = '/mutable';\n"
+        "export const litClient = axios.create({ baseURL: '/api' });\n"
+        "export const tplPlain = axios.create({ baseURL: `/v1` });\n"
+        "export const tplEnv = axios.create({ baseURL: `${process.env.API_ORIGIN}/api` });\n"
+        "export const tplScheme = axios.create({ baseURL: `https://${host}/api/v2` });\n"
+        "export const tplHostPort = axios.create({ baseURL: `http://${host}:${port}/api` });\n"
+        "export const tplConst = axios.create({ baseURL: `${ORIGIN}/api` });\n"
+        "export const nullishClient = axios.create({ baseURL: process.env.API_BASE ?? '/api' });\n"
+        "export const orClient = axios.create({ baseURL: import.meta.env.VITE_API || '/v3' });\n"
+        "export const chainFallback = axios.create({ baseURL: process.env.A ?? process.env.B ?? "
+        "API_PREFIX });\n"
+        "export const constClient = axios.create({ baseURL: API_PREFIX });\n"
+        "export const shortClient = axios.create({ baseURL });\n"
+        "export const plusEnv = axios.create({ baseURL: process.env.API_ORIGIN + '/api' });\n"
+        "export const plusConst = axios.create({ baseURL: ORIGIN + '/v4' });\n"
+        "export const castClient = axios.create({ baseURL: (process.env.API_BASE ?? '/cast') as "
+        "string });\n"
+        "export const envOnly = axios.create({ baseURL: process.env.API_BASE_URL });\n"
+        "export const dynSlashOnly = axios.create({ baseURL: `${process.env.API_ORIGIN}/` });\n"
+        "export const dynNoSlash = axios.create({ baseURL: `${process.env.API_ORIGIN}api` });\n"
+        "export const dynTrailing = axios.create({ baseURL: `/api/${version}` });\n"
+        "export const dynMidPath = axios.create({ baseURL: `${host}/v1/${tenant}/items` });\n"
+        "export const letClient = axios.create({ baseURL: MUTABLE });\n"
+        "export const badFallback = axios.create({ baseURL: process.env.X ?? 'not-a-path' });\n"
+        "export const emptyFallback = axios.create({ baseURL: process.env.X ?? '' });\n";
+
+    CBMFileResult *r = extract(src, CBM_LANG_TYPESCRIPT, "t", "src/clients.ts");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(axios_base_url_of(r, "litClient"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "tplPlain"), "/v1");
+    ASSERT_STR_EQ(axios_base_url_of(r, "tplEnv"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "tplScheme"), "/api/v2");
+    ASSERT_STR_EQ(axios_base_url_of(r, "tplHostPort"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "tplConst"), "https://api.example.com/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "nullishClient"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "orClient"), "/v3");
+    ASSERT_STR_EQ(axios_base_url_of(r, "chainFallback"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "constClient"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "shortClient"), "/shorthand");
+    ASSERT_STR_EQ(axios_base_url_of(r, "plusEnv"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "plusConst"), "https://api.example.com/v4");
+    ASSERT_STR_EQ(axios_base_url_of(r, "castClient"), "/cast");
+    /* Negative controls: dynamic or invalid baseURLs must remain unset. */
+    ASSERT_STR_EQ(axios_base_url_of(r, "envOnly"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "dynSlashOnly"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "dynNoSlash"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "dynTrailing"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "dynMidPath"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "letClient"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "badFallback"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "emptyFallback"), "");
+    cbm_free_result(r);
+    PASS();
+}
+
 SUITE(extraction) {
     RUN_TEST(grpc_proto_service_carries_its_package_issue953);
     RUN_TEST(grpc_go_client_carries_its_service_issue953);
     RUN_TEST(go_kit_grpc_client_names_issue3537);
     RUN_TEST(go_constant_carries_its_grpc_service_issue3537);
+    RUN_TEST(axios_baseurl_static_expressions_issue3366);
+    RUN_TEST(axios_baseurl_constants_in_file_order_issue3366);
+    RUN_TEST(axios_baseurl_constants_are_read_once);
 #ifdef _WIN32
     RUN_TEST(extraction_marker_round_trips_non_ascii_environment_path);
 #endif
@@ -25863,6 +26079,7 @@ SUITE(extraction) {
     RUN_TEST(extract_flag_exempt_method_call_not_flagged_is_method);
     RUN_TEST(extract_python_member_call_flags_is_method);
     RUN_TEST(extract_python_bare_call_flags_locally_bound_callee);
+    RUN_TEST(extract_ts_bare_call_flags_unbound_callee);
     RUN_TEST(extract_tsx_bare_call_flags_locally_bound_callee);
     RUN_TEST(extract_python_bare_call_flag_is_depth_independent);
     RUN_TEST(extract_go_selector_call_flags_is_method);

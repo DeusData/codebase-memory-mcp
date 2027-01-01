@@ -196,7 +196,8 @@ static inline bool cbm_pipeline_usage_semantic_reference_candidate(const CBMUsag
  * walk can lack. In Python and JS/TS, a later local binding makes an earlier
  * same-named value local too; an LSP row that still points at the module
  * function must not override that proof. A callable-alias row is different:
- * it explicitly resolves the local binding itself to its assigned callable. */
+ * it explicitly resolves the local binding itself to its assigned callable. And the
+ * part of an element (`<Ns.Part />`) is no name of its own: its row says what it is. */
 static inline bool cbm_pipeline_usage_allows_semantic_reference(const CBMUsage *usage,
                                                                 const CBMResolvedCall *resolved) {
     if (!usage || !resolved) {
@@ -206,7 +207,8 @@ static inline bool cbm_pipeline_usage_allows_semantic_reference(const CBMUsage *
         !usage->semantic_reference_local_shadow) {
         return true;
     }
-    return resolved->strategy && strcmp(resolved->strategy, "lsp_callable_alias") == 0;
+    return resolved->strategy && (strcmp(resolved->strategy, "lsp_callable_alias") == 0 ||
+                                  strcmp(resolved->strategy, "lsp_ts_jsx_part") == 0);
 }
 
 /* A blocked module value can still retain an ordinary edge to a same-named
@@ -693,6 +695,7 @@ static inline bool cbm_pipeline_reference_reason_matches(const CBMResolvedCall *
                                 strcmp(resolved->strategy, "lsp_callable_alias") == 0 ||
                                 strcmp(resolved->strategy, "lsp_callable_value") == 0 ||
                                 strcmp(resolved->strategy, "lsp_reexport") == 0 ||
+                                strcmp(resolved->strategy, "lsp_ts_jsx_part") == 0 ||
                                 strcmp(resolved->strategy, CBM_LSP_GRPC_STUB) == 0 ||
                                 strcmp(resolved->strategy, "lsp_callable_value_reference") == 0;
     return reason_join_strategy &&

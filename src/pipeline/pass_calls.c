@@ -392,7 +392,14 @@ static bool pc_receiver_client_base(const cbm_gbuf_t *gbuf, const char *project,
             return false;
         }
         if (imp->is_default) {
-            return pc_node_is_http_client(t, base, base_sz);
+            /* Behind an index, `export { client as default }` is no default export of the
+             * module. When its own is another client, nothing here says which one is meant. */
+            char named[CBM_SZ_256];
+            return pc_node_is_http_client(t, base, base_sz) &&
+                   (!pc_node_is_http_client(pc_module_var(gbuf, project, t->file_path, recv), named,
+                                            sizeof(named)) ||
+                    strcmp(named, base) == 0 ||
+                    cbm_js_imports_straight_from(project, imp->local_name, t->file_path));
         }
         return pc_node_is_http_client(pc_module_var(gbuf, project, t->file_path, recv), base,
                                       base_sz);

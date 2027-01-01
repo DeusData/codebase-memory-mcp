@@ -12889,6 +12889,81 @@ TEST(pipeline_closure_repair_body_edit_converges_with_fresh_full) {
     PASS();
 }
 
+/* #3412: follow a renamed default across a star and an explicit default
+ * through a second barrel. Editing any link must preserve the same targets. */
+static int check_default_barrel(bool parallel) {
+    char tmp[256]; /* on Windows the real path is written back, and is longer */
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_default_barrel_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    const char *files[][2] = {
+        {"Screen.tsx",
+         "import { Badge } from './ui'; export function Screen(){ return <Badge />; }"},
+        {"ui/index.ts", "export * from './components'; export { default } from './Named';"
+                        "export { default as Pill } from './Pill';"},
+        {"ui/Pill/index.tsx", "const Pill = () => <span />; export default Pill;"},
+        {"ui/components.ts", "export { default as Badge } from './Pill';"},
+        {"ui/Named.tsx", "export default function Named(){ return <span />; }"},
+        {"Alias.tsx", "import Label from './ui'; export function Alias(){ return <Label />; }"},
+        {"Direct.tsx",
+         "import Pill from './ui/Pill'; export function Direct(){ return <Pill />; }"},
+        {"Original.tsx",
+         "import { Pill } from './ui'; export function Original(){ return <Pill />; }"},
+        {"decoy.tsx", "export function Pill(){ return <div />; }"},
+    };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        write_temp_file(tmp, files[i][0], files[i][1]);
+    }
+    /* Cross the parallel dispatch threshold and keep edits small. */
+    for (int i = 0; i < 60; i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "pad/file%d.ts", i);
+        write_temp_file(tmp, path, "export {};\n");
+    }
+    char db[512];
+    snprintf(db, sizeof(db), "%s/default.db", tmp);
+    for (int step = 0; step <= 3; step++) {
+        if (step > 0) {
+            char source[256];
+            snprintf(source, sizeof(source), "%s\n// edit\n", files[step - 1][1]);
+            write_temp_file(tmp, files[step - 1][0], source);
+        }
+        XlangEnvSave save = xlang_env_select(parallel);
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+        int rc = pipeline ? cbm_pipeline_run(pipeline) : -1;
+        xlang_env_restore(&save);
+        ASSERT_EQ(rc, 0);
+        const char *project = cbm_pipeline_project_name(pipeline);
+        cbm_store_t *s = cbm_store_open_path(db);
+        ASSERT_NOT_NULL(s);
+        int direct = idx_edges(s, project, "CALLS", "Direct.tsx", "Pill", "ui/Pill/index.tsx");
+        int original = idx_edges(s, project, "CALLS", "Original.tsx", "Pill", "ui/Pill/index.tsx");
+        int chain = idx_edges(s, project, "CALLS", "Screen.tsx", "Pill", "ui/Pill/index.tsx");
+        int alias = idx_edges(s, project, "CALLS", "Alias.tsx", "Named", "ui/Named.tsx");
+        int decoy = idx_edges(s, project, "CALLS", "Screen.tsx", "Pill", "decoy.tsx");
+        cbm_store_close(s);
+        cbm_pipeline_free(pipeline);
+        if (step > 0) {
+            ASSERT_EQ(cbm_pipeline_incremental_test_last_route(),
+                      CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        }
+        ASSERT_EQ(original, 1);
+        ASSERT_EQ(direct, 1);
+        ASSERT_EQ(chain, 1);
+        ASSERT_EQ(alias, 1);
+        ASSERT_EQ(decoy, 0);
+    }
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_default_barrel_sequential) {
+    return check_default_barrel(false);
+}
+
+TEST(pipeline_default_barrel_parallel) {
+    return check_default_barrel(true);
+}
+
 /* A barrel's `export *` moves to another module; no definition changes. The
  * importer's CALLS follow the barrel's re-export lines, so after the
  * incremental run they must equal a clean rebuild: run() calls b.ts's pick,
@@ -17412,6 +17487,201 @@ TEST(pipeline_axios_wrapper_baseurl_composes_http_calls_issue1916) {
     ASSERT_EQ(fresh2.wrapper_http_v3_inv, 1);
     ASSERT_EQ(fresh2.wrapper_http_v3, 0);
     ASSERT_MEM_EQ(&incr2, &fresh2, sizeof(fresh2));
+    PASS();
+}
+
+typedef struct {
+    int run_rc;
+    int tpl_api;
+    int tpl_raw;
+    int fallback_api;
+    int fallback_raw;
+    int const_api;
+    int const_v2;
+    int const_raw;
+    int env_raw;
+    int env_api;
+} AxiosStaticBaseObs;
+
+static AxiosStaticBaseObs observe_axios_static_base(const char *repo, const char *db) {
+    AxiosStaticBaseObs o;
+    memset(&o, 0xff, sizeof(o));
+    cbm_pipeline_t *p = cbm_pipeline_new(repo, db, CBM_MODE_FULL);
+    if (!p) {
+        return o;
+    }
+    o.run_rc = cbm_pipeline_run(p);
+    const char *proj = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db);
+    if (s && proj) {
+        o.tpl_api = named_edge_count(s, proj, "HTTP_CALLS", "callTpl", "/api/orders/{}/items");
+        o.tpl_raw = named_edge_count(s, proj, "HTTP_CALLS", "callTpl", "/orders/{}/items");
+        o.fallback_api =
+            named_edge_count(s, proj, "HTTP_CALLS", "callFallback", "/api/orders/{}/items");
+        o.fallback_raw =
+            named_edge_count(s, proj, "HTTP_CALLS", "callFallback", "/orders/{}/items");
+        o.const_api = named_edge_count(s, proj, "HTTP_CALLS", "callConst", "/api/orders/{}/items");
+        o.const_v2 = named_edge_count(s, proj, "HTTP_CALLS", "callConst", "/v2/orders/{}/items");
+        o.const_raw = named_edge_count(s, proj, "HTTP_CALLS", "callConst", "/orders/{}/items");
+        o.env_raw = named_edge_count(s, proj, "HTTP_CALLS", "callEnv", "/orders/{}/items");
+        o.env_api = named_edge_count(s, proj, "HTTP_CALLS", "callEnv", "/api/orders/{}/items");
+    }
+    if (s) {
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    return o;
+}
+
+/* #3366: template suffix, nullish/or fallback, and top-level const baseURLs
+ * compose into HTTP_CALLS identically across sequential, parallel, and
+ * incremental pipelines while bare env vars stay unguessed. */
+TEST(pipeline_axios_baseurl_static_expressions_issue3366) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_axios_static_3366_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(
+        tmp, "src/clients.ts",
+        "import axios from 'axios';\n"
+        "const API_PREFIX = '/api';\n"
+        "export const tplClient = axios.create({ baseURL: `${process.env.API_ORIGIN}/api` });\n"
+        "export const fallbackClient = axios.create({ baseURL: process.env.API_BASE_URL ?? '/api' "
+        "});\n"
+        "export const constClient = axios.create({ baseURL: API_PREFIX });\n"
+        "export const envClient = axios.create({ baseURL: process.env.API_BASE_URL });\n");
+    write_temp_file(
+        tmp, "src/caller.ts",
+        "import { tplClient, fallbackClient, constClient, envClient } from './clients';\n"
+        "export const callTpl = (id: string) => tplClient.get(`/orders/${id}/items`);\n"
+        "export const callFallback = (id: string) => fallbackClient.get(`/orders/${id}/items`);\n"
+        "export const callConst = (id: string) => constClient.get(`/orders/${id}/items`);\n"
+        "export const callEnv = (id: string) => envClient.get(`/orders/${id}/items`);\n");
+    for (int i = 0; i < 52; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "src/pad_%02d.ts", i);
+        snprintf(body, sizeof(body), "export function pad%02d(): number { return %d; }\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    char *old_single = getenv("CBM_INDEX_SINGLE_THREAD");
+    char *saved_single = old_single ? strdup(old_single) : NULL;
+
+    char db_seq[512];
+    char db_par[512];
+    char db_fresh[512];
+    snprintf(db_seq, sizeof(db_seq), "%s/seq.db", tmp);
+    snprintf(db_par, sizeof(db_par), "%s/par.db", tmp);
+    snprintf(db_fresh, sizeof(db_fresh), "%s/fresh.db", tmp);
+
+    cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    AxiosStaticBaseObs seq = observe_axios_static_base(tmp, db_seq);
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    cbm_setenv("CBM_WORKERS", "4", 1);
+    AxiosStaticBaseObs par = observe_axios_static_base(tmp, db_par);
+
+    /* Edit API_PREFIX in clients.ts; untouched caller.ts must update incrementally. */
+    write_temp_file(
+        tmp, "src/clients.ts",
+        "import axios from 'axios';\n"
+        "const API_PREFIX = '/v2';\n"
+        "export const tplClient = axios.create({ baseURL: `${process.env.API_ORIGIN}/api` });\n"
+        "export const fallbackClient = axios.create({ baseURL: process.env.API_BASE_URL ?? '/api' "
+        "});\n"
+        "export const constClient = axios.create({ baseURL: API_PREFIX });\n"
+        "export const envClient = axios.create({ baseURL: process.env.API_BASE_URL });\n");
+    AxiosStaticBaseObs incr = observe_axios_static_base(tmp, db_par);
+    AxiosStaticBaseObs fresh = observe_axios_static_base(tmp, db_fresh);
+
+    if (saved_workers) {
+        cbm_setenv("CBM_WORKERS", saved_workers, 1);
+        free(saved_workers);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    if (saved_single) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved_single, 1);
+        free(saved_single);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    }
+    th_rmtree(tmp);
+
+    ASSERT_EQ(seq.run_rc, 0);
+    ASSERT_EQ(par.run_rc, 0);
+    ASSERT_EQ(seq.tpl_api, 1);
+    ASSERT_EQ(seq.tpl_raw, 0);
+    ASSERT_EQ(seq.fallback_api, 1);
+    ASSERT_EQ(seq.fallback_raw, 0);
+    ASSERT_EQ(seq.const_api, 1);
+    ASSERT_EQ(seq.const_raw, 0);
+    ASSERT_EQ(seq.env_raw, 1);
+    ASSERT_EQ(seq.env_api, 0);
+    ASSERT_MEM_EQ(&seq, &par, sizeof(seq));
+
+    ASSERT_EQ(fresh.run_rc, 0);
+    ASSERT_EQ(fresh.const_v2, 1);
+    ASSERT_EQ(fresh.const_api, 0);
+    ASSERT_EQ(incr.run_rc, 0);
+    ASSERT_MEM_EQ(&incr, &fresh, sizeof(fresh));
+    PASS();
+}
+
+/* An index can pass a client on as its default (`export { client as default }`) while the
+ * client's own module has another default. The path then gets no base rather than the
+ * other one's; a default that is the client itself gives its base, through an index too.
+ * Straight from that module, the default is the default, whatever the import calls it. */
+TEST(pipeline_axios_client_passed_on_as_default) {
+    char tmp[256];
+    char db[512];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_axios_default_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    snprintf(db, sizeof(db), "%s/graph.db", tmp);
+    write_temp_file(tmp, "src/client.ts",
+                    "import axios from 'axios';\n"
+                    "export const client = axios.create({ baseURL: '/one' });\n"
+                    "export default axios.create({ baseURL: '/two' });\n");
+    write_temp_file(tmp, "src/index.ts", "export { client as default } from './client';\n");
+    write_temp_file(tmp, "src/other.ts",
+                    "import client from './index';\n"
+                    "export function loadOther(): unknown { return client.get('/items'); }\n");
+    write_temp_file(tmp, "src/straight.ts",
+                    "import client from './client';\n"
+                    "export function loadStraight(): unknown { return client.get('/items'); }\n");
+    write_temp_file(tmp, "src/own.ts",
+                    "import axios from 'axios';\n"
+                    "const api = axios.create({ baseURL: '/own' });\n"
+                    "export default api;\n");
+    write_temp_file(tmp, "src/same.ts",
+                    "import api from './own';\n"
+                    "export function loadSame(): unknown { return api.get('/items'); }\n");
+    write_temp_file(tmp, "src/kit/index.ts", "export { default } from '../own';\n");
+    write_temp_file(tmp, "src/through.ts",
+                    "import api from './kit';\n"
+                    "export function loadThrough(): unknown { return api.get('/items'); }\n");
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    const char *proj = p ? cbm_pipeline_project_name(p) : NULL;
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
+    int two = s ? named_edge_count(s, proj, "HTTP_CALLS", "loadOther", "/two/items") : -1;
+    int straight = s ? named_edge_count(s, proj, "HTTP_CALLS", "loadStraight", "/two/items") : -1;
+    int same = s ? named_edge_count(s, proj, "HTTP_CALLS", "loadSame", "/own/items") : -1;
+    int through = s ? named_edge_count(s, proj, "HTTP_CALLS", "loadThrough", "/own/items") : -1;
+    if (s) {
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(two, 0);
+    ASSERT_EQ(straight, 1);
+    ASSERT_EQ(same, 1);
+    ASSERT_EQ(through, 1);
     PASS();
 }
 
@@ -27936,6 +28206,155 @@ TEST(pipeline_tsx_local_binding_not_bound_to_homonym_issue1355) {
     cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
     cbm_setenv("CBM_WORKERS", "4", 1);
     int parallel = assert_local_binding_shadow_contract(tmp, "binding-parallel.db");
+
+    if (saved_workers) {
+        cbm_setenv("CBM_WORKERS", saved_workers, 1);
+        free(saved_workers);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    if (saved_single) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved_single, 1);
+        free(saved_single);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    }
+    th_rmtree(tmp);
+
+    ASSERT_EQ(sequential, 0);
+    ASSERT_EQ(parallel, 0);
+    PASS();
+}
+
+/* #1355, class E: a bare `describe()` whose name nothing in the file binds is a
+ * global (Jest). A method takes a receiver, so the lone project method of that
+ * name is not its target. A name the file does bind (a destructured member, an
+ * alias) can hold a method and keeps its guess. */
+static void write_unbound_global_fixture(const char *dir, int pad_files) {
+    write_temp_file(dir, "src/report.service.ts",
+                    "export class ReportService {\n"
+                    "  describe(s: string) { return s; }\n"
+                    "  expect(n: number) { return n; }\n"
+                    "  take(n: number) { return n; }\n"
+                    "  stop() { return 0; }\n"
+                    "  peek() { return 1; }\n"
+                    "  poll() { return 2; }\n"
+                    "  flush() { return 3; }\n"
+                    "  drain() { return 4; }\n"
+                    "}\n"
+                    "export function projectHelper() { return 5; }\n");
+    write_temp_file(dir, "src/helpers.ts",
+                    "export const textTools = {\n"
+                    "  shorten(s: string) { return s.slice(1); },\n"
+                    "  widen: (s: string) => s + s,\n"
+                    "};\n");
+    write_temp_file(dir, "src/report.spec.ts",
+                    "export function specSuite() {\n"
+                    "  describe('x', () => {});\n"
+                    "  expect(1);\n"
+                    "  projectHelper();\n"
+                    "}\n");
+    write_temp_file(dir, "src/legacy.spec.js",
+                    "export function jsSuite() {\n"
+                    "  describe('x', () => {});\n"
+                    "  expect(1);\n"
+                    "  projectHelper();\n"
+                    "}\n");
+    write_temp_file(dir, "src/use.ts",
+                    "declare const api: any;\n"
+                    "const { stop } = api;\n"
+                    "export function callsModuleMember() { return stop(); }\n"
+                    "export function callsLocalMember() {\n"
+                    "  const { take } = api;\n"
+                    "  return take(1);\n"
+                    "}\n"
+                    "export function callsParamMember({ peek }: any) { return peek(); }\n"
+                    "export function callsDefaultMember({ poll = null }: any) { return poll(); }\n"
+                    "export function callsAlias() {\n"
+                    "  const flush = api.flush;\n"
+                    "  return flush();\n"
+                    "}\n"
+                    "export function callsAssigned() {\n"
+                    "  let drain;\n"
+                    "  ({ drain } = api);\n"
+                    "  return drain();\n"
+                    "}\n"
+                    "export function callsShorten() {\n"
+                    "  const { shorten } = api;\n"
+                    "  return shorten('x');\n"
+                    "}\n"
+                    "export function callsWiden() { return widen('x'); }\n"
+                    "export function callsHelper() { return projectHelper(); }\n");
+    for (int i = 0; i < pad_files; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "src/pad_%02d.ts", i);
+        snprintf(body, sizeof(body), "export function globalPad%02d(): number { return %d; }\n", i,
+                 i);
+        write_temp_file(dir, name, body);
+    }
+}
+
+/* The number of calls whose edge is not as wanted, or -1 when nothing ran. */
+static int unbound_global_mismatches(const char *dir, const char *db_name) {
+    static const struct {
+        const char *caller;
+        const char *target;
+        bool want;
+    } calls[] = {
+        {"specSuite", "describe", false}, /* nothing binds it: Jest's global */
+        {"specSuite", "expect", false},
+        {"jsSuite", "describe", false},
+        {"jsSuite", "expect", false},
+        {"specSuite", "projectHelper", true}, /* a function needs no receiver */
+        {"jsSuite", "projectHelper", true},
+        {"callsHelper", "projectHelper", true},
+        {"callsModuleMember", "stop", true}, /* const { stop } = api, at module level */
+        {"callsLocalMember", "take", true},  /* the same inside the function */
+        {"callsParamMember", "peek", true},  /* a destructured parameter */
+        {"callsDefaultMember", "poll", true},
+        {"callsAlias", "flush", true},    /* const flush = api.flush */
+        {"callsAssigned", "drain", true}, /* ({ drain } = api) */
+        {"callsShorten", "shorten", true},
+        {"callsWiden", "widen", true},
+    };
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/%s", dir, db_name);
+    cbm_pipeline_t *p = cbm_pipeline_new(dir, db_path, CBM_MODE_FULL);
+    cbm_store_t *s = p && cbm_pipeline_run(p) == 0 ? cbm_store_open_path(db_path) : NULL;
+    int wrong = s ? 0 : -1;
+    for (size_t i = 0; s && i < sizeof(calls) / sizeof(calls[0]); i++) {
+        if (cross_file_call_exists(s, cbm_pipeline_project_name(p), calls[i].caller,
+                                   calls[i].target) != calls[i].want) {
+            printf("  %s: %s -> %s should%s be an edge\n", db_name, calls[i].caller,
+                   calls[i].target, calls[i].want ? "" : " not");
+            wrong++;
+        }
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    return wrong;
+}
+
+TEST(pipeline_js_unbound_global_not_bound_to_method_issue1355) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_unbound_global_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_unbound_global_fixture(tmp, EXTERNAL_IMPORT_SHADOW_PARALLEL_PAD);
+
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    const char *old_single = getenv("CBM_INDEX_SINGLE_THREAD");
+    char *saved_single = old_single ? strdup(old_single) : NULL;
+
+    cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    int sequential = unbound_global_mismatches(tmp, "global-sequential.db");
+
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    cbm_setenv("CBM_WORKERS", "4", 1);
+    int parallel = unbound_global_mismatches(tmp, "global-parallel.db");
 
     if (saved_workers) {
         cbm_setenv("CBM_WORKERS", saved_workers, 1);
@@ -64165,6 +64584,8 @@ SUITE(pipeline_d) {
 #endif
     RUN_TEST(pipeline_tsjs_receiver_suppresses_weak_method_edge);
     RUN_TEST(pipeline_axios_wrapper_baseurl_composes_http_calls_issue1916);
+    RUN_TEST(pipeline_axios_baseurl_static_expressions_issue3366);
+    RUN_TEST(pipeline_axios_client_passed_on_as_default);
     RUN_TEST(pipeline_http_client_import_skips_a_typed_only_variable);
     RUN_TEST(pipeline_ts_crossfile_new_instance_method_call_issue1354);
     RUN_TEST(pipeline_ts_crossfile_field_type_method_call);
@@ -64361,6 +64782,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_scala_infix_call_follows_the_dotted_rule_parallel);
     RUN_TEST(pipeline_external_import_shadow_not_bound_to_local_homonym_issue1355);
     RUN_TEST(pipeline_tsx_local_binding_not_bound_to_homonym_issue1355);
+    RUN_TEST(pipeline_js_unbound_global_not_bound_to_method_issue1355);
     RUN_TEST(pipeline_external_import_shadow_keeps_workspace_sibling_issue1355);
     RUN_TEST(pipeline_external_import_shadow_keeps_declared_package_issue1355);
     RUN_TEST(pipeline_external_import_shadow_keeps_route_registration_issue1355);
@@ -65080,6 +65502,8 @@ SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(pipeline_dbt_jinja_lineage);
     RUN_TEST(pipeline_parallel_manifest_is_byte_stable_above_threshold);
     RUN_TEST(pipeline_closure_repair_body_edit_converges_with_fresh_full);
+    RUN_TEST(pipeline_default_barrel_sequential);
+    RUN_TEST(pipeline_default_barrel_parallel);
     RUN_TEST(pipeline_incremental_barrel_reexport_switch_matches_full);
     RUN_TEST(pipeline_incremental_root_path_refreshed_across_directories);
     RUN_TEST(pipeline_closure_repair_removed_def_drops_dependent_edge);

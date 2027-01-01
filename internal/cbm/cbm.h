@@ -658,7 +658,10 @@ typedef struct {
      * unlabelled; entry 0 is always unlabelled). More closures than
      * CBM_MAX_TRAILING_CLOSURES sets `trailing_closure_truncated`, and the
      * overload matcher then fails closed rather than guessing a partial set. */
-    uint8_t trailing_closure_count;
+    uint8_t trailing_closure_count : 7; /* <= CBM_MAX_TRAILING_CLOSURES */
+    /* JS family only: the call is written `name()` and no scope around it binds
+     * `name`: no parameter, local, import or destructured member. Default false. */
+    bool js_callee_unbound : 1;
     bool trailing_closure_truncated : 1;
     /* Dart only (false for every other language): the record's name is no
      * callee written bare. Dart records a call for a selector that follows an
@@ -1857,6 +1860,9 @@ typedef struct {
      * cbm_py_router_route_path), NULL until a route call asks; allocated in
      * `scratch` and tied to the `source` it was built for. */
     void *py_router_calls;
+    /* JS/TS: the file's top-level constants as base URLs (extract_defs.c
+     * js_base_consts), NULL until the first axios client asks. */
+    struct CBMHashTable *js_base_consts;
     const char *cpp_namespace_names;
 } CBMExtractCtx;
 
@@ -2199,6 +2205,8 @@ void cbm_extract_test_scope_reentry_fail_after(int successful_pushes);
 /* Work of building Go structs' embedded-type texts (field-list entries
  * visited plus spelling bytes): the growth test counts it at three sizes. */
 uint64_t cbm_extract_test_go_embedded_work(void);
+// Bytes and pieces read for the base URLs of axios clients (extract_defs.c).
+uint64_t cbm_extract_test_js_base_url_work(void);
 /* Mark every definition with one of these short names, or whose qualified name
  * ends in an entry that has a '.' (at a '.' boundary), CBM_PROP_TYPED_ONLY as
  * extraction ends, in any language (NULL-terminated list, borrowed until reset
