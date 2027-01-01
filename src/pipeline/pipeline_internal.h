@@ -1568,6 +1568,10 @@ const char *cbm_semantic_base_edge_type(const cbm_gbuf_node_t *base_node);
  * redefinition). Go is excluded: implicit satisfaction already covers it.
  * Returns edge count created. */
 int cbm_pipeline_override_explicit(cbm_pipeline_ctx_t *ctx);
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Methods visited matching overrides by name on this thread, cumulative. */
+uint64_t cbm_test_override_match_work(void);
+#endif
 
 /* ── Git diff helpers (pass_gitdiff.c) ───────────────────────────── */
 
@@ -2971,8 +2975,18 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      that cannot take the arguments of a call is not its target (cs_lsp.c,
  *      extract_defs.c, pass_lsp_cross.c). An index built before holds the old
  *      names and calls for its unchanged files, so it rebuilds once on upgrade.
+ *  99: TypeScript: a member declared without a body (an interface's method
+ *      signature, an abstract method, a method signature of an ambient
+ *      class) is a Method node of its container, marked `generated:
+ *      signature` and typed only: a call through a receiver of the
+ *      container's type binds it, no name strategy and no lookup by name
+ *      answers with it, and the member that implements it OVERRIDEs it
+ *      (extract_defs.c, ts_lsp.c, pass_semantic.c). An update seeds its
+ *      registry from the stored nodes of the files it does not re-extract,
+ *      and an index of a lower version lacks these nodes for them, so it
+ *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 98 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 99 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

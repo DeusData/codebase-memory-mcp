@@ -1451,7 +1451,8 @@ static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
     /* A generated member stays out of the short-name index here as in the
      * full index (pass_definitions.c); its node carries the mark. */
     if (cbm_node_props_typed_only(node->properties_json)) {
-        cbm_registry_add_typed_only(seed->registry, node->qualified_name, node->label);
+        cbm_registry_add_typed_only(seed->registry, node->qualified_name, node->label,
+                                    cbm_node_props_signature(node->properties_json));
         return;
     }
     if (cbm_node_props_generated(node->properties_json)) {
@@ -1734,8 +1735,58 @@ static bool surface_name_set_put(CBMHashTable *set, const char *name) {
     return true;
 }
 
-/* Short names a surface JSON defines ("lsp"[].sn plus "reg"[].n), as a
- * heap-keyed set. Returns NULL on parse failure — callers decline to FULL. */
+static bool surface_is_ts(yyjson_val *item) {
+    int lang = yyjson_get_int(yyjson_obj_get(item, "lg"));
+    return lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX;
+}
+
+/* What a surface entry adds to its file's name set: its short name, or, for a
+ * TypeScript member declared without a body, its qualified name. No lookup by
+ * name reaches such a member, so its short name is not defined by it; what it
+ * adds is a declaration that classes in files with no edge into this one may
+ * implement (`Impl extends Mid`, `Mid implements Port`). */
+static const char *surface_entry_name(yyjson_val *item, const char *short_key) {
+    bool signature = yyjson_get_bool(yyjson_obj_get(item, "ab")) && surface_is_ts(item);
+    return yyjson_get_str(yyjson_obj_get(item, signature ? "qn" : short_key));
+}
+
+/* Add an interface with the names of its bases as one entry (`<qn><Stopper|`), so
+ * that another base list is an added name: a class may implement a base's member
+ * through a class of a third file. A base counts by its last name, which the
+ * written and the resolved form share. False when out of memory. */
+static bool surface_put_interface_bases(CBMHashTable *set, yyjson_val *item) {
+    const char *qn = yyjson_get_str(yyjson_obj_get(item, "qn"));
+    const char *bases = yyjson_get_str(yyjson_obj_get(item, "emb"));
+    if (!qn || !yyjson_get_bool(yyjson_obj_get(item, "ii")) || !surface_is_ts(item)) {
+        return true;
+    }
+    size_t cap = strlen(qn) + (bases ? strlen(bases) : 0) + CBM_SZ_4;
+    char *entry = cbm_alloc(CBM_MEM_CLASS_OTHER, cap);
+    if (!entry) {
+        return false;
+    }
+    size_t k = strlen(qn);
+    memcpy(entry, qn, k);
+    entry[k++] = '<';
+    for (const char *b = bases; b && *b; b += strcspn(b, "|") + (b[strcspn(b, "|")] == '|')) {
+        size_t end = strcspn(b, "<|");
+        size_t from = end;
+        while (from > 0 && b[from - SKIP_ONE] != '.' && b[from - SKIP_ONE] != ' ') {
+            from--;
+        }
+        memcpy(entry + k, b + from, end - from);
+        k += end - from;
+        entry[k++] = '|';
+    }
+    entry[k] = '\0';
+    bool ok = surface_name_set_put(set, entry);
+    cbm_free(CBM_MEM_CLASS_OTHER, entry);
+    return ok;
+}
+
+/* The names a surface JSON defines ("lsp"[].sn plus "reg"[].n;
+ * surface_entry_name), as a heap-keyed set. Returns NULL on parse failure —
+ * callers decline to FULL. */
 static CBMHashTable *surface_name_set(const char *defs_json) {
     yyjson_doc *doc = yyjson_read(defs_json, strlen(defs_json), 0);
     if (!doc) {
@@ -1758,10 +1809,11 @@ static CBMHashTable *surface_name_set(const char *defs_json) {
         size_t idx, max;
         yyjson_val *item;
         yyjson_arr_foreach(arrs[a], idx, max, item) {
-            const char *name = yyjson_get_str(yyjson_obj_get(item, arr_keys[a]));
+            const char *name = surface_entry_name(item, arr_keys[a]);
             if (name) {
                 (void)surface_name_set_put(set, name);
             }
+            (void)surface_put_interface_bases(set, item);
         }
     }
     yyjson_doc_free(doc);
@@ -1795,7 +1847,9 @@ static void surface_added_visitor(const char *key, void *value, void *userdata) 
     }
 }
 
-/* Does `fresh_json` define any short name absent from `stored_json`? An
+/* Does `fresh_json` define any name (surface_entry_name: short names, the
+ * qualified ones of TypeScript signatures, interfaces with their bases) absent
+ * from `stored_json`? An
  * added name can re-route references in files that have NO edge into this
  * file yet (call-the-helper-you-just-wrote, shadowing), which the
  * edge-derived dependent set cannot see — those cases go to FULL. */
@@ -1875,7 +1929,7 @@ static void removed_name_visitor(const char *key, void *value, void *userdata) {
     }
 }
 
-/* Short names of `stored_json` absent from `fresh_json` (all of them when
+/* Names of `stored_json` absent from `fresh_json` (all of them when
  * fresh_json is NULL: a deleted file). */
 static int surface_removed_names(const char *stored_json, const char *fresh_json,
                                  CBMHashTable *removed) {
