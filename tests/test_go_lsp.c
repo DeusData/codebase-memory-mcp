@@ -794,6 +794,26 @@ TEST(golsp_names_of_one_type) {
     PASS();
 }
 
+/* The same for the results of a generic function, whose types are read again with
+ * its type parameters. */
+TEST(golsp_generic_results_of_one_type) {
+    CBMFileResult *r = extract_go("package main\n\n"
+                                  "type Cart struct{}\n\nfunc (Cart) Pay() {}\n\n"
+                                  "type Order struct{}\n\nfunc (*Order) Pay() {}\n\n"
+                                  "func Gs[T any](v T) (a, b T, o *Order) { return }\n\n"
+                                  "func Gt[T any](v T) (a, b Cart, c T) { return }\n\n"
+                                  "func param() {\n\t_, b, _ := Gs(Cart{})\n\tb.Pay()\n}\n\n"
+                                  "func plain() {\n\t_, b, _ := Gt(&Order{})\n\tb.Pay()\n}\n\n"
+                                  "func last() {\n\t_, _, c := Gt(&Order{})\n\tc.Pay()\n}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(count_resolved(r, "param", "Cart.Pay"), 1);
+    ASSERT_EQ(count_resolved(r, "param", "Order.Pay"), 0);
+    ASSERT_EQ(count_resolved(r, "plain", "Cart.Pay"), 1);
+    ASSERT_EQ(count_resolved(r, "last", "Order.Pay"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* A function value in a multi-value declaration binds to its own name. */
 TEST(golsp_multi_value_declaration_callable) {
     CBMFileResult *r = extract_go("package main\n\n"
@@ -2168,6 +2188,7 @@ SUITE(go_lsp) {
     RUN_TEST(golsp_multi_value_comment_shifts_nothing);
     RUN_TEST(golsp_multi_value_declaration_callable);
     RUN_TEST(golsp_names_of_one_type);
+    RUN_TEST(golsp_generic_results_of_one_type);
     RUN_TEST(golsp_switch_init);
 
     /* Interface method dispatch variants */

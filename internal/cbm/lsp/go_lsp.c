@@ -4276,6 +4276,7 @@ static void extract_type_params_from_ast(CBMArena *arena, CBMTypeRegistry *reg, 
                                 arena, (ret_count + 1) * sizeof(const CBMType *));
 
                             if (strcmp(ts_node_type(result_node), "parameter_list") == 0) {
+                                /* One entry per name: `(a, b T)` is two results. */
                                 int idx = 0;
                                 uint32_t rnc = ts_node_child_count(result_node);
                                 for (uint32_t ri = 0; ri < rnc && idx < ret_count; ri++) {
@@ -4287,9 +4288,12 @@ static void extract_type_params_from_ast(CBMArena *arena, CBMTypeRegistry *reg, 
                                         rtype = rchild;
                                     const CBMType *parsed = parse_type_node_with_params(
                                         arena, rtype, source, module_qn, tp_names);
-                                    new_rets[idx] =
-                                        cbm_go_lsp_keep_known_refinement(parsed, old_rets[idx]);
-                                    idx++;
+                                    for (int n = cbm_go_lsp_signature_param_multiplicity(rchild);
+                                         n > 0 && idx < ret_count; n--) {
+                                        new_rets[idx] =
+                                            cbm_go_lsp_keep_known_refinement(parsed, old_rets[idx]);
+                                        idx++;
+                                    }
                                 }
                                 while (idx < ret_count) {
                                     new_rets[idx] = old_rets[idx];
