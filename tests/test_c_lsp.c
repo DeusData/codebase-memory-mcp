@@ -17897,7 +17897,10 @@ TEST(clsp_parameters_hide_the_member) {
         "  template <class... A> int hid6(A&&... width) { return use(width...); }\n"
         "  int hid7(int Par::*width) { return use(width); }\n"
         "  int hid8(int (Par::*width)(int)) { return use(width); }\n"
-        "  int hid9(int lib::Par::*const width) { return use(width); }\n};\n");
+        "  int hid9(int lib::Par::*const width) { return use(width); }\n"
+        "  int hid10() { int Par::*width = 0; return use(width); }\n"
+        "  int hid11() { int (Par::*width)(int); return use(width); }\n"
+        "  int hid12() { int Par::**width = nullptr; return use(width); }\n};\n");
     ASSERT_NOT_NULL(r);
     int plain = count_field_rows(r, "Par.plain", "Par.width");
     int hidden = count_field_rows(r, "Par.hid", "Par.width");

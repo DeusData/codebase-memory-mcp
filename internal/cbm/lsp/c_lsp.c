@@ -3619,34 +3619,63 @@ static bool c_declares_constructed_variable(CLSPContext *ctx, TSNode function_de
     return false;
 }
 
+enum { DECLARATORS_DEEP = 16 };
+
+/* Bind the name of a pointer to a member, `int Gear::*w` or `int (Gear::*w)(int)`, its
+ * type unknown; false when `decl` is none. The declarator `*w` is there the last part
+ * of a qualified name. */
+static bool c_bind_pointer_to_member(CLSPContext *ctx, TSNode decl) {
+    bool to_member = false;
+    for (int depth = 0; depth < DECLARATORS_DEEP && !ts_node_is_null(decl); depth++) {
+        const char *kind = ts_node_type(decl);
+        const uint32_t count = ts_node_named_child_count(decl);
+        if (strcmp(kind, "pointer_type_declarator") == 0 ||
+            (to_member && strcmp(kind, "pointer_declarator") == 0)) {
+            to_member = true;
+            decl = ts_node_child_by_field_name(decl, "declarator", 10);
+        } else if (to_member) {
+            const char *name = c_node_text(ctx, decl);
+            if (name && name[0]) {
+                cbm_scope_bind(ctx->current_scope, name, cbm_type_unknown());
+            }
+            return true;
+        } else if (strcmp(kind, "qualified_identifier") == 0) {
+            decl = ts_node_child_by_field_name(decl, "name", 4);
+        } else if (strcmp(kind, "parenthesized_declarator") == 0 && count > 0) {
+            decl = ts_node_named_child(decl, count - 1);
+        } else if (strcmp(kind, "init_declarator") == 0 ||
+                   strcmp(kind, "function_declarator") == 0) {
+            decl = ts_node_child_by_field_name(decl, "declarator", 10);
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
 /* Bind the name of a parameter, whatever declarators stand around it, so that it hides
- * a member of its name: `int w = 0`, `char buf[16]`, `int (&w)[3]`, `Args&&... w`,
- * `int Gear::*w`. The type is unknown for a pack and for a pointer to a function or to
- * a member. */
+ * a member of its name: `int w = 0`, `char buf[16]`, `int (&w)[3]`, `Args&&... w`. The
+ * type is unknown for a pack and for a pointer to a function. */
 static void c_bind_parameter(CLSPContext *ctx, TSNode node) {
-    enum { DECLARATORS_DEEP = 16 };
     TSNode type_node = ts_node_child_by_field_name(node, "type", 4);
     TSNode decl = ts_node_child_by_field_name(node, "declarator", 10);
     if (ts_node_is_null(type_node) || ts_node_is_null(decl)) {
         return;
     }
+    if (c_bind_pointer_to_member(ctx, decl)) {
+        return;
+    }
     const CBMType *type = c_parse_type_node(ctx, type_node);
-    bool to_member = false;
     for (int depth = 0; depth < DECLARATORS_DEEP && !ts_node_is_null(decl); depth++) {
         const char *kind = ts_node_type(decl);
-        if (strcmp(kind, "identifier") == 0 ||
-            (to_member && strcmp(kind, "type_identifier") == 0)) {
+        if (strcmp(kind, "identifier") == 0) {
             const char *name = c_node_text(ctx, decl);
             if (name) {
                 cbm_scope_bind(ctx->current_scope, name, type);
             }
             return;
         }
-        /* `Gear::*w` is a qualified name whose last part is the declarator `*w`. */
-        to_member |= strcmp(kind, "pointer_type_declarator") == 0;
-        TSNode inner = strcmp(kind, "qualified_identifier") == 0
-                           ? ts_node_child_by_field_name(decl, "name", 4)
-                           : ts_node_child_by_field_name(decl, "declarator", 10);
+        TSNode inner = ts_node_child_by_field_name(decl, "declarator", 10);
         if (strcmp(kind, "pointer_declarator") == 0) {
             type = cbm_type_pointer(ctx->arena, type);
         } else if (strcmp(kind, "reference_declarator") == 0) {
@@ -3694,6 +3723,9 @@ void c_process_statement(CLSPContext *ctx, TSNode node) {
             TSNode child = ts_node_named_child(node, i);
             const char *ck = ts_node_type(child);
 
+            if (c_bind_pointer_to_member(ctx, child)) {
+                continue;
+            }
             if (strcmp(ck, "init_declarator") == 0) {
                 TSNode decl = ts_node_child_by_field_name(child, "declarator", 10);
                 TSNode value = ts_node_child_by_field_name(child, "value", 5);
