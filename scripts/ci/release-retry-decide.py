@@ -64,10 +64,13 @@ REPORT_ONLY_FAMILY_PREFIXES = ("memwaste",)
 # Fails only because a test leg it summarizes failed: rerun with that leg.
 DERIVED_FAMILIES = {"test / shard-completeness": "test / "}
 
-# Steps that are gates wherever they run.
+# Steps that are gates wherever they run. The glibc-floor runtime start (the
+# standard Linux binary run in the pinned ubuntu:22.04 image, _smoke.yml) is
+# one, like the old-glibc check beside it.
 GATE_STEPS = {
     "Security audits", "Windows Defender scan", "Frontend integrity scan",
     "Verify release static linking", "Old-glibc compatibility",
+    "Runtime start on the glibc floor (plain ubuntu:22.04)",
     "Shard manifest (completeness proof)",
 }
 GATE_STEP_PREFIXES = ("ClamAV scan",)
@@ -84,6 +87,9 @@ INFRA_STEPS = {
     "Upload metrics", "Upload query-leak metrics", "Buildx cache",
     "Build MSan image (cached layers)", "Failing suite logs", "ccache stats",
     "Permit unprivileged user namespaces (Ubuntu)", "Collect release state",
+    # build-linux runs in the pinned ubuntu:22.04 container: the image pull
+    # (GitHub's own step) and the apt install inside it are infrastructure.
+    "Initialize containers", "Install deps (Ubuntu 22.04 container)",
 }
 INFRA_STEP_PREFIXES = (
     "Run actions/checkout@", "Run actions/download-artifact@", "Run actions/upload-artifact@",
