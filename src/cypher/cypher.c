@@ -867,6 +867,8 @@ static const char *unsupported_clause_error(cbm_token_type_t type) {
         return "unsupported Cypher feature: YIELD clause";
     case TOK_CALL:
         return "unsupported Cypher feature: CALL clause (stored procedures not supported)";
+    case TOK_UNWIND:
+        return "unsupported Cypher feature: UNWIND clause";
     case TOK_FOREACH:
         return "unsupported Cypher feature: FOREACH clause";
     case TOK_MANDATORY:
@@ -1091,7 +1093,7 @@ bool cbm_query_binds_name(const cbm_query_t *q, const char *name, bool node_only
             }
         }
     }
-    return !node_only && q->unwind_alias && strcmp(q->unwind_alias, name) == 0;
+    return false;
 }
 
 /* Parse a bounded EXISTS predicate: EXISTS { (anchor)-[:TYPE]->() } — a
@@ -2102,53 +2104,6 @@ fail:
     return CBM_NOT_FOUND;
 }
 
-/* Parse UNWIND [...] AS var clause into query */
-static void parse_unwind_clause(parser_t *p, cbm_query_t *q) {
-    advance(p);
-    if (check(p, TOK_LBRACKET)) {
-        /* Literal list: [1, 2, 3] — collect as JSON array string */
-        advance(p);
-        char buf[CBM_SZ_2K] = "[";
-        int blen = SKIP_ONE;
-        /* snprintf returns the length it WOULD have written, so a single
-         * oversized token (string literals lex up to CBM_SZ_4K-1) can push
-         * blen past sizeof(buf). Clamp after every write and guard the raw
-         * buf[blen++] stores, mirroring format_collect_list(). */
-        const int cap = (int)sizeof(buf);
-        while (!check(p, TOK_RBRACKET) && !check(p, TOK_EOF)) {
-            if (blen > SKIP_ONE && blen < cap - SKIP_ONE) {
-                buf[blen++] = ',';
-            }
-            if (check(p, TOK_STRING)) {
-                blen += snprintf(buf + blen, (size_t)(cap - blen), "\"%s\"", peek(p)->text);
-                advance(p);
-            } else if (check(p, TOK_NUMBER)) {
-                blen += snprintf(buf + blen, (size_t)(cap - blen), "%s", peek(p)->text);
-                advance(p);
-            } else {
-                advance(p);
-            }
-            if (blen >= cap) {
-                blen = cap - SKIP_ONE;
-            }
-            match(p, TOK_COMMA);
-        }
-        expect(p, TOK_RBRACKET);
-        if (blen < cap - SKIP_ONE) {
-            buf[blen++] = ']';
-        }
-        buf[blen] = '\0';
-        q->unwind_expr = heap_strdup(buf);
-    } else if (check(p, TOK_IDENT)) {
-        q->unwind_expr = heap_strdup(advance(p)->text);
-    }
-    expect(p, TOK_AS);
-    const cbm_token_t *alias = expect(p, TOK_IDENT);
-    if (alias) {
-        q->unwind_alias = heap_strdup(alias->text);
-    }
-}
-
 /* Parse a chain of MATCH / OPTIONAL MATCH patterns into query.
  * Returns -1 on error (fills p->error). */
 static int parse_match_chain(parser_t *p, cbm_query_t *q, int *pat_cap) {
@@ -2182,12 +2137,6 @@ static int parse_post_where(parser_t *p, cbm_query_t *q, int *pat_cap) {
     if (parse_match_chain(p, q, pat_cap) < 0) {
         return CBM_NOT_FOUND;
     }
-    /* Check for unsupported keywords */
-    const char *unsup = unsupported_clause_error(peek(p)->type);
-    if (unsup) {
-        snprintf(p->error, sizeof(p->error), "%s", unsup);
-        return CBM_NOT_FOUND;
-    }
     /* Optional WITH clause (standalone, not STARTS WITH) */
     while (check(p, TOK_WITH) &&
            (p->pos < PAIR_LEN || p->tokens[p->pos - SKIP_ONE].type != TOK_STARTS)) {
@@ -2210,6 +2159,12 @@ static int parse_post_where(parser_t *p, cbm_query_t *q, int *pat_cap) {
         if (parse_where(p, &q->post_with_where) < 0) {
             return CBM_NOT_FOUND;
         }
+    }
+    /* Check for unsupported keywords */
+    const char *unsup = unsupported_clause_error(peek(p)->type);
+    if (unsup) {
+        snprintf(p->error, sizeof(p->error), "%s", unsup);
+        return CBM_NOT_FOUND;
     }
     /* Optional RETURN */
     if (parse_return(p, &q->ret) < 0) {
@@ -2242,10 +2197,6 @@ static int parse_query_block(parser_t *p, cbm_query_t **out) {
 
     cbm_query_t *q = calloc(CBM_ALLOC_ONE, sizeof(cbm_query_t));
     p->scope = q;
-
-    if (check(p, TOK_UNWIND)) {
-        parse_unwind_clause(p, q);
-    }
 
     bool first_optional = false;
     if (check(p, TOK_OPTIONAL)) {
@@ -2460,8 +2411,6 @@ void cbm_query_free(cbm_query_t *q) {
         }
         cbm_free(CBM_MEM_CLASS_OTHER, q->earlier_with);
         free_return_clause(q->ret);
-        safe_str_free(&q->unwind_expr);
-        safe_str_free(&q->unwind_alias);
         free(q);
         q = next;
     }
@@ -6670,7 +6619,7 @@ static bool scope_holds(const char *const *names, int count, const char *want) {
     return false;
 }
 
-/* Every name the query's patterns declare, plus an UNWIND alias.
+/* Every name the query's patterns declare.
  * Answers -1 when there are more names than the cap holds. */
 static int collect_declared_names(const cbm_query_t *q, const char **out, int cap) {
     int n = 0;
@@ -6694,12 +6643,6 @@ static int collect_declared_names(const cbm_query_t *q, const char **out, int ca
                 out[n++] = var;
             }
         }
-    }
-    if (q->unwind_alias && !scope_holds(out, n, q->unwind_alias)) {
-        if (n >= cap) {
-            return -1;
-        }
-        out[n++] = q->unwind_alias;
     }
     return n;
 }
@@ -6773,8 +6716,8 @@ static char *var_capacity_error(const char *kind, int limit) {
  *
  * Refuse such a query instead, before any row is touched. Bounding the input
  * here is also what stops collect_declared_names below overflowing its array:
- * the patterns contribute at most CYP_MAX_VARS + CYP_MAX_EDGE_VARS names, plus
- * one UNWIND alias, which is well inside CYP_SCOPE_MAX_NAMES.
+ * the patterns contribute at most CYP_MAX_VARS + CYP_MAX_EDGE_VARS names,
+ * well inside CYP_SCOPE_MAX_NAMES.
  *
  * Counts DISTINCT variables across every pattern, because they all land in the
  * same binding: a multi-MATCH query shares one, and an OPTIONAL MATCH pattern
