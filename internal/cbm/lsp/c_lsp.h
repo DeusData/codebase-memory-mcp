@@ -25,6 +25,9 @@ typedef struct {
      * via cbm_registry_*_for_update; nothing behind ->fallback is written. */
     CBMTypeRegistry *registry_head;
     CBMScope *current_scope;
+    // The scope around the function that is walked, NULL outside of one: what it binds,
+    // a member of the class goes before.
+    const CBMScope *outer_scope;
 
     // Include map: header_path -> namespace QN prefix
     const char **include_paths;

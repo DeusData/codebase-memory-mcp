@@ -2782,8 +2782,15 @@ static const EILangFile ei_cpp_member_files[] = {
     {"cpp/list.cpp", "#include \"list.h\"\nvoid List::go() { head.run(); }\n"
                      "int List::count() { return tail->left; }\n"
                      "void List::far() { deep.run(); }\n"},
+    /* The class only declares `next()`, which hides the pointer of its base. */
+    {"cpp/chain.h", "#pragma once\n#include \"node.h\"\nstruct Chain { Node* next; };\n"
+                    "struct Link : Chain { Other* next(); void walk(); void step(); };\n"},
+    {"cpp/chain.cpp", "#include \"chain.h\"\nvoid Link::walk() { next()->run(); }\n"
+                      "void Link::step() { for (Other* next : all()) next->run(); }\n"},
 };
 static const EIEdgeRow ei_cpp_member_rows[] = {
+    {"CALLS", "cpp.chain.Link.walk", "cpp.node.Node.run", true},
+    {"CALLS", "cpp.chain.Link.step", "cpp.node.Node.run", true},
     {"CALLS", "cpp.list.List.go", "cpp.node.Node.run", false},
     {"CALLS", "cpp.list.List.go", "cpp.a.decoy.Decoy.run", true},
     {"CALLS", "cpp.list.List.far", "cpp.node.Node.run", false},

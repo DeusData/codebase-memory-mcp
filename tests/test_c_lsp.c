@@ -18348,6 +18348,126 @@ TEST(clsp_bare_member_has_its_type) {
     PASS();
 }
 
+/* Every form of a local hides the member of its name, and is called by its own type
+ * where that is known. `child` is a Node pointer and `kid` a Node in the class. */
+TEST(clsp_every_local_hides_the_member) {
+    static const struct {
+        const char *body;
+        bool typed; /* the type of the local is known here */
+    } shapes[] = {
+        {"Other *child; child->run();", true},
+        {"Other *const child = get(); child->run();", true},
+        {"Other *child(nullptr); child->run();", false},
+        {"Other *child(given); child->run();", true},
+        {"Other *child(unseen); child->run();", false},
+        {"Other kid(unseen); kid.run();", false},
+        {"Other kid(int); use(kid(1));", false},
+        {"Other *child{nullptr}; child->run();", true},
+        {"Other *&child = given; child->run();", true},
+        {"auto *&child = given; child->run();", false},
+        {"auto *child = get(); child->run();", true},
+        {"Other *other = get(), *child = other; child->run();", true},
+        {"static Other *child = get(); child->run();", true},
+        {"Other kid[4]; kid[0].run();", true},
+        {"Other kid[2][2]; kid[0][0].run();", true},
+        {"Other *child[4]; child[0]->run();", true},
+        {"Other *child[1] = {given}; child[0]->run();", true},
+        {"Other (*kid)[2] = nullptr; (*kid)[0].run();", false},
+        {"Other (&kid)[2] = many; kid[0].run();", false},
+        {"Other &kid(one); kid.run();", true},
+        {"for (Other *child : all()) child->run();", true},
+        {"for (Other *const child : all()) child->run();", true},
+        {"for (Other *&child : all()) child->run();", true},
+        {"for (auto *child : all()) child->run();", false},
+        {"for (auto &child : all()) child->run();", false},
+        {"for (Other (&kid)[2] : rows()) kid[0].run();", false},
+        {"for (auto [child, x] : pairs()) child->run();", false},
+        {"for (auto &[child, x] : pairs()) child->run();", false},
+        {"for (Other *child = get(); child;) child->run();", true},
+        {"auto [child, x] = Pair(); child->run();", true},
+        {"auto &[child, x] = pair; child->run();", false},
+        {"try { } catch (Other kid) { kid.run(); }", true},
+        {"try { } catch (Other *child) { child->run(); }", true},
+        {"if (Other *child = get()) child->run();", true},
+        {"if (Other *child = get(); child) child->run();", true},
+        {"switch (Other *child = get(); 1) { case 1: child->run(); }", true},
+        {"while (Other *child = get()) child->run();", true},
+        {"auto f = [child = get()] { child->run(); }; f();", true},
+        {"Other *child = get(); auto f = [child] { child->run(); }; f();", true},
+        {"auto f = [](Other *child) { child->run(); }; f(get());", true},
+        {"auto f = [](Other *child[]) { child[0]->run(); }; f(nullptr);", true},
+    };
+    enum { SHAPES = sizeof(shapes) / sizeof(shapes[0]), CAP = 16384 };
+    char *src = malloc(CAP);
+    ASSERT_NOT_NULL(src);
+    int pos = snprintf(src, CAP,
+                       "struct Node { void run() {} };\nstruct Other { void run() {} };\n"
+                       "struct Pair { Other *first; Other *second; };\nOther *get();\n"
+                       "extern Other *given;\nextern Other one;\nextern Other many[2];\n"
+                       "Other *named;\nOther *row[2];\n"
+                       "struct List {\n  Node *child;\n  Node kid;\n  Node *named;\n  Node *row[2];\n"
+                       "  void proto() { Other *make(int); child->run(); }\n"
+                       "  void global() { named->run(); }\n  void globals() { row[0]->run(); }\n"
+                       "  void after() { { Other *child = get(); } child->run(); }\n");
+    for (int i = 0; i < SHAPES; i++) {
+        pos += snprintf(src + pos, (size_t)(CAP - pos), "  void s%d_() { %s }\n", i, shapes[i].body);
+    }
+    (void)snprintf(src + pos, (size_t)(CAP - pos), "};\n");
+    CBMFileResult *r = extract_cpp(src);
+    free(src);
+    ASSERT_NOT_NULL(r);
+    int bad = 0;
+    for (int i = 0; i < SHAPES; i++) {
+        char caller[32];
+        snprintf(caller, sizeof(caller), "List.s%d_", i);
+        const int member = count_calls_from(r, caller, "Node.run");
+        const int local = count_calls_from(r, caller, "Other.run");
+        if (member != 0 || local != shapes[i].typed) {
+            printf("    %s: %d calls of the member, %d of the local\n", shapes[i].body, member, local);
+            bad++;
+        }
+    }
+    const int plain = count_calls_from(r, "List.proto", "Node.run") +
+                      count_calls_from(r, "List.after", "Node.run") +
+                      count_calls_from(r, "List.global", "Node.run");
+    cbm_free_result(r);
+    ASSERT_EQ(bad, 0);
+    ASSERT_EQ(plain, 4);
+    PASS();
+}
+
+/* A method or a class of the nearer class hides the data member of a base, and what is
+ * called in `told()` is no data member that cannot be called. */
+TEST(clsp_nearer_member_hides_the_field_of_a_base) {
+    CBMFileResult *r = extract_cpp(
+        "struct Node { void run() {} };\nstruct Other { void run() {} };\n"
+        "struct Call { Other operator()(int) { return Other(); } };\n"
+        "struct Deep { Node *next; Node size; Node item; Node told; Node kept; };\n"
+        "struct Mid : Deep {\n  Other *next() { return nullptr; }\n  Other size() { return Other(); }\n"
+        "  struct item { void run() {} };\n  Other told();\n  Call fun;\n"
+        "  void by_next() { next()->run(); }\n  void by_size() { size().run(); }\n"
+        "  void by_item() { item().run(); }\n  void by_told() { told().run(); }\n"
+        "  void by_kept() { kept.run(); }\n  void by_call() { fun(1).run(); }\n};\n"
+        "struct Low : Mid { void by_low() { next()->run(); size().run(); kept.run(); } };\n");
+    ASSERT_NOT_NULL(r);
+    const int node = count_calls_from(r, "Mid.by_", "Node.run");
+    const int kept = count_calls_from(r, "Mid.by_kept", "Node.run");
+    const int next = count_calls_from(r, "Mid.by_next", "Other.run");
+    const int size = count_calls_from(r, "Mid.by_size", "Other.run");
+    const int item = count_calls_from(r, "Mid.by_item", "item.run");
+    const int call = count_calls_from(r, "Mid.by_call", "Other.run");
+    const int low = count_calls_from(r, "Low.by_low", "Node.run");
+    cbm_free_result(r);
+    ASSERT_EQ(kept, 1);
+    ASSERT_EQ(node, 1);
+    ASSERT_EQ(next, 1);
+    ASSERT_EQ(size, 1);
+    ASSERT_EQ(item, 1);
+    ASSERT_EQ(call, 1);
+    ASSERT_EQ(low, 1);
+    PASS();
+}
+
 /* A capture with an initializer is a local of the lambda, whatever its type. */
 TEST(clsp_init_capture_hides_the_member) {
     CBMFileResult *r = extract_cpp("struct Pane {\n  int grid;\n"
@@ -18382,6 +18502,8 @@ SUITE(c_lsp) {
     RUN_TEST(clsp_parameters_hide_the_member);
     RUN_TEST(clsp_notes_the_types_of_other_files);
     RUN_TEST(clsp_bare_member_has_its_type);
+    RUN_TEST(clsp_every_local_hides_the_member);
+    RUN_TEST(clsp_nearer_member_hides_the_field_of_a_base);
     RUN_TEST(clsp_init_capture_hides_the_member);
     RUN_TEST(clsp_qualified_type_annotations_skip_dead_registry_lookup);
     RUN_TEST(clsp_issue1527_depth_failure_reports_all_entry_points);
