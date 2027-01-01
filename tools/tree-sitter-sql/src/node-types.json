@@ -4382,6 +4382,10 @@
           "named": true
         },
         {
+          "type": "function_setting",
+          "named": true
+        },
+        {
           "type": "function_strictness",
           "named": true
         },
@@ -8277,6 +8281,53 @@
         },
         {
           "type": "keyword_security",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "function_setting",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "identifier",
+          "named": true
+        },
+        {
+          "type": "keyword_current",
+          "named": true
+        },
+        {
+          "type": "keyword_default",
+          "named": true
+        },
+        {
+          "type": "keyword_from",
+          "named": true
+        },
+        {
+          "type": "keyword_off",
+          "named": true
+        },
+        {
+          "type": "keyword_on",
+          "named": true
+        },
+        {
+          "type": "keyword_set",
+          "named": true
+        },
+        {
+          "type": "keyword_to",
+          "named": true
+        },
+        {
+          "type": "literal",
           "named": true
         }
       ]

@@ -3395,6 +3395,76 @@ TEST(sqlite_alter_table_drop_index_still_flagged_issue2246) {
     PASS();
 }
 
+/* PostgreSQL migrations (#1598). Check the raw tree too: these statements
+ * must parse without relying on recovery of a definition inside an ERROR. */
+static int postgres_check_definition(const char *src, const char *name, const char *label,
+                                     unsigned int start, unsigned int end) {
+    CBMFileResult *r = do_extract(src, CBM_LANG_SQL, "migration.sql");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_FALSE(r->tree_has_error);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT_NULL(r->error_ranges);
+    bool found = false;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && strcmp(d->name, name) == 0) {
+            ASSERT_STR_EQ(d->label, label);
+            ASSERT_EQ(d->start_line, start);
+            ASSERT_EQ(d->end_line, end);
+            found = true;
+        }
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(found);
+    return 0;
+}
+
+TEST(postgres_function_search_path_issue1598) {
+    const char *src = "create or replace function public.f_v1()\n"
+                      "returns integer\n"
+                      "language plpgsql\n"
+                      "set search_path = pg_catalog\n"
+                      "set statement_timeout = '5s'\n"
+                      "set row_security = off\n"
+                      "set custom.setting to 'x'\n"
+                      "as $fn$\n"
+                      "declare\n"
+                      "  v_count integer;\n"
+                      "begin\n"
+                      "  select 1 into v_count;\n"
+                      "  return v_count;\n"
+                      "end\n"
+                      "$fn$;\n";
+    ASSERT_EQ(postgres_check_definition(src, "f_v1", "Function", 1u, 15u), 0);
+    PASS();
+}
+
+TEST(postgres_malformed_still_flagged_issue1598) {
+    const struct {
+        const char *src;
+        unsigned int line;
+    } cases[] = {
+        {"CREATE FUNCTION f() RETURNS int AS 'select 1'\nSET search_path = public, ;\n", 2},
+        {"CREATE FUNCTION f() RETURNS int\nSET search_path = ;\nAS 'select 1';\n", 2},
+        {"CREATE FUNCTION f() RETURNS int AS 'select 1'\nSET statement_timeout = ;\n", 2},
+        {"CREATE FUNCTION f() RETURNS int\nSET custom.setting = ;\nAS 'select 1';\n", 2},
+        {"CREATE FUNCTION f() RETURNS int AS 'select 1'\nSET @x = 1;\n", 2},
+        {"CREATE FUNCTION f() RETURNS int AS 'select 1'\nSET search_path = @x;\n", 2},
+        {"CREATE FUNCTION f() RETURNS int AS 'select 1'\nSET NOCOUNT ON;\n", 2},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CBMFileResult *r = do_extract(cases[i].src, CBM_LANG_SQL, "broken.sql");
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        ASSERT_TRUE(r->tree_has_error);
+        ASSERT_TRUE(r->parse_incomplete);
+        ASSERT_TRUE(range_covers_line(r->error_ranges, cases[i].line));
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
 /* ── jsonnet: the external scanner's state belongs to one parser ─────────────
  * Upstream's jsonnet scanner kept its state (inside a string? which quote?) in
  * process globals, so every worker's parser shared it: on go/grafana__loki a
@@ -3598,6 +3668,8 @@ SUITE(parse_coverage) {
     RUN_TEST(sqlite_trigger_when_body_and_fts5_not_flagged_issue2246);
     RUN_TEST(sqlite_pragma_forms_not_flagged_issue2246);
     RUN_TEST(sqlite_alter_table_drop_index_still_flagged_issue2246);
+    RUN_TEST(postgres_function_search_path_issue1598);
+    RUN_TEST(postgres_malformed_still_flagged_issue1598);
     /* Per-parser first: on the unpatched scanner, the carried-over state the
      * second test leaves behind would hide the first one's defect. */
     RUN_TEST(jsonnet_scanner_state_is_per_parser);
