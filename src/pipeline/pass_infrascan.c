@@ -168,27 +168,50 @@ bool cbm_is_secret_value(const char *value) {
     return false;
 }
 
-/* A run of letters, digits, `_` and `-` that no one writes by hand: 20 or more
- * with upper case, lower case and digits, or 32 or more hexadecimal digits with
- * letters among them. */
-static bool has_random_run(const char *text) {
-    enum { MIXED_MIN = 20, HEX_MIN = 32 };
+/* Letters, digits, `_` and `-`: what a word, a name or a token of a URL is made of. */
+static size_t url_word_len(const char *text) {
+    size_t len = 0;
+    while (isalnum((unsigned char)text[len]) || text[len] == '_' || text[len] == '-') {
+        len++;
+    }
+    return len;
+}
+
+/* Whether `text[0..len)` is no name that someone wrote. Written words change
+ * between small letters, capitals and digits about once in five characters
+ * (getOAuth2AuthorizedClientById), a random string every second one. Or 32 and
+ * more hexadecimal digits with letters among them. */
+static bool is_random_word(const char *text, size_t len) {
+    enum { MIXED_MIN = 20, CHANGES_IN = 4, HEX_MIN = 32 };
+    enum { OTHER, LOWER, UPPER, DIGIT, KINDS };
+    size_t seen[KINDS] = {0};
+    size_t hex = 0;
+    size_t changes = 0;
+    int last = OTHER;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)text[i];
+        int kind = islower(c) ? LOWER : isupper(c) ? UPPER : isdigit(c) ? DIGIT : OTHER;
+        /* a capital before small letters begins a word and is counted there */
+        changes += i > 0 && kind != last && !(last == UPPER && kind == LOWER) ? SKIP_ONE : 0;
+        seen[kind]++;
+        hex += isxdigit(c) ? SKIP_ONE : 0;
+        last = kind;
+    }
+    bool mixed = len >= MIXED_MIN && seen[LOWER] && seen[UPPER] && seen[DIGIT];
+    return (mixed && changes * CHANGES_IN >= len) ||
+           (len >= HEX_MIN && hex == len && seen[DIGIT] && seen[DIGIT] < len);
+}
+
+/* A part of 8 or more characters with a digit: behind `webhook` that is enough
+ * for a token (`/services/T01ABCDEF/...`), `/webhook/orders` has none. */
+static bool has_token_part(const char *text) {
+    enum { TOKEN_MIN = 8 };
     while (*text) {
-        size_t len = 0;
-        size_t hex = 0;
-        bool upper = false;
-        bool lower = false;
-        bool digit = false;
-        for (; isalnum((unsigned char)text[len]) || text[len] == '_' || text[len] == '-'; len++) {
-            unsigned char c = (unsigned char)text[len];
-            upper = upper || isupper(c);
-            lower = lower || islower(c);
-            digit = digit || isdigit(c);
-            hex += isxdigit(c) ? SKIP_ONE : 0;
-        }
-        if (digit && ((len >= MIXED_MIN && upper && lower) ||
-                      (len >= HEX_MIN && hex == len && (upper || lower)))) {
-            return true;
+        size_t len = url_word_len(text);
+        for (size_t i = 0; len >= TOKEN_MIN && i < len; i++) {
+            if (isdigit((unsigned char)text[i])) {
+                return true;
+            }
         }
         text += len ? len : SKIP_ONE;
     }
@@ -200,10 +223,27 @@ bool cbm_is_secret_url(const char *url) {
         return false;
     }
     const char *query = strchr(url, '?');
-    bool web = strstr(url, "://") != NULL;
-    return cbm_is_secret_value(url) || (query && key_is_secret(query)) ||
-           (web && (ci_strstr(url, "://hooks.") || ci_strstr(url, "webhook"))) ||
-           has_random_run(url);
+    if (cbm_is_secret_value(url) || (query && key_is_secret(query))) {
+        return true;
+    }
+    /* Whoever knows the address of a webhook may post to it: what follows the
+     * word, or the host `hooks.`, decides. */
+    const char *host = strstr(url, "://");
+    const char *hook = host ? ci_strstr(host, "webhook") : NULL;
+    if (host && !hook && ci_strstr(host, "://hooks.")) {
+        hook = strchr(host + strlen("://"), '/');
+    }
+    if (hook && has_token_part(hook + (hook[0] == '/' ? 0 : strlen("webhook")))) {
+        return true;
+    }
+    for (const char *word = url; *word;) {
+        size_t len = url_word_len(word);
+        if (is_random_word(word, len)) {
+            return true;
+        }
+        word += len ? len : SKIP_ONE;
+    }
+    return false;
 }
 
 bool cbm_is_secret_binding(const char *key, const char *value) {

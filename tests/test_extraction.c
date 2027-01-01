@@ -14360,28 +14360,43 @@ TEST(extract_ts_url_constants_are_bounded_issue1147) {
     PASS();
 }
 
-/* An address that lets its holder in is no constant for the graph. */
+/* An address that lets its holder in is no constant for the graph. A route of
+ * one's own that receives webhooks is, and so is a long name. */
 TEST(extract_ts_url_constants_hold_no_secret_issue1147) {
-    CBMFileResult *r =
-        extract("export const HOOK = 'https://hooks.example.com/services/T0/B0/x1';\n"
-                "export const POST_TO = 'https://chat.example.com/api/webhooks/1/x';\n"
-                "export const QUERY = 'https://api.example.com/v1/list?access_token=abc';\n"
-                "export const RANDOM = 'https://api.example.com/u/aB3dE5fG7hI9jK1lM3nO5pQ7';\n"
-                "export const HEX = '/u/0123456789abcdef0123456789abcdef/list';\n"
-                "export const PLAIN = '/api/v1/subscription-groups-by-customer-2/list';\n"
-                "export const DIGITS = '/api/00000000000000000000000000000000000001/x';\n"
-                "export const SEARCH = '/api/search?q=';\n",
-                CBM_LANG_TYPESCRIPT, "t", "ends.ts");
-    ASSERT_NOT_NULL(r);
-    static const char *const secret[] = {"HOOK", "POST_TO", "QUERY", "RANDOM", "HEX"};
-    for (size_t i = 0; i < sizeof(secret) / sizeof(secret[0]); i++) {
-        ASSERT_NOT_NULL(find_def_by_name(r, secret[i]));
-        ASSERT_NULL(url_constants_prop(r, secret[i]));
+    static const struct {
+        const char *url;
+        bool kept;
+    } cases[] = {
+        {"https://hooks.example.com/services/T01ABCDEF/B02ABCDEF/x1", false},
+        {"https://chat.example.com/api/webhooks/123456789012/abc", false},
+        {"https://office.example.com/webhook/0a1b2c3d-1111/IncomingWebhook", false},
+        {"https://api.example.com/v1/list?access_token=abc", false},
+        {"https://api.example.com/u/aB3dE5fG7hI9jK1lM3nO5pQ7", false},
+        {"https://api.example.com/u/Zk4mQ8rT1vXw9LpN2sHbYc7D", false},
+        {"/u/0123456789abcdef0123456789abcdef/list", false},
+        {"https://host.example.com/api/webhooks", true},
+        {"http://localhost:3000/webhook/orders", true},
+        {"https://hooks.example.com:8080/orders/created", true},
+        {"/api/getOAuth2AuthorizedClientById", true},
+        {"/api/v1/subscription-groups-by-customer-2/list", true},
+        {"/api/listS3ObjectsOfBucketVersion2", true},
+        {"/api/00000000000000000000000000000000000001/x", true},
+        {"/api/search?q=", true},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char src[256];
+        snprintf(src, sizeof(src), "export const URL = '%s';\n", cases[i].url);
+        CBMFileResult *r = extract(src, CBM_LANG_TYPESCRIPT, "t", "ends.ts");
+        ASSERT_NOT_NULL(r);
+        ASSERT_NOT_NULL(find_def_by_name(r, "URL"));
+        if ((url_constants_prop(r, "URL") != NULL) != cases[i].kept) {
+            printf("  %s: want %s\n", cases[i].url, cases[i].kept ? "kept" : "left out");
+            wrong++;
+        }
+        cbm_free_result(r);
     }
-    ASSERT_NOT_NULL(url_constants_prop(r, "PLAIN"));
-    ASSERT_NOT_NULL(url_constants_prop(r, "DIGITS"));
-    ASSERT_NOT_NULL(url_constants_prop(r, "SEARCH"));
-    cbm_free_result(r);
+    ASSERT_EQ(wrong, 0);
     PASS();
 }
 
