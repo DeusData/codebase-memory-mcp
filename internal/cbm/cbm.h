@@ -567,6 +567,17 @@ typedef enum {
     CBM_SOURCE_ORIGIN_PREPROCESSED,
 } CBMSourceOrigin;
 
+/* How a call with a written name is spelled, in a language whose syntax fixes the
+ * kind of declaration such a call can name. PHP sets it: `f()` names a function
+ * and only a function; `$x->m()`, `$x?->m()` and `X::m()` name a method and only a
+ * method; `$f()`, `$x->$m()`, `X::$m()` and `new X` are CBM_CALL_FORM_OTHER, as is
+ * every call of a language that does not set it. */
+typedef enum {
+    CBM_CALL_FORM_OTHER = 0,
+    CBM_CALL_FORM_FUNCTION,
+    CBM_CALL_FORM_METHOD,
+} CBMCallForm;
+
 typedef struct {
     const char *callee_name;       // raw callee text ("pkg.Func", "foo")
     const char *enclosing_func_qn; // QN of enclosing function (or module QN)
@@ -589,7 +600,10 @@ typedef struct {
      * Zero for ordinary calls. Indices survive growth, compaction and spill. */
     int js_producer_call;
     int16_t arg_count;                   // captured arguments (<= CBM_MAX_CALL_ARGS)
-    uint8_t source_origin;               // CBMSourceOrigin; avoid a 4-byte Windows enum bitfield
+    uint8_t source_origin : 2;           // CBMSourceOrigin; avoid a 4-byte Windows enum bitfield
+    uint8_t call_form : 2;               // CBMCallForm: the kind of declaration the call's
+                                         // syntax can name. Set for PHP; OTHER for every other
+                                         // language. Shares the byte of source_origin.
     bool is_method : 1;                  // method/member call with an UNRESOLVED receiver. Perl:
                                          // arrow/method call ($obj->m). TS/JS/TSX: member call
                                          // x.foo() whose receiver is not this/super. Python:

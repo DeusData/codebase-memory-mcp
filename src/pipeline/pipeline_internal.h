@@ -3015,8 +3015,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      class (#3716) and a Rust iterator over a slice (#3733) keep their types.
  *      An index built before lacks these for its unchanged files, so it
  *      rebuilds once on upgrade.
+ *  101: PHP: `f()` has no edge to a method and `$x->m()` / `X::m()` none to a function of
+ *      the name, so a builtin such as count() does not reach a method count
+ *      (extract_calls.c, registry.c). An index built without this holds such
+ *      edges for its unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 100 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 101 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
