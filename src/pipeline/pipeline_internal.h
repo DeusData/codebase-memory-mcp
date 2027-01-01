@@ -3052,7 +3052,7 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      names the last member of that name, or the file, as the caller, so it
  *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 105 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 106 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
