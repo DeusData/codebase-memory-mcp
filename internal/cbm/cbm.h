@@ -597,7 +597,12 @@ typedef struct {
      * Zero for ordinary calls. Indices survive growth, compaction and spill. */
     int js_producer_call;
     int16_t arg_count;                   // captured arguments (<= CBM_MAX_CALL_ARGS)
-    uint8_t source_origin;               // CBMSourceOrigin; avoid a 4-byte Windows enum bitfield
+    uint8_t source_origin : 7;           // CBMSourceOrigin; avoid a 4-byte Windows enum bitfield
+    /* Objective-C and Dart: the callee is `Type.method`, written with the
+     * declared type of its receiver (typed_callee, extract_calls.c). The
+     * resolver takes it only where Type owns the method. It shares the byte
+     * of source_origin, which has two values, so CBMCall keeps its size. */
+    uint8_t typed_receiver : 1;
     bool is_method : 1;                  // method/member call with an UNRESOLVED receiver. Perl:
                                          // arrow/method call ($obj->m). TS/JS/TSX: member call
                                          // x.foo() whose receiver is not this/super. Python:
@@ -682,10 +687,6 @@ typedef struct {
      * and can only be a declaration of another file. Not set when a name is
      * anything else (a variable, a parameter, an expression). Default false. */
     bool go_kit_grpc_client : 1;
-    /* Objective-C and Dart: the callee is `Type.method`, written with the
-     * declared type of its receiver (typed_callee, extract_calls.c). The
-     * resolver takes it only where Type owns the method. */
-    bool typed_receiver : 1;
     /* Dart only (CBM_CALL_CLASS_UNKNOWN for every other language): the
      * class-like declaration around a call inside one of its members' bodies,
      * whatever node the call is later sourced to (a method, a local function
