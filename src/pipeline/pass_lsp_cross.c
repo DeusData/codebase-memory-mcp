@@ -6758,8 +6758,8 @@ static void pxc_merge_member_deps(const char *key, void *value, void *userdata) 
     size_t plen = project ? strlen(project) : 0;
     size_t n = qn ? strlen(qn) : 0;
     size_t tail = sizeof("src.lib") - SKIP_ONE;
-    if (!plen || n < plen + SKIP_ONE + tail || strncmp(qn, project, plen) != 0 ||
-        qn[plen] != '.' || strcmp(qn + n - tail, "src.lib") != 0) {
+    if (!plen || n < plen + SKIP_ONE + tail || strncmp(qn, project, plen) != 0 || qn[plen] != '.' ||
+        strcmp(qn + n - tail, "src.lib") != 0) {
         return;
     }
     char path[CBM_SZ_1K];

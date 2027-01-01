@@ -5512,8 +5512,9 @@ static void rust_resolve_call_expression_inner(RustLSPContext *ctx, TSNode node)
                 /* A `use` in the block, no item of it: its path decides, as
                  * any path does (`use crate::util::poll_read_buf;`). */
                 char *dotted = cbm_arena_strndup(ctx->arena, declared_path, strlen(declared_path));
+                enum { RUST_PATH_SEP_LEN = 2 }; /* `::` */
                 for (char *c = dotted; c && (c = strstr(c, "::")) != NULL;) {
-                    memmove(c + SKIP_ONE, c + 2, strlen(c + 2) + SKIP_ONE);
+                    memmove(c + 1, c + RUST_PATH_SEP_LEN, strlen(c + RUST_PATH_SEP_LEN) + 1);
                     *c = '.';
                 }
                 block_declared = false;
