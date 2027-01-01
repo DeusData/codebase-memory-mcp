@@ -313,8 +313,11 @@ static int check_go_class_implements(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_nod
             char method_qn[CBM_SZ_512];
             snprintf(method_qn, sizeof(method_qn), "%s%s", prefix, imethods[m].name);
             found = cbm_gbuf_find_by_qn(ctx->gbuf, method_qn);
-            if (found && !cbm_gbuf_node_name_lookup(found)) {
-                found = NULL; /* by name: as if a node only typed rules reach were absent */
+            if (found && (!cbm_gbuf_node_name_lookup(found) ||
+                          (found->label && strcmp(found->label, "Field") == 0))) {
+                /* by name: as if a node only typed rules reach were absent; a field
+                 * is no method, whatever its name */
+                found = NULL;
             }
         }
         if (!found) {
