@@ -3015,8 +3015,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      class (#3716) and a Rust iterator over a slice (#3733) keep their types.
  *      An index built before lacks these for its unchanged files, so it
  *      rebuilds once on upgrade.
+ *  101: Go: every name of `first, second T` is a field, a parameter or a result
+ *      of that type, not only the first (extract_defs.c, go_lsp.c). An index built
+ *      before lacks those Field nodes and the calls through them for its
+ *      unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 100 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 101 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
