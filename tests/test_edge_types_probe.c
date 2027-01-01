@@ -913,7 +913,7 @@ TEST(calls_jsx_not_of_a_hidden_component) {
                                "try { go(); } catch (Icon) { mount(<Icon />); }\n"},
         {"named.tsx", ET_ICONS "export const a = list.map((p: Icon) => <Icon />);\n"
                                "export const b = list.map((p: typeof Plus) => <Plus />);\n"
-                               "export function key({ Plus: x }: any) { return <Plus />; }\n"
+                               "export function key({ Plus: x, [Plus.id]: y }: any) { return <Plus />; }\n"
                                "export function late(l: any) {\n"
                                "  for (const { i: I = Plus } of l) mount(<Plus i={I} />);\n}\n"},
         {"inner.tsx", "export function inner(l: any) {\n  return l.map(Cell => {\n"
@@ -955,7 +955,7 @@ TEST(calls_jsx_of_a_constant_only_by_its_value) {
         {"later.tsx", "type Box = { a: string };\nlet Box: any;\n" ET_USED},
         {"member.tsx",
          "const Box = styled.a`x`;\nexport const parts = { Box: (p: any) => <a {...p} /> };\n" ET_USED},
-        {"arrow.tsx", "const Box = memo(Inner);\n"
+        {"arrow.tsx", "const Box = memo(function Inner() { return <i />; });\n"
                       "export function outer() { const Box = () => <i />; return use(Box); }\n" ET_USED},
         {"wraps.tsx", "const Box = memo(forwardRef(function Box(p, r) { return <i />; }));\n" ET_USED},
         {"deep.tsx", "const Box = a(b(c(d(e(1, 2, 3, 4, 5, function Box() { return <i />; })))));\n" ET_USED},
