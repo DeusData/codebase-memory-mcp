@@ -1866,46 +1866,6 @@ TEST(cypher_func_size_reverse) {
     PASS();
 }
 
-/* A computed value holds 511 bytes. One that is longer ends on a whole character:
- * here the 511th byte is the first of four. */
-TEST(cypher_long_values_end_on_a_whole_character) {
-    enum { LETTERS = 510 };
-    char name[LETTERS + 8];
-    memset(name, 'a', LETTERS);
-    memcpy(name + LETTERS, "\xF0\x9F\x98\x80", 5);
-    char props[LETTERS + 64];
-    snprintf(props, sizeof(props), "{\"text\":\"%s\",\"list\":[\"%s\"]}", name, "b");
-    cbm_store_t *s = cbm_store_open_memory();
-    cbm_store_upsert_project(s, "test", "/tmp/test");
-    cbm_node_t node = {.project = "test",
-                       .label = "Function",
-                       .name = name,
-                       .qualified_name = "test.long",
-                       .file_path = "test.py",
-                       .properties_json = props};
-    cbm_store_upsert_node(s, &node);
-    cbm_cypher_result_t r = {0};
-    int rc = cbm_cypher_execute(s,
-                                "MATCH (f:Function) RETURN toLower(f.name), toUpper(f.name), "
-                                "trim(f.name), replace(f.name, 'x', 'y'), "
-                                "replace(f.name, '', 'y'), replace(f.name, 'aa', 'a'), f.text",
-                                "test", 0, &r);
-    ASSERT_EQ(rc, 0);
-    ASSERT_EQ(r.row_count, 1);
-    for (int c = 0; c < r.col_count; c++) {
-        size_t len = strlen(r.rows[0][c]);
-        if (c == 5) { /* half as long, and nothing is cut */
-            ASSERT_STR_EQ(r.rows[0][c] + LETTERS / 2, "\xF0\x9F\x98\x80");
-        } else {
-            ASSERT_EQ(len, LETTERS);
-            ASSERT_EQ(tolower((unsigned char)r.rows[0][c][len - 1]), 'a');
-        }
-    }
-    cbm_cypher_result_free(&r);
-    cbm_store_close(s);
-    PASS();
-}
-
 TEST(cypher_func_multiarg) {
     cbm_store_t *s = setup_cypher_store();
     cbm_cypher_result_t r = {0};
@@ -6654,6 +6614,46 @@ TEST(cypher_nodes_without_a_name_are_their_own) {
     PASS();
 }
 
+/* A computed value holds 511 bytes. One that is longer ends on a whole character:
+ * here the 511th byte is the first of four. */
+TEST(cypher_long_values_end_on_a_whole_character) {
+    enum { LETTERS = 510 };
+    char name[LETTERS + 8];
+    memset(name, 'a', LETTERS);
+    memcpy(name + LETTERS, "\xF0\x9F\x98\x80", 5);
+    char props[LETTERS + 64];
+    snprintf(props, sizeof(props), "{\"text\":\"%s\",\"list\":[\"%s\"]}", name, "b");
+    cbm_store_t *s = cbm_store_open_memory();
+    cbm_store_upsert_project(s, "test", "/tmp/test");
+    cbm_node_t node = {.project = "test",
+                       .label = "Function",
+                       .name = name,
+                       .qualified_name = "test.long",
+                       .file_path = "test.py",
+                       .properties_json = props};
+    cbm_store_upsert_node(s, &node);
+    cbm_cypher_result_t r = {0};
+    int rc = cbm_cypher_execute(s,
+                                "MATCH (f:Function) RETURN toLower(f.name), toUpper(f.name), "
+                                "trim(f.name), replace(f.name, 'x', 'y'), "
+                                "replace(f.name, '', 'y'), replace(f.name, 'aa', 'a'), f.text",
+                                "test", 0, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r.row_count, 1);
+    for (int c = 0; c < r.col_count; c++) {
+        size_t len = strlen(r.rows[0][c]);
+        if (c == 5) { /* half as long, and nothing is cut */
+            ASSERT_STR_EQ(r.rows[0][c] + LETTERS / 2, "\xF0\x9F\x98\x80");
+        } else {
+            ASSERT_EQ(len, LETTERS);
+            ASSERT_NOT_NULL(strchr("aA", r.rows[0][c][len - 1]));
+        }
+    }
+    cbm_cypher_result_free(&r);
+    cbm_store_close(s);
+    PASS();
+}
+
 /* The relationship of a variable-length path is no single one and bound to
  * nothing: every read of it is refused, wherever it stands. A name that nobody
  * reads, a name a WITH gives anew, and the single hop `*1..1` stay legal. */
@@ -7530,7 +7530,6 @@ SUITE(cypher) {
     RUN_TEST(cypher_func_properties);
     RUN_TEST(cypher_func_tointeger_tofloat);
     RUN_TEST(cypher_func_size_reverse);
-    RUN_TEST(cypher_long_values_end_on_a_whole_character);
     RUN_TEST(cypher_func_multiarg);
     RUN_TEST(cypher_issue874_where_coalesce_numeric);
     RUN_TEST(cypher_issue874_where_coalesce_string);
@@ -7632,6 +7631,7 @@ SUITE(cypher) {
     RUN_TEST(cypher_with_keeps_a_missing_target_missing);
     RUN_TEST(cypher_match_from_a_missing_node);
     RUN_TEST(cypher_nodes_without_a_name_are_their_own);
+    RUN_TEST(cypher_long_values_end_on_a_whole_character);
     RUN_TEST(cypher_exec_rejects_reading_the_relationship_of_a_path);
     RUN_TEST(cypher_exec_return_star);
     RUN_TEST(cypher_return_star_dedups_repeated_pattern_var);
