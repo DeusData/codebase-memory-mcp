@@ -4766,18 +4766,12 @@ static void c_publish_member_name(CLSPContext *ctx, const char *type_qn, const c
 /* `total` in a method: a member of the class or of a base of it, unless a local has
  * the name. */
 static void c_walk_bare_name(CLSPContext *ctx, TSNode node) {
-    if (!ctx->resolved_calls || !ctx->enclosing_func_qn ||
-        (!ctx->enclosing_class_qn && !ctx->class_unknown) ||
+    if (!ctx->resolved_calls || !ctx->enclosing_func_qn || !ctx->enclosing_class_qn ||
         ts_node_end_byte(node) == ctx->qualified_end) {
         return;
     }
     const char *name = c_node_text(ctx, node);
-    if (!name || !name[0] || cbm_scope_lookup_binding(ctx->current_scope, name)) {
-        return;
-    }
-    if (ctx->class_unknown) {
-        ctx->open_member_names = true;
-    } else {
+    if (name && name[0] && !cbm_scope_lookup_binding(ctx->current_scope, name)) {
         c_publish_member_name(ctx, ctx->enclosing_class_qn, name, node);
     }
 }
@@ -5872,7 +5866,7 @@ recurse:;
                         if (!ts_node_is_null(name_node) && !ts_node_is_null(val_node)) {
                             char *cap_name = c_node_text(ctx, name_node);
                             const CBMType *cap_type = c_eval_expr_type(ctx, val_node);
-                            /* `[t = std::move(t)]`: where the value has no type here, the
+                            /* `[t = t->Ref()]`: where the value has no type here, the
                              * outer t still tells it; a member of that name does not. */
                             if (cap_name &&
                                 (!cbm_type_is_unknown(cap_type) ||
@@ -6030,8 +6024,6 @@ static void c_process_function_in_namespace(CLSPContext *ctx, TSNode func_node) 
     char *func_name = NULL;
     const char *saved_class_qn = ctx->enclosing_class_qn;
     const char *saved_func_qn = ctx->enclosing_func_qn;
-    const bool saved_class_unknown = ctx->class_unknown;
-    ctx->class_unknown = false;
     TSNode params_node = (TSNode){0};
     TSNode macro_arg = (TSNode){0};
     const char *owner_qn = NULL;
@@ -6115,7 +6107,6 @@ static void c_process_function_in_namespace(CLSPContext *ctx, TSNode func_node) 
                     const CBMRegisteredType *owner = c_resolve_field_owner_type(ctx, owner_qn);
                     if (owner)
                         ctx->enclosing_class_qn = owner->qualified_name;
-                    ctx->class_unknown = !owner;
                 }
             }
             break;
@@ -6279,7 +6270,6 @@ static void c_process_function_in_namespace(CLSPContext *ctx, TSNode func_node) 
 
     // Restore
     ctx->current_scope = saved_scope;
-    ctx->class_unknown = saved_class_unknown;
     ctx->enclosing_class_qn = saved_class_qn;
     ctx->enclosing_func_qn = saved_func_qn;
 }

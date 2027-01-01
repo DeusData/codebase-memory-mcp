@@ -81,8 +81,6 @@ typedef struct {
     // The end of the qualified name being walked: `width` in `Defaults::width` is no
     // member of the enclosing class.
     uint32_t qualified_end;
-    // The walked method belongs to a class that no file known here declares.
-    bool class_unknown;
     bool open_member_names; // see CBMFileResult.open_member_names
 
     // The type an initializer_list is about to initialize, handed from the

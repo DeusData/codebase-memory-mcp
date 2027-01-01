@@ -17826,7 +17826,7 @@ TEST(clsp_init_capture_hides_the_member) {
                                    "  void go() { auto f = [grid = unseen()] { use(grid); }; f(); }\n"
                                    "  void plain() { auto f = [this] { use(grid); }; f(); }\n};\n"
                                    "struct Timer { int left; };\n"
-                                   "void start(Timer t) { auto f = [t = unseen(t)] { use(t.left); }; f(); }\n");
+                                   "void start(Timer t) { auto f = [t = t.copy()] { use(t.left); }; f(); }\n");
     ASSERT_NOT_NULL(r);
     int moved = count_field_rows(r, "start", "Timer.left");
     int hidden = count_field_rows(r, "Pane.go", "Pane.grid");
