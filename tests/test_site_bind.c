@@ -2189,7 +2189,7 @@ TEST(site_bind_rust_call_form_incremental_equals_full) {
                                 "pub fn on_owner() { raw_db::attach_raw(); }\n"
                                 "pub fn on_module() { codec::sweep_all(); }\n";
     /* Nothing in this file names the file of the type. */
-    static const char far[] = "pub fn from_afar() { old_db::attach_raw(); }\n";
+    static const char distant[] = "pub fn from_afar() { old_db::attach_raw(); }\n";
     static const struct {
         const char *what;
         const char *types;
@@ -2219,7 +2219,7 @@ TEST(site_bind_rust_call_form_incremental_equals_full) {
     ASSERT_EQ(th_write_file(TH_PATH(dir, "src/store.rs"), store), 0);
     ASSERT_EQ(th_write_file(TH_PATH(dir, "src/types.rs"), with_type), 0);
     ASSERT_EQ(th_write_file(TH_PATH(dir, "src/calls.rs"), calls), 0);
-    ASSERT_EQ(th_write_file(TH_PATH(dir, "src/far.rs"), far), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(dir, "src/far.rs"), distant), 0);
     ASSERT_EQ(sb_index(dir, inc_db, 0, NULL), 0);
     ASSERT_EQ(sb_edge(inc_db, "CALLS", "calls.on_type", "attach_raw", how, sizeof(how)), 1);
     ASSERT_EQ(sb_edge(inc_db, "CALLS", "calls.on_owner", "attach_raw", how, sizeof(how)), 1);
