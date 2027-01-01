@@ -1829,6 +1829,7 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
     }
     dst->lang = lang;
     dst->is_extension = lang == CBM_LANG_CSHARP && src->is_extension;
+    dst->is_conditional = dst->is_extension && src->is_conditional;
     dst->extension_bound = dst->is_extension && src->extension_bound
                                ? cbm_arena_strdup(arena, src->extension_bound)
                                : NULL;
@@ -2683,7 +2684,7 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
         pxc_fold_fields(arena, fr, defs, file_start, idx, files[fi].language, &bs, def_modules[fi]);
         const char *cs_usings = fr->cs_usings ? cbm_arena_strdup(arena, fr->cs_usings) : NULL;
         for (int k = file_start; cs_usings && k < idx; k++) {
-            if (defs[k].embedded_types || defs[k].field_defs) {
+            if (defs[k].embedded_types || defs[k].field_defs || defs[k].is_extension) {
                 defs[k].usings = cs_usings;
             }
         }

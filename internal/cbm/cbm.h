@@ -307,6 +307,8 @@ typedef struct {
     /* C# only: an extension method (`static R M(this T self, ...)`),
      * callable as `x.M(...)` on any `x` its first parameter's type admits. */
     bool is_extension;
+    /* On such a method: it stands below `#if`, so a build may not have it. */
+    bool is_conditional;
     /* C# only, on an extension whose receiver is one of the method's own type
      * parameters (`this TB b`): the first type its `where TB : X` clause
      * names; "" when it names none (`class`, `new()`, or no clause), so any

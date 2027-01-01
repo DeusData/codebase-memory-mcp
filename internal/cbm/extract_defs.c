@@ -9747,9 +9747,52 @@ static bool ruby_def_is_singleton(TSNode node) {
     return false;
 }
 
-static bool csharp_first_param_is_this(TSNode params, const char *source);
+static bool cs_params_are_extension(CBMArena *a, TSNode params, const char *source);
+
+/* See CBMDefinition.extension_bound. */
 static const char *csharp_extension_bound(CBMArena *a, TSNode method, TSNode params,
-                                          const char *source);
+                                          const char *source) {
+    TSNode p = cbm_find_child_by_kind(params, "parameter");
+    TSNode pt = ts_node_is_null(p) ? p : ts_node_child_by_field_name(p, TS_FIELD("type"));
+    TSNode tpl = ts_node_child_by_field_name(method, TS_FIELD("type_parameters"));
+    if (ts_node_is_null(pt) || ts_node_is_null(tpl) ||
+        strcmp(ts_node_type(pt), "identifier") != 0) {
+        return NULL;
+    }
+    char *name = cbm_node_text(a, pt, source);
+    bool own = false;
+    for (uint32_t i = 0; name && i < ts_node_named_child_count(tpl) && !own; i++) {
+        TSNode tp = ts_node_named_child(tpl, i);
+        TSNode tn = ts_node_child_by_field_name(tp, TS_FIELD("name"));
+        if (ts_node_is_null(tn)) {
+            tn = ts_node_named_child(tp, ts_node_named_child_count(tp) - 1);
+        }
+        char *t = ts_node_is_null(tn) ? NULL : cbm_node_text(a, tn, source);
+        own = t && strcmp(t, name) == 0;
+    }
+    if (!own) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < ts_node_named_child_count(method); i++) {
+        TSNode clause = ts_node_named_child(method, i);
+        if (strcmp(ts_node_type(clause), "type_parameter_constraints_clause") != 0) {
+            continue;
+        }
+        TSNode target = ts_node_named_child(clause, 0);
+        char *t = ts_node_is_null(target) ? NULL : cbm_node_text(a, target, source);
+        if (!t || strcmp(t, name) != 0) {
+            continue;
+        }
+        for (uint32_t k = 1; k < ts_node_named_child_count(clause); k++) {
+            TSNode ty =
+                ts_node_child_by_field_name(ts_node_named_child(clause, k), TS_FIELD("type"));
+            if (!ts_node_is_null(ty)) {
+                return cbm_node_text(a, ty, source);
+            }
+        }
+    }
+    return "";
+}
 
 /* The node a definition's line range ends on. Dart's grammar leaves
  * `function_body` outside the signature: it follows the `function_signature`, or
@@ -10113,7 +10156,7 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
             extract_signature_param_types(a, params, ctx->source, ctx->language, false,
                                           &def.signature_param_count, &def.signature_param_marks);
         if (ctx->language == CBM_LANG_CSHARP) {
-            def.is_extension = csharp_first_param_is_this(params, ctx->source);
+            def.is_extension = cs_params_are_extension(a, params, ctx->source);
             if (def.is_extension) {
                 def.extension_bound = csharp_extension_bound(a, func_node, params, ctx->source);
             }
@@ -12996,7 +13039,7 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
             extract_signature_param_types(a, params, ctx->source, ctx->language, true,
                                           &def.signature_param_count, &def.signature_param_marks);
         if (ctx->language == CBM_LANG_CSHARP) {
-            def.is_extension = csharp_first_param_is_this(params, ctx->source);
+            def.is_extension = cs_params_are_extension(a, params, ctx->source);
             if (def.is_extension) {
                 def.extension_bound = csharp_extension_bound(a, child, params, ctx->source);
             }
@@ -13211,92 +13254,6 @@ static void extract_objc_impl_methods(CBMExtractCtx *ctx, TSNode impl_node, cons
  * constructor_declaration named `extension` and nothing flags it: has_error
  * stays 0. A constructor carries its own type's name, so this shape can only be
  * a genuine constructor inside a type literally called `extension` (#2071). */
-/* C#: the first parameter of the list carries the `this` modifier. Read from
- * the parameter's text (after any `[...]` attributes), so it holds however the
- * grammar nests the modifier token. */
-/* See CBMDefinition.extension_bound. */
-static const char *csharp_extension_bound(CBMArena *a, TSNode method, TSNode params,
-                                          const char *source) {
-    TSNode p = {0};
-    for (uint32_t i = 0; i < ts_node_named_child_count(params) && ts_node_is_null(p); i++) {
-        TSNode c = ts_node_named_child(params, i);
-        if (strcmp(ts_node_type(c), "parameter") == 0) {
-            p = c;
-        }
-    }
-    TSNode pt = ts_node_is_null(p) ? p : ts_node_child_by_field_name(p, TS_FIELD("type"));
-    TSNode tpl = ts_node_child_by_field_name(method, TS_FIELD("type_parameters"));
-    if (ts_node_is_null(pt) || ts_node_is_null(tpl) || strcmp(ts_node_type(pt), "identifier") != 0) {
-        return NULL;
-    }
-    char *name = cbm_node_text(a, pt, source);
-    bool own = false;
-    for (uint32_t i = 0; name && i < ts_node_named_child_count(tpl) && !own; i++) {
-        TSNode tp = ts_node_named_child(tpl, i);
-        TSNode tn = ts_node_child_by_field_name(tp, TS_FIELD("name"));
-        if (ts_node_is_null(tn)) {
-            tn = ts_node_named_child(tp, ts_node_named_child_count(tp) - 1);
-        }
-        char *t = ts_node_is_null(tn) ? NULL : cbm_node_text(a, tn, source);
-        own = t && strcmp(t, name) == 0;
-    }
-    if (!own) {
-        return NULL;
-    }
-    for (uint32_t i = 0; i < ts_node_named_child_count(method); i++) {
-        TSNode clause = ts_node_named_child(method, i);
-        if (strcmp(ts_node_type(clause), "type_parameter_constraints_clause") != 0) {
-            continue;
-        }
-        TSNode target = ts_node_named_child(clause, 0);
-        char *t = ts_node_is_null(target) ? NULL : cbm_node_text(a, target, source);
-        if (!t || strcmp(t, name) != 0) {
-            continue;
-        }
-        for (uint32_t k = 1; k < ts_node_named_child_count(clause); k++) {
-            TSNode ty = ts_node_child_by_field_name(ts_node_named_child(clause, k), TS_FIELD("type"));
-            if (!ts_node_is_null(ty)) {
-                return cbm_node_text(a, ty, source);
-            }
-        }
-    }
-    return "";
-}
-
-static bool csharp_first_param_is_this(TSNode params, const char *source) {
-    TSNode p = {0};
-    for (uint32_t i = 0; i < ts_node_named_child_count(params) && ts_node_is_null(p); i++) {
-        TSNode c = ts_node_named_child(params, i);
-        if (strcmp(ts_node_type(c), "parameter") == 0) {
-            p = c;
-        }
-    }
-    if (ts_node_is_null(p)) {
-        return false;
-    }
-    const char *t = source + ts_node_start_byte(p);
-    const char *end = source + ts_node_end_byte(p);
-    while (t < end) {
-        while (t < end && (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n')) {
-            t++;
-        }
-        if (t < end && *t == '[') {
-            int depth = 0;
-            for (; t < end; t++) {
-                depth += *t == '[' ? 1 : *t == ']' ? -1 : 0;
-                if (depth == 0) {
-                    t++;
-                    break;
-                }
-            }
-            continue;
-        }
-        break;
-    }
-    return end - t > 5 && strncmp(t, "this", 4) == 0 &&
-           (t[4] == ' ' || t[4] == '\t' || t[4] == '\r' || t[4] == '\n');
-}
-
 bool cbm_csharp_is_extension_block(TSNode node, TSNode class_node, const char *source) {
     if (strcmp(ts_node_type(node), "constructor_declaration") != 0) {
         return false;
@@ -13549,7 +13506,12 @@ static void extract_class_methods(CBMExtractCtx *ctx, TSNode class_node, const c
             continue;
         }
 
+        int before = ctx->result->defs.count;
         push_method_def(ctx, method_node, class_node, class_qn, spec, name_node);
+        if (it.depth > 0 && ctx->result->defs.count > before) {
+            CBMDefinition *def = &ctx->result->defs.items[ctx->result->defs.count - 1];
+            def->is_conditional = def->is_extension;
+        }
     }
     member_iter_done(&it);
 }

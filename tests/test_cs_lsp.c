@@ -634,8 +634,8 @@ TEST(cslsp_extension_receiver_admits) {
 /* ── 14d. Several extensions fit: the arguments choose ──────────── */
 
 /* Two classes each define `Raise` on the same receiver: the argument a
- * project type fills tells them apart. When nothing does, the call is a
- * lead, not a resolution. */
+ * project type fills tells them apart. When nothing does, the call has no
+ * answer. */
 TEST(cslsp_extension_overload_by_arguments) {
     const char *src =
         "namespace N {\n"
@@ -666,14 +666,9 @@ TEST(cslsp_extension_overload_by_arguments) {
     int typed = require_resolved(r, "Use.Typed", "Plain.Do");
     ASSERT(typed >= 0);
     ASSERT_STR_EQ(r->resolved_calls.items[typed].strategy, "cs_extension_method");
-    /* Both classes fit an argument of no known type: a lead at most. */
-    for (int i = 0; i < r->resolved_calls.count; i++) {
-        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
-        if (rc->caller_qn && strstr(rc->caller_qn, "Use.Unknown") && rc->callee_qn &&
-            strstr(rc->callee_qn, ".Do")) {
-            ASSERT_STR_EQ(rc->strategy, "cs_extension_unresolved");
-        }
-    }
+    /* Both classes fit an argument of no known type: no answer. */
+    ASSERT(find_resolved(r, "Use.Unknown", "Plain.Do") < 0);
+    ASSERT(find_resolved(r, "Use.Unknown", "Contextual.Do") < 0);
     cbm_free_result(r);
     PASS();
 }
@@ -703,6 +698,48 @@ TEST(cslsp_extension_type_param_argument) {
     ASSERT(go >= 0);
     ASSERT_STR_EQ(r->resolved_calls.items[go].strategy, "cs_extension_method");
     ASSERT(find_resolved(r, "Use.Go", "Contextual.Raise") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* No answer where nothing in the project says which method is called: two
+ * classes that fit alike, a bare call outside the declaring class, and a method
+ * on a library's type below `#if`, which stands in for one that other versions of
+ * the library have. On a type of the project `#if` changes nothing. */
+TEST(cslsp_extension_without_an_answer) {
+    const char *src = "using System;\n"
+                      "namespace N {\n"
+                      "public class Tool { }\n"
+                      "public static class A {\n"
+                      "    public static void Twice(this Tool t) { }\n"
+                      "    public static void Bare(this Tool t) { }\n"
+                      "    public static void Inside(Tool t) { Bare(t); }\n"
+                      "    public static void Word(this string s) { }\n"
+                      "#if OLD\n"
+                      "    public static void Newer(this string s) { }\n"
+                      "    public static void Mine(this Tool t) { }\n"
+                      "#endif\n"
+                      "}\n"
+                      "public static class B {\n"
+                      "    public static void Twice(this Tool t) { }\n"
+                      "}\n"
+                      "class Use {\n"
+                      "    void Two(Tool t) { t.Twice(); }\n"
+                      "    void Call(Tool t) { Bare(t); }\n"
+                      "    void Words(string s) { s.Word(); }\n"
+                      "    void Shim(string s) { s.Newer(); }\n"
+                      "    void Own(Tool t) { t.Mine(); }\n"
+                      "}\n"
+                      "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    ASSERT(find_resolved(r, "Use.Two", "A.Twice") < 0);
+    ASSERT(find_resolved(r, "Use.Two", "B.Twice") < 0);
+    ASSERT(find_resolved(r, "Use.Call", "A.Bare") < 0);
+    ASSERT(require_resolved(r, "A.Inside", "A.Bare") >= 0);
+    ASSERT(require_resolved(r, "Use.Words", "A.Word") >= 0);
+    ASSERT(find_resolved(r, "Use.Shim", "A.Newer") < 0);
+    ASSERT(require_resolved(r, "Use.Own", "A.Mine") >= 0);
     cbm_free_result(r);
     PASS();
 }
@@ -2327,6 +2364,7 @@ SUITE(cs_lsp) {
     RUN_TEST(cslsp_extension_receiver_admits);
     RUN_TEST(cslsp_extension_overload_by_arguments);
     RUN_TEST(cslsp_extension_type_param_argument);
+    RUN_TEST(cslsp_extension_without_an_answer);
     RUN_TEST(cslsp_property_chain);
     RUN_TEST(cslsp_auto_property_field);
     RUN_TEST(cslsp_async_await);

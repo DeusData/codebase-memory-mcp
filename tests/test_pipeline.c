@@ -45782,6 +45782,334 @@ TEST(pipeline_csharp_bare_call_has_to_fit) {
     PASS();
 }
 
+static const char *const cs_ext_files[] = {"Ext.cs", "Tool.cs", "Use.cs", "Away.cs"};
+static const char *const cs_ext_contents[] = {
+    /* Ext.cs */
+    ("namespace Lib.Ext;\n"
+     "\n"
+     "using Lib;\n"
+     "using Microsoft.Extensions.DependencyInjection;\n"
+     "\n"
+     "public static class ToolExt\n"
+     "{\n"
+     "    public static void Own(this Tool t) { }\n"
+     "    public static void OfRoot(this Root t) { }\n"
+     "    public static void Plain(this Tool t) { }\n"
+     "    public static void Two(this Tool t, int a) { }\n"
+     "    public static void Two(this Tool t, string a, int b) { }\n"
+     "    public static void Any<T>(this T x) { }\n"
+     "    public static void Obj(this object o) { }\n"
+     "    public static T Bound<T>(this T x) where T : Root { return x; }\n"
+     "    public static void Ifc<T>(this T x) where T : class, ITool { }\n"
+     "    public static IServiceCollection AddIt(this IServiceCollection s) { return s; }\n"
+     "    public static void Rule<T>(this IRule<T> r) { }\n"
+     "    public static void One(this Box b) { }\n"
+     "    public static void Gen<T>(this Box<T> b) { }\n"
+     "    public static void Word(this string s) { }\n"
+     "    public static void Span(this Tool t, System.TimeSpan s) { }\n"
+     "    public static void Bare(this Tool t) { }\n"
+     "    public static void Inside(Tool t) { Bare(t); }\n"
+     "    public static void Beside(Tool t) { t.Plain(); }\n"
+     "}\n"),
+    /* Tool.cs */
+    ("namespace Lib;\n"
+     "\n"
+     "public interface ITool { void Plain(); }\n"
+     "public class Root { }\n"
+     "public class Tool : Root, ITool\n"
+     "{\n"
+     "    public void Plain() { }\n"
+     "    public void Two(int a, int b) { }\n"
+     "}\n"
+     "public class Box { }\n"
+     "public class Box<T> { }\n"),
+    /* Use.cs */
+    ("using Lib;\n"
+     "using Lib.Ext;\n"
+     "using Microsoft.Extensions.DependencyInjection;\n"
+     "\n"
+     "namespace App;\n"
+     "\n"
+     "public class Use\n"
+     "{\n"
+     "    public void Own(Tool t) { t.Own(); }\n"
+     "    public void OfRoot(Tool t) { t.OfRoot(); }\n"
+     "    public void Instance(Tool t) { t.Plain(); }\n"
+     "    public void InstanceTwo(Tool t) { t.Two(1, 2); }\n"
+     "    public void ExtTwo(Tool t) { t.Two(1); }\n"
+     "    public void Any(Tool t) { t.Any(); }\n"
+     "    public void Obj(Tool t) { t.Obj(); }\n"
+     "    public void Bound(Tool t) { t.Bound(); }\n"
+     "    public void BoundChain(Tool t) { t.Bound().Own(); }\n"
+     "    public void NoBound(Box b) { b.Bound(); }\n"
+     "    public void Ifc(Tool t) { t.Ifc(); }\n"
+     "    public void Frame(IServiceCollection s) { s.AddIt(); }\n"
+     "    public void FrameBase(Coll s) { s.AddIt(); }\n"
+     "    public void FrameOther(IAppBuilder s) { s.AddIt(); }\n"
+     "    public void RuleOf(IRule<Tool> r) { r.Rule(); }\n"
+     "    public void RulePlain(IRule r) { r.Rule(); }\n"
+     "    public void BoxOne(Box b) { b.One(); }\n"
+     "    public void BoxGen(Box<int> b) { b.Gen(); }\n"
+     "    public void BoxOneOfGen(Box<int> b) { b.One(); }\n"
+     "    public void BoxGenOfOne(Box b) { b.Gen(); }\n"
+     "    public void Word(string s) { s.Word(); }\n"
+     "    public void SpanYes(Tool t, System.TimeSpan s) { t.Span(s); }\n"
+     "    public void SpanNo(Tool t, string s) { t.Span(s); }\n"
+     "    public void Static(Tool t) { ToolExt.Own(t); }\n"
+     "}\n"
+     "\n"
+     "public class Coll : IServiceCollection { }\n"),
+    /* Away.cs */
+    ("using Lib;\n"
+     "\n"
+     "namespace Far;\n"
+     "\n"
+     "public class Away\n"
+     "{\n"
+     "    public void Own(Tool t) { t.Own(); }\n"
+     "}\n")};
+static const cs_wanted_call_t cs_ext_calls[] = {{"Use.Use.Own", "Ext.ToolExt.Own", true},
+                                                {"Use.Use.OfRoot", "Ext.ToolExt.OfRoot", true},
+                                                {"Use.Use.Instance", "Ext.ToolExt.Plain", false},
+                                                {"Use.Use.InstanceTwo", "Ext.ToolExt.Two", false},
+                                                {"Use.Use.ExtTwo", "Ext.ToolExt.Two", true},
+                                                {"Use.Use.Any", "Ext.ToolExt.Any", false},
+                                                {"Use.Use.Obj", "Ext.ToolExt.Obj", false},
+                                                {"Use.Use.Bound", "Ext.ToolExt.Bound", true},
+                                                {"Use.Use.BoundChain", "Ext.ToolExt.Own", true},
+                                                {"Use.Use.NoBound", "Ext.ToolExt.Bound", false},
+                                                {"Use.Use.Ifc", "Ext.ToolExt.Ifc", true},
+                                                {"Use.Use.Frame", "Ext.ToolExt.AddIt", true},
+                                                {"Use.Use.FrameBase", "Ext.ToolExt.AddIt", true},
+                                                {"Use.Use.FrameOther", "Ext.ToolExt.AddIt", false},
+                                                {"Use.Use.RuleOf", "Ext.ToolExt.Rule", true},
+                                                {"Use.Use.RulePlain", "Ext.ToolExt.Rule", false},
+                                                {"Use.Use.BoxOne", "Ext.ToolExt.One", true},
+                                                {"Use.Use.BoxGen", "Ext.ToolExt.Gen", true},
+                                                {"Use.Use.BoxOneOfGen", "Ext.ToolExt.One", false},
+                                                {"Use.Use.BoxGenOfOne", "Ext.ToolExt.Gen", false},
+                                                {"Use.Use.Word", "Ext.ToolExt.Word", true},
+                                                {"Use.Use.SpanYes", "Ext.ToolExt.Span", true},
+                                                {"Use.Use.SpanNo", "Ext.ToolExt.Span", false},
+                                                {"Use.Use.Static", "Ext.ToolExt.Own", true},
+                                                {"Use.Use.Instance", "Tool.Tool.Plain", true},
+                                                {"Use.Use.InstanceTwo", "Tool.Tool.Two", true},
+                                                {"Use.Use.ExtTwo", "Tool.Tool.Two", false},
+                                                {"Ext.ToolExt.Inside", "Ext.ToolExt.Bare", true},
+                                                {"Ext.ToolExt.Beside", "Tool.Tool.Plain", true},
+                                                {"Ext.ToolExt.Beside", "Ext.ToolExt.Plain", false},
+                                                {"Away.Away.Own", "Ext.ToolExt.Own", false}};
+
+/* An extension method the project defines: its namespace has to be imported, its
+ * `this` parameter has to admit the receiver, and a method of the type that takes
+ * the arguments goes before it. `this T` and `this object` say nothing, a `where`
+ * says what it names, and a type of the framework only its own name. */
+TEST(pipeline_csharp_extension_method_of_the_project) {
+    ASSERT_TRUE(cs_calls_on_routes(cs_ext_files, cs_ext_contents, 4, cs_ext_calls,
+                                   (int)(sizeof(cs_ext_calls) / sizeof(cs_ext_calls[0]))));
+    PASS();
+}
+
+static const char *const cs_ext_two_files[] = {"Tool.cs", "N1.cs",   "N2.cs",
+                                               "N3.cs",   "Here.cs", "Use.cs"};
+static const char *const cs_ext_two_contents[] = {
+    /* Tool.cs */
+    ("namespace Lib;\n"
+     "\n"
+     "public interface ITool { void Plain(); }\n"
+     "public class Root { }\n"
+     "public class Tool : Root, ITool\n"
+     "{\n"
+     "    public void Plain() { }\n"
+     "    public void Two(int a, int b) { }\n"
+     "}\n"
+     "public class Box { }\n"
+     "public class Box<T> { }\n"),
+    /* N1.cs */
+    ("using Lib;\n"
+     "\n"
+     "namespace N1;\n"
+     "\n"
+     "public static class One\n"
+     "{\n"
+     "    public static void Near(this Tool t) { }\n"
+     "    public static void Single(this Tool t) { }\n"
+     "    public static void Base(this Root t) { }\n"
+     "    public static void Arg(this Tool t, Tool a) { }\n"
+     "}\n"),
+    /* N2.cs */
+    ("using Lib;\n"
+     "\n"
+     "namespace N2;\n"
+     "\n"
+     "public static class Two\n"
+     "{\n"
+     "    public static void Base(this Tool t) { }\n"
+     "    public static void Arg(this Tool t, Box a) { }\n"
+     "}\n"),
+    /* N3.cs */
+    ("using Lib;\n"
+     "\n"
+     "namespace N3;\n"
+     "\n"
+     "public static class Three\n"
+     "{\n"
+     "    public static void Single(this Tool t) { }\n"
+     "}\n"),
+    /* Here.cs */
+    ("using Lib;\n"
+     "\n"
+     "namespace App;\n"
+     "\n"
+     "public static class Here\n"
+     "{\n"
+     "    public static void Near(this Tool t) { }\n"
+     "}\n"),
+    /* Use.cs */
+    ("using Lib;\n"
+     "using N1;\n"
+     "using N2;\n"
+     "\n"
+     "namespace App;\n"
+     "\n"
+     "public class Use\n"
+     "{\n"
+     "    public void Near(Tool t, Box b) { t.Near(); }\n"
+     "    public void Single(Tool t, Box b) { t.Single(); }\n"
+     "    public void Base(Tool t, Box b) { t.Base(); }\n"
+     "    public void Arg(Tool t, Box b) { t.Arg(b); }\n"
+     "}\n")};
+static const cs_wanted_call_t cs_ext_two_calls[] = {
+    {"Use.Use.Near", "Here.Here.Near", true},  {"Use.Use.Near", "N1.One.Near", false},
+    {"Use.Use.Single", "N1.One.Single", true}, {"Use.Use.Single", "N3.Three.Single", false},
+    {"Use.Use.Base", "N2.Two.Base", true},     {"Use.Use.Base", "N1.One.Base", false},
+    {"Use.Use.Arg", "N2.Two.Arg", true},       {"Use.Use.Arg", "N1.One.Arg", false}};
+
+/* Several classes have the method: the nearest namespace, then the nearest type of
+ * the receiver and the arguments choose. */
+TEST(pipeline_csharp_extension_method_of_several) {
+    ASSERT_TRUE(cs_calls_on_routes(cs_ext_two_files, cs_ext_two_contents, 6, cs_ext_two_calls,
+                                   (int)(sizeof(cs_ext_two_calls) / sizeof(cs_ext_two_calls[0]))));
+    PASS();
+}
+
+static const char *const cs_ext_linq_files[] = {"Seq.cs", "Both.cs", "Alone.cs"};
+static const char *const cs_ext_linq_contents[] = {
+    /* Seq.cs */
+    ("using System.Collections.Generic;\n"
+     "\n"
+     "namespace Lib.Bridge;\n"
+     "\n"
+     "public class MyList : List<int> { }\n"
+     "\n"
+     "public static class Seq\n"
+     "{\n"
+     "    public static IEnumerable<T> Union<T>(this IEnumerable<T> s, IEnumerable<T> o) { return "
+     "s; }\n"
+     "    public static void Each<T>(this IEnumerable<T> s) { }\n"
+     "    public static int Sum(this MyList s) { return 0; }\n"
+     "}\n"),
+    /* Both.cs */
+    ("using System.Collections.Generic;\n"
+     "using System.Linq;\n"
+     "using Lib.Bridge;\n"
+     "\n"
+     "namespace Both;\n"
+     "\n"
+     "public class Both\n"
+     "{\n"
+     "    public void Same(List<int> l) { l.Union(l); }\n"
+     "    public void Own(List<int> l) { l.Each(); }\n"
+     "    public void Nearer(MyList l) { l.Sum(); }\n"
+     "}\n"),
+    /* Alone.cs */
+    ("using System.Collections.Generic;\n"
+     "using Lib.Bridge;\n"
+     "\n"
+     "namespace Alone;\n"
+     "\n"
+     "public class Alone\n"
+     "{\n"
+     "    public void Same(List<int> l) { l.Union(l); }\n"
+     "    public void Own(List<int> l) { l.Each(); }\n"
+     "    public void Nearer(MyList l) { l.Sum(); }\n"
+     "}\n")};
+static const cs_wanted_call_t cs_ext_linq_calls[] = {
+    {"Both.Both.Same", "Seq.Seq.Union", false}, {"Both.Both.Own", "Seq.Seq.Each", true},
+    {"Both.Both.Nearer", "Seq.Seq.Sum", true},  {"Alone.Alone.Same", "Seq.Seq.Union", true},
+    {"Alone.Alone.Own", "Seq.Seq.Each", true},  {"Alone.Alone.Nearer", "Seq.Seq.Sum", true}};
+
+/* A project's copy of a method of System.Linq, in a file that imports both: nothing
+ * in the project says which one is meant. A nearer `this` type does. */
+TEST(pipeline_csharp_extension_method_beside_system_linq) {
+    ASSERT_TRUE(
+        cs_calls_on_routes(cs_ext_linq_files, cs_ext_linq_contents, 3, cs_ext_linq_calls,
+                           (int)(sizeof(cs_ext_linq_calls) / sizeof(cs_ext_linq_calls[0]))));
+    PASS();
+}
+
+static const char cs_ext_inc_use[] = "using System.Collections.Generic;\nusing Lib;\nusing "
+                                     "Lib.Ext;\n\nnamespace App;\n\npublic class Use\n{\n"
+                                     "    public void Own(Tool t) { %st.Own(); }\n"
+                                     "    public void Bound(Tool t) { t.Bound().Last(); }\n"
+                                     "    public void Items(List<int> l) { l.Each(); }\n}\n";
+static const char cs_ext_inc_ext[] =
+    "namespace Lib.Ext;\n\nusing Lib;\nusing System.Collections.Generic;\n\npublic static class "
+    "ToolExt\n{\n"
+    "    public static void Own(this %s t) { }\n    public static void Last(this Tool t) { }\n"
+    "    public static T Bound<T>(this T x) where T : Root { return x; }\n"
+    "    public static void Each<T>(this IEnumerable<T> s) { }\n}\n";
+
+static void cs_ext_inc_write(const char *dir, const char *this_type, const char *edit) {
+    char text[CBM_SZ_1K];
+    snprintf(text, sizeof(text), cs_ext_inc_ext, this_type);
+    write_temp_file(dir, "Ext.cs", text);
+    snprintf(text, sizeof(text), cs_ext_inc_use, edit);
+    write_temp_file(dir, "Use.cs", text);
+}
+
+/* An edit of the caller takes the extension methods from the stored surfaces,
+ * with their `where` and the usings of their file; an edit of the `this` type
+ * reaches the unchanged caller. */
+TEST(pipeline_csharp_extension_method_incremental) {
+    char tmp[CBM_SZ_512] = "/tmp/cbm_cs_ext_inc_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Tool.cs",
+                    "namespace Lib;\n\npublic class Root { }\npublic class Tool : Root { }\n"
+                    "public class Box { }\n");
+    static const char *const this_types[] = {"Tool", "Tool", "Box"};
+    static const char *const edits[] = {"", "int edited = 1; ", "int edited = 1; "};
+    bool own[3] = {false, false, false};
+    bool bound[3] = {false, false, false};
+    bool last[3] = {false, false, false};
+    bool each[3] = {false, false, false};
+    cbm_incremental_route_t route[3] = {0};
+    for (int i = 0; i < 3; i++) {
+        cs_ext_inc_write(tmp, this_types[i], edits[i]);
+        cbm_pipeline_incremental_test_reset_faults();
+        cbm_pipeline_t *p = NULL;
+        cbm_store_t *s = rust_fixture_run(tmp, 0, "cs_ext_inc.db", &p);
+        ASSERT_NOT_NULL(s);
+        route[i] = cbm_pipeline_incremental_test_last_route();
+        const char *proj = cbm_pipeline_project_name(p);
+        own[i] = cs_arity_edge(s, proj, "Use.Use.Own", "Ext.ToolExt.Own", "CALLS");
+        bound[i] = cs_arity_edge(s, proj, "Use.Use.Bound", "Ext.ToolExt.Bound", "CALLS");
+        last[i] = cs_arity_edge(s, proj, "Use.Use.Bound", "Ext.ToolExt.Last", "CALLS");
+        each[i] = cs_arity_edge(s, proj, "Use.Use.Items", "Ext.ToolExt.Each", "CALLS");
+        cbm_store_close(s);
+        cbm_pipeline_free(p);
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(route[1], CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    for (int i = 0; i < 3; i++) {
+        ASSERT_EQ(own[i], i < 2);
+        ASSERT_TRUE(bound[i]);
+        ASSERT_TRUE(last[i]);
+        ASSERT_TRUE(each[i]);
+    }
+    PASS();
+}
+
 /* C# local functions do not have graph nodes yet. Their calls must stay
  * attributed to the enclosing method, whose definition span contains the call
  * site, instead of falling back to the file node (#2964). */
@@ -63844,6 +64172,10 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_member_of_cross_file_base_issue2876);
     RUN_TEST(pipeline_csharp_member_type_is_read_with_its_files_usings);
     RUN_TEST(pipeline_csharp_bare_call_has_to_fit);
+    RUN_TEST(pipeline_csharp_extension_method_of_the_project);
+    RUN_TEST(pipeline_csharp_extension_method_of_several);
+    RUN_TEST(pipeline_csharp_extension_method_beside_system_linq);
+    RUN_TEST(pipeline_csharp_extension_method_incremental);
     RUN_TEST(pipeline_csharp_arguments_have_to_fit_in_the_own_file);
     RUN_TEST(pipeline_csharp_unknown_base_in_its_own_file);
     RUN_TEST(pipeline_csharp_an_interface_gives_no_member);
