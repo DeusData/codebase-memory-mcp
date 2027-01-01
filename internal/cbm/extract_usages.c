@@ -1036,6 +1036,41 @@ static bool is_dart_member_half(CBMExtractCtx *ctx, WalkState *state, TSNode nod
            strcmp(kind, "cascade_selector") == 0;
 }
 
+/* Java: a local name declared outside a declarator or a parameter list: the
+ * variable of a for-each loop, a catch parameter, a resource of a try, and the
+ * variable of a pattern (`o instanceof T x`, `case T x`, a record's component).
+ * A resource that is only named (`try (reader)`) declares nothing. */
+static bool is_java_local_binding(TSNode node, WalkState *state) {
+    if (strcmp(ts_node_type(node), "identifier") != 0) {
+        return false;
+    }
+    TSTreeCursor *cursor = reset_occurrence_cursor(state, node);
+    TSNode parent;
+    const char *field = NULL;
+    if (!occurrence_parent(cursor, node, &parent, &field)) {
+        return false;
+    }
+    static const char *const named[] = {"enhanced_for_statement", "catch_formal_parameter",
+                                        "resource", "instanceof_expression", NULL};
+    const char *kind = ts_node_type(parent);
+    if (kind_in_exact_set(kind, named)) {
+        return field && strcmp(field, "name") == 0;
+    }
+    /* The type in front is no identifier. */
+    return strcmp(kind, "type_pattern") == 0 || strcmp(kind, "record_pattern_component") == 0;
+}
+
+/* Where such a name ends before the block around it does, 0 when it lasts as
+ * long: a pattern's variable and a resource, not a parameter or a loop's. */
+static uint32_t java_local_binding_end(WalkState *state, TSNode node) {
+    static const char *const shorter[] = {"resource", "instanceof_expression", "type_pattern",
+                                          "record_pattern_component", NULL};
+    TSNode parent = climb_parent(reset_occurrence_cursor(state, node), node);
+    return !ts_node_is_null(parent) && kind_in_exact_set(ts_node_type(parent), shorter)
+               ? state->java_local_end
+               : 0;
+}
+
 /* Java and Kotlin: the f of `X.f`, where X is a type other than the classes
  * around it (cbm_jvm_other_type). */
 static bool is_member_of_other_type(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
@@ -1100,6 +1135,8 @@ static bool is_exact_language_binding(CBMExtractCtx *ctx, TSNode node, WalkState
         return is_perl_lexical_declaration_binding(node, binding_climb_cursor(ctx, state, node));
     case CBM_LANG_DART:
         return is_dart_local_binding(ctx, node, state);
+    case CBM_LANG_JAVA:
+        return is_java_local_binding(node, state);
     case CBM_LANG_CMAKE:
         return is_cmake_function_parameter(node);
     case CBM_LANG_FISH:
@@ -2734,7 +2771,10 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
     if (!ctx || !state || !raw_name || !raw_name[0] || state->lexical_binding_tracking_failed) {
         return;
     }
-    bool parameter = binding_is_parameter(ctx, node, spec, binding_climb_cursor(ctx, state, node));
+    /* Java: no parameter and no function's or class's name: nothing to climb for. */
+    bool java_local = ctx->language == CBM_LANG_JAVA && is_java_local_binding(node, state);
+    bool parameter = !java_local &&
+                     binding_is_parameter(ctx, node, spec, binding_climb_cursor(ctx, state, node));
     if (ctx->language == CBM_LANG_VIMSCRIPT && parameter && !strchr(raw_name, ':')) {
         raw_name = cbm_arena_sprintf(ctx->arena, "a:%s", raw_name);
         if (!raw_name) {
@@ -2765,10 +2805,14 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
     uint32_t scope_id = 0;
     uint32_t active_end = 0;
     bool whole_scope = false;
-    TSNode function_declaration =
-        declared_function_name_owner(node, spec, binding_climb_cursor(ctx, state, node));
-    TSNode class_declaration =
-        declared_class_name_owner(node, spec, binding_climb_cursor(ctx, state, node));
+    TSNode function_declaration = {0};
+    TSNode class_declaration = {0};
+    if (!java_local) {
+        function_declaration =
+            declared_function_name_owner(node, spec, binding_climb_cursor(ctx, state, node));
+        class_declaration =
+            declared_class_name_owner(node, spec, binding_climb_cursor(ctx, state, node));
+    }
 
     CBMPythonDirectiveKind scope_directive =
         ctx->language == CBM_LANG_PYTHON ? python_scope_directive_kind(ctx, state, node) : 0;
@@ -2878,6 +2922,9 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
         if (scope_id == 0) {
             scope_id = state->root_lexical_scope_id;
         }
+        if (java_local) {
+            active_end = java_local_binding_end(state, node);
+        }
     }
     const CBMLexicalScope *scope = usage_lexical_scope(state, scope_id);
     if (!scope || (!hides_reads && !hides_members)) {
@@ -2885,7 +2932,8 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
     }
     /* An active end of zero means "the finalized end of this concrete scope".
      * Split signature/body languages extend the scope after parameters are
-     * seen. Dart ends some bindings earlier (dart_local_binding_scope). */
+     * seen. Dart and Java end some bindings earlier (dart_local_binding_scope,
+     * java_local_binding_end). */
     int count_before = state->lexical_binding_count;
     append_lexical_binding(state, scope_id,
                            whole_scope ? scope->start_byte : ts_node_end_byte(node), active_end,
@@ -3727,8 +3775,8 @@ static void dart_finalize_call_bindings(CBMExtractCtx *ctx, WalkState *state) {
 
 /* VB6: whether a local or a parameter of the enclosing procedure binds `name`
  * at `position` (a module-level declaration does not). */
-static bool vb6_locally_bound(CBMExtractCtx *ctx, WalkState *state, const char *name,
-                              uint32_t position) {
+static bool name_locally_bound(CBMExtractCtx *ctx, WalkState *state, const char *name,
+                               uint32_t position) {
     const char *key = lexical_binding_key(ctx, state, name);
     if (!key) {
         return false;
@@ -3740,11 +3788,9 @@ static bool vb6_locally_bound(CBMExtractCtx *ctx, WalkState *state, const char *
 
 /* VB6: a bare call whose name a local or a parameter binds (`Dim DayState()
  * As Long` ... `DayState(1)`) indexes or reads that local and calls nothing
- * (CBMCall.callee_is_locally_bound). A write to such a name (`Dim FontName`
- * ... `FontName = x`) writes the local, never a module member
- * (CBMReadWrite.local_shadow). A procedure's own name on the left of its body
- * (`Load = x` in Function Load) is its return value: no local binds it, so
- * that write is left as it was. When binding tracking failed nothing is
+ * (CBMCall.callee_is_locally_bound). A procedure's own name on the left of its
+ * body (`Load = x` in Function Load) is its return value: no local binds it, so
+ * that write is left as it was (flag_local_writes). When binding tracking failed nothing is
  * flagged: the resolver then answers as before. */
 static void vb6_flag_local_bindings(CBMExtractCtx *ctx, WalkState *state) {
     if (ctx->language != CBM_LANG_VB6 || state->lexical_binding_tracking_failed) {
@@ -3755,13 +3801,23 @@ static void vb6_flag_local_bindings(CBMExtractCtx *ctx, WalkState *state) {
         const char *name = call->callee_name;
         if (name && name[0] && !strchr(name, '.') && call->site_end_byte != 0) {
             call->callee_is_locally_bound =
-                vb6_locally_bound(ctx, state, name, call->site_start_byte);
+                name_locally_bound(ctx, state, name, call->site_start_byte);
         }
+    }
+}
+
+/* VB6 and Java: a write to a name that a local or a parameter binds there
+ * (`int n; n = 3;`) writes that, never a member of the class
+ * (CBMReadWrite.local_shadow). `this.n = 3` writes the member. */
+static void flag_local_writes(CBMExtractCtx *ctx, WalkState *state) {
+    if ((ctx->language != CBM_LANG_VB6 && ctx->language != CBM_LANG_JAVA) ||
+        state->lexical_binding_tracking_failed) {
+        return;
     }
     for (int i = 0; i < ctx->result->rw.count; i++) {
         CBMReadWrite *rw = &ctx->result->rw.items[i];
         if (rw->var_name && rw->var_name[0] && !rw->is_member_access && rw->site_start_byte != 0) {
-            rw->local_shadow = vb6_locally_bound(ctx, state, rw->var_name, rw->site_start_byte);
+            rw->local_shadow = name_locally_bound(ctx, state, rw->var_name, rw->site_start_byte);
         }
     }
 }
@@ -3802,6 +3858,7 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
 
     dart_finalize_call_bindings(ctx, state);
     vb6_flag_local_bindings(ctx, state);
+    flag_local_writes(ctx, state);
 
     /* Allocation failure must never widen textual fallback. Exact semantic
      * occurrence proof still runs first, but every unproven value fails closed

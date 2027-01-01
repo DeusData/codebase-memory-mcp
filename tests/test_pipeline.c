@@ -45892,6 +45892,92 @@ TEST(pipeline_csharp_top_level_local_function_calls_keep_function_issue2964) {
     PASS();
 }
 
+/* A method body and what it does with the field `item` of its class. */
+static const struct {
+    const char *body;
+    bool reads;
+    bool writes;
+} java_local_bodies[] = {
+    /* a local of that name, in every form that declares one */
+    {"int item = 1; use(item);", false, false},
+    {"int item; item = 3; use(item);", false, false},
+    {"int k = 1, item = 2; item++; use(item);", false, false},
+    {"for (Tool item : xs) { item.go(); use(item); }", false, false},
+    {"for (int item = 0; item < 3; item++) { use(item); }", false, false},
+    {"try { go(); } catch (Exception item) { use(item); }", false, false},
+    {"try (Reader item = open()) { use(item); }", false, false},
+    {"if (o instanceof Tool item) { use(item); }", false, false},
+    {"if (o instanceof Tool item && ok(item)) { use(item); }", false, false},
+    {"if (!(o instanceof Tool item)) { return; } use(item);", false, false},
+    {"switch (o) { case Tool item -> use(item); default -> go(); }", false, false},
+    {"if (o instanceof P(int item, int k)) { use(item); }", false, false},
+    {"while (!(o instanceof Tool item)) { o = next(); } use(item);", false, false},
+    {"if (f(() -> { go(); }) && o instanceof Tool item) { use(item); }", false, false},
+    {"if (f(() -> { go(); }) && !(o instanceof Tool item)) { return; } use(item);", false, false},
+    {"xs.forEach(item -> use(item));", false, false},
+    {"f((Tool item, int k) -> use(item));", false, false},
+    /* the field: no local, one that has ended, or `this.` in front */
+    {"use(item);", true, false},
+    {"item = null;", false, true},
+    {"int item = 1; this.item = null;", false, true},
+    {"for (Object k : item) { go(); }", true, false},
+    {"if (item instanceof Tool k) { go(); }", true, false},
+    {"for (Tool item : xs) { go(); } use(item);", true, false},
+    {"for (Tool item : xs) { go(); } item = null;", false, true},
+    {"try { go(); } catch (Exception item) { go(); } use(item);", true, false},
+    {"try (Reader item = open()) { go(); } finally { use(item); }", true, false},
+    {"if (o instanceof Tool item) { go(); } use(item);", true, false},
+    {"if (o instanceof Tool item) { go(); } else { use(item); }", true, false},
+    {"switch (o) { case Tool item -> go(); default -> use(item); }", true, false},
+    {"switch (o) { case Tool item: go(); break; default: use(item); }", true, false},
+    {"if (o instanceof P(int item, int k)) { go(); } use(item);", true, false},
+    {"boolean b = o instanceof Tool item; use(item);", true, false},
+    {"boolean b = !(o instanceof Tool item); use(item);", true, false},
+    {"ok(o instanceof Tool item); use(item);", true, false},
+    {"f(q -> q instanceof Tool item, item);", true, false},
+    {"if (!(o instanceof Tool k)) { return; } if (o instanceof Tool item) { go(); } use(item);",
+     true, false},
+};
+enum { JAVA_LOCAL_BODIES = sizeof(java_local_bodies) / sizeof(java_local_bodies[0]) };
+
+static void java_probe_local_bodies(cbm_store_t *s, const char *proj, bool *out) {
+    out[0] = true;
+    for (int i = 0; i < JAVA_LOCAL_BODIES; i++) {
+        char method[64];
+        snprintf(method, sizeof(method), "p.T.m%d", i);
+        bool reads = cs_arity_edge(s, proj, method, "p.T.item", "USAGE");
+        bool writes = cs_arity_edge(s, proj, method, "p.T.item", "WRITES");
+        if (reads != java_local_bodies[i].reads || writes != java_local_bodies[i].writes) {
+            printf("  reads %d writes %d: %s\n", reads, writes, java_local_bodies[i].body);
+            out[0] = false;
+        }
+    }
+}
+
+/* A local goes before a field of its name as long as it lasts, for reads and
+ * for writes. */
+TEST(pipeline_java_local_name_is_not_the_field) {
+    static char src[8192];
+    size_t len =
+        (size_t)snprintf(src, sizeof(src), "package p;\n\npublic class T {\n    Tool item;\n");
+    for (int i = 0; i < JAVA_LOCAL_BODIES; i++) {
+        len += (size_t)snprintf(src + len, sizeof(src) - len,
+                                "    void m%d(Object o, java.util.List<Tool> xs) { %s }\n", i,
+                                java_local_bodies[i].body);
+    }
+    ASSERT(len < sizeof(src) - 8);
+    snprintf(src + len, sizeof(src) - len, "}\n");
+    const char *files[] = {"p/T.java", "p/Tool.java"};
+    const char *contents[] = {src, "package p;\n\npublic class Tool {\n    void go() { }\n}\n"};
+    bool seq = false;
+    bool par = false;
+    ASSERT_EQ(cs_index_on_route(files, contents, 2, false, java_probe_local_bodies, &seq), 0);
+    ASSERT_EQ(cs_index_on_route(files, contents, 2, true, java_probe_local_bodies, &par), 0);
+    ASSERT_TRUE(seq);
+    ASSERT_TRUE(par);
+    PASS();
+}
+
 /* C# 14 extension block members parse as local functions, but the def side
  * lifts them onto the type as methods (#2071): calls in them stay attributed
  * to those methods, under #if too, and a local function nested in a member
@@ -64233,6 +64319,7 @@ SUITE(pipeline_e) {
  * the default all-suite run still executes it. */
 SUITE(pipeline_semantic_manifest_repro) {
     RUN_TEST(pipeline_java_nested_interface_import);
+    RUN_TEST(pipeline_java_local_name_is_not_the_field);
     RUN_TEST(pipeline_java_on_demand_imports_semantic_upgrade);
     RUN_TEST(pipeline_kotlin_declared_types_semantic_upgrade);
     RUN_TEST(incremental_downgrade_preserves_scope_and_artifact_across_change_noop_delete);

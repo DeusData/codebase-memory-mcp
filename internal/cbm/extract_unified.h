@@ -14,6 +14,7 @@
 #define SCOPE_LEXICAL 7
 #define SCOPE_NAMESPACE 8
 #define SCOPE_VB6_WITH 9
+#define SCOPE_JAVA_PLACE 10
 
 #define MAX_SCOPES 64
 #define INLINE_LEXICAL_SCOPES 64
@@ -100,6 +101,8 @@ typedef struct {
     bool prev_vb6_with_other;
     bool prev_vb6_with_outer;
     uint32_t prev_vb6_with_value_end;
+    uint32_t prev_java_local_end;
+    bool prev_java_in_condition;
     /* #1912: py_param_stack height on entry. Pop unwinds back to it, so a
      * frame unbinds exactly the parameters it bound and nothing else. */
     int prev_py_param_stack_count;
@@ -249,6 +252,13 @@ typedef struct {
     bool vb6_with_other;
     bool vb6_with_outer;
     uint32_t vb6_with_value_end;
+    /* Java: where the variable of a pattern (`o instanceof T x`) or a resource of
+     * a try that the walk meets here ends, 0 for with the block around it. A
+     * pattern holds to the end of its case, of the `if` branch or of its
+     * statement; after `if (!(o instanceof T x)) return;` in what follows. Saved
+     * per frame (SCOPE_JAVA_PLACE), so a name reads it in constant time. */
+    uint32_t java_local_end;
+    bool java_in_condition; /* of `if` or `while`: a `!` there turns a pattern round */
 
     CBMArena *arena;
     CBMWalkScope *scopes;
