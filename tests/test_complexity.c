@@ -517,6 +517,42 @@ static int cx_build_tsclasses(const char *root, int k) {
     return ok ? 0 : -1;
 }
 
+/* One file with many imports and many calls on a client imported as the default of a module
+ * that has another client of its name. Looking the imports through for each call is
+ * imports x calls. */
+static int cx_build_tsclient(const char *root, int k) {
+    int n = k * CX_TSCLASSES_PER_K;
+    size_t cap = (size_t)n * 96 + 256;
+    char *app = malloc(cap);
+    bool ok = app != NULL;
+    size_t a = 0;
+    for (int j = 0; ok && j < n; j++) {
+        a += (size_t)snprintf(app + a, cap - a, "import { f%d } from './lib';\n", j);
+    }
+    if (ok) {
+        a += (size_t)snprintf(app + a, cap - a, "import api from './client';\n");
+    }
+    for (int j = 0; ok && j < n; j++) {
+        a += (size_t)snprintf(app + a, cap - a, "export const g%d = () => api.get('/x');\n", j);
+    }
+    char path[1200];
+    snprintf(path, sizeof(path), "%s/tsclient/client.ts", root);
+    ok = ok && th_write_file(path, "import axios from 'axios';\n"
+                                   "export const api = axios.create({ baseURL: '/one' });\n"
+                                   "export default axios.create({ baseURL: '/two' });\n") == 0;
+    snprintf(path, sizeof(path), "%s/tsclient/app.ts", root);
+    ok = ok && th_write_file(path, app) == 0;
+    free(app);
+    app = ok ? malloc(cap) : NULL;
+    for (int j = a = 0; app && j < n; j++) {
+        a += (size_t)snprintf(app + a, cap - a, "export function f%d() {}\n", j);
+    }
+    snprintf(path, sizeof(path), "%s/tsclient/lib.ts", root);
+    ok = app && th_write_file(path, app) == 0;
+    free(app);
+    return ok ? 0 : -1;
+}
+
 /* Corpus shape #4: a chain of TypeScript barrels entered at every level.
  * tschain/l0/index.ts star-exports base.ts, each tschain/lI/index.ts
  * star-exports the level below, and one importer per level imports baseFn
@@ -1494,6 +1530,20 @@ TEST(complexity_ts_calls_on_imported_classes_look_imports_up_once) {
     /* both legs: each import and each call once */
     uint64_t each = (uint64_t)3 * CX_K_BASE * CX_TSCLASSES_PER_K;
     printf("    imported classes: %llu looked at, %llu imports\n", (unsigned long long)work,
+           (unsigned long long)each);
+    ASSERT_GTE(work, each); /* the calls reach the rule */
+    ASSERT_TRUE(work <= 3 * each);
+    PASS();
+}
+
+TEST(complexity_ts_calls_on_a_default_client_look_imports_up_once) {
+    CxMetrics a = {0};
+    CxMetrics b = {0};
+    uint64_t w0 = cbm_registry_test_js_module_name_work();
+    ASSERT_EQ(cx_measure(cx_build_tsclient, "cbm_cxclient_a", "cbm_cxclient_b", &a, &b), 0);
+    uint64_t work = cbm_registry_test_js_module_name_work() - w0;
+    uint64_t each = (uint64_t)3 * CX_K_BASE * CX_TSCLASSES_PER_K;
+    printf("    default client: %llu looked at, %llu imports\n", (unsigned long long)work,
            (unsigned long long)each);
     ASSERT_GTE(work, each); /* the calls reach the rule */
     ASSERT_TRUE(work <= 3 * each);
@@ -3222,6 +3272,7 @@ SUITE(complexity) {
     RUN_TEST(complexity_ts_shared_barrel_stays_linear);
     RUN_TEST(complexity_ts_namespace_members_take_one_walk);
     RUN_TEST(complexity_ts_calls_on_imported_classes_look_imports_up_once);
+    RUN_TEST(complexity_ts_calls_on_a_default_client_look_imports_up_once);
     RUN_TEST(complexity_ts_barrel_chain_stays_linear);
     RUN_TEST(complexity_ts_barrels_share_a_star_target);
     RUN_TEST(complexity_ts_nested_barrels_times_names_stay_linear);

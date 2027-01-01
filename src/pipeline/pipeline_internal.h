@@ -411,8 +411,12 @@ bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const
                                 const CBMFileResult *file, const cbm_gbuf_t *graph, const char *rel,
                                 const cbm_resolution_t *res, const char **keys, const char **vals,
                                 int count);
+/* Whether the declared calling file (cbm_registry_caller_file_begin) imports `local` straight
+ * from the file `target`, not through another one that passes it on. `local` is borrowed
+ * until that file ends: the IMPORTS edges are looked through once for each name. */
+bool cbm_js_imports_straight_from(const char *project, const char *local, const char *target);
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
-/* Imports and questions looked at to tell which names bind a whole module. */
+/* Imports, IMPORTS edges and questions looked at by these two rules. */
 uint64_t cbm_registry_test_js_module_name_work(void);
 #endif
 /* JS/TS #3406: a bare callee a flat `const { m: c } = require('./x')` binds (in
