@@ -970,8 +970,7 @@ bool cbm_is_test_file(const char *rel_path, CBMLanguage lang) {
         char noext[NOEXT_BUF];
         strip_ext(base, noext, sizeof(noext));
         return has_suffix(noext, ".test") || has_suffix(noext, ".spec") ||
-               has_suffix(noext, "_test") || has_suffix(noext, "_spec") ||
-               has_prefix(base, "test_");
+               has_suffix(noext, "_test") || has_suffix(noext, "_spec");
     }
     case CBM_LANG_JAVA:
     case CBM_LANG_KOTLIN:
@@ -980,10 +979,9 @@ bool cbm_is_test_file(const char *rel_path, CBMLanguage lang) {
         return has_suffix(base, "Test.scala") || has_suffix(base, "Spec.scala");
     case CBM_LANG_RUST:
         // Rust tests are typically mod tests inside the file, but test files too
-        return has_suffix(base, "_test.rs") || has_prefix(base, "test_");
+        return has_suffix(base, "_test.rs");
     case CBM_LANG_RUBY:
-        return has_suffix(base, "_test.rb") || has_suffix(base, "_spec.rb") ||
-               has_prefix(base, "test_");
+        return has_suffix(base, "_test.rb") || has_suffix(base, "_spec.rb");
     case CBM_LANG_PHP:
         return has_suffix(base, "Test.php");
     case CBM_LANG_CSHARP:
@@ -993,7 +991,7 @@ bool cbm_is_test_file(const char *rel_path, CBMLanguage lang) {
     case CBM_LANG_CPP:
     case CBM_LANG_C:
         return has_suffix(base, "_test.c") || has_suffix(base, "_test.cc") ||
-               has_suffix(base, "_test.cpp") || has_prefix(base, "test_");
+               has_suffix(base, "_test.cpp");
     case CBM_LANG_MATLAB:
         return has_prefix(base, "test_") || has_prefix(base, "Test");
     default:
