@@ -4378,11 +4378,11 @@
           "named": true
         },
         {
-          "type": "function_search_path",
+          "type": "function_security",
           "named": true
         },
         {
-          "type": "function_security",
+          "type": "function_setting",
           "named": true
         },
         {
@@ -6443,29 +6443,6 @@
     }
   },
   {
-    "type": "do_statement",
-    "named": true,
-    "fields": {},
-    "children": {
-      "multiple": true,
-      "required": true,
-      "types": [
-        {
-          "type": "function_language",
-          "named": true
-        },
-        {
-          "type": "keyword_do",
-          "named": true
-        },
-        {
-          "type": "literal",
-          "named": true
-        }
-      ]
-    }
-  },
-  {
     "type": "double",
     "named": true,
     "fields": {
@@ -8283,7 +8260,34 @@
     }
   },
   {
-    "type": "function_search_path",
+    "type": "function_security",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "keyword_definer",
+          "named": true
+        },
+        {
+          "type": "keyword_external",
+          "named": true
+        },
+        {
+          "type": "keyword_invoker",
+          "named": true
+        },
+        {
+          "type": "keyword_security",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "function_setting",
     "named": true,
     "fields": {},
     "children": {
@@ -8307,7 +8311,11 @@
           "named": true
         },
         {
-          "type": "keyword_search_path",
+          "type": "keyword_off",
+          "named": true
+        },
+        {
+          "type": "keyword_on",
           "named": true
         },
         {
@@ -8320,33 +8328,6 @@
         },
         {
           "type": "literal",
-          "named": true
-        }
-      ]
-    }
-  },
-  {
-    "type": "function_security",
-    "named": true,
-    "fields": {},
-    "children": {
-      "multiple": true,
-      "required": true,
-      "types": [
-        {
-          "type": "keyword_definer",
-          "named": true
-        },
-        {
-          "type": "keyword_external",
-          "named": true
-        },
-        {
-          "type": "keyword_invoker",
-          "named": true
-        },
-        {
-          "type": "keyword_security",
           "named": true
         }
       ]
@@ -11454,10 +11435,6 @@
         },
         {
           "type": "delete",
-          "named": true
-        },
-        {
-          "type": "do_statement",
           "named": true
         },
         {
@@ -15370,10 +15347,6 @@
   },
   {
     "type": "keyword_schema",
-    "named": true
-  },
-  {
-    "type": "keyword_search_path",
     "named": true
   },
   {

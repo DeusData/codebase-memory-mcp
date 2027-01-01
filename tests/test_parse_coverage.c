@@ -3425,6 +3425,9 @@ TEST(postgres_function_search_path_issue1598) {
                       "returns integer\n"
                       "language plpgsql\n"
                       "set search_path = pg_catalog\n"
+                      "set statement_timeout = '5s'\n"
+                      "set row_security = off\n"
+                      "set custom.setting to 'x'\n"
                       "as $fn$\n"
                       "declare\n"
                       "  v_count integer;\n"
@@ -3433,22 +3436,7 @@ TEST(postgres_function_search_path_issue1598) {
                       "  return v_count;\n"
                       "end\n"
                       "$fn$;\n";
-    ASSERT_EQ(postgres_check_definition(src, "f_v1", "Function", 1u, 12u), 0);
-    PASS();
-}
-
-TEST(postgres_do_block_issue1598) {
-    const char *src = "do $$\n"
-                      "declare\n"
-                      "  t text;\n"
-                      "begin\n"
-                      "  foreach t in array array['accounts'] loop\n"
-                      "    execute format('alter table public.%I enable row level security', t);\n"
-                      "  end loop;\n"
-                      "end\n"
-                      "$$;\n"
-                      "create table audit_log (id integer);\n";
-    ASSERT_EQ(postgres_check_definition(src, "audit_log", "Table", 10u, 10u), 0);
+    ASSERT_EQ(postgres_check_definition(src, "f_v1", "Function", 1u, 15u), 0);
     PASS();
 }
 
@@ -3459,8 +3447,11 @@ TEST(postgres_malformed_still_flagged_issue1598) {
     } cases[] = {
         {"CREATE FUNCTION f() RETURNS int AS 'select 1'\nSET search_path = public, ;\n", 2},
         {"CREATE FUNCTION f() RETURNS int\nSET search_path = ;\nAS 'select 1';\n", 2},
-        {"DO $tag$ BEGIN NULL; END $other$;\n", 1},
-        {"DO $$ BEGIN NULL; END $$;\nCREATE TABLE broken ???;\n", 2},
+        {"CREATE FUNCTION f() RETURNS int AS 'select 1'\nSET statement_timeout = ;\n", 2},
+        {"CREATE FUNCTION f() RETURNS int\nSET custom.setting = ;\nAS 'select 1';\n", 2},
+        {"CREATE FUNCTION f() RETURNS int AS 'select 1'\nSET @x = 1;\n", 2},
+        {"CREATE FUNCTION f() RETURNS int AS 'select 1'\nSET search_path = @x;\n", 2},
+        {"CREATE FUNCTION f() RETURNS int AS 'select 1'\nSET NOCOUNT ON;\n", 2},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         CBMFileResult *r = do_extract(cases[i].src, CBM_LANG_SQL, "broken.sql");
@@ -3678,7 +3669,6 @@ SUITE(parse_coverage) {
     RUN_TEST(sqlite_pragma_forms_not_flagged_issue2246);
     RUN_TEST(sqlite_alter_table_drop_index_still_flagged_issue2246);
     RUN_TEST(postgres_function_search_path_issue1598);
-    RUN_TEST(postgres_do_block_issue1598);
     RUN_TEST(postgres_malformed_still_flagged_issue1598);
     /* Per-parser first: on the unpatched scanner, the carried-over state the
      * second test leaves behind would hide the first one's defect. */

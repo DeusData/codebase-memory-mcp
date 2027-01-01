@@ -31,7 +31,7 @@ export default {
         $.function_cost,
         $.function_rows,
         $.function_support,
-        $.function_search_path,
+        $.function_setting,
       ),
     ),
     // ensure that there's only one function body -- other specifiers are less
@@ -48,7 +48,7 @@ export default {
         $.function_cost,
         $.function_rows,
         $.function_support,
-        $.function_search_path,
+        $.function_setting,
       ),
     ),
   ),
@@ -246,19 +246,33 @@ export default {
   ),
 
   // cbm fork (#1598): a function option, not a standalone SET statement.
-  function_search_path: $ => seq(
+  // Use $._identifier (not $.identifier) so T-SQL `@var` parameters cannot
+  // match here, and lower dynamic precedence so a SET statement after a
+  // function body in a terminator-less WHILE block stays standalone.
+  function_setting: $ => prec.dynamic(-1, seq(
     $.keyword_set,
-    $.keyword_search_path,
+    alias($._identifier, $.identifier),
+    optional(seq('.', alias($._identifier, $.identifier))),
     choice(
       seq($.keyword_from, $.keyword_current),
       seq(
         choice($.keyword_to, '='),
         choice(
           $.keyword_default,
-          comma_list(choice($.identifier, alias($._single_quote_string, $.literal)), true),
+          comma_list(
+            choice(
+              alias($._identifier, $.identifier),
+              alias($._double_quote_string, $.identifier),
+              alias($._single_quote_string, $.literal),
+              alias($._integer, $.literal),
+              $.keyword_on,
+              $.keyword_off,
+            ),
+            true,
+          ),
         ),
       ),
     ),
-  ),
+  )),
 
 };

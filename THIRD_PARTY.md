@@ -143,7 +143,7 @@ License summary:
   MIT, (c) 2021 Derek Stride) is the upstream grammar with a (c) 2026
   DeusData patch for SQLite migrations (PRAGMA, AUTOINCREMENT, WITHOUT ROWID,
   trigger bodies, virtual tables) and a PostgreSQL patch for function-local
-  `SET search_path` and dollar-quoted `DO` statements (#1598). Its
+  `SET` configuration options (#1598). Its
   grammar source lives in `tools/tree-sitter-sql/`. `vba` and `vbnet` are described
   in their own sections below.
 

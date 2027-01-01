@@ -26,9 +26,9 @@
  * create_table. Every upstream node keeps its type and shape; the new nodes
  * are pragma_statement and module_argument.
  *
- * The PostgreSQL patch adds SET search_path before or after a CREATE FUNCTION
- * body and DO with dollar-quoted code. Only DO treats the code as a literal;
- * CREATE FUNCTION keeps its existing structured function_body rules.
+ * The PostgreSQL patch adds function-local SET options (`SET <name> ...`)
+ * before or after a CREATE FUNCTION body. CREATE FUNCTION keeps its existing
+ * structured function_body rules; DO blocks are deferred to a follow-up PR.
  *
  * On an upstream bump: re-fetch the pinned grammar.js and grammar/, re-apply the
  * patches, regenerate, re-run test/corpus plus upstream's corpus -- and drop each
