@@ -411,8 +411,12 @@ bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const
                                 const CBMFileResult *file, const cbm_gbuf_t *graph, const char *rel,
                                 const cbm_resolution_t *res, const char **keys, const char **vals,
                                 int count);
+/* Whether the declared calling file (cbm_registry_caller_file_begin) imports `local` straight
+ * from the file `target`, not through another one that passes it on. `local` is borrowed
+ * until that file ends: the IMPORTS edges are looked through once for each name. */
+bool cbm_js_imports_straight_from(const char *project, const char *local, const char *target);
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
-/* Imports and questions looked at to tell which names bind a whole module. */
+/* Imports, IMPORTS edges and questions looked at by these two rules. */
 uint64_t cbm_registry_test_js_module_name_work(void);
 #endif
 /* JS/TS #3406: a bare callee a flat `const { m: c } = require('./x')` binds (in
@@ -3033,8 +3037,18 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      none of that number of arguments (#3695), and pattern variables have
  *      their types (#3721). An index built before holds other edges for its
  *      unchanged files, so it rebuilds once on upgrade.
+ *  103: TypeScript and JavaScript: an import is the definition it names under
+ *      any name and through any number of files, as a call, an element, a type,
+ *      a base class, a decorator or a value (#3522, #3600), and one that binds
+ *      no name is none. A bare call of a global has no edge to a method of the
+ *      name (#3680), nor `Logger.create()` to a function beside the class
+ *      Logger. `<Ns.Part />` uses or calls the definition that Ns names, also
+ *      outside of functions, and nothing by its last name alone. An axios
+ *      client has its base URL from static expressions (#3597). An index built
+ *      before holds other edges for its unchanged files, so it rebuilds once on
+ *      upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 102 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 103 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

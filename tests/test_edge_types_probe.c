@@ -683,6 +683,12 @@ static int et_tsx_outside_run(int parallel) {
         {"Member.tsx",
          ET_NS "export const page = { body: { render() { return <Pages.Info />; } } };\n"},
         {"Field.tsx", ET_NS "export class Panel { field = () => <Pages.Info />; }\n"},
+        /* the file has the part's name itself: another component's, its wrapper's */
+        {"Named.tsx", ET_NS "import { Info, Home } from './other';\n"
+                            "const el = [<Pages.Info />, <Pages.Home />];\n"},
+        {"Wrapper.tsx", ET_NS "export const Info = wrap(() => <Pages.Info />);\n"},
+        {"NamedPackage.tsx", "import * as Pages from '@x/pages';\n"
+                             "import { Info } from './other';\nconst el = <Pages.Info />;\n"},
         {"Hidden.tsx", ET_NS "export const App = wrap((Pages: any) => <Pages.Info />);\n"},
         {"Package.tsx", "import * as Pages from '@x/pages';\nconst el = <Pages.Info />;\n"},
     };
@@ -693,18 +699,21 @@ static int et_tsx_outside_run(int parallel) {
         {"Default.tsx", "Default.tsx", "pages/About.tsx", "About"},
         {"Wrapped.tsx", "Wrapped.tsx", "pages/About.tsx", "About"},
         {"site/index.tsx", "site/index.tsx", "pages/About.tsx", "About"},
+        {"Named.tsx", "Named.tsx", "pages/About.tsx", "About"},
+        {"Wrapper.tsx", "Wrapper.tsx", "pages/About.tsx", "About"},
         {"Member.tsx", "render", "pages/About.tsx", "About"},
         {"Field.tsx", "field", "pages/About.tsx", "About"},
         {"Field.tsx", "Field.tsx", "Field.tsx", "field"},
     };
-    static const EtLink calls[] = {{"Routes.tsx", "Routes.tsx", "pages/Home.tsx", "Home"}};
+    static const EtLink calls[] = {{"Routes.tsx", "Routes.tsx", "pages/Home.tsx", "Home"},
+                                   {"Named.tsx", "Named.tsx", "pages/Home.tsx", "Home"}};
     const int n = (int)(sizeof(files) / sizeof(files[0]));
     EtProj lp;
     cbm_store_t *store =
         parallel ? et_index_parallel(&lp, files, n) : et_index_files(&lp, files, n);
     int ok = et_links_exact(store, lp.project, "USAGE", NULL, uses,
                             (int)(sizeof(uses) / sizeof(uses[0])));
-    ok = et_links_exact(store, lp.project, "CALLS", NULL, calls, 1) && ok;
+    ok = et_links_exact(store, lp.project, "CALLS", NULL, calls, 2) && ok;
     et_cleanup(&lp, store);
     return ok;
 }

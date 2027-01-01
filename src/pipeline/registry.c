@@ -642,6 +642,8 @@ static CBM_TLS const char *_caller_file = NULL;
  * first question (js_import_is_module) and borrowed from the file's result. */
 static CBM_TLS CBMHashTable *_js_module_names = NULL;
 static CBM_TLS const CBMFileResult *_js_module_names_of = NULL;
+/* And whether a name is imported straight from its target (cbm_js_imports_straight_from). */
+static CBM_TLS CBMHashTable *_js_straight = NULL;
 
 static void js_module_names_drop(void) {
     cbm_ht_free(_js_module_names);
@@ -649,14 +651,20 @@ static void js_module_names_drop(void) {
     _js_module_names_of = NULL;
 }
 
-void cbm_registry_caller_file_begin(const cbm_gbuf_t *gbuf, const char *rel_path) {
+static void js_import_answers_drop(void) {
     js_module_names_drop();
+    cbm_ht_free(_js_straight);
+    _js_straight = NULL;
+}
+
+void cbm_registry_caller_file_begin(const cbm_gbuf_t *gbuf, const char *rel_path) {
+    js_import_answers_drop();
     _caller_graph = rel_path ? gbuf : NULL;
     _caller_file = gbuf ? rel_path : NULL;
 }
 
 void cbm_registry_caller_file_end(void) {
-    js_module_names_drop();
+    js_import_answers_drop();
     _caller_graph = NULL;
     _caller_file = NULL;
 }
@@ -3622,6 +3630,46 @@ static bool js_import_is_module(const CBMFileResult *file, const char *local) {
         }
     }
     return false;
+}
+
+static bool js_has_straight_import(const char *project, const char *local, const char *target) {
+    const cbm_gbuf_node_t *file = cbm_pipeline_file_node(_caller_graph, project, _caller_file);
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    char binds[CBM_SZ_256];
+    int n = snprintf(binds, sizeof(binds), "\"local_name\":\"%s\"", local);
+    if (!file || n <= 0 || (size_t)n >= sizeof(binds) ||
+        cbm_gbuf_find_edges_by_source_type(_caller_graph, file->id, "IMPORTS", &edges, &count) !=
+            0) {
+        return false;
+    }
+    for (int i = 0; i < count; i++) {
+        JS_MODULE_NAME_WORK();
+        const cbm_gbuf_node_t *to = cbm_gbuf_find_by_id(_caller_graph, edges[i]->target_id);
+        if (to && to->file_path && strcmp(to->file_path, target) == 0 &&
+            edges[i]->properties_json && strstr(edges[i]->properties_json, binds)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool cbm_js_imports_straight_from(const char *project, const char *local, const char *target) {
+    static const char yes[] = "y";
+    static const char no[] = "n";
+    if (!_caller_graph || !_caller_file || !local || !target) {
+        return false;
+    }
+    JS_MODULE_NAME_WORK();
+    _js_straight = _js_straight ? _js_straight : cbm_ht_create(CBM_SZ_16);
+    const char *known = _js_straight ? cbm_ht_get(_js_straight, local) : NULL;
+    if (!known) {
+        known = js_has_straight_import(project, local, target) ? yes : no;
+        if (_js_straight) {
+            cbm_ht_set(_js_straight, local, (void *)known);
+        }
+    }
+    return known == yes;
 }
 
 /* `Logger.create()` with the class Logger of the imported module: what the import map
