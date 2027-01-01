@@ -61,9 +61,9 @@ typedef struct {
     const char *enclosing_func_qn;  // current function being walked, NULL at module scope
     const char *enclosing_class_qn; // current class for `this` resolution
 
-    // An element outside of every function walked with its own QN. The extractor recorded who
-    // calls it there (element_calls, NULL in the per-file run), and that is the caller of the
-    // row. With elements_only no other row is written.
+    // The extractor recorded who calls an element (element_calls, NULL in the per-file run),
+    // and that is the caller of its row, in a function and outside of every one. With
+    // elements_only no other row is written.
     struct TsElementCall *element_calls;
     int element_call_count;
     const char *element_caller_qn;

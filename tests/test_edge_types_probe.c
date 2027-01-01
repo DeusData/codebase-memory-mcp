@@ -886,6 +886,58 @@ TEST(calls_jsx_whatever_the_path_reminds_of) {
     PASS();
 }
 
+/* Object members that share a name are callers of their own (CBM_JS_CALLBACK_QN_SUFFIX): an
+ * element, bare or with a dot, is called from the one it stands in. */
+static int et_tsx_member_calls(cbm_store_t *store, const char *project, const char *caller,
+                               const char *target) {
+    cbm_edge_t *edges = NULL;
+    int n = 0;
+    int hits = 0;
+    if (!store || cbm_store_find_edges_by_type(store, project, "CALLS", &edges, &n) != CBM_STORE_OK)
+        return -1;
+    for (int i = 0; i < n; i++) {
+        cbm_node_t src = {0};
+        cbm_node_t tgt = {0};
+        if (cbm_store_find_node_by_id(store, edges[i].source_id, &src) == CBM_STORE_OK &&
+            cbm_store_find_node_by_id(store, edges[i].target_id, &tgt) == CBM_STORE_OK) {
+            const char *dot = strrchr(src.qualified_name, '.');
+            hits += dot && strcmp(dot + 1, caller) == 0 && strcmp(tgt.name, target) == 0;
+            cbm_node_free_fields(&src);
+            cbm_node_free_fields(&tgt);
+        }
+    }
+    cbm_store_free_edges(edges, n);
+    return hits;
+}
+
+TEST(calls_jsx_from_members_that_share_a_name) {
+    static const EtFile files[] = {
+        {"ui.tsx",
+         "export function One() { return <i />; }\nexport function Two() { return <i />; }\n"
+         "export function Three() { return <i />; }\n"},
+        {"app.tsx", "import { One, Two, Three } from './ui';\nimport * as Ui from './ui';\n"
+                    "export const a = { render() { return <One />; } };\n"
+                    "export const b = { render: () => <Ui.Two /> };\n"
+                    "export const c = { render() { return <Three />; } };\n"},
+    };
+    for (int parallel = 0; parallel < 2; parallel++) {
+        EtProj lp;
+        cbm_store_t *store =
+            parallel ? et_index_parallel(&lp, files, 2) : et_index_files(&lp, files, 2);
+        int first = et_tsx_member_calls(store, lp.project, "render#callback1", "One");
+        int second = et_tsx_member_calls(store, lp.project, "render#callback2", "Two");
+        int last = et_tsx_member_calls(store, lp.project, "render", "Three");
+        int moved = et_tsx_member_calls(store, lp.project, "render", "One") +
+                    et_tsx_member_calls(store, lp.project, "render", "Two");
+        et_cleanup(&lp, store);
+        ASSERT_EQ(first, 1);
+        ASSERT_EQ(second, 1);
+        ASSERT_EQ(last, 1);
+        ASSERT_EQ(moved, 0);
+    }
+    PASS();
+}
+
 /* A bare element names what it uses. Where that is an object, as wrappers give one, no
  * call can be drawn, and the use stays. */
 TEST(usage_jsx_bare_element_without_a_call) {
@@ -3660,6 +3712,7 @@ SUITE(edge_types_probe) {
     RUN_TEST(usage_jsx_part_of_a_namespace_parallel);
     RUN_TEST(usage_jsx_part_outside_of_functions_sequential);
     RUN_TEST(usage_jsx_part_outside_of_functions_parallel);
+    RUN_TEST(calls_jsx_from_members_that_share_a_name);
     RUN_TEST(calls_jsx_whatever_the_path_reminds_of);
     RUN_TEST(calls_jsx_once_for_an_element);
     RUN_TEST(calls_jsx_of_a_class);
