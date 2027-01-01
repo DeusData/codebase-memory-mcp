@@ -49728,6 +49728,52 @@ TEST(pipeline_cpp_field_call_binds_only_from_its_own_class) {
     PASS();
 }
 
+/* A call by the last name of `namespace outer::Joined {}` from inside `outer`
+ * reaches its function, as it does for `namespace outer { namespace Split {} }`. */
+static int cpp_joined_namespace_call(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppjoined_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    th_write_file(TH_PATH(tmp, "src/api.hpp"),
+                  "namespace outer::Joined { void jfree(int); struct J { static void make(); }; }\n"
+                  "namespace outer { namespace Split { void sfree(int); } }\n");
+    th_write_file(TH_PATH(tmp, "src/api.cpp"),
+                  "#include \"api.hpp\"\n"
+                  "namespace outer::Joined { void jfree(int) {} void J::make() {} }\n"
+                  "namespace outer { namespace Split { void sfree(int) {} } }\n");
+    th_write_file(TH_PATH(tmp, "src/use.cpp"), "#include \"api.hpp\"\n"
+                                               "namespace outer {\n"
+                                               "void use_joined() { Joined::jfree(1); }\n"
+                                               "void use_type() { Joined::J::make(); }\n"
+                                               "void use_split() { Split::sfree(1); }\n"
+                                               "}\n");
+    py_write_padding(tmp, "nspad", parallel);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cppjoined.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    int split = labeled_edge_count(store, project, "CALLS", "use_split", "sfree", "Function");
+    int joined = labeled_edge_count(store, project, "CALLS", "use_joined", "jfree", "Function");
+    bool typed = cross_file_call_has_strategy(store, project, "use_type", "make", "lsp_scoped");
+    cbm_store_close(store);
+    cbm_pipeline_free(p);
+    th_cleanup(tmp);
+    ASSERT_EQ(split, 1);
+    ASSERT_EQ(joined, 1);
+    ASSERT_TRUE(typed);
+    return 0;
+}
+
+TEST(pipeline_cpp_joined_namespace_call_reaches_its_function) {
+    ASSERT_EQ(cpp_joined_namespace_call(false), 0);
+    ASSERT_EQ(cpp_joined_namespace_call(true), 0);
+    PASS();
+}
+
 TEST(pipeline_cpp_system_include_never_targets_a_project_symbol) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppsysinc_XXXXXX");
@@ -64711,6 +64757,7 @@ SUITE(pipeline_e) {
     RUN_TEST(pipeline_cpp_member_call_through_value_or_pointer_never_binds_a_free_function);
     RUN_TEST(pipeline_cpp_system_include_never_targets_a_project_symbol);
     RUN_TEST(pipeline_cpp_field_call_binds_only_from_its_own_class);
+    RUN_TEST(pipeline_cpp_joined_namespace_call_reaches_its_function);
     RUN_TEST(pipeline_c_include_targets_the_named_file_whatever_its_extension);
     RUN_TEST(pipeline_cpp_call_through_optional_pointer_reaches_the_out_of_line_method);
     RUN_TEST(pipeline_cpp_signature_type_resolves_to_the_class_of_its_own_module);

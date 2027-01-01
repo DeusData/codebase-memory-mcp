@@ -1205,6 +1205,43 @@ bool cbm_kind_in_set(TSNode node, const char **types) {
     return kind_in_set_strcmp(node, (const char *const *)types);
 }
 
+static bool cpp_namespace_name_byte(unsigned char c) {
+    enum { NON_ASCII = 0x80 };
+    return isalnum(c) || c == '_' || c == '$' || c >= NON_ASCII;
+}
+
+char *cbm_cpp_namespace_segments(CBMArena *a, char *name) {
+    if (!name || !strstr(name, "::")) {
+        return name;
+    }
+    char *out = cbm_arena_alloc(a, strlen(name) + 1); /* "::" shrinks to "." */
+    if (!out) {
+        return name;
+    }
+    size_t len = 0;
+    for (const char *at = name; *at;) {
+        if (!cpp_namespace_name_byte((unsigned char)*at)) {
+            at++;
+            continue;
+        }
+        const char *word = at;
+        while (cpp_namespace_name_byte((unsigned char)*at)) {
+            at++;
+        }
+        size_t word_len = (size_t)(at - word);
+        if (word_len == strlen("inline") && memcmp(word, "inline", word_len) == 0) {
+            continue;
+        }
+        if (len) {
+            out[len++] = '.';
+        }
+        memcpy(out + len, word, word_len);
+        len += word_len;
+    }
+    out[len] = '\0';
+    return len ? out : name;
+}
+
 bool cbm_is_namespace_scope_kind(CBMLanguage lang, const char *kind) {
     if (!kind) {
         return false;
