@@ -465,6 +465,8 @@ const char *cbm_registry_resolve_python_class_body_base(const cbm_registry_t *r,
                                                         const char *base, CBMLanguage lang);
 #ifdef CBM_ENABLE_TEST_SEAMS
 void cbm_pxc_test_import_probe_fail_after(int successful_allocations);
+/* Slots this thread has looked at while joining unresolved sites to calls, cumulative. */
+uint64_t cbm_pipeline_test_unresolved_carrier_probes(void);
 #endif
 
 /* ── Shared pipeline constants ─────────────────────────────────── */
@@ -2955,8 +2957,16 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      argument of a library class (#3611) (py_lsp.c, extract_defs.c,
  *      registry.c, pass_lsp_cross.c). An index built before holds the old calls
  *      for its unchanged files, so it rebuilds once on upgrade.
+ *  97: an `unresolved_calls` coverage row is stored in a compact form whose
+ *      header names the callees and candidates of the sites past the row's
+ *      limit (store/coverage_detail.c), so a row cut at its limit no longer
+ *      yields the empty "may be any" candidate (unless those names outgrow
+ *      their own budget). An index built before keeps that candidate for its
+ *      unchanged files, and an older build would read a compact row's sites
+ *      as that candidate, so the index rebuilds once on upgrade and on
+ *      downgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 96 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 97 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

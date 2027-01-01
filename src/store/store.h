@@ -908,6 +908,12 @@ int cbm_store_coverage_get_unresolved_path(cbm_store_t *s, const char *project,
 int cbm_store_unresolved_calls_by_leaf(cbm_store_t *s, const char *project, const char *leaf,
                                        bool include_tests, int offset, int cap,
                                        cbm_unresolved_call_t **out, int *count, int *total);
+/* Whether a file that lists only part of its sites may have one of that name: it
+ * names one, listed or dropped, or it does not say which it drops. The page
+ * above may then miss some, and a dropped site may call any function of that
+ * name. Names are compared as written. *out is also true on failure. */
+int cbm_store_unresolved_leaf_incomplete(cbm_store_t *s, const char *project, const char *leaf,
+                                         bool *out);
 void cbm_store_unresolved_calls_free(cbm_unresolved_call_t *rows, int count);
 /* Indexed candidate existence; truncated/malformed evidence also returns true
  * because omitted candidates cannot prove an exact inbound total. */
