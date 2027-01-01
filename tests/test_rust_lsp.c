@@ -7806,7 +7806,7 @@ TEST(rustlsp_value_inside_a_value_stays_in_bounds) {
                   {"(if c { ", "} else { s }).p"},
                   {"(", ", 1).0.p"},
                   {"[", "][0].p"},
-                  {"id(", ").p"}};
+                  {"Box::new(", ").p"}};
     int failed = 0;
     for (size_t shape = 0; shape < sizeof(shapes) / sizeof(shapes[0]); shape++) {
         uint64_t work[2];
@@ -7815,7 +7815,7 @@ TEST(rustlsp_value_inside_a_value_stays_in_bounds) {
             char src[CAP];
             const int levels = i ? SHORT * TIMES : SHORT;
             int pos = snprintf(src, sizeof(src),
-                               "struct S { p: Box<S>, x: i32 }\nfn id<T>(t: &T) -> &T { t }\n"
+                               "struct S { p: Box<S>, x: i32 }\n"
                                "fn g(s: &S, c: bool) -> i32 { %ss%s.x }\n"
                                "fn f(s: &S, c: bool) -> i32 {\n    ",
                                shapes[shape].open, shapes[shape].close);
