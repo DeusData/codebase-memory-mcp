@@ -11,7 +11,9 @@
  */
 
 #include "rust_cargo.h"
+#include "../resolve_stats.h"
 #include <stdbool.h>
+#include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 
@@ -314,6 +316,7 @@ void cbm_cargo_parse(CBMArena* arena, const char* src, int src_len,
     int from = 0;
     /* Default: pre-header content treated as [package]. */
     const char* section = "package";
+    int sub_dep = -1; /* the entry of the current `[dependencies.x]` table */
 
     while (from < src_len) {
         from = skip_ws_and_comment(src, src_len, from);
@@ -323,10 +326,11 @@ void cbm_cargo_parse(CBMArena* arena, const char* src, int src_len,
             from = parse_section(arena, src, src_len, from, &hdr);
             section = hdr ? hdr : "";
             const char* sub = cargo_deps_subtable(section);
+            sub_dep = -1;
             if (sub && out->dep_count < CBM_CARGO_MAX_DEPS) {
                 out->deps[out->dep_count].name = sub;
                 out->deps[out->dep_count].path = NULL;
-                out->dep_count++;
+                sub_dep = out->dep_count++;
             }
             continue;
         }
@@ -345,10 +349,10 @@ void cbm_cargo_parse(CBMArena* arena, const char* src, int src_len,
             const char* key = NULL;
             int kv = parse_key(arena, src, src_len, from, &key);
             kv = skip_ws_and_comment(src, src_len, kv);
-            if (key && strcmp(key, "path") == 0 && kv < src_len && src[kv] == '=' &&
-                out->dep_count > 0) {
+            if (key && strcmp(key, "path") == 0 && kv < src_len && src[kv] == '=' && sub_dep >= 0) {
+                /* beyond the limit the table was not added: nothing to set */
                 kv = skip_ws_and_comment(src, src_len, kv + 1);
-                from = parse_string(arena, src, src_len, kv, &out->deps[out->dep_count - 1].path);
+                from = parse_string(arena, src, src_len, kv, &out->deps[sub_dep].path);
             } else {
                 from = skip_kv(arena, src, src_len, from);
             }
@@ -481,16 +485,45 @@ bool cbm_cargo_qn_root_is_external(const CBMCargoManifest* m, const char* qn) {
     return declared;
 }
 
+/* `a` against `len` bytes of `b`, with `-` and `_` alike. */
+static int cargo_name_cmp(const char *a, const char *b, size_t len) {
+    for (size_t k = 0; k < len; k++) {
+        unsigned char x = (unsigned char)(a[k] == '-' ? '_' : a[k]);
+        unsigned char y = (unsigned char)(b[k] == '-' ? '_' : b[k]);
+        if (x != y || !x) {
+            return x < y ? -1 : x > y ? 1 : 0;
+        }
+    }
+    return a[len] ? 1 : 0;
+}
+
 /* Is `len` bytes of `name` a registry dependency of the member whose
- * directory holds the module `caller`? */
+ * directory holds the module `caller`? The dependencies are sorted by name
+ * (cbm_cargo_index_member_deps): only the run of that name is looked at. */
 static bool cargo_member_dep_in(const CBMCargoManifest *m, const char *name, size_t len,
                                 const char *caller) {
-    for (int i = 0; m && caller && len && i < m->member_dep_count; i++) {
-        const char *n = m->member_deps[i].name;
+    if (!m || !caller || !len || !m->member_dep_count) {
+        return false;
+    }
+    int lo = 0;
+    int hi = m->member_dep_count;
+    while (lo < hi) {
+        cbm_resolve_stats_add(CBM_RESOLVE_STAT_CARGO_DEP_STEPS, 1);
+        int mid = lo + (hi - lo) / 2;
+        if (cargo_name_cmp(m->member_deps[mid].name, name, len) < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    for (int i = lo; i < m->member_dep_count; i++) {
+        cbm_resolve_stats_add(CBM_RESOLVE_STAT_CARGO_DEP_STEPS, 1);
+        if (cargo_name_cmp(m->member_deps[i].name, name, len) != 0) {
+            break;
+        }
         const char *dir = m->member_deps[i].path; /* the member's module */
         size_t dir_len = dir ? strlen(dir) : 0;
-        if (n && strlen(n) == len && cargo_name_equals(n, name, len) && dir_len &&
-            strncmp(caller, dir, dir_len) == 0 && caller[dir_len] == '.') {
+        if (dir_len && strncmp(caller, dir, dir_len) == 0 && caller[dir_len] == '.') {
             return true;
         }
     }
@@ -508,6 +541,20 @@ bool cbm_cargo_qn_root_is_external_in(const CBMCargoManifest *m, const char *qn,
     const char *root = qn[0] == '.' ? qn + 1 : qn;
     const char *dot = strchr(root, '.');
     return dot && cargo_member_dep_in(m, root, (size_t)(dot - root), caller);
+}
+
+static int cargo_dep_sort_cmp(const void *a, const void *b) {
+    const CBMCargoDep *x = a;
+    const CBMCargoDep *y = b;
+    int c = cargo_name_cmp(x->name, y->name, strlen(y->name));
+    return c ? c : strcmp(x->path ? x->path : "", y->path ? y->path : "");
+}
+
+void cbm_cargo_index_member_deps(CBMCargoManifest *m) {
+    if (m && m->member_dep_count > 1) {
+        qsort(m->member_deps, (size_t)m->member_dep_count, sizeof(*m->member_deps),
+              cargo_dep_sort_cmp);
+    }
 }
 
 bool cbm_cargo_is_known_dep_in(const CBMCargoManifest *m, const char *head, const char *caller) {
