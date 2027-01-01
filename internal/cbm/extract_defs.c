@@ -6555,6 +6555,10 @@ static char *resolve_param_name(CBMArena *a, TSNode param, const char *source) {
         if (ts_node_is_null(nm)) {
             nm = ts_node_child_by_field_name(param, TS_FIELD("pattern"));
         }
+        if (ts_node_is_null(nm) && strcmp(pk, "typed_parameter") == 0) {
+            /* Python `x: int`: the grammar names no field for the identifier. */
+            nm = ts_node_named_child(param, 0);
+        }
         if (!ts_node_is_null(nm)) {
             if (strcmp(ts_node_type(nm), "identifier") == 0 ||
                 strcmp(ts_node_type(nm), "simple_identifier") == 0) {
@@ -12218,6 +12222,11 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
             }
         }
     }
+    // Kotlin: `interface`, `fun interface` and `sealed interface` parse to
+    // `class_declaration` too, told apart only by the keyword token.
+    if (ctx->language == CBM_LANG_KOTLIN && is_jvm_interface(node)) {
+        label = "Interface";
+    }
     // F#: a `type_definition` that has a primary constructor (`type Foo(...) =`)
     // or an `inherit` clause is an OOP class, not a plain type alias. Label it
     // "Class" so it is registered as a resolvable inheritance target (the graph
@@ -12816,6 +12825,24 @@ static TSNode resolve_method_name(TSNode child, CBMLanguage lang) {
     return null_node;
 }
 
+/* C#: whether a parameter list is that of an extension method (`this S s`
+ * first). `x.Ext(1)` passes `s` before the parentheses and `C.Ext(x, 1)` inside
+ * them, so a parameter's place in the list is not its place in every call. */
+static bool cs_params_are_extension(CBMArena *a, TSNode params, const char *source) {
+    TSNode first = cbm_find_child_by_kind(params, "parameter");
+    if (ts_node_is_null(first)) {
+        return false;
+    }
+    uint32_t nc = ts_node_child_count(first);
+    for (uint32_t i = 0; i < nc; i++) {
+        const char *text = cbm_node_text(a, ts_node_child(first, i), source);
+        if (text && strcmp(text, "this") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Push a single method definition with a pre-resolved name (for members whose
 // name is not a tree node, e.g. VB.NET `Sub New` constructors).
 static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class_node,
@@ -12892,6 +12919,9 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
     TSNode params = find_function_params(child, ctx->language);
     if (!ts_node_is_null(params)) {
         def.signature = cbm_node_text(a, params, ctx->source);
+        if (ctx->language != CBM_LANG_CSHARP || !cs_params_are_extension(a, params, ctx->source)) {
+            def.param_names = extract_param_names(a, params, ctx->source, ctx->language);
+        }
         def.param_types = extract_param_types(a, params, ctx->source, ctx->language);
         def.signature_param_types =
             extract_signature_param_types(a, params, ctx->source, ctx->language, true,
@@ -13444,6 +13474,7 @@ static void extract_rust_impl(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec
         TSNode params = ts_node_child_by_field_name(child, TS_FIELD("parameters"));
         if (!ts_node_is_null(params)) {
             def.signature = cbm_node_text(a, params, ctx->source);
+            def.param_names = extract_param_names(a, params, ctx->source, ctx->language);
             def.param_types = extract_param_types(a, params, ctx->source, ctx->language);
             def.signature_param_types = extract_signature_param_types(
                 a, params, ctx->source, ctx->language, true, &def.signature_param_count,

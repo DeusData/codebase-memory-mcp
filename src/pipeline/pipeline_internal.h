@@ -13,6 +13,7 @@
 #include "graph_buffer/graph_buffer.h"
 #include "store/store.h"
 #include "discover/discover.h"
+#include "discover/discover_policy_internal.h" /* the safety core */
 #include "discover/userconfig.h"
 #include "discover/test_conventions.h"
 #include "git/git_context.h"
@@ -464,6 +465,8 @@ const char *cbm_registry_resolve_python_class_body_base(const cbm_registry_t *r,
                                                         const char *base, CBMLanguage lang);
 #ifdef CBM_ENABLE_TEST_SEAMS
 void cbm_pxc_test_import_probe_fail_after(int successful_allocations);
+/* Slots this thread has looked at while joining unresolved sites to calls, cumulative. */
+uint64_t cbm_pipeline_test_unresolved_carrier_probes(void);
 #endif
 
 /* ── Shared pipeline constants ─────────────────────────────────── */
@@ -1027,6 +1030,21 @@ static inline int cbm_pipeline_relpath_is_excluded(const char *rel_path, char *c
         }
     }
     return 0;
+}
+
+/* The one rule by which a walker of the repository leaves out a directory. The
+ * list of discovery's exclusions decides: it holds the built-in skips, the
+ * ignore files and every .cbmignore negation. The safety core (.git,
+ * node_modules, worktrees) is left out whatever the list says. NULL: no
+ * discovery ran (a frozen build from a file list), so the built-in names do. */
+static inline bool cbm_pipeline_walk_skips_dir(const char *name, const char *rel_path,
+                                               char *const *excluded_dirs, int excluded_count) {
+    if (cbm_discover_is_safety_core_directory(name)) {
+        return true;
+    }
+    return excluded_dirs
+               ? cbm_pipeline_relpath_is_excluded(rel_path, excluded_dirs, excluded_count) != 0
+               : cbm_should_skip_dir(name, CBM_MODE_FULL);
 }
 
 /* Diagrams (pass_diagrams.c). The DEFINES edge from a Diagram's or a
@@ -2960,7 +2978,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      read (c_sharp/scanner.c, #1801), and a call in a nested Java block has
  *      one record (java_lsp.c). An index built before lacks the first two for
  *      its unchanged files, so it rebuilds once on upgrade.
- *  95: Python calls: super() reaches a base class of another file and is no guess
+ *  95: Perl `use` and `require` lead to the file of the module
+ *      (extract_imports.c, include_path.c, #2949), a Kotlin interface is an
+ *      Interface node (extract_defs.c, #1557), and a method records its
+ *      parameter names (#514). An index built before lacks these for its
+ *      unchanged files, so it rebuilds once on upgrade.
+ *  96: Python calls: super() reaches a base class of another file and is no guess
  *      (#3609), a guess by name does not lead into tests or to another class
  *      than the one named (#3592), every elif and else clause is walked with
  *      types (#3591), as is the body of a lambda (#3612), and more values have a
@@ -2970,8 +2993,16 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      argument of a library class (#3611) (py_lsp.c, extract_defs.c,
  *      registry.c, pass_lsp_cross.c). An index built before holds the old calls
  *      for its unchanged files, so it rebuilds once on upgrade.
+ *  97: an `unresolved_calls` coverage row is stored in a compact form whose
+ *      header names the callees and candidates of the sites past the row's
+ *      limit (store/coverage_detail.c), so a row cut at its limit no longer
+ *      yields the empty "may be any" candidate (unless those names outgrow
+ *      their own budget). An index built before keeps that candidate for its
+ *      unchanged files, and an older build would read a compact row's sites
+ *      as that candidate, so the index rebuilds once on upgrade and on
+ *      downgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 95 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 97 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

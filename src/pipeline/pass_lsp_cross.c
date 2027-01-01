@@ -35,6 +35,7 @@
 #include "lsp/ruby_lsp.h"
 #include "lsp/rust_lsp.h"
 #include "lsp/rust_cargo.h"
+#include "lsp/lsp_work.h"
 #include "doclink.h"            /* CBM_DOCLINK_TS_SCOPE_TAG */
 #include "pipeline/doc_links.h" /* cbm_doclink_scope_t */
 #include "graph_buffer/graph_buffer.h"
@@ -2087,8 +2088,8 @@ static const char *pxc_go_mask_field_types(CBMArena *arena, const char *field_de
 }
 
 /* Python: a class's field_defs with each name its body binds (other than its
- * nested definitions) added as `name:` -- an attribute of unknown type the
- * registrar skips (py_split_field_defs keeps typed fields only). The names
+ * nested definitions) added as `name:` -- an attribute of unknown type, which
+ * the registrar keeps as such (py_split_field_defs). The names
  * decide this file's identities (type_scope.h), so they must be part of its
  * stored row, which the incremental planner compares. */
 static const char *pxc_py_add_class_bindings(CBMArena *arena, const char *field_defs,
@@ -2815,6 +2816,7 @@ static bool pxc_python_binds_root(const char *path, const char *local) {
 /* Whether every import that binds `local` is a plain `import local.x`: they all
  * bind one package. */
 static bool pxc_python_one_root(const CBMFileResult *result, const char *local) {
+    CBM_LSP_WORK(result->imports.count);
     for (int i = 0; i < result->imports.count; i++) {
         const CBMImport *imp = &result->imports.items[i];
         if (imp->local_name && imp->module_path && strcmp(imp->local_name, local) == 0 &&
@@ -4446,14 +4448,18 @@ static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const cbm_python_pa
     /* IMPORTS edges are best-effort graph relationships. The cross-LSP still
      * has the authoritative extraction metadata in both sequential and
      * parallel caches, so a missing edge must not erase an otherwise exact
-     * Python import. Add only locals not already represented by an edge. */
+     * Python import. Add only locals not already represented by an edge. The
+     * answer is the same for every import of a local: it is asked once. */
+    CBMHashTable *asked = metadata_count > 0 ? cbm_ht_create(0) : NULL;
     for (int i = 0; i < metadata_count; i++) {
         const CBMImport *imp = &result->imports.items[i];
         if (!imp->local_name || !imp->local_name[0] || !imp->module_path ||
             (!include_type_only && !cbm_import_binds_runtime_name(imp)) ||
+            cbm_ht_has(asked, imp->local_name) ||
             pxc_import_map_has_local(keys, count, imp->local_name)) {
             continue;
         }
+        cbm_ht_set(asked, imp->local_name, asked);
         bool ambiguous = false;
         const char *path = pxc_unique_import_path(result, imp->local_name, &ambiguous);
         /* the engine's map: several `import a.x` bind the package a */
@@ -4485,6 +4491,7 @@ static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const cbm_python_pa
         vals[count] = value;
         count++;
     }
+    cbm_ht_free(asked);
     *out_keys = keys;
     *out_vals = vals;
     *out_count = count;

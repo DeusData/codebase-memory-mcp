@@ -1,6 +1,6 @@
 /*
  * test_include_path.c -- the path rule (src/pipeline/include_path.h): which
- * indexed file a CFML, Protobuf or Make import names.
+ * indexed file a CFML, Protobuf, Make or Perl import names.
  */
 #include "../src/foundation/compat.h"
 #include "../src/foundation/log.h"
@@ -3844,7 +3844,151 @@ TEST(include_path_dart_answers_spread_colliding_names) {
     PASS();
 }
 
+/* A Perl module name is the path below a directory of @INC: the nearest `lib`
+ * at or above the importer, the importer's directory, then the one indexed file
+ * that ends with it. */
+TEST(include_path_perl_module_rule) {
+    static const char *const files[] = {"lib/My/Other.pm", "lib/My/Carp.pm",   "lib/Top.pm",
+                                        "t/lib/Top.pm",    "MyApp/strict.pm",  "src/perl/A/B.pm",
+                                        "scripts/run.pl",  "scripts/Util.pm",  "old/Util.pm",
+                                        "one/lib/D/X.pm",  "two/lib/D/X.pm",   "p/E/Y.pm",
+                                        "q/E/Y.pm",        "tools/common.pl",  "w/Self.pm",
+                                        "a/My/Other.py",   NULL};
+    static const struct {
+        const char *rel, *name, *want; /* want NULL: no file */
+    } cases[] = {
+        {"lib/My/R.pm", "My::Other", "lib/My/Other.pm"},
+        {"bin/tool", "My::Other", "lib/My/Other.pm"},
+        {"lib/My/R.pm", "My/Other.pm", "lib/My/Other.pm"},
+        /* the nearest lib, not the other file that ends with the name */
+        {"scripts/run.pl", "Top", "lib/Top.pm"},
+        {"t/lib/T.pm", "Top", "t/lib/Top.pm"},
+        {"one/lib/D/Z.pm", "D::X", "one/lib/D/X.pm"},
+        {"two/bin/x.pl", "D::X", "two/lib/D/X.pm"},
+        {"scripts/run.pl", "D::X", NULL},
+        /* beside the importer; elsewhere two files end with it */
+        {"scripts/run.pl", "Util", "scripts/Util.pm"},
+        {"lib/My/R.pm", "Util", NULL},
+        /* any other root, when one file ends with the path */
+        {"scripts/run.pl", "A::B", "src/perl/A/B.pm"},
+        {"scripts/run.pl", "common.pl", "tools/common.pl"},
+        {"scripts/run.pl", "E::Y", NULL},
+        /* lib/My/Carp.pm is My::Carp and MyApp/strict.pm MyApp::strict */
+        {"lib/My/R.pm", "Carp", NULL},
+        {"scripts/run.pl", "strict", NULL},
+        /* a wrapper beside its own name does not load itself */
+        {"w/Self.pm", "Self", NULL},
+        /* no such file, another case, a version, a path outside @INC */
+        {"scripts/run.pl", "No::Such", NULL},
+        {"scripts/run.pl", "my::other", NULL},
+        {"scripts/run.pl", "5.010", NULL},
+        {"scripts/run.pl", "/abs/My/Other.pm", NULL},
+        {"scripts/run.pl", "./common.pl", NULL},
+    };
+    cbm_include_universe_t *u = ip_universe(files);
+    ASSERT_NOT_NULL(u);
+    char got[1024];
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cbm_include_path_verdict_t v =
+            ip_ask(u, CBM_LANG_PERL, cases[i].rel, cases[i].name, got, sizeof(got));
+        if (v != (cases[i].want ? CBM_INCLUDE_PATH_FILE : CBM_INCLUDE_PATH_NO_FILE) ||
+            strcmp(got, cases[i].want ? cases[i].want : "") != 0) {
+            fprintf(stderr, "  %s in %s: verdict %d, '%s'\n", cases[i].name, cases[i].rel, (int)v,
+                    got);
+            cbm_include_universe_free(u);
+            FAIL("a Perl module name goes to another file");
+        }
+    }
+    /* the Perl row's names decide no Make answer */
+    ASSERT_EQ(ip_ask(u, CBM_LANG_MAKEFILE, "Makefile", "lib/Top.pm", got, sizeof(got)),
+              CBM_INCLUDE_PATH_NONE);
+    cbm_include_universe_free(u);
+    PASS();
+}
+
+/* `use` and `require` on a real index (issue #2949): no edge on main but the
+ * one beside the importer. Then a second file of a name comes and goes. */
+static int ip_perl_route(bool parallel) {
+    char *made = th_mktempdir("cbm_ip_perl");
+    ASSERT_NOT_NULL(made);
+    char tmp[256];
+    char repo[300];
+    char kept[300];
+    char path[600];
+    snprintf(tmp, sizeof(tmp), "%s", made);
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(kept, sizeof(kept), "%s/kept.db", tmp);
+    static const char *const files[][2] = {
+        {"lib/My/Other.pm", "package My::Other;\nsub get { return 3; }\n1;\n"},
+        {"lib/My/Lazy.pm", "package My::Lazy;\nsub lazy { return 4; }\n1;\n"},
+        {"lib/My/Carp.pm", "package My::Carp;\nsub croak { return 5; }\n1;\n"},
+        {"src/perl/Far/Away.pm", "package Far::Away;\nsub far { return 6; }\n1;\n"},
+        {"lib/My/A.pm", "package My::A;\nuse strict;\nuse Carp;\nuse My::Other;\nuse Far::Away;\n"
+                        "sub a { require My::Lazy; require 'My/Lazy.pm'; }\n1;\n"},
+        {"bin/tool", "#!/usr/bin/perl\nuse My::Other;\nMy::Other::get();\n"},
+    };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", repo, files[i][0]);
+        ASSERT_EQ(th_write_file(path, files[i][1]), 0);
+    }
+    for (int i = 0; i < 60; i++) {
+        char body[64];
+        snprintf(path, sizeof(path), "%s/fill/f%02d.pl", repo, i);
+        snprintf(body, sizeof(body), "sub fill%02d { return %d; }\n", i, i);
+        ASSERT_EQ(th_write_file(path, body), 0);
+    }
+    ip_route_env(parallel, false);
+    cbm_pipeline_worker_count_test_reset();
+    int rc = ip_run(repo, kept);
+    int workers = cbm_pipeline_worker_count_test_last();
+    int other = ip_targets(kept, "lib/My/A.pm", "lib/My/Other.pm", "Module");
+    int lazy = ip_targets(kept, "lib/My/A.pm", "lib/My/Lazy.pm", "Module");
+    int far_away = ip_targets(kept, "lib/My/A.pm", "src/perl/Far/Away.pm", "Module");
+    int all = ip_targets(kept, "lib/My/A.pm", NULL, NULL);
+    int tool = ip_targets(kept, "bin/tool", "lib/My/Other.pm", "Module");
+    /* a second Far/Away.pm: which one is loaded is not known */
+    cbm_incremental_route_t r1;
+    cbm_incremental_route_t r2;
+    snprintf(path, sizeof(path), "%s/old/Far/Away.pm", repo);
+    bool same1 = th_write_file(path, "package Far::Away;\n1;\n") == 0 &&
+                 ip_kept_equals_fresh(tmp, repo, kept, 1, &r1);
+    int two = ip_targets(kept, "lib/My/A.pm", NULL, NULL);
+    bool same2 = remove(path) == 0 && ip_kept_equals_fresh(tmp, repo, kept, 2, &r2);
+    int back = ip_targets(kept, "lib/My/A.pm", "src/perl/Far/Away.pm", "Module");
+    ip_route_env(parallel, true);
+    th_cleanup(tmp);
+    ASSERT_EQ(rc, 0);
+    ASSERT_TRUE(parallel ? workers > 1 : workers == 1);
+    ASSERT_EQ(other, 1);
+    ASSERT_EQ(lazy, 1);
+    ASSERT_EQ(far_away, 1);
+    ASSERT_EQ(all, 3); /* strict and Carp are no file of the repository */
+    ASSERT_EQ(tool, 1);
+    ASSERT_TRUE(same1);
+    ASSERT_EQ(two, 2);
+    ASSERT_TRUE(same2);
+    ASSERT_EQ(back, 1);
+    return 0;
+}
+
+TEST(include_path_perl_modules_sequential) {
+    if (ip_perl_route(false) != 0) {
+        return 1;
+    }
+    PASS();
+}
+
+TEST(include_path_perl_modules_parallel) {
+    if (ip_perl_route(true) != 0) {
+        return 1;
+    }
+    PASS();
+}
+
 SUITE(include_path) {
+    RUN_TEST(include_path_perl_module_rule);
+    RUN_TEST(include_path_perl_modules_sequential);
+    RUN_TEST(include_path_perl_modules_parallel);
     RUN_TEST(include_path_fallback_takes_only_the_named_file_sequential);
     RUN_TEST(include_path_fallback_takes_only_the_named_file_parallel);
     RUN_TEST(include_path_swapped_spelling_names_no_file);

@@ -346,6 +346,7 @@ The install script placed beside the binary is **reported, not deleted**: uninst
 - **Structural search** (`search_graph`): regex name patterns, label filters, min/max degree, file scoping
   Use `min_in_degree` and `max_in_degree` to bound incoming links independently of total degree. For example, `search_graph(label="Function", max_in_degree=0)` includes functions that call other code but have no incoming links. Both counts use `CALLS`, `USAGE`, `CALL_REFERENCE`, `INHERITS` and `IMPLEMENTS`. Bounds are inclusive and apply before pagination. Omit the BM25 `query` parameter when using these filters.
 - **Code search** (`search_code`): graph-augmented grep over indexed files only
+- **Test callers** — `search_graph(exclude_test_callers=true)` ignores incoming links from nodes marked as tests, test suites or test helpers. The displayed incoming count and degree filters use that count. Test symbols remain searchable and outgoing counts stay unchanged. This option applies to structural searches with no BM25 `query`.
 
 ### Documentation connected to code
 
@@ -1026,8 +1027,17 @@ mode. `index_status` keeps describing the published graph and its freshness.
 | `get_file_outline` | Declaration outline of one repository-relative file in source order, with optional label filter and paging. |
 | `get_architecture` | Codebase overview: languages, packages, routes, hotspots, clusters, ADR. |
 | `search_code` | Grep-like text search within indexed project files. Several words match a line that has all of them in the given order; it is not a semantic search (use `semantic_query` of `search_graph` for that). |
-| `manage_adr` | CRUD for Architecture Decision Records (`outline`, the default, pages the headings with their line ranges; `get` reads, `update` replaces the whole document, `set_sections` rewrites only the named sections and leaves every other byte untouched, `sections` lists headings). Query modes do not wait behind a same-project reindex; writes remain serialized. |
+| `manage_adr` | CRUD for Architecture Decision Records (`outline`, the default, pages the headings with their line ranges and lists the ADR files the index found in the repository as `records`: name, title, status, file and what supersedes what; `get` reads, `update` replaces the whole document, `set_sections` rewrites only the named sections and leaves every other byte untouched, `sections` lists headings). Query modes do not wait behind a same-project reindex; writes remain serialized. |
 | `ingest_traces` | Store observed call paths or caller/callee pairs under a run label. Both endpoints must resolve to indexed symbols; unresolved names are reported. |
+
+For an inbound `trace_path` call, `include_unresolved=true` adds a separately paginated
+`unresolved_callers` list for recorded call sites whose bare callee name matches the target.
+Pass `unresolved_callers_next_offset` as `unresolved_offset` to continue the list. Each page
+contains up to `min(limit, 50)` sites. `unresolved_callers_total` counts recorded sites,
+and `callers_total` still counts confirmed graph callers. `unresolved_callers_incomplete`
+flags missing or truncated coverage. Raise the output budget if
+`unresolved_callers_requires_higher_budget` is set. If `unresolved_callers_unavailable`
+is set on an older index, reindex the project to populate the name lookup.
 
 `search_graph` uses different pattern syntax for its filters:
 

@@ -709,6 +709,56 @@ TEST(pipeline_persistence_export_failure_returns_error) {
     PASS();
 }
 
+static bool file_has_text(const char *path, const char *text) {
+    char buf[CBM_SZ_256] = "";
+    FILE *fp = cbm_fopen(path, "rb");
+    if (!fp) {
+        return false;
+    }
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    (void)fclose(fp);
+    buf[n] = '\0';
+    return strcmp(buf, text) == 0;
+}
+
+/* The export writes temporary files next to its two outputs. A file that is
+ * already there under such a name belongs to someone else and must come through
+ * unchanged, and the export must leave no temporary file of its own behind. */
+TEST(artifact_export_keeps_existing_tmp_files) {
+    setup_artifact_test();
+    create_test_db(g_db);
+
+    char dir[1100];
+    char zst_tmp[1200];
+    char meta_tmp[1200];
+    snprintf(dir, sizeof(dir), "%s/%s", g_repo, CBM_ARTIFACT_DIR);
+    ASSERT_TRUE(cbm_mkdir_p(dir, 0755));
+    snprintf(zst_tmp, sizeof(zst_tmp), "%s/%s.tmp", dir, CBM_ARTIFACT_FILENAME);
+    snprintf(meta_tmp, sizeof(meta_tmp), "%s/%s.tmp", dir, CBM_ARTIFACT_META);
+    write_text_file(zst_tmp, "first");
+    write_text_file(meta_tmp, "second");
+
+    ASSERT_EQ(cbm_artifact_export(g_db, g_repo, "test-proj", CBM_ARTIFACT_FAST), 0);
+    ASSERT_TRUE(cbm_artifact_exists(g_repo));
+    ASSERT_TRUE(file_has_text(zst_tmp, "first"));
+    ASSERT_TRUE(file_has_text(meta_tmp, "second"));
+
+    int tmp_files = 0;
+    cbm_dir_t *listing = cbm_opendir(dir);
+    ASSERT_NOT_NULL(listing);
+    for (cbm_dirent_t *entry = cbm_readdir(listing); entry; entry = cbm_readdir(listing)) {
+        size_t len = strlen(entry->name);
+        if (len > 4 && strcmp(entry->name + len - 4, ".tmp") == 0) {
+            tmp_files++;
+        }
+    }
+    cbm_closedir(listing);
+    ASSERT_EQ(tmp_files, 2);
+
+    cleanup_dir(g_tmpdir);
+    PASS();
+}
+
 /* A checkout can ship `.codebase-memory` as a symlink. Git creates it owned by
  * whoever cloned, so it is user-owned without being user-intended, and the
  * export uses the plain walk that does not follow user-owned links: nothing
@@ -1657,6 +1707,7 @@ SUITE(artifact) {
     RUN_TEST(artifact_export_rename_failure_logs_specific_error);
     RUN_TEST(pipeline_persistence_export_failure_returns_error);
     RUN_TEST(artifact_import_rejects_size_mismatch);
+    RUN_TEST(artifact_export_keeps_existing_tmp_files);
     RUN_TEST(artifact_export_refuses_symlinked_artifact_dir);
     RUN_TEST(artifact_null_safety);
     RUN_TEST(artifact_export_marks_clean_basis);
