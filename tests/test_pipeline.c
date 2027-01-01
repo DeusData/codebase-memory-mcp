@@ -47670,7 +47670,21 @@ static const struct {
      "use(item); } default -> 0; };",
      false, false},
     {"Tool item = mk(); use(Tool.item);", false, false},
-    /* what a label means, and what cannot complete (JLS 14.22) */
+    /* whose x `this.x` is, what a label means, and what cannot complete (JLS 14.22) */
+    {"new S0() { { use(this.item); } };", false, false},
+    {"Tool item = mk(); new S0() { { use(this.item); } };", false, false},
+    {"Tool item = mk(); new S0() { { use(super.item); } };", false, false},
+    {"new S0() { { this.item = null; } };", false, false},
+    {"class L extends S0 { { use(this.item); } }", false, false},
+    {"class L { Tool item; { use(L.this.item); } }", false, false},
+    {"class L { Tool item; { use(T.this.item); } }", true, false},
+    {"class L { Tool item; { T.this.item = null; } }", false, true},
+    {"Tool item = mk(); new S0() { { use(T.this.item); } };", true, false},
+    {"run(() -> use(this.item));", true, false},
+    {"run(() -> { Tool item = mk(); this.item = item; });", false, true},
+    {"class L { void item() { } { item = null; } }", false, true},
+    {"class L { void item() { } { use(item); } }", true, false},
+    {"class L { void item() { } Object q = item; }", true, false},
     {"a: for (;;) { while (!(o instanceof Tool item)) { if (k) break a; } use(item); }", false,
      false},
     {"while (!(o instanceof Tool item)) { b: { if (k) break b; } } use(item);", false, false},
@@ -47756,6 +47770,17 @@ static void java_probe_local_bodies(cbm_store_t *s, const char *proj, bool *out)
              !cs_arity_edge(s, proj, "p.T.T", "p.T.item", "USAGE") &&
              cs_arity_edge(s, proj, "p.S.up", "p.T.item", "USAGE") &&
              cs_arity_edge(s, proj, "p.S.outer", "p.T.item", "USAGE");
+    /* a class in the class: `this` is that one, `T.this` the outer one, and what
+     * `super.x` inherits is not its own x */
+    out[0] = out[0] && cs_arity_edge(s, proj, "p.T.N.far", "p.T.item", "USAGE") &&
+             !cs_arity_edge(s, proj, "p.T.N.far", "p.T.N.item", "USAGE") &&
+             cs_arity_edge(s, proj, "p.T.N.put", "p.T.item", "WRITES") &&
+             !cs_arity_edge(s, proj, "p.T.N.put", "p.T.N.item", "WRITES") &&
+             cs_arity_edge(s, proj, "p.T.N.near", "p.T.N.item", "USAGE") &&
+             !cs_arity_edge(s, proj, "p.T.N.near", "p.T.item", "USAGE") &&
+             !cs_arity_edge(s, proj, "p.T.E.none", "p.T.item", "USAGE") &&
+             cs_arity_edge(s, proj, "p.S2.up", "p.T.item", "USAGE") &&
+             !cs_arity_edge(s, proj, "p.S2.up", "p.S2.item", "USAGE");
     for (int i = 0; i < JAVA_LOCAL_BODIES; i++) {
         char method[64];
         snprintf(method, sizeof(method), "p.T.m%d", i);
@@ -47772,11 +47797,17 @@ static void java_probe_local_bodies(cbm_store_t *s, const char *proj, bool *out)
  * for writes. */
 TEST(pipeline_java_local_name_is_not_the_field) {
     static char src[49152];
-    size_t len = (size_t)snprintf(src, sizeof(src),
-                                  "package p;\n\npublic class T {\n    Tool item;\n"
-                                  "    Tool kept;\n    Tool kept() { return kept; }\n"
-                                  "    T(Object o) { if (!(o instanceof Tool item)) { return; } "
-                                  "use(item, kept); }\n");
+    size_t len =
+        (size_t)snprintf(src, sizeof(src),
+                         "package p;\n\npublic class T {\n    Tool item;\n"
+                         "    Tool kept;\n    Tool kept() { return kept; }\n"
+                         "    T(Object o) { if (!(o instanceof Tool item)) { return; } "
+                         "use(item, kept); }\n"
+                         "    class N {\n        Tool item;\n"
+                         "        void far() { Tool item = null; use(T.this.item); }\n"
+                         "        void put() { Tool item = null; T.this.item = item; }\n"
+                         "        void near() { Tool item = null; use(this.item); }\n    }\n"
+                         "    class E { void none() { use(this.item); } }\n");
     for (int i = 0; i < JAVA_LOCAL_BODIES; i++) {
         len += (size_t)snprintf(
             src + len, sizeof(src) - len,
@@ -47785,15 +47816,17 @@ TEST(pipeline_java_local_name_is_not_the_field) {
     }
     ASSERT(len < sizeof(src) - 8);
     snprintf(src + len, sizeof(src) - len, "}\n");
-    const char *files[] = {"p/T.java", "p/Tool.java", "p/S.java"};
+    const char *files[] = {"p/T.java", "p/Tool.java", "p/S.java", "p/S2.java"};
     const char *contents[] = {src, "package p;\n\npublic class Tool {\n    void go() { }\n}\n",
                               "package p;\n\npublic class S extends T {\n"
                               "    void up() { Tool item = null; use(super.item); }\n"
-                              "    void outer() { Tool item = null; use(S.super.item); }\n}\n"};
+                              "    void outer() { Tool item = null; use(S.super.item); }\n}\n",
+                              "package p;\n\npublic class S2 extends T {\n    Tool item;\n"
+                              "    void up() { use(super.item); }\n}\n"};
     bool seq = false;
     bool par = false;
-    ASSERT_EQ(cs_index_on_route(files, contents, 3, false, java_probe_local_bodies, &seq), 0);
-    ASSERT_EQ(cs_index_on_route(files, contents, 3, true, java_probe_local_bodies, &par), 0);
+    ASSERT_EQ(cs_index_on_route(files, contents, 4, false, java_probe_local_bodies, &seq), 0);
+    ASSERT_EQ(cs_index_on_route(files, contents, 4, true, java_probe_local_bodies, &par), 0);
     ASSERT_TRUE(seq);
     ASSERT_TRUE(par);
     PASS();

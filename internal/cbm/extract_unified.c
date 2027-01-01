@@ -506,6 +506,7 @@ static bool push_scope(WalkState *state, uint8_t kind, uint32_t depth, const cha
     f->prev_vb6_with_value_end = state->vb6_with_value_end;
     f->prev_java_block_end = state->java_block_end;
     f->prev_java_condition_read = state->java_condition_read;
+    f->prev_java_class = state->java_class;
     switch (kind) {
     case SCOPE_FUNC:
         state->enclosing_func_qn = qn;
@@ -693,6 +694,7 @@ static void pop_expired_scopes(WalkState *state, uint32_t cur_depth) {
         state->vb6_with_value_end = f->prev_vb6_with_value_end;
         state->java_block_end = f->prev_java_block_end;
         state->java_condition_read = f->prev_java_condition_read;
+        state->java_class = f->prev_java_class;
         py_param_unwind_to(state, f->prev_py_param_stack_count);
     }
 }
@@ -3034,8 +3036,11 @@ static void java_enter_place(CBMExtractCtx *ctx, TSNode node, WalkState *state, 
     } else if (strstr(kind, "_statement")) {
         block_end = 0;
     }
-    if ((read != state->java_condition_read || block_end != state->java_block_end) &&
+    uint32_t java_class = cbm_walk_java_class(ctx, state, node);
+    if ((read != state->java_condition_read || block_end != state->java_block_end ||
+         java_class != state->java_class) &&
         push_scope(state, SCOPE_JAVA_PLACE, depth, NULL)) {
+        state->java_class = java_class;
         state->java_condition_read = read;
         state->java_block_end = block_end;
     }

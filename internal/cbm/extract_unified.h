@@ -107,6 +107,7 @@ typedef struct {
     uint32_t prev_vb6_with_value_end;
     uint32_t prev_java_block_end;
     bool prev_java_condition_read;
+    uint32_t prev_java_class;
     /* #1912: py_param_stack height on entry. Pop unwinds back to it, so a
      * frame unbinds exactly the parameters it bound and nothing else. */
     int prev_py_param_stack_count;
@@ -130,6 +131,14 @@ typedef struct {
     uint32_t end_byte;
     uint8_t kind;
 } CBMLexicalScope;
+
+/* Java: a class around the walk's node. */
+typedef struct {
+    uint32_t name_start; /* its name in the source, empty for an anonymous class */
+    uint32_t name_end;
+    uint32_t outer; /* the class around it, as WalkState.java_class */
+    bool in_graph;  /* neither anonymous nor local, nor in such a class */
+} CBMJavaClass;
 
 /* Deferred binding event. Applying these after the walk represents hoisted
  * and whole-scope rules without depending on traversal order. */
@@ -274,6 +283,12 @@ typedef struct {
     uint32_t java_block_end;
     bool java_condition_read;
     cbm_java_scope_t java_scope;
+    /* Java: the class around the walk's node, a number into java_classes, 0 for
+     * none. Saved per frame, too. */
+    uint32_t java_class;
+    CBMJavaClass *java_classes;
+    uint32_t java_class_count;
+    uint32_t java_class_cap;
     bool java_inner_members; /* a ".x" is bound (java_bind_inner_member) */
 
     CBMArena *arena;
@@ -394,6 +409,11 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
 /* Java: bind the pattern variables of the condition of `place` (java_scope.h);
  * `block_end` as in cbm_java_pattern_ranges. */
 void cbm_walk_java_patterns(CBMExtractCtx *ctx, WalkState *state, TSNode place, uint32_t block_end);
+/* Java: the class around what stands in `node`: a new one when `node` declares a
+ * class or is the body of an anonymous one, else WalkState.java_class. */
+uint32_t cbm_walk_java_class(CBMExtractCtx *ctx, WalkState *state, TSNode node);
+/* Java: whose field the field access `access` names (CBMJavaOwner). */
+uint8_t cbm_walk_java_owner(CBMExtractCtx *ctx, const WalkState *state, TSNode access);
 void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, WalkState *state);
 void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state);
 void handle_throws(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, WalkState *state);

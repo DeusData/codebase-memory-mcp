@@ -1088,15 +1088,12 @@ static bool java_local_range(WalkState *state, TSNode node, uint32_t *from, uint
     return true;
 }
 
-/* Java: the class that declares `node` as the name of a field, of a record's
- * component or of a method; null for any other name. */
+/* Java: the class that declares `node` as the name of a field or of a record's
+ * component; null for any other name. */
 static TSNode java_member_class(WalkState *state, TSNode node) {
     TSTreeCursor *cursor = reset_occurrence_cursor(state, node);
     TSNode owner = climb_parent(cursor, node);
     const char *kind = ts_node_is_null(owner) ? "" : ts_node_type(owner);
-    if (strcmp(kind, "method_declaration") == 0) {
-        return climb_parent(cursor, owner);
-    }
     bool component = strcmp(kind, "formal_parameter") == 0;
     if (!component && strcmp(kind, "variable_declarator") != 0) {
         return (TSNode){0};
@@ -1111,38 +1108,17 @@ static TSNode java_member_class(WalkState *state, TSNode node) {
     return member ? around : (TSNode){0};
 }
 
-/* Java: `this.x`, `super.x`, `T.this.x`, or `T.x` with T a class around: the
- * field half names a member of the class around it, never a local. */
-static bool is_java_own_member(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
+/* Java: whose x the field half of `this.x` and its like names (CBMJavaOwner). */
+static uint8_t java_member_owner(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
     if (ctx->language != CBM_LANG_JAVA) {
-        return false;
+        return CBM_JAVA_OWNER_NONE;
     }
-    TSTreeCursor *cursor = reset_occurrence_cursor(state, node);
     TSNode access;
     const char *field = NULL;
-    if (!occurrence_parent(cursor, node, &access, &field) || !field ||
-        strcmp(field, "field") != 0 || strcmp(ts_node_type(access), "field_access") != 0) {
-        return false;
-    }
-    TSNode object = ts_node_child_by_field_name(access, TS_FIELD("object"));
-    while (!ts_node_is_null(object) &&
-           strcmp(ts_node_type(object), "parenthesized_expression") == 0) {
-        object = ts_node_named_child(object, 0);
-    }
-    if (ts_node_is_null(object)) {
-        return false;
-    }
-    const char *kind = ts_node_type(object);
-    if (strcmp(kind, "field_access") == 0) {
-        object = ts_node_child_by_field_name(object, TS_FIELD("field"));
-        kind = ts_node_is_null(object) ? "" : ts_node_type(object);
-        return strcmp(kind, "this") == 0;
-    }
-    if (strcmp(kind, "identifier") == 0) {
-        return isupper((unsigned char)ctx->source[ts_node_start_byte(object)]) &&
-               !cbm_jvm_other_type(ctx, object, state->enclosing_func_qn);
-    }
-    return strcmp(kind, "this") == 0 || strcmp(kind, "super") == 0;
+    return occurrence_parent(reset_occurrence_cursor(state, node), node, &access, &field) &&
+                   field && strcmp(field, "field") == 0
+               ? cbm_walk_java_owner(ctx, state, access)
+               : CBM_JAVA_OWNER_NONE;
 }
 
 /* Java and Kotlin: the f of `X.f`, where X is a type other than the classes
@@ -2853,7 +2829,7 @@ static uint32_t java_scope_around(const WalkState *state, uint32_t scope_id, TSN
 }
 
 /* Java: `name` is a member of a class inside the scope `around`. In that class it
- * is what the bare name and `this.x` mean. Behind it `t.x` may be that member,
+ * is what the bare name means. Behind it `t.x` may be that member,
  * too, with `t` an object of the class, so there ".x" is bound. */
 static void java_bind_inner_member(WalkState *state, uint32_t around, TSNode class_node,
                                    const char *name) {
@@ -2861,7 +2837,7 @@ static void java_bind_inner_member(WalkState *state, uint32_t around, TSNode cla
     append_lexical_binding(state, around, ts_node_start_byte(class_node), end, name, true, true);
     const char *of_object = cbm_arena_sprintf(state->arena, ".%s", name);
     if (of_object) {
-        append_lexical_binding(state, around, end, 0, of_object, true, false);
+        append_lexical_binding(state, around, end, 0, of_object, true, true);
         state->java_inner_members = true;
     }
 }
@@ -2938,17 +2914,20 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
      * local function's name inside that local function. */
     bool hides_reads = !(dart && parameter && strcmp(ts_node_type(node), "type_identifier") == 0);
     bool hides_members = !(dart && is_dart_local_binding(ctx, node, state));
-    /* Java: a member of a class inside a block holds in that class, and there
-     * `this.x` is that one. A local hides no member access. */
-    bool java = ctx->language == CBM_LANG_JAVA;
-    TSNode java_class = java && !java_local ? java_member_class(state, node) : (TSNode){0};
-    if (java) {
+    if (ctx->language == CBM_LANG_JAVA && !java_local) {
+        /* A method's name hides no field (JLS 6.4.1). */
+        TSNode declared = climb_parent(reset_occurrence_cursor(state, node), node);
+        if (!ts_node_is_null(declared) &&
+            strcmp(ts_node_type(declared), "method_declaration") == 0) {
+            return;
+        }
+        /* A member of a class inside a block holds in that class. */
+        TSNode java_class = java_member_class(state, node);
         uint32_t around = java_scope_around(state, active_lexical_scope_id(state), java_class);
         if (around != 0) {
             java_bind_inner_member(state, around, java_class, name);
             return;
         }
-        hides_members = !ts_node_is_null(java_class);
     }
 
     uint32_t current_id = active_lexical_scope_id(state);
@@ -3165,6 +3144,124 @@ static int compare_lexical_bindings(const void *left_ptr, const void *right_ptr)
     return 0;
 }
 
+/* Whether the class `node` is declared among statements. */
+static bool java_class_is_local(const char *parent_kind) {
+    return strcmp(parent_kind, "block") == 0 || strcmp(parent_kind, "constructor_body") == 0 ||
+           strcmp(parent_kind, "switch_block_statement_group") == 0 ||
+           strstr(parent_kind, "_statement") != NULL;
+}
+
+uint32_t cbm_walk_java_class(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
+    static const char *const named[] = {
+        "class_declaration",  "interface_declaration",       "enum_declaration",
+        "record_declaration", "annotation_type_declaration", NULL};
+    bool body = strcmp(ts_node_type(node), "class_body") == 0;
+    if (!body && !kind_in_exact_set(ts_node_type(node), named)) {
+        return state->java_class;
+    }
+    TSNode parent = climb_parent(reset_occurrence_cursor(state, node), node);
+    const char *around = ts_node_is_null(parent) ? "" : ts_node_type(parent);
+    bool anonymous = body && (strcmp(around, "object_creation_expression") == 0 ||
+                              strcmp(around, "enum_constant") == 0);
+    if (body && !anonymous) {
+        return state->java_class; /* its declaration has made it */
+    }
+    if (state->java_class_count == state->java_class_cap) {
+        uint32_t cap = state->java_class_cap ? state->java_class_cap * 2 : 16;
+        CBMJavaClass *grown = cbm_arena_alloc(ctx->arena, (size_t)cap * sizeof(*grown));
+        if (!grown) {
+            return state->java_class;
+        }
+        if (state->java_class_count > 0) {
+            memcpy(grown, state->java_classes, (size_t)state->java_class_count * sizeof(*grown));
+        }
+        state->java_classes = grown;
+        state->java_class_cap = cap;
+    }
+    TSNode name = anonymous ? (TSNode){0} : ts_node_child_by_field_name(node, TS_FIELD("name"));
+    bool outer_known =
+        state->java_class == 0 || state->java_classes[state->java_class - 1].in_graph;
+    state->java_classes[state->java_class_count] =
+        (CBMJavaClass){.name_start = ts_node_is_null(name) ? 0 : ts_node_start_byte(name),
+                       .name_end = ts_node_is_null(name) ? 0 : ts_node_end_byte(name),
+                       .outer = state->java_class,
+                       .in_graph = !anonymous && outer_known && !java_class_is_local(around)};
+    return ++state->java_class_count;
+}
+
+/* The innermost class around that has the name in [start, end), 0 for none. */
+static uint32_t java_class_named(const CBMExtractCtx *ctx, const WalkState *state, uint32_t start,
+                                 uint32_t end) {
+    uint32_t at = state->java_class;
+    while (at != 0) {
+        const CBMJavaClass *java_class = &state->java_classes[at - 1];
+        if (java_class->name_end - java_class->name_start == end - start && end > start &&
+            memcmp(ctx->source + java_class->name_start, ctx->source + start, end - start) == 0) {
+            break;
+        }
+        at = java_class->outer;
+    }
+    return at;
+}
+
+uint8_t cbm_walk_java_owner(CBMExtractCtx *ctx, const WalkState *state, TSNode access) {
+    if (ctx->language != CBM_LANG_JAVA || ts_node_is_null(access) ||
+        strcmp(ts_node_type(access), "field_access") != 0) {
+        return CBM_JAVA_OWNER_NONE;
+    }
+    TSNode object = ts_node_child_by_field_name(access, TS_FIELD("object"));
+    while (!ts_node_is_null(object) &&
+           strcmp(ts_node_type(object), "parenthesized_expression") == 0) {
+        object = ts_node_named_child(object, 0);
+    }
+    if (ts_node_is_null(object)) {
+        return CBM_JAVA_OWNER_NONE;
+    }
+    const char *kind = ts_node_type(object);
+    /* `T.super.x`: the `super` stands beside the T. */
+    TSNode second = ts_node_named_child(access, 1);
+    bool inherited = strcmp(kind, "super") == 0 ||
+                     (!ts_node_is_null(second) && strcmp(ts_node_type(second), "super") == 0);
+    uint32_t owner = state->java_class;
+    if (strcmp(kind, "this") != 0 && strcmp(kind, "super") != 0) {
+        TSNode type = object;
+        if (strcmp(kind, "field_access") == 0) {
+            TSNode own = ts_node_child_by_field_name(object, TS_FIELD("field"));
+            if (ts_node_is_null(own) || strcmp(ts_node_type(own), "this") != 0) {
+                return CBM_JAVA_OWNER_NONE;
+            }
+            type = ts_node_child_by_field_name(object, TS_FIELD("object")); /* `A.T.this.x` */
+            TSNode last = ts_node_is_null(type) || strcmp(ts_node_type(type), "field_access") != 0
+                              ? type
+                              : ts_node_child_by_field_name(type, TS_FIELD("field"));
+            type = last;
+        }
+        if (ts_node_is_null(type) || strcmp(ts_node_type(type), "identifier") != 0) {
+            return CBM_JAVA_OWNER_NONE;
+        }
+        owner = java_class_named(ctx, state, ts_node_start_byte(type), ts_node_end_byte(type));
+        if (owner == 0) {
+            return CBM_JAVA_OWNER_NONE; /* an object, or another type (of_other_type) */
+        }
+    }
+    if (owner == 0) {
+        return inherited ? CBM_JAVA_OWNER_SUPER : CBM_JAVA_OWNER_THIS;
+    }
+    if (!state->java_classes[owner - 1].in_graph) {
+        return CBM_JAVA_OWNER_UNKNOWN;
+    }
+    uint32_t farther = 0;
+    for (uint32_t at = state->java_class; at != owner; at = state->java_classes[at - 1].outer) {
+        farther += state->java_classes[at - 1].in_graph;
+    }
+    if (inherited) {
+        return farther == 0 ? CBM_JAVA_OWNER_SUPER : CBM_JAVA_OWNER_UNKNOWN;
+    }
+    return farther <= CBM_JAVA_OWNER_FARTHEST - CBM_JAVA_OWNER_THIS
+               ? (uint8_t)(CBM_JAVA_OWNER_THIS + farther)
+               : CBM_JAVA_OWNER_UNKNOWN;
+}
+
 typedef struct {
     CBMExtractCtx *ctx;
     WalkState *state;
@@ -3177,7 +3274,7 @@ static void java_bind_range(void *context, const cbm_java_pattern_var_t *var, ui
     char *raw = cbm_node_text(sink->ctx->arena, var->name, sink->ctx->source);
     const char *name = raw ? lexical_binding_key(sink->ctx, sink->state, raw) : NULL;
     if (name && name[0]) {
-        append_lexical_binding(sink->state, sink->scope_id, from, to, name, true, false);
+        append_lexical_binding(sink->state, sink->scope_id, from, to, name, true, true);
     }
 }
 
@@ -3986,7 +4083,7 @@ static const CBMLexicalScope *lexical_binding_scope_for_usage(const WalkState *s
 /* Java: the scope that binds the x of `t.x` (java_bind_inner_member). */
 static const CBMLexicalScope *java_inner_member_scope(CBMExtractCtx *ctx, WalkState *state,
                                                       const CBMUsage *usage, const char *name) {
-    if (!state->java_inner_members || usage->is_member_access) {
+    if (!state->java_inner_members) {
         return NULL;
     }
     uint32_t at = usage->site_start_byte;
@@ -4191,8 +4288,9 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
             continue;
         }
         /* VB.NET: `M.Attachments` reads a member, whatever local a name
-         * without case matches (a parameter `attachments`). */
-        if (ctx->language == CBM_LANG_VISUALBASIC && usage->is_member_access) {
+         * without case matches (a parameter `attachments`). Java: `this.x`. */
+        if ((ctx->language == CBM_LANG_VISUALBASIC || ctx->language == CBM_LANG_JAVA) &&
+            usage->is_member_access) {
             continue;
         }
         const char *name = lexical_binding_key(ctx, state, usage->ref_name);
@@ -4200,9 +4298,7 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
             continue;
         }
         const CBMLexicalScope *binding_scope = lexical_binding_scope_for_usage(
-            state, usage, name,
-            (ctx->language == CBM_LANG_DART || ctx->language == CBM_LANG_JAVA) &&
-                usage->is_member_access);
+            state, usage, name, ctx->language == CBM_LANG_DART && usage->is_member_access);
         const CBMLexicalScope *inner = java_inner_member_scope(ctx, state, usage, name);
         binding_scope = inner ? inner : binding_scope;
         if (!binding_scope) {
@@ -4546,10 +4642,15 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
          * (field_identifier); record that shape — the name alone cannot carry
          * it, and the Go Field guard keys on it (#1962). Dart's member half is
          * the identifier of a `.x`, `?.x` or `..x` selector. */
+        usage.java_owner = java_member_owner(ctx, state, node);
         usage.is_member_access = strcmp(ts_node_type(node), "field_identifier") == 0 ||
                                  is_dart_member_half(ctx, state, node) ||
-                                 is_java_own_member(ctx, state, node);
+                                 usage.java_owner != CBM_JAVA_OWNER_NONE;
         usage.of_other_type = is_member_of_other_type(ctx, state, node);
+        if (usage.java_owner == CBM_JAVA_OWNER_UNKNOWN) { /* no field that the graph knows */
+            usage.semantic_reference_blocked = true;
+            usage.semantic_reference_local_shadow = true;
+        }
         /* VB.NET: the member half of a member_access_expression
          * (`x.Count`, `list.Add`) — with the receiver's source text, so the
          * resolve passes can keep qualified references (`RMHomeConst.ADD`)

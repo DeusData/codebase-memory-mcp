@@ -307,8 +307,8 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
                                                    imp_keys, imp_vals, imp_count)
                     : cbm_registry_resolve_ref_scoped(
                           ctx->registry, ctx->gbuf, usage->ref_name, cbm_usage_own_first(usage),
-                          usage->enclosing_func_qn, module_qn, imp_keys, imp_vals, imp_count, lang,
-                          cbm_pipeline_caller_is_test(src, rel, lang));
+                          usage->java_owner, usage->enclosing_func_qn, module_qn, imp_keys,
+                          imp_vals, imp_count, lang, cbm_pipeline_caller_is_test(src, rel, lang));
             if (!res.qualified_name || res.qualified_name[0] == '\0') {
                 continue;
             }
@@ -512,8 +512,8 @@ static int resolve_rw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result
         }
 
         cbm_resolution_t res = cbm_registry_resolve_ref_scoped(
-            ctx->registry, ctx->gbuf, rw->var_name, !rw->of_other_type, rw->enclosing_func_qn,
-            module_qn, imp_keys, imp_vals, imp_count, lang,
+            ctx->registry, ctx->gbuf, rw->var_name, !rw->of_other_type, rw->java_owner,
+            rw->enclosing_func_qn, module_qn, imp_keys, imp_vals, imp_count, lang,
             cbm_pipeline_caller_is_test(src, rel, lang));
         if (!res.qualified_name || res.qualified_name[0] == '\0') {
             continue;

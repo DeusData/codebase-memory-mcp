@@ -298,13 +298,13 @@ static inline bool cbm_usage_own_first(const CBMUsage *usage) {
  * around the reference (cbm_registry_resolve_own_member; `scope_qn` is the
  * definition that makes the reference). Otherwise, and when the class has none,
  * cbm_registry_resolve_ref. `own_first` is wrong for a member of another type
- * (CBMUsage.of_other_type) and for a reference to a callable. */
-cbm_resolution_t cbm_registry_resolve_ref_scoped(const cbm_registry_t *r, const cbm_gbuf_t *gb,
-                                                 const char *ref_name, bool own_first,
-                                                 const char *scope_qn, const char *module_qn,
-                                                 const char **import_map_keys,
-                                                 const char **import_map_vals, int import_map_count,
-                                                 CBMLanguage lang, bool caller_test);
+ * (CBMUsage.of_other_type) and for a reference to a callable. `java_owner`
+ * (CBMJavaOwner) says which class `this.x` and its like mean: no class outside
+ * that one has the field. */
+cbm_resolution_t cbm_registry_resolve_ref_scoped(
+    const cbm_registry_t *r, const cbm_gbuf_t *gb, const char *ref_name, bool own_first,
+    uint8_t java_owner, const char *scope_qn, const char *module_qn, const char **import_map_keys,
+    const char **import_map_vals, int import_map_count, CBMLanguage lang, bool caller_test);
 /* Java and Kotlin: the member `name` (a callable one with `call`) of the class
  * around `scope_qn`, else of the bases that class names, else of the classes
  * outside it. Empty when they have none, when it is `scope_qn` itself, and for
