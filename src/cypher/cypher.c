@@ -2448,7 +2448,9 @@ int cbm_cypher_parse(const char *query, cbm_query_t **out, char **error) {
  *  EXECUTOR
  * ══════════════════════════════════════════════════════════════════ */
 
-/* A binding: maps variable names to nodes and/or edges */
+/* A binding: maps variable names to nodes and/or edges. A name can be bound to null:
+ * what an OPTIONAL MATCH did not find, and what a WITH made of it
+ * (node_entry_is_null). */
 typedef struct {
     const char *var_names[CYP_MAX_VARS]; /* variable names (nodes) */
     cbm_node_t var_nodes[CYP_MAX_VARS];  /* node data */
@@ -2637,14 +2639,26 @@ static cbm_edge_t *binding_get_edge(binding_t *b, const char *var) {
     return NULL;
 }
 
-/* Find a variable's node in a binding */
-static cbm_node_t *binding_get(binding_t *b, const char *var) {
+/* A node has an id, and the scalar of a WITH has its text in `name`: an entry
+ * without both is null. */
+static bool node_entry_is_null(const cbm_node_t *n) {
+    return n->id == 0 && !n->name;
+}
+
+/* The entry of a name, bound to null or not; NULL when the row does not have it */
+static cbm_node_t *binding_entry(binding_t *b, const char *var) {
     for (int i = 0; i < b->var_count; i++) {
         if (strcmp(b->var_names[i], var) == 0) {
             return &b->var_nodes[i];
         }
     }
     return NULL;
+}
+
+/* Find a variable's node in a binding; NULL for null */
+static cbm_node_t *binding_get(binding_t *b, const char *var) {
+    cbm_node_t *n = binding_entry(b, var);
+    return n && !node_entry_is_null(n) ? n : NULL;
 }
 
 /* Deep copy a node: heap-dup all string fields so the binding owns them */
@@ -2765,6 +2779,18 @@ static void binding_take_node(binding_t *b, const char *var, cbm_node_t *node) {
     b->var_nodes[b->var_count] = *node;
     memset(node, 0, sizeof(*node));
     b->var_count++;
+}
+
+/* Bind the named nodes of a pattern that was not found to null. A node the row has
+ * already stays. */
+static void binding_set_missing(binding_t *b, const cbm_pattern_t *pat) {
+    static const cbm_node_t null_node = {0};
+    for (int i = 0; i < pat->node_count; i++) {
+        const char *var = pat->nodes[i].variable;
+        if (var && !binding_entry(b, var)) {
+            binding_set(b, var, &null_node);
+        }
+    }
 }
 
 static const char *eval_multiarg_func(binding_t *b, const cbm_return_item_t *item, char *buf,
@@ -2954,14 +2980,16 @@ static bool partial_alias_unbound(binding_t *b, const char *alias) {
 }
 
 /* Is a function's value null because of the variables it reads? One unbound
- * argument is enough, except for coalesce, which skips null arguments. */
-static bool func_value_is_null(const cbm_condition_t *c, binding_t *b) {
-    if (c->arg_count == 0) {
-        return partial_alias_unbound(b, c->variable);
+ * argument is enough, except for coalesce, which skips null arguments. Without
+ * arguments the value is `variable`'s own. */
+static bool func_value_is_null(const char *func, const cbm_func_arg_t *args, int arg_count,
+                               const char *variable, binding_t *b) {
+    if (arg_count == 0) {
+        return partial_alias_unbound(b, variable);
     }
-    bool skips_null = strcmp(c->func, "coalesce") == 0;
-    for (int i = 0; i < c->arg_count; i++) {
-        bool null_arg = !c->args[i].literal && partial_alias_unbound(b, c->args[i].variable);
+    bool skips_null = strcmp(func, "coalesce") == 0;
+    for (int i = 0; i < arg_count; i++) {
+        bool null_arg = !args[i].literal && partial_alias_unbound(b, args[i].variable);
         if (null_arg != skips_null) {
             return null_arg;
         }
@@ -3008,7 +3036,9 @@ static cyp_partial_t eval_condition(const cbm_condition_t *c, binding_t *b) {
         return partial_of(eval_exists_condition(c, b));
     }
 
-    const char *actual = c->func && func_value_is_null(c, b) ? NULL : resolve_condition_value(c, b);
+    bool null_func =
+        c->func && func_value_is_null(c->func, c->args, c->arg_count, c->variable, b);
+    const char *actual = null_func ? NULL : resolve_condition_value(c, b);
     /* coalesce(var.prop, literal) (#874): a missing/empty property value
      * falls back to the literal default before the operator runs. */
     if (c->coalesce_default && (!actual || actual[0] == '\0')) {
@@ -3433,7 +3463,8 @@ static const char *binding_lookup(binding_t *b, const char *var, const char *pro
     }
     for (int i = 0; i < b->var_count; i++) {
         if (strcmp(b->var_names[i], full) == 0) {
-            return b->var_nodes[i].name ? b->var_nodes[i].name : "";
+            const cbm_node_t *n = &b->var_nodes[i];
+            return node_entry_is_null(n) ? NULL : value_or_empty(n->name);
         }
     }
     /* Fall through to normal lookup */
@@ -3689,8 +3720,9 @@ static void process_edges(cbm_store_t *store, cbm_edge_t *edges, int edge_count,
      * `(c)-[:CALLS]->(f)` where `f` came from an earlier MATCH), we must FILTER
      * to edges that actually reach the bound node — not overwrite the caller's
      * `f` binding with whatever node the edge leads to. Overwriting corrupted
-     * the result of dead-code queries and produced wrong rows (#627). */
-    cbm_node_t *bound_to = binding_get(b, to_var);
+     * the result of dead-code queries and produced wrong rows (#627). One bound
+     * to null has the id 0, which no edge reaches. */
+    cbm_node_t *bound_to = binding_entry(b, to_var);
     int64_t bound_to_id = bound_to ? bound_to->id : 0;
     /* The budget caps MATERIALISATION, not detection: `match_count` must stay
      * truthful even after `new_count` hits `max_new`. Gating the loop itself
@@ -3773,7 +3805,7 @@ static void expand_var_length(cbm_store_t *store, cbm_rel_pattern_t *rel,
     if (tr.truncated) {
         g_cypher_trail_truncated = 1;
     }
-    cbm_node_t *bound_to = binding_get(b, to_var);
+    cbm_node_t *bound_to = binding_entry(b, to_var);
     int64_t bound_to_id = bound_to ? bound_to->id : 0;
     /* Same contract as process_edges: the budget caps materialisation, never
      * detection, so a saturated source cannot report match_count == 0 and get a
@@ -3896,13 +3928,15 @@ static void expand_pattern_rels(cbm_store_t *store, cbm_pattern_t *pat, binding_
             }
             binding_t *b = &(*bindings)[bi];
             cbm_node_t *src = binding_get(b, *var_name);
-            if (!src) {
+            if (!src && !is_optional) {
                 continue;
             }
 
             int match_count = 0;
 
-            if (is_variable_length) {
+            if (!src) {
+                /* a missing node has no relationships: the fallback below */
+            } else if (is_variable_length) {
                 expand_var_length(store, rel, target_node, b, src, to_var, &new_bindings,
                                   &new_count, &new_cap, &match_count);
             } else {
@@ -3911,12 +3945,13 @@ static void expand_pattern_rels(cbm_store_t *store, cbm_pattern_t *pat, binding_
             }
 
             /* OPTIONAL MATCH: no expansion for this source, so keep the binding
-             * with the target unbound (projection renders it ""). The shared
-             * growable append gives every fallback row a slot. */
+             * with the target bound to null (projection renders it ""): a later
+             * pattern must not take its name for a new one. The shared growable
+             * append gives every fallback row a slot. */
             if (is_optional && match_count == 0) {
                 binding_t nb = {0};
                 binding_copy(&nb, b);
-                /* Don't set to_var — it remains unbound; projection returns "" */
+                binding_set_missing(&nb, pat);
                 (void)binding_out_append(&new_bindings, &new_count, &new_cap, &nb);
             }
         }
@@ -4791,6 +4826,16 @@ static const cbm_node_t *with_item_carried_node(const cbm_return_item_t *item, b
     return (n && n->id > 0) ? n : NULL;
 }
 
+/* The value of a WITH item, NULL when what it reads is missing. */
+static const char *with_item_value(cbm_return_item_t *item, binding_t *b, char *buf,
+                                   size_t buf_sz) {
+    if (!item->kase &&
+        func_value_is_null(item->func, item->args, item->arg_count, item->variable, b)) {
+        return NULL;
+    }
+    return project_item(b, item, buf, buf_sz);
+}
+
 /* Name a carried node is bound under: the AST-owned alias or variable, which
  * outlives every binding of the query (binding_set does not copy the name). */
 static const char *with_item_node_alias(const cbm_return_item_t *item) {
@@ -4859,7 +4904,7 @@ static int with_agg_find_or_create(with_agg_t **aggs, int *agg_cnt, int *agg_cap
             continue;
         }
         char vbuf[CBM_SZ_512];
-        const char *v = project_item(b, &wc->items[ci], vbuf, sizeof(vbuf));
+        const char *v = with_item_value(&wc->items[ci], b, vbuf, sizeof(vbuf));
         (*aggs)[found].group_vals[ci] = heap_strdup(v);
         const cbm_node_t *gn = with_item_carried_node(&wc->items[ci], b);
         if (gn) {
@@ -4881,6 +4926,11 @@ static const char *aggregate_value(binding_t *b, const cbm_return_item_t *item) 
 static void with_agg_accumulate(with_agg_t *agg, cbm_return_clause_t *wc, binding_t *b) {
     for (int ci = 0; ci < wc->count; ci++) {
         if (!is_aggregate_func(wc->items[ci].func)) {
+            /* One group of the empty value: null only when it is null in every row. */
+            char vbuf[CBM_SZ_512];
+            if (!agg->group_vals[ci] && with_item_value(&wc->items[ci], b, vbuf, sizeof(vbuf))) {
+                agg->group_vals[ci] = heap_strdup("");
+            }
             continue;
         }
         const char *raw = aggregate_value(b, &wc->items[ci]);
@@ -4921,7 +4971,8 @@ static void with_agg_format(const char *func, with_agg_t *agg, int ci, char *buf
 /* Add a scalar virtual variable binding for one WITH item. The value lives in
  * .name; the owned alias string (var_names points at it) lives in .project,
  * which no property accessor exposes. It used to live in .qualified_name, so
- * alias.qualified_name / keys(alias) returned the variable name as data (#2208). */
+ * alias.qualified_name / keys(alias) returned the variable name as data (#2208).
+ * A NULL `val` binds the alias to null. */
 static void with_add_vbinding_var(binding_t *vb, const char *alias, const char *val) {
     cbm_node_t vn = {.name = heap_strdup(val), .project = heap_strdup(alias)};
     if (vb->var_count < CYP_BUF_16) {
@@ -5063,7 +5114,7 @@ static void execute_with_simple(cbm_return_clause_t *wc, binding_t *bindings, in
             }
             char func_buf[CBM_SZ_512];
             const char *val =
-                project_item(&bindings[bi], &wc->items[ci], func_buf, sizeof(func_buf));
+                with_item_value(&wc->items[ci], &bindings[bi], func_buf, sizeof(func_buf));
             with_add_vbinding_var(&vb, alias, val);
         }
         for (int k = 0; k < wc->order_key_count; k++) {
@@ -5876,8 +5927,9 @@ int cbm_cypher_cross_join_alloc(int bind_count, int extra_count, bool opt, size_
  * CBM_NOT_FOUND when the allocation is refused (overflow) or fails (OOM); the
  * caller propagates that as a query error rather than silently skipping the
  * MATCH, which would return a wrong (short) result. */
-static int cross_join_nodes(binding_t **bindings, int *bind_count, cbm_node_t *extra_nodes,
-                            int extra_count, const char *nvar, bool opt) {
+static int cross_join_nodes(const cbm_pattern_t *patn, binding_t **bindings, int *bind_count,
+                            cbm_node_t *extra_nodes, int extra_count, const char *nvar,
+                            bool opt) {
     size_t alloc_n = 0;
     if (cbm_cypher_cross_join_alloc(*bind_count, extra_count, opt, &alloc_n) != 0) {
         return CBM_NOT_FOUND; /* product overflows int/size_t: fail the query */
@@ -5897,6 +5949,7 @@ static int cross_join_nodes(binding_t **bindings, int *bind_count, cbm_node_t *e
         if (opt && extra_count == 0 && new_count < alloc_n) {
             binding_t nb = {0};
             binding_copy(&nb, &(*bindings)[bi]);
+            binding_set_missing(&nb, patn);
             new_bindings[new_count++] = nb;
         }
     }
@@ -5940,11 +5993,12 @@ static void cross_join_with_rels(cbm_store_t *store, cbm_pattern_t *patn, bindin
             free(tmp);
         }
         if (opt && extra_count == 0) {
-            /* OPTIONAL with no start node: keep the row, pattern vars unbound.
+            /* OPTIONAL with no start node: keep the row, pattern vars null.
              * The buffer was sized for a single row when extra_count == 0, so
              * this write must grow it like every other writer here. */
             binding_t nb = {0};
             binding_copy(&nb, &(*bindings)[bi]);
+            binding_set_missing(&nb, patn);
             (void)binding_out_append(&new_bindings, &new_count, &new_cap, &nb);
         }
     }
@@ -6051,11 +6105,13 @@ static void expand_from_bound_terminal(cbm_store_t *store, cbm_pattern_t *patn,
         if (opt && match_count == 0) {
             /* GENUINELY no matching neighbour: the scan above runs unconditionally,
              * so match_count is the true neighbour count and match_count == 0 here
-             * means the terminal really has none. Keep the row with start_var left
-             * UNBOUND so `WHERE <start> IS NULL` correctly identifies the no-edge
-             * case; the shared growable append gives every fallback row a slot. */
+             * means the terminal really has none (or is missing itself). Keep the
+             * row with start_var NULL so `WHERE <start> IS NULL` correctly
+             * identifies the no-edge case; the shared growable append gives every
+             * fallback row a slot. */
             binding_t nb = {0};
             binding_copy(&nb, b);
+            binding_set_missing(&nb, patn);
             (void)binding_out_append(&new_bindings, &new_count, &new_cap, &nb);
         }
     }
@@ -6076,7 +6132,9 @@ static int expand_additional_patterns(cbm_store_t *store, cbm_query_t *q, const 
         cbm_pattern_t *patn = &q->patterns[pi];
         bool opt = q->pattern_optional[pi];
         const char *nvar = patn->nodes[0].variable ? patn->nodes[0].variable : "_n_extra";
-        bool start_bound = *bind_count > 0 && binding_get(&(*bindings)[0], nvar) != NULL;
+        /* Every row has the names of the patterns before, bound to a node or to
+         * null, so the first one speaks for all. */
+        bool start_bound = *bind_count > 0 && binding_entry(&(*bindings)[0], nvar) != NULL;
 
         if (start_bound && patn->rel_count > 0) {
             const char *tv = nvar;
@@ -6090,7 +6148,7 @@ static int expand_additional_patterns(cbm_store_t *store, cbm_query_t *q, const 
          * corruption of #627). */
         if (!start_bound && patn->rel_count == 1 && *bind_count > 0) {
             const char *term_var = patn->nodes[1].variable;
-            bool term_bound = term_var && binding_get(&(*bindings)[0], term_var) != NULL;
+            bool term_bound = term_var && binding_entry(&(*bindings)[0], term_var) != NULL;
             if (term_bound) {
                 expand_from_bound_terminal(store, patn, bindings, bind_count, nvar, opt);
                 continue;
@@ -6102,7 +6160,7 @@ static int expand_additional_patterns(cbm_store_t *store, cbm_query_t *q, const 
         scan_pattern_nodes(store, project, &patn->nodes[0], &extra_nodes, &extra_count);
         int rc = 0;
         if (patn->rel_count == 0) {
-            rc = cross_join_nodes(bindings, bind_count, extra_nodes, extra_count, nvar, opt);
+            rc = cross_join_nodes(patn, bindings, bind_count, extra_nodes, extra_count, nvar, opt);
         } else {
             cross_join_with_rels(store, patn, bindings, bind_count, extra_nodes, extra_count, nvar,
                                  opt);
