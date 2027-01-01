@@ -429,24 +429,36 @@ static int cs_append_using_namespaces(const CSLSPContext *ctx, bool in_namespace
     return n;
 }
 
+/* Append `text` at `at` and return the end; the caller has made room for it. */
+static char *cs_append_text(char *at, const char *text) {
+    size_t len = strlen(text);
+    memcpy(at, text, len);
+    return at + len;
+}
+
 /* The namespaces and aliases the file's usings give, as CBMLSPDef.usings wants
  * them. */
 static const char *cs_usings_text(CBMArena *arena, const CSLSPContext *ctx) {
+    enum { MARKS = 3 }; /* '|', '+' and '=' */
     size_t cap = 1;
     for (int i = 0; i < ctx->using_count; i++)
-        cap += strlen(ctx->usings[i].target_qn) + strlen(ctx->usings[i].local_name) + 3;
+        cap += strlen(ctx->usings[i].target_qn) + strlen(ctx->usings[i].local_name) + MARKS;
     char *out = (char *)cbm_arena_alloc(arena, cap);
-    size_t len = 0;
+    char *at = out;
     for (int i = 0; out && i < ctx->using_count; i++) {
         const CBMCSUsing *u = &ctx->usings[i];
         bool alias = u->kind == CBM_CS_USING_ALIAS && u->local_name[0];
         if ((alias || u->kind == CBM_CS_USING_NAMESPACE) && u->target_qn[0]) {
-            len += (size_t)snprintf(out + len, cap - len, "%s%s%s%s%s", len ? "|" : "",
-                                    u->in_namespace ? "+" : "", alias ? u->local_name : "",
-                                    alias ? "=" : "", u->target_qn);
+            at = at == out ? at : cs_append_text(at, "|");
+            at = u->in_namespace ? cs_append_text(at, "+") : at;
+            at = alias ? cs_append_text(cs_append_text(at, u->local_name), "=") : at;
+            at = cs_append_text(at, u->target_qn);
         }
     }
-    return len ? out : NULL;
+    if (at == out)
+        return NULL;
+    *at = '\0';
+    return out;
 }
 
 /* Namespaces through which `qualifier` (the part of a type reference before
