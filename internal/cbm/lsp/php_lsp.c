@@ -3716,6 +3716,13 @@ static void set_namespace_from_decl(PHPLSPContext *ctx, TSNode ns_decl) {
     }
 }
 
+/* The statements of a file outside its classes and functions that are walked.
+ * `return new class extends Migration { ... }` is a whole class. */
+static bool php_is_script_statement(const char *kind) {
+    return strcmp(kind, "expression_statement") == 0 || strcmp(kind, "if_statement") == 0 ||
+           strcmp(kind, "echo_statement") == 0 || strcmp(kind, "return_statement") == 0;
+}
+
 void php_lsp_process_file(PHPLSPContext *ctx, TSNode root) {
     if (ts_node_is_null(root))
         return;
@@ -3800,16 +3807,13 @@ void php_lsp_process_file(PHPLSPContext *ctx, TSNode root) {
                             process_class_decl(ctx, bcc);
                         } else if (strcmp(bbk, "function_definition") == 0) {
                             process_function_like(ctx, bcc);
-                        } else if (strcmp(bbk, "expression_statement") == 0 ||
-                                   strcmp(bbk, "echo_statement") == 0 ||
-                                   strcmp(bbk, "if_statement") == 0) {
+                        } else if (php_is_script_statement(bbk)) {
                             php_resolve_calls_in_node(ctx, bcc);
                         }
                     }
                 }
             }
-        } else if (strcmp(k, "expression_statement") == 0 || strcmp(k, "if_statement") == 0 ||
-                   strcmp(k, "echo_statement") == 0) {
+        } else if (php_is_script_statement(k)) {
             /* Top-level script code outside any function/class. Without an
              * enclosing function we cannot emit resolved calls, but we still
              * walk statements to populate scope for any subsequent function

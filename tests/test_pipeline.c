@@ -18694,6 +18694,41 @@ static void write_php_receiver_fixture(const char *tmp) {
                     "        return $repository->findItem();\n"
                     "    }\n"
                     "}\n");
+    /* A file that returns an anonymous class, as a migration does. */
+    write_temp_file(tmp, "src/migration.php",
+                    "<?php\n"
+                    "use App\\Domain\\Repository;\n"
+                    "use Vendor\\Storage\\File;\n"
+                    "use Vendor\\Storage\\Schema;\n"
+                    "\n"
+                    "return new class extends Migration\n"
+                    "{\n"
+                    "    public function vendorMigrate()\n"
+                    "    {\n"
+                    "        Schema::create('t', static function (File $file): void {\n"
+                    "            $file->getUid();\n"
+                    "        });\n"
+                    "    }\n"
+                    "\n"
+                    "    public function projectMigrate(Repository $repository)\n"
+                    "    {\n"
+                    "        return $repository->findItem();\n"
+                    "    }\n"
+                    "};\n");
+}
+
+static int php_receiver_wrong_edges(cbm_store_t *s, const char *project) {
+    int wrong = 0;
+    wrong += fixture_node_count(s, project, "src/Item.php", "getUid", "Method") < 1;
+    wrong += fixture_node_count(s, project, "src/migration.php", "vendorMigrate", "Function") < 1;
+    wrong += cross_file_call_exists(s, project, "vendorCall", "getUid");
+    wrong += cross_file_call_exists(s, project, "chainedVendorCall", "getUid");
+    wrong += cross_file_call_exists(s, project, "vendorMigrate", "getUid");
+    wrong += !cross_file_call_exists(s, project, "projectCall", "findItem");
+    wrong += !cross_file_call_to_owner_has_strategy(s, project, "projectMigrate", "findItem",
+                                                    "Repository.findItem", "php_method");
+    wrong += named_edge_count(s, project, "CALLS", "selfCall", "localHelper") < 1;
+    return wrong;
 }
 
 /* Fewer than 50 files exercises pass_calls.c. */
@@ -18715,11 +18750,7 @@ TEST(pipeline_php_receiver_suppresses_weak_method_edge) {
     cbm_store_t *s = cbm_store_open_path(db_path);
     ASSERT_NOT_NULL(s);
 
-    ASSERT_GTE(fixture_node_count(s, project, "src/Item.php", "getUid", "Method"), 1);
-    ASSERT_FALSE(cross_file_call_exists(s, project, "vendorCall", "getUid"));
-    ASSERT_FALSE(cross_file_call_exists(s, project, "chainedVendorCall", "getUid"));
-    ASSERT_TRUE(cross_file_call_exists(s, project, "projectCall", "findItem"));
-    ASSERT_GTE(named_edge_count(s, project, "CALLS", "selfCall", "localHelper"), 1);
+    ASSERT_EQ(php_receiver_wrong_edges(s, project), 0);
 
     cbm_store_close(s);
     cbm_pipeline_free(p);
@@ -18758,11 +18789,7 @@ TEST(pipeline_php_receiver_parallel_suppresses_weak_method_edge) {
     cbm_store_t *s = cbm_store_open_path(db_path);
     ASSERT_NOT_NULL(s);
 
-    ASSERT_GTE(fixture_node_count(s, project, "src/Item.php", "getUid", "Method"), 1);
-    ASSERT_FALSE(cross_file_call_exists(s, project, "vendorCall", "getUid"));
-    ASSERT_FALSE(cross_file_call_exists(s, project, "chainedVendorCall", "getUid"));
-    ASSERT_TRUE(cross_file_call_exists(s, project, "projectCall", "findItem"));
-    ASSERT_GTE(named_edge_count(s, project, "CALLS", "selfCall", "localHelper"), 1);
+    ASSERT_EQ(php_receiver_wrong_edges(s, project), 0);
 
     cbm_store_close(s);
     cbm_pipeline_free(p);
