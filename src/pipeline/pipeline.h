@@ -431,6 +431,14 @@ bool cbm_def_props_typed_only(const char *const *extra_props);
 /* The stored-node twin, for the incremental registry seeds. Pure. */
 bool cbm_node_props_typed_only(const char *properties_json);
 
+/* A definition or node with CBM_PROP_SHARED_MEMBER (cbm.h) is registered like any
+ * other and noted here. A name rule's answer that it is, by the mark of the node in
+ * `graph`, is refused. */
+void cbm_registry_note_shared_member(cbm_registry_t *r, const char *qualified_name);
+bool cbm_registry_is_shared_member(const cbm_registry_t *r, const cbm_gbuf_t *graph,
+                                   const char *qualified_name);
+bool cbm_node_props_shared_member(const char *properties_json);
+
 /* The same two for a member signature (`generated: signature`). Pure. */
 bool cbm_def_props_signature(const char *const *extra_props);
 bool cbm_node_props_signature(const char *properties_json);

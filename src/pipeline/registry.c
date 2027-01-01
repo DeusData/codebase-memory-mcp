@@ -185,6 +185,7 @@ struct cbm_registry {
     /* Definitions only typed rules reach (cbm_registry_add_typed_only): borrowed
      * exact-map keys; created on the first one. */
     CBMHashTable *typed_only;
+    CBMHashTable *shared_members; /* cbm_registry_note_shared_member; keys as above */
     /* VB.NET: ASCII-folded name -> the by_name spelling it was registered
      * under (key and value owned). Filled only by VB.NET definitions and read
      * only by a VB.NET lookup that found nothing under its own spelling, so
@@ -2610,6 +2611,7 @@ void cbm_registry_free(cbm_registry_t *r) {
     }
     swift_owners_free(r->swift_owners);
     cbm_ht_free(r->typed_only); /* keys borrowed from exact */
+    cbm_ht_free(r->shared_members);
     if (r->index_owned) {
         cbm_ht_foreach(r->index_owned, free_index_owner, NULL);
         cbm_ht_free(r->index_owned); /* keys borrowed from exact */
@@ -3309,6 +3311,46 @@ bool cbm_node_props_typed_only(const char *properties_json) {
                                                       "\":\"" CBM_TYPED_ONLY_TRUE "\"") != NULL;
 }
 
+bool cbm_node_props_shared_member(const char *properties_json) {
+    return properties_json && strstr(properties_json, "\"" CBM_PROP_SHARED_MEMBER "\":") != NULL;
+}
+
+void cbm_registry_note_shared_member(cbm_registry_t *r, const char *qualified_name) {
+    const char *owned = r && qualified_name ? cbm_ht_get_key(r->exact, qualified_name) : NULL;
+    if (!owned) {
+        return;
+    }
+    r->shared_members = r->shared_members ? r->shared_members : cbm_ht_create(CBM_SZ_64);
+    if (r->shared_members) {
+        cbm_ht_set(r->shared_members, owned, (void *)owned);
+    }
+}
+
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+static _Atomic uint64_t g_shared_member_work; /* questions, and bytes read for them */
+uint64_t cbm_registry_test_shared_member_work(void) {
+    return atomic_load_explicit(&g_shared_member_work, memory_order_relaxed);
+}
+#define SHARED_MEMBER_WORK(n) \
+    atomic_fetch_add_explicit(&g_shared_member_work, (uint64_t)(n), memory_order_relaxed)
+#else
+#define SHARED_MEMBER_WORK(n) ((void)0)
+#endif
+
+/* Two files can define one qualified name; the node is that of one of them, on every
+ * route, and its mark counts. */
+bool cbm_registry_is_shared_member(const cbm_registry_t *r, const cbm_gbuf_t *graph,
+                                   const char *qualified_name) {
+    if (!r || !r->shared_members || !qualified_name ||
+        !cbm_ht_get(r->shared_members, qualified_name)) {
+        return false;
+    }
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(graph, qualified_name);
+    SHARED_MEMBER_WORK(SKIP_ONE +
+                       (node && node->properties_json ? strlen(node->properties_json) : 0));
+    return node && cbm_node_props_shared_member(node->properties_json);
+}
+
 bool cbm_def_props_signature(const char *const *extra_props) {
     for (const char *const *kv = extra_props; kv && kv[0] && kv[SKIP_ONE]; kv += PAIR_LEN) {
         if (strcmp(kv[0], CBM_PROP_GENERATED) == 0 && strcmp(kv[SKIP_ONE], "signature") == 0) {
@@ -3814,6 +3856,16 @@ static bool js_names_neighbour(const cbm_registry_t *r, const CBMCall *call,
     }
     /* not for the module itself, under the name of something in it */
     return !js_import_is_module(file, local);
+}
+
+/* By name: found in a file, in an import's module or in the project. */
+bool cbm_registry_shared_member_by_name(const cbm_registry_t *r, const cbm_gbuf_t *graph,
+                                        const cbm_resolution_t *res) {
+    return res->strategy &&
+           (weak_short_name_strategy(res->strategy) || strcmp(res->strategy, "same_module") == 0 ||
+            strcmp(res->strategy, "qualified_suffix") == 0 ||
+            strncmp(res->strategy, "import_map", 10) == 0) &&
+           cbm_registry_is_shared_member(r, graph, res->qualified_name);
 }
 
 /* A file-level match cannot see a shadowing local. A destructured member
@@ -7496,8 +7548,10 @@ cbm_resolution_t cbm_registry_resolve_ref_scoped(const cbm_registry_t *r, const 
             return own;
         }
     }
-    return cbm_registry_resolve_ref(r, ref_name, module_qn, import_map_keys, import_map_vals,
-                                    import_map_count, lang, caller_test);
+    cbm_resolution_t res =
+        cbm_registry_resolve_ref(r, ref_name, module_qn, import_map_keys, import_map_vals,
+                                 import_map_count, lang, caller_test);
+    return cbm_registry_is_shared_member(r, gb, res.qualified_name) ? empty_result() : res;
 }
 
 static cbm_resolution_t resolve_call_lang(const cbm_registry_t *r, const char *callee_name,

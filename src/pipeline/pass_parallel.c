@@ -1862,6 +1862,9 @@ static int register_and_link_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *d
                                             def->label, lang, module_prefix_len, is_test);
             cbm_registry_note_stem_owner(ctx->registry, def->qualified_name, ctx->project_name,
                                          def_rel, lang);
+            if (def->extra_props && cbm_props_have(def->extra_props, CBM_PROP_SHARED_MEMBER)) {
+                cbm_registry_note_shared_member(ctx->registry, def->qualified_name);
+            }
         }
         if (def->qn_sig_off) {
             cbm_registry_set_swift_signature(ctx->registry, def->qualified_name,
@@ -4824,6 +4827,10 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             drop_plain_call || cbm_python_suppress_guess_into_tests(
                                    lang, cbm_pipeline_caller_is_test(source_node, rel, lang),
                                    target_node->file_path, res.strategy);
+        /* MUST match pass_calls.c exactly. */
+        site_evidence->shared_member = !drop_plain_call && cbm_registry_shared_member_by_name(
+                                                               rc->registry, rc->main_gbuf, &res);
+        drop_plain_call = drop_plain_call || site_evidence->shared_member;
         site_evidence->candidate_qn = target_node->qualified_name;
         _rc_t0 = extract_now_ns();
         site_evidence->calls_emitted |=
@@ -5888,6 +5895,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
     resolve_file_cleanup:
         /* Capture the resolved file and side evidence before releasing either,
          * including files loaded from the spill store. */
+        cbm_pipeline_note_shared_member_calls(result, evidence);
         resolve_capture_coverage(rc, rel, result, evidence);
         cbm_free(CBM_MEM_CLASS_RESOLVE, evidence);
 

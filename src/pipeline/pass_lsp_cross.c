@@ -1872,6 +1872,7 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
     if (lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX) {
         dst->is_getter = src->is_getter;
         dst->is_setter = src->is_setter;
+        dst->shared_member = cbm_props_have(src->extra_props, CBM_PROP_SHARED_MEMBER);
         /* A member declared without a body: the TS resolver reaches it through
          * a receiver of its owner's type only (CBM_FUNC_FLAG_SIGNATURE). */
         dst->is_abstract = src->is_abstract;

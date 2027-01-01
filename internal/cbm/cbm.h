@@ -456,6 +456,13 @@ typedef struct CBMDefTypeFacts {
 #define CBM_PROP_TYPED_ONLY "typed_only"
 #define CBM_TYPED_ONLY_TRUE "true"
 
+/* extra_props key of the object member that has the plain name of a JS/TS file
+ * which members of two or more objects share (CBM_JS_CALLBACK_QN_SUFFIX) and which
+ * no other definition of the file has. A name alone does not say which member is
+ * meant, so what is found by name has no edge to it. Value "true"; the node keeps the
+ * property. */
+#define CBM_PROP_SHARED_MEMBER "shared_member"
+
 /* extra_props key of the full proto name of a gRPC service ("shop.v1.Cart"),
  * on a .proto service that has a package and on what generated code declares for
  * one: in Go the client interface and Unimplemented<X>Server, in Python the
@@ -574,13 +581,17 @@ typedef struct {
  * `<scope QN>.<name>#callback<n>`, counted from 1 in file order over all script
  * blocks of a page: an ordinal, not a line, so moving lines above renames
  * nothing. `name` and label stay, and the node carries CBM_PROP_TYPED_ONLY, so
- * every lookup by name answers as if the last were the only one. The calls,
- * references and writes in its body are its own.
+ * every lookup by name finds the last alone, and refuses it when only members have
+ * the name (CBM_PROP_SHARED_MEMBER). The calls, references and writes in its body
+ * are its own.
  *
  * Limits: a declaration of that name in the same scope (`function run() {}`)
- * shares the plain name with the last member, and the two are one node. A call
- * to a member by its object (`one.run()`) is linked to the last member of that
- * name.
+ * shares the plain name with the last member, and the two are one node. A call to
+ * a member by its object (`one.run()`) has no edge when members of several objects
+ * share the name, also where the object is the one that the module exports. Two files
+ * of one module name (api.js beside api.ts) have one node for a name: where members of
+ * several objects share it in the first by path, a function of the other has no edge by
+ * that name.
  *
  * The TypeScript engine names the caller in each of these bodies by the shared
  * name. Such a row belongs to a call or reference only at its exact source
@@ -1915,6 +1926,12 @@ typedef struct {
 /* The name of the object member `node` is, or NULL (extract_defs.c). The string
  * is written in place when a later member of the file takes the plain name. */
 const char *cbm_js_callback_qn(const CBMExtractCtx *ctx, TSNode node);
+
+/* Take CBM_PROP_SHARED_MEMBER off the names that another definition of the file has as
+ * well. Once per file, after its definitions, those of all script blocks included. */
+void cbm_js_settle_shared_members(CBMExtractCtx *ctx);
+/* Whether `extra_props` (key, value, ..., NULL) have `key`. */
+bool cbm_props_have(const char *const *extra_props, const char *key);
 
 /* Internal configured-definition seams. No declarations pointer enters a result. */
 /* A configured test form the extractor cannot map degrades the FILE, not

@@ -147,8 +147,12 @@
  * its parameters a call may leave out. A version-20 row has neither: a call in
  * an edited file to a member that an unchanged file's type inherits through a
  * using would lose the target a full index gives, and one that a default value
- * completes would too; it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 21 };
+ * completes would too; it must be re-extracted.
+ * 22: a JS/TS row names in "shared" the object members of CBM_PROP_SHARED_MEMBER
+ * (cbm.h), and their definitions carry "sm". A version-21 row has neither: a call
+ * in an edited file would find such a member of an unchanged file by its name; it
+ * must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 22 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
@@ -1451,6 +1455,9 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         add_str_or_null(doc, o, "mx", d->mixin_refs);
         yyjson_mut_obj_add_bool(doc, o, "gt", d->is_getter);
         yyjson_mut_obj_add_bool(doc, o, "st", d->is_setter);
+        if (d->shared_member) {
+            yyjson_mut_obj_add_bool(doc, o, "sm", true);
+        }
         if (d->type_params) {
             yyjson_mut_obj_add_str(doc, o, "tp", d->type_params);
         }
@@ -1645,6 +1652,20 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
     }
     if (grpc) {
         yyjson_mut_obj_add_val(doc, root, "grpc", grpc);
+    }
+
+    /* The members that no lookup by name finds: when they change, so does what files
+     * with no edge into this one find (cbm_lsp_surface_key_changed). */
+    yyjson_mut_val *shared = NULL;
+    for (int i = 0; result && i < result->defs.count; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        if (d->extra_props && cbm_props_have(d->extra_props, CBM_PROP_SHARED_MEMBER)) {
+            shared = shared ? shared : yyjson_mut_arr(doc);
+            yyjson_mut_arr_add_str(doc, shared, d->qualified_name);
+        }
+    }
+    if (shared) {
+        yyjson_mut_obj_add_val(doc, root, "shared", shared);
     }
 
     /* The doc-link scope (doclink.h): what other files' doc-comment
@@ -2058,6 +2079,7 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->member_rules = arena_str_or_null(arena, yyjson_obj_get(o, "mr"));
         d->is_getter = yyjson_get_bool(yyjson_obj_get(o, "gt"));
         d->is_setter = yyjson_get_bool(yyjson_obj_get(o, "st"));
+        d->shared_member = yyjson_get_bool(yyjson_obj_get(o, "sm"));
         if (!d->qualified_name || !d->short_name || !d->label) {
             /* A def the writer could not have produced: qn/sn/label are
              * unconditionally present in build_lsp_def output. Corrupt row. */
