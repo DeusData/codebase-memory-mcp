@@ -221,6 +221,14 @@ typedef enum {
     CBM_LANG_COUNT
 } CBMLanguage;
 
+/* Languages that write an element read and a call alike, `name(i)`. A name that
+ * a local variable or a parameter binds is indexed there, never called, so a
+ * call record of it names no definition of the project. */
+static inline bool cbm_lang_indexes_with_parens(CBMLanguage lang) {
+    return lang == CBM_LANG_VB6 || lang == CBM_LANG_VISUALBASIC || lang == CBM_LANG_FORTRAN ||
+           lang == CBM_LANG_MATLAB || lang == CBM_LANG_ADA || lang == CBM_LANG_SCALA;
+}
+
 // --- Extraction result structs ---
 
 typedef struct {
@@ -305,6 +313,16 @@ typedef struct {
      * (cbm_kotlin_decl_is_override). False for every other definition and
      * language. Kept in is_singleton's padding: the record does not grow. */
     bool is_override;
+    /* C# only: an extension method (`static R M(this T self, ...)`),
+     * callable as `x.M(...)` on any `x` its first parameter's type admits. */
+    bool is_extension;
+    /* On such a method: it stands below `#if`, so a build may not have it. */
+    bool is_conditional;
+    /* C# only, on an extension whose receiver is one of the method's own type
+     * parameters (`this TB b`): the first type its `where TB : X` clause
+     * names; "" when it names none (`class`, `new()`, or no clause), so any
+     * receiver fits. NULL when the receiver is no type parameter. */
+    const char *extension_bound;
     /* Ruby only, on a class/module def: the `include`/`prepend`/`extend`
      * macros of its body as "|"-separated "<k>:<Const>" pairs, k one of i, p,
      * e, in source order ("i:Auditable|e:Finders"). NULL when none. */
@@ -418,6 +436,13 @@ typedef struct CBMDefTypeFacts {
     const char **mixins;
     const char *mixin_kinds;
     const char *member_rules;
+    /* PHP: the properties other types can read, of those the body and the constructor's
+     * parameters declare with one class type, as "name:\A\B|name:\C" (the type's full name
+     * as for base_fqns; `?X`, `X|null` and `X|false` count as X). Left out, so that no
+     * reader gets a type from them: a union or intersection of classes, a builtin type,
+     * `self`, an untyped property and a class's private one. A trait's private property is
+     * "name:-\A\B": only the class that uses the trait has it. */
+    const char *php_fields;
 } CBMDefTypeFacts;
 
 /* extra_props key of a generated member, one the compiler writes and the
@@ -455,6 +480,13 @@ typedef struct CBMDefTypeFacts {
  * says why a CBM_PROP_GENERATED member keeps the weaker qn-only rule. */
 #define CBM_PROP_TYPED_ONLY "typed_only"
 #define CBM_TYPED_ONLY_TRUE "true"
+
+/* extra_props key of the object member that has the plain name of a JS/TS file
+ * which members of two or more objects share (CBM_JS_CALLBACK_QN_SUFFIX) and which
+ * no other definition of the file has. A name alone does not say which member is
+ * meant, so what is found by name has no edge to it. Value "true"; the node keeps the
+ * property. */
+#define CBM_PROP_SHARED_MEMBER "shared_member"
 
 /* extra_props key of the full proto name of a gRPC service ("shop.v1.Cart"),
  * on a .proto service that has a package and on what generated code declares for
@@ -496,6 +528,13 @@ bool cbm_py_grpc_server_base(const char *qn);
  * value "true": its name, label or span may be a misparse
  * (cbm_cpp_suppress_bare_method_call keeps every edge it touches). */
 #define CBM_PROP_PARSE_UNCERTAIN "parse_uncertain"
+
+/* extra_props key of a module-level JS/TS constant that holds a URL or path, or
+ * an object literal of them: "<member>=<url>" entries, one space apart, the
+ * member empty for a plain string ("=/api/orders"; "USER=/api/users/me
+ * NESTED.DEEP=/api/deep"). A call in a file that imports the constant takes
+ * its URL from here (#1147). */
+#define CBM_PROP_URL_CONSTANTS "url_constants"
 
 /* `props` (a NULL-terminated key, value list, or NULL) with the pair `key`,
  * `value` added at its end, in `a`; `props` itself when the arena is full. */
@@ -567,13 +606,17 @@ typedef struct {
  * `<scope QN>.<name>#callback<n>`, counted from 1 in file order over all script
  * blocks of a page: an ordinal, not a line, so moving lines above renames
  * nothing. `name` and label stay, and the node carries CBM_PROP_TYPED_ONLY, so
- * every lookup by name answers as if the last were the only one. The calls,
- * references and writes in its body are its own.
+ * every lookup by name finds the last alone, and refuses it when only members have
+ * the name (CBM_PROP_SHARED_MEMBER). The calls, references and writes in its body
+ * are its own.
  *
  * Limits: a declaration of that name in the same scope (`function run() {}`)
- * shares the plain name with the last member, and the two are one node. A call
- * to a member by its object (`one.run()`) is linked to the last member of that
- * name.
+ * shares the plain name with the last member, and the two are one node. A call to
+ * a member by its object (`one.run()`) has no edge when members of several objects
+ * share the name, also where the object is the one that the module exports. Two files
+ * of one module name (api.js beside api.ts) have one node for a name: where members of
+ * several objects share it in the first by path, a function of the other has no edge by
+ * that name.
  *
  * The TypeScript engine names the caller in each of these bodies by the shared
  * name. Such a row belongs to a call or reference only at its exact source
@@ -598,19 +641,24 @@ typedef enum {
  * kind of declaration such a call can name. PHP sets it: `f()` names a function
  * and only a function; `$x->m()`, `$x?->m()` and `X::m()` name a method and only a
  * method; `$f()`, `$x->$m()`, `X::$m()` and `new X` are CBM_CALL_FORM_OTHER, as is
- * every call of a language that does not set it. */
+ * every call of a language that does not set it. Rust sets it: `f()`, `m::f()` and
+ * `f!()` are CBM_CALL_FORM_FUNCTION; `x.f()` and `T::f()` are CBM_CALL_FORM_MEMBER, which
+ * names a method and, unlike PHP's, no field: a field is called as `(x.f)()`, and a
+ * field beside a method of its name has a node of its own. `m` and `T` are told apart by
+ * lower and upper case, which cbm_call_names_other_kind checks against the project. */
 typedef enum {
     CBM_CALL_FORM_OTHER = 0,
     CBM_CALL_FORM_FUNCTION,
     CBM_CALL_FORM_METHOD,
+    CBM_CALL_FORM_MEMBER,
 } CBMCallForm;
 
 typedef struct {
     const char *callee_name;       // raw callee text ("pkg.Func", "foo")
     const char *enclosing_func_qn; // QN of enclosing function (or module QN)
     const char *first_string_arg;  // first string literal argument (URL, topic, key) or NULL
-    const char *http_method;       // literal HTTP verb from JS/TS options object, or NULL; of a
-                                   // mux_route call its methods, comma-separated, NULL for any
+    const char *http_method;       // HTTP verb from JS/TS options or a Java request, or NULL;
+                                   // for mux_route, comma-separated methods, NULL for any
     const char *second_arg_name;   // second argument identifier (handler ref) or NULL
     /* First arg_count captured arguments, arena-allocated on first capture;
      * NULL when arg_count == 0. Was an inline args[CBM_MAX_CALL_ARGS] (256 of
@@ -629,8 +677,11 @@ typedef struct {
     int16_t arg_count;                   // captured arguments (<= CBM_MAX_CALL_ARGS)
     uint8_t source_origin : 2;           // CBMSourceOrigin; avoid a 4-byte Windows enum bitfield
     uint8_t call_form : 2;               // CBMCallForm: the kind of declaration the call's
-                                         // syntax can name. Set for PHP; OTHER for every other
-                                         // language. Shares the byte of source_origin.
+                                         // syntax can name. Set for PHP and Rust; OTHER for every
+                                         // other language. Shares the byte of source_origin.
+    uint8_t typed_receiver : 1;          // Objective-C and Dart: the callee is `Type.method`, the
+                                         // declared type of its receiver (typed_callee); the
+                                         // resolver takes it only where Type owns the method.
     bool in_loop_body : 1;               // in the body of an enclosing loop. loop_depth also counts
                                          // a loop's header: f in `for x in f():` has loop_depth 1
                                          // and not this. Shares a byte to keep the record's size.
@@ -770,6 +821,21 @@ typedef struct {
     int count;
     int cap;
 } CBMVbCallReceiverArray;
+
+/* JS/TS: the folded URL of a call that names an imported constant, each such
+ * constant as "{@NAME}" or "{@NAME.KEY}": `${base()}/${API.USER}` is
+ * "{}/{@API.USER}" (#1147). The resolve passes fill it in once every file's
+ * constants are known (cbm_url_fold_resolve_refs). In call-index order. */
+typedef struct {
+    uint32_t call_index; // index into the file result's calls
+    const char *url;     // NULL when a local binding hides an imported name
+} CBMCallUrlRef;
+
+typedef struct {
+    CBMCallUrlRef *items;
+    int count;
+    int cap;
+} CBMCallUrlRefArray;
 
 // Syntax-specific import kinds. PHP's `use function` / `use const` name
 // namespace members and must never be mapped to a class file (#1186).
@@ -1040,18 +1106,24 @@ typedef struct {
     const char *enclosing_func_qn; // QN of enclosing function
 } CBMThrow;
 
+/* The strategy of a field-owner row for `A::x`, a member named through its class. */
+#define CBM_LSP_STRATEGY_SCOPED_FIELD "lsp_scoped_field"
+
 typedef struct {
     const char *var_name;          // variable name
     const char *enclosing_func_qn; // QN of enclosing function
-    bool is_write;                 // true = write, false = read
-    bool is_member_access;         // var_name is the field half of a selector/member LHS
-                                   // (`t.err = x` → "err"); the receiver is stripped here,
-                                   // so this is the only record of selector shape (#1962)
-    bool local_shadow;             // VB6 only: a local or parameter of the enclosing
-                                   // procedure binds var_name here (`Dim FontName`), so
-                                   // the write names no module member. Default false.
-    bool of_other_type;            // Java and Kotlin: as CBMUsage.of_other_type
-    uint32_t site_start_byte;      // the written name's start byte; 0 when not recorded
+    /* The bit-fields and the origin share four bytes: the record packs tight, as
+     * CBMUsage does. */
+    bool is_write : 1;         // true = write, false = read
+    bool is_member_access : 1; // var_name is the field half of a selector/member LHS
+                               // (`t.err = x` → "err"); the receiver is stripped here,
+                               // so this is the only record of selector shape (#1962)
+    bool local_shadow : 1;     // VB6 only: a local or parameter of the enclosing
+                               // procedure binds var_name here (`Dim FontName`), so
+                               // the write names no module member. Default false.
+    bool of_other_type : 1;    // Java and Kotlin: as CBMUsage.of_other_type
+    uint8_t source_origin;     // CBMSourceOrigin: as CBMUsage.source_origin
+    uint32_t site_start_byte;  // the written name's start byte; 0 when not recorded
 } CBMReadWrite;
 
 typedef struct {
@@ -1526,6 +1598,7 @@ typedef struct CBMFileResult {
     CBMDefArray defs;
     CBMCallArray calls;
     CBMVbCallReceiverArray vb_call_receivers; // VB.NET only; keyed by calls index
+    CBMCallUrlRefArray call_url_refs;         // JS/TS only; keyed by calls index
     CBMVbUsageMemberArray vb_usage_members;   // VB.NET only; keyed by usages index
     CBMVbRwMemberArray vb_rw_members;         // VB.NET only; keyed by rw index
     CBMImportArray imports;
@@ -1608,6 +1681,10 @@ typedef struct CBMFileResult {
      * unified-extractor defs stay). Set by cbm_extract_file_ex, honoured by
      * cbm_pxc_dispatch_file -- one site for every language. */
     bool lsp_skipped;
+    /* The per-file walk met a member name with no object in front of it, in a Rust
+     * literal or pattern (`Deck { total }`) of a type that this file does not
+     * declare: only the cross-file resolve can say whose member it is. */
+    bool open_member_names;
     /* The unified walk stopped at its CPU budget: defs/calls/usages found up
      * to that point are kept, the rest of the file is not walked. Implies
      * lsp_skipped. */
@@ -1640,6 +1717,10 @@ typedef struct CBMFileResult {
      * the Rust inner docs (//!). NULL for other languages and undocumented
      * files. */
     const char *module_doc;
+    /* As open_member_names, for C++ (`total`, `Base::total` in a method): the names of the
+     * types, or bases of them, that this file does not declare, joined by '|'. Where
+     * the project has no type of such a name either, no other file can answer. */
+    const char *open_type_names;
     /* A consumed configured definition could not be mapped safely. Only an
      * allocation failure (OOM) still aborts publication: any other status is
      * degraded per file by cbm_test_declarations_degrade. error_msg is
@@ -1778,6 +1859,10 @@ typedef struct {
     EFCache ef_cache;                            // enclosing function cache
     const char *enclosing_class_qn;              // for nested class QN computation
     CBMStringConstantMap string_constants;       // module-level NAME = "value" pairs
+    bool fold_import_refs;                       // cbm_url_fold_import_ref is folding
+    bool fold_import_ref_seen;                   // ... and met an imported name
+    void *fold_import_names;                     // the import names by name (extract_url_fold.c),
+                                                 // NULL until a URL asks; in `scratch`
     const CBMMacroTable *macro_table;            // ObjectScript $$$macro table (NULL if none)
     const CBMReturnTypeTable *return_type_table; // ObjectScript method return types (NULL if none)
     /* Set by extract_class_variables around its extract_var_names calls, so a
@@ -1842,6 +1927,7 @@ typedef struct {
      * VB member call asks; allocated in `arena` (the receiver_type strings
      * outlive `scratch`). */
     void *vb_scope_types;
+    void *receiver_types; // declared types of locals, see typed_callee (extract_calls.c)
     /* Scala: the companion-object answers (helpers.c cbm_scala_is_companion_object),
      * NULL until the first object asks; allocated in `scratch` (or `arena`) and
      * tied to the `source` it was built for, so a copy of this context with
@@ -1860,6 +1946,13 @@ typedef struct {
      * (extract_defs.c php_names_at); NULL until a class uses a trait;
      * allocated in `scratch`. */
     void *php_names;
+    /* Rust: the file's inline modules with a name in upper case (extract_calls.c),
+     * NULL until a path through such a name asks; allocated in `scratch`. */
+    void *rust_upper_modules;
+    /* Python: the calls that register on a router with a prefix (helpers.c
+     * cbm_py_router_route_path), NULL until a route call asks; allocated in
+     * `scratch` and tied to the `source` it was built for. */
+    void *py_router_calls;
     /* JS/TS: the file's top-level constants as base URLs (extract_defs.c
      * js_base_consts), NULL until the first axios client asks. */
     struct CBMHashTable *js_base_consts;
@@ -1877,6 +1970,12 @@ typedef struct {
 /* The name of the object member `node` is, or NULL (extract_defs.c). The string
  * is written in place when a later member of the file takes the plain name. */
 const char *cbm_js_callback_qn(const CBMExtractCtx *ctx, TSNode node);
+
+/* Take CBM_PROP_SHARED_MEMBER off the names that another definition of the file has as
+ * well. Once per file, after its definitions, those of all script blocks included. */
+void cbm_js_settle_shared_members(CBMExtractCtx *ctx);
+/* Whether `extra_props` (key, value, ..., NULL) have `key`. */
+bool cbm_props_have(const char *const *extra_props, const char *key);
 
 /* Internal configured-definition seams. No declarations pointer enters a result. */
 /* A configured test form the extractor cannot map degrades the FILE, not
@@ -2239,6 +2338,14 @@ void cbm_calls_push(CBMCallArray *arr, CBMArena *a, CBMCall call);
 void cbm_vb_call_receiver_push(CBMVbCallReceiverArray *arr, CBMArena *a, uint32_t call_index,
                                const char *receiver_type);
 const char *cbm_vb_call_receiver_type(const CBMFileResult *result, int call_index);
+/* The same for the URL of a JS/TS call over imported constants (CBMCallUrlRef). */
+void cbm_call_url_ref_push(CBMCallUrlRefArray *arr, CBMArena *a, uint32_t call_index,
+                           const char *url);
+const char *cbm_call_url_ref(const CBMFileResult *result, int call_index);
+/* Whether a URL is a secret itself: a webhook address, or one that carries a
+ * token or a key in its path. The caller leaves the query out. Next to the
+ * other checks for secrets, in pass_infrascan.c. */
+bool cbm_is_secret_url(const char *url);
 /* VB.NET member-evidence side arrays (CBMVbUsageMember / CBMVbRwMember):
  * record the receiver pair for the usage/rw record about to occupy the given
  * index, and read it back. Entries are pushed in increasing record-index

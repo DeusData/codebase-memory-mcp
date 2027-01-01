@@ -4,9 +4,9 @@
  *
  * Each fixture is indexed through the real pipeline twice: as it is (fewer than
  * 50 files: the sequential resolver) and padded past 50 files (the parallel
- * resolver); both must give the same CALLS edge. The PHP each fixture encodes
- * was run with php 8.4 (docker php:8.4-cli-bookworm, script on stdin); the
- * method PHP runs is named in a comment beside each assertion.
+ * resolver); both must give the same CALLS edge. A comment that says "php:"
+ * names the method PHP runs: that fixture was run with php 8.4 (docker
+ * php:8.4-cli-bookworm, script on stdin). The others follow the language's rules.
  */
 #include "../src/foundation/compat.h"
 #include "test_framework.h"
@@ -1019,13 +1019,12 @@ TEST(phpmw_use_const_keeps_class_imports) {
 
 /* An aliased global function use (`use function sprintf as fmt;`, php: valid,
  * fmt is the builtin) gets no absence proof, as an aliased class use gets
- * none: the file's imports stay unknown and the typed call is not drawn by the
- * engine (the answer of the base). Binds the alias exception: with it removed
- * the file is complete and the engine draws the call. */
-TEST(phpmw_aliased_global_use_function_keeps_the_file_unknown) {
+ * none: the file's imports stay unknown as a whole. The class import beside it
+ * names its class all the same, and the engine draws the typed call. */
+TEST(phpmw_aliased_global_use_function_keeps_class_imports) {
     static const PmwFile f[] = {PMW_USEFN_FILES("use function sprintf as fmt;\n")};
     static const PmwExpect want[] = {
-        {"ViewController.run", "DatabaseInterface.getTable", false, true},
+        {"ViewController.run", "DatabaseInterface.getTable", true, true},
         {"ViewController.run", "Wrong.getTable", false, false},
     };
     ASSERT_EQ(pmw_check(f, 4, want, 2), 0);
@@ -1097,7 +1096,7 @@ TEST(phpmw_function_call_never_names_a_method) {
 /* PHP lets a function share its name with a class or a global variable, and the three
  * share one QN when one file declares them at its top level. Such a name is no proof
  * against the function: the call keeps its edge, whether the engine draws it (one
- * namespace) or a name guess does (no namespace). php: the function runs. */
+ * namespace) or a name guess does (no namespace). */
 TEST(phpmw_function_beside_a_class_or_variable_of_its_name) {
     static const PmwFile f[] = {
         {"src/dump.php", "<?php\nnamespace App;\nclass dump { public $x; }\n"
@@ -1164,6 +1163,901 @@ TEST(phpmw_call_form_follows_the_syntax) {
     PASS();
 }
 
+/* One `use` nobody can place (App\Pcre\Preg lies under the project's own prefix
+ * and is not in it) leaves the file's imports unknown as a whole. Its other
+ * class imports still name their classes: the typed call, the call on an
+ * aliased class and the property's type reach them, never a namesake. */
+TEST(phpmw_undecided_use_keeps_the_other_class_imports) {
+    static const PmwFile f[] = {
+        {"composer.json", "{\"autoload\": {\"psr-4\": {\"App\\\\\": \"src/\"}}}\n"},
+        {"src/Util/Svn.php", "<?php\nnamespace App\\Util;\n"
+                             "class Svn { public static function clean(): void {}\n"
+                             "    public function version(): string { return ''; } }\n"},
+        {"src/Util/Git.php", "<?php\nnamespace App\\Util;\n"
+                             "class Git { public static function clean(): void {}\n"
+                             "    public function version(): string { return ''; } }\n"},
+        {"src/Down/Loader.php",
+         "<?php\nnamespace App\\Down;\nuse App\\Pcre\\Preg;\nuse App\\Util\\Svn as SvnUtil;\n"
+         "class Loader {\n"
+         "    public function __construct(private SvnUtil $svn) {}\n"
+         "    public function alias(): void { SvnUtil::clean(); }\n"
+         "    public function param(SvnUtil $s): string { return $s->version(); }\n"
+         "    public function prop(): string { return $this->svn->version(); }\n"
+         "}\n"},
+    };
+    static const PmwExpect want[] = {
+        {"Loader.alias", "Svn.clean", true, true},   {"Loader.alias", "Git.clean", false, false},
+        {"Loader.param", "Svn.version", true, true}, {"Loader.param", "Git.version", false, false},
+        {"Loader.prop", "Svn.version", true, true},  {"Loader.prop", "Git.version", false, false},
+    };
+    ASSERT_EQ(pmw_check(f, 4, want, 6), 0);
+    PASS();
+}
+
+/* A parent is the class its own file names, wherever the caller stands: by its
+ * namespace, by a `use` alias, and on through a grandparent in a third file.
+ * Each has a namesake beside the caller that declares the same method. */
+TEST(phpmw_parent_is_named_by_its_own_file) {
+    static const PmwFile f[] = {
+        {"composer.json", "{\"autoload\": {\"psr-4\": {\"App\\\\\": \"src/\"}}}\n"},
+        {"src/Forms/BaseList.php",
+         "<?php\nnamespace App\\Forms;\n"
+         "class BaseList { public static function all(): array { return []; }\n"
+         "    public function first(): int { return 1; } }\n"},
+        {"src/Forms/UserList.php", "<?php\nnamespace App\\Forms;\n"
+                                   "class UserList extends BaseList {}\n"},
+        {"src/Forms/Admin/AdminList.php",
+         "<?php\nnamespace App\\Forms\\Admin;\nuse App\\Forms\\UserList as Plain;\n"
+         "class AdminList extends Plain {}\n"},
+        {"src/Http/BaseList.php",
+         "<?php\nnamespace App\\Http;\n"
+         "class BaseList { public static function all(): array { return []; }\n"
+         "    public function first(): int { return 2; } }\n"},
+        {"src/Http/Plain.php", "<?php\nnamespace App\\Http;\n"
+                               "class Plain { public static function all(): array { return []; }\n"
+                               "    public function first(): int { return 3; } }\n"},
+        {"src/Http/Show.php",
+         "<?php\nnamespace App\\Http;\nuse App\\Forms\\UserList;\n"
+         "use App\\Forms\\Admin\\AdminList;\n"
+         "class Show {\n"
+         "    public function parentStatic(): array { return UserList::all(); }\n"
+         "    public function grandStatic(): array { return AdminList::all(); }\n"
+         "    public function grandMember(AdminList $l): int { return $l->first(); }\n"
+         "}\n"},
+        {"src/Forms/Admin/Root.php",
+         "<?php\nnamespace App\\Forms\\Admin;\n"
+         "class Root extends AdminList {\n"
+         "    public function first(): int { return parent::first(); }\n"
+         "    public function own(): array { return $this->all(); }\n}\n"},
+    };
+    static const PmwExpect want[] = {
+        {"Show.parentStatic", "Forms.BaseList.BaseList.all", true, true},
+        {"Show.parentStatic", "Http.BaseList.BaseList.all", false, false},
+        {"Show.grandStatic", "Forms.BaseList.BaseList.all", true, true},
+        {"Show.grandStatic", "Http.Plain.Plain.all", false, false},
+        {"Show.grandMember", "Forms.BaseList.BaseList.first", true, true},
+        {"Show.grandMember", "Http.Plain.Plain.first", false, false},
+        {"Root.first", "Forms.BaseList.BaseList.first", true, true},
+        {"Root.own", "Forms.BaseList.BaseList.all", true, true},
+    };
+    ASSERT_EQ(pmw_check(f, 8, want, 8), 0);
+    PASS();
+}
+
+/* A parent outside the project is no namesake of the project's: Vendor\Command
+ * is not App\Command, so a member it may have is not drawn on App\Command. */
+TEST(phpmw_vendor_parent_is_no_project_namesake) {
+    static const PmwFile f[] = {
+        {"composer.json", "{\"autoload\": {\"psr-4\": {\"App\\\\\": \"src/\"}}}\n"},
+        {"src/Command.php", "<?php\nnamespace App;\n"
+                            "class Command { public function name(): string { return ''; } }\n"},
+        {"src/Other.php", "<?php\nnamespace App;\n"
+                          "class Other { public function name(): string { return ''; } }\n"},
+        {"src/Cli/Task.php", "<?php\nnamespace App\\Cli;\nuse Vendor\\Command;\n"
+                             "class Task extends Command {}\n"},
+        {"src/Cli/Sub.php", "<?php\nnamespace App\\Cli;\n"
+                            "class Sub extends Task {\n"
+                            "    public function run(): string { return $this->name(); }\n}\n"},
+    };
+    static const PmwExpect want[] = {
+        {"Sub.run", "Command.name", false, true},
+        {"Sub.run", "Other.name", false, true},
+    };
+    ASSERT_EQ(pmw_check(f, 5, want, 2), 0);
+    PASS();
+}
+
+/* A property has the type its declaration gives it, also where a parent or a
+ * trait of another file declares it: `T $p`, `?T $p`, `T|null $p`, a promoted
+ * constructor parameter, a trait's private property. Two classes declare the
+ * method, so no name guess can answer. No type: a union of two classes, an
+ * untyped property, a parent's private property, a class of a vendor whose
+ * short name the project has too. */
+TEST(phpmw_inherited_property_types) {
+    static const PmwFile f[] = {
+        {"composer.json", "{\"autoload\": {\"psr-4\": {\"App\\\\\": \"src/\"}}}\n"},
+        {"src/Db/Conn.php", "<?php\nnamespace App\\Db;\n"
+                            "class Conn { public function ask(): int { return 1; } }\n"},
+        {"src/Db/Mock.php", "<?php\nnamespace App\\Db;\n"
+                            "class Mock { public function ask(): int { return 2; } }\n"},
+        {"src/Web/Conn.php", "<?php\nnamespace App\\Web;\n"
+                             "class Conn { public function ask(): int { return 3; } }\n"},
+        {"src/Base/Logs.php", "<?php\nnamespace App\\Base;\nuse App\\Db\\Conn;\n"
+                              "trait Logs { private Conn $log; }\n"},
+        {"src/Base/Ctl.php",
+         "<?php\nnamespace App\\Base;\nuse App\\Db\\Conn as C;\nuse App\\Db\\Mock;\n"
+         "use Vendor\\Net\\Mock as Remote;\n"
+         "abstract class Ctl {\n"
+         "    protected C $plain;\n    protected ?C $opt;\n    protected C|null $either;\n"
+         "    protected C|Mock $two;\n    protected $bare;\n    private C $hidden;\n"
+         "    protected Remote $far;\n"
+         "    public function __construct(protected readonly C $made) {}\n}\n"},
+        {"src/Web/Page.php",
+         "<?php\nnamespace App\\Web;\nuse App\\Base\\Ctl;\nuse App\\Base\\Logs;\n"
+         "class Page extends Ctl {\n    use Logs;\n"
+         "    public function plain(): int { return $this->plain->ask(); }\n"
+         "    public function opt(): int { return $this->opt?->ask(); }\n"
+         "    public function either(): int { return $this->either->ask(); }\n"
+         "    public function made(): int { return $this->made->ask(); }\n"
+         "    public function log(): int { return $this->log->ask(); }\n"
+         "    public function two(): int { return $this->two->ask(); }\n"
+         "    public function bare(): int { return $this->bare->ask(); }\n"
+         "    public function hidden(): int { return $this->hidden->ask(); }\n"
+         "    public function far(): int { return $this->far->ask(); }\n"
+         "}\n"},
+    };
+    static const PmwExpect want[] = {
+        {"Page.plain", "Db.Conn.Conn.ask", true, true},
+        {"Page.plain", "Web.Conn.Conn.ask", false, false},
+        {"Page.opt", "Db.Conn.Conn.ask", true, true},
+        {"Page.either", "Db.Conn.Conn.ask", true, true},
+        {"Page.made", "Db.Conn.Conn.ask", true, true},
+        {"Page.log", "Db.Conn.Conn.ask", true, true},
+        {"Page.two", "Conn.ask", false, true},
+        {"Page.two", "Mock.ask", false, true},
+        {"Page.bare", "Conn.ask", false, true},
+        {"Page.hidden", "Conn.ask", false, true},
+        {"Page.far", "Mock.ask", false, true},
+    };
+    ASSERT_EQ(pmw_check(f, 7, want, 11), 0);
+    PASS();
+}
+
+/* What a child gets from a property of its parent is the same whether the parent
+ * stands in the child's file or in another one: nothing from a private property,
+ * also where the child declares an untyped one of that name, and nothing from a union
+ * or intersection of two classes. The class itself keeps its answers. Two classes
+ * declare the method, so no name guess can answer. By the language's rules `$this->c`
+ * in Kid is Kid's own untyped property, and `$this->two` may hold either class.
+ *
+ * A child's own untyped property has the class its constructor creates (`made`) or its
+ * comment names (`noted`). Where neither holds, as a second method assigns it (`late`)
+ * or a trait of the class may (`mixed`), it has no type: never the one of the parent's
+ * private property of that name. */
+#define PMW_PARENT_BODY                                                            \
+    "class Base {\n    private Conn $c;\n    private Conn $mine;\n"                \
+    "    protected Conn|Mock $two;\n    protected Conn&Mock $both;\n"              \
+    "    protected Conn $ok;\n    protected Mock $up;\n"                           \
+    "    private Conn $made;\n    private Conn $late;\n    private Conn $mixed;\n" \
+    "    public function base(): int { return $this->made->ask(); }\n"             \
+    "    public function own(): int { return $this->mine->ask(); }\n}\n"
+#define PMW_CHILD_BODY                                                              \
+    "class Kid extends Base {\n    private $c;\n"                                   \
+    "    public function untyped(): int { return $this->c->ask(); }\n"              \
+    "    public function hidden(): int { return $this->mine->ask(); }\n"            \
+    "    public function either(): int { return $this->two->ask(); }\n"             \
+    "    public function both(): int { return $this->both->ask(); }\n"              \
+    "    public function plain(): int { return $this->ok->ask(); }\n"               \
+    "    private $made;\n    private $late;\n"                                      \
+    "    /** @var \\App\\Db\\Conn */\n    private $noted;\n"                        \
+    "    public function __construct() {\n"                                         \
+    "        $this->made = new \\App\\Db\\Mock();\n"                                \
+    "        $this->late = new \\App\\Db\\Mock();\n    }\n"                         \
+    "    public function reset(object $any): void { $this->late = $any; }\n"        \
+    "    public function made(): int { return $this->made->ask(); }\n"              \
+    "    public function late(): int { return $this->late->ask(); }\n"              \
+    "    public function noted(): int { return $this->noted->ask(); }\n"            \
+    "    public function up(): int { return $this->up->ask(); }\n}\n"               \
+    "trait Quiet {}\n"                                                              \
+    "class Mix extends Base {\n    use Quiet;\n    private $mixed;\n"               \
+    "    public function __construct() { $this->mixed = new \\App\\Db\\Mock(); }\n" \
+    "    public function mixed(): int { return $this->mixed->ask(); }\n}\n"
+#define PMW_PARENT_USES "<?php\nnamespace App\\Web;\nuse App\\Db\\Conn;\nuse App\\Db\\Mock;\n"
+#define PMW_CONNS                                                                     \
+    {"src/Db/Conn.php", "<?php\nnamespace App\\Db;\n"                                 \
+                        "class Conn { public function ask(): int { return 1; } }\n"}, \
+        {"src/Db/Mock.php", "<?php\nnamespace App\\Db;\n"                             \
+                            "class Mock { public function ask(): int { return 2; } }\n"}
+TEST(phpmw_child_reads_a_parents_declarations_alike) {
+    static const PmwFile one[] = {
+        PMW_CONNS, {"src/Web/Base.php", PMW_PARENT_USES PMW_PARENT_BODY PMW_CHILD_BODY}};
+    static const PmwFile two[] = {
+        PMW_CONNS,
+        {"src/Web/Base.php", PMW_PARENT_USES PMW_PARENT_BODY},
+        {"src/Web/Kid.php", "<?php\nnamespace App\\Web;\n" PMW_CHILD_BODY}};
+    static const PmwExpect want[] = {
+        {"Base.own", "Conn.ask", true, true},     {"Kid.plain", "Conn.ask", true, true},
+        {"Kid.untyped", "Conn.ask", false, true}, {"Kid.hidden", "Conn.ask", false, true},
+        {"Kid.either", "Conn.ask", false, true},  {"Kid.either", "Mock.ask", false, true},
+        {"Kid.both", "Conn.ask", false, true},    {"Kid.both", "Mock.ask", false, true},
+        {"Base.base", "Conn.ask", true, true},    {"Base.base", "Mock.ask", false, true},
+        {"Kid.made", "Mock.ask", true, true},     {"Kid.made", "Conn.ask", false, true},
+        {"Kid.late", "Conn.ask", false, true},    {"Kid.late", "Mock.ask", false, true},
+        {"Kid.noted", "Conn.ask", true, true},    {"Kid.up", "Mock.ask", true, true},
+        {"Mix.mixed", "Conn.ask", false, true},   {"Mix.mixed", "Mock.ask", false, true},
+    };
+    ASSERT_EQ(pmw_check(one, 3, want, 18), 0);
+    ASSERT_EQ(pmw_check(two, 4, want, 18), 0);
+    PASS();
+}
+
+/* A trait's private property belongs to the class that uses the trait, not to that
+ * class's children. */
+TEST(phpmw_private_property_of_a_trait) {
+    static const PmwFile f[] = {
+        PMW_CONNS,
+        {"src/Base/Logs.php", "<?php\nnamespace App\\Base;\nuse App\\Db\\Conn;\n"
+                              "trait Logs { private Conn $log; protected Conn $open; }\n"},
+        {"src/Web/Page.php", "<?php\nnamespace App\\Web;\nuse App\\Base\\Logs;\n"
+                             "class Page {\n    use Logs;\n"
+                             "    public function log(): int { return $this->log->ask(); }\n}\n"},
+        {"src/Web/Sub.php", "<?php\nnamespace App\\Web;\n"
+                            "class Sub extends Page {\n"
+                            "    public function kid(): int { return $this->log->ask(); }\n"
+                            "    public function open(): int { return $this->open->ask(); }\n}\n"},
+    };
+    static const PmwExpect want[] = {
+        {"Page.log", "Conn.ask", true, true},
+        {"Sub.open", "Conn.ask", true, true},
+        {"Sub.kid", "Conn.ask", false, true},
+    };
+    ASSERT_EQ(pmw_check(f, 5, want, 3), 0);
+    PASS();
+}
+
+/* In an anonymous class `$this` is the anonymous object, not one of the class around
+ * it: neither that class's own property nor its parent's types it. */
+TEST(phpmw_this_in_an_anonymous_class) {
+    static const PmwFile f[] = {
+        PMW_CONNS,
+        {"src/Web/Base.php", "<?php\nnamespace App\\Web;\nuse App\\Db\\Conn;\n"
+                             "class Base { protected Conn $up; }\n"},
+        {"src/Web/Outer.php",
+         "<?php\nnamespace App\\Web;\nuse App\\Db\\Conn;\n"
+         "class Outer extends Base {\n    private Conn $near;\n"
+         "    public function make() {\n"
+         "        return new class {\n"
+         "            public function parent(): int { return $this->up->ask(); }\n"
+         "            public function around(): int { return $this->near->ask(); }\n"
+         "        };\n    }\n"
+         "    public function outer(): int { return $this->up->ask(); }\n}\n"},
+    };
+    PmwProj p;
+    for (int route = 0; route < 2; route++) {
+        ASSERT_TRUE(pmw_index(&p, f, 4, route == 1));
+        cbm_edge_t *edges = NULL;
+        int n = 0;
+        int asks = 0;
+        ASSERT_EQ(cbm_store_find_edges_by_type(p.store, p.project, "CALLS", &edges, &n),
+                  CBM_STORE_OK);
+        for (int i = 0; i < n; i++) {
+            cbm_node_t tgt;
+            ASSERT_EQ(cbm_store_find_node_by_id(p.store, edges[i].target_id, &tgt), CBM_STORE_OK);
+            /* engine edges only: a name guess may still take one of the two classes */
+            asks += pmw_tail(tgt.qualified_name, "Conn.ask") && edges[i].properties_json &&
+                    strstr(edges[i].properties_json, "\"strategy\":\"php_") != NULL;
+            cbm_node_free_fields(&tgt);
+        }
+        cbm_store_free_edges(edges, n);
+        char strategy[64];
+        bool outer = pmw_edge(&p, "Outer.outer", "Conn.ask", strategy, sizeof(strategy));
+        pmw_close(&p);
+        ASSERT_TRUE(outer && pmw_php_strategy(strategy));
+        ASSERT_EQ(asks, 1); /* Outer.outer alone */
+    }
+    PASS();
+}
+
+/* A facade of a library answers every static name through its parent's
+ * __callStatic; a member of a library class is the library's too. No project method
+ * of the name is the target, also where a class of the project extends the facade or
+ * inherits the static method from a library's class. */
+TEST(phpmw_vendor_magic_is_no_project_method) {
+    static const PmwFile f[] = {
+        {"composer.json", "{\"autoload\": {\"psr-4\": {\"App\\\\\": \"src/\"}}}\n"},
+        {"src/Dav.php", "<?php\nnamespace App;\n"
+                        "class Dav { public function fake(): void {} }\n"},
+        {"src/Policy.php", "<?php\nnamespace App;\n"
+                           "class Policy { public static function create($u) { return $u; } }\n"},
+        {"src/Models/User.php", "<?php\nnamespace App\\Models;\n"
+                                "use Illuminate\\Database\\Eloquent\\Model;\n"
+                                "class User extends Model {\n"
+                                "    public static function named($n) { return $n; }\n}\n"},
+        {"src/Models/Line.php", "<?php\nnamespace App\\Models;\n"
+                                "use Illuminate\\Support\\Facades\\Facade;\n"
+                                "class Line extends Facade {}\n"},
+        {"src/Jobs.php", "<?php\nnamespace App;\nuse Illuminate\\Support\\Facades\\Queue;\n"
+                         "use Illuminate\\Database\\Eloquent\\Builder;\n"
+                         "use App\\Models\\User;\nuse App\\Models\\Line;\n"
+                         "class Jobs {\n"
+                         "    public function model() { return User::create([]); }\n"
+                         "    public function own() { return User::named('a'); }\n"
+                         "    public function line() { return Line::fake(); }\n"
+                         "    public function facade(): void { Queue::fake(); }\n"
+                         "    public function member(Builder $b): void { $b->fake(); }\n}\n"},
+    };
+    static const PmwExpect want[] = {
+        {"Jobs.facade", "Dav.fake", false, false},     {"Jobs.member", "Dav.fake", false, false},
+        {"Jobs.model", "Policy.create", false, false}, {"Jobs.line", "Dav.fake", false, false},
+        {"Jobs.own", "User.named", true, true},
+    };
+    ASSERT_EQ(pmw_check(f, 6, want, 5), 0);
+    PASS();
+}
+
+/* A static call on a class of the project below a library's class: the library has the
+ * method itself (`use`d or written in full), a library's trait may bring it, or only its
+ * __callStatic answers. An unrelated class declares each name, and is never the target.
+ * `parent::` in a grandchild asks the class between, which has it from the library too.
+ * A class between that declares the method is the target, by X::, static::, self:: and
+ * parent::. Member calls: the same class between is the target of `->`. `static::` in the
+ * class itself may mean a class below it, so there the name still finds that one. */
+TEST(phpmw_static_call_below_a_library_class) {
+    static const PmwFile f[] = {
+        {"composer.json", "{\"autoload\": {\"psr-4\": {\"App\\\\\": \"src/\"}}}\n"},
+        {"src/Names.php", "<?php\nnamespace App;\nclass Names {\n"
+                          "    public static function create($a) {}\n"
+                          "    public static function factory() {}\n"
+                          "    public static function fake() {}\n}\n"},
+        {"src/M/User.php", "<?php\nnamespace App\\M;\nuse Illuminate\\Database\\Eloquent\\Model;\n"
+                           "class User extends Model {\n"
+                           "    public static function late() { return static::all(); }\n}\n"},
+        {"src/M/Guest.php", "<?php\nnamespace App\\M;\nclass Guest extends User {\n"
+                            "    public static function all() { return []; }\n"
+                            "    public static function spy() { return 1; }\n}\n"},
+        {"src/M/Full.php", "<?php\nnamespace App\\M;\n"
+                           "class Full extends \\Illuminate\\Database\\Eloquent\\Model {}\n"},
+        {"src/M/Made.php", "<?php\nnamespace App\\M;\nuse Illuminate\\Database\\Eloquent\\Model;\n"
+                           "use Vendor\\HasFactory;\n"
+                           "class Made extends Model { use HasFactory; }\n"},
+        {"src/M/Line.php", "<?php\nnamespace App\\M;\nuse Illuminate\\Support\\Facades\\Facade;\n"
+                           "class Line extends Facade {\n"
+                           "    public static function late() { return static::spy(); }\n}\n"},
+        {"src/M/Admin.php", "<?php\nnamespace App\\M;\nclass Admin extends User {\n"
+                            "    public static function up() { return parent::create([]); }\n}\n"},
+        {"src/M/Mid.php", "<?php\nnamespace App\\M;\nuse Illuminate\\Database\\Eloquent\\Model;\n"
+                          "class Mid extends Model {\n"
+                          "    public static function find($id) { return $id; }\n"
+                          "    public function save() { return 1; }\n}\n"},
+        {"src/M/Kid.php", "<?php\nnamespace App\\M;\nclass Kid extends Mid {\n"
+                          "    public function late() { return static::find(1); }\n"
+                          "    public function same() { return self::find(1); }\n"
+                          "    public function above() { return parent::find(1); }\n"
+                          "    public function member() { return $this->save(); }\n}\n"},
+        {"src/Use.php", "<?php\nnamespace App;\nuse App\\M\\User;\nuse App\\M\\Full;\n"
+                        "use App\\M\\Made;\nuse App\\M\\Line;\nuse App\\M\\Kid;\n"
+                        "class Calls {\n"
+                        "    public function user() { return User::create([]); }\n"
+                        "    public function full() { return Full::create([]); }\n"
+                        "    public function made() { return Made::create([]); }\n"
+                        "    public function brought() { return Made::factory(); }\n"
+                        "    public function line() { return Line::fake(); }\n"
+                        "    public function kid() { return Kid::find(1); }\n"
+                        "    public function saved(Kid $k) { return $k->save(); }\n}\n"},
+    };
+    static const PmwExpect want[] = {
+        {"Calls.user", "Names.create", false, false},
+        {"Calls.full", "Names.create", false, false},
+        {"Calls.made", "Names.create", false, false},
+        {"Calls.brought", "Names.factory", false, false},
+        {"Calls.line", "Names.fake", false, false},
+        {"Admin.up", "Names.create", false, false},
+        {"User.late", "Guest.all", true, false},
+        {"Line.late", "Guest.spy", true, false},
+        {"Calls.kid", "Mid.find", true, true},
+        {"Kid.late", "Mid.find", true, true},
+        {"Kid.same", "Mid.find", true, true},
+        {"Kid.above", "Mid.find", true, true},
+        {"Calls.saved", "Mid.save", true, true},
+        {"Kid.member", "Mid.save", true, true},
+    };
+    ASSERT_EQ(pmw_check(f, 11, want, 14), 0);
+    PASS();
+}
+
+/* `$this->m()` that the engine does not answer keeps the edge its name finds: the
+ * method can stand where the engine does not look. A parent, a grandparent and a trait
+ * without a namespace, a parent written in other case, a class the project declares
+ * twice, a parent named `namespace\X`, a method of a class below, a class declared
+ * under a condition. */
+TEST(phpmw_unanswered_this_call_keeps_its_name_guess) {
+    static const PmwFile f[] = {
+        {"composer.json", "{\"autoload\": {\"psr-4\": {\"App\\\\\": \"src/\"}}}\n"},
+        {"lib/Root.php", "<?php\nclass Root { public function fromRoot() {} }\n"},
+        {"lib/Base.php", "<?php\nclass Base extends Root { public function fromBase() {} }\n"},
+        {"lib/Fonts.php", "<?php\ntrait Fonts { public function fromTrait() {} }\n"},
+        {"lib/Nested.php", "<?php\ntrait Inner { public function fromInner() {} }\n"},
+        {"lib/Outer.php", "<?php\ntrait Outer { use Inner; }\n"},
+        {"lib/Plain.php", "<?php\nclass Plain extends Base {\n    use Fonts, Outer;\n"
+                          "    public function parent() { $this->fromBase(); }\n"
+                          "    public function grand() { $this->fromRoot(); }\n"
+                          "    public function brought() { $this->fromTrait(); }\n"
+                          "    public function deep() { $this->fromInner(); }\n}\n"},
+        {"lib/Cased.php", "<?php\nclass Cased extends BASE {\n"
+                          "    public function run() { $this->fromBase(); }\n}\n"},
+        {"src/Twin.php", "<?php\nnamespace App;\n"
+                         "class Twin { public function fromTwin() {} }\n"},
+        {"compat/Twin.php", "<?php\nnamespace App;\nclass Twin {}\n"},
+        {"src/Job.php", "<?php\nnamespace App;\nclass Job extends Twin {\n"
+                        "    public function run() { $this->fromTwin(); }\n}\n"},
+        {"src/Only.php", "<?php\nnamespace App;\n"
+                         "class Only { public function fromOnly() {} }\n"},
+        {"src/Near.php", "<?php\nnamespace App;\nclass Near extends namespace\\Only {\n"
+                         "    public function run() { $this->fromOnly(); }\n}\n"},
+        {"src/Host.php", "<?php\nnamespace App;\nuse Vendor\\Command;\n"
+                         "class Host extends Command {\n"
+                         "    public function run() { $this->fromBelow(); }\n}\n"},
+        {"src/Below.php", "<?php\nnamespace App;\n"
+                          "class Below extends Host { public function fromBelow() {} }\n"},
+        {"src/Old.php", "<?php\nnamespace App;\n"
+                        "class Old { public function fromOld() {} }\n"},
+        {"src/Either.php", "<?php\nnamespace App;\nif (PHP_VERSION_ID > 80000) {\n"
+                           "    class Either extends Old {}\n} else {\n"
+                           "    class Either extends \\Vendor\\Shim {}\n}\n"},
+        {"src/Last.php", "<?php\nnamespace App;\nclass Last extends Either {\n"
+                         "    public function run() { $this->fromOld(); }\n}\n"},
+    };
+    static const PmwExpect want[] = {
+        {"Plain.parent", "Base.fromBase", true, false},
+        {"Plain.grand", "Root.fromRoot", true, false},
+        {"Plain.brought", "Fonts.fromTrait", true, false},
+        {"Plain.deep", "Inner.fromInner", true, false},
+        {"Cased.run", "Base.fromBase", true, false},
+        {"Job.run", "Twin.fromTwin", true, false},
+        {"Near.run", "Only.fromOnly", true, false},
+        {"Host.run", "Below.fromBelow", true, false},
+        {"Last.run", "Old.fromOld", true, false},
+    };
+    ASSERT_EQ(pmw_check(f, 18, want, 9), 0);
+    PASS();
+}
+
+#define PMW_NS(path, ns, body) {path, "<?php\nnamespace " ns ";\n" body "\n"}
+
+/* A declared type is an upper bound: the object may be of a project class below it. So a
+ * library's type that the file at hand knows only through another file rules no name out:
+ * a library's method found through a project class, a project method's return type and an
+ * inherited property leave the call to the name lookup. The library's type may have the
+ * method itself, or be written by a short name that only the other file can place. What is
+ * read through such a value is no better known: a method of an inherited property's class,
+ * an element in foreach or by `[]`, a method on a type with arguments of a comment. The
+ * class that has the method may get it from a trait or a parent, and its own ancestry may
+ * be unknown or declared twice. */
+TEST(phpmw_library_type_of_another_file_rules_nothing_out) {
+    static const PmwFile f[] = {
+        {"composer.json", "{\"autoload\": {\"psr-4\": {\"App\\\\\": \"src/\"}}}\n"},
+        PMW_NS("src/M/Nick.php", "App\\M", "trait Nick { public function nick() {} }"),
+        PMW_NS("src/M/User.php", "App\\M",
+               "class User extends \\Illuminate\\Database\\Eloquent\\Model {\n"
+               "    use Nick;\n    public function full() {}\n"
+               "    public function toArray() {}\n}"),
+        PMW_NS("src/M/Admin.php", "App\\M",
+               "class Admin extends User { public function ban() {} }"),
+        PMW_NS("src/M/Row.php", "App\\M",
+               "class Row extends \\Vendor\\Orm\\Entity { public function cell() {} }"),
+        PMW_NS("src/M/Member.php", "App\\M",
+               "class Member extends \\Illuminate\\Foundation\\Auth\\User {\n"
+               "    public function badge() {}\n}"),
+        PMW_NS("src/M/Twin.php", "App\\M", "class Twin {}"),
+        PMW_NS("old/Twin.php", "App\\M",
+               "class Twin extends \\Illuminate\\Database\\Eloquent\\Model {}"),
+        PMW_NS("src/M/Half.php", "App\\M", "class Half extends Twin { public function side() {} }"),
+        PMW_NS("src/M/Bag.php", "App\\M", "class Bag { public function total() {} }"),
+        PMW_NS("src/M/Cart.php", "App\\M",
+               "class Cart extends Bag implements \\Countable {\n"
+               "    public function count(): int { return 0; }\n}"),
+        PMW_NS("src/M/Fault.php", "App\\M",
+               "class Fault extends \\RuntimeException { public function hint() {} }"),
+        PMW_NS("src/R/Base.php", "App\\R",
+               "use Vendor\\Orm\\Entity;\nuse Illuminate\\Database\\Eloquent\\Model;\n"
+               "abstract class Base {\n"
+               "    protected \\Throwable $err;\n    protected \\Countable $bag;\n"
+               "    public function pick($id): ?Model { return null; }\n"
+               "    public function load($id): ?Entity { return null; }\n}"),
+        PMW_NS("src/R/Rows.php", "App\\R",
+               "class Rows extends Base {\n"
+               "    public function hinted() { $this->err->hint(); }\n"
+               "    public function summed() { $this->bag->total(); }\n}"),
+        PMW_NS("src/R/Repo.php", "App\\R",
+               "use Vendor\\Orm\\Entity;\n"
+               "class Repo { public function load($id): ?Entity { return null; } }"),
+        PMW_NS("src/Near.php", "App", "class Near { use \\App\\R\\Finds; }"),
+        PMW_NS("src/Ctl.php", "App",
+               "use App\\R\\Repo;\nabstract class Ctl {\n    protected Repo $repo;\n"
+               "    protected function repo(): Repo { return $this->repo; }\n}"),
+        PMW_NS("src/Far.php", "App",
+               "class Far extends Ctl {\n"
+               "    public function prop() { $this->repo->load(1)->cell(); }\n}"),
+        PMW_NS("src/R/Finds.php", "App\\R",
+               "use Vendor\\Orm\\Entity;\n"
+               "trait Finds { public function grab($id): ?Entity { return null; } }"),
+        PMW_NS("src/R/Holds.php", "App\\R", "class Holds { use Finds; }"),
+        PMW_NS("src/R/Gets.php", "App\\R", "class Gets extends Holds {}"),
+        PMW_NS("src/R/Lines.php", "App\\R",
+               "use Vendor\\Orm\\Entity;\nabstract class Lines implements \\Iterator, "
+               "\\ArrayAccess {\n"
+               "    public function current(): Entity { return $this->c; }\n"
+               "    public function offsetGet($i): Entity { return $this->c; }\n}"),
+        PMW_NS("src/R/Cells.php", "App\\R", "class Cells extends Lines {}"),
+        PMW_NS("src/Deep.php", "App",
+               "use App\\R\\Gets;\nuse App\\R\\Cells;\nclass Deep {\n"
+               "    public function near(Near $n) { $n->grab(1)->cell(); }\n"
+               "    public function got(Gets $g) { $g->grab(1)->cell(); }\n"
+               "    public function each(Cells $c) { foreach ($c as $x) { $x->cell(); } }\n"
+               "    public function at(Cells $c) { $c[0]->cell(); }\n"
+               "    /** @param Menu<int, string> $m */\n"
+               "    public function argued($m) { $m->filter()->sorted(); }\n}"),
+        PMW_NS("src/Page.php", "App",
+               "use App\\M\\User;\nuse App\\M\\Admin;\nuse App\\R\\Rows;\nclass Page {\n"
+               "    public function own() { User::find(1)->full(); }\n"
+               "    public function held() { $u = User::create([]); $u->full(); }\n"
+               "    public function asked() { $u = User::where('a', 1)->first(); $u->full(); }\n"
+               "    public function brought() { $u = User::find(1); $u->nick(); }\n"
+               "    public function lower() { Admin::find(1)->ban(); }\n"
+               "    public function fresh(Admin $a) { $a->fresh()->ban(); }\n"
+               "    public function loaded(Rows $r) { $r->load(1)->cell(); }\n"
+               "    public function picked(Rows $r) { $r->pick(1)->full(); }\n"
+               "    public function badged(Rows $r) { $r->pick(1)->badge(); }\n"
+               "    public function sided(Rows $r) { $r->pick(1)->side(); }\n}"),
+        PMW_NS("src/Typed.php", "App",
+               "use Illuminate\\Database\\Eloquent\\Model;\nuse App\\M\\User;\nclass Typed {\n"
+               "    public function found() { User::find(1)->full(); }\n"
+               "    public function cast() { User::find(1)->toArray(); }\n"
+               "    public function of(Model $m) { return 1; }\n}"),
+        PMW_NS("src/Items.php", "App", "class Items extends \\Illuminate\\Support\\Collection {}"),
+        PMW_NS("src/Menu.php", "App",
+               "use Illuminate\\Support\\Collection;\nclass Menu extends Items {\n"
+               "    public function sorted() { return $this; }\n"
+               "    public function shown() { return $this->filter()->sorted(); }\n"
+               "    public function of(Collection $c) { return 1; }\n}"),
+    };
+    static const PmwExpect want[] = {
+        {"Page.own", "User.full", true, false},       {"Page.held", "User.full", true, false},
+        {"Page.asked", "User.full", true, false},     {"Page.brought", "Nick.nick", true, false},
+        {"Page.lower", "Admin.ban", true, false},     {"Page.fresh", "Admin.ban", true, false},
+        {"Page.loaded", "Row.cell", true, false},     {"Page.picked", "User.full", true, false},
+        {"Page.badged", "Member.badge", true, false}, {"Page.sided", "Half.side", true, false},
+        {"Rows.hinted", "Fault.hint", true, false},   {"Rows.summed", "Bag.total", true, false},
+        {"Typed.found", "User.full", true, false},    {"Typed.cast", "User.toArray", true, false},
+        {"Menu.shown", "Menu.sorted", true, false},   {"Far.prop", "Row.cell", true, false},
+        {"Deep.near", "Row.cell", true, false},       {"Deep.got", "Row.cell", true, false},
+        {"Deep.each", "Row.cell", true, false},       {"Deep.at", "Row.cell", true, false},
+        {"Deep.argued", "Menu.sorted", true, false},
+    };
+    ASSERT_EQ(pmw_check(f, 28, want, 21), 0);
+    PASS();
+}
+
+/* A library's type that the file knows by itself rules a project method of the name out:
+ * the type of a parameter or property it imports, and what a method returns that the
+ * receiver's class declares, a trait that an imported class uses, or a parent class or
+ * interface that the file imports too, step by step, or that a class of this file names. So a class
+ * that wraps an object of the type it implements does not call itself. The library's type may have
+ * the method from a parent of its own, like an exception's getMessage(). */
+TEST(phpmw_library_type_of_this_file_rules_names_out) {
+    static const PmwFile f[] = {
+        {"composer.json", "{\"autoload\": {\"psr-4\": {\"App\\\\\": \"src/\"}}}\n"},
+        PMW_NS("src/Request.php", "App",
+               "use Vendor\\Http\\RequestInterface;\n"
+               "class Request implements RequestInterface {\n"
+               "    public function __construct(private RequestInterface $inner) {}\n"
+               "    public function line($n) { return $this->inner->line($n); }\n"
+               "    public function ajax() { return $this->inner->line('x'); }\n}"),
+        PMW_NS("src/Page.php", "App",
+               "use Vendor\\Http\\RequestInterface;\nclass Page {\n"
+               "    public function read(RequestInterface $r) { return $r->line('x'); }\n}"),
+        PMW_NS("src/Probe.php", "App", "class Probe { public function click() {} }"),
+        PMW_NS("src/Steps.php", "App",
+               "use Vendor\\Web\\Element;\nabstract class Steps {\n"
+               "    public function link($t): Element { return $this->e; }\n}"),
+        PMW_NS("src/Browse.php", "App",
+               "class Browse extends Steps {\n"
+               "    public function go() { $this->link('x')->click(); }\n}"),
+        PMW_NS("src/R/Pages.php", "App\\R",
+               "use Vendor\\Web\\Element;\n"
+               "class Pages { public function top(): Element { return $this->e; } }"),
+        PMW_NS("src/R/Sheets.php", "App\\R", "class Sheets extends Pages {}"),
+        PMW_NS("src/R/Finds.php", "App\\R",
+               "use Vendor\\Web\\Element;\n"
+               "trait Finds { public function seek(): Element { return $this->e; } }"),
+        PMW_NS("src/R/Uses.php", "App\\R", "class Uses { use Finds; }"),
+        PMW_NS("src/R/Ends.php", "App\\R",
+               "use Vendor\\Web\\Element;\n"
+               "interface Ends { public function last(): Element; }"),
+        PMW_NS("src/R/Books.php", "App\\R",
+               "abstract class Books extends Sheets implements Ends {}"),
+        PMW_NS("src/Visit.php", "App",
+               "use App\\R\\Pages;\nuse App\\R\\Sheets;\nuse App\\R\\Uses;\n"
+               "use App\\R\\Ends;\nuse App\\R\\Books;\nclass Visit {\n"
+               "    public function far(Books $b) { $b->top()->click(); }\n"
+               "    public function end(Books $b) { $b->last()->click(); }\n"
+               "    public function go(Pages $p) { $p->top()->click(); }\n"
+               "    public function on(Sheets $s) { $s->top()->click(); }\n"
+               "    public function by(Uses $u) { $u->seek()->click(); }\n}"),
+        PMW_NS("src/Ini.php", "App", "class Ini { public static function getMessage() {} }"),
+        PMW_NS("src/Fails.php", "App",
+               "use App\\Gone\\Thing;\nclass Fails {\n"
+               "    public function told(\\Exception $e) { return $e->getMessage(); }\n"
+               "    public function caught() {\n"
+               "        try { f(); } catch (\\LogicException $e) { return $e->getMessage(); }\n"
+               "    }\n}"),
+    };
+    static const PmwExpect want[] = {
+        {"Request.line", "Request.line", false, false},
+        {"Request.ajax", "Request.line", false, false},
+        {"Page.read", "Request.line", false, false},
+        {"Browse.go", "Probe.click", false, false},
+        {"Browse.go", "Steps.link", true, true},
+        {"Visit.go", "Probe.click", false, false},
+        {"Visit.go", "Pages.top", true, true},
+        {"Visit.on", "Probe.click", false, false},
+        {"Visit.on", "Pages.top", true, true},
+        {"Visit.by", "Probe.click", false, false},
+        {"Visit.far", "Probe.click", false, false},
+        {"Visit.far", "Pages.top", true, true},
+        {"Visit.end", "Probe.click", false, false},
+        {"Fails.told", "Ini.getMessage", false, false},
+        {"Fails.caught", "Ini.getMessage", false, false},
+    };
+    ASSERT_EQ(pmw_check(f, 15, want, 15), 0);
+    PASS();
+}
+
+/* What the file's own view reaches through nested traits rules names out as well: the class
+ * uses a trait that uses another one, each in its own file. In view are the traits of an
+ * imported class, and what stands behind those that the file imports too. A nested trait
+ * behind one that the file does not import is out of view (`behind`), and hides no member of
+ * the trait listed after it (`second`). One class has the
+ * method, so a name that is free to answer would answer. */
+TEST(phpmw_library_type_behind_nested_traits) {
+    static const PmwFile f[] = {
+        PMW_NS("src/Dec.php", "App", "class Dec { public function zork() {} }"),
+        PMW_NS("src/T/Inner.php", "App\\T",
+               "use Vendor\\Orm\\Entity;\n"
+               "trait Inner { public function grab(): Entity { return $this->e; } }"),
+        PMW_NS("src/T/Outer.php", "App\\T", "trait Outer { use Inner; }"),
+        PMW_NS("src/T/Third.php", "App\\T", "trait Third { use Outer; }"),
+        PMW_NS("src/T/Uses.php", "App\\T", "class Uses { use Outer; }"),
+        PMW_NS("src/T/Calm.php", "App\\T", "trait Calm { use Quiet; }"),
+        PMW_NS("src/T/Quiet.php", "App\\T", "trait Quiet { public function hush() {} }"),
+        PMW_NS("src/T/Pair.php", "App\\T", "class Pair { use Calm, Inner; }"),
+        PMW_NS("src/Both.php", "App",
+               "use App\\T\\Pair;\nclass Both {\n"
+               "    public function second(Pair $p) { $p->grab()->zork(); }\n}"),
+        PMW_NS("src/Own.php", "App",
+               "use App\\T\\Outer;\nclass Own {\n    use Outer;\n"
+               "    public function here() { $this->grab()->zork(); }\n}"),
+        PMW_NS("src/Deep.php", "App",
+               "use App\\T\\Third;\nuse App\\T\\Outer;\nclass Deep {\n    use Third;\n"
+               "    public function three() { $this->grab()->zork(); }\n}"),
+        PMW_NS("src/Page.php", "App",
+               "use App\\T\\Uses;\nuse App\\T\\Outer;\nuse App\\T\\Inner;\nclass Page {\n"
+               "    public function given(Uses $u) { $u->grab()->zork(); }\n}"),
+        PMW_NS("src/Side.php", "App",
+               "use App\\T\\Uses;\nclass Side {\n"
+               "    public function behind(Uses $u) { $u->grab()->zork(); }\n}"),
+    };
+    static const PmwExpect want[] = {
+        {"Own.here", "Inner.grab", true, false},  {"Own.here", "Dec.zork", false, false},
+        {"Deep.three", "Dec.zork", false, false}, {"Page.given", "Dec.zork", false, false},
+        {"Side.behind", "Dec.zork", true, false}, {"Both.second", "Dec.zork", false, false},
+    };
+    ASSERT_EQ(pmw_check(f, 13, want, 6), 0);
+    PASS();
+}
+
+/* A type learned through another file takes no class away that this file gives a variable, in
+ * a parameter or a comment: not for a type above it, a library's, one below it or an unrelated
+ * one. The assignment may stand in one branch only (`unset`), or be one side of `?:` (`filled`).
+ * A union gives its first class (`union`). Where the file gives no class, as with a comment
+ * without a variable (`nameless`), the learned type stands. A loop puts other objects in its
+ * variable: the learned type of its elements stands in a fresh one (`fresh`), and one that had a
+ * class has none after
+ * (`each`, `bare`). Of the arms of `?:` and match, one that this file knows goes first. Each
+ * method stands in several classes, so no name lookup can answer for the engine. */
+TEST(phpmw_type_of_another_file_widens_no_variable) {
+    static const PmwFile f[] = {
+        PMW_NS("src/M/User.php", "App\\M",
+               "class User extends \\Illuminate\\Database\\Eloquent\\Model {\n"
+               "    public function nick() {}\n}"),
+        PMW_NS("src/Dog.php", "App", "class Dog { public function nick() {} }"),
+        PMW_NS("src/P/Animal.php", "App\\P", "class Animal { public function speak() {} }"),
+        PMW_NS("src/P/Cat.php", "App\\P",
+               "class Cat extends Animal { public function speak() {} }"),
+        PMW_NS("src/P/Foo.php", "App\\P", "class Foo { public function run() {} }"),
+        PMW_NS("src/P/Bar.php", "App\\P", "class Bar { public function run() {} }"),
+        PMW_NS("src/P/Odd.php", "App\\P",
+               "class Odd extends \\Vendor\\Part { public function run() {} }"),
+        PMW_NS("src/R/Repo.php", "App\\R",
+               "use Illuminate\\Database\\Eloquent\\Model;\nuse App\\P\\Animal;\n"
+               "use App\\P\\Cat;\nuse App\\P\\Bar;\nclass Repo {\n"
+               "    public function find($id): Model { return $this->m; }\n"
+               "    public function get($id): Animal { return $this->a; }\n"
+               "    public function cat($id): Cat { return $this->c; }\n"
+               "    public function bar($id): Bar { return $this->b; }\n}"),
+        PMW_NS("src/R/Pets.php", "App\\R",
+               "use App\\P\\Animal;\nabstract class Pets implements \\Iterator {\n"
+               "    public function current(): Animal { return $this->a; }\n}"),
+        PMW_NS("src/R/Ctl.php", "App\\R",
+               "use App\\P\\Animal;\nabstract class Ctl {\n"
+               "    protected Repo $repo;\n    protected Animal $pet;\n"
+               "    protected Pets $pets;\n}"),
+        PMW_NS("src/Page.php", "App",
+               "use App\\M\\User;\nuse App\\P\\Cat;\nuse App\\P\\Foo;\nuse App\\P\\Odd;\n"
+               "use App\\P\\Bar;\nuse App\\P\\Animal;\nuse App\\R\\Ctl;\nclass Page extends Ctl {\n"
+               "    public function found() {\n"
+               "        /** @var User $u */\n        $u = User::find(1);\n"
+               "        $u->nick();\n    }\n"
+               "    public function kept(User $u) { $u = $this->repo->find(1); $u->nick(); }\n"
+               "    public function either(User $u) {\n"
+               "        $u = $u ?: $this->repo->find(1); $u->nick();\n    }\n"
+               "    public function other(User $u, $b) {\n"
+               "        $v = $b ? $this->repo->find(1) : $u; $v->nick();\n    }\n"
+               "    public function matched(User $u, $b) {\n"
+               "        $v = match ($b) { 1 => $this->repo->find(1), default => $u };\n"
+               "        $v->nick();\n    }\n"
+               "    public function noted() {\n"
+               "        /** @var Cat $c */\n        $c = $this->pet;\n"
+               "        $c->speak();\n    }\n"
+               "    public function upper(Cat $c) { $c = $this->repo->get(1); $c->speak(); }\n"
+               "    public function lower(Animal $c) { $c = $this->repo->cat(1); $c->speak(); }\n"
+               "    public function swapped(Foo $x) { $x = $this->repo->bar(1); $x->run(); }\n"
+               "    public function odd(Odd $x) { $x = $this->repo->bar(1); $x->run(); }\n"
+               "    public function said() {\n"
+               "        /** @var Foo $x */\n        $x = $this->repo->bar(1);\n"
+               "        $x->run();\n    }\n"
+               "    public function nameless() {\n"
+               "        /** @var Cat */\n        $c = $this->pet;\n"
+               "        $c->speak();\n    }\n"
+               "    public function union() {\n"
+               "        /** @var Foo|Odd $x */\n        $x = $this->repo->bar(1);\n"
+               "        $x->run();\n    }\n"
+               "    public function older() {\n"
+               "        /** @var Foo $x */\n        $x = $this->some;\n"
+               "        $x = $this->repo->bar(1);\n        $x->run();\n    }\n"
+               "    public function beside(Foo $x) {\n"
+               "        /** @var Foo $x2 */\n        $x = $this->repo->bar(1);\n"
+               "        $x->run();\n    }\n"
+               "    public function each() {\n"
+               "        /** @var Cat $c */\n"
+               "        foreach ($this->pets as $c) { $c->speak(); }\n    }\n"
+               "    public function unset(?Animal $c = null) {\n"
+               "        if (!$c) { $c = $this->repo->cat(1); }\n"
+               "        $c->speak();\n    }\n"
+               "    public function filled(?Animal $c = null) {\n"
+               "        $c = $c ?: $this->repo->cat(1); $c->speak();\n    }\n"
+               "    public function fresh() {\n"
+               "        foreach ($this->pets as $c) { $c->speak(); }\n    }\n"
+               "    public function bare(Cat $c) {\n"
+               "        foreach ($this->pets as $c) { $c->speak(); }\n    }\n}"),
+    };
+    static const PmwExpect want[] = {
+        {"Page.found", "User.nick", true, true},       {"Page.kept", "User.nick", true, true},
+        {"Page.either", "User.nick", true, true},      {"Page.other", "User.nick", true, true},
+        {"Page.matched", "User.nick", true, true},     {"Page.noted", "Cat.speak", true, true},
+        {"Page.noted", "Animal.speak", false, false},  {"Page.upper", "Cat.speak", true, true},
+        {"Page.lower", "Animal.speak", true, true},    {"Page.lower", "Cat.speak", false, false},
+        {"Page.unset", "Animal.speak", true, true},    {"Page.unset", "Cat.speak", false, false},
+        {"Page.filled", "Animal.speak", true, true},   {"Page.filled", "Cat.speak", false, false},
+        {"Page.swapped", "Foo.run", true, true},       {"Page.swapped", "Bar.run", false, false},
+        {"Page.odd", "Odd.run", true, true},           {"Page.odd", "Bar.run", false, false},
+        {"Page.said", "Foo.run", true, true},          {"Page.said", "Bar.run", false, false},
+        {"Page.nameless", "Animal.speak", true, true}, {"Page.union", "Foo.run", true, true},
+        {"Page.union", "Bar.run", false, false},       {"Page.older", "Foo.run", true, true},
+        {"Page.older", "Bar.run", false, false},       {"Page.beside", "Foo.run", true, true},
+        {"Page.beside", "Bar.run", false, false},      {"Page.fresh", "Animal.speak", true, true},
+        {"Page.each", "Animal.speak", false, true},    {"Page.each", "Cat.speak", false, true},
+        {"Page.bare", "Animal.speak", false, true},    {"Page.bare", "Cat.speak", false, true},
+    };
+    ASSERT_EQ(pmw_check(f, 11, want, 32), 0);
+    PASS();
+}
+
+/* Two project classes have the method, one of them below the receiver's type: the name
+ * lookup of the sequential route finds its candidate. */
+TEST(phpmw_library_type_with_two_candidates) {
+    static const PmwFile f[] = {
+        PMW_NS("app/User.php", "App\\M",
+               "class User extends \\Illuminate\\Database\\Eloquent\\Model {\n"
+               "    public function nick() {}\n}"),
+        PMW_NS("app/Dog.php", "App\\D", "class Dog { public function nick() {} }"),
+        PMW_NS("app/Page.php", "App",
+               "use App\\M\\User;\n"
+               "class Page { public function run() { User::find(1)->nick(); } }"),
+    };
+    PmwProj p;
+    char strategy[64];
+    ASSERT_TRUE(pmw_index(&p, f, 3, false));
+    bool found = pmw_edge(&p, "Page.run", "User.nick", strategy, sizeof(strategy));
+    pmw_close(&p);
+    ASSERT_TRUE(found);
+    PASS();
+}
+
+/* `X::m()` runs X's m: a class below X that declares m is not the target, whether X is
+ * the project's or a library's. */
+TEST(phpmw_static_call_names_its_class) {
+    static const PmwFile f[] = {
+        PMW_NS("src/M/User.php", "App\\M",
+               "class User extends \\Illuminate\\Database\\Eloquent\\Model {}"),
+        PMW_NS("src/M/Admin.php", "App\\M",
+               "class Admin extends User { public static function promote() {} }"),
+        PMW_NS("src/M/Tool.php", "App\\M",
+               "class Tool extends \\Vendor\\Kit { public static function forge() {} }"),
+        PMW_NS("src/Page.php", "App",
+               "use App\\M\\User;\nuse App\\M\\Admin;\nuse Vendor\\Kit;\nclass Page {\n"
+               "    public function up() { User::promote(); }\n"
+               "    public function kit() { Kit::forge(); }\n"
+               "    public function own() { Admin::promote(); }\n}"),
+    };
+    static const PmwExpect want[] = {
+        {"Page.up", "Admin.promote", false, false},
+        {"Page.kit", "Tool.forge", false, false},
+        {"Page.own", "Admin.promote", true, true},
+    };
+    ASSERT_EQ(pmw_check(f, 4, want, 3), 0);
+    PASS();
+}
+
+/* One class beside `null` or `false`, in any case and order, is the property's type. */
+TEST(phpmw_one_class_beside_null_or_false) {
+    static const PmwFile f[] = {
+        PMW_CONNS,
+        PMW_NS("src/Web/Base.php", "App\\Web",
+               "use App\\Db\\Conn;\nclass Base {\n    protected NULL|Conn $first;\n"
+               "    protected Conn|false $maybe;\n    protected Conn|int $mixed;\n}"),
+        PMW_NS("src/Web/Kid.php", "App\\Web",
+               "class Kid extends Base {\n"
+               "    public function first() { $this->first->ask(); }\n"
+               "    public function maybe() { $this->maybe->ask(); }\n"
+               "    public function mixed() { $this->mixed->ask(); }\n}"),
+    };
+    static const PmwExpect want[] = {
+        {"Kid.first", "Conn.ask", true, true},
+        {"Kid.maybe", "Conn.ask", true, true},
+        {"Kid.mixed", "Conn.ask", false, true},
+    };
+    ASSERT_EQ(pmw_check(f, 4, want, 3), 0);
+    PASS();
+}
+
+/* A property of one of many traits has its declared type, like one of few. */
+TEST(phpmw_property_of_one_of_many_traits) {
+    static const PmwFile f[] = {
+        PMW_CONNS,
+        {"src/Web/Parts.php",
+         "<?php\nnamespace App\\Web;\nuse App\\Db\\Conn;\nuse App\\Db\\Mock;\n"
+         "trait P0 { public function m0() {} }\ntrait P1 { public function m1() {} }\n"
+         "trait P2 { public function m2() {} }\ntrait P3 { protected Mock $mock; }\n"
+         "trait P4 {}\ntrait P5 { use P0; }\ntrait P6 {}\n"
+         "trait P7 { protected Conn $conn; private Conn $own; }\n"},
+        {"src/Web/Page.php", "<?php\nnamespace App\\Web;\n"
+                             "class Page {\n    use P1, P2, P3, P4, P5, P6, P7, \\App\\Web\\P8;\n"
+                             "    public function conn(): int { return $this->conn->ask(); }\n"
+                             "    public function own(): int { return $this->own->ask(); }\n"
+                             "    public function mock(): int { return $this->mock->ask(); }\n"
+                             "    public function none(): int { return $this->gone->ask(); }\n}\n"},
+        {"src/Web/P8.php", "<?php\nnamespace App\\Web;\ntrait P8 {}\n"},
+    };
+    static const PmwExpect want[] = {
+        {"Page.conn", "Conn.ask", true, true},  {"Page.own", "Conn.ask", true, true},
+        {"Page.mock", "Mock.ask", true, true},  {"Page.mock", "Conn.ask", false, true},
+        {"Page.none", "Conn.ask", false, true}, {"Page.none", "Mock.ask", false, true},
+    };
+    ASSERT_EQ(pmw_check(f, 5, want, 6), 0);
+    PASS();
+}
+
 SUITE(php_member_walk) {
     RUN_TEST(phpmw_extractor_records_kinds_traits_rules);
     RUN_TEST(phpmw_extractor_qualifies_trait_names);
@@ -1186,10 +2080,28 @@ SUITE(php_member_walk) {
     RUN_TEST(phpmw_trait_abstract_method_is_a_requirement);
     RUN_TEST(phpmw_use_function_keeps_class_imports);
     RUN_TEST(phpmw_use_const_keeps_class_imports);
-    RUN_TEST(phpmw_aliased_global_use_function_keeps_the_file_unknown);
+    RUN_TEST(phpmw_aliased_global_use_function_keeps_class_imports);
     RUN_TEST(phpmw_use_const_beside_project_constant);
     RUN_TEST(phpmw_function_call_never_names_a_method);
     RUN_TEST(phpmw_function_beside_a_class_or_variable_of_its_name);
     RUN_TEST(phpmw_engine_answer_stands_on_a_shared_qn);
     RUN_TEST(phpmw_call_form_follows_the_syntax);
+    RUN_TEST(phpmw_undecided_use_keeps_the_other_class_imports);
+    RUN_TEST(phpmw_parent_is_named_by_its_own_file);
+    RUN_TEST(phpmw_vendor_parent_is_no_project_namesake);
+    RUN_TEST(phpmw_inherited_property_types);
+    RUN_TEST(phpmw_child_reads_a_parents_declarations_alike);
+    RUN_TEST(phpmw_private_property_of_a_trait);
+    RUN_TEST(phpmw_this_in_an_anonymous_class);
+    RUN_TEST(phpmw_vendor_magic_is_no_project_method);
+    RUN_TEST(phpmw_static_call_below_a_library_class);
+    RUN_TEST(phpmw_unanswered_this_call_keeps_its_name_guess);
+    RUN_TEST(phpmw_property_of_one_of_many_traits);
+    RUN_TEST(phpmw_library_type_of_another_file_rules_nothing_out);
+    RUN_TEST(phpmw_library_type_of_this_file_rules_names_out);
+    RUN_TEST(phpmw_library_type_behind_nested_traits);
+    RUN_TEST(phpmw_type_of_another_file_widens_no_variable);
+    RUN_TEST(phpmw_library_type_with_two_candidates);
+    RUN_TEST(phpmw_static_call_names_its_class);
+    RUN_TEST(phpmw_one_class_beside_null_or_false);
 }

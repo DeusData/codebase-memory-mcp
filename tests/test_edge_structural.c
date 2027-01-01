@@ -726,6 +726,19 @@ TEST(es_implements_go_implicit) {
     PASS();
 }
 
+/* A field of the method's name does not satisfy the interface, a method does. */
+TEST(es_implements_go_a_field_is_no_method) {
+    static const ES_LangFile f[] = {
+        {"iface.go", "package app\n\ntype Closer interface {\n    End()\n}\n"},
+        {"impl.go", "package app\n\ntype Span struct{ Start, End int }\n\n"
+                    "type Single struct{ End int }\n\n"
+                    "type Txn struct{ n int }\n\nfunc (t Txn) End() {}\n"}};
+    ASSERT_EQ(es_exact_edge_by_name(f, 2, "IMPLEMENTS", "Span", "Closer"), 0);
+    ASSERT_EQ(es_exact_edge_by_name(f, 2, "IMPLEMENTS", "Single", "Closer"), 0);
+    ASSERT_EQ(es_exact_edge_by_name(f, 2, "IMPLEMENTS", "Txn", "Closer"), 1);
+    PASS();
+}
+
 /* ══════════════════════════════════════════════════════════════════
  * FAMILY 5: OVERRIDE (Go interface method)
  *
@@ -1004,6 +1017,7 @@ SUITE(edge_structural) {
     RUN_TEST(es_implements_crossfile_kotlin);
     RUN_TEST(es_implements_samefile_csharp);
     RUN_TEST(es_implements_go_implicit);
+    RUN_TEST(es_implements_go_a_field_is_no_method);
 
     /* ── FAMILY 5: OVERRIDE (Go implicit interface method) ───── */
     /* Expected GREEN: cbm_pipeline_implements_go() emits OVERRIDE. */

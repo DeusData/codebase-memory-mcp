@@ -5,7 +5,10 @@
  * builds an LSH index, and emits SIMILAR_TO edges for pairs with
  * Jaccard similarity ≥ threshold.
  *
- * Runs as a post-pass after enrichment (both full and incremental).
+ * Runs as a post-pass after enrichment in a full index. An update of some files
+ * makes the edges of the whole project again from the stored fingerprints
+ * (cbm_pipeline_similarity_recompute_store): which ten edges a function gets, and
+ * which buckets are too full to read, depends on every function of the project.
  */
 #include "foundation/constants.h"
 #include "foundation/mem_core.h"
@@ -14,6 +17,7 @@
 #include "pipeline/pipeline_internal.h"
 #include "graph_buffer/graph_buffer.h"
 #include "simhash/minhash.h"
+#include "foundation/arena.h"
 #include "foundation/log.h"
 #include "foundation/compat.h"
 
@@ -25,7 +29,9 @@ enum {
     SIM_EDGE_GROW = 2,
 };
 #include "pipeline/worker_pool.h"
+#include "store/store.h"
 
+#include <sqlite3.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -83,7 +89,7 @@ static const char *itoa_log(int val) {
 
 /* ── Internal types ──────────────────────────────────────────────── */
 
-enum { FP_ENTRY_INIT_CAP = 256, FP_ENTRY_GROW = 2, PROPS_BUF_LEN = 256 };
+enum { FP_ENTRY_INIT_CAP = 256, FP_ENTRY_GROW = 2, SIM_PROPS_LEN = 64 };
 
 typedef struct {
     int64_t node_id;
@@ -270,15 +276,19 @@ static void sim_query_worker(int worker_id, void *ctx_ptr) {
     cbm_lsh_seen_free(seen);
 }
 
+static void sim_edge_props(const sim_deferred_edge_t *edge, char out[SIM_PROPS_LEN]) {
+    snprintf(out, SIM_PROPS_LEN, "{\"jaccard\":%.3f,\"same_file\":%s}", edge->jaccard,
+             edge->same_file ? "true" : "false");
+}
+
 /* Merge worker edge buffers into gbuf. Returns total edge count. Frees worker buffers. */
 static int merge_sim_edges(cbm_gbuf_t *gbuf, sim_edge_buf_t *worker_bufs, int worker_count) {
     int total = 0;
     for (int w = 0; w < worker_count; w++) {
         for (int e = 0; e < worker_bufs[w].count; e++) {
             sim_deferred_edge_t *de = &worker_bufs[w].edges[e];
-            char props[PROPS_BUF_LEN];
-            snprintf(props, sizeof(props), "{\"jaccard\":%.3f,\"same_file\":%s}", de->jaccard,
-                     de->same_file ? "true" : "false");
+            char props[SIM_PROPS_LEN];
+            sim_edge_props(de, props);
             cbm_gbuf_insert_edge(gbuf, de->source_id, de->target_id, "SIMILAR_TO", props);
             total++;
         }
@@ -288,6 +298,61 @@ static int merge_sim_edges(cbm_gbuf_t *gbuf, sim_edge_buf_t *worker_bufs, int wo
     return total;
 }
 
+/* ── Pairs of one entry list ─────────────────────────────────────── */
+
+/* The pairs of `entries` (in canonical order), in one buffer per worker. NULL
+ * when memory ran out. */
+static sim_edge_buf_t *sim_find_pairs(const fp_entry_t *entries, int entry_count,
+                                      int *out_workers) {
+    /* Build the LSH index (sequential — cbm_lsh_insert mutates shared state) */
+    CBM_PROF_START(t_lsh_build);
+    cbm_lsh_index_t *lsh = cbm_lsh_new();
+    cbm_lsh_entry_t *lsh_entries =
+        cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)entry_count * sizeof(cbm_lsh_entry_t));
+    _Atomic int *edge_counts =
+        cbm_calloc(CBM_MEM_CLASS_SEMANTIC, (size_t)entry_count * sizeof(_Atomic int));
+    int worker_count = cbm_default_worker_count(false);
+    sim_edge_buf_t *worker_bufs =
+        cbm_calloc(CBM_MEM_CLASS_SEMANTIC, (size_t)worker_count * sizeof(sim_edge_buf_t));
+    if (lsh && lsh_entries && edge_counts && worker_bufs) {
+        for (int i = 0; i < entry_count; i++) {
+            lsh_entries[i] = (cbm_lsh_entry_t){
+                .node_id = entries[i].node_id,
+                .fingerprint = &entries[i].fp,
+                .file_path = entries[i].file_path,
+                .file_ext = entries[i].ext,
+                .qualified_name = entries[i].qn,
+            };
+            cbm_lsh_insert(lsh, &lsh_entries[i]);
+        }
+        CBM_PROF_END_N("similarity", "2_lsh_build_seq", t_lsh_build, entry_count);
+
+        /* Query + score (PARALLEL via cbm_lsh_query_into). Each worker claims
+         * entries, queries, scores candidates and stashes edges in its own
+         * buffer. Shared edge_counts is atomic. */
+        CBM_PROF_START(t_query_emit);
+        sim_query_ctx_t sc = {
+            .entries = entries,
+            .entry_count = entry_count,
+            .lsh = lsh,
+            .worker_bufs = worker_bufs,
+            .edge_counts = edge_counts,
+        };
+        atomic_init(&sc.next_idx, 0);
+        cbm_parallel_for_opts_t opts = {.max_workers = worker_count, .force_pthreads = false};
+        cbm_parallel_for(worker_count, sim_query_worker, &sc, opts);
+        CBM_PROF_END_N("similarity", "3_query_parallel", t_query_emit, entry_count);
+    } else {
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, worker_bufs);
+        worker_bufs = NULL;
+    }
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, edge_counts);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, lsh_entries);
+    cbm_lsh_free(lsh);
+    *out_workers = worker_count;
+    return worker_bufs;
+}
+
 /* ── Pass entry point ────────────────────────────────────────────── */
 
 int cbm_pipeline_pass_similarity(cbm_pipeline_ctx_t *ctx) {
@@ -295,7 +360,7 @@ int cbm_pipeline_pass_similarity(cbm_pipeline_ctx_t *ctx) {
 
     cbm_gbuf_t *gbuf = ctx->gbuf;
 
-    /* Phase 1: Collect fingerprints from Function/Method nodes */
+    /* Collect fingerprints from Function/Method nodes */
     CBM_PROF_START(t_collect);
     fp_entry_t *entries = NULL;
     int entry_count = collect_fp_entries(gbuf, &entries);
@@ -309,63 +374,243 @@ int cbm_pipeline_pass_similarity(cbm_pipeline_ctx_t *ctx) {
         return 0;
     }
 
-    /* Phase 2: Build LSH index (sequential — cbm_lsh_insert mutates shared state) */
-    CBM_PROF_START(t_lsh_build);
-    cbm_lsh_index_t *lsh = cbm_lsh_new();
-    cbm_lsh_entry_t *lsh_entries =
-        cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)entry_count * sizeof(cbm_lsh_entry_t));
-    if (!lsh_entries) {
+    int worker_count = 0;
+    sim_edge_buf_t *worker_bufs = sim_find_pairs(entries, entry_count, &worker_count);
+    if (!worker_bufs) {
         cbm_free(CBM_MEM_CLASS_SEMANTIC, entries);
-        cbm_lsh_free(lsh);
         return CBM_NOT_FOUND;
     }
 
-    for (int i = 0; i < entry_count; i++) {
-        lsh_entries[i] = (cbm_lsh_entry_t){
-            .node_id = entries[i].node_id,
-            .fingerprint = &entries[i].fp,
-            .file_path = entries[i].file_path,
-            .file_ext = entries[i].ext,
-            .qualified_name = entries[i].qn,
-        };
-        cbm_lsh_insert(lsh, &lsh_entries[i]);
-    }
-    CBM_PROF_END_N("similarity", "2_lsh_build_seq", t_lsh_build, entry_count);
-
-    /* Phase 3: Query LSH + emit edges (PARALLEL via cbm_lsh_query_into).
-     * Each worker claims entries, queries, scores candidates, stashes edges
-     * in its own deferred buffer. Shared edge_counts is atomic.
-     * Final merge into gbuf is sequential (gbuf not thread-safe). */
-    CBM_PROF_START(t_query_emit);
-    _Atomic int *edge_counts =
-        cbm_calloc(CBM_MEM_CLASS_SEMANTIC, (size_t)((size_t)entry_count) * (sizeof(_Atomic int)));
-    int worker_count = cbm_default_worker_count(false);
-    sim_edge_buf_t *worker_bufs = cbm_calloc(
-        CBM_MEM_CLASS_SEMANTIC, (size_t)((size_t)worker_count) * (sizeof(sim_edge_buf_t)));
-
-    {
-        sim_query_ctx_t sc = {
-            .entries = entries,
-            .entry_count = entry_count,
-            .lsh = lsh,
-            .worker_bufs = worker_bufs,
-            .edge_counts = edge_counts,
-        };
-        atomic_init(&sc.next_idx, 0);
-        cbm_parallel_for_opts_t opts = {.max_workers = worker_count, .force_pthreads = false};
-        cbm_parallel_for(worker_count, sim_query_worker, &sc, opts);
-    }
-    CBM_PROF_END_N("similarity", "3_query_parallel", t_query_emit, entry_count);
-
+    /* Final merge into gbuf is sequential (gbuf not thread-safe). */
     CBM_PROF_START(t_merge);
     int total_edges = merge_sim_edges(gbuf, worker_bufs, worker_count);
     CBM_PROF_END_N("similarity", "4_edge_merge_seq", t_merge, total_edges);
 
     cbm_log_info("pass.done", "pass", "similarity", "edges", itoa_log(total_edges));
 
-    cbm_free(CBM_MEM_CLASS_SEMANTIC, edge_counts);
-    cbm_free(CBM_MEM_CLASS_SEMANTIC, lsh_entries);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, entries);
-    cbm_lsh_free(lsh);
     return 0;
+}
+
+/* ── The same over a stored index ────────────────────────────────── */
+
+/* One SIMILAR_TO edge: a stored row (id) or a pair just found (id 0). */
+typedef struct {
+    int64_t source_id;
+    int64_t target_id;
+    int64_t id;
+    char props[SIM_PROPS_LEN];
+} sim_row_t;
+
+typedef struct {
+    sim_row_t *rows;
+    int count;
+    int cap;
+} sim_rows_t;
+
+static sim_row_t *sim_rows_add(sim_rows_t *list) {
+    if (list->count == list->cap) {
+        int cap = list->cap ? list->cap * SIM_EDGE_GROW : SIM_EDGE_INIT_CAP;
+        sim_row_t *grown =
+            cbm_realloc(CBM_MEM_CLASS_SEMANTIC, list->rows, (size_t)cap * sizeof(sim_row_t));
+        if (!grown) {
+            return NULL;
+        }
+        list->rows = grown;
+        list->cap = cap;
+    }
+    return &list->rows[list->count++];
+}
+
+static int cmp_sim_row(const void *pa, const void *pb) {
+    const sim_row_t *a = pa;
+    const sim_row_t *b = pb;
+    if (a->source_id != b->source_id) {
+        return a->source_id < b->source_id ? -1 : 1;
+    }
+    return a->target_id < b->target_id ? -1 : a->target_id > b->target_id;
+}
+
+/* The fingerprints of all functions of the project, as collect_fp_entries has
+ * them from the graph; the texts are in `arena`. The count, or -1. */
+static int sim_load_entries(sqlite3 *db, const char *project, CBMArena *arena, fp_entry_t **out) {
+    sqlite3_stmt *stmt = NULL;
+    int count = 0;
+    int cap = 0;
+    bool ok = sqlite3_prepare_v2(db,
+                                 "SELECT id, qualified_name, file_path, properties FROM nodes"
+                                 " WHERE project = ?1 AND label IN ('Function','Method')"
+                                 " AND instr(properties, '\"fp\":\"') > 0",
+                                 -1, &stmt, NULL) == SQLITE_OK &&
+              sqlite3_bind_text(stmt, 1, project, -1, SQLITE_STATIC) == SQLITE_OK;
+    int rc = SQLITE_DONE;
+    while (ok && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const char *props = (const char *)sqlite3_column_text(stmt, 3);
+        cbm_minhash_t fp;
+        if (cbm_node_props_typed_only(props) || !parse_fp_from_props(props, &fp)) {
+            continue;
+        }
+        if (count == cap) {
+            cap = cap ? cap * FP_ENTRY_GROW : FP_ENTRY_INIT_CAP;
+            fp_entry_t *grown =
+                cbm_realloc(CBM_MEM_CLASS_SEMANTIC, *out, (size_t)cap * sizeof(fp_entry_t));
+            ok = grown != NULL;
+            if (!ok) {
+                break;
+            }
+            *out = grown;
+        }
+        const char *qn = (const char *)sqlite3_column_text(stmt, 1);
+        const char *path = (const char *)sqlite3_column_text(stmt, 2);
+        fp_entry_t *e = &(*out)[count++];
+        *e = (fp_entry_t){.node_id = sqlite3_column_int64(stmt, 0),
+                          .fp = fp,
+                          .qn = cbm_arena_strdup(arena, qn ? qn : ""),
+                          .file_path = cbm_arena_strdup(arena, path ? path : "")};
+        ok = e->qn && e->file_path;
+        e->ext = file_ext(e->file_path);
+    }
+    sqlite3_finalize(stmt);
+    if (!ok || rc != SQLITE_DONE) {
+        return CBM_NOT_FOUND;
+    }
+    if (count > 1) {
+        qsort(*out, (size_t)count, sizeof(fp_entry_t), cmp_fp_entry_by_qn);
+    }
+    return count;
+}
+
+static bool sim_load_stored(sqlite3 *db, const char *project, sim_rows_t *out) {
+    sqlite3_stmt *stmt = NULL;
+    bool ok = sqlite3_prepare_v2(db,
+                                 "SELECT id, source_id, target_id, properties FROM edges"
+                                 " WHERE project = ?1 AND type = 'SIMILAR_TO'",
+                                 -1, &stmt, NULL) == SQLITE_OK &&
+              sqlite3_bind_text(stmt, 1, project, -1, SQLITE_STATIC) == SQLITE_OK;
+    int rc = SQLITE_DONE;
+    while (ok && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        sim_row_t *row = sim_rows_add(out);
+        ok = row != NULL;
+        if (ok) {
+            const char *props = (const char *)sqlite3_column_text(stmt, 3);
+            row->id = sqlite3_column_int64(stmt, 0);
+            row->source_id = sqlite3_column_int64(stmt, 1);
+            row->target_id = sqlite3_column_int64(stmt, 2);
+            snprintf(row->props, sizeof(row->props), "%s", props ? props : "");
+        }
+    }
+    sqlite3_finalize(stmt);
+    return ok && rc == SQLITE_DONE;
+}
+
+/* The pairs of the workers' buffers as rows; frees the buffers. */
+static bool sim_take_pairs(sim_edge_buf_t *bufs, int worker_count, sim_rows_t *out) {
+    bool ok = true;
+    for (int w = 0; w < worker_count; w++) {
+        for (int e = 0; e < bufs[w].count && ok; e++) {
+            sim_row_t *row = sim_rows_add(out);
+            ok = row != NULL;
+            if (ok) {
+                row->id = 0;
+                row->source_id = bufs[w].edges[e].source_id;
+                row->target_id = bufs[w].edges[e].target_id;
+                sim_edge_props(&bufs[w].edges[e], row->props);
+            }
+        }
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, bufs[w].edges);
+    }
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, bufs);
+    return ok;
+}
+
+static bool sim_exec_row(sqlite3_stmt *stmt, const char *project, const sim_row_t *row) {
+    sqlite3_reset(stmt);
+    if (project) {
+        sqlite3_bind_text(stmt, 1, project, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 2, row->source_id);
+        sqlite3_bind_int64(stmt, 3, row->target_id);
+        sqlite3_bind_text(stmt, 4, row->props, -1, SQLITE_STATIC);
+    } else {
+        sqlite3_bind_int64(stmt, 1, row->id);
+    }
+    return sqlite3_step(stmt) == SQLITE_DONE;
+}
+
+/* Both lists sorted: what only `was` has is deleted, what only `now` has is
+ * written. *changed counts the rows touched. */
+static bool sim_write_difference(cbm_store_t *store, const char *project, const sim_rows_t *was,
+                                 const sim_rows_t *now, int *changed) {
+    sqlite3 *db = cbm_store_get_db(store);
+    sqlite3_stmt *drop = NULL;
+    sqlite3_stmt *add = NULL;
+    if (cbm_store_begin(store) != CBM_STORE_OK) {
+        return false;
+    }
+    bool ok =
+        sqlite3_prepare_v2(db, "DELETE FROM edges WHERE id = ?1", -1, &drop, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db,
+                           "INSERT INTO edges (project, source_id, target_id, type,"
+                           " properties) VALUES (?1, ?2, ?3, 'SIMILAR_TO', ?4)",
+                           -1, &add, NULL) == SQLITE_OK;
+    int w = 0;
+    int n = 0;
+    while (ok && (w < was->count || n < now->count)) {
+        int cmp = w == was->count   ? 1
+                  : n == now->count ? -1
+                                    : cmp_sim_row(&was->rows[w], &now->rows[n]);
+        bool same = cmp == 0 && strcmp(was->rows[w].props, now->rows[n].props) == 0;
+        if (cmp <= 0 && !same) {
+            ok = sim_exec_row(drop, NULL, &was->rows[w]);
+            (*changed)++;
+        }
+        if (cmp >= 0 && !same && ok) {
+            ok = sim_exec_row(add, project, &now->rows[n]);
+            (*changed)++;
+        }
+        w += cmp <= 0;
+        n += cmp >= 0;
+    }
+    sqlite3_finalize(drop);
+    sqlite3_finalize(add);
+    if (!ok) {
+        cbm_store_rollback(store);
+        return false;
+    }
+    return cbm_store_commit(store) == CBM_STORE_OK;
+}
+
+int cbm_pipeline_similarity_recompute_store(cbm_store_t *store, const char *project) {
+    sqlite3 *db = store ? cbm_store_get_db(store) : NULL;
+    if (!db || !project) {
+        return CBM_NOT_FOUND;
+    }
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    fp_entry_t *entries = NULL;
+    sim_rows_t was = {0};
+    sim_rows_t now = {0};
+    int changed = 0;
+    int count = sim_load_entries(db, project, &arena, &entries);
+    bool ok = count >= 0 && sim_load_stored(db, project, &was);
+    if (ok && count >= MIN_FP_ENTRIES) {
+        int worker_count = 0;
+        sim_edge_buf_t *bufs = sim_find_pairs(entries, count, &worker_count);
+        ok = bufs && sim_take_pairs(bufs, worker_count, &now);
+    }
+    if (ok) {
+        if (was.count > 1) {
+            qsort(was.rows, (size_t)was.count, sizeof(sim_row_t), cmp_sim_row);
+        }
+        if (now.count > 1) {
+            qsort(now.rows, (size_t)now.count, sizeof(sim_row_t), cmp_sim_row);
+        }
+        ok = sim_write_difference(store, project, &was, &now, &changed);
+    }
+    cbm_log_info("delta.similarity", "nodes_with_fp", itoa_log(count), "edges", itoa_log(now.count),
+                 "changed", itoa_log(changed));
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, was.rows);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, now.rows);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, entries);
+    cbm_arena_destroy(&arena);
+    return ok ? changed : CBM_NOT_FOUND;
 }

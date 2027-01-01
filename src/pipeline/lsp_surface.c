@@ -147,8 +147,22 @@
  * its parameters a call may leave out. A version-20 row has neither: a call in
  * an edited file to a member that an unchanged file's type inherits through a
  * using would lose the target a full index gives, and one that a default value
- * completes would too; it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 21 };
+ * completes would too; it must be re-extracted.
+ * 22: a JS/TS row names in "shared" the object members of CBM_PROP_SHARED_MEMBER
+ * (cbm.h), and their definitions carry "sm". A version-21 row has neither: a call
+ * in an edited file would find such a member of an unchanged file by its name; it
+ * must be re-extracted.
+ * 23: "emb" of a PHP type holds the full names of its bases (`\App\Base`), and "fd"
+ * the types of the properties other types can read. A version-22 row holds the
+ * bases as their file spells them and no properties: a call in an edited file on
+ * an inherited property, or through a parent that an import of that file names,
+ * would miss the target a full index gives; it must be re-extracted.
+ * 24: a C# extension method carries "ex", "ec" (true below `#if`), "eb" when its
+ * receiver is a type parameter (the bound its `where` clause names, "" for none),
+ * and "us" like a type with bases: its receiver is read in the scope of its file.
+ * A version-23 row has none: a call `x.M()` in an edited file would not reach the
+ * extension M of an unchanged file; it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 24 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
@@ -740,6 +754,47 @@ const char *cbm_lsp_surface_go_interface_decline(const char *old_json, const cha
     return why;
 }
 
+/* Whether a PHP type of the old row has property types ("fd") that the new row (`after`;
+ * NULL: the file is gone) has otherwise or not at all. */
+static bool surface_php_properties_changed(yyjson_doc *old_doc, const CBMHashTable *after) {
+    yyjson_arr_iter it = yyjson_arr_iter_with(yyjson_obj_get(yyjson_doc_get_root(old_doc), "lsp"));
+    for (yyjson_val *d = yyjson_arr_iter_next(&it); d; d = yyjson_arr_iter_next(&it)) {
+        const char *qn = yyjson_get_str(yyjson_obj_get(d, "qn"));
+        yyjson_val *was = yyjson_obj_get(d, "fd");
+        yyjson_val *now = after && qn ? (yyjson_val *)cbm_ht_get(after, qn) : NULL;
+        if (now ? !yyjson_equals(was, yyjson_obj_get(now, "fd")) : yyjson_is_str(was)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *cbm_lsp_surface_php_property_decline(const char *const *old_json,
+                                                 const char *const *new_json, int count) {
+    char lang[CBM_SZ_32];
+    int written = snprintf(lang, sizeof(lang), "\"lang\":%d,", (int)CBM_LANG_PHP);
+    const char *why = written > 0 && (size_t)written < sizeof(lang) ? NULL : "php_language_key";
+    for (int i = 0; i < count && !why; i++) {
+        if (!old_json[i] || !strstr(old_json[i], lang)) {
+            continue;
+        }
+        yyjson_doc *was = yyjson_read(old_json[i], strlen(old_json[i]), 0);
+        yyjson_doc *now = new_json[i] ? yyjson_read(new_json[i], strlen(new_json[i]), 0) : NULL;
+        CBMHashTable *after = now ? surface_defs_by_qn(now) : NULL;
+        if (!was || (new_json[i] && !now)) {
+            why = "surface_row_unreadable";
+        } else if (now && !after) {
+            why = "alloc";
+        } else if (surface_php_properties_changed(was, after)) {
+            why = "php_property_type_changed";
+        }
+        cbm_ht_free(after);
+        yyjson_doc_free(was);
+        yyjson_doc_free(now);
+    }
+    return why;
+}
+
 /* The next `name:type` of a struct's "fd" that holds a handler, from *at on; the
  * length of its name in *len, or NULL at the end. */
 static const char *surface_next_handler_field(const char **at, size_t *len) {
@@ -857,13 +912,44 @@ const char *cbm_lsp_surface_go_handler_field_decline(const char *old_json, const
     return why;
 }
 
-/* A JS/TS row's key for the type names its file writes (surface_declared). */
+/* A JS/TS, Python or Rust row's key for the type names its file writes
+ * (surface_declared). */
 #define SURFACE_DECLARED "see"
 
-/* Whether the definitions of two rows are equal in everything but the two values
- * that other files decide: the bases ("emb") and the types of the fields ("fd").
- * A file read alone has a base as written and a field's type not at all;
- * SURFACE_DECLARED stands for both. */
+/* Whether `key` of a definition in language `lang` is a value that other files
+ * decide: the bases ("emb") and the types of the fields ("fd"), and where the
+ * language has them the declared-type identities ("ty"); for Rust also the types
+ * of a signature ("spt", "ret"), whose paths resolve through the project
+ * (pxc_rust_resolve_signature). A file read alone has them as written, or a
+ * field's type not at all; SURFACE_DECLARED stands for them. */
+static bool surface_other_files_decide(int lang, const char *key) {
+    if (strcmp(key, "emb") == 0 || strcmp(key, "fd") == 0) {
+        return true;
+    }
+    if (lang == CBM_LANG_PYTHON) {
+        return strcmp(key, "ty") == 0;
+    }
+    return lang == CBM_LANG_RUST && (strcmp(key, "spt") == 0 || strcmp(key, "ret") == 0);
+}
+
+/* Every key of `a`'s definition is in `b`'s with an equal value, but the values
+ * that other files decide. */
+static bool surface_def_within(yyjson_val *a, yyjson_val *b) {
+    int lang = (int)yyjson_get_int(yyjson_obj_get(a, "lg"));
+    yyjson_obj_iter it = yyjson_obj_iter_with(a);
+    yyjson_val *key;
+    while ((key = yyjson_obj_iter_next(&it))) {
+        const char *name = yyjson_get_str(key);
+        if (!surface_other_files_decide(lang, name) &&
+            !yyjson_equals(yyjson_obj_iter_get_val(key), yyjson_obj_get(b, name))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Whether the definitions of two rows are equal in everything but the values
+ * that other files decide (surface_other_files_decide). */
 static bool surface_same_defs(yyjson_val *old_defs, yyjson_val *new_defs) {
     bool same = yyjson_arr_size(old_defs) == yyjson_arr_size(new_defs);
     yyjson_arr_iter was = yyjson_arr_iter_with(old_defs);
@@ -871,14 +957,7 @@ static bool surface_same_defs(yyjson_val *old_defs, yyjson_val *new_defs) {
     yyjson_val *old_def;
     while (same && (old_def = yyjson_arr_iter_next(&was))) {
         yyjson_val *new_def = yyjson_arr_iter_next(&now);
-        same = yyjson_obj_size(old_def) == yyjson_obj_size(new_def);
-        yyjson_obj_iter it = yyjson_obj_iter_with(old_def);
-        yyjson_val *key;
-        while (same && (key = yyjson_obj_iter_next(&it))) {
-            const char *name = yyjson_get_str(key);
-            same = strcmp(name, "emb") == 0 || strcmp(name, "fd") == 0 ||
-                   yyjson_equals(yyjson_obj_iter_get_val(key), yyjson_obj_get(new_def, name));
-        }
+        same = surface_def_within(old_def, new_def) && surface_def_within(new_def, old_def);
     }
     return same;
 }
@@ -1345,16 +1424,92 @@ static uint64_t surface_declared_text(uint64_t hash, const char *text) {
     return XXH3_64bits_withSeed(text, strlen(text) + SKIP_ONE, hash);
 }
 
-/* What stands behind the two values of a JS/TS row that other files decide
+/* Rust: the types a definition writes in its signature, or a field's type,
+ * as written. A Rust row holds every one of them, resolved where the project
+ * knows the path (surface_other_files_decide). */
+static uint64_t surface_declared_rust(uint64_t hash, const CBMDefinition *d) {
+    if (d->label && strcmp(d->label, "Field") == 0) {
+        hash = surface_declared_text(hash, d->parent_class);
+        hash = surface_declared_text(hash, d->name);
+        return surface_declared_text(hash, d->return_type);
+    }
+    if (!d->return_type && !d->signature_param_types) {
+        return hash;
+    }
+    hash = surface_declared_text(hash, d->qualified_name);
+    hash = surface_declared_text(hash, d->return_type);
+    for (int p = 0; d->signature_param_types && p < d->signature_param_count; p++) {
+        hash = surface_declared_text(hash, d->signature_param_types[p]);
+    }
+    return surface_declared_text(hash, NULL);
+}
+
+/* Whether the file writes a name that another file decides: a base, a field's, a
+ * parameter's, a result's or a variable's type. Without one, an import inside a
+ * function is part of that function's body. */
+static bool surface_names_types(const CBMFileResult *result) {
+    bool named = result->field_types.count > 0;
+    for (int i = 0; i < result->defs.count && !named; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        named = (d->base_classes && d->base_classes[0]) || (d->return_type && d->return_type[0]) ||
+                (d->param_types && d->param_types[0]) ||
+                (d->type_facts && d->type_facts->value_type);
+        for (int p = 0; !named && d->signature_param_types && p < d->signature_param_count; p++) {
+            named = d->signature_param_types[p] && strcmp(d->signature_param_types[p], "?") != 0;
+        }
+    }
+    return named;
+}
+
+/* Python and Rust: the other inputs of the values a row leaves to other files.
+ * Identities ("ty") read the names a class body or a function binds and the
+ * type parameters (CBMDefTypeFacts); bases, field types and Rust signature
+ * types resolve through the imports, all of them, also the ones only an
+ * annotation uses. Imports without their place in the file; one inside a function
+ * only where the file names a type; no parameter names, no default values. */
+static uint64_t surface_declared_inputs(uint64_t hash, const CBMFileResult *result) {
+    bool names_types = surface_names_types(result);
+    for (int i = 0; i < result->defs.count; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        const CBMDefTypeFacts *f = d->type_facts;
+        if (f && (f->class_bindings || f->global_names || f->type_params)) {
+            hash = surface_declared_text(hash, d->qualified_name);
+            hash = surface_declared_text(hash, f->class_bindings);
+            hash = surface_declared_text(hash, f->global_names);
+            hash = surface_declared_text(hash, f->type_params);
+        }
+    }
+    for (int i = 0; i < result->imports.count; i++) {
+        const CBMImport *imp = &result->imports.items[i];
+        if (imp->function_scope && !names_types) {
+            continue;
+        }
+        hash = surface_declared_text(hash, imp->local_name);
+        hash = surface_declared_text(hash, imp->module_path);
+        hash = surface_declared_text(hash, imp->member);
+        const char flags[] = {
+            (char)('0' + imp->is_default),     (char)('0' + imp->type_checking_only),
+            (char)('0' + imp->function_scope), (char)('0' + imp->local_name_synthesized),
+            (char)('a' + imp->kind),           '\0'};
+        hash = surface_declared_text(hash, flags);
+    }
+    return hash;
+}
+
+/* What stands behind the values of a row that other files decide
  * (surface_same_defs), as the source text has it: the bases of the definitions,
  * and for each field the name that the fold of the fields looks up
- * (pxc_field_items). Whether the name can be found is not asked here: a full index
- * finds `models.User` in ways that this file does not show. A field for which there
- * is no name to look up (`string`, a union) is in no row and counts for nothing.
- * The number is hashed with the row: a field that gets a class of another file for
- * its type is missing from the row of the file read alone, just as it was from the
- * stored one. */
-static uint64_t surface_declared(const CBMFileResult *result) {
+ * (pxc_field_items), JS/TS and Python each with its own annotation reader.
+ * Whether the name can be found is not asked here: a full index finds
+ * `models.User` in ways that this file does not show. A JS/TS field for which
+ * there is no name to look up (`string`, a union) is in no row and counts for
+ * nothing; a Python row holds it without a type, so it counts by its name. Rust:
+ * every field type and every type of a signature. Python and Rust also the other
+ * inputs of those values (surface_declared_inputs). The number is hashed with the
+ * row: a field that gets a class of another file for its type is missing from the
+ * row of the file read alone, just as it was from the stored one. Parameter names
+ * and default values are not in it. */
+static uint64_t surface_declared(const CBMFileResult *result, CBMLanguage language) {
     uint64_t hash = 0;
     for (int i = 0; i < result->defs.count; i++) {
         const CBMDefinition *d = &result->defs.items[i];
@@ -1362,16 +1517,24 @@ static uint64_t surface_declared(const CBMFileResult *result) {
             hash = surface_declared_text(hash, d->qualified_name);
             hash = surface_declared_text(hash, d->base_classes[b]);
         }
+        if (language == CBM_LANG_RUST) {
+            hash = surface_declared_rust(hash, d);
+        }
     }
-    if (result->field_types.count == 0) {
+    if (language == CBM_LANG_PYTHON || language == CBM_LANG_RUST) {
+        hash = surface_declared_inputs(hash, result);
+    }
+    if (result->field_types.count == 0 || language == CBM_LANG_RUST) {
         return hash;
     }
     CBMArena names;
     cbm_arena_init(&names);
     for (int i = 0; i < result->field_types.count; i++) {
         const CBMFieldType *field = &result->field_types.items[i];
-        const char *type = cbm_pxc_ts_annotation_type_name(&names, field->type_text);
-        if (type) {
+        const char *type = language == CBM_LANG_PYTHON
+                               ? cbm_pxc_py_annotation_type_name(&names, field->type_text)
+                               : cbm_pxc_ts_annotation_type_name(&names, field->type_text);
+        if (type || language == CBM_LANG_PYTHON) {
             hash = surface_declared_text(hash, field->class_qn);
             hash = surface_declared_text(hash, field->field_name);
             hash = surface_declared_text(hash, type);
@@ -1448,9 +1611,18 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         if (d->is_override) {
             yyjson_mut_obj_add_bool(doc, o, "ov", true);
         }
+        /* A C# extension method's, the same way. */
+        if (d->is_extension) {
+            yyjson_mut_obj_add_bool(doc, o, "ex", true);
+            yyjson_mut_obj_add_bool(doc, o, "ec", d->is_conditional);
+            add_str_or_null(doc, o, "eb", d->extension_bound);
+        }
         add_str_or_null(doc, o, "mx", d->mixin_refs);
         yyjson_mut_obj_add_bool(doc, o, "gt", d->is_getter);
         yyjson_mut_obj_add_bool(doc, o, "st", d->is_setter);
+        if (d->shared_member) {
+            yyjson_mut_obj_add_bool(doc, o, "sm", true);
+        }
         if (d->type_params) {
             yyjson_mut_obj_add_str(doc, o, "tp", d->type_params);
         }
@@ -1483,9 +1655,10 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
     }
     yyjson_mut_obj_add_val(doc, root, "reg", reg);
 
-    if (result && (language == CBM_LANG_JAVASCRIPT || language == CBM_LANG_TYPESCRIPT ||
-                   language == CBM_LANG_TSX)) {
-        yyjson_mut_obj_add_uint(doc, root, SURFACE_DECLARED, surface_declared(result));
+    if (result &&
+        (language == CBM_LANG_JAVASCRIPT || language == CBM_LANG_TYPESCRIPT ||
+         language == CBM_LANG_TSX || language == CBM_LANG_PYTHON || language == CBM_LANG_RUST)) {
+        yyjson_mut_obj_add_uint(doc, root, SURFACE_DECLARED, surface_declared(result, language));
     }
 
     /* VB.NET declared types the cross-file receiver resolution reads
@@ -1594,6 +1767,23 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         yyjson_mut_obj_add_val(doc, root, "http", http);
     }
 
+    /* #1147: likewise the URLs of a JS/TS constant (CBM_PROP_URL_CONSTANTS),
+     * which the client calls of its importers are made of. */
+    yyjson_mut_val *urls = NULL;
+    for (int i = 0; result && i < result->defs.count; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        for (const char **kv = d->extra_props; kv && kv[0] && kv[SKIP_ONE]; kv += PAIR_LEN) {
+            if (strcmp(kv[0], CBM_PROP_URL_CONSTANTS) == 0 && d->qualified_name) {
+                urls = urls ? urls : yyjson_mut_arr(doc);
+                yyjson_mut_arr_add_str(doc, urls, d->qualified_name);
+                yyjson_mut_arr_add_str(doc, urls, kv[SKIP_ONE]);
+            }
+        }
+    }
+    if (urls) {
+        yyjson_mut_obj_add_val(doc, root, "urls", urls);
+    }
+
     /* A generated Go or Python client's proto service keys the Route of every
      * call made through it (emit_grpc_edge, cbm_pipeline_emit_grpc_stub), so a
      * changed proto package changes edges of other files
@@ -1628,6 +1818,20 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
     }
     if (grpc) {
         yyjson_mut_obj_add_val(doc, root, "grpc", grpc);
+    }
+
+    /* The members that no lookup by name finds: when they change, so does what files
+     * with no edge into this one find (cbm_lsp_surface_key_changed). */
+    yyjson_mut_val *shared = NULL;
+    for (int i = 0; result && i < result->defs.count; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        if (d->extra_props && cbm_props_have(d->extra_props, CBM_PROP_SHARED_MEMBER)) {
+            shared = shared ? shared : yyjson_mut_arr(doc);
+            yyjson_mut_arr_add_str(doc, shared, d->qualified_name);
+        }
+    }
+    if (shared) {
+        yyjson_mut_obj_add_val(doc, root, "shared", shared);
     }
 
     /* The doc-link scope (doclink.h): what other files' doc-comment
@@ -2033,14 +2237,18 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->is_singleton = yyjson_get_bool(yyjson_obj_get(o, "sg"));
         d->members_unread = yyjson_get_bool(yyjson_obj_get(o, "mu"));
         d->is_override = yyjson_get_bool(yyjson_obj_get(o, "ov"));
+        d->is_extension = yyjson_get_bool(yyjson_obj_get(o, "ex"));
+        d->is_conditional = yyjson_get_bool(yyjson_obj_get(o, "ec"));
+        d->extension_bound = arena_str_or_null(arena, yyjson_obj_get(o, "eb"));
         d->mixin_refs = arena_str_or_null(arena, yyjson_obj_get(o, "mx"));
         d->type_params = arena_str_or_null(arena, yyjson_obj_get(o, "tp"));
-        d->usings = d->embedded_types || d->field_defs ? usings : NULL;
+        d->usings = d->embedded_types || d->field_defs || d->is_extension ? usings : NULL;
         d->type_scope = arena_str_or_null(arena, yyjson_obj_get(o, "ty"));
         d->supertype_kinds = arena_str_or_null(arena, yyjson_obj_get(o, "sk"));
         d->member_rules = arena_str_or_null(arena, yyjson_obj_get(o, "mr"));
         d->is_getter = yyjson_get_bool(yyjson_obj_get(o, "gt"));
         d->is_setter = yyjson_get_bool(yyjson_obj_get(o, "st"));
+        d->shared_member = yyjson_get_bool(yyjson_obj_get(o, "sm"));
         if (!d->qualified_name || !d->short_name || !d->label) {
             /* A def the writer could not have produced: qn/sn/label are
              * unconditionally present in build_lsp_def output. Corrupt row. */

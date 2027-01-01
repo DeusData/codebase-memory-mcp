@@ -749,6 +749,77 @@ static int spawn_ignoring_tree(const char *pid_path, int quiet_timeout_ms, int c
     return cbm_subprocess_spawn(&opts, out);
 }
 
+/* A contained tree with one member whose parent, this process, does not collect
+ * it: once killed it stays in the group as a zombie. Nothing here depends on
+ * time: the member says when it has joined, and the supervisor's own bounds end
+ * the polling. */
+typedef struct {
+    bool joined;
+    cbm_proc_poll_t state;
+    cbm_proc_result_t result;
+    bool member_dead_and_uncollected;
+} unreaped_member_run_t;
+
+static unreaped_member_run_t cancel_tree_with_unreaped_member(bool ignore_term) {
+    unreaped_member_run_t run = {.state = CBM_PROC_POLL_ERROR};
+    char pid_path[64];
+    int joined[2];
+    if (!make_tree_pid_path(pid_path) || pipe(joined) != 0) {
+        return run;
+    }
+    /* An ignored signal stays ignored across exec; the root has no child. */
+    const char *script = ignore_term ? "trap '' TERM; echo \"$$ 2\" > \"$1\"; exec sleep 1000"
+                                     : "echo \"$$ 2\" > \"$1\"; exec sleep 1000";
+    const char *argv[] = {"/bin/sh", "-c", script, "cbm-root", pid_path, NULL};
+    cbm_proc_opts_t opts = {.bin = "/bin/sh", .argv = argv, .cancel_grace_ms = 100};
+    cbm_subprocess_t *process = NULL;
+    pid_t root = -1;
+    pid_t unused = -1;
+    pid_t member = -1;
+    if (cbm_subprocess_spawn(&opts, &process) == 0) {
+        while (root <= 1 && cbm_subprocess_poll(process, &run.result) == CBM_PROC_POLL_RUNNING) {
+            (void)wait_for_tree_pids(pid_path, process, &root, &unused, 1000);
+        }
+    }
+    if (root > 1) {
+        member = fork();
+    }
+    if (member == 0) {
+        (void)signal(SIGTERM, ignore_term ? SIG_IGN : SIG_DFL);
+        char said = setpgid(0, root) == 0 ? 'J' : 'x';
+        (void)!write(joined[1], &said, 1);
+        for (;;) {
+            (void)pause();
+        }
+    }
+    char heard = 0;
+    run.joined = member > 0 && read(joined[0], &heard, 1) == 1 && heard == 'J';
+    if (run.joined && cbm_subprocess_request_cancel(process)) {
+        while ((run.state = cbm_subprocess_poll(process, &run.result)) == CBM_PROC_POLL_RUNNING) {
+            subprocess_test_pause();
+        }
+        siginfo_t info = {0};
+        run.member_dead_and_uncollected =
+            waitid(P_PID, (id_t)member, &info, WEXITED | WNOWAIT | WNOHANG) == 0 &&
+            info.si_pid == member;
+    }
+    if (member > 0) {
+        (void)kill(member, SIGKILL);
+        (void)waitpid(member, NULL, 0);
+    }
+    if (process && run.state != CBM_PROC_POLL_TERMINAL) {
+        force_probe_cleanup(root, -1);
+        while (cbm_subprocess_poll(process, NULL) == CBM_PROC_POLL_RUNNING) {
+            subprocess_test_pause();
+        }
+    }
+    cbm_subprocess_destroy(process);
+    (void)close(joined[0]);
+    (void)close(joined[1]);
+    (void)unlink(pid_path);
+    return run;
+}
+
 typedef struct {
     cbm_subprocess_t *process;
     int count;
@@ -1553,6 +1624,77 @@ TEST(subprocess_cancel_grace_is_hard_capped) {
     ASSERT_TRUE(terminal);
     ASSERT_TRUE(result.forced);
     ASSERT_TRUE(result.tree_quiesced);
+    PASS();
+#endif
+}
+
+/* A killed process that its parent has not collected runs nothing any more. The
+ * group still counts it (Linux: kill(-group, 0) succeeds; macOS: EPERM), so the
+ * supervisor waited for it and then reported a tree it could not stop. */
+TEST(subprocess_killed_member_nobody_collected_is_gone) {
+#ifdef _WIN32
+    SKIP_PLATFORM("POSIX zombie probe; a Windows job counts no exited process");
+#else
+    unreaped_member_run_t run = cancel_tree_with_unreaped_member(true);
+    ASSERT_TRUE(run.joined);
+    ASSERT_EQ(run.state, CBM_PROC_POLL_TERMINAL);
+    ASSERT_TRUE(run.member_dead_and_uncollected);
+    ASSERT_TRUE(run.result.forced);
+    ASSERT_TRUE(run.result.tree_quiesced);
+    ASSERT_FALSE(run.result.supervision_failed);
+    PASS();
+#endif
+}
+
+/* The same when the members ended at SIGTERM: nothing is left for SIGKILL, and
+ * macOS refuses to send it. */
+TEST(subprocess_ended_member_nobody_collected_is_gone) {
+#ifdef _WIN32
+    SKIP_PLATFORM("POSIX zombie probe; a Windows job counts no exited process");
+#else
+    unreaped_member_run_t run = cancel_tree_with_unreaped_member(false);
+    ASSERT_TRUE(run.joined);
+    ASSERT_EQ(run.state, CBM_PROC_POLL_TERMINAL);
+    ASSERT_TRUE(run.member_dead_and_uncollected);
+    ASSERT_TRUE(run.result.tree_quiesced);
+    ASSERT_FALSE(run.result.supervision_failed);
+    PASS();
+#endif
+}
+
+/* The state, the group and the thread count: a command may hold spaces and
+ * brackets, and a process whose first thread has ended is a zombie that runs on. */
+TEST(subprocess_linux_member_state_is_read_by_field) {
+#ifndef __linux__
+    SKIP_PLATFORM("/proc is Linux only; macOS reads the state with sysctl");
+#else
+    const char *line = "41 (a) Z 9 (b) Z 40 30 20 0 -1 4 1 2 3 4 5 6 7 8 19 -2 3 0 99 1000 50 1\n";
+    char state = '\0';
+    long group = 0;
+    long threads = 0;
+    ASSERT_TRUE(cbm_subprocess_linux_stat_state_for_testing(line, &state, &group, &threads));
+    ASSERT_EQ(state, 'Z');
+    ASSERT_EQ(group, 30);
+    ASSERT_EQ(threads, 3);
+    ASSERT_FALSE(
+        cbm_subprocess_linux_stat_state_for_testing("41 (a) Z 40 30 20", &state, &group, &threads));
+    PASS();
+#endif
+}
+
+/* When the members' states cannot be read, the tree counts as not stopped. */
+TEST(subprocess_unknown_member_states_fail_closed) {
+#ifdef _WIN32
+    SKIP_PLATFORM("POSIX zombie probe; a Windows job counts no exited process");
+#else
+    cbm_subprocess_hide_group_states_for_testing(true);
+    unreaped_member_run_t run = cancel_tree_with_unreaped_member(true);
+    cbm_subprocess_hide_group_states_for_testing(false);
+    ASSERT_TRUE(run.joined);
+    ASSERT_EQ(run.state, CBM_PROC_POLL_TERMINAL);
+    ASSERT_TRUE(run.member_dead_and_uncollected);
+    ASSERT_FALSE(run.result.tree_quiesced);
+    ASSERT_TRUE(run.result.supervision_failed);
     PASS();
 #endif
 }
@@ -3088,6 +3230,10 @@ SUITE(subprocess) {
     RUN_TEST(subprocess_windows_inherited_log_is_deletable_while_a_child_holds_it);
     RUN_TEST(subprocess_windows_job_object_enforces_memory_limit);
     RUN_TEST(subprocess_cancel_grace_is_hard_capped);
+    RUN_TEST(subprocess_killed_member_nobody_collected_is_gone);
+    RUN_TEST(subprocess_ended_member_nobody_collected_is_gone);
+    RUN_TEST(subprocess_linux_member_state_is_read_by_field);
+    RUN_TEST(subprocess_unknown_member_states_fail_closed);
     RUN_TEST(subprocess_poll_log_delivery_is_bounded_and_terminal_is_lossless);
     RUN_TEST(subprocess_final_log_drain_error_is_terminal_and_preserves_classification);
     RUN_TEST(subprocess_posix_child_closes_unrelated_descriptors);

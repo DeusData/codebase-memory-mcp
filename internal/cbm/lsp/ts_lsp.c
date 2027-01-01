@@ -1518,6 +1518,12 @@ static const char *ts_import_symbol_qn(TSLSPContext *ctx, const char *module_qn,
     return appended;
 }
 
+/* What a module's name leads to: no object member whose name does not say which object
+ * is meant (CBM_FUNC_FLAG_SHARED_MEMBER). */
+static const CBMRegisteredFunc *ts_named_func(const CBMRegisteredFunc *f) {
+    return f && !(f->flags & CBM_FUNC_FLAG_SHARED_MEMBER) ? f : NULL;
+}
+
 /* Same-file function values use only the exact current-module QN. No short-name,
  * suffix, overload-arity, or project-wide uniqueness fallback is admissible. */
 static const CBMRegisteredFunc *ts_exact_same_module_function(TSLSPContext *ctx, const char *name) {
@@ -1526,7 +1532,7 @@ static const CBMRegisteredFunc *ts_exact_same_module_function(TSLSPContext *ctx,
         return NULL;
     }
     const char *full_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, name);
-    return full_qn ? cbm_registry_lookup_func(ctx->registry, full_qn) : NULL;
+    return full_qn ? ts_named_func(cbm_registry_lookup_func(ctx->registry, full_qn)) : NULL;
 }
 
 /* Return a function only when the local import binding maps to one unambiguous
@@ -1554,7 +1560,7 @@ static const CBMRegisteredFunc *ts_exact_imported_function(TSLSPContext *ctx, co
     }
     const char *full_qn =
         ts_import_symbol_qn(ctx, matched_module, ts_import_export_name(ctx, name));
-    return full_qn ? cbm_registry_lookup_func(ctx->registry, full_qn) : NULL;
+    return full_qn ? ts_named_func(cbm_registry_lookup_func(ctx->registry, full_qn)) : NULL;
 }
 
 static void ts_block_shadowed_reference_usage(TSLSPContext *ctx, const char *name, TSNode site) {
@@ -1605,7 +1611,8 @@ static const CBMType *type_of_identifier(TSLSPContext *ctx, const char *name) {
         const char *full_qn = ts_import_symbol_qn(ctx, mqn, ts_import_export_name(ctx, name));
 
         // Try the symbol lookup precedence: registered func, then registered type.
-        const CBMRegisteredFunc *f = cbm_registry_lookup_func(ctx->registry, full_qn);
+        const CBMRegisteredFunc *f =
+            ts_named_func(cbm_registry_lookup_func(ctx->registry, full_qn));
         if (f && f->signature)
             return f->signature;
         const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, full_qn);
@@ -1623,7 +1630,8 @@ static const CBMType *type_of_identifier(TSLSPContext *ctx, const char *name) {
         const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, candidate);
         if (rt)
             return cbm_type_named(ctx->arena, candidate);
-        const CBMRegisteredFunc *f = cbm_registry_lookup_func(ctx->registry, candidate);
+        const CBMRegisteredFunc *f =
+            ts_named_func(cbm_registry_lookup_func(ctx->registry, candidate));
         if (f && f->signature)
             return f->signature;
     }
@@ -2162,8 +2170,10 @@ static const CBMRegisteredFunc *ts_lookup_symbol_for_call(TSLSPContext *ctx, con
         /* A member access on a name in value position resolves among values: a
          * member declared without a body is reached through a receiver whose
          * declared type is its owner, never through the owner's name itself. It
-         * counts as absent here. */
-        if (selected && !(selected->flags & CBM_FUNC_FLAG_SIGNATURE))
+         * counts as absent here, and so does an object member whose name does not say
+         * which object is meant. */
+        if (selected &&
+            !(selected->flags & (CBM_FUNC_FLAG_SIGNATURE | CBM_FUNC_FLAG_SHARED_MEMBER)))
             return selected;
     }
     return NULL;
@@ -3256,8 +3266,8 @@ static void resolve_call_at(TSLSPContext *ctx, TSNode call_node) {
                             dotted ? ts_import_module_for_local(ctx, dotted, &dotted_imported)
                                    : NULL;
                         if (dotted_imported && dotted_target) {
-                            const CBMRegisteredFunc *df =
-                                cbm_registry_lookup_func(ctx->registry, dotted_target);
+                            const CBMRegisteredFunc *df = ts_named_func(
+                                cbm_registry_lookup_func(ctx->registry, dotted_target));
                             if (df) {
                                 const char *dot =
                                     df->qualified_name ? strrchr(df->qualified_name, '.') : NULL;
@@ -3797,7 +3807,7 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
                     ts_import_module_for_local(ctx, tag_name, &dotted_imported);
                 if (dotted_imported && dotted_target) {
                     const CBMRegisteredFunc *df =
-                        cbm_registry_lookup_func(ctx->registry, dotted_target);
+                        ts_named_func(cbm_registry_lookup_func(ctx->registry, dotted_target));
                     if (df) {
                         ts_emit_jsx_resolved(ctx, df, tag_name, mname, "lsp_ts_jsx_import", tag);
                         return;
@@ -3823,8 +3833,11 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
                         return;
                     ts_emit_unresolved_call_at(ctx, tag_name, "jsx_component_not_in_registry", tag);
                     /* An object, as wrappers give one (`Root = forwardRef(...)`), cannot be
-                     * called: the element uses it. The graph knows whether it is there. */
-                    if (ctx->cross_file_mode) /* the per-file run knows no module's QN */
+                     * called: the element uses it. The graph knows whether it is there; the
+                     * per-file run knows no module's QN. */
+                    const CBMRegisteredFunc *df =
+                        part ? cbm_registry_lookup_func(ctx->registry, part) : NULL;
+                    if (ctx->cross_file_mode && (!df || ts_named_func(df)))
                         ts_emit_resolved_reference_reason(ctx, part, "lsp_ts_jsx_part", 0.95f,
                                                           mname, prop);
                     return;
@@ -3867,7 +3880,7 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
         module = ctx->module_qn;
     const char *member = imported ? ts_import_export_name(ctx, tag_name) : tag_name;
     const CBMRegisteredFunc *f =
-        module ? cbm_registry_lookup_symbol(ctx->registry, module, member) : NULL;
+        module ? ts_named_func(cbm_registry_lookup_symbol(ctx->registry, module, member)) : NULL;
     if (!f && imported && module && !ts_is_namespace_import(ctx, tag_name)) {
         /* The import can hold the definition itself. A module's QN can be that of a
          * function too, in the index of its folder: only the name tells them apart. */
@@ -3877,7 +3890,8 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
     }
     /* The definitions of an index file are named after its folder (ts_caller_scope). */
     if (!f && !imported && ctx->caller_scope_qn)
-        f = cbm_registry_lookup_symbol(ctx->registry, ctx->caller_scope_qn, tag_name);
+        f = ts_named_func(
+            cbm_registry_lookup_symbol(ctx->registry, ctx->caller_scope_qn, tag_name));
     if (!f) {
         const char *own = !imported ? ts_caller_scope(ctx) : module;
         const char *qn = own && !ts_is_namespace_import(ctx, tag_name)
@@ -5727,6 +5741,8 @@ static void register_file_defs(CBMArena *arena, CBMTypeRegistry *reg, CBMFileRes
             rf.min_params = -1;
             if (d->is_abstract)
                 rf.flags |= CBM_FUNC_FLAG_SIGNATURE;
+            if (cbm_props_have(d->extra_props, CBM_PROP_SHARED_MEMBER))
+                rf.flags |= CBM_FUNC_FLAG_SHARED_MEMBER;
 
             // Build return type list.
             //
@@ -7206,6 +7222,8 @@ static void ts_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, CBMLSPDe
             rf.min_params = -1;
             if (d->is_abstract)
                 rf.flags |= CBM_FUNC_FLAG_SIGNATURE;
+            if (d->shared_member)
+                rf.flags |= CBM_FUNC_FLAG_SHARED_MEMBER;
             const CBMType **rets = NULL;
             if (d->return_types && d->return_types[0]) {
                 int n = 1;

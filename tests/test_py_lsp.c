@@ -3183,6 +3183,25 @@ TEST(pylsp_if_later_alternatives_scope) {
     PASS();
 }
 
+/* A field of the first base's own base comes before one of the second base, also
+ * when a class is reached on two ways. */
+TEST(pylsp_field_of_shared_bases) {
+    CBMFileResult *r = extract_py("class Cart:\n    def pay(self):\n        return 1\n\n"
+                                  "class Order:\n    def pay(self):\n        return 2\n\n"
+                                  "class Root:\n    item: Cart\n\n"
+                                  "class Left(Root):\n    pass\n\n"
+                                  "class Right(Root):\n    item: Order\n    other: Order\n\n"
+                                  "class Both(Left, Right):\n    pass\n\n"
+                                  "def first(b: Both):\n    b.item.pay()\n\n"
+                                  "def last(b: Both):\n    b.other.pay()\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(find_resolved(r, "first", "Cart.pay"), 0);
+    ASSERT_EQ(find_resolved(r, "first", "Order.pay"), -1);
+    ASSERT_GTE(find_resolved(r, "last", "Order.pay"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* dishka's `FromDishka[X]` is an X (for a type checker an alias of Union[T, T]).
  * The library is outside the index, so the import tells it. */
 static int from_dishka_resolved(const char *import_line, const char *annotation) {
@@ -6694,6 +6713,7 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_round2_is_not_none_narrow);
     RUN_TEST(pylsp_if_later_alternatives);
     RUN_TEST(pylsp_if_later_alternatives_scope);
+    RUN_TEST(pylsp_field_of_shared_bases);
     RUN_TEST(pylsp_from_dishka_param);
     RUN_TEST(pylsp_from_dishka_other_names);
     RUN_TEST(pylsp_round2_isinstance_no_false_positive_in_else);

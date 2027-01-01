@@ -137,7 +137,8 @@ int cbm_subprocess_spawn(const cbm_proc_opts_t *opts, cbm_subprocess_t **out);
 
 /* Advance supervision without sleeping or waiting for the child. RUNNING means
  * the caller must poll again. TERMINAL is returned only after the direct child is
- * reaped AND the entire owned process tree is quiescent; *out is then filled with
+ * reaped AND the entire owned process tree is quiescent (a killed member that its
+ * own parent has not collected runs nothing and counts as gone); *out is then filled with
  * the cached immutable result. Every later poll returns TERMINAL with that same
  * result. If an OS containment operation remains failed through the bounded
  * force-settle deadline, TERMINAL is still returned but supervision_failed is
@@ -248,6 +249,11 @@ uint64_t cbm_subprocess_rss_sum_for_testing(const uint64_t *values, size_t count
  * platform_error (errno on POSIX, GetLastError() on Windows), as a live or an
  * exiting member would; 0 restores the real calls. Test builds only. */
 void cbm_subprocess_tree_rss_fault_members_for_testing(int platform_error);
+/* POSIX: the states of a killed group's members cannot be read. Test builds only. */
+void cbm_subprocess_hide_group_states_for_testing(bool hide);
+/* Linux: what the supervisor reads from a /proc/<pid>/stat line. Test builds only. */
+bool cbm_subprocess_linux_stat_state_for_testing(const char *line, char *state, long *group,
+                                                 long *threads);
 #endif
 
 /* How the POSIX fork+exec child closed its inherited descriptors (#1484). */
