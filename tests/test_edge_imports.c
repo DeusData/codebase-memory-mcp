@@ -3679,7 +3679,7 @@ TEST(ei_ts_importers_through_an_index_follow_an_update) {
  * string name, which has its quotes in the source and none in what it is compared with
  * (`run4`, `run5`). An edit of a default function reads what imports it, not what imports
  * the index's other names. `run6` has the whole index as `U`, whose names can be any of
- * them: it is read with each. */
+ * them: it is read with each. `run7` has a type by the default import of a second index. */
 TEST(ei_ts_default_exports_follow_an_update) {
 #define EI_BASE "import { Base, Other } from './base';\n"
     static const EILangFile f[] = {
@@ -3703,18 +3703,21 @@ TEST(ei_ts_default_exports_follow_an_update) {
                         "export function run5(p: Q): number { return p.go(); }\n"},
         {"src/app6.tsx", "import * as U from './ui';\n"
                          "export function run6() { return <U.build />; }\n"},
+        {"src/kit/index.ts", "export { Pill as default } from '../ui';\n"},
+        {"src/app7.ts", "import Kit from './kit';\n"
+                        "export function run7(p: Kit): number { return p.go(); }\n"},
     };
     static const ei_follow_t edits[] = {
-        /* Pill.ts, the index, app1.ts, app3.ts, app4.ts, app5.ts, app6.tsx */
+        /* Pill.ts, its index, app1.ts, app3.ts, app4.ts, app5.ts, app6.tsx, app7.ts */
         {{"src/Pill.ts", EI_BASE "export default class Pill extends Other {}\n"},
-         7,
+         8,
          {"src.base.Other.go", "src.fab.make", "src.base.Other.go", "src.base.Other.go",
-          "src.base.Other.go", "src.fab.make"}},
+          "src.base.Other.go", "src.fab.make", "src.base.Other.go"}},
         /* fab.ts, the index, app2.ts, app6.tsx */
         {{"src/fab.ts", "function make(n: string): number { return 1; }\nexport default make;\n"},
          4,
          {"src.base.Other.go", "src.fab.make", "src.base.Other.go", "src.base.Other.go",
-          "src.base.Other.go", "src.fab.make"}},
+          "src.base.Other.go", "src.fab.make", "src.base.Other.go"}},
     };
 #undef EI_BASE
     ASSERT_TRUE(ei_updates_follow("ts/default-importers", f, (int)(sizeof(f) / sizeof(f[0])), edits,

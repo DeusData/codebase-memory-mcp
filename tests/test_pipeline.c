@@ -17276,6 +17276,54 @@ TEST(pipeline_axios_baseurl_static_expressions_issue3366) {
     PASS();
 }
 
+/* An index can pass a client on as its default (`export { client as default }`) while the
+ * client's own module has another default. The path then gets no base rather than the
+ * other one's; a default that is the client itself gives its base, through an index too. */
+TEST(pipeline_axios_client_passed_on_as_default) {
+    char tmp[256];
+    char db[512];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_axios_default_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    snprintf(db, sizeof(db), "%s/graph.db", tmp);
+    write_temp_file(tmp, "src/client.ts",
+                    "import axios from 'axios';\n"
+                    "export const client = axios.create({ baseURL: '/one' });\n"
+                    "export default axios.create({ baseURL: '/two' });\n");
+    write_temp_file(tmp, "src/index.ts", "export { client as default } from './client';\n");
+    write_temp_file(tmp, "src/other.ts",
+                    "import client from './index';\n"
+                    "export function loadOther(): unknown { return client.get('/items'); }\n");
+    write_temp_file(tmp, "src/own.ts",
+                    "import axios from 'axios';\n"
+                    "const api = axios.create({ baseURL: '/own' });\n"
+                    "export default api;\n");
+    write_temp_file(tmp, "src/same.ts",
+                    "import api from './own';\n"
+                    "export function loadSame(): unknown { return api.get('/items'); }\n");
+    write_temp_file(tmp, "src/kit/index.ts", "export { default } from '../own';\n");
+    write_temp_file(tmp, "src/through.ts",
+                    "import api from './kit';\n"
+                    "export function loadThrough(): unknown { return api.get('/items'); }\n");
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    const char *proj = p ? cbm_pipeline_project_name(p) : NULL;
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
+    int two = s ? named_edge_count(s, proj, "HTTP_CALLS", "loadOther", "/two/items") : -1;
+    int same = s ? named_edge_count(s, proj, "HTTP_CALLS", "loadSame", "/own/items") : -1;
+    int through = s ? named_edge_count(s, proj, "HTTP_CALLS", "loadThrough", "/own/items") : -1;
+    if (s) {
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(two, 0);
+    ASSERT_EQ(same, 1);
+    ASSERT_EQ(through, 1);
+    PASS();
+}
+
 /* Name-strategy exclusion on the client receiver's import: the import map's
  * value is a spelled name, so a client Variable only typed rules reach (cbm.h
  * CBM_PROP_TYPED_ONLY) is absent there, as if it were not defined, and the call
@@ -61728,6 +61776,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_tsjs_receiver_suppresses_weak_method_edge);
     RUN_TEST(pipeline_axios_wrapper_baseurl_composes_http_calls_issue1916);
     RUN_TEST(pipeline_axios_baseurl_static_expressions_issue3366);
+    RUN_TEST(pipeline_axios_client_passed_on_as_default);
     RUN_TEST(pipeline_http_client_import_skips_a_typed_only_variable);
     RUN_TEST(pipeline_ts_crossfile_new_instance_method_call_issue1354);
     RUN_TEST(pipeline_ts_crossfile_field_type_method_call);

@@ -940,6 +940,39 @@ TEST(update_repair_failed_standin_load_rebuilds_parallel) {
     PASS();
 }
 
+/* TypeScript: what an index that is not read again passes on comes from its stored
+ * imports. Without them the call would be lost, or a guess by its name. */
+static const ur_file_t ts_index_files[] = {
+    {"src/util.ts", "export function crop(x: number): number {\n  return x - 1;\n}\n"},
+    {"src/other.ts", "export function cut(x: number): number {\n  return x;\n}\n"},
+    {"src/lib/index.ts", "export { crop as cut } from '../util';\n"},
+    {"src/app.ts", "import { cut } from './lib';\nexport function app(): number {\n"
+                   "  return cut(1);\n}\n"},
+};
+static const char *const ts_index_wanted[] = {"CALLS urinc.src.app.app>urinc.src.util.crop\n", NULL};
+static const ur_case_t ts_index_case = {ts_index_files,
+                                        UR_COUNT(ts_index_files),
+                                        "src/app.ts",
+                                        "import { cut } from './lib';\n"
+                                        "export function app(): number {\n  return cut(2);\n}\n",
+                                        "src/pad%d.ts",
+                                        "export function pad%d(): number { return %d; }\n",
+                                        false,
+                                        ts_index_wanted,
+                                        0};
+
+TEST(update_repair_failed_import_load_rebuilds) {
+    ASSERT_TRUE(ur_case_run(&ts_index_case, false));
+    ASSERT_TRUE(ur_case_run_ex(&ts_index_case, NULL, false, true));
+    PASS();
+}
+
+TEST(update_repair_failed_import_load_rebuilds_parallel) {
+    ASSERT_TRUE(ur_case_run(&ts_index_case, true));
+    ASSERT_TRUE(ur_case_run_ex(&ts_index_case, NULL, true, true));
+    PASS();
+}
+
 /* The same edge as a stand-in and as a real one, in either order: the real
  * insert wins, and the edge gets written. */
 TEST(update_repair_real_edge_unmarks_standin) {
@@ -1004,6 +1037,8 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_dropped_standins_leave_real_edges);
     RUN_TEST(update_repair_failed_standin_load_rebuilds);
     RUN_TEST(update_repair_failed_standin_load_rebuilds_parallel);
+    RUN_TEST(update_repair_failed_import_load_rebuilds);
+    RUN_TEST(update_repair_failed_import_load_rebuilds_parallel);
     RUN_TEST(update_repair_cpp);
     RUN_TEST(update_repair_cpp_parallel);
     RUN_TEST(update_repair_java);
