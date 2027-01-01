@@ -3206,43 +3206,10 @@ static bool c_includes_module(CLSPContext *ctx, const char *module, bool source)
                               c_neg_memo_hash(module, source ? CBM_C_SOURCE_INCLUDE : ""));
 }
 
-/* The length of the first part of a scope. */
-static size_t c_scope_part(const char *scope, size_t len) {
-    size_t n = 0;
-    while (n < len && scope[n] != '.' && scope[n] != ':') {
-        n++;
-    }
-    return n;
-}
-
-/* Whether two scopes are the same, `::` and `.` alike, since a class defined as
- * `struct Outer::Inner {}` keeps its colons in a QN. */
-static bool c_same_scope(const char *a, size_t alen, const char *b, size_t blen) {
-    while (alen > 0 && blen > 0) {
-        size_t n = c_scope_part(a, alen);
-        size_t m = c_scope_part(b, blen);
-        if (n != m || memcmp(a, b, n) != 0) {
-            return false;
-        }
-        for (; n < alen && (a[n] == '.' || a[n] == ':'); n++) {}
-        for (; m < blen && (b[m] == '.' || b[m] == ':'); m++) {}
-        a += n;
-        alen -= n;
-        b += m;
-        blen -= m;
-    }
-    return alen == 0 && blen == 0;
-}
-
 /* Whether the last parts of a QN are this scope. */
 static bool c_ends_with_scope(const char *qn, size_t qn_len, const char *scope, size_t len) {
-    for (size_t i = 0; i < qn_len; i++) {
-        if ((i == 0 || qn[i - 1] == '.' || qn[i - 1] == ':') &&
-            c_same_scope(qn + i, qn_len - i, scope, len)) {
-            return true;
-        }
-    }
-    return false;
+    return qn_len >= len && memcmp(qn + qn_len - len, scope, len) == 0 &&
+           (qn_len == len || qn[qn_len - len - 1] == '.');
 }
 
 /* Whether the class `qn`, or one it derives from, is this scope. */
@@ -3274,12 +3241,9 @@ static bool c_scope_open(const CLSPContext *ctx, const char *scope, size_t len, 
     const char *ns = ctx->current_namespace;
     if (ns && c_qn_in_module(ns, ctx->module_qn)) {
         ns += ctx->module_qn_len + 1;
-        size_t outer = strcspn(ns, ".:");
-        while (outer > 0 && !c_same_scope(ns, outer, scope, len)) {
-            size_t next = outer + strspn(ns + outer, ".:");
-            outer = elsewhere || next == outer ? 0 : next + strcspn(ns + next, ".:");
-        }
-        if (outer > 0) {
+        const size_t ns_len = strlen(ns);
+        if (len <= ns_len && memcmp(ns, scope, len) == 0 && (ns[len] == '.' || ns[len] == '\0') &&
+            (!elsewhere || !memchr(scope, '.', len))) {
             return true;
         }
     }
@@ -3333,11 +3297,11 @@ static int c_class_private(CLSPContext *ctx, const CBMRegisteredType *type) {
  * `SkipList<Key, Cmp>.Iterator` gives SkipList, then Iterator. */
 static bool c_next_name_part(const char **at, const char **part, size_t *len) {
     const char *s = *at;
-    while (*s == '.' || *s == ' ' || *s == ':') {
+    while (*s == '.' || *s == ' ') {
         s++;
     }
     *part = s;
-    *len = strcspn(s, ". <:");
+    *len = strcspn(s, ". <");
     s += *len;
     int depth = 0;
     while (*s == '<' || (depth > 0 && *s)) {
@@ -3491,7 +3455,7 @@ static const char **c_scope_hints(CLSPContext *ctx, const char *type_qn, int *co
     const char *bare = c_module_bare_name(ctx, type_qn);
     int cap = ctx->using_decl_count + ctx->using_ns_count;
     for (const char *p = bare ? ctx->current_namespace : NULL; p && *p; p++) {
-        cap += *p == '.' || *p == ':';
+        cap += *p == '.';
     }
     const char **hints =
         bare && cap > 0 ? cbm_arena_alloc(ctx->arena, (size_t)cap * sizeof(*hints)) : NULL;

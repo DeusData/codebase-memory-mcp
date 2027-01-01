@@ -60839,11 +60839,11 @@ static int check_cpp_receiver_scopes(bool parallel) {
         /* The included header goes before a deeper scope, and so does the class that
          * has the member; else the innermost scope tells. */
         {"mm/serv.h", ONCE "namespace net { class Serv { public: void hold() {} }; }\n"},
-        {"zz/serv.h", ONCE "namespace net { namespace bench { class Serv { public: void hold() {} "
+        {"aa/serv.h", ONCE "namespace net { namespace bench { class Serv { public: void hold() {} "
                            "}; } }\n"},
         {"serv_use.cpp", "#include \"mm/serv.h\"\nnamespace net::bench {\n"
                          "void UseServ(Serv& s) { s.hold(); }\n}\n"},
-        {"servs.h", ONCE "#include \"mm/serv.h\"\n#include \"zz/serv.h\"\n"},
+        {"servs.h", ONCE "#include \"mm/serv.h\"\n#include \"aa/serv.h\"\n"},
         {"serv_in.cpp", "#include \"servs.h\"\nnamespace net::bench {\n"
                         "void UseInner(Serv& s) { s.hold(); }\n}\n"},
         /* The enclosing namespace hides what `using namespace` brings. */
@@ -60970,7 +60970,7 @@ static int check_cpp_receiver_scopes(bool parallel) {
         {".UseField", ".read", "parq.parq.Dec.read"},
         {".UseOp", ".arity", "aa.op.Op.arity"},
         {".UseServ", ".hold", "mm.serv.net.Serv.hold"},
-        {".UseInner", ".hold", "zz.serv.net.bench.Serv.hold"},
+        {".UseInner", ".hold", "aa.serv.net.bench.Serv.hold"},
         {".UseSchema", ".count", "mm.schema.arrow.Schema.count"},
         {".UseProxy", ".count", "proxy.arrow.proxy.Schema.count"},
         {".UseInfo", ".meter", NULL},

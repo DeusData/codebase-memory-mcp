@@ -632,8 +632,6 @@ int cbm_method_iter_next(CBMMethodIter *it);
  * is ever written. Every yielded index belongs to it->reg at that moment. */
 void cbm_registry_types_by_short_name_chain(const CBMTypeRegistry *head, const char *short_name,
                                             CBMTypeShortIter *out);
-/* The characters of the last parts two QNs share, `::` read as one `.`: a class
- * defined as `struct Outer::Inner {}` keeps its colons in a QN. */
 size_t cbm_qn_shared_tail(const char *a, const char *b);
 void cbm_registry_types_by_embedded_bare_chain(const CBMTypeRegistry *head, const char *bare,
                                                CBMTypeEmbedIter *out);
