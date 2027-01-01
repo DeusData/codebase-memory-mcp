@@ -3620,8 +3620,9 @@ static bool c_declares_constructed_variable(CLSPContext *ctx, TSNode function_de
 }
 
 /* Bind the name of a parameter, whatever declarators stand around it, so that it hides
- * a member of its name: `int w = 0`, `char buf[16]`, `int (&w)[3]`, `Args&&... w`. The
- * type is unknown for a pack and for a pointer to a function. */
+ * a member of its name: `int w = 0`, `char buf[16]`, `int (&w)[3]`, `Args&&... w`,
+ * `int Gear::*w`. The type is unknown for a pack and for a pointer to a function or to
+ * a member. */
 static void c_bind_parameter(CLSPContext *ctx, TSNode node) {
     enum { DECLARATORS_DEEP = 16 };
     TSNode type_node = ts_node_child_by_field_name(node, "type", 4);
@@ -3630,16 +3631,22 @@ static void c_bind_parameter(CLSPContext *ctx, TSNode node) {
         return;
     }
     const CBMType *type = c_parse_type_node(ctx, type_node);
+    bool to_member = false;
     for (int depth = 0; depth < DECLARATORS_DEEP && !ts_node_is_null(decl); depth++) {
         const char *kind = ts_node_type(decl);
-        if (strcmp(kind, "identifier") == 0) {
+        if (strcmp(kind, "identifier") == 0 ||
+            (to_member && strcmp(kind, "type_identifier") == 0)) {
             const char *name = c_node_text(ctx, decl);
             if (name) {
                 cbm_scope_bind(ctx->current_scope, name, type);
             }
             return;
         }
-        TSNode inner = ts_node_child_by_field_name(decl, "declarator", 10);
+        /* `Gear::*w` is a qualified name whose last part is the declarator `*w`. */
+        to_member |= strcmp(kind, "pointer_type_declarator") == 0;
+        TSNode inner = strcmp(kind, "qualified_identifier") == 0
+                           ? ts_node_child_by_field_name(decl, "name", 4)
+                           : ts_node_child_by_field_name(decl, "declarator", 10);
         if (strcmp(kind, "pointer_declarator") == 0) {
             type = cbm_type_pointer(ctx->arena, type);
         } else if (strcmp(kind, "reference_declarator") == 0) {
@@ -4672,7 +4679,8 @@ static void c_push_field_row(CLSPContext *ctx, const CBMRegisteredType *owner,
 struct CMemberOwner {
     uint64_t key;                   /* 0: empty */
     const CBMRegisteredType *owner; /* NULL: no such member; for the empty name: not all known */
-    bool cut;                       /* the search stopped at its limit: ask again */
+    int cut_from; /* not 0: the search stopped at its limit. Begun fewer than `cut_from`
+                   * classes away from the one it is for, it gets further. */
 };
 
 enum { C_MEMBER_OWNERS_MIN = 256, C_MEMBER_BASES_DEEP = 64 };
@@ -4708,7 +4716,7 @@ static struct CMemberOwner *c_member_owner_slot(CLSPContext *ctx, uint64_t key) 
     return &ctx->member_owners[at];
 }
 
-/* Note the short name of a type that no file known here declares. */
+/* Note the short name of a type that no file known here declares, each name once. */
 static void c_note_open_type(CLSPContext *ctx, const char *type_qn) {
     size_t end = strcspn(type_qn, "<");
     size_t start = end;
@@ -4731,35 +4739,50 @@ static void c_note_open_type(CLSPContext *ctx, const char *type_qn) {
         ctx->open_types = grown;
         ctx->open_types_cap = cap;
     }
-    if (ctx->open_types_len > 0) {
+    const size_t before = ctx->open_types_len;
+    if (before > 0) {
         ctx->open_types[ctx->open_types_len++] = '|';
     }
-    memcpy(ctx->open_types + ctx->open_types_len, type_qn + start, len);
+    char *noted = ctx->open_types + ctx->open_types_len;
+    memcpy(noted, type_qn + start, len);
+    noted[len] = '\0';
+    const uint64_t key = c_neg_memo_hash(noted, "|");
+    struct CMemberOwner *slot = c_member_owner_slot(ctx, key);
+    if (slot && slot->key != 0) { /* noted before: take it back */
+        ctx->open_types_len = before;
+        ctx->open_types[before] = '\0';
+        return;
+    }
+    if (slot) {
+        *slot = (struct CMemberOwner){.key = key};
+        ctx->member_owner_count++;
+    }
     ctx->open_types_len += len;
-    ctx->open_types[ctx->open_types_len] = '\0';
 }
 
 /* The class that declares the member `name` of the class `type_qn`: itself or the
  * first base that has it. For the empty name: the class if it and all its bases are
  * known here; those that are not are noted. Each class is asked once for a name,
- * however many derive from it; one that derives from itself finds its own open
- * entry. */
+ * however many derive from it, and again only when a search that had stopped at its
+ * limit now comes by a shorter way; one that derives from itself finds its own
+ * open entry. */
 static const CBMRegisteredType *c_member_owner(CLSPContext *ctx, const char *type_qn,
                                                const char *name, int depth) {
-    if (depth == 0) {
-        ctx->member_owner_cut = false;
-    }
     if (depth > C_MEMBER_BASES_DEEP) {
         ctx->member_owner_cut = true;
         return NULL;
     }
     const uint64_t key = c_neg_memo_hash(type_qn, name);
     struct CMemberOwner *slot = c_member_owner_slot(ctx, key);
-    if (!slot || (slot->key != 0 && !slot->cut)) {
+    if (!slot || (slot->key != 0 && (slot->cut_from == 0 || depth >= slot->cut_from))) {
+        ctx->member_owner_cut |= slot && slot->cut_from > 0;
         return slot ? slot->owner : NULL;
     }
+    CBM_LSP_WORK(1);
     ctx->member_owner_count += slot->key == 0;
     *slot = (struct CMemberOwner){.key = key};
+    const bool cut_before = ctx->member_owner_cut;
+    ctx->member_owner_cut = false; /* of this class alone */
     const CBMRegisteredType *type = c_resolve_field_owner_type(ctx, type_qn);
     const CBMRegisteredType *owner = NULL;
     if (type && type->alias_of) {
@@ -4787,8 +4810,9 @@ static const CBMRegisteredType *c_member_owner(CLSPContext *ctx, const char *typ
     slot = c_member_owner_slot(ctx, key); /* the bases may have moved the table */
     if (slot) {
         slot->owner = owner;
-        slot->cut = !owner && ctx->member_owner_cut;
+        slot->cut_from = !owner && ctx->member_owner_cut ? depth : 0;
     }
+    ctx->member_owner_cut = cut_before || (!owner && ctx->member_owner_cut);
     return owner;
 }
 

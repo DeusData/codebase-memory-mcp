@@ -17843,6 +17843,48 @@ TEST(clsp_bare_member_names_in_a_long_chain_of_bases) {
     PASS();
 }
 
+/* The steps taken for a name that no class has: `alone` levels of one class each, then
+ * `shared` levels of two classes that have both classes below as bases. */
+static uint64_t member_search_steps(int alone, int shared) {
+    enum { CAP = 20000 };
+    char *src = malloc(CAP);
+    int pos = snprintf(src, CAP, "struct A0 { int a; };\nstruct B0 { int b; };\n");
+    for (int i = 1; i < shared; i++) {
+        pos += snprintf(src + pos, (size_t)(CAP - pos),
+                        "struct A%d : A%d, B%d {};\nstruct B%d : A%d, B%d {};\n", i, i - 1, i - 1, i,
+                        i - 1, i - 1);
+    }
+    pos += snprintf(src + pos, (size_t)(CAP - pos), "struct C0 : A%d, B%d {};\n", shared - 1,
+                    shared - 1);
+    for (int i = 1; i <= alone; i++) {
+        pos += snprintf(src + pos, (size_t)(CAP - pos), "struct C%d : C%d {};\n", i, i - 1);
+    }
+    (void)snprintf(src + pos, (size_t)(CAP - pos),
+                   "struct Top : C%d { int top() { return missing + 1; } };\n", alone);
+    (void)cbm_lsp_work_take();
+    CBMFileResult *r = extract_cpp(src);
+    const uint64_t steps = cbm_lsp_work_take();
+    free(src);
+    cbm_free_result(r);
+    return steps;
+}
+
+/* A class that several others derive from is asked once for a name, also where the
+ * search ends at its limit. */
+TEST(clsp_many_levels_of_shared_bases) {
+    const uint64_t within = member_search_steps(50, 8);
+    const uint64_t beyond = member_search_steps(50, 24);
+    printf("    shared bases: 8 levels=%llu steps, 24 levels=%llu\n", (unsigned long long)within,
+           (unsigned long long)beyond);
+    ASSERT_LT(beyond, within * 3);
+    const uint64_t few = member_search_steps(0, 65);
+    const uint64_t many = member_search_steps(0, 130);
+    printf("    shared bases: 65 levels=%llu steps, 130 levels=%llu\n", (unsigned long long)few,
+           (unsigned long long)many);
+    ASSERT_LT(many, few * 3);
+    PASS();
+}
+
 /* Every form of a parameter hides the member of its name. */
 TEST(clsp_parameters_hide_the_member) {
     CBMFileResult *r = extract_cpp(
@@ -17852,7 +17894,10 @@ TEST(clsp_parameters_hide_the_member) {
         "  int hid3(int (&width)[3]) { return width[1]; }\n"
         "  int hid4(int*& width) { return *width; }\n"
         "  int hid5(int (*width)(int)) { return use(width); }\n"
-        "  template <class... A> int hid6(A&&... width) { return use(width...); }\n};\n");
+        "  template <class... A> int hid6(A&&... width) { return use(width...); }\n"
+        "  int hid7(int Par::*width) { return use(width); }\n"
+        "  int hid8(int (Par::*width)(int)) { return use(width); }\n"
+        "  int hid9(int lib::Par::*const width) { return use(width); }\n};\n");
     ASSERT_NOT_NULL(r);
     int plain = count_field_rows(r, "Par.plain", "Par.width");
     int hidden = count_field_rows(r, "Par.hid", "Par.width");
@@ -17868,7 +17913,8 @@ TEST(clsp_notes_the_types_of_other_files) {
     CBMFileResult *r = extract_cpp("#include \"deck.h\"\nstruct Own { int own; };\n"
                                    "int Deck::sum() const { return total; }\n"
                                    "struct Hand : Base<int> { int get() { return total; } };\n"
-                                   "int lid() { return use<lib::Text>(Limits::most + Own::own); }\n");
+                                   "int lid() { return use<lib::Text>(Limits::most + Own::own); }\n"
+                                   "int lip() { return low::Limits::least + Limits::mean; }\n");
     ASSERT_NOT_NULL(r);
     char names[256];
     snprintf(names, sizeof(names), "%s", r->open_type_names ? r->open_type_names : "");
@@ -17899,6 +17945,7 @@ SUITE(c_lsp) {
     RUN_TEST(clsp_bare_member_names_are_looked_up_once);
     RUN_TEST(clsp_bare_member_names_walk_each_base_once);
     RUN_TEST(clsp_bare_member_names_in_a_long_chain_of_bases);
+    RUN_TEST(clsp_many_levels_of_shared_bases);
     RUN_TEST(clsp_parameters_hide_the_member);
     RUN_TEST(clsp_notes_the_types_of_other_files);
     RUN_TEST(clsp_init_capture_hides_the_member);
