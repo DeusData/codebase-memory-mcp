@@ -60798,7 +60798,7 @@ static int check_cpp_receiver_scopes(bool parallel) {
                         "void UseEngine(Engine* e) { e->start(); }\n"
                         "void UseLinks(Links::Node& n) { n.visit(); }\n"
                         "using namespace app;\n"
-                        "void UseLog(Logger& l) { l.log(); }\n"},
+                        "void UseLogger(Logger& l) { l.log(); }\n"},
         /* What `using` opens tells the class, also without an include of it. */
         {"mm/conn.h", ONCE "namespace duck { class Conn { public: void query() {} }; }\n"},
         {"aa/conn.h", ONCE "namespace cxx { class Conn { public: void query() {} }; }\n"},
@@ -60901,6 +60901,7 @@ static int check_cpp_receiver_scopes(bool parallel) {
          * module exports it does not. */
         {"probe.cpp", "struct Probe { void read() {} };\nvoid own(Probe& p) { p.read(); }\n"},
         {"probe_use.cpp", "void UseProbe(Probe& p) { p.read(); }\n"},
+        {"probe_named.cpp", "struct Probe;\nvoid UseNamed(Probe& p) { p.read(); }\n"},
         {"valve.cppm", "export module valve;\nexport class Valve { public: void turn() {} };\n"},
         {"valve_use.cpp", "import valve;\nvoid UseValve(Valve& v) { v.turn(); }\n"},
         /* It does not when another file includes it as text, or when it includes a
@@ -60955,15 +60956,15 @@ static int check_cpp_receiver_scopes(bool parallel) {
         {".UseEntry", ".store", "aa.entry.Entry.store"},
         {".UsePeer", ".dial", "bb.peer.Peer.dial"},
         {".UseEngine", ".start", "aa.engine.Engine.start"},
-        {".UseLog", ".log", "aa.logger.app.Logger.log"},
+        {".UseLogger", ".log", "aa.logger.app.Logger.log"},
         {".UseOpened", ".query", "mm.conn.duck.Conn.query"},
         {".UseDeclared", ".query", "mm.conn.duck.Conn.query"},
         {".UseDoc", ".parse", ".lib.lib.v2.Doc.parse"},
         {".UseDesc", ".full", "pb.desc.google.Desc.full"},
         {".UsePb", ".full", "pb.desc.google.Desc.full"},
-        {".UseWhole", ".view", "aa.opts.lib::io.Opts.view"},
-        {".UseInside", ".view", "aa.opts.lib::io.Opts.view"},
-        {".UseBare", ".view", "aa.opts.lib::io.Opts.view"},
+        {".UseWhole", ".view", "aa.opts.lib.io.Opts.view"},
+        {".UseInside", ".view", "aa.opts.lib.io.Opts.view"},
+        {".UseBare", ".view", "aa.opts.lib.io.Opts.view"},
         {".UseLogic", ".id", "aa.logic.duck.Logic.id"},
         {".UseWeek", ".week", "aa.date.duck.Day.week"},
         {".UseField", ".read", "parq.parq.Dec.read"},
@@ -60979,6 +60980,7 @@ static int check_cpp_receiver_scopes(bool parallel) {
         {".UseLate", ".spin", "parts.right.Part.spin"},
         {".own", ".read", "probe.Probe.read"},
         {".UseProbe", ".read", NULL},
+        {".UseNamed", ".read", "probe.Probe.read"},
         {".UseValve", ".turn", "valve.Valve.turn"},
         {".UseInit", ".make", "txt.init.inc.Init.make"},
         {".UsePart", ".size", "mid.whole.Part.size"},

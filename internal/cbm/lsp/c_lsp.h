@@ -31,8 +31,9 @@ typedef struct {
     const char **include_ns_qns;
     int include_count;
     // The modules of include_ns_qns as a hash set (c_includes_module), filled when
-    // asked: include_set_seen of them are in it. Same shape and ownership as
-    // neg_memo below.
+    // asked: include_set_seen of them are in it. And the classes the file names
+    // without defining them, `class Counter;`. Same shape and ownership as neg_memo
+    // below.
     uint64_t *include_set;
     int include_set_cap;
     int include_set_count;

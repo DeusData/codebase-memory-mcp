@@ -3307,14 +3307,18 @@ static bool c_class_is_nested(const CLSPContext *ctx, const char *qn) {
     return dot && c_type_of_parts(ctx, qn, (size_t)(dot - qn), "") != NULL;
 }
 
-/* Whether another source file keeps the class for itself. C_MAYBE_PRIVATE: it lies
- * beside this file, a header, which it may include after the class. */
+/* Whether another source file keeps the class for itself. A file that says `class
+ * Counter;` has it in reach. C_MAYBE_PRIVATE: it lies beside this file, a header, which
+ * it may include after the class. */
 enum { C_NOT_PRIVATE = 0, C_MAYBE_PRIVATE, C_PRIVATE };
+#define C_NAMED_CLASS "class" /* the kind of such an entry in include_set */
 
 static int c_class_private(CLSPContext *ctx, const CBMRegisteredType *type) {
     const char *module = type->origin_module;
     if (!type->in_source_file || !module || c_qn_in_module(type->qualified_name, ctx->module_qn) ||
-        c_includes_module(ctx, module, true)) {
+        c_includes_module(ctx, module, true) ||
+        c_u64_set_contains(ctx->include_set, ctx->include_set_cap,
+                           c_neg_memo_hash(type->short_name, C_NAMED_CLASS))) {
         return C_NOT_PRIVATE;
     }
     char folder[1024];
@@ -7124,6 +7128,11 @@ static void c_process_class(CLSPContext *ctx, TSNode class_node) {
     TSNode name_node = ts_node_child_by_field_name(class_node, "name", 4);
     if (!ts_node_is_null(name_node)) {
         class_name = c_node_text(ctx, name_node);
+        if (class_name && ts_node_is_null(ts_node_child_by_field_name(class_node, "body", 4))) {
+            (void)c_u64_set_insert(&ctx->include_set, &ctx->include_set_cap,
+                                   &ctx->include_set_count,
+                                   c_neg_memo_hash(class_name, C_NAMED_CLASS));
+        }
         if (class_name) {
             const char *class_qn;
             if (ctx->current_namespace) {
