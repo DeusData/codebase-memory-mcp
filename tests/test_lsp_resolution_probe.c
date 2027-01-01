@@ -2251,13 +2251,13 @@ TEST(lrp_ts_barrel_parallel_resolver) {
 }
 
 /* The one call or element of `caller`: an edge to `right`, none to `wrong`; a NULL is not
- * asked for. `base` instead: the edge of a class to what it extends or implements, which
- * only the parallel route draws through the imports. */
+ * asked for. `base` instead: another type of edge, that of a class to what it extends or
+ * implements, or of a method to what it overrides. */
 typedef struct {
     const char *caller;
     const char *right;
     const char *wrong;
-    const char *base; /* NULL, INHERITS or IMPLEMENTS */
+    const char *base; /* NULL, INHERITS, IMPLEMENTS or OVERRIDE */
 } lrp_reach_t;
 
 /* The rows that do not hold, printed. The files are indexed as they are, and with 60
@@ -2293,9 +2293,6 @@ static int lrp_reach_misses(const char *what, const LRP_File *files, int count,
         for (int i = 0; i < row_count; i++) {
             const lrp_reach_t *r = &rows[i];
             const char *type = r->base ? r->base : "CALLS";
-            if (r->base && !padded) {
-                continue;
-            }
             int right =
                 r->right ? lrp_exact_edge_by_qn_suffix(store, lp.project, type, r->caller, r->right)
                          : 1;
@@ -2547,7 +2544,8 @@ TEST(lrp_ts_interface_beside_an_object_of_its_name) {
                            "export function b() { return T.create(); }\n"
                            "export function c(x: One) { return x.create(); }\n"
                            "export function d(x: T) { return x.create(); }\n"
-                           "export function e(x: P) { return x.open(); }\n"},
+                           "export function e(x: P) { return x.open(); }\n"
+                           "export class K implements T { create() { return 2; } }\n"},
         {"src/shown.tsx", "import { Look, UI } from './index';\n"
                           "import { Kit } from './kit';\n"
                           "interface Own { Part(): any }\n"
@@ -2568,6 +2566,7 @@ TEST(lrp_ts_interface_beside_an_object_of_its_name) {
         {"through.c", "one.Logger.create", "src.one.create", NULL},
         {"through.d", "two.Logger.create", "src.two.create", NULL},
         {"through.e", "dflt.Port.open", NULL, NULL},
+        {"through.K.create", "two.Logger.create", "one.Logger.create", "OVERRIDE"},
         {"shown.a", "ui.UI.Part", NULL, NULL},
         {"shown.b", NULL, "UI.Part", NULL},
         {"shown.c", NULL, "Own.Part", NULL},

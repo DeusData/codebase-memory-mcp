@@ -17,6 +17,7 @@
 #include "pipeline/pipeline.h"
 #include <stdint.h>
 #include "pipeline/pipeline_internal.h"
+#include "pipeline/pass_lsp_cross.h" // cbm_pxc_build_import_map
 #include "graph_buffer/graph_buffer.h"
 #include "foundation/log.h"
 #include "foundation/compat.h"
@@ -884,7 +885,17 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
         const char **imp_keys = NULL;
         const char **imp_vals = NULL;
         int imp_count = 0;
-        build_import_map(ctx, rel, result, &imp_keys, &imp_vals, &imp_count);
+        /* JS/TS: the map that the parallel route takes. The one built here reads a path
+         * (`./types`) as a name, so a renamed base class was looked for by its new name. */
+        const CBMLanguage lang = files[i].language;
+        const bool script =
+            lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX;
+        if (script) {
+            cbm_pxc_build_import_map(ctx->gbuf, ctx->python_packages, ctx->project_name, rel, lang,
+                                     result, &imp_keys, &imp_vals, &imp_count);
+        } else {
+            build_import_map(ctx, rel, result, &imp_keys, &imp_vals, &imp_count);
+        }
         cbm_php_vendor_names_t php_vendor;
         cbm_pipeline_php_vendor_names_build(ctx->gbuf, ctx->project_name, rel, result, &php_vendor);
 
@@ -909,7 +920,11 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
 
         free(module_qn);
         cbm_pipeline_php_vendor_names_free(&php_vendor);
-        free_import_map(imp_keys, imp_vals, imp_count);
+        if (script) {
+            cbm_pxc_free_import_map(imp_keys, imp_vals, imp_count);
+        } else {
+            free_import_map(imp_keys, imp_vals, imp_count);
+        }
         if (result_owned) {
             cbm_free_result(result);
         }
