@@ -46569,11 +46569,28 @@ static int branch_head_match_count(cbm_store_t *store, const char *project, cons
     return matches;
 }
 
-/* Regression for #1213: index A, re-index B after a tracked source change,
- * then re-index C after an empty commit. Each successful run publishes its
- * run-start HEAD. Construct the final pipeline before moving HEAD to also
- * cover refreshing the snapshot captured by cbm_pipeline_new(). */
-TEST(pipeline_git_context_change_forces_full_and_refreshes_branch) {
+static int branch_head_and_checkout_match(cbm_store_t *store, const char *project,
+                                          const char *branch_qn, const char *expected_head) {
+    if (!store || !project || !branch_qn || !expected_head) {
+        return 0;
+    }
+    cbm_node_t bn = {0};
+    int node_ok = cbm_store_find_node_by_qn(store, project, branch_qn, &bn) == CBM_STORE_OK;
+    int node_has_head =
+        node_ok && bn.properties_json && strstr(bn.properties_json, expected_head) != NULL;
+    cbm_node_free_fields(&bn);
+    cbm_coverage_meta_t meta = {0};
+    int meta_ok = cbm_store_coverage_meta_get(store, project, &meta) == CBM_STORE_OK;
+    int sha_ok = meta_ok && meta.indexed_checkout_sha &&
+                 strcmp(meta.indexed_checkout_sha, expected_head) == 0;
+    cbm_store_coverage_meta_clear(&meta);
+    return node_has_head && sha_ok;
+}
+
+/* Regression for #1213: each successful run publishes its run-start HEAD.
+ * A HEAD-only move (empty commit, or committing an already-indexed dirty edit)
+ * must refresh Branch/checkout/manifest metadata without a full graph rebuild. */
+TEST(pipeline_git_context_change_refreshes_branch_without_full_rebuild) {
     if (!git_available()) {
         FAIL("git unavailable");
     }
@@ -46672,9 +46689,18 @@ TEST(pipeline_git_context_change_forces_full_and_refreshes_branch) {
     cbm_incremental_route_t changed_route = cbm_pipeline_incremental_test_last_route();
     cbm_pipeline_free(after_head_move);
 
+    cbm_git_context_t bctx = {0};
+    char *branch_qn = NULL;
+    if (cbm_git_context_resolve(repo, &bctx) == 0) {
+        branch_qn = cbm_git_context_branch_qn(project, &bctx);
+    }
+    cbm_git_context_free(&bctx);
+
     cbm_store_t *store = cbm_store_open_path(db_path);
     int changed_branch_matches = store ? branch_head_match_count(store, project, changed_head) : -1;
     int stale_branch_matches = store ? branch_head_match_count(store, project, source_head) : -1;
+    int changed_checkout_ok =
+        store ? branch_head_and_checkout_match(store, project, branch_qn, changed_head) : 0;
     cbm_file_hash_t git_input = {0};
     int git_input_rc =
         store ? cbm_store_get_file_hash(
@@ -46692,15 +46718,416 @@ TEST(pipeline_git_context_change_forces_full_and_refreshes_branch) {
     cbm_incremental_route_t unchanged_route = cbm_pipeline_incremental_test_last_route();
     cbm_pipeline_free(unchanged);
     cbm_pipeline_incremental_test_reset_faults();
+
+    cbm_store_t *after_noop_store = cbm_store_open_path_query(db_path);
+    int unchanged_branch_matches =
+        after_noop_store ? branch_head_match_count(after_noop_store, project, changed_head) : -1;
+    if (after_noop_store) {
+        cbm_store_close(after_noop_store);
+    }
+
+    /* D: an uncommitted edit is indexed, then committed with zero byte delta. */
+    int dirty_rc =
+        th_write_file(TH_PATH(repo, "stable.py"), "def StableGitContext():\n    return 3\n");
+    cbm_pipeline_t *dirty_pipe = cbm_pipeline_new(repo, db_path, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(dirty_pipe);
+    int dirty_index_rc = cbm_pipeline_run(dirty_pipe);
+    cbm_pipeline_free(dirty_pipe);
+
+    snprintf(
+        cmd, sizeof(cmd),
+        "git -C \"%s\" -c user.name=\"CBM Test\" "
+        "-c user.email=\"cbm@example.invalid\" commit -am \"commit indexed dirty edit\" >%s 2>&1",
+        repo, null_dev);
+    int dirty_commit_rc = run_cmd(cmd);
+    cbm_git_context_t d_ctx = {0};
+    char d_head[128] = {0};
+    if (cbm_git_context_resolve(repo, &d_ctx) == 0 && d_ctx.head_sha) {
+        snprintf(d_head, sizeof(d_head), "%s", d_ctx.head_sha);
+    }
+    cbm_git_context_free(&d_ctx);
+
+    cbm_pipeline_incremental_test_reset_faults();
+    cbm_pipeline_t *d_pipe = cbm_pipeline_new(repo, db_path, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(d_pipe);
+    int d_rc = cbm_pipeline_run(d_pipe);
+    cbm_incremental_route_t d_route = cbm_pipeline_incremental_test_last_route();
+    cbm_pipeline_free(d_pipe);
+    cbm_pipeline_incremental_test_reset_faults();
+
+    cbm_store_t *d_store = cbm_store_open_path_query(db_path);
+    int d_branch_matches = d_store ? branch_head_match_count(d_store, project, d_head) : -1;
+    int d_old_matches = d_store ? branch_head_match_count(d_store, project, changed_head) : -1;
+    int d_checkout_ok =
+        d_store ? branch_head_and_checkout_match(d_store, project, branch_qn, d_head) : 0;
+    cbm_node_t *branches = NULL;
+    int branch_count = 0;
+    int branch_total = -1;
+    if (d_store && cbm_store_find_nodes_by_label(d_store, project, "Branch", &branches,
+                                                 &branch_count) == CBM_STORE_OK) {
+        branch_total = branch_count;
+        cbm_store_free_nodes(branches, branch_count);
+    }
+    if (d_store) {
+        cbm_store_close(d_store);
+    }
+
+    free(branch_qn);
     th_rmtree(tmp);
 
     ASSERT_EQ(changed_rc, 0);
-    ASSERT_EQ(changed_route, CBM_INCREMENTAL_ROUTE_FORCED_FULL);
+    ASSERT_EQ(changed_route, CBM_INCREMENTAL_ROUTE_NOOP);
     ASSERT_EQ(changed_branch_matches, 1);
     ASSERT_EQ(stale_branch_matches, 0);
+    ASSERT_EQ(changed_checkout_ok, 1);
     ASSERT_EQ(git_input_rc, CBM_STORE_OK);
     ASSERT_EQ(unchanged_rc, 0);
     ASSERT_EQ(unchanged_route, CBM_INCREMENTAL_ROUTE_NOOP);
+    ASSERT_EQ(unchanged_branch_matches, 1);
+    ASSERT_EQ(dirty_rc, 0);
+    ASSERT_EQ(dirty_index_rc, 0);
+    ASSERT_EQ(dirty_commit_rc, 0);
+    ASSERT_GT((int)strlen(d_head), 0);
+    ASSERT_EQ(d_rc, 0);
+    ASSERT_EQ(d_route, CBM_INCREMENTAL_ROUTE_NOOP);
+    ASSERT_EQ(d_branch_matches, 1);
+    ASSERT_EQ(d_old_matches, 0);
+    ASSERT_EQ(d_checkout_ok, 1);
+    ASSERT_EQ(branch_total, 1);
+    PASS();
+}
+
+typedef struct {
+    char repo[512];
+    int commit_rc;
+} git_drift_hook_ctx_t;
+
+static void commit_empty_before_final_manifest(void *userdata) {
+    git_drift_hook_ctx_t *ctx = (git_drift_hook_ctx_t *)userdata;
+    char cmd[1400];
+    snprintf(cmd, sizeof(cmd),
+             "git -C \"%s\" -c user.name=\"CBM Test\" "
+             "-c user.email=\"cbm@example.invalid\" commit --allow-empty "
+             "-m \"mid-build head\" >%s 2>&1",
+             ctx->repo, test_null_dev());
+    ctx->commit_rc = run_cmd(cmd);
+}
+
+/* An empty commit landing mid-build changes only git-context: full build must
+ * publish its consistent run-start snapshot instead of discarding all work. */
+TEST(pipeline_git_context_mid_build_commit_keeps_run_start_snapshot) {
+    if (!git_available()) {
+        FAIL("git unavailable");
+    }
+    char *created = th_mktempdir("cbm_manifest_mid_git");
+    ASSERT_NOT_NULL(created);
+    char repo[512], db_path[512], cmd[1200];
+    snprintf(repo, sizeof(repo), "%s", created);
+    snprintf(db_path, sizeof(db_path), "%s/context.db", repo);
+    const char *null_dev = test_null_dev();
+    ASSERT_EQ(th_mkdir_p(repo), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(repo, "stable.py"), "def MidGit():\n    return 1\n"), 0);
+    snprintf(cmd, sizeof(cmd), "git -C \"%s\" init >%s 2>&1", repo, null_dev);
+    ASSERT_EQ(run_cmd(cmd), 0);
+    snprintf(cmd, sizeof(cmd), "git -C \"%s\" add stable.py >%s 2>&1", repo, null_dev);
+    ASSERT_EQ(run_cmd(cmd), 0);
+    snprintf(cmd, sizeof(cmd),
+             "git -C \"%s\" -c user.name=\"CBM Test\" "
+             "-c user.email=\"cbm@example.invalid\" commit -m \"initial\" >%s 2>&1",
+             repo, null_dev);
+    ASSERT_EQ(run_cmd(cmd), 0);
+
+    cbm_git_context_t c1 = {0};
+    ASSERT_EQ(cbm_git_context_resolve(repo, &c1), 0);
+    char h1[128], h2[128];
+    snprintf(h1, sizeof(h1), "%s", c1.head_sha ? c1.head_sha : "");
+    cbm_git_context_free(&c1);
+
+    git_drift_hook_ctx_t hook_ctx = {.commit_rc = -1};
+    snprintf(hook_ctx.repo, sizeof(hook_ctx.repo), "%s", repo);
+    cbm_pipeline_incremental_test_reset_faults();
+    cbm_pipeline_incremental_test_before_final_manifest_once(commit_empty_before_final_manifest,
+                                                             &hook_ctx);
+    cbm_pipeline_t *p1 = cbm_pipeline_new(repo, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p1);
+    int r1 = cbm_pipeline_run(p1);
+    char project[256];
+    snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(p1));
+    cbm_pipeline_free(p1);
+    cbm_pipeline_incremental_test_reset_faults();
+
+    cbm_git_context_t c2 = {0};
+    ASSERT_EQ(cbm_git_context_resolve(repo, &c2), 0);
+    snprintf(h2, sizeof(h2), "%s", c2.head_sha ? c2.head_sha : "");
+    cbm_git_context_free(&c2);
+
+    char *branch_qn = NULL;
+    cbm_git_context_t bctx = {0};
+    if (cbm_git_context_resolve(repo, &bctx) == 0) {
+        branch_qn = cbm_git_context_branch_qn(project, &bctx);
+    }
+    cbm_git_context_free(&bctx);
+
+    cbm_store_t *s1 = cbm_store_open_path_query(db_path);
+    int h1_matches_r1 = s1 ? branch_head_match_count(s1, project, h1) : -1;
+    int h2_matches_r1 = s1 ? branch_head_match_count(s1, project, h2) : -1;
+    int h1_state_r1 = s1 ? branch_head_and_checkout_match(s1, project, branch_qn, h1) : 0;
+    if (s1) {
+        cbm_store_close(s1);
+    }
+
+    /* Run 2 with HEAD already at h2: stored git hash row from run 1 must be
+     * run-start's digest too, otherwise a manifest-exact NOOP would leave the
+     * Branch node on h1 while reporting success. */
+    cbm_pipeline_incremental_test_reset_faults();
+    cbm_pipeline_t *p2 = cbm_pipeline_new(repo, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p2);
+    int r2 = cbm_pipeline_run(p2);
+    cbm_incremental_route_t route2 = cbm_pipeline_incremental_test_last_route();
+    cbm_pipeline_free(p2);
+    cbm_pipeline_incremental_test_reset_faults();
+
+    cbm_store_t *s2 = cbm_store_open_path_query(db_path);
+    int h2_matches_r2 = s2 ? branch_head_match_count(s2, project, h2) : -1;
+    int h1_matches_r2 = s2 ? branch_head_match_count(s2, project, h1) : -1;
+    int h2_state_r2 = s2 ? branch_head_and_checkout_match(s2, project, branch_qn, h2) : 0;
+    if (s2) {
+        cbm_store_close(s2);
+    }
+
+    free(branch_qn);
+    th_rmtree(repo);
+
+    ASSERT_EQ(hook_ctx.commit_rc, 0);
+    ASSERT_GT((int)strlen(h1), 0);
+    ASSERT_NEQ(strcmp(h1, h2), 0);
+    ASSERT_EQ(r1, 0);
+    ASSERT_EQ(h1_matches_r1, 1);
+    ASSERT_EQ(h2_matches_r1, 0);
+    ASSERT_EQ(h1_state_r1, 1);
+    ASSERT_EQ(r2, 0);
+    ASSERT_EQ(route2, CBM_INCREMENTAL_ROUTE_NOOP);
+    ASSERT_EQ(h2_matches_r2, 1);
+    ASSERT_EQ(h1_matches_r2, 0);
+    ASSERT_EQ(h2_state_r2, 1);
+    PASS();
+}
+
+static cbm_file_hash_t *test_heap_rows(const cbm_file_hash_t *src, int n) {
+    cbm_file_hash_t *dst = malloc((size_t)n * sizeof(*dst));
+    if (!dst) {
+        return NULL;
+    }
+    for (int i = 0; i < n; i++) {
+        dst[i].project = strdup(src[i].project);
+        dst[i].rel_path = strdup(src[i].rel_path);
+        dst[i].sha256 = src[i].sha256 ? strdup(src[i].sha256) : NULL;
+        dst[i].mtime_ns = src[i].mtime_ns;
+        dst[i].size = src[i].size;
+    }
+    return dst;
+}
+
+/* What the index takes from the commit history: the change data of the File
+ * nodes and the pairs of files that change together. */
+static bool git_history_rows(const char *db_path, char *out, size_t size) {
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    sqlite3_stmt *stmt = NULL;
+    bool ok = s &&
+              sqlite3_prepare_v2(
+                  cbm_store_get_db(s),
+                  "SELECT group_concat(line, ';') FROM (SELECT file_path || properties AS line "
+                  "FROM nodes WHERE label='File' UNION ALL SELECT a.file_path || b.file_path || "
+                  "e.properties FROM edges e JOIN nodes a ON a.id=e.source_id JOIN nodes b ON "
+                  "b.id=e.target_id WHERE e.type='FILE_CHANGES_WITH' ORDER BY 1);",
+                  -1, &stmt, NULL) == SQLITE_OK &&
+              sqlite3_step(stmt) == SQLITE_ROW;
+    snprintf(out, size, "%s", ok ? (const char *)sqlite3_column_text(stmt, 0) : "");
+    sqlite3_finalize(stmt);
+    cbm_store_close(s);
+    return ok;
+}
+
+/* The commit of a file that is indexed already rebuilds nothing, and yet the
+ * history is the one a new index has: the third commit of a pair of files makes
+ * them files that change together. */
+TEST(pipeline_git_commit_alone_refreshes_the_history) {
+    if (!git_available()) {
+        FAIL("git unavailable");
+    }
+    char tmp[256];
+    char *created = th_mktempdir("cbm_commit_history");
+    ASSERT_NOT_NULL(created);
+    snprintf(tmp, sizeof(tmp), "%s", created);
+    char repo[512];
+    char db_path[512];
+    char fresh_path[512];
+    char cmd[2048];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(db_path, sizeof(db_path), "%s/history.db", tmp);
+    snprintf(fresh_path, sizeof(fresh_path), "%s/fresh.db", tmp);
+    ASSERT_EQ(th_mkdir_p(repo), 0);
+    const char *null_dev = test_null_dev();
+    snprintf(cmd, sizeof(cmd), "git -C \"%s\" init >%s 2>&1", repo, null_dev);
+    ASSERT_EQ(run_cmd(cmd), 0);
+    cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
+    char project[256] = "";
+    for (int i = 0; i < 3; i++) {
+        char body[64];
+        snprintf(body, sizeof(body), "def one():\n    return %d\n", i);
+        ASSERT_EQ(th_write_file(TH_PATH(repo, "one.py"), body), 0);
+        snprintf(body, sizeof(body), "def two():\n    return %d\n", i);
+        ASSERT_EQ(th_write_file(TH_PATH(repo, "two.py"), body), 0);
+        /* Before the last commit the edit itself is indexed. */
+        for (int run = 0; run < 2; run++) {
+            if (run == 1) {
+                snprintf(cmd, sizeof(cmd),
+                         "git -C \"%s\" add -A >%s 2>&1 && git -C \"%s\" -c user.name=\"CBM Test\" "
+                         "-c user.email=\"cbm@example.invalid\" commit -m \"change\" >%s 2>&1",
+                         repo, null_dev, repo, null_dev);
+                ASSERT_EQ(run_cmd(cmd), 0);
+            }
+            if (i < 2 && !(i == 1 && run == 1)) {
+                continue;
+            }
+            cbm_pipeline_t *p = cbm_pipeline_new(repo, db_path, CBM_MODE_FULL);
+            ASSERT_NOT_NULL(p);
+            ASSERT_EQ(cbm_pipeline_run(p), 0);
+            route = cbm_pipeline_incremental_test_last_route();
+            snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(p));
+            cbm_pipeline_free(p);
+        }
+    }
+    cbm_pipeline_t *fresh = cbm_pipeline_new(repo, fresh_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(fresh);
+    ASSERT_EQ(cbm_pipeline_run(fresh), 0);
+    cbm_pipeline_free(fresh);
+    char updated[CBM_SZ_4K];
+    char expected[CBM_SZ_4K];
+    char kept[CBM_SZ_4K];
+    bool read = git_history_rows(db_path, updated, sizeof(updated)) &&
+                git_history_rows(fresh_path, expected, sizeof(expected));
+    /* A git log that fails takes nothing away. */
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    int failed_rc = s ? cbm_pipeline_githistory_refresh(s, project, TH_PATH(tmp, "missing")) : -1;
+    cbm_store_close(s);
+    read = read && git_history_rows(db_path, kept, sizeof(kept));
+    th_rmtree(tmp);
+    ASSERT_TRUE(read);
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_NOOP);
+    ASSERT_NOT_NULL(strstr(expected, "co_changes"));
+    ASSERT_STR_EQ(updated, expected);
+    ASSERT_EQ(failed_rc, CBM_STORE_OK);
+    ASSERT_STR_EQ(kept, expected);
+    PASS();
+}
+
+/* `feat/x` and `feat-x` share one Branch node: a switch between them at the same
+ * content rebuilds nothing, and the node has the name of the branch in use. */
+TEST(pipeline_git_branch_of_the_same_slug_takes_its_name) {
+    if (!git_available()) {
+        FAIL("git unavailable");
+    }
+    char tmp[256];
+    char *created = th_mktempdir("cbm_branch_name");
+    ASSERT_NOT_NULL(created);
+    snprintf(tmp, sizeof(tmp), "%s", created);
+    char repo[512];
+    char db_path[512];
+    char cmd[2048];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(db_path, sizeof(db_path), "%s/branch.db", tmp);
+    ASSERT_EQ(th_mkdir_p(repo), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(repo, "one.py"), "def one():\n    return 1\n"), 0);
+    const char *null_dev = test_null_dev();
+    snprintf(cmd, sizeof(cmd),
+             "git -C \"%s\" init >%s 2>&1 && git -C \"%s\" add -A >%s 2>&1 && "
+             "git -C \"%s\" -c user.name=\"CBM Test\" -c user.email=\"cbm@example.invalid\" "
+             "commit -m \"one\" >%s 2>&1",
+             repo, null_dev, repo, null_dev, repo, null_dev);
+    ASSERT_EQ(run_cmd(cmd), 0);
+    static const char *const branches[] = {"feat/x", "feat-x"};
+    char name[2][64] = {"", ""};
+    int count[2] = {0, 0};
+    cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
+    for (int i = 0; i < 2; i++) {
+        snprintf(cmd, sizeof(cmd), "git -C \"%s\" checkout -b %s >%s 2>&1", repo, branches[i],
+                 null_dev);
+        ASSERT_EQ(run_cmd(cmd), 0);
+        cbm_pipeline_t *p = cbm_pipeline_new(repo, db_path, CBM_MODE_FULL);
+        ASSERT_NOT_NULL(p);
+        ASSERT_EQ(cbm_pipeline_run(p), 0);
+        route = cbm_pipeline_incremental_test_last_route();
+        cbm_store_t *s = cbm_store_open_path(db_path);
+        cbm_node_t *nodes = NULL;
+        if (s && cbm_store_find_nodes_by_label(s, cbm_pipeline_project_name(p), "Branch", &nodes,
+                                               &count[i]) == CBM_STORE_OK &&
+            count[i] == 1) {
+            snprintf(name[i], sizeof(name[i]), "%s", nodes[0].name);
+        }
+        cbm_store_free_nodes(nodes, count[i]);
+        cbm_store_close(s);
+        cbm_pipeline_free(p);
+    }
+    th_rmtree(tmp);
+    ASSERT_STR_EQ(name[0], "feat/x");
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_NOOP);
+    ASSERT_STR_EQ(name[1], "feat-x");
+    PASS();
+}
+
+TEST(pipeline_manifest_git_context_helpers_unit) {
+    const char *gk = ".codebase-memory/.semantic-input/git-context-v1";
+    cbm_file_hash_t *a = test_heap_rows(
+        (cbm_file_hash_t[]){{"proj", "a.py", "sha-a", 0, 0}, {"proj", gk, "git-1", 0, 0}}, 2);
+    cbm_file_hash_t *b = test_heap_rows(
+        (cbm_file_hash_t[]){{"proj", "a.py", "sha-a", 0, 0}, {"proj", gk, "git-2", 0, 0}}, 2);
+    ASSERT_NOT_NULL(a);
+    ASSERT_NOT_NULL(b);
+
+    ASSERT_FALSE(cbm_pipeline_semantic_manifests_equal(a, 2, b, 2));
+    ASSERT_TRUE(cbm_pipeline_manifests_equal_ignoring_git_context(a, 2, b, 2));
+    ASSERT_TRUE(cbm_pipeline_manifests_equal_ignoring_git_context(a, 2, b, 1));
+
+    cbm_file_hash_t *bad = test_heap_rows(
+        (cbm_file_hash_t[]){{"proj", "a.py", "sha-b", 0, 0}, {"proj", gk, "git-2", 0, 0}}, 2);
+    cbm_file_hash_t *nullsha = test_heap_rows(
+        (cbm_file_hash_t[]){{"proj", "a.py", NULL, 0, 0}, {"proj", gk, "git-2", 0, 0}}, 2);
+    ASSERT_NOT_NULL(bad);
+    ASSERT_NOT_NULL(nullsha);
+    ASSERT_FALSE(cbm_pipeline_manifests_equal_ignoring_git_context(a, 2, bad, 2));
+    ASSERT_FALSE(cbm_pipeline_manifests_equal_ignoring_git_context(a, 2, nullsha, 2));
+
+    /* Aligning a git-only copy changes its git row's sha and leaves file rows alone. */
+    cbm_file_hash_t *mixed = test_heap_rows(
+        (cbm_file_hash_t[]){{"proj", "a.py", "sha-different", 0, 0}, {"proj", gk, "git-2", 0, 0}},
+        2);
+    ASSERT_NOT_NULL(mixed);
+    ASSERT_EQ(cbm_pipeline_align_manifest_git_context(mixed, 2, a, 2), 0);
+    ASSERT_STR_EQ(mixed[1].sha256, "git-1");
+    ASSERT_STR_EQ(mixed[0].sha256, "sha-different");
+
+    ASSERT_EQ(cbm_pipeline_log_manifest_diff("unit", a, 2, a, 2), 0);
+    ASSERT_EQ(cbm_pipeline_log_manifest_diff("unit", a, 2, b, 2), 1);
+    /* vs a[0] (one row a.py): dset changes a.py and adds b.py (2); aset also adds c.py (3). */
+    cbm_file_hash_t *dset = test_heap_rows(
+        (cbm_file_hash_t[]){{"proj", "a.py", "sha-new", 0, 0}, {"proj", "b.py", "sha-b", 0, 0}}, 2);
+    cbm_file_hash_t *aset = test_heap_rows((cbm_file_hash_t[]){{"proj", "a.py", "sha-new", 0, 0},
+                                                               {"proj", "b.py", "sha-b", 0, 0},
+                                                               {"proj", "c.py", "sha-c", 0, 0}},
+                                           3);
+    ASSERT_NOT_NULL(dset);
+    ASSERT_NOT_NULL(aset);
+    ASSERT_EQ(cbm_pipeline_log_manifest_diff("unit", a, 1, dset, 2), 2);
+    ASSERT_EQ(cbm_pipeline_log_manifest_diff("unit", a, 1, aset, 3), 3);
+
+    cbm_pipeline_free_semantic_manifest(a, 2);
+    cbm_pipeline_free_semantic_manifest(b, 2);
+    cbm_pipeline_free_semantic_manifest(bad, 2);
+    cbm_pipeline_free_semantic_manifest(nullsha, 2);
+    cbm_pipeline_free_semantic_manifest(mixed, 2);
+    cbm_pipeline_free_semantic_manifest(dset, 2);
+    cbm_pipeline_free_semantic_manifest(aset, 3);
     PASS();
 }
 
@@ -63842,7 +64269,11 @@ SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(pipeline_incremental_tsconfig_alias_change_matches_fresh_full);
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
     RUN_TEST(pipeline_publication_stamps_full_and_delta_generations);
-    RUN_TEST(pipeline_git_context_change_forces_full_and_refreshes_branch);
+    RUN_TEST(pipeline_git_context_change_refreshes_branch_without_full_rebuild);
+    RUN_TEST(pipeline_git_context_mid_build_commit_keeps_run_start_snapshot);
+    RUN_TEST(pipeline_manifest_git_context_helpers_unit);
+    RUN_TEST(pipeline_git_commit_alone_refreshes_the_history);
+    RUN_TEST(pipeline_git_branch_of_the_same_slug_takes_its_name);
     RUN_TEST(pipeline_global_extension_config_change_forces_full);
     RUN_TEST(pipeline_publication_never_uses_a_predictable_staging_path);
     RUN_TEST(pipeline_stage_names_never_nest);
