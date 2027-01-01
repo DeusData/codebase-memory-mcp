@@ -2256,9 +2256,8 @@ static const CBMType *eval_binary(JavaLSPContext *ctx, TSNode node) {
         return cbm_type_builtin(ctx->arena, "boolean");
     }
     /* Either operand of type java.lang.String makes `+` a String; else the
-     * numeric promotion keeps the left type for simplicity. The left side is
-     * evaluated once: a chain of `+` is a left spine, and evaluating it twice
-     * per level cost 2^n. */
+     * numeric promotion keeps the left type for simplicity. Each operand is
+     * evaluated once. */
     TSNode lhs = ts_node_child_by_field_name(node, "left", 4);
     const CBMType *l = java_eval_expr_type(ctx, lhs);
     if (strcmp(op, "+") == 0) {
