@@ -2480,15 +2480,18 @@ static void java_bind_pattern(JavaLSPContext *ctx, TSNode pat) {
     ctx->walk_depth--;
 }
 
-/* Bind the variables that the condition introduces when it is `when` (java_scope.h). */
-static void java_bind_condition(JavaLSPContext *ctx, TSNode cond, bool when) {
-    cbm_java_pattern_list_t yes;
-    cbm_java_pattern_list_t no;
-    ctx->scope_rules.arena = ctx->arena;
-    cbm_java_condition(&ctx->scope_rules, cond, NULL, NULL, &yes, &no);
-    for (int at = when ? yes.first : no.first; at >= 0; at = ctx->scope_rules.vars[at].next) {
+static void java_bind_pattern_list(JavaLSPContext *ctx, cbm_java_pattern_list_t list) {
+    for (int at = list.first; at >= 0; at = ctx->scope_rules.vars[at].next) {
         java_bind_pattern_var(ctx, ctx->scope_rules.vars[at].type, ctx->scope_rules.vars[at].name);
     }
+}
+
+/* Bind the variables that the condition introduces when it is `when` (java_scope.h). */
+static void java_bind_condition(JavaLSPContext *ctx, TSNode cond, bool when) {
+    cbm_java_pattern_list_t list[2];
+    ctx->scope_rules.arena = ctx->arena;
+    cbm_java_condition(&ctx->scope_rules, cond, NULL, NULL, &list[true], &list[false]);
+    java_bind_pattern_list(ctx, list[when]);
 }
 
 /* Walk a part of a condition: as java_walk_cond, its variables into the
@@ -2549,17 +2552,23 @@ static void java_walk_cond(JavaLSPContext *ctx, TSNode e, bool when, bool calls)
  * the statements of one block hand on shares one frame (hand_frame), so a block
  * of many guards keeps one frame. */
 static void java_bind_after(JavaLSPContext *ctx, TSNode node) {
-    bool branches = strcmp(ts_node_type(node), "if_statement") == 0;
+    ctx->scope_rules.arena = ctx->arena;
+    node = cbm_java_without_labels(&ctx->scope_rules, node);
+    bool branches = !ts_node_is_null(node) && strcmp(ts_node_type(node), "if_statement") == 0;
     if (!branches && !cbm_java_is_loop(node))
         return;
     TSNode cond = ts_node_child_by_field_name(node, "condition", 9);
+    cbm_java_scope_t *rules = &ctx->scope_rules;
+    cbm_java_pattern_list_t list[2];
+    cbm_java_condition(rules, cond, NULL, NULL, &list[true], &list[false]);
     for (int when = 0; when < (branches ? 2 : 1); when++) {
         TSNode other = ts_node_child_by_field_name(node, when ? "alternative" : "consequence", 11);
-        if (branches ? cbm_java_completes(other) : !cbm_java_ends_by_condition(node))
+        if (list[when].first < 0 || (branches ? cbm_java_completes(rules, other)
+                                              : !cbm_java_ends_by_condition(rules, node)))
             continue;
         CBMScope *saved_frame = ctx->pattern_frame;
         ctx->pattern_frame = ctx->hand_frame == ctx->current_scope ? ctx->hand_frame : NULL;
-        java_bind_condition(ctx, cond, when);
+        java_bind_pattern_list(ctx, list[when]);
         if (ctx->pattern_frame && ctx->pattern_frame == ctx->current_scope)
             ctx->hand_frame = ctx->current_scope;
         ctx->pattern_frame = saved_frame;

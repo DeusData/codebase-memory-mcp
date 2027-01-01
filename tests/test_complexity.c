@@ -48,6 +48,7 @@
 #include "../src/foundation/log.h"
 #include "../src/foundation/profile.h"
 #include "cbm.h"
+#include "java_scope.h"
 #include "discover/discover.h"
 #include "lang_specs.h"
 #include "lsp/lsp_name_rows.h"
@@ -2337,6 +2338,41 @@ TEST(complexity_usage_classifiers_on_deep_nesting_are_linear) {
     PASS();
 }
 
+/* Java: each level of `if (o instanceof T x) return; else { if ... }` asks whether the rest can
+ * complete. The rest is read once, not once per level. */
+static uint64_t cx_java_else_nest_steps(int depth) {
+    enum { CX_ELSE_LEVEL = 64 };
+    size_t room = ((size_t)depth + 2) * CX_ELSE_LEVEL;
+    char *source = malloc(room);
+    if (!source)
+        return 0;
+    size_t length = (size_t)snprintf(source, room, "class T {\n  void m(Object o) {\n");
+    for (int i = 0; i < depth; i++)
+        length += (size_t)snprintf(source + length, room - length,
+                                   "if (o instanceof T x%d) return; else {\n", i);
+    for (int i = 0; i < depth; i++)
+        length += (size_t)snprintf(source + length, room - length, "}\n");
+    length += (size_t)snprintf(source + length, room - length, "}\n}\n");
+    cbm_java_flow_test_reset();
+    CBMFileResult *result =
+        cbm_extract_file(source, (int)length, CBM_LANG_JAVA, "test", "T.java", 0, NULL, NULL);
+    uint64_t steps = result ? cbm_java_flow_test_steps() : 0;
+    if (result)
+        cbm_free_result(result);
+    free(source);
+    return steps;
+}
+TEST(complexity_java_can_complete_is_asked_once) {
+    uint64_t first = cx_java_else_nest_steps(CX_NEST_DEPTH);
+    uint64_t second = cx_java_else_nest_steps(CX_NEST_DEPTH * 2);
+    double ratio = cx_ratio((double)second, (double)first);
+    printf("    T.java statements read %llu -> %llu (ratio %.2f)\n", (unsigned long long)first,
+           (unsigned long long)second, ratio);
+    ASSERT_GTE(first, (uint64_t)CX_NEST_DEPTH);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
 /* Every call's spawn check read every import row of its file. A file of N imports and N calls:
  * a callee no row names, a callee the last rows name, and a bare spawn that needs its module
  * imported, which only the last row does. */
@@ -3568,6 +3604,7 @@ SUITE(complexity) {
     RUN_TEST(complexity_struct_field_fold_is_linear);
     RUN_TEST(complexity_flat_preceding_label_is_linear);
     RUN_TEST(complexity_usage_classifiers_on_deep_nesting_are_linear);
+    RUN_TEST(complexity_java_can_complete_is_asked_once);
     RUN_TEST(complexity_spawn_match_is_linear_in_a_files_imports);
     RUN_TEST(complexity_spawn_file_index_answers_as_the_rows_do);
     RUN_TEST(complexity_go_route_bindings_are_near_linear);

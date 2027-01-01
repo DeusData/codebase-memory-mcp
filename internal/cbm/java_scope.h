@@ -37,6 +37,11 @@ typedef struct {
     int var_cap;
     cbm_java_scope_frame_t *frames;
     int frame_cap;
+    struct cbm_java_flow *flows; /* what the statements read so far can do */
+    uint32_t flow_count;
+    uint32_t flow_cap;
+    struct cbm_java_flow_frame *flow_frames;
+    int flow_frame_cap;
 } cbm_java_scope_t;
 
 /* The name `var` holds in the bytes [from, to). */
@@ -50,17 +55,30 @@ char cbm_java_logic_op(TSNode node);
  * or `? :`. What stands below another kind is a condition of its own. */
 bool cbm_java_joins_conditions(TSNode node);
 
-/* Can control run off the end of the statement? A loop, a `switch` or a `try`
- * counts as yes. */
-bool cbm_java_completes(TSNode statement);
+/* Can control run off the end of the statement (JLS 14.22)? Of constant
+ * conditions only the literal `true` is known. A `switch` without `default`
+ * counts as yes, and so does a statement with a label as soon as a `break` or a
+ * `continue` with any label stands in it. The answers are kept in `scope`. */
+bool cbm_java_completes(cbm_java_scope_t *scope, TSNode statement);
 
 /* `while`, `do` or the `for` with a condition. */
 bool cbm_java_is_loop(TSNode node);
 
 /* Whether the statement is a loop that ends only when its condition turns false:
- * no `break` leaves it. One with a label of the loop is not looked for, so ask
- * only for a loop without a label. */
-bool cbm_java_ends_by_condition(TSNode loop);
+ * no plain `break` leaves it. One with a label leaves what the label names
+ * (cbm_java_without_labels). */
+bool cbm_java_ends_by_condition(cbm_java_scope_t *scope, TSNode loop);
+
+/* The statement behind its labels, which hands on what that statement does (JLS
+ * 6.3.2.7). Null when a `break` or `continue` with a label stands in it: that may
+ * leave it. */
+TSNode cbm_java_without_labels(cbm_java_scope_t *scope, TSNode statement);
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Nodes looked at to say what statements can do, since reset. */
+void cbm_java_flow_test_reset(void);
+uint64_t cbm_java_flow_test_steps(void);
+#endif
 
 /* What `condition` introduces when it is true and when it is false, in the order
  * of the source, as lists in `scope->vars` (valid until the next call). The
@@ -74,8 +92,8 @@ void cbm_java_condition(cbm_java_scope_t *scope, TSNode condition, cbm_java_rang
 bool cbm_java_is_pattern_place(TSNode node);
 
 /* Every range that the patterns in the condition of `place` have. `block_end` is
- * the end of the block `place` stands in as a statement, 0 when it does not, or
- * with a label in front: there `if (!(o instanceof Dog d)) return;` and
+ * the end of the block `place` stands in as a statement, 0 when it does not:
+ * there `if (!(o instanceof Dog d)) return;` and
  * `while (!(o instanceof Dog d)) { }` hand `d` to what follows. */
 void cbm_java_pattern_ranges(cbm_java_scope_t *scope, TSNode place, uint32_t block_end,
                              cbm_java_range_fn range, void *context);

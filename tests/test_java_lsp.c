@@ -1106,7 +1106,21 @@ static const struct {
     {"if (k) go(); else if (!(o instanceof Dog d)) return; d.speak();", false},
     {"if (k) if (!(o instanceof Dog d)) return; d.speak();", false},
     {"{ if (!(o instanceof Dog d)) return; } d.speak();", false},
-    {"if (!(o instanceof Dog d)) { for (;;) go(); } d.speak();", false},
+    {"if (!(o instanceof Dog d)) { for (;;) go(); } d.speak();", true},
+    {"if (!(o instanceof Dog d)) { for (;;) break; } d.speak();", false},
+    {"if (!(o instanceof Dog d)) { while (true) go(); } d.speak();", true},
+    {"if (!(o instanceof Dog d)) { synchronized (this) { return null; } } d.speak();", true},
+    {"if (!(o instanceof Dog d)) { try { return null; } finally { go(); } } d.speak();", true},
+    {"if (!(o instanceof Dog d)) { try { return null; } catch (RuntimeException e) { go(); } } "
+     "d.speak();",
+     false},
+    {"if (!(o instanceof Dog d)) { switch (n) { case 1: return null; default: throw x; } } "
+     "d.speak();",
+     true},
+    {"if (!(o instanceof Dog d)) { switch (n) { case 1: return null; } } d.speak();", false},
+    {"a: if (!(o instanceof Dog d)) return null; d.speak();", true},
+    {"a: while (!(o instanceof Dog d)) go(); d.speak();", true},
+    {"a: for (;;) { while (!(o instanceof Dog d)) { if (k) break a; } d.speak(); }", true},
     {"boolean b = o instanceof Dog d && d.speak() != null;", true},
     {"boolean b = o instanceof Dog d || d.speak() != null;", false},
     {"boolean b = !(o instanceof Dog d) || d.speak() != null;", true},
@@ -1158,7 +1172,7 @@ enum { JLSP_SCOPE_BODIES = sizeof(jlsp_scope_bodies) / sizeof(jlsp_scope_bodies[
  * type of a receiver, and the extractor for the fields a method uses
  * (java_scope.h). They have to agree, and with the language. */
 TEST(jlsp_pattern_scope_is_the_same_for_the_field_uses) {
-    static char src[24576];
+    static char src[32768];
     size_t len = (size_t)snprintf(src, sizeof(src), "%s", JLSP_PATTERN_SRC(""));
     len -= 2; /* the brace of Main and its line end */
     for (int i = 0; i < JLSP_SCOPE_BODIES; i++) {

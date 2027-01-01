@@ -47670,6 +47670,80 @@ static const struct {
      "use(item); } default -> 0; };",
      false, false},
     {"Tool item = mk(); use(Tool.item);", false, false},
+    /* what a label means, and what cannot complete (JLS 14.22) */
+    {"a: for (;;) { while (!(o instanceof Tool item)) { if (k) break a; } use(item); }", false,
+     false},
+    {"while (!(o instanceof Tool item)) { b: { if (k) break b; } } use(item);", false, false},
+    {"a: for (;;) { while (!(o instanceof Tool item)) { if (k) continue a; } use(item); }", false,
+     false},
+    {"while (!(o instanceof Tool item)) { b: { if (k) break b; } break; } use(item);", true, false},
+    {"if (!(o instanceof Tool item)) { for (;;) { go(); } } use(item);", false, false},
+    {"if (!(o instanceof Tool item)) { for (;;) { break; } } use(item);", true, false},
+    {"if (!(o instanceof Tool item)) { for (; k; ) { go(); } } use(item);", true, false},
+    {"if (!(o instanceof Tool item)) { while (true) { go(); } } use(item);", false, false},
+    {"if (!(o instanceof Tool item)) { while ((true)) { if (k) break; } } use(item);", true, false},
+    {"if (!(o instanceof Tool item)) { while (true) { for (;;) { break; } } } use(item);", false,
+     false},
+    {"if (!(o instanceof Tool item)) { while (true) { switch (n) { case 1: break; } } } use(item);",
+     false, false},
+    {"if (!(o instanceof Tool item)) { while (k) { return; } } use(item);", true, false},
+    {"if (!(o instanceof Tool item)) { do { go(); } while (true); } use(item);", false, false},
+    {"if (!(o instanceof Tool item)) { do { return; } while (k); } use(item);", false, false},
+    {"if (!(o instanceof Tool item)) { do { if (k) continue; return; } while (k); } use(item);",
+     true, false},
+    {"if (!(o instanceof Tool item)) { do { if (k) break; } while (true); } use(item);", true,
+     false},
+    {"if (!(o instanceof Tool item)) { for (Tool t : xs) { return; } } use(item);", true, false},
+    {"if (!(o instanceof Tool item)) { synchronized (this) { return; } } use(item);", false, false},
+    {"if (!(o instanceof Tool item)) { synchronized (this) { go(); } } use(item);", true, false},
+    {"if (!(o instanceof Tool item)) { try { return; } finally { go(); } } use(item);", false,
+     false},
+    {"if (!(o instanceof Tool item)) { try { go(); } finally { return; } } use(item);", false,
+     false},
+    {"if (!(o instanceof Tool item)) { try { return; } catch (RuntimeException e) { throw e; } } "
+     "use(item);",
+     false, false},
+    {"if (!(o instanceof Tool item)) { try { return; } catch (RuntimeException e) { go(); } } "
+     "use(item);",
+     true, false},
+    {"if (!(o instanceof Tool item)) { try { go(); } catch (RuntimeException e) { return; } } "
+     "use(item);",
+     true, false},
+    {"if (!(o instanceof Tool item)) { try (Res r = open()) { return; } } use(item);", false,
+     false},
+    {"if (!(o instanceof Tool item)) { switch (n) { case 1: return; default: throw x; } } "
+     "use(item);",
+     false, false},
+    {"if (!(o instanceof Tool item)) { switch (n) { case 1: return; default: go(); } } use(item);",
+     true, false},
+    {"if (!(o instanceof Tool item)) { switch (n) { case 1: go(); default: return; } } use(item);",
+     false, false},
+    {"if (!(o instanceof Tool item)) { switch (n) { case 1: return; } } use(item);", true, false},
+    {"if (!(o instanceof Tool item)) { switch (n) { case 1: if (k) break; return; default: return; "
+     "} } use(item);",
+     true, false},
+    {"if (!(o instanceof Tool item)) { switch (n) { case 1 -> { return; } default -> throw x; } } "
+     "use(item);",
+     false, false},
+    {"if (!(o instanceof Tool item)) { switch (n) { case 1 -> go(); default -> { return; } } } "
+     "use(item);",
+     true, false},
+    {"if (!(o instanceof Tool item)) { switch (n) { case 1 -> { return; } } } use(item);", true,
+     false},
+    {"if (!(o instanceof Tool item)) { a: { return; } } use(item);", false, false},
+    {"if (!(o instanceof Tool item)) { a: { if (k) break a; return; } } use(item);", true, false},
+    {"if (o instanceof Tool item) { go(); } else { while (true) { go(); } } use(item);", false,
+     false},
+    {"if (o instanceof Tool item) { go(); } else if (k) { return; } else { for (;;) { } } "
+     "use(item);",
+     false, false},
+    {"if (!(o instanceof Tool item)) { if (k) { return; } else { throw x; } } use(item);", false,
+     false},
+    {"a: if (!(o instanceof Tool item)) return; use(item);", false, false},
+    {"a: while (!(o instanceof Tool item)) go(); use(item);", false, false},
+    {"a: b: if (!(o instanceof Tool item)) return; use(item);", false, false},
+    {"a: while (!(o instanceof Tool item)) { for (;;) { if (k) break a; } } use(item);", true,
+     false},
     {"int item; item = 3;", false, false},
 };
 enum { JAVA_LOCAL_BODIES = sizeof(java_local_bodies) / sizeof(java_local_bodies[0]) };
@@ -47697,7 +47771,7 @@ static void java_probe_local_bodies(cbm_store_t *s, const char *proj, bool *out)
 /* A local goes before a field of its name as long as it lasts, for reads and
  * for writes. */
 TEST(pipeline_java_local_name_is_not_the_field) {
-    static char src[32768];
+    static char src[49152];
     size_t len = (size_t)snprintf(src, sizeof(src),
                                   "package p;\n\npublic class T {\n    Tool item;\n"
                                   "    Tool kept;\n    Tool kept() { return kept; }\n"

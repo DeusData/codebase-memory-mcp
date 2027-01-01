@@ -1,9 +1,12 @@
 /* java_scope.c: the scope of Java's pattern variables (java_scope.h). */
 #include "java_scope.h"
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+#include <stdatomic.h>
+#endif
 #include <string.h>
 
-enum { FIRST_VARS = 32, FIRST_FRAMES = 32, COMPLETES_DEPTH_MAX = 512 };
+enum { FIRST_VARS = 32, FIRST_FRAMES = 32, FIRST_FLOWS = 64 };
 
 /* A joining node whose operands are being read, one after the other. */
 struct cbm_java_scope_frame {
@@ -63,27 +66,316 @@ bool cbm_java_joins_conditions(TSNode node) {
     return !ts_node_is_null(node) && join_of(node) != 0;
 }
 
-static bool completes(TSNode s, int depth) {
-    while (!ts_node_is_null(s) && depth < COMPLETES_DEPTH_MAX) {
-        if (is_kind(s, "block")) {
-            s = inner_child(s, false);
-        } else if (is_kind(s, "if_statement")) {
-            TSNode other = field_of(s, "alternative");
-            if (ts_node_is_null(other) || completes(field_of(s, "consequence"), depth + 1)) {
-                return true;
-            }
-            s = other;
-        } else {
-            return !is_kind(s, "return_statement") && !is_kind(s, "throw_statement") &&
-                   !is_kind(s, "break_statement") && !is_kind(s, "continue_statement") &&
-                   !is_kind(s, "yield_statement");
+/* What a statement can do (JLS 14.22). */
+enum {
+    FLOW_COMPLETES = 1, /* control can run off its end */
+    FLOW_BREAK = 2,     /* a plain `break` in it leaves something around it */
+    FLOW_CONTINUE = 4,  /* ... a plain `continue` */
+    FLOW_LABELLED = 8,  /* a `break` or `continue` with a label stands in it */
+    FLOW_DEFAULT = 16,  /* an arm of a `switch` that has the `default` label */
+    FLOW_LEFT = 32,     /* a loop that a plain `break` leaves */
+    FLOW_JUMPS = FLOW_BREAK | FLOW_CONTINUE | FLOW_LABELLED
+};
+
+enum {
+    STMT_LEAF,
+    STMT_LIST, /* a block, or an arm of an old-style switch */
+    STMT_IF,
+    STMT_LABEL,
+    STMT_LOOP,
+    STMT_EACH,
+    STMT_TRY,
+    STMT_PART, /* completes when its one statement does */
+    STMT_SWITCH,
+    STMT_ARMS
+};
+
+/* A statement whose parts are being read. */
+struct cbm_java_flow_frame {
+    TSNode node;
+    uint8_t kind;
+    uint8_t jumps;
+    bool first;  /* a body, a branch, the last statement read so far completes */
+    bool second; /* ... the other branch, a catch, an arm of the arrow form */
+    bool has_second;
+    bool ends; /* ... the `finally` does */
+};
+
+/* A statement and what it can do. */
+struct cbm_java_flow {
+    const void *id;
+    uint8_t flow;
+};
+
+static uint8_t statement_kind(const char *kind) {
+    static const struct {
+        const char *name;
+        uint8_t kind;
+    } kinds[] = {{"block", STMT_LIST},
+                 {"switch_block_statement_group", STMT_LIST},
+                 {"if_statement", STMT_IF},
+                 {"labeled_statement", STMT_LABEL},
+                 {"while_statement", STMT_LOOP},
+                 {"do_statement", STMT_LOOP},
+                 {"for_statement", STMT_LOOP},
+                 {"enhanced_for_statement", STMT_EACH},
+                 {"try_statement", STMT_TRY},
+                 {"try_with_resources_statement", STMT_TRY},
+                 {"synchronized_statement", STMT_PART},
+                 {"catch_clause", STMT_PART},
+                 {"finally_clause", STMT_PART},
+                 {"switch_rule", STMT_PART},
+                 {"switch_expression", STMT_SWITCH},
+                 {"switch_block", STMT_ARMS}};
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+        if (strcmp(kind, kinds[i].name) == 0) {
+            return kinds[i].kind;
         }
     }
+    return STMT_LEAF;
+}
+
+static uint8_t leaf_flow(TSNode node) {
+    bool leaves = is_kind(node, "break_statement");
+    if (leaves || is_kind(node, "continue_statement")) {
+        return ts_node_named_child_count(node) > 0 ? FLOW_LABELLED
+               : leaves                            ? FLOW_BREAK
+                                                   : FLOW_CONTINUE;
+    }
+    return is_kind(node, "return_statement") || is_kind(node, "throw_statement") ||
+                   is_kind(node, "yield_statement")
+               ? 0
+               : FLOW_COMPLETES;
+}
+
+/* The room of `id` in the table, the empty one for a new id. Its size is a power of two. */
+static struct cbm_java_flow *flow_slot(struct cbm_java_flow *flows, uint32_t cap, const void *id) {
+    uint32_t at = (uint32_t)(((uint64_t)(uintptr_t)id * 0x9E3779B97F4A7C15ULL) >> 32);
+    while (flows[at & (cap - 1)].id && flows[at & (cap - 1)].id != id) {
+        at++;
+    }
+    return &flows[at & (cap - 1)];
+}
+
+static void keep_flow(cbm_java_scope_t *scope, TSNode node, uint8_t flow) {
+    if (scope->flow_count * 2 >= scope->flow_cap) {
+        uint32_t cap = scope->flow_cap ? scope->flow_cap * 2 : FIRST_FLOWS;
+        struct cbm_java_flow *grown =
+            (struct cbm_java_flow *)cbm_arena_alloc(scope->arena, (size_t)cap * sizeof(*grown));
+        if (!grown) {
+            return;
+        }
+        memset(grown, 0, (size_t)cap * sizeof(*grown));
+        for (uint32_t i = 0; i < scope->flow_cap; i++) {
+            if (scope->flows[i].id) {
+                *flow_slot(grown, cap, scope->flows[i].id) = scope->flows[i];
+            }
+        }
+        scope->flows = grown;
+        scope->flow_cap = cap;
+    }
+    struct cbm_java_flow *slot = flow_slot(scope->flows, scope->flow_cap, node.id);
+    scope->flow_count += slot->id == NULL;
+    *slot = (struct cbm_java_flow){.id = node.id, .flow = flow};
+}
+
+static bool push_flow_frame(cbm_java_scope_t *scope, int *count, TSNode node, uint8_t kind) {
+    if (*count == scope->flow_frame_cap) {
+        int cap = scope->flow_frame_cap ? scope->flow_frame_cap * 2 : FIRST_FRAMES;
+        struct cbm_java_flow_frame *grown = (struct cbm_java_flow_frame *)cbm_arena_alloc(
+            scope->arena, (size_t)cap * sizeof(*grown));
+        if (!grown) {
+            return false;
+        }
+        if (*count > 0) {
+            memcpy(grown, scope->flow_frames, (size_t)*count * sizeof(*grown));
+        }
+        scope->flow_frames = grown;
+        scope->flow_frame_cap = cap;
+    }
+    /* An empty block completes, and so does a try without a finally, as far as that goes. */
+    scope->flow_frames[(*count)++] = (struct cbm_java_flow_frame){
+        .node = node, .kind = kind, .first = kind == STMT_LIST || kind == STMT_ARMS, .ends = true};
     return true;
 }
 
-bool cbm_java_completes(TSNode statement) {
-    return completes(statement, 0);
+/* `default:` names nothing, `case 1:` does. */
+static bool is_default_label(TSNode node) {
+    return is_kind(node, "switch_label") && ts_node_named_child_count(node) == 0;
+}
+
+/* Take in the part `node` of a statement, which stands there as `field`. */
+static void take_part(struct cbm_java_flow_frame *frame, TSNode node, const char *field,
+                      uint8_t flow) {
+    bool completes = (flow & FLOW_COMPLETES) != 0;
+    bool body = field && strcmp(field, "body") == 0;
+    if (!ts_node_is_named(node) || ts_node_is_extra(node)) {
+        return;
+    }
+    if (is_kind(node, "switch_label")) {
+        frame->jumps |= is_default_label(node) ? FLOW_DEFAULT : 0;
+        return;
+    }
+    switch (frame->kind) {
+    case STMT_LIST:
+    case STMT_PART:
+        frame->first = completes; /* the last one decides, the others are run through */
+        break;
+    case STMT_IF:
+        if (field && strcmp(field, "alternative") == 0) {
+            frame->has_second = true;
+            frame->second = completes;
+        } else if (field && strcmp(field, "consequence") == 0) {
+            frame->first = completes;
+        }
+        break;
+    case STMT_TRY:
+        if (is_kind(node, "finally_clause")) {
+            frame->ends = completes;
+        } else if (is_kind(node, "catch_clause")) {
+            frame->second = frame->second || completes;
+        } else if (body) {
+            frame->first = completes;
+        }
+        break;
+    case STMT_ARMS: /* the last arm runs off the end, an arrow's arm leaves at once */
+        if (is_kind(node, "switch_rule")) {
+            frame->second = frame->second || completes;
+            frame->first = false;
+        } else {
+            frame->first = completes;
+        }
+        frame->jumps |= flow & FLOW_DEFAULT;
+        break;
+    case STMT_LABEL:
+        frame->first = completes;
+        break;
+    default:
+        if (body) {
+            frame->first = completes;
+        }
+        break;
+    }
+    frame->jumps |= flow & FLOW_JUMPS;
+}
+
+static bool is_true(TSNode node) {
+    while (is_kind(node, "parenthesized_expression")) {
+        node = inner_child(node, true);
+    }
+    return is_kind(node, "true");
+}
+
+/* All parts of the statement are read. A `break` or `continue` counts as one that
+ * is reached, and a label as the one that it names: where that is not so, the
+ * statement counts as one that completes. */
+static uint8_t finish_statement(const struct cbm_java_flow_frame *frame) {
+    bool left = (frame->jumps & FLOW_BREAK) != 0;
+    bool labelled = (frame->jumps & FLOW_LABELLED) != 0;
+    bool completes = frame->first;
+    uint8_t jumps = frame->jumps & FLOW_JUMPS;
+    switch (frame->kind) {
+    case STMT_IF:
+        completes = !frame->has_second || frame->first || frame->second;
+        break;
+    case STMT_LABEL:
+        completes = frame->first || labelled;
+        break;
+    case STMT_LOOP: {
+        TSNode condition = field_of(frame->node, "condition");
+        bool endless = is_true(condition) ||
+                       (ts_node_is_null(condition) && is_kind(frame->node, "for_statement"));
+        bool tested = !is_kind(frame->node, "do_statement") || frame->first || labelled ||
+                      (frame->jumps & FLOW_CONTINUE) != 0;
+        completes = left || (!endless && tested);
+        jumps = (frame->jumps & FLOW_LABELLED) | (left ? FLOW_LEFT : 0);
+        break;
+    }
+    case STMT_EACH:
+        completes = true;
+        jumps = frame->jumps & FLOW_LABELLED;
+        break;
+    case STMT_TRY:
+        completes = (frame->first || frame->second) && frame->ends;
+        break;
+    case STMT_ARMS: /* without `default` no arm may be taken */
+        completes = frame->first || frame->second || (frame->jumps & FLOW_DEFAULT) == 0;
+        break;
+    case STMT_SWITCH:
+        completes = frame->first || left;
+        jumps = frame->jumps & (FLOW_CONTINUE | FLOW_LABELLED);
+        break;
+    default: /* an arm hands its `default` on */
+        jumps = frame->jumps;
+        break;
+    }
+    return jumps | (completes ? FLOW_COMPLETES : 0);
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+static _Atomic uint64_t g_flow_steps;
+void cbm_java_flow_test_reset(void) {
+    atomic_store(&g_flow_steps, 0);
+}
+uint64_t cbm_java_flow_test_steps(void) {
+    return atomic_load(&g_flow_steps);
+}
+#endif
+
+/* What `statement` can do. Every statement in it is read once and its answer
+ * kept, so asking for each level of a deep nest costs no more than asking once. */
+static uint8_t flow_of(cbm_java_scope_t *scope, TSNode statement) {
+    if (ts_node_is_null(statement)) {
+        return FLOW_COMPLETES;
+    }
+    TSTreeCursor cursor = ts_tree_cursor_new(statement);
+    int count = 0;
+    uint8_t flow = FLOW_COMPLETES;
+    for (bool done = false; !done;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+#ifdef CBM_ENABLE_TEST_SEAMS
+        atomic_fetch_add_explicit(&g_flow_steps, 1, memory_order_relaxed);
+#endif
+        uint8_t kind = ts_node_is_named(node) ? statement_kind(ts_node_type(node)) : STMT_LEAF;
+        const struct cbm_java_flow *kept = kind != STMT_LEAF && scope->flow_cap
+                                               ? flow_slot(scope->flows, scope->flow_cap, node.id)
+                                               : NULL;
+        if (kept && kept->id) {
+            flow = kept->flow;
+        } else if (kind != STMT_LEAF) {
+            if (!push_flow_frame(scope, &count, node, kind)) {
+                flow = FLOW_COMPLETES | FLOW_LEFT; /* no memory: nothing is handed on */
+                break;
+            }
+            if (ts_tree_cursor_goto_first_child(&cursor)) {
+                continue;
+            }
+            flow = finish_statement(&scope->flow_frames[--count]);
+            keep_flow(scope, node, flow);
+        } else {
+            flow = leaf_flow(node);
+        }
+        /* `node` is read: hand it to the statement around it, as far up as one is done. */
+        done = count == 0;
+        while (count > 0) {
+            struct cbm_java_flow_frame *frame = &scope->flow_frames[count - 1];
+            take_part(frame, ts_tree_cursor_current_node(&cursor),
+                      ts_tree_cursor_current_field_name(&cursor), flow);
+            if (ts_tree_cursor_goto_next_sibling(&cursor)) {
+                break;
+            }
+            (void)ts_tree_cursor_goto_parent(&cursor);
+            flow = finish_statement(frame);
+            keep_flow(scope, frame->node, flow);
+            done = --count == 0;
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    return flow;
+}
+
+bool cbm_java_completes(cbm_java_scope_t *scope, TSNode statement) {
+    return (flow_of(scope, statement) & FLOW_COMPLETES) != 0;
 }
 
 bool cbm_java_is_loop(TSNode node) {
@@ -91,32 +383,18 @@ bool cbm_java_is_loop(TSNode node) {
            is_kind(node, "for_statement");
 }
 
-/* A `break` in such a node ends the node, or something in it. */
-static bool keeps_its_breaks(TSNode node) {
-    return cbm_java_is_loop(node) || is_kind(node, "enhanced_for_statement") ||
-           is_kind(node, "switch_expression");
+bool cbm_java_ends_by_condition(cbm_java_scope_t *scope, TSNode loop) {
+    return cbm_java_is_loop(loop) && (flow_of(scope, loop) & FLOW_LEFT) == 0;
 }
 
-bool cbm_java_ends_by_condition(TSNode loop) {
-    TSNode body = cbm_java_is_loop(loop) ? field_of(loop, "body") : (TSNode){0};
-    if (ts_node_is_null(body)) {
-        return false;
+TSNode cbm_java_without_labels(cbm_java_scope_t *scope, TSNode statement) {
+    if (is_kind(statement, "labeled_statement") && (flow_of(scope, statement) & FLOW_LABELLED)) {
+        return (TSNode){0};
     }
-    bool left = false;
-    TSTreeCursor cursor = ts_tree_cursor_new(body);
-    bool more = true;
-    while (more && !left) {
-        TSNode node = ts_tree_cursor_current_node(&cursor);
-        left = is_kind(node, "break_statement");
-        if (!keeps_its_breaks(node) && ts_tree_cursor_goto_first_child(&cursor)) {
-            continue;
-        }
-        while (more && !ts_tree_cursor_goto_next_sibling(&cursor)) {
-            more = ts_tree_cursor_goto_parent(&cursor);
-        }
+    while (is_kind(statement, "labeled_statement")) {
+        statement = inner_child(statement, false);
     }
-    ts_tree_cursor_delete(&cursor);
-    return !left;
+    return statement;
 }
 
 static void join_lists(cbm_java_scope_t *scope, cbm_java_pattern_list_t *to,
@@ -389,7 +667,7 @@ void cbm_java_pattern_ranges(cbm_java_scope_t *scope, TSNode place, uint32_t blo
     ends_at(scope, no, end, range, context);
     uint32_t behind = ts_node_end_byte(place);
     if (!branches) {
-        if (behind < block_end && no.first >= 0 && cbm_java_ends_by_condition(place)) {
+        if (behind < block_end && no.first >= 0 && cbm_java_ends_by_condition(scope, place)) {
             also_in(scope, no, behind, block_end, range, context);
         }
         return;
@@ -399,11 +677,11 @@ void cbm_java_pattern_ranges(cbm_java_scope_t *scope, TSNode place, uint32_t blo
         also_in(scope, no, ts_node_start_byte(other), ts_node_end_byte(other), range, context);
     }
     /* Behind the `if`: what holds when the branch that leaves was not taken. */
-    if (behind < block_end && no.first >= 0 && !cbm_java_completes(body)) {
+    if (behind < block_end && no.first >= 0 && !cbm_java_completes(scope, body)) {
         also_in(scope, no, behind, block_end, range, context);
     }
     if (behind < block_end && yes.first >= 0 && !ts_node_is_null(other) &&
-        !cbm_java_completes(other)) {
+        !cbm_java_completes(scope, other)) {
         also_in(scope, yes, behind, block_end, range, context);
     }
 }

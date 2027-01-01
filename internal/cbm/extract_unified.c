@@ -3026,6 +3026,11 @@ static void java_enter_place(CBMExtractCtx *ctx, TSNode node, WalkState *state, 
     if (strcmp(kind, "block") == 0 || strcmp(kind, "constructor_body") == 0 ||
         strcmp(kind, "switch_block_statement_group") == 0) {
         block_end = ts_node_end_byte(node);
+    } else if (strcmp(kind, "labeled_statement") == 0) {
+        state->java_scope.arena = ctx->arena;
+        if (ts_node_is_null(cbm_java_without_labels(&state->java_scope, node))) {
+            block_end = 0;
+        }
     } else if (strstr(kind, "_statement")) {
         block_end = 0;
     }
