@@ -1850,7 +1850,8 @@ static int register_and_link_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *d
      * rule), judged on the path the def's node stores. */
     if (cbm_label_is_registry_symbol(def->label)) {
         if (cbm_def_props_typed_only(def->extra_props)) {
-            cbm_registry_add_typed_only(ctx->registry, def->qualified_name, def->label);
+            cbm_registry_add_typed_only(ctx->registry, def->qualified_name, def->label,
+                                        cbm_def_props_signature(def->extra_props));
         } else if (cbm_def_props_generated(def->extra_props)) {
             cbm_registry_add_qn_only(ctx->registry, def->qualified_name, def->label);
         } else {

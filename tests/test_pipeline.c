@@ -37714,6 +37714,103 @@ TEST(override_explicit_walks_to_nearest_declaring_ancestor) {
     PASS();
 }
 
+/* The typed OVERRIDE to a member signature binds only where the implementing
+ * class and the signature both sit in TypeScript or JavaScript files: a class
+ * of another language that reaches a TypeScript interface through an explicit
+ * base edge draws no edge to its signatures. */
+TEST(override_signature_rule_stays_in_its_language) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("test-proj", "/tmp/test");
+    ASSERT_NOT_NULL(gb);
+    const char *sig = "{\"generated\":\"signature\",\"typed_only\":\"true\"}";
+    int64_t port = cbm_gbuf_upsert_node(gb, "Interface", "Port", "p.Port", "p.ts", 1, 3, "{}");
+    int64_t port_stop =
+        cbm_gbuf_upsert_node(gb, "Method", "stop", "p.Port.stop", "p.ts", 2, 2, sig);
+    cbm_gbuf_insert_edge(gb, port, port_stop, "DEFINES_METHOD", "{}");
+    int64_t py = cbm_gbuf_upsert_node(gb, "Class", "PyImpl", "m.PyImpl", "m.py", 1, 5, "{}");
+    int64_t py_stop =
+        cbm_gbuf_upsert_node(gb, "Method", "stop", "m.PyImpl.stop", "m.py", 2, 3, "{}");
+    cbm_gbuf_insert_edge(gb, py, py_stop, "DEFINES_METHOD", "{}");
+    cbm_gbuf_insert_edge(gb, py, port, "INHERITS", "{}");
+    int64_t ts = cbm_gbuf_upsert_node(gb, "Class", "TsImpl", "t.TsImpl", "t.ts", 1, 5, "{}");
+    int64_t ts_stop =
+        cbm_gbuf_upsert_node(gb, "Method", "stop", "t.TsImpl.stop", "t.ts", 2, 3, "{}");
+    cbm_gbuf_insert_edge(gb, ts, ts_stop, "DEFINES_METHOD", "{}");
+    cbm_gbuf_insert_edge(gb, ts, port, "IMPLEMENTS", "{}");
+    atomic_int cancelled = 0;
+    cbm_pipeline_ctx_t ctx = {
+        .project_name = "test-proj",
+        .repo_path = "/tmp/test",
+        .gbuf = gb,
+        .cancelled = &cancelled,
+    };
+    (void)cbm_pipeline_override_explicit(&ctx);
+    int64_t target = 0;
+    int py_out = ovr_out(gb, py_stop, &target);
+    int ts_out = ovr_out(gb, ts_stop, &target);
+    bool ts_to_port = ts_out == 1 && target == port_stop;
+    cbm_gbuf_free(gb);
+    ASSERT_EQ(py_out, 0);
+    ASSERT_TRUE(ts_to_port);
+    PASS();
+}
+
+/* A class and an interface of `count` methods each, the names in opposite order:
+ * the work of matching them, and whether every method overrides its own. */
+static uint64_t ovr_match_work_for(int count, bool *all_bound) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("test-proj", "/tmp/test");
+    int64_t port = cbm_gbuf_upsert_node(gb, "Interface", "Port", "p.Port", "p.ts", 1, 2, "{}");
+    int64_t impl = cbm_gbuf_upsert_node(gb, "Class", "Impl", "p.Impl", "p.ts", 3, 4, "{}");
+    cbm_gbuf_insert_edge(gb, impl, port, "IMPLEMENTS", "{}");
+    int64_t *ids = calloc((size_t)count * 2, sizeof(*ids));
+    for (int i = 0; ids && i < count * 2; i++) {
+        bool own = i < count;
+        int k = own ? i : (count * 2) - 1 - i;
+        char name[32];
+        char qn[64];
+        snprintf(name, sizeof(name), "m%d", k);
+        snprintf(qn, sizeof(qn), "p.%s.m%d", own ? "Impl" : "Port", k);
+        /* Every other method of the interface is a marked signature. */
+        const char *props =
+            !own && k % 2 ? "{\"generated\":\"signature\",\"typed_only\":\"true\"}" : "{}";
+        ids[own ? k : count + k] =
+            cbm_gbuf_upsert_node(gb, "Method", name, qn, "p.ts", i, i, props);
+        cbm_gbuf_insert_edge(gb, own ? impl : port, ids[own ? k : count + k], "DEFINES_METHOD",
+                             "{}");
+    }
+    atomic_int cancelled = 0;
+    cbm_pipeline_ctx_t ctx = {
+        .project_name = "test-proj",
+        .repo_path = "/tmp/test",
+        .gbuf = gb,
+        .cancelled = &cancelled,
+    };
+    uint64_t start = cbm_test_override_match_work();
+    (void)cbm_pipeline_override_explicit(&ctx);
+    uint64_t work = cbm_test_override_match_work() - start;
+    *all_bound = ids != NULL;
+    for (int k = 0; ids && k < count; k++) {
+        int64_t target = 0;
+        *all_bound = *all_bound && ovr_out(gb, ids[k], &target) == 1 && target == ids[count + k];
+    }
+    free(ids);
+    cbm_gbuf_free(gb);
+    return work;
+}
+
+TEST(override_match_work_is_linear_in_the_methods) {
+    bool small_bound = false;
+    bool large_bound = false;
+    uint64_t small = ovr_match_work_for(200, &small_bound);
+    uint64_t large = ovr_match_work_for(400, &large_bound);
+    printf("  override match work %llu -> %llu (linear 2, quadratic 4)\n",
+           (unsigned long long)small, (unsigned long long)large);
+    ASSERT_TRUE(small_bound);
+    ASSERT_TRUE(large_bound);
+    ASSERT_GT((long long)small, 0);
+    ASSERT_LT((long long)large, (long long)small * 5 / 2);
+    PASS();
+}
+
 /* OVERRIDE edges from a method whose QN ends with src_suffix to one whose QN
  * ends with tgt_suffix, in the stored graph. */
 static int count_override_edges(cbm_store_t *s, const char *project, const char *src_suffix,
@@ -63125,6 +63222,8 @@ SUITE(pipeline_b) {
     RUN_TEST(implements_no_match);
     /* Usages pass (full pipeline integration) */
     RUN_TEST(override_explicit_walks_to_nearest_declaring_ancestor);
+    RUN_TEST(override_signature_rule_stays_in_its_language);
+    RUN_TEST(override_match_work_is_linear_in_the_methods);
     RUN_TEST(override_python_through_intermediate_class);
     RUN_TEST(python_crossfile_typed_field_calls_issue1277);
     RUN_TEST(python_crossfile_typed_field_calls_issue1277_parallel);

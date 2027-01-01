@@ -2063,6 +2063,9 @@ void cbm_free_tree_ptr(TSTree *tree);
 // Test-only: source bytes this thread has read to locate lines for the #1071
 // macro-invocation check, cumulative (#1735).
 uint64_t cbm_test_macro_line_scan_bytes(void);
+// Test-only: definitions this thread has visited settling the TypeScript member
+// signatures that share a qualified name, cumulative.
+uint64_t cbm_test_ts_member_settle_work(void);
 #endif
 
 // Reset the thread-local parser's internal state, releasing slab-allocated
