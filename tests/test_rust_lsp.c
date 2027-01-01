@@ -7173,6 +7173,67 @@ TEST(rustlsp_cargo_qn_root_is_external) {
     PASS();
 }
 
+/* Every form a dependency is written in, and the sections around them. */
+TEST(rustlsp_cargo_reads_every_dependency_form) {
+    CBMArena a;
+    cbm_arena_init(&a);
+    const char *toml = "[package]\n"
+                       "name = \"my-app\"\n"
+                       "[features]\n"
+                       "default = [\"a\",\n"
+                       "  \"b\"]\n"
+                       "extra = [\"[x]\"]\n"
+                       "[[bench]]\n"
+                       "name = \"speed\"\n"
+                       "# a comment [before] it\n"
+                       "[dependencies]\n"
+                       "plain = \"1\"\n"
+                       "table = { version = \"1\", features = [\n"
+                       "  \"f\",\n"
+                       "] }\n"
+                       "inherited = { workspace = true }\n"
+                       "dotted.workspace = true\n"
+                       "local.path = \"crates/local\"\n"
+                       "renamed = { package = \"other-name\", version = \"2\" }\n"
+                       "[dependencies.own-table]\n"
+                       "version = \"1\"\n"
+                       "[dependencies.own-path]\n"
+                       "path = \"crates/own-path\"\n"
+                       "[dev-dependencies.dev-table]\n"
+                       "version = \"1\"\n"
+                       "[dev-dependencies]\n"
+                       "dev-plain = \"1\"\n"
+                       "[build-dependencies]\n"
+                       "build-plain = \"1\"\n"
+                       "[target.'cfg(unix)'.dependencies]\n"
+                       "unix-only = \"1\"\n"
+                       "[workspace.dependencies]\n"
+                       "ws-dep = \"1\"\n";
+    CBMCargoManifest m;
+    cbm_cargo_parse(&a, toml, (int)strlen(toml), &m);
+    static const char *const external[] = {
+        "plain.x",     "table.x",     "inherited.x",   "dotted.x",    "renamed.x", "own_table.x",
+        "dev_table.x", "dev_plain.x", "build_plain.x", "unix_only.x", "ws_dep.x"};
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(external) / sizeof(external[0]); i++) {
+        if (!cbm_cargo_qn_root_is_external(&m, external[i])) {
+            printf("  not external: %s\n", external[i]);
+            wrong++;
+        }
+    }
+    static const char *const own[] = {"my_app.x", "local.x", "own_path.x", "a.x",
+                                      "b.x",      "speed.x", "f.x",        "other_name.x"};
+    for (size_t i = 0; i < sizeof(own) / sizeof(own[0]); i++) {
+        if (cbm_cargo_qn_root_is_external(&m, own[i])) {
+            printf("  external: %s\n", own[i]);
+            wrong++;
+        }
+    }
+    cbm_arena_destroy(&a);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 TEST(rustlsp_partial_cargo_parses_workspace) {
     CBMArena a; cbm_arena_init(&a);
     const char *toml =
@@ -8361,6 +8422,7 @@ void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_partial_hrtb_stripped);
     RUN_TEST(rustlsp_partial_cargo_parses_simple);
     RUN_TEST(rustlsp_cargo_qn_root_is_external);
+    RUN_TEST(rustlsp_cargo_reads_every_dependency_form);
     RUN_TEST(rustlsp_partial_cargo_parses_workspace);
     RUN_TEST(rustlsp_partial_cargo_handles_comments_and_quirks);
     RUN_TEST(rustlsp_partial_chalk_lite_clone_bound);

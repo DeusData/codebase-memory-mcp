@@ -25876,6 +25876,65 @@ static int rust_fallback_own_module_case(int pad_files) {
     PASS();
 }
 
+/* The places of a caller: a nested member in a folder with `-` that has only
+ * src/main.rs declares `utils` as a dev-dependency; its calls of `utils::f`
+ * from src, tests/, benches/ and an inline `mod tests` go to no project
+ * function, while crate `b`'s own `mod utils;` keeps its calls. */
+static int rust_fallback_caller_places_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_fallback_places_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml",
+                    "[workspace]\nmembers = [\"tools/bin-only\", \"b\"]\n[workspace.lints.rust]\n"
+                    "x = [\"a\",\n  \"b\"]\n");
+    write_temp_file(tmp, "tools/bin-only/Cargo.toml",
+                    "[package]\nname = \"bin-only\"\nversion = \"0.1.0\"\n[[bench]]\nname = "
+                    "\"speed\"\n[dev-dependencies.utils]\nversion = \"1\"\n");
+    write_temp_file(
+        tmp, "tools/bin-only/src/main.rs",
+        "fn main() {\n    utils::f();\n}\n\n#[cfg(test)]\nmod tests {\n"
+        "    use utils::f;\n\n    #[test]\n    fn inline() {\n        f();\n    }\n}\n");
+    write_temp_file(tmp, "tools/bin-only/tests/it.rs", "#[test]\nfn it() {\n    utils::f();\n}\n");
+    write_temp_file(tmp, "tools/bin-only/benches/speed.rs", "fn bench() {\n    utils::f();\n}\n");
+    write_temp_file(tmp, "b/Cargo.toml", "[package]\nname = \"b\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "b/src/lib.rs",
+                    "pub mod utils;\n\npub fn from_root() {\n    utils::f();\n}\n");
+    write_temp_file(tmp, "b/src/utils.rs", "pub fn f() {}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_fallback_places.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    const char *target = ".b.src.utils.f";
+    int main_call = rust_nested_edge_count(s, project, "main", "f", target, false);
+    int inline_call = rust_nested_edge_count(s, project, "inline", "f", target, false);
+    int it_call = rust_nested_edge_count(s, project, "it", "f", target, false);
+    int bench_call = rust_nested_edge_count(s, project, "bench", "f", target, false);
+    int own = rust_nested_edge_count(s, project, "from_root", "f", target, false);
+    if (main_call || inline_call || it_call || bench_call || own != 1) {
+        printf("  rust fallback places (pad %d): main=%d inline=%d it=%d bench=%d own=%d\n",
+               pad_files, main_call, inline_call, it_call, bench_call, own);
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(main_call, 0);
+    ASSERT_EQ(inline_call, 0);
+    ASSERT_EQ(it_call, 0);
+    ASSERT_EQ(bench_call, 0);
+    ASSERT_EQ(own, 1);
+    PASS();
+}
+
+TEST(pipeline_rust_fallback_caller_places) {
+    return rust_fallback_caller_places_case(0);
+}
+
+TEST(pipeline_rust_fallback_caller_places_parallel) {
+    return rust_fallback_caller_places_case(60);
+}
+
 TEST(pipeline_rust_fallback_own_module) {
     return rust_fallback_own_module_case(0);
 }
@@ -63775,6 +63834,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_bare_call_other_crate);
     RUN_TEST(pipeline_rust_bare_call_other_crate_parallel);
     RUN_TEST(pipeline_rust_fallback_guard);
+    RUN_TEST(pipeline_rust_fallback_caller_places);
+    RUN_TEST(pipeline_rust_fallback_caller_places_parallel);
     RUN_TEST(pipeline_rust_fallback_own_module);
     RUN_TEST(pipeline_rust_fallback_own_module_parallel);
     RUN_TEST(pipeline_rust_fallback_hyphen_crate);

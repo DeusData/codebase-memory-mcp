@@ -144,20 +144,35 @@ static int parse_dep_entry(CBMArena* a, const char* s, int len, int from,
     if (from >= len || s[from] == '[') return from;
     const char* key = NULL;
     from = parse_key(a, s, len, from, &key);
+    /* A dotted key names the dependency before its first dot:
+     * `x.workspace = true`, `x.path = "../x"`. */
+    const char* dotted = NULL;
+    if (from < len && s[from] == '.') {
+        from = parse_key(a, s, len, from + 1, &dotted);
+    }
     from = skip_ws_and_comment(s, len, from);
     if (from < len && s[from] == '=') {
         from++;
         from = skip_ws_and_comment(s, len, from);
     }
     const char* path_val = NULL;
-    if (from < len && s[from] == '{') {
-        /* Inline table — scan for `path = "..."`. */
+    if (dotted) {
+        if (strcmp(dotted, "path") == 0) {
+            from = parse_string(a, s, len, from, &path_val);
+        } else {
+            from = skip_value(s, len, from);
+        }
+    } else if (from < len && s[from] == '{') {
+        /* Inline table — scan for `path = "..."`, within the table's own
+         * bounds (a `features = [` array may run over lines). */
+        int end = skip_value(s, len, from);
         int depth = 1;
         from++;
-        while (from < len && depth > 0) {
+        while (from < end && depth > 0) {
             from = skip_ws_and_comment(s, len, from);
-            if (from >= len) break;
+            if (from >= end) break;
             char c = s[from];
+            if (c == '\n' || c == '\r') { from++; continue; }
             if (c == '}') { depth--; from++; continue; }
             if (c == ',') { from++; continue; }
             /* sub-key */
@@ -174,6 +189,7 @@ static int parse_dep_entry(CBMArena* a, const char* s, int len, int from,
                 from = skip_value(s, len, from);
             }
         }
+        from = end;
     } else {
         from = skip_value(s, len, from);
     }
@@ -249,6 +265,46 @@ static int parse_workspace_kv(CBMArena* a, const char* s, int len, int from,
     return from;
 }
 
+/* Whether `section` is a table of dependencies: `dependencies`,
+ * `dev-dependencies`, `build-dependencies`, `workspace.dependencies`, or one
+ * of them for a target (`target.'cfg(unix)'.dependencies`). */
+static bool cargo_deps_table(const char* section, size_t n) {
+    static const char* const tables[] = {"dependencies", "dev-dependencies",
+        "build-dependencies"};
+    for (size_t i = 0; i < sizeof(tables) / sizeof(tables[0]); i++) {
+        size_t t = strlen(tables[i]);
+        if (n == t && strncmp(section, tables[i], t) == 0) return true;
+        if (n > t && section[n - t - 1] == '.' && strncmp(section + n - t, tables[i], t) == 0 &&
+            (strncmp(section, "target.", 7) == 0 || strncmp(section, "workspace.", 10) == 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* `[dependencies.x]`: the dependency `x` of a table of its own, or NULL. */
+static const char* cargo_deps_subtable(const char* section) {
+    const char* dot = strrchr(section, '.');
+    return dot && dot[1] && cargo_deps_table(section, (size_t)(dot - section)) ? dot + 1 : NULL;
+}
+
+/* One `key = value` of a section that is not read, the value whole (a
+ * multi-line array too); at least the rest of the line. */
+static int skip_kv(CBMArena* a, const char* s, int len, int from) {
+    int start = from;
+    const char* key = NULL;
+    from = parse_key(a, s, len, from, &key);
+    while (from < len && s[from] == '.') from = parse_key(a, s, len, from + 1, &key);
+    from = skip_ws_and_comment(s, len, from);
+    if (from < len && s[from] == '=') {
+        from = skip_value(s, len, from + 1);
+    }
+    if (from == start) {
+        while (from < len && s[from] != '\n') from++;
+    }
+    return from;
+}
+
 void cbm_cargo_parse(CBMArena* arena, const char* src, int src_len,
     CBMCargoManifest* out) {
     if (!arena || !src || !out) return;
@@ -266,6 +322,12 @@ void cbm_cargo_parse(CBMArena* arena, const char* src, int src_len,
             const char* hdr = NULL;
             from = parse_section(arena, src, src_len, from, &hdr);
             section = hdr ? hdr : "";
+            const char* sub = cargo_deps_subtable(section);
+            if (sub && out->dep_count < CBM_CARGO_MAX_DEPS) {
+                out->deps[out->dep_count].name = sub;
+                out->deps[out->dep_count].path = NULL;
+                out->dep_count++;
+            }
             continue;
         }
         if (!section) {
@@ -276,16 +338,23 @@ void cbm_cargo_parse(CBMArena* arena, const char* src, int src_len,
             from = parse_package_kv(arena, src, src_len, from, out);
         } else if (strcmp(section, "workspace") == 0) {
             from = parse_workspace_kv(arena, src, src_len, from, out);
-        } else if (strcmp(section, "dependencies") == 0 ||
-                   strcmp(section, "dev-dependencies") == 0 ||
-                   strcmp(section, "build-dependencies") == 0 ||
-                   strcmp(section, "workspace.dependencies") == 0) {
+        } else if (cargo_deps_table(section, strlen(section))) {
             from = parse_dep_entry(arena, src, src_len, from, out);
-        } else {
-            /* Section we don't care about — skip the line. */
-            while (from < src_len && src[from] != '\n' && src[from] != '[') {
-                from++;
+        } else if (cargo_deps_subtable(section)) {
+            /* `[dependencies.x]`: its `path` is the dependency's */
+            const char* key = NULL;
+            int kv = parse_key(arena, src, src_len, from, &key);
+            kv = skip_ws_and_comment(src, src_len, kv);
+            if (key && strcmp(key, "path") == 0 && kv < src_len && src[kv] == '=' &&
+                out->dep_count > 0) {
+                kv = skip_ws_and_comment(src, src_len, kv + 1);
+                from = parse_string(arena, src, src_len, kv, &out->deps[out->dep_count - 1].path);
+            } else {
+                from = skip_kv(arena, src, src_len, from);
             }
+        } else {
+            /* A section we do not read: whole values, arrays over lines too. */
+            from = skip_kv(arena, src, src_len, from);
         }
     }
 }

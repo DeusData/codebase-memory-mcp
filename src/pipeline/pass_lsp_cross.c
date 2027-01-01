@@ -6731,6 +6731,9 @@ typedef struct {
     CBMCargoManifest *out;
     CBMCargoManifest member; /* one member's manifest, parsed in turn */
     const CBMHashTable *pkgmap;
+    void **modules; /* the package map's modules, sorted before they are read */
+    int module_count;
+    int module_cap;
 } pxc_member_deps_t;
 
 /* Whether a crate of the project is called `name` (`-` and `_` alike). */
@@ -6750,10 +6753,30 @@ static bool pxc_project_crate(const CBMHashTable *pkgmap, const char *name) {
  * module `<project>.<dir>.src.lib`): its registry dependencies join the
  * project's. A path dependency or one that names a crate of the project is
  * the project's own. */
-static void pxc_merge_member_deps(const char *key, void *value, void *userdata) {
+/* Collect the package map's modules (cbm_ht_foreach). */
+static void pxc_collect_module(const char *key, void *value, void *userdata) {
     (void)key;
     pxc_member_deps_t *m = userdata;
-    const char *qn = value;
+    if (m->module_count == m->module_cap) {
+        int want = m->module_cap ? m->module_cap * 2 : CBM_SZ_64;
+        void **grown = cbm_arena_alloc(m->arena, (size_t)want * sizeof(*grown));
+        if (!grown) {
+            return;
+        }
+        if (m->module_count) {
+            memcpy(grown, m->modules, (size_t)m->module_count * sizeof(*grown));
+        }
+        m->modules = grown;
+        m->module_cap = want;
+    }
+    m->modules[m->module_count++] = value;
+}
+
+static int pxc_module_cmp(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static void pxc_merge_member_deps(pxc_member_deps_t *m, const char *qn) {
     const char *project = m->ctx->project_name;
     size_t plen = project ? strlen(project) : 0;
     size_t n = qn ? strlen(qn) : 0;
@@ -6777,7 +6800,12 @@ static void pxc_merge_member_deps(const char *key, void *value, void *userdata) 
     if (member_module && pxc_parse_cargo_file(path, m->arena, &m->member)) {
         for (int i = 0; i < m->member.dep_count; i++) {
             const CBMCargoDep *d = &m->member.deps[i];
-            if (!d->name || d->path || pxc_project_crate(m->pkgmap, d->name)) {
+            bool own = !d->name || d->path || pxc_project_crate(m->pkgmap, d->name);
+            for (int k = 0; !own && k < m->member.dep_count; k++) {
+                own = m->member.deps[k].path && m->member.deps[k].name &&
+                      strcmp(m->member.deps[k].name, d->name) == 0;
+            }
+            if (own) {
                 continue;
             }
             CBMCargoManifest *o = m->out;
@@ -6830,7 +6858,17 @@ bool cbm_pxc_build_rust_manifest(const cbm_pipeline_ctx_t *ctx, CBMArena *marena
         members->arena = marena;
         members->out = root;
         members->pkgmap = pkgmap;
-        cbm_ht_foreach(pkgmap, pxc_merge_member_deps, members);
+        members->modules = NULL;
+        members->module_count = 0;
+        members->module_cap = 0;
+        cbm_ht_foreach(pkgmap, pxc_collect_module, members);
+        if (members->module_count > 1) {
+            qsort(members->modules, (size_t)members->module_count, sizeof(*members->modules),
+                  pxc_module_cmp);
+        }
+        for (int i = 0; i < members->module_count; i++) {
+            pxc_merge_member_deps(members, members->modules[i]);
+        }
     }
     if (!have && root->member_dep_count == 0) {
         return false;
