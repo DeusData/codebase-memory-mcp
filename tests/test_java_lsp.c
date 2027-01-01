@@ -570,6 +570,148 @@ TEST(jlsp_inherited_lookup_once_per_file) {
     PASS();
 }
 
+/* With arguments the count alone does not decide between a nearer varargs
+ * method and a farther fixed one: ("a", "b") cannot go to add(int, int)
+ * (javac: no phase 1 method applies, phase 3 takes Doc.add). With no
+ * arguments it does (phase 1: Base.add()). */
+TEST(jlsp_inherited_fixed_needs_the_count_alone) {
+    const char *src = "class Base { void add(int a, int b) {} void add() {} }\n"
+                      "class Doc extends Base { void add(String... s) {} }\n"
+                      "class Main {\n"
+                      "  void two(Doc d) { d.add(\"a\", \"b\"); }\n"
+                      "  void none(Doc d) { d.add(); }\n"
+                      "}\n";
+    CBMFileResult *r = extract_java(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(find_resolved(r, "two", "Base.add"), -1);
+    ASSERT_GTE(require_resolved(r, "none", "Base.add"), 0);
+    ASSERT_EQ(find_resolved(r, "none", "Doc.add"), -1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A comment among the arguments is no argument. */
+TEST(jlsp_comment_is_no_argument) {
+    const char *src = "class L extends java.util.ArrayList<String> {\n"
+                      "  void add(String a, String b) {}\n"
+                      "}\n"
+                      "class Main { void c(L l) { l.add(\"a\", /* why */ \"b\"); } }\n";
+    CBMFileResult *r = extract_java(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "Main.c", "L.add"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* `this.out` in an explicit record constructor is the record's component,
+ * not a field of the class around it. */
+TEST(jlsp_this_record_component) {
+    const char *src = "class Json { String write() { return \"\"; } }\n"
+                      "class Sink { String write() { return \"\"; } }\n"
+                      "public class Main {\n"
+                      "  Sink out = new Sink();\n"
+                      "  record R(Json out) {\n"
+                      "    R(Json out) { this.out = out; this.out.write(); }\n"
+                      "  }\n"
+                      "}\n";
+    CBMFileResult *r = extract_java(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "Main.R.R", "Json.write"), 0);
+    ASSERT_EQ(find_resolved(r, "Main.R.R", "Sink.write"), -1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A local declared in one group of a `switch` is in scope in the later
+ * groups (JLS 6.3: the rest of the switch block), a pattern variable is not. */
+TEST(jlsp_switch_group_local_reaches_later_groups) {
+    const char *src = "class Foo { void go() {} }\n"
+                      "class Dog { void bark() {} }\n"
+                      "class Cat {}\n"
+                      "class Main {\n"
+                      "  void s(Object o) {\n"
+                      "    switch (o) {\n"
+                      "      case Dog d: Foo x = new Foo(); d.bark(); break;\n"
+                      "      case Cat c: x = new Foo(); x.go(); break;\n"
+                      "      default: break;\n"
+                      "    }\n"
+                      "  }\n"
+                      "}\n";
+    CBMFileResult *r = extract_java(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "Main.s", "Foo.go"), 0);
+    ASSERT_GTE(require_resolved(r, "Main.s", "Dog.bark"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* The work of one extraction of `n` guard statements, each handing a pattern
+ * variable to the rest of the block, with a call after each. */
+static uint64_t jlsp_guard_work(int n) {
+    size_t cap = 256 * 1024;
+    char *src = malloc(cap);
+    size_t at = (size_t)snprintf(src, cap,
+                                 "class F {}\nclass G { void h() {} }\nclass Main {\n"
+                                 "  void use(Object o, G g) {\n");
+    for (int i = 0; i < n; i++)
+        at += (size_t)snprintf(src + at, cap - at,
+                               "    if (!(o instanceof F f%d)) return;\n    g.h();\n", i);
+    snprintf(src + at, cap - at, "  }\n}\n");
+    (void)cbm_lsp_work_take();
+    CBMFileResult *r = extract_java(src);
+    uint64_t work = cbm_lsp_work_take();
+    if (r)
+        cbm_free_result(r);
+    free(src);
+    return work;
+}
+
+/* The work of one extraction of a chain of `n` terms `x + x + ... + x` of an
+ * int, whose type a `var` takes. */
+static uint64_t jlsp_plus_work(int n) {
+    size_t cap = 64 * 1024;
+    char *src = malloc(cap);
+    size_t at = (size_t)snprintf(src, cap, "class Main {\n  void use(int x) {\n    var s = x");
+    for (int i = 1; i < n; i++)
+        at += (size_t)snprintf(src + at, cap - at, " + x");
+    snprintf(src + at, cap - at, ";\n  }\n}\n");
+    (void)cbm_lsp_work_take();
+    CBMFileResult *r = extract_java(src);
+    uint64_t work = cbm_lsp_work_take();
+    if (r)
+        cbm_free_result(r);
+    free(src);
+    return work;
+}
+#endif
+
+/* Pattern variables of many guard statements do not make each lookup walk
+ * one scope frame per variable: twice the guards, about twice the work. */
+TEST(jlsp_pattern_frames_grow_linearly) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    uint64_t few = jlsp_guard_work(200);
+    uint64_t many = jlsp_guard_work(400);
+    printf("  [guard work] 200 guards %llu, 400 guards %llu\n", (unsigned long long)few,
+           (unsigned long long)many);
+    ASSERT_TRUE(many < 3 * few);
+#endif
+    PASS();
+}
+
+/* Each operand of a chain of `+` is evaluated once: twice the terms, about
+ * twice the work. */
+TEST(jlsp_plus_chain_grows_linearly) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    uint64_t few = jlsp_plus_work(12);
+    uint64_t many = jlsp_plus_work(24);
+    printf("  [plus work] 12 terms %llu, 24 terms %llu\n", (unsigned long long)few,
+           (unsigned long long)many);
+    ASSERT_TRUE(many < 3 * few);
+#endif
+    PASS();
+}
+
 TEST(jlsp_inherited_fixed_before_array) {
     const char *src = "class Base { void text() {} }\n"
                       "class Doc extends Base { void text(String[] args) {} }\n"
@@ -2272,6 +2414,12 @@ void suite_java_lsp(void) {
     RUN_TEST(jlsp_inherited_overload_arity);
     RUN_TEST(jlsp_inherited_fixed_before_array);
     RUN_TEST(jlsp_inherited_lookup_once_per_file);
+    RUN_TEST(jlsp_inherited_fixed_needs_the_count_alone);
+    RUN_TEST(jlsp_comment_is_no_argument);
+    RUN_TEST(jlsp_this_record_component);
+    RUN_TEST(jlsp_switch_group_local_reaches_later_groups);
+    RUN_TEST(jlsp_pattern_frames_grow_linearly);
+    RUN_TEST(jlsp_plus_chain_grows_linearly);
     RUN_TEST(jlsp_local_override_and_varargs);
     RUN_TEST(jlsp_project_varargs_before_seed);
     RUN_TEST(jlsp_inherited_through_chain);
