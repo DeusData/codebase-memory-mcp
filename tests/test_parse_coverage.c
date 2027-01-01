@@ -1859,6 +1859,24 @@ TEST(cpp_reflection_splices_parse_issue3702) {
     PASS();
 }
 
+extern const TSLanguage *tree_sitter_cpp(void);
+
+TEST(cpp_splice_open_before_greater_issue3702) {
+    // Even during error recovery, [:> must leave the opening bracket on its own.
+    const char *src = "int x = [:>r:];";
+    TSParser *parser = ts_parser_new();
+    ASSERT_NOT_NULL(parser);
+    ASSERT_TRUE(ts_parser_set_language(parser, tree_sitter_cpp()));
+    TSTree *tree = ts_parser_parse_string(parser, NULL, src, (uint32_t)strlen(src));
+    ASSERT_NOT_NULL(tree);
+    uint32_t start = (uint32_t)(strchr(src, '[') - src);
+    TSNode bracket = ts_node_descendant_for_byte_range(ts_tree_root_node(tree), start, start + 1);
+    ASSERT_STR_EQ(ts_node_type(bracket), "[");
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    PASS();
+}
+
 /* #3233: an explicit instantiation of a class template has no declarator,
  * `template struct ui::Builder<&ui::on_click>;`; it got a MISSING identifier. */
 TEST(cpp_class_explicit_instantiation_parses_issue3233) {
@@ -3515,6 +3533,7 @@ SUITE(parse_coverage) {
     RUN_TEST(rust_attribute_on_tuple_element_parses_issue3237);
     RUN_TEST(cpp_global_subscript_parses_issue3702);
     RUN_TEST(cpp_reflection_splices_parse_issue3702);
+    RUN_TEST(cpp_splice_open_before_greater_issue3702);
     RUN_TEST(cpp_class_explicit_instantiation_parses_issue3233);
     RUN_TEST(cpp_empty_brace_default_argument_parses_issue2482);
     RUN_TEST(cpp_empty_brace_default_keeps_broken_file_issue2482);
