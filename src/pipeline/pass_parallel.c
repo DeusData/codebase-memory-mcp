@@ -3049,6 +3049,10 @@ static bool emit_service_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
                               const char **imp_keys, const char **imp_vals, int imp_count,
                               bool suppress_plain_calls, const char *route_mount,
                               CBMLanguage lang) {
+    /* MUST match pass_calls.c emit_classified_edge. */
+    if (cbm_pipeline_call_is_an_element(call, lang)) {
+        return !suppress_plain_calls && emit_normal_calls_edge(gbuf, source, target, call, res);
+    }
     cbm_svc_kind_t svc = cbm_service_pattern_match_in_project(
         res->qualified_name, target ? target->name : NULL,
         target && res->qualified_name && strcmp(target->qualified_name, res->qualified_name) == 0
@@ -4944,6 +4948,9 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
             if (semantic_reference &&
                 !cbm_pipeline_usage_allows_semantic_reference(usage, semantic_reference)) {
                 semantic_reference = NULL;
+            }
+            if (cbm_pipeline_reference_is_an_element_called(semantic_reference)) {
+                continue;
             }
             if (cbm_pipeline_emit_grpc_stub(
                     ws->local_edge_buf, src, semantic_reference, usage->ref_name,

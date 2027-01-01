@@ -5435,9 +5435,16 @@ static void pxc_ts_check_jsx_locals(const CBMImportArray *imports, CBMResolvedCa
     if (!imports->count)
         return;
     int kept = 0;
+    bool dropped = false; /* the row before this one */
     for (int i = 0; i < out->count; ++i) {
         const CBMResolvedCall *row = &out->items[i];
-        if (row->strategy && strcmp(row->strategy, "lsp_ts_jsx") == 0 && row->callee_qn) {
+        /* a called element's second row says so at its name, right behind the call */
+        if (dropped && row->strategy && strcmp(row->strategy, "lsp_ts_jsx_called") == 0)
+            continue;
+        dropped = false;
+        if (row->strategy && row->callee_qn &&
+            (strcmp(row->strategy, "lsp_ts_jsx") == 0 ||
+             strcmp(row->strategy, "lsp_ts_jsx_class") == 0)) {
             const char *name = pxc_import_leaf(row->callee_qn);
             bool imported = false;
             for (int j = 0; name && j < imports->count; ++j) {
@@ -5448,6 +5455,7 @@ static void pxc_ts_check_jsx_locals(const CBMImportArray *imports, CBMResolvedCa
                     break;
                 }
             }
+            dropped = imported;
             if (imported)
                 continue;
         }
@@ -5538,7 +5546,7 @@ static bool pxc_ts_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     cbm_run_ts_lsp_cross_with_registry_scoped(
         w->scratch, f->source, f->source_len, f->module_qn, pxc_ts_symbol_scope(f, w->scratch), js,
         jsx, dts, w->reg, ts_defs, ts_def_count, f->imp_keys, imports.modules, imports.names,
-        f->imp_count, f->result->cached_tree, &f->result->usages, w->out);
+        f->imp_count, f->result->cached_tree, &f->result->calls, w->out);
     cbm_free(CBM_MEM_CLASS_EXTRACT, ts_filtered);
     if (jsx)
         pxc_ts_check_jsx_locals(&f->result->imports, w->out);
@@ -5554,7 +5562,7 @@ static bool pxc_ts_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
     cbm_run_ts_lsp_cross_scoped(w->scratch, f->source, f->source_len, f->module_qn,
                                 pxc_ts_symbol_scope(f, w->scratch), js, jsx, dts, w->defs,
                                 w->def_count, f->imp_keys, imports.modules, imports.names,
-                                f->imp_count, f->result->cached_tree, &f->result->usages, w->out);
+                                f->imp_count, f->result->cached_tree, &f->result->calls, w->out);
     if (jsx)
         pxc_ts_check_jsx_locals(&f->result->imports, w->out);
     return true;

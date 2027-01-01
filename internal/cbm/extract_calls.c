@@ -5723,7 +5723,8 @@ static TSNode terminal_callee_leaf(const CBMExtractCtx *ctx, TSNode expr);
 // invocation descriptor so its terminal leaf is no USAGE by its name: `Part` alone names
 // anything, and only the resolver can say which one it is. Closing tags (`</Ns.Part>`) emit no
 // second CALLS edge, but still consume their leaf. A bare `<App />` names what it uses: where that
-// is an object (`const App = memo(...)`), no call can be drawn, and the use is what is left.
+// is an object (`const App = memo(...)`), no call can be drawn, and the use is what is left. So it
+// is where the resolver does not find App (`const { App } = await import('./app')`).
 static CBMInvocationDescriptor extract_jsx_component_ref(CBMExtractCtx *ctx, TSNode node,
                                                          const char *kind,
                                                          const char *enclosing_func_qn) {
@@ -5756,10 +5757,9 @@ static CBMInvocationDescriptor extract_jsx_component_ref(CBMExtractCtx *ctx, TSN
             call.requires_lsp_resolution = true;
             cbm_calls_push(&ctx->result->calls, ctx->arena, call);
         }
-        if (!is_member) {
-            return invocation;
-        }
-        invocation.kind = is_closing ? CBM_INVOCATION_PRIMARY : CBM_INVOCATION_ELEMENT;
+        invocation.kind = is_closing  ? CBM_INVOCATION_PRIMARY
+                          : is_member ? CBM_INVOCATION_ELEMENT
+                                      : CBM_INVOCATION_ELEMENT_NAME;
         invocation.site = node;
         invocation.callee_name = name;
         invocation.raw_call_emitted = true;

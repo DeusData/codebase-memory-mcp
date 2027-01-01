@@ -109,6 +109,7 @@ typedef struct {
     bool is_object; // Kotlin `object`/`companion object` singleton (member calls are static)
     bool is_seed;   // registered by a language seed (stdlib, frameworks), not from project source
     bool is_undeclared; // C++ per-file: only a method defined outside the class names it here
+    bool is_alias;      // TS: `type Foo = ..` of the file itself, and no class or interface Foo
 
     // --- TS-specific fields (NULL/empty for non-TS types — backward compatible) ---
     // TS interfaces / object types may be callable: `interface F { (x:number): string }`.

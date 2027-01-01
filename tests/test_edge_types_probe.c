@@ -728,6 +728,282 @@ TEST(usage_jsx_part_outside_of_functions_parallel) {
     PASS();
 }
 
+/* The CALLS and USAGE edges of a few files are exactly these, and no element gives a
+ * CALL_REFERENCE. Indexed on the sequential and on the parallel route. */
+static int et_tsx_edges(const EtFile *files, int n, const EtLink *calls, int ncalls,
+                        const EtLink *uses, int nuses) {
+    int ok = 1;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        EtProj lp;
+        cbm_store_t *store =
+            parallel ? et_index_parallel(&lp, files, n) : et_index_files(&lp, files, n);
+        ok = et_links_exact(store, lp.project, "CALLS", NULL, calls, ncalls) && ok;
+        ok = et_links_exact(store, lp.project, "USAGE", NULL, uses, nuses) && ok;
+        ok = et_links_exact(store, lp.project, "CALL_REFERENCE", NULL, NULL, 0) && ok;
+        et_cleanup(&lp, store);
+    }
+    return ok;
+}
+
+#define ET_COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+/* `const App = () => ..` at the top of a file is the definition that its elements name.
+ * A parameter or an inner constant of the name hides it, and an object is used. The
+ * definitions of an index file are named after its folder. */
+TEST(calls_jsx_of_the_files_own_constant) {
+    static const EtFile files[] = {
+        {"own.tsx", "const App = () => <i />;\nconst Obj = wrap(() => <i />);\n"
+                    "export function page() { return <App />; }\n"
+                    "export function object() { return <Obj />; }\n"
+                    "export function given(App: any) { return <App />; }\n"
+                    "export function inner() { const App = pick(); return <App />; }\n"},
+        {"site/index.tsx", "function Top() { return <i />; }\nconst Low = () => <i />;\n"
+                           "export function site() { return <Top />; }\n"
+                           "export function foot() { return <Low />; }\n"},
+        {"other.tsx", "export function App() { return <u />; }\n"},
+    };
+    static const EtLink calls[] = {{"own.tsx", "page", "own.tsx", "App"},
+                                   {"site/index.tsx", "site", "site/index.tsx", "Top"},
+                                   {"site/index.tsx", "foot", "site/index.tsx", "Low"}};
+    static const EtLink uses[] = {{"own.tsx", "object", "own.tsx", "Obj"}};
+    ASSERT_TRUE(et_tsx_edges(files, ET_COUNT(files), calls, 3, uses, 1));
+    PASS();
+}
+
+/* `<App />` outside of every function: in `render(..)`, as a constant, in a route table, in
+ * a wrapped component, in the same file as its constant. The source is the module, or the
+ * member or field that holds it. An object is used, a parameter hides the component, and
+ * names that are not there, a package's and HTML's have no edge. */
+TEST(calls_jsx_outside_of_functions) {
+#define ET_UI "import { App, Shown, Obj } from './ui';\n"
+    static const EtFile files[] = {
+        {"ui/parts.tsx", "import { wrap } from 'lib';\nexport function App() { return <i />; }\n"
+                         "export const Obj = wrap(() => <b />);\n"
+                         "export default function Main() { return <i />; }\n"},
+        {"ui/index.ts", "export { App, App as Shown, Obj } from './parts';\n"},
+        {"other.tsx", "export function Shown() { return <u />; }\n"
+                      "export function Gone() { return <u />; }\n"
+                      "export function Q() { return <u />; }\n"},
+        {"main.tsx", ET_UI "createRoot(document.body).render(<Strict><App /></Strict>);\n"},
+        {"routes.tsx", ET_UI "export const r = [{ element: <Shown /> }, { element: <Obj /> }];\n"},
+        {"constant.tsx", "import Any from './ui/parts';\nexport const shown = <Any />;\n"},
+        {"renamed.tsx", "import { App as Q } from './ui';\nmount(<Q />);\n"},
+        {"wrapped.tsx", ET_UI "export const W = wrap(() => <App />);\n"},
+        {"member.tsx", ET_UI "export const page = { body: { render() { return <App />; } } };\n"},
+        {"field.tsx", ET_UI "export class Panel { field = () => <App />; }\n"},
+        {"same.tsx", "const Root = () => <i />;\nmount(<Root />);\n"},
+        {"hidden.tsx", ET_UI "items.map((App) => <App />);\n"},
+        {"none.tsx", "import { Gone } from './ui';\nimport { App } from '@x/ui';\n"
+                     "mount(<div><Gone /><App /></div>);\n"},
+    };
+#undef ET_UI
+    static const EtLink calls[] = {
+        {"main.tsx", "main.tsx", "ui/parts.tsx", "App"},
+        {"routes.tsx", "routes.tsx", "ui/parts.tsx", "App"},
+        {"constant.tsx", "constant.tsx", "ui/parts.tsx", "Main"},
+        {"renamed.tsx", "renamed.tsx", "ui/parts.tsx", "App"},
+        {"wrapped.tsx", "wrapped.tsx", "ui/parts.tsx", "App"},
+        {"member.tsx", "render", "ui/parts.tsx", "App"},
+        {"field.tsx", "field", "ui/parts.tsx", "App"},
+        {"same.tsx", "same.tsx", "same.tsx", "Root"},
+    };
+    static const EtLink uses[] = {
+        {"routes.tsx", "routes.tsx", "ui/parts.tsx", "Obj"},
+        {"field.tsx", "field.tsx", "field.tsx", "field"},
+    };
+    ASSERT_TRUE(et_tsx_edges(files, ET_COUNT(files), calls, ET_COUNT(calls), uses, ET_COUNT(uses)));
+    PASS();
+}
+
+/* The element of a class makes an instance of it, as `new App()` does, bare or behind a
+ * namespace, in a function or outside. The element decides, not the base class. */
+TEST(calls_jsx_of_a_class) {
+    static const EtFile files[] = {
+        {"ui/parts.tsx", "export class App extends Component { render() { return <b />; } }\n"
+                         "export class Plain {}\nexport interface Shape { size: number }\n"},
+        {"ui/index.ts", "export { App, App as Shown, Plain } from './parts';\n"},
+        {"bare.tsx", "import { App, Shown, Plain } from './ui';\nmount(<App />);\n"
+                     "export function inside() { return <App />; }\n"
+                     "export function renamed() { return <Shown />; }\n"
+                     "export function plain() { return <Plain />; }\n"},
+        {"dotted.tsx", "import * as Ui from './ui';\nmount(<Ui.App />);\n"
+                       "export function part() { return <Ui.Shown />; }\n"},
+        {"own.tsx", "class Own extends Component {}\nexport function own() { return <Own />; }\n"},
+        {"site/index.tsx", "class Top extends Component {}\n"
+                           "export function site() { return <Top />; }\n"},
+        {"none.tsx", "import { Shape } from './ui/parts';\n"
+                     "export function none() { return <Shape />; }\n"},
+    };
+    static const EtLink calls[] = {
+        {"bare.tsx", "bare.tsx", "ui/parts.tsx", "App"},
+        {"bare.tsx", "inside", "ui/parts.tsx", "App"},
+        {"bare.tsx", "renamed", "ui/parts.tsx", "App"},
+        {"bare.tsx", "plain", "ui/parts.tsx", "Plain"},
+        {"dotted.tsx", "dotted.tsx", "ui/parts.tsx", "App"},
+        {"dotted.tsx", "part", "ui/parts.tsx", "App"},
+        {"own.tsx", "own", "own.tsx", "Own"},
+        {"site/index.tsx", "site", "site/index.tsx", "Top"},
+    };
+    static const EtLink uses[] = {{"none.tsx", "none", "ui/parts.tsx", "Shape"}};
+    ASSERT_TRUE(et_tsx_edges(files, ET_COUNT(files), calls, ET_COUNT(calls), uses, 1));
+    PASS();
+}
+
+/* One element has one edge: the call of a function of the file is no use of it as well.
+ * Where no call is found, as for a name out of `await import(..)`, the use stays. */
+TEST(calls_jsx_once_for_an_element) {
+    static const EtFile files[] = {
+        {"own.tsx", "function App(p: any) { return <i />; }\nmount(<App><i /></App>);\n"
+                    "export function page() { return <App />; }\n"
+                    "export function passed() { return use({ c: App }); }\n"},
+        {"late.tsx", "export function Late() { return <i />; }\n"},
+        {"lazy.tsx", "export async function open() {\n  const { Late } = await import('./late');\n"
+                     "  show(() => <Late>x</Late>);\n}\n"},
+    };
+    static const EtLink calls[] = {{"own.tsx", "own.tsx", "own.tsx", "App"},
+                                   {"own.tsx", "page", "own.tsx", "App"}};
+    static const EtLink uses[] = {{"own.tsx", "passed", "own.tsx", "App"},
+                                  {"lazy.tsx", "open", "late.tsx", "Late"}};
+    ASSERT_TRUE(et_tsx_edges(files, ET_COUNT(files), calls, 2, uses, 2));
+    PASS();
+}
+
+/* An element renders a component: it is no GraphQL operation because the component lies in a
+ * folder named like a library, nor a remote call because of its name. */
+TEST(calls_jsx_whatever_the_path_reminds_of) {
+    static const EtFile files[] = {
+        {"src/gql/panel.tsx", "export function Panel() { return <i />; }\n"
+                              "export function UserServiceClient() { return <i />; }\n"},
+        {"app.tsx", "import { Panel, UserServiceClient } from './src/gql/panel';\n"
+                    "mount(<Panel />);\n"
+                    "export function inside() { return <Panel />; }\n"
+                    "export function client() { return <UserServiceClient />; }\n"},
+    };
+    static const EtLink calls[] = {{"app.tsx", "app.tsx", "src/gql/panel.tsx", "Panel"},
+                                   {"app.tsx", "inside", "src/gql/panel.tsx", "Panel"},
+                                   {"app.tsx", "client", "src/gql/panel.tsx", "UserServiceClient"}};
+    ASSERT_TRUE(et_tsx_edges(files, ET_COUNT(files), calls, 3, NULL, 0));
+    PASS();
+}
+
+/* What hides the component: an element of a parameter, of a name out of a pattern and of a
+ * loop's variable is none of the component that has the name in the file or its imports. The
+ * plain call of a loop's variable stays what it was, and no method of its name is meant. */
+TEST(calls_jsx_not_of_a_hidden_component) {
+#define ET_ICONS "import { Icon, Plus } from './ui';\nimport * as Ui from './ui';\n"
+    static const EtFile files[] = {
+        {"ui.tsx", "export function Icon() { return <i />; }\nexport function Plus() { return <i />; }\n"},
+        {"given.tsx", ET_ICONS "export const a = list.map(Icon => <Icon />);\n"
+                               "export const b = list.map(async Ui => <Ui.Icon />);\n"
+                               "export function inside() { return list.map(Icon => <Icon />); }\n"},
+        {"fallback.tsx",
+         ET_ICONS "export const a = list.map(({ icon: Icon = Plus }) => <Icon />);\n"
+                  "export const b = list.map(({ Icon = Plus }) => <Icon />);\n"
+                  "export const c = list.map(([Icon = Plus]) => <Icon />);\n"
+                  "export const d = list.map(({ n: Ui = other }) => <Ui.Icon />);\n"
+                  "export function props({ icon: Icon = Plus }: any) { return <Icon />; }\n"
+                  "export function inner(p: any) { const { Icon = Plus } = p; return <Icon />; }\n"},
+        {"own.tsx", "const Icon = () => <i />;\nconst Plus = () => <i />;\n"
+                    "export const a = list.map(({ icon: Icon = Plus }) => <Icon />);\n"
+                    "export function props({ icon: Icon = Plus }: any) { return <Icon />; }\n"},
+        {"loops.tsx", ET_ICONS "for (const Icon of list) mount(<Icon />);\n"
+                               "for (const { Icon } of list) mount(<Icon />);\n"
+                               "for (let Icon = first; Icon; Icon = Icon.next) mount(<Icon />);\n"
+                               "switch (kind) { case 1: const Icon = pick(); mount(<Icon />); }\n"
+                               "try { go(); } catch (Icon) { mount(<Icon />); }\n"},
+        {"named.tsx", ET_ICONS "export const a = list.map((p: Icon) => <Icon />);\n"
+                               "export const b = list.map((p: typeof Plus) => <Plus />);\n"
+                               "export function key({ Plus: x, [Plus.id]: y }: any) { return <Plus />; }\n"
+                               "export function late(l: any) {\n"
+                               "  for (const { i: I = Plus } of l) mount(<Plus i={I} />);\n}\n"},
+        {"inner.tsx", "export function inner(l: any) {\n  return l.map(Cell => {\n"
+                      "    { class Cell extends Base {} return <Cell />; }\n  });\n}\n"},
+        {"kit.tsx", "export class Kit { Only() { return 1; } }\n"},
+        {"plain.tsx", "for (const Only of list) Only();\n"},
+        {"seen.tsx", ET_ICONS "for (const x of list) mount(<Icon x={x} />);\n"
+                              "export const a = list.map(({ x = 1 }) => <Ui.Plus x={x} />);\n"
+                              "switch (kind) { case 1: mount(<Plus />); }\n"},
+    };
+#undef ET_ICONS
+    static const EtLink calls[] = {{"named.tsx", "named.tsx", "ui.tsx", "Icon"},
+                                   {"named.tsx", "named.tsx", "ui.tsx", "Plus"},
+                                   {"named.tsx", "key", "ui.tsx", "Plus"},
+                                   {"named.tsx", "late", "ui.tsx", "Plus"},
+                                   {"inner.tsx", "inner", "inner.tsx", "Cell"},
+                                   {"seen.tsx", "seen.tsx", "ui.tsx", "Icon"},
+                                   {"seen.tsx", "seen.tsx", "ui.tsx", "Plus"}};
+    int ok = 1;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        EtProj lp;
+        cbm_store_t *store = parallel ? et_index_parallel(&lp, files, ET_COUNT(files))
+                                      : et_index_files(&lp, files, ET_COUNT(files));
+        ok = et_links_exact(store, lp.project, "CALLS", NULL, calls, ET_COUNT(calls)) && ok;
+        et_cleanup(&lp, store);
+    }
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* A constant at the top of a file is called only when its own value is the component: no type,
+ * object member or inner definition of its name takes the element. A function that it wraps
+ * under that name is the component. */
+TEST(calls_jsx_of_a_constant_only_by_its_value) {
+#define ET_USED "mount(<Box />);\nexport function inside() { return <Box />; }\n"
+    static const EtFile files[] = {
+        {"first.tsx", "const Box = styled.button`x`;\ntype Box = typeof Box;\n" ET_USED},
+        {"second.tsx", "type Box = { a: string };\nconst Box = styled.button`x`;\n" ET_USED},
+        {"later.tsx", "type Box = { a: string };\nlet Box: any;\n" ET_USED},
+        {"member.tsx",
+         "const Box = styled.a`x`;\nexport const parts = { Box: (p: any) => <a {...p} /> };\n" ET_USED},
+        {"arrow.tsx", "const Box = memo(function Inner() { return <i />; });\n"
+                      "export function outer() { const Box = () => <i />; return use(Box); }\n" ET_USED},
+        {"wraps.tsx", "const Box = memo(forwardRef(function Box(p, r) { return <i />; }));\n" ET_USED},
+        {"deep.tsx", "const Box = a(b(c(d(e(1, 2, 3, 4, 5, function Box() { return <i />; })))));\n" ET_USED},
+        {"both.tsx", "const Box = compose(withA(1), memo(class Box extends Base {}));\n" ET_USED},
+        {"plain.tsx", "interface Box { a: string }\nconst Box = (p: any) => <i />;\n" ET_USED},
+        {"required.tsx", "const { Box } = require('./plain');\n" ET_USED},
+    };
+#undef ET_USED
+    static const EtLink calls[] = {{"deep.tsx", "deep.tsx", "deep.tsx", "Box"},
+                                   {"deep.tsx", "inside", "deep.tsx", "Box"},
+                                   {"both.tsx", "both.tsx", "both.tsx", "Box"},
+                                   {"both.tsx", "inside", "both.tsx", "Box"},
+                                   {"wraps.tsx", "wraps.tsx", "wraps.tsx", "Box"},
+                                   {"wraps.tsx", "inside", "wraps.tsx", "Box"},
+                                   {"plain.tsx", "plain.tsx", "plain.tsx", "Box"},
+                                   {"plain.tsx", "inside", "plain.tsx", "Box"},
+                                   {"required.tsx", "required.tsx", "plain.tsx", "Box"},
+                                   {"required.tsx", "inside", "plain.tsx", "Box"}};
+    static const EtLink uses[] = {{"first.tsx", "first.tsx", "first.tsx", "Box"},
+                                  {"first.tsx", "inside", "first.tsx", "Box"},
+                                  {"second.tsx", "second.tsx", "second.tsx", "Box"},
+                                  {"second.tsx", "inside", "second.tsx", "Box"},
+                                  {"later.tsx", "later.tsx", "later.tsx", "Box"},
+                                  {"later.tsx", "inside", "later.tsx", "Box"}};
+    ASSERT_TRUE(et_tsx_edges(files, ET_COUNT(files), calls, ET_COUNT(calls), uses, ET_COUNT(uses)));
+    PASS();
+}
+
+/* An imported name that leads nowhere calls no definition of the file, a class inside a function
+ * as little as a function there. */
+TEST(calls_jsx_not_of_a_class_beside_an_import) {
+    static const EtFile files[] = {
+        {"app.tsx", "import { Row, Cell } from '@scope/ui';\n"
+                    "export function one() { class Row extends Base {} return use(Row); }\n"
+                    "export function two() { function Cell() { return <i />; } return use(Cell); }\n"
+                    "export function page() { return <Row><Cell /></Row>; }\nmount(<Row />);\n"},
+    };
+    int ok = 1;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        EtProj lp;
+        cbm_store_t *store = parallel ? et_index_parallel(&lp, files, 1) : et_index_files(&lp, files, 1);
+        ok = et_links_exact(store, lp.project, "CALLS", NULL, NULL, 0) && ok;
+        et_cleanup(&lp, store);
+    }
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 /* A bare element names what it uses. Where that is an object, as wrappers give one, no
  * call can be drawn, and the use stays. */
 TEST(usage_jsx_bare_element_without_a_call) {
@@ -3502,6 +3778,14 @@ SUITE(edge_types_probe) {
     RUN_TEST(usage_jsx_part_of_a_namespace_parallel);
     RUN_TEST(usage_jsx_part_outside_of_functions_sequential);
     RUN_TEST(usage_jsx_part_outside_of_functions_parallel);
+    RUN_TEST(calls_jsx_whatever_the_path_reminds_of);
+    RUN_TEST(calls_jsx_once_for_an_element);
+    RUN_TEST(calls_jsx_of_a_class);
+    RUN_TEST(calls_jsx_outside_of_functions);
+    RUN_TEST(calls_jsx_of_the_files_own_constant);
+    RUN_TEST(calls_jsx_not_of_a_hidden_component);
+    RUN_TEST(calls_jsx_of_a_constant_only_by_its_value);
+    RUN_TEST(calls_jsx_not_of_a_class_beside_an_import);
     RUN_TEST(usage_jsx_bare_element_without_a_call);
     RUN_TEST(graphql_route_keyed_by_operation_name_issue598);
     RUN_TEST(graphql_operation_identity_parser_issue598);

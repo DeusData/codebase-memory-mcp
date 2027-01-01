@@ -704,7 +704,9 @@ typedef struct {
                                          // `new`, a literal; never an alias such as `const h = g`),
                                          // or an array-pattern element. Read by the
                                          // weak-local-binding guard (Python, JS family) and by the
-                                         // site hook's Dart answers (site_bind.c). Default false.
+                                         // site hook's Dart answers (site_bind.c). A JSX element:
+                                         // its name, or the `Ns` of `<Ns.Part />`, is bound to no
+                                         // component (js_note_component). Default false.
     bool receiver_is_amd_dependency : 1; // JS/TS member call x.foo() whose receiver root x is a
                                          // parameter the factory of an enclosing AMD
                                          // define([...], fn) / require([...], fn) binds to a
@@ -1111,6 +1113,7 @@ typedef struct {
     unsigned of_other_type : 1;    // Java and Kotlin, `X.f`: f is a member of the type X, which
                                    // is none of the classes around the reference
     unsigned java_owner : 3;       // Java: whose x `this.x` and its like name (CBMJavaOwner)
+    unsigned element_name : 1;     // JS/TS, `<App />`: no use when the resolver calls App there
 } CBMUsage;
 
 typedef struct {

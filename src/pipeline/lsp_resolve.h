@@ -189,7 +189,14 @@ static inline bool cbm_pipeline_usage_semantic_reference_candidate(const CBMUsag
         return false;
     }
     return usage->kind == CBM_USAGE_CALL_REFERENCE ||
-           (usage->kind == CBM_USAGE_VALUE && usage->may_be_call_reference);
+           (usage->kind == CBM_USAGE_VALUE &&
+            (usage->may_be_call_reference || usage->element_name));
+}
+
+/* JS/TS: the record at the name of an element whose call the resolver found. One element
+ * has one edge, its CALLS: both reference resolvers draw nothing for the name. */
+static inline bool cbm_pipeline_reference_is_an_element_called(const CBMResolvedCall *ref) {
+    return ref && ref->strategy && strcmp(ref->strategy, "lsp_ts_jsx_called") == 0;
 }
 
 /* Lexical extraction has whole-scope information that a source-order semantic
@@ -209,6 +216,13 @@ static inline bool cbm_pipeline_usage_allows_semantic_reference(const CBMUsage *
     }
     return resolved->strategy && (strcmp(resolved->strategy, "lsp_callable_alias") == 0 ||
                                   strcmp(resolved->strategy, "lsp_ts_jsx_part") == 0);
+}
+
+/* The call of a JS/TS element, `<App />`. It renders a component and is never a request, a
+ * route or a remote operation, whatever library the component's path reminds of. */
+static inline bool cbm_pipeline_call_is_an_element(const CBMCall *call, CBMLanguage lang) {
+    return call->requires_lsp_resolution &&
+           (lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX);
 }
 
 /* A blocked module value can still retain an ordinary edge to a same-named
@@ -717,6 +731,7 @@ static inline bool cbm_pipeline_reference_reason_matches(const CBMResolvedCall *
                                 strcmp(resolved->strategy, "lsp_callable_value") == 0 ||
                                 strcmp(resolved->strategy, "lsp_reexport") == 0 ||
                                 strcmp(resolved->strategy, "lsp_ts_jsx_part") == 0 ||
+                                strcmp(resolved->strategy, "lsp_ts_jsx_called") == 0 ||
                                 strcmp(resolved->strategy, CBM_LSP_GRPC_STUB) == 0 ||
                                 strcmp(resolved->strategy, "lsp_callable_value_reference") == 0;
     return reason_join_strategy &&
