@@ -82,6 +82,7 @@ typedef struct {
     // member of the enclosing class.
     uint32_t qualified_end;
     bool member_owner_cut; // a search for an owner stopped at its depth limit
+    const CBMType *member_type; // of the member whose owner was found last; NULL: not known
     // See CBMFileResult.open_type_names: the names, joined, in `open_types_cap` bytes.
     char *open_types;
     size_t open_types_len;

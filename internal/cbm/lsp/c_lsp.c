@@ -66,6 +66,8 @@ static void c_emit_unresolved_call(CLSPContext *ctx, const char *expr_text, cons
 static const CBMType *c_lookup_field_type(CLSPContext *ctx, const char *type_qn,
                                           const char *field_name, int depth);
 static const CBMRegisteredType *c_resolve_field_owner_type(CLSPContext *ctx, const char *type_qn);
+static const CBMRegisteredType *c_member_owner(CLSPContext *ctx, const char *type_qn,
+                                               const char *name, int depth);
 static void c_process_function(CLSPContext *ctx, TSNode func_node);
 static bool c_process_configured_test_body(CLSPContext *ctx, TSNode scope);
 static void c_process_namespace(CLSPContext *ctx, TSNode ns_node);
@@ -1954,6 +1956,15 @@ static const CBMType *c_func_with_explicit_args(CLSPContext *ctx, const CBMRegis
     return cbm_type_func_replace_returns(ctx->arena, f->signature, rets);
 }
 
+/* The type of a data member named without an object in a method: of the class or of
+ * the first base that has it. NULL: no such member, or a local hides it. */
+static const CBMType *c_bare_member_type(CLSPContext *ctx, const char *name) {
+    if (!ctx->enclosing_class_qn || cbm_scope_lookup_binding(ctx->current_scope, name)) {
+        return NULL;
+    }
+    return c_member_owner(ctx, ctx->enclosing_class_qn, name, 0) ? ctx->member_type : NULL;
+}
+
 static const CBMType *c_eval_expr_type_inner(CLSPContext *ctx, TSNode node) {
     const char *kind = ts_node_type(node);
 
@@ -1967,6 +1978,10 @@ static const CBMType *c_eval_expr_type_inner(CLSPContext *ctx, TSNode node) {
         const CBMType *t = cbm_scope_lookup(ctx->current_scope, name);
         if (!cbm_type_is_unknown(t))
             return t;
+
+        const CBMType *member = c_bare_member_type(ctx, name);
+        if (member && !cbm_type_is_unknown(member))
+            return member;
 
         // Check if it's a registered function (before type check — functions
         // return FUNC type which lets call_expression extract return types)
@@ -4711,6 +4726,7 @@ static void c_push_field_row(CLSPContext *ctx, const CBMRegisteredType *owner,
 struct CMemberOwner {
     uint64_t key;                   /* 0: empty */
     const CBMRegisteredType *owner; /* NULL: no such member; for the empty name: not all known */
+    const CBMType *type;            /* of the member, NULL when it is not known */
     int cut_from; /* not 0: the search stopped at its limit. Begun fewer than `cut_from`
                    * classes away from the one it is for, it gets further. */
 };
@@ -4808,6 +4824,7 @@ static const CBMRegisteredType *c_member_owner(CLSPContext *ctx, const char *typ
     struct CMemberOwner *slot = c_member_owner_slot(ctx, key);
     if (!slot || (slot->key != 0 && (slot->cut_from == 0 || depth >= slot->cut_from))) {
         ctx->member_owner_cut |= slot && slot->cut_from > 0;
+        ctx->member_type = slot ? slot->type : NULL;
         return slot ? slot->owner : NULL;
     }
     CBM_LSP_WORK(1);
@@ -4834,6 +4851,9 @@ static const CBMRegisteredType *c_member_owner(CLSPContext *ctx, const char *typ
             CBM_LSP_WORK(1);
             owner = strcmp(*field, name) == 0 ? type : NULL;
         }
+        ctx->member_type = owner && type->field_types
+                               ? type->field_types[field - type->field_names - 1]
+                               : NULL;
         const char **base = type->embedded_types;
         for (; base && *base && !owner; base++) {
             owner = c_member_owner(ctx, *base, name, depth + 1);
@@ -4842,6 +4862,7 @@ static const CBMRegisteredType *c_member_owner(CLSPContext *ctx, const char *typ
     slot = c_member_owner_slot(ctx, key); /* the bases may have moved the table */
     if (slot) {
         slot->owner = owner;
+        slot->type = owner ? ctx->member_type : NULL;
         slot->cut_from = !owner && ctx->member_owner_cut ? depth : 0;
     }
     ctx->member_owner_cut = cut_before || (!owner && ctx->member_owner_cut);

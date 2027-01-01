@@ -17973,23 +17973,26 @@ TEST(clsp_bare_member_has_its_type) {
         "struct Other { void run() {} int left; };\n"
         "struct Node { void run() {} int left; Node *next; };\n"
         "struct Root { Node deep; };\n"
-        "struct List : Root {\n  Node head;\n  Node *tail;\n  void (*hook)();\n"
+        "Other peek();\n"
+        "struct List : Root {\n  Node head;\n  Node *tail;\n  Node peek;\n"
         "  void own() { head.run(); }\n"
         "  void arrow() { tail->next->run(); }\n"
         "  void base() { deep.run(); }\n"
         "  void inner() { auto f = [this] { head.run(); }; f(); }\n"
         "  void field() { use(head.left); }\n"
+        "  void twin() { peek.run(); }\n"
         "  void local() { Other head; head.run(); }\n"
         "  void param(Other head) { head.run(); }\n"
         "  void blind() { auto head = unseen(); head.run(); }\n"
         "  void later();\n};\n"
         "void List::later() { head.run(); }\n"
-        "void hook() {}\nvoid loose() { head.run(); }\n");
+        "void loose() { head.run(); }\n");
     ASSERT_NOT_NULL(r);
     int typed = count_calls_from(r, "List.own", "Node.run") +
                 count_calls_from(r, "List.arrow", "Node.run") +
                 count_calls_from(r, "List.base", "Node.run") +
                 count_calls_from(r, "List.inner", "Node.run") +
+                count_calls_from(r, "List.twin", "Node.run") +
                 count_calls_from(r, "List.later", "Node.run");
     int field = count_field_rows(r, "List.field", "Node.left");
     int hidden = count_calls_from(r, "List.local", "Node.run") +
@@ -17999,7 +18002,7 @@ TEST(clsp_bare_member_has_its_type) {
     int locals = count_calls_from(r, "List.local", "Other.run") +
                  count_calls_from(r, "List.param", "Other.run");
     cbm_free_result(r);
-    ASSERT_EQ(typed, 5);
+    ASSERT_EQ(typed, 6);
     ASSERT_EQ(field, 1);
     ASSERT_EQ(hidden, 0);
     ASSERT_EQ(locals, 2);
