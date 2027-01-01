@@ -2250,6 +2250,58 @@ TEST(site_bind_rust_call_form_incremental_equals_full) {
     PASS();
 }
 
+/* The body of a trait's method takes its types from other files, as any body does: an
+ * update of its own file, and one of the file that declares the type, give the edges of
+ * a full index. */
+TEST(site_bind_rust_trait_body_incremental_equals_full) {
+    static const char first[] = "pub struct Config;\n"
+                                "impl Config { pub fn describe(&self) -> u32 { 1 } }\n"
+                                "pub struct Job;\n"
+                                "impl Job { pub fn describe(&self) -> u32 { 2 } }\n"
+                                "pub fn next_one() -> Config { Config }\n";
+    static const char second[] = "pub struct Config;\n"
+                                 "impl Config { pub fn describe(&self) -> u32 { 1 } }\n"
+                                 "pub struct Job;\n"
+                                 "impl Job { pub fn describe(&self) -> u32 { 2 } }\n"
+                                 "pub fn next_one() -> Job { Job }\n";
+    static const char draw[] = "use crate::store::next_one;\n"
+                               "pub trait Draw { fn fill(&self) { next_one().describe(); } }\n";
+    char *tmp = th_mktempdir("sb_rust_trait");
+    ASSERT_NOT_NULL(tmp);
+    char dir[512];
+    char inc_db[512];
+    char full_db[512];
+    char text[512];
+    char how[64];
+    snprintf(dir, sizeof(dir), "%s/app", tmp);
+    snprintf(inc_db, sizeof(inc_db), "%s/inc.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+    ASSERT_EQ(th_write_file(TH_PATH(dir, "Cargo.toml"),
+                            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"),
+              0);
+    ASSERT_EQ(th_write_file(TH_PATH(dir, "src/lib.rs"), "pub mod draw;\npub mod store;\n"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(dir, "src/store.rs"), first), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(dir, "src/draw.rs"), draw), 0);
+    ASSERT_EQ(sb_index(dir, inc_db, 0, NULL), 0);
+    ASSERT_EQ(sb_edge(inc_db, "CALLS", "Draw.fill", "Config.describe", how, sizeof(how)), 1);
+
+    snprintf(text, sizeof(text), "%s// a second look\n", draw);
+    ASSERT_EQ(th_write_file(TH_PATH(dir, "src/draw.rs"), text), 0);
+    ASSERT_EQ(
+        sb_step(dir, inc_db, full_db, "trait edited", CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, NULL),
+        0);
+    ASSERT_EQ(sb_edge(inc_db, "CALLS", "Draw.fill", "Config.describe", how, sizeof(how)), 1);
+
+    ASSERT_EQ(th_write_file(TH_PATH(dir, "src/store.rs"), second), 0);
+    ASSERT_EQ(sb_step(dir, inc_db, full_db, "the function returns another type",
+                      CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, NULL),
+              0);
+    ASSERT_EQ(sb_edge(inc_db, "CALLS", "Draw.fill", "Job.describe", how, sizeof(how)), 1);
+    ASSERT_EQ(sb_edge(inc_db, "CALLS", "Draw.fill", "Config.describe", how, sizeof(how)), 0);
+    th_cleanup(tmp);
+    PASS();
+}
+
 /* One file: a class of `m` methods (run among them) whose run makes `n`
  * bare calls to the others. Indexes it on the sequential route, asserted, and
  * returns the row's work and the number of its answers. */
@@ -4212,6 +4264,7 @@ SUITE(site_bind) {
     RUN_TEST(site_bind_protobuf_enclosing_message_decides_first);
     RUN_TEST(site_bind_protobuf_rpc_type_a_method_hides_is_never_proven);
     RUN_TEST(site_bind_rust_call_form_incremental_equals_full);
+    RUN_TEST(site_bind_rust_trait_body_incremental_equals_full);
     RUN_TEST(site_bind_language_without_row_answers_nothing);
     RUN_TEST(site_bind_protobuf_reference_binds_what_protoc_resolves);
     RUN_TEST(site_bind_protobuf_incremental_equals_full);

@@ -6235,6 +6235,30 @@ static void rust_process_impl(RustLSPContext *ctx, TSNode impl_node) {
     ctx->self_trait_qn = saved_trait;
 }
 
+/* Walk a `trait_item`, processing each method it gives a body. The body runs for every
+ * type that implements the trait, so `self` and `Self` are the trait in it. */
+static void rust_process_trait(RustLSPContext *ctx, TSNode trait_node) {
+    TSNode name_node = ts_node_child_by_field_name(trait_node, "name", 4);
+    TSNode body = ts_node_child_by_field_name(trait_node, "body", 4);
+    char *name = ts_node_is_null(name_node) ? NULL : rust_node_text(ctx, name_node);
+    if (!name || !name[0] || ts_node_is_null(body) || !ctx->module_qn) {
+        return;
+    }
+    const char *saved_self = ctx->self_type_qn;
+    const char *saved_trait = ctx->self_trait_qn;
+    ctx->self_type_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, name);
+    ctx->self_trait_qn = NULL;
+    uint32_t nc = ts_node_named_child_count(body);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode item = ts_node_named_child(body, i);
+        if (strcmp(ts_node_type(item), "function_item") == 0) {
+            rust_process_function(ctx, item, ctx->self_type_qn);
+        }
+    }
+    ctx->self_type_qn = saved_self;
+    ctx->self_trait_qn = saved_trait;
+}
+
 void rust_lsp_process_file(RustLSPContext *ctx, TSNode root) {
     if (ts_node_is_null(root))
         return;
@@ -6304,6 +6328,8 @@ void rust_lsp_process_file(RustLSPContext *ctx, TSNode root) {
             rust_process_function(ctx, c, NULL);
         } else if (strcmp(ck, "impl_item") == 0) {
             rust_process_impl(ctx, c);
+        } else if (strcmp(ck, "trait_item") == 0) {
+            rust_process_trait(ctx, c);
         } else if (strcmp(ck, "mod_item") == 0) {
             /* Inline module — recurse into its declaration_list. */
             TSNode body = ts_node_child_by_field_name(c, "body", 4);
@@ -6318,6 +6344,8 @@ void rust_lsp_process_file(RustLSPContext *ctx, TSNode root) {
                         rust_process_function(ctx, mc, NULL);
                     } else if (strcmp(mck, "impl_item") == 0) {
                         rust_process_impl(ctx, mc);
+                    } else if (strcmp(mck, "trait_item") == 0) {
+                        rust_process_trait(ctx, mc);
                     }
                 }
             }

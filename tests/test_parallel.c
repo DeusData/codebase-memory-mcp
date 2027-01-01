@@ -5192,6 +5192,90 @@ TEST(parallel_rust_name_guess_of_another_kind_is_no_call) {
     PASS();
 }
 
+/* The bodies that a trait gives its methods, with the types of their receivers in another
+ * file. Two types have a method of each name, so a guess by name cannot be right twice.
+ * Both routes. */
+TEST(parallel_rust_trait_bodies_call_by_type) {
+    static const char store_rs[] = "pub struct Config { pub id: u32 }\n"
+                                   "impl Config {\n"
+                                   "    pub fn describe(&self) -> u32 { 1 }\n"
+                                   "    pub fn make() -> Config { Config { id: 1 } }\n"
+                                   "}\n"
+                                   "pub struct Job { pub id: u32 }\n"
+                                   "impl Job {\n"
+                                   "    pub fn describe(&self) -> u32 { 2 }\n"
+                                   "    pub fn make() -> Job { Job { id: 1 } }\n"
+                                   "}\n";
+    static const char draw_rs[] =
+        "use crate::store::{Config, Job};\n"
+        "pub trait Draw {\n"
+        "    fn blank() -> u32 { 0 }\n"
+        "    fn cleared(&self) -> u32 { Self::blank() }\n"
+        "    fn on_first(&self) -> u32 { let first = Config::make(); first.describe() }\n"
+        "    fn on_second(&self) -> u32 { let second = Job::make(); second.describe() }\n"
+        "    fn in_closure(&self, v: Vec<Job>) -> bool { v.iter().any(|j| j.describe() > 1) }\n"
+        "}\n";
+    static const struct {
+        const char *source;
+        const char *target;
+        bool calls;
+    } want[] = {
+        {"Draw.cleared", "Draw.blank", true},          {"Draw.on_first", "Config.describe", true},
+        {"Draw.on_first", "Job.describe", false},      {"Draw.on_second", "Job.describe", true},
+        {"Draw.on_second", "Config.describe", false},  {"Draw.in_closure", "Job.describe", true},
+        {"Draw.in_closure", "Config.describe", false},
+    };
+    enum { WANT = sizeof(want) / sizeof(want[0]), TEXTS = 4, FILES = TEXTS - 1 };
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_rust_trait_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    static const char *const rels[TEXTS] = {"Cargo.toml", "src/lib.rs", "src/store.rs",
+                                            "src/draw.rs"};
+    const char *const texts[TEXTS] = {"[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+                                      "pub mod draw;\npub mod store;\n", store_rs, draw_rs};
+    char paths[TEXTS][512];
+    cbm_file_info_t files[FILES] = {0};
+    for (int i = 0; i < TEXTS; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", tmpdir, rels[i]);
+        if (th_write_file(paths[i], texts[i]) != 0) {
+            th_rmtree(tmpdir);
+            FAIL("fixture write failed");
+        }
+        if (i > 0) {
+            files[i - 1].path = paths[i];
+            files[i - 1].rel_path = (char *)rels[i];
+            files[i - 1].language = CBM_LANG_RUST;
+        }
+    }
+    cbm_gbuf_t *graphs[2] = {
+        run_sequential_with_lsp_cross_and_mutator("cbm_rust_trait", tmpdir, files, FILES, NULL,
+                                                  NULL, true),
+        run_parallel_with_extract_opts_and_mutator("cbm_rust_trait", tmpdir, files, FILES, 2, NULL,
+                                                   NULL, NULL, true),
+    };
+    int wrong = 0;
+    for (int route = 0; route < 2; route++) {
+        for (int i = 0; i < WANT; i++) {
+            const cbm_gbuf_node_t *target =
+                graphs[route] ? find_unique_callable_node_by_tail(graphs[route], want[i].target)
+                              : NULL;
+            bool calls = target && has_edge_from_callable_to_node(graphs[route], want[i].source,
+                                                                  target, "CALLS");
+            if (!target || calls != want[i].calls) {
+                printf("  route %d: %s -> %s: %d, want %d\n", route, want[i].source, want[i].target,
+                       target ? calls : -1, want[i].calls);
+                wrong++;
+            }
+        }
+        cbm_gbuf_free(graphs[route]);
+    }
+    th_rmtree(tmpdir);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* #3404 (cargo's src/bin/cargo/commands/package.rs): `use cargo::ops;` binds
  * `ops` to the package's own library, which cargo's root manifest also
  * declares as `cargo = { path = "" }`. Neither makes the path external, so
@@ -8100,6 +8184,7 @@ SUITE(parallel) {
     RUN_TEST(parallel_rust_std_path_call_never_binds_same_named_local_fn);
     RUN_TEST(parallel_rust_own_crate_path_keeps_short_name_fallback);
     RUN_TEST(parallel_rust_name_guess_of_another_kind_is_no_call);
+    RUN_TEST(parallel_rust_trait_bodies_call_by_type);
     RUN_TEST(parallel_rust_std_trait_ufcs_binds_receiver_impl);
     RUN_TEST(parallel_rust_std_trait_ufcs_cross_file_binds_receiver_impl);
     RUN_TEST(parallel_rust_ambiguous_project_trait_keeps_no_leaf);

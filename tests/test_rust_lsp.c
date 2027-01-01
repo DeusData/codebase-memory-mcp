@@ -7621,6 +7621,62 @@ TEST(rustlsp_extra_rustdoc_handles_malformed) {
     PASS();
 }
 
+/* A method that a trait gives a body runs for every type that implements the trait: its
+ * `self` and its `Self` are the trait, and everything else in it has its own type. */
+TEST(rustlsp_bodies_of_a_trait_are_walked) {
+    static const struct {
+        const char *caller;
+        const char *callee; /* NULL: no row that draws an edge to a method */
+    } want[] = {
+        {".Draw.outline", ".Draw.edge"},
+        {".Draw.cleared", ".Draw.blank"},
+        {".Draw.on_parameter", ".Job.describe"},
+        {".Draw.on_local", ".Job.describe"},
+        {".Draw.on_pair", ".Draw.edge"}, /* through a method that returns `Self` */
+        {".Draw.on_unknown", NULL},
+        {".Sketch.hint", ".Job.describe"},
+        {".Circle.area", ".Circle.edge"}, /* an impl after the trait keeps its own self */
+        {"main.after", ".Job.describe"},
+    };
+    CBMFileResult *r = extract_rust(
+        "pub struct Config;\n"
+        "impl Config { pub fn describe(&self) -> u32 { 1 } }\n"
+        "pub struct Job;\n"
+        "impl Job { pub fn describe(&self) -> u32 { 2 } pub fn make() -> Job { Job } }\n"
+        "pub trait Draw {\n"
+        "    fn edge(&self) -> u32;\n"
+        "    fn blank() -> u32 { 0 }\n"
+        "    fn pair(&self) -> Self where Self: Sized;\n"
+        "    fn outline(&self) -> u32 { self.edge() }\n"
+        "    fn cleared(&self) -> u32 { Self::blank() }\n"
+        "    fn on_parameter(&self, job: &Job) -> u32 { job.describe() }\n"
+        "    fn on_local(&self) -> u32 { let job = Job::make(); job.describe() }\n"
+        "    fn on_pair(&self) -> u32 where Self: Sized { self.pair().edge() }\n"
+        "    fn on_unknown(&self) -> u32 { stray().describe() }\n"
+        "}\n"
+        "pub mod inner {\n"
+        "    pub trait Sketch { fn hint(&self, job: &Job) -> u32 { job.describe() } }\n"
+        "}\n"
+        "pub struct Circle;\n"
+        "impl Circle { pub fn edge(&self) -> u32 { 3 } pub fn area(&self) -> u32 { self.edge() } "
+        "}\n"
+        "pub fn after(job: &Job) -> u32 { job.describe() }\n");
+    ASSERT_NOT_NULL(r);
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        bool found = want[i].callee
+                         ? find_confident(&r->resolved_calls, want[i].caller, want[i].callee) >= 0
+                         : find_confident(&r->resolved_calls, want[i].caller, ".describe") < 0;
+        if (!found) {
+            printf("  %s -> %s\n", want[i].caller, want[i].callee ? want[i].callee : "(none)");
+            wrong++;
+        }
+    }
+    cbm_free_result(r);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* ── C: real-world idiom corpus (compressed) ──────────────── */
 /*
  * RUST_LSP_FOLLOWUP §C asks for a real-corpus harness. The shell
@@ -8369,6 +8425,7 @@ void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_partial_chalk_lite_where_clause);
     RUN_TEST(rustlsp_partial_hm_multi_var);
     RUN_TEST(rustlsp_partial_hm_tuple_return);
+    RUN_TEST(rustlsp_bodies_of_a_trait_are_walked);
 
     /* FOLLOWUP C: real-world idiom corpus */
     RUN_TEST(rustlsp_followup_c_real_world_idioms);

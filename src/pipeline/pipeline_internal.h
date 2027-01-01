@@ -3114,8 +3114,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      refused is in the unresolved calls of its file. An index built before has an
  *      edge to the last of those members from its unchanged files, so it rebuilds
  *      once on upgrade.
+ *  109: Rust: the engine walks the bodies that a trait gives its methods, so their calls
+ *      go by the types of their receivers (rust_lsp.c). An index built without this
+ *      holds name guesses for the trait bodies of its unchanged files, so it rebuilds
+ *      once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 108 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 109 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
