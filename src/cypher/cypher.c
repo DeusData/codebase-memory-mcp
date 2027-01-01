@@ -2537,6 +2537,15 @@ static const char *node_prop(const cbm_node_t *n, const char *prop, cbm_store_t 
     return NULL;
 }
 
+/* End the value of `len` bytes in `buf`. One that was `cut` there ends on a whole
+ * UTF-8 character. */
+static void end_on_character(char *buf, size_t len, bool cut) {
+    buf[len] = '\0';
+    if (cut) {
+        (void)cbm_utf8_trim_partial(buf);
+    }
+}
+
 /* Extract a string value from JSON properties_json by key.
  * Writes result to buf (up to buf_sz). Returns buf if found, NULL otherwise.
  * Handles both string values ("key":"value") and numeric values ("key":1.5). */
@@ -2567,7 +2576,7 @@ static const char *json_extract_prop(const char *json, const char *key, char *bu
             }
             buf[i++] = *p++;
         }
-        buf[i] = '\0';
+        end_on_character(buf, i, *p && *p != '"');
     } else if (*p == '[' || *p == '{') {
         /* Array/object value — copy the whole balanced construct. A scan-to-comma
          * truncates at the first comma INSIDE the value: e.g. a decorators array
@@ -2597,7 +2606,7 @@ static const char *json_extract_prop(const char *json, const char *key, char *bu
                 break; /* outer bracket closed */
             }
         }
-        buf[i] = '\0';
+        end_on_character(buf, i, depth != 0 || in_str);
     } else {
         /* Numeric or other scalar value */
         size_t i = 0;
@@ -3501,7 +3510,7 @@ static const char *apply_string_func(const char *func, const char *val, char *bu
         for (; i < buf_sz - SKIP_ONE && val[i]; i++) {
             buf[i] = (char)tolower((unsigned char)val[i]);
         }
-        buf[i] = '\0';
+        end_on_character(buf, i, val[i] != '\0');
         return buf;
     }
     if (strcmp(func, "toUpper") == 0) {
@@ -3509,7 +3518,7 @@ static const char *apply_string_func(const char *func, const char *val, char *bu
         for (; i < buf_sz - SKIP_ONE && val[i]; i++) {
             buf[i] = (char)toupper((unsigned char)val[i]);
         }
-        buf[i] = '\0';
+        end_on_character(buf, i, val[i] != '\0');
         return buf;
     }
     if (strcmp(func, "toString") == 0) {
@@ -3565,11 +3574,12 @@ static const char *apply_string_func(const char *func, const char *val, char *bu
             end--;
         }
         size_t n = (size_t)(end - start);
-        if (n >= buf_sz) {
+        bool cut = n >= buf_sz;
+        if (cut) {
             n = buf_sz - SKIP_ONE;
         }
         memcpy(buf, start, n);
-        buf[n] = '\0';
+        end_on_character(buf, n, cut);
         return buf;
     }
     if (strcmp(func, "reverse") == 0) {
@@ -4458,14 +4468,17 @@ static const char *eval_multiarg_func(binding_t *b, const cbm_return_item_t *ite
         size_t pos = 0;
         const char *pp = s;
         if (fromlen == 0) {
-            snprintf(buf, bufsz, "%s", s);
+            int whole = snprintf(buf, bufsz, "%s", s);
+            end_on_character(buf, strlen(buf), whole >= 0 && (size_t)whole >= bufsz);
             return buf;
         }
+        bool cut = false;
         while (*pp && pos < bufsz - SKIP_ONE) {
             if (strncmp(pp, from, fromlen) == 0) {
                 size_t cpy = tolen;
                 if (pos + cpy >= bufsz) {
                     cpy = bufsz - SKIP_ONE - pos;
+                    cut = cpy < tolen;
                 }
                 memcpy(buf + pos, to, cpy);
                 pos += cpy;
@@ -4474,7 +4487,7 @@ static const char *eval_multiarg_func(binding_t *b, const cbm_return_item_t *ite
                 buf[pos++] = *pp++;
             }
         }
-        buf[pos] = '\0';
+        end_on_character(buf, pos, cut || *pp);
         return buf;
     }
     return ""; /* wrong arity → null */
