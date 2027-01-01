@@ -378,6 +378,41 @@ TEST(impact_walk_crosses_platform_variants_only_when_asked) {
     PASS();
 }
 
+TEST(impact_walk_hit_has_the_written_name) {
+    /* A qualified name can end in more than the name: a macro's fence, the
+     * ordinal of an object member, the file and ordinal of a Go init. */
+    static const struct {
+        const char *label;
+        const char *name;
+        const char *qualified_name;
+    } nodes[] = {{"Macro", "LIMIT", "test.a.LIMIT#macro"},
+                 {"Function", "run", "test.b.run#callback1"},
+                 {"Function", "init", "test.c.init#a.go:1"},
+                 {"Method", "make", "test.d.Owner#object.make"},
+                 {"Function", "plain", "test.e.plain"}};
+    enum { NODES = sizeof(nodes) / sizeof(nodes[0]) };
+    cbm_store_t *s = new_store();
+    int64_t ids[NODES];
+    for (int i = 0; i < NODES; i++) {
+        cbm_node_t node = {.project = "test",
+                           .label = nodes[i].label,
+                           .name = nodes[i].name,
+                           .qualified_name = nodes[i].qualified_name};
+        ids[i] = cbm_store_upsert_node(s, &node);
+    }
+    cbm_impact_walk_t *w = open_walk(s, CALLS_ONLY, 1, false);
+    ASSERT_NOT_NULL(w);
+    ASSERT_EQ(cbm_impact_walk_run(w, ids, NODES), CBM_STORE_OK);
+    ASSERT_EQ(cbm_impact_walk_count(w), NODES);
+    for (int i = 0; i < NODES; i++) {
+        ASSERT_STR_EQ(hit_of(w, ids[i])->name, nodes[i].name);
+        ASSERT_STR_EQ(hit_of(w, ids[i])->qualified_name, nodes[i].qualified_name);
+    }
+    cbm_impact_walk_close(w);
+    cbm_store_close(s);
+    PASS();
+}
+
 TEST(impact_walk_rejects_what_it_cannot_answer) {
     cbm_store_t *s = new_store();
     int64_t seed = add_node(s, "Function", "seed");
@@ -417,5 +452,6 @@ SUITE(store_impact) {
     RUN_TEST(impact_walk_second_run_continues_from_the_first);
     RUN_TEST(impact_walk_crosses_a_route_only_when_asked);
     RUN_TEST(impact_walk_crosses_platform_variants_only_when_asked);
+    RUN_TEST(impact_walk_hit_has_the_written_name);
     RUN_TEST(impact_walk_rejects_what_it_cannot_answer);
 }
