@@ -823,7 +823,7 @@ static const char *rust_resolve_path_expr(RustLSPContext *ctx, const char *path)
             return cbm_arena_sprintf(ctx->arena, "%s.%s", head,
                                      convert_path_to_qn(ctx->arena, tail));
         }
-        if (cbm_cargo_is_known_dep(m, head)) {
+        if (cbm_cargo_is_known_dep_in(m, head, ctx->module_qn)) {
             /* Declared dependency: same canonical form. The actual
              * methods may have been pre-seeded by rust_crates_seed.c;
              * otherwise the call is correctly attributed to an
@@ -1649,6 +1649,85 @@ static const CBMType *rust_substitute_type(CBMArena *arena, const CBMType *t, co
     }
 }
 
+/* Replace every `Self` placeholder (also inside a template, tuple, reference
+ * or function type) with the receiver type QN. Cross-file method signatures
+ * are parsed from text without a receiver context, so `fn new(..) -> Result<Self,
+ * E>` reaches a caller with `Self` still nested in `Result`. */
+static const CBMType *rust_substitute_self(CBMArena *arena, const CBMType *t, const char *self_qn) {
+    if (!t || !self_qn || !self_qn[0]) {
+        return t;
+    }
+    switch (t->kind) {
+    case CBM_TYPE_NAMED:
+        if (t->data.named.qualified_name &&
+            strcmp(t->data.named.qualified_name, "Self") == 0) {
+            return cbm_type_named(arena, self_qn);
+        }
+        return t;
+    case CBM_TYPE_REFERENCE:
+        return cbm_type_reference(arena, rust_substitute_self(arena, t->data.reference.elem, self_qn));
+    case CBM_TYPE_RVALUE_REF:
+        return cbm_type_rvalue_ref(arena,
+                                   rust_substitute_self(arena, t->data.reference.elem, self_qn));
+    case CBM_TYPE_POINTER:
+        return cbm_type_pointer(arena, rust_substitute_self(arena, t->data.pointer.elem, self_qn));
+    case CBM_TYPE_SLICE:
+        return cbm_type_slice(arena, rust_substitute_self(arena, t->data.slice.elem, self_qn));
+    case CBM_TYPE_TEMPLATE: {
+        const CBMType *new_args[16];
+        int n = 0;
+        for (; n < t->data.template_type.arg_count && n < 16; n++) {
+            new_args[n] =
+                rust_substitute_self(arena, t->data.template_type.template_args[n], self_qn);
+        }
+        return cbm_type_template(arena, t->data.template_type.template_name, new_args, n);
+    }
+    case CBM_TYPE_TUPLE: {
+        const CBMType *new_elems[16];
+        int n = 0;
+        for (; n < t->data.tuple.count && n < 16; n++) {
+            new_elems[n] = rust_substitute_self(arena, t->data.tuple.elems[n], self_qn);
+        }
+        return cbm_type_tuple(arena, new_elems, n);
+    }
+    case CBM_TYPE_FUNC: {
+        const CBMType **params = NULL;
+        const CBMType **rets = NULL;
+        if (t->data.func.param_types) {
+            int count = 0;
+            while (t->data.func.param_types[count]) {
+                count++;
+            }
+            params = (const CBMType **)cbm_arena_alloc(arena, (size_t)(count + 1) * sizeof(*params));
+            if (!params) {
+                return t;
+            }
+            for (int i = 0; i < count; i++) {
+                params[i] = rust_substitute_self(arena, t->data.func.param_types[i], self_qn);
+            }
+            params[count] = NULL;
+        }
+        if (t->data.func.return_types) {
+            int count = 0;
+            while (t->data.func.return_types[count]) {
+                count++;
+            }
+            rets = (const CBMType **)cbm_arena_alloc(arena, (size_t)(count + 1) * sizeof(*rets));
+            if (!rets) {
+                return t;
+            }
+            for (int i = 0; i < count; i++) {
+                rets[i] = rust_substitute_self(arena, t->data.func.return_types[i], self_qn);
+            }
+            rets[count] = NULL;
+        }
+        return cbm_type_func(arena, t->data.func.param_names, params, rets);
+    }
+    default:
+        return t;
+    }
+}
+
 static bool rust_same_type_path(const CBMTypeRegistry *reg, const char *a, const char *b) {
     if (!a || !b) {
         return false;
@@ -1938,7 +2017,8 @@ static const CBMRegisteredFunc *rust_unique_crate_func(RustLSPContext *ctx, cons
 static const CBMRegisteredFunc *rust_bare_call_by_name(RustLSPContext *ctx, const char *name,
                                                        const char *qn) {
     if (cbm_scope_contains(ctx->current_scope, name) || rust_is_refused_qn(qn) ||
-        cbm_cargo_qn_root_is_external((const CBMCargoManifest *)ctx->cargo_manifest, qn)) {
+        cbm_cargo_qn_root_is_external_in((const CBMCargoManifest *)ctx->cargo_manifest, qn,
+                                         ctx->module_qn)) {
         return NULL;
     }
     return rust_unique_crate_func(ctx, name);
@@ -2158,10 +2238,9 @@ const CBMType *rust_eval_expr_type(RustLSPContext *ctx, TSNode node) {
                                 }
                                 return cbm_type_named(ctx->arena, f->receiver_type);
                             }
-                            /* Self -> receiver_type substitution. */
-                            if (f->receiver_type && ret->kind == CBM_TYPE_NAMED &&
-                                strcmp(ret->data.named.qualified_name, "Self") == 0) {
-                                return cbm_type_named(ctx->arena, f->receiver_type);
+                            /* Self -> receiver_type substitution, also inside Result/Option. */
+                            if (f->receiver_type) {
+                                return rust_substitute_self(ctx->arena, ret, f->receiver_type);
                             }
                             return ret;
                         }
@@ -2188,10 +2267,8 @@ const CBMType *rust_eval_expr_type(RustLSPContext *ctx, TSNode node) {
                             const CBMType *ret = m->signature->data.func.return_types[0];
                             /* Substitute Self / unknown returns with the
                              * receiver type so chained calls keep typing. */
-                            if (ret->kind == CBM_TYPE_NAMED &&
-                                strcmp(ret->data.named.qualified_name, "Self") == 0) {
-                                return cbm_type_named(ctx->arena, head);
-                            }
+                            const char *self_qn = m->receiver_type ? m->receiver_type : head;
+                            ret = rust_substitute_self(ctx->arena, ret, self_qn);
                             if (cbm_type_is_unknown(ret) &&
                                 (strcmp(short_name, "new") == 0 ||
                                  strcmp(short_name, "default") == 0 ||
@@ -2456,15 +2533,13 @@ const CBMType *rust_eval_expr_type(RustLSPContext *ctx, TSNode node) {
                     if (t && t->kind == CBM_TYPE_FUNC && t->data.func.return_types &&
                         t->data.func.return_types[0]) {
                         const CBMType *ret = t->data.func.return_types[0];
-                        /* Self -> receiver. */
-                        if (ret->kind == CBM_TYPE_NAMED &&
-                            strcmp(ret->data.named.qualified_name, "Self") == 0) {
-                            const CBMType *rb = recv;
-                            while (rb && rb->kind == CBM_TYPE_REFERENCE)
-                                rb = rb->data.reference.elem;
-                            if (rb && rb->kind == CBM_TYPE_NAMED) {
-                                return cbm_type_named(ctx->arena, rb->data.named.qualified_name);
-                            }
+                        /* Self -> receiver (also inside Result/Option). */
+                        const CBMType *rb = recv;
+                        while (rb && rb->kind == CBM_TYPE_REFERENCE)
+                            rb = rb->data.reference.elem;
+                        if (rb && rb->kind == CBM_TYPE_NAMED) {
+                            ret = rust_substitute_self(ctx->arena, ret,
+                                                       rb->data.named.qualified_name);
                         }
                         return ret;
                     }
@@ -2913,23 +2988,13 @@ static const CBMType *rust_eval_member_access(RustLSPContext *ctx, const CBMType
     /* Check inherent method first. */
     const CBMRegisteredFunc *method = rust_lookup_method(ctx, type_qn, member);
     if (method && method->signature) {
+        const CBMType *sig = method->signature;
         if (template_args && method->type_param_names) {
             template_params = method->type_param_names;
-            const CBMType *sub =
-                rust_substitute_type(ctx->arena, method->signature, template_params, template_args);
-            return sub;
+            sig = rust_substitute_type(ctx->arena, sig, template_params, template_args);
         }
-        /* Substitute any Self placeholder on the return type. */
-        const CBMType *sig = method->signature;
-        if (sig && sig->kind == CBM_TYPE_FUNC && sig->data.func.return_types &&
-            sig->data.func.return_types[0]) {
-            const CBMType *ret = sig->data.func.return_types[0];
-            if (ret && ret->kind == CBM_TYPE_NAMED &&
-                strcmp(ret->data.named.qualified_name, "Self") == 0) {
-                return cbm_type_named(ctx->arena, type_qn);
-            }
-        }
-        return method->signature;
+        /* Substitute any Self placeholder on the signature (also inside Result/Option). */
+        return rust_substitute_self(ctx->arena, sig, type_qn);
     }
 
     /* Field on the type's RegisteredType. */
@@ -5046,8 +5111,8 @@ static const CBMRegisteredFunc *rust_external_trait_ufcs_target(RustLSPContext *
 static bool rust_try_external_trait_ufcs(RustLSPContext *ctx, const CBMRegisteredType *head_t,
                                          const char *head, const char *short_name,
                                          TSNode args_node) {
-    if (head_t ||
-        !cbm_cargo_qn_root_is_external((const CBMCargoManifest *)ctx->cargo_manifest, head)) {
+    if (head_t || !cbm_cargo_qn_root_is_external_in((const CBMCargoManifest *)ctx->cargo_manifest,
+                                                    head, ctx->module_qn)) {
         return false;
     }
     const CBMRegisteredFunc *impl_m =
@@ -5438,18 +5503,51 @@ static void rust_resolve_call_expression_inner(RustLSPContext *ctx, TSNode node)
          * is an untracked INTERNAL module are canonicalised to a root that is
          * neither a std root nor a declared dependency, so they keep this
          * fallback. */
-        const bool external_root =
-            cbm_cargo_qn_root_is_external((const CBMCargoManifest *)ctx->cargo_manifest, qn);
-        if (!assoc_call && !external_root && tail && *tail && ctx->module_qn) {
-            const CBMRegisteredFunc *unique = rust_unique_crate_func(ctx, tail);
-            if (!unique) {
-                /* Another crate of the project, whose items a glob import or a
-                 * module path brings in (`use tokio::time; time::sleep()`). */
-                unique = rust_unique_func(ctx, tail, strcspn(ctx->module_qn, "."));
+        const CBMCargoManifest *manifest = (const CBMCargoManifest *)ctx->cargo_manifest;
+        bool external_root = cbm_cargo_qn_root_is_external_in(manifest, qn, ctx->module_qn);
+        bool block_declared = false;
+        if (strcmp(ts_node_type(actual_func), "identifier") == 0) {
+            const char *declared_path = NULL;
+            block_declared = rust_block_declares(ctx, path, true, &declared_path);
+            if (block_declared && declared_path) {
+                /* A `use` in the block, no item of it: its path decides, as
+                 * any path does (`use crate::util::poll_read_buf;`). */
+                char *dotted = cbm_arena_strndup(ctx->arena, declared_path, strlen(declared_path));
+                enum { RUST_PATH_SEP_LEN = 2 }; /* `::` */
+                for (char *c = dotted; c && (c = strstr(c, "::")) != NULL;) {
+                    memmove(c + 1, c + RUST_PATH_SEP_LEN, strlen(c + RUST_PATH_SEP_LEN) + 1);
+                    *c = '.';
+                }
+                block_declared = false;
+                external_root = external_root ||
+                                cbm_cargo_qn_root_is_external_in(manifest, dotted, ctx->module_qn);
             }
-            if (unique) {
-                rust_emit_resolved_call(ctx, unique->qualified_name, "lsp_short_name_unique",
-                                        CBM_RUST_CONF_PROMOTED);
+        }
+        if (!assoc_call && tail && *tail && ctx->module_qn) {
+            const CBMRegisteredFunc *unique = NULL;
+            if (!block_declared) {
+                unique = rust_unique_crate_func(ctx, tail);
+                if (!unique) {
+                    /* Another crate of the project, whose items a glob import or a
+                     * module path brings in (`use alpha::prelude::*`, `spine::chain::x()`). */
+                    unique = rust_unique_func(ctx, tail, strcspn(ctx->module_qn, "."));
+                }
+                /* A root not known to lie outside the project (a crate of the
+                 * workspace, a module of the file, `self::`) keeps the answer. */
+                if (unique && !external_root) {
+                    rust_emit_resolved_call(ctx, unique->qualified_name, "lsp_short_name_unique",
+                                            CBM_RUST_CONF_PROMOTED);
+                    return;
+                }
+            }
+            if (block_declared || unique) {
+                /* A nested local item (`fn s`, `fn delta`), a name from an
+                 * external `use`, or an external crate path (`minreq::get`,
+                 * `libm::log`): no project free function of this tail is its
+                 * target. Refuse it so the textual registry does not bind the
+                 * same-named test helper or unrelated project function. */
+                rust_emit_resolved_call_reason(ctx, rust_refused_qn(ctx, tail), "lsp_use_refused",
+                                               CBM_RUST_CONF_DIRECT, path);
                 return;
             }
         }
@@ -6286,14 +6384,15 @@ void rust_lsp_process_file(RustLSPContext *ctx, TSNode root) {
                 continue;
             /* Inline mod has a `body` field; bare decl does not. */
             TSNode body = ts_node_child_by_field_name(c, "body", 4);
-            if (!ts_node_is_null(body))
-                continue; /* inline */
             TSNode mname = ts_node_child_by_field_name(c, "name", 4);
             if (ts_node_is_null(mname))
                 continue;
             char *name = rust_node_text(ctx, mname);
             if (!name)
                 continue;
+            cbm_idxmemo_put_if_absent(&ctx->local_modules, ctx->arena, name, 1);
+            if (!ts_node_is_null(body))
+                continue; /* inline */
             cbm_idxmemo_put_if_absent(&ctx->declared_modules, ctx->arena, name, 1);
             /* Surface as a synthetic CALLS edge from "<module>" to
              * the sibling module so the cross-file pass picks it up
@@ -6806,6 +6905,8 @@ static void rust_build_local_registry_with_scratch(CBMArena *arena, CBMArena *bu
             }
 
             /* Build FUNC sig from return_types / param_types. */
+            const char *self_qn =
+                (strcmp(d->label, "Method") == 0 && d->parent_class) ? d->parent_class : NULL;
             const CBMType **ret_types = NULL;
             if (d->return_types) {
                 int count = 0;
@@ -6817,12 +6918,14 @@ static void rust_build_local_registry_with_scratch(CBMArena *arena, CBMArena *bu
                     for (int j = 0; j < count; j++) {
                         ret_types[j] =
                             rust_parse_return_type_text(arena, d->return_types[j], module_qn);
+                        ret_types[j] = rust_substitute_self(arena, ret_types[j], self_qn);
                     }
                     ret_types[count] = NULL;
                 }
             } else if (d->return_type && d->return_type[0]) {
                 ret_types = (const CBMType **)cbm_arena_alloc(arena, 2 * sizeof(const CBMType *));
                 ret_types[0] = rust_parse_return_type_text(arena, d->return_type, module_qn);
+                ret_types[0] = rust_substitute_self(arena, ret_types[0], self_qn);
                 ret_types[1] = NULL;
             }
             const CBMType **param_types = NULL;
@@ -7602,6 +7705,10 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena, 
             RustSignatureParamParserContext parser_ctx = {.module_qn = def_mod,
                                                           .type_params = rf.type_param_names};
             /* Build sig from return_types text. */
+            const char *self_qn =
+                (strcmp(d->label, "Method") == 0 && d->receiver_type && d->receiver_type[0])
+                    ? d->receiver_type
+                    : NULL;
             const CBMType **ret_types = NULL;
             if (d->return_types && d->return_types[0]) {
                 int count = 1;
@@ -7622,6 +7729,8 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena, 
                             if (start[0]) {
                                 ret_types[idx++] =
                                     parse_type_text_with_params(arena, start, &parser_ctx);
+                                ret_types[idx - 1] =
+                                    rust_substitute_self(arena, ret_types[idx - 1], self_qn);
                             }
                             if (save == '\0')
                                 break;

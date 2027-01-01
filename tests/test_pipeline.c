@@ -25949,6 +25949,345 @@ TEST(pipeline_rust_bare_call_other_crate_parallel) {
     return rust_bare_call_other_crate_case(52);
 }
 
+/* The project-wide short-name fallback is for project code only. A name from
+ * an external `use` (`libm::log`), an external crate path (`minreq::get`), an
+ * axum route helper (`get`), or a nested local `fn s`/`fn delta` must not bind
+ * the one same-named free function elsewhere in the workspace or its tests;
+ * an internal member path (`spine::chain::et_date`) still binds. */
+static int rust_fallback_guard_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_fallback_guard_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "crates/Cargo.toml",
+                    "[workspace]\nmembers = [\"spine\", \"chaind\", \"levelsd\", \"chartd\", "
+                    "\"hubd\", \"widget\"]\n");
+    write_temp_file(tmp, "crates/spine/Cargo.toml",
+                    "[package]\nname = \"spine\"\nversion = \"0.1.0\"\n"
+                    "[dependencies]\nlibm = \"0.2\"\n");
+    write_temp_file(tmp, "crates/spine/src/lib.rs", "pub mod chain;\npub mod gex;\n");
+    write_temp_file(tmp, "crates/spine/src/gex.rs",
+                    "use libm::log;\n\npub fn math_log(x: f64) -> f64 {\n    log(x)\n}\n");
+    write_temp_file(tmp, "crates/spine/src/chain.rs", "pub fn et_date(x: i64) -> i64 {\n    x\n}\n");
+    write_temp_file(tmp, "crates/spine/tests/gex.rs",
+                    "pub fn via_spine_test(as_of: i64) -> i64 {\n"
+                    "    spine::chain::et_date(as_of)\n}\n");
+    write_temp_file(tmp, "crates/chaind/Cargo.toml",
+                    "[package]\nname = \"chaind\"\nversion = \"0.1.0\"\n"
+                    "[dependencies]\naxum = \"0.8\"\n");
+    write_temp_file(tmp, "crates/chaind/src/lib.rs",
+                    "use axum::routing::get;\n\n"
+                    "pub fn log(_level: &str, _msg: &str) {}\n\n"
+                    "fn handler() {}\n\n"
+                    "pub fn chaind_route() {\n    let _ = get(handler);\n}\n");
+    write_temp_file(tmp, "crates/levelsd/Cargo.toml",
+                    "[package]\nname = \"levelsd\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "crates/levelsd/src/lib.rs",
+                    "pub mod coaches;\npub mod cycle;\npub mod state;\n");
+    write_temp_file(tmp, "crates/levelsd/src/state.rs",
+                    "pub struct Num;\n\npub struct Ticker {\n    pub total: Num,\n}\n\n"
+                    "impl Ticker {\n    pub fn fields(&self) -> usize {\n"
+                    "        fn s(_n: &Num) -> usize {\n            1\n        }\n"
+                    "        s(&self.total)\n    }\n}\n");
+    write_temp_file(tmp, "crates/levelsd/src/coaches.rs",
+                    "pub fn line(a: Option<f64>, b: Option<f64>) -> f64 {\n"
+                    "    fn delta(x: Option<f64>, y: Option<f64>) -> f64 {\n"
+                    "        x.unwrap_or(0.0) - y.unwrap_or(0.0)\n    }\n"
+                    "    delta(a, b)\n}\n");
+    write_temp_file(tmp, "crates/levelsd/src/cycle.rs",
+                    "pub fn via_member_et(as_of: i64) -> i64 {\n"
+                    "    spine::chain::et_date(as_of)\n}\n");
+    write_temp_file(tmp, "crates/levelsd/tests/compose.rs",
+                    "pub fn s(_v: &[&str]) -> Vec<String> {\n    Vec::new()\n}\n");
+    write_temp_file(tmp, "crates/levelsd/tests/common/mod.rs",
+                    "pub fn dec_state() -> usize {\n    1\n}\n");
+    write_temp_file(tmp, "crates/levelsd/tests/oracle.rs",
+                    "mod common;\nuse common::dec_state;\n\npub fn call_common() -> usize {\n"
+                    "    dec_state()\n}\n");
+    write_temp_file(tmp, "crates/chartd/Cargo.toml",
+                    "[package]\nname = \"chartd\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "crates/chartd/src/lib.rs", "pub mod ring;\n");
+    write_temp_file(tmp, "crates/chartd/src/ring.rs",
+                    "pub fn delta(_t: i64) -> i64 {\n    _t\n}\n");
+    write_temp_file(tmp, "crates/hubd/Cargo.toml",
+                    "[package]\nname = \"hubd\"\nversion = \"0.1.0\"\n"
+                    "[dependencies]\naxum = \"0.8\"\n");
+    write_temp_file(tmp, "crates/hubd/src/lib.rs",
+                    "use axum::routing::get;\n\nfn handler() {}\n\n"
+                    "pub fn hubd_route() {\n    let _ = get(handler);\n}\n");
+    write_temp_file(tmp, "crates/hubd/tests/bars_route.rs",
+                    "pub fn get(_path: &str) {}\n");
+    write_temp_file(tmp, "crates/widget/Cargo.toml",
+                    "[package]\nname = \"widget\"\nversion = \"0.1.0\"\n"
+                    "[dependencies]\nminreq = \"2\"\n");
+    write_temp_file(tmp, "crates/widget/src/lib.rs",
+                    "pub fn fetch() {\n    let _ = minreq::get(\"http://example\");\n}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_fallback_guard.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    int libm_log = rust_nested_edge_count(s, project, "math_log", "log",
+                                         ".crates.chaind.src.lib.log", false);
+    int axum_chaind = rust_nested_edge_count(s, project, "chaind_route", "get",
+                                            ".crates.hubd.tests.bars_route.get", false);
+    int axum_hubd = rust_nested_edge_count(s, project, "hubd_route", "get",
+                                          ".crates.hubd.tests.bars_route.get", false);
+    int minreq_get = rust_nested_edge_count(s, project, "fetch", "get",
+                                           ".crates.hubd.tests.bars_route.get", false);
+    int nested_s = rust_nested_edge_count(s, project, "fields", "s",
+                                          ".crates.levelsd.tests.compose.s", false);
+    int nested_delta = rust_nested_edge_count(s, project, "line", "delta",
+                                              ".crates.chartd.src.ring.delta", false);
+    int member_ok = rust_nested_edge_count(s, project, "via_member_et", "et_date",
+                                           ".crates.spine.src.chain.et_date", true);
+    int test_member = rust_nested_edge_count(s, project, "via_spine_test", "et_date",
+                                             ".crates.spine.src.chain.et_date", true);
+    int common_call = rust_nested_edge_count(s, project, "call_common", "dec_state",
+                                             ".crates.levelsd.tests.common.mod.dec_state", true);
+    if (libm_log != 0 || axum_chaind != 0 || axum_hubd != 0 || minreq_get != 0 ||
+        nested_s != 0 || nested_delta != 0 || member_ok != 1 || test_member != 1 ||
+        common_call != 1) {
+        printf("  rust fallback guard (pad %d): log=%d get=%d/%d/%d s=%d delta=%d member=%d "
+               "test_member=%d common=%d\n",
+               pad_files, libm_log, axum_chaind, axum_hubd, minreq_get, nested_s, nested_delta,
+               member_ok, test_member, common_call);
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(libm_log, 0);
+    ASSERT_EQ(axum_chaind, 0);
+    ASSERT_EQ(axum_hubd, 0);
+    ASSERT_EQ(minreq_get, 0);
+    ASSERT_EQ(nested_s, 0);
+    ASSERT_EQ(nested_delta, 0);
+    ASSERT_EQ(member_ok, 1);
+    ASSERT_EQ(test_member, 1);
+    ASSERT_EQ(common_call, 1);
+    PASS();
+}
+
+/* A crate whose folder is `build-rs` is `build_rs` in code: a path rooted at
+ * it keeps the short-name fallback's answer in that crate. */
+static int rust_fallback_hyphen_crate_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_fallback_hyphen_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "crates/Cargo.toml", "[workspace]\nmembers = [\"build-rs\", \"app\"]\n");
+    write_temp_file(tmp, "crates/build-rs/Cargo.toml",
+                    "[package]\nname = \"build-rs\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "crates/build-rs/src/lib.rs", "pub mod output;\n");
+    write_temp_file(tmp, "crates/build-rs/src/output.rs",
+                    "pub fn rerun_if_changed(_path: &str) {}\n");
+    write_temp_file(tmp, "crates/app/Cargo.toml",
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"
+                    "[dependencies]\nbuild-rs = { path = \"../build-rs\" }\n");
+    write_temp_file(tmp, "crates/app/build.rs",
+                    "fn main() {\n    build_rs::output::rerun_if_changed(\"build.rs\");\n}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_fallback_hyphen.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    int calls = rust_nested_edge_count(s, project, "main", "rerun_if_changed",
+                                       ".crates.build-rs.src.output.rerun_if_changed", true);
+    if (calls != 1) {
+        printf("  rust fallback hyphen crate (pad %d): calls=%d\n", pad_files, calls);
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(calls, 1);
+    PASS();
+}
+
+/* Whose dependency is it: crate `a` depends on a registry crate `utils`, crate
+ * `b` has its own `mod utils;`, and b's calls of it keep their target. */
+static int rust_fallback_own_module_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_fallback_own_mod_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "crates/Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n");
+    write_temp_file(
+        tmp, "crates/a/Cargo.toml",
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[dependencies]\nutils = \"1\"\n");
+    write_temp_file(tmp, "crates/a/src/lib.rs", "pub fn run() {\n    utils::f();\n}\n");
+    write_temp_file(tmp, "crates/b/Cargo.toml", "[package]\nname = \"b\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "crates/b/src/lib.rs",
+                    "pub mod utils;\npub mod work;\n\npub fn from_root() {\n    utils::f();\n}\n");
+    write_temp_file(tmp, "crates/b/src/utils.rs", "pub fn f() {}\n");
+    write_temp_file(tmp, "crates/b/src/work.rs",
+                    "use crate::utils::f;\n\npub fn by_use() {\n    f();\n}\n\n"
+                    "pub fn by_path() {\n    crate::utils::f();\n}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_fallback_own_mod.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    int by_use = rust_nested_edge_count(s, project, "by_use", "f", ".crates.b.src.utils.f", false);
+    int by_path =
+        rust_nested_edge_count(s, project, "by_path", "f", ".crates.b.src.utils.f", false);
+    int from_root =
+        rust_nested_edge_count(s, project, "from_root", "f", ".crates.b.src.utils.f", false);
+    int from_a = rust_nested_edge_count(s, project, "run", "f", ".crates.b.src.utils.f", false);
+    if (by_use != 1 || by_path != 1 || from_root != 1 || from_a != 0) {
+        printf("  rust fallback own module (pad %d): by_use=%d by_path=%d root=%d from_a=%d\n",
+               pad_files, by_use, by_path, from_root, from_a);
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(by_use, 1);
+    ASSERT_EQ(by_path, 1);
+    ASSERT_EQ(from_root, 1);
+    ASSERT_EQ(from_a, 0);
+    PASS();
+}
+
+/* The places of a caller: a nested member in a folder with `-` that has only
+ * src/main.rs declares `utils` as a dev-dependency; its calls of `utils::f`
+ * from src, tests/, benches/ and an inline `mod tests` go to no project
+ * function, while crate `b`'s own `mod utils;` keeps its calls. */
+static int rust_fallback_caller_places_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_fallback_places_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml",
+                    "[workspace]\nmembers = [\"tools/bin-only\", \"b\"]\n[workspace.lints.rust]\n"
+                    "x = [\"a\",\n  \"b\"]\n");
+    write_temp_file(tmp, "tools/bin-only/Cargo.toml",
+                    "[package]\nname = \"bin-only\"\nversion = \"0.1.0\"\n[[bench]]\nname = "
+                    "\"speed\"\n[dev-dependencies.utils]\nversion = \"1\"\n");
+    write_temp_file(
+        tmp, "tools/bin-only/src/main.rs",
+        "fn main() {\n    utils::f();\n}\n\n#[cfg(test)]\nmod tests {\n"
+        "    use utils::f;\n\n    #[test]\n    fn inline() {\n        f();\n    }\n}\n");
+    write_temp_file(tmp, "tools/bin-only/tests/it.rs", "#[test]\nfn it() {\n    utils::f();\n}\n");
+    write_temp_file(tmp, "tools/bin-only/benches/speed.rs", "fn bench() {\n    utils::f();\n}\n");
+    write_temp_file(tmp, "b/Cargo.toml", "[package]\nname = \"b\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "b/src/lib.rs",
+                    "pub mod utils;\n\npub fn from_root() {\n    utils::f();\n}\n");
+    write_temp_file(tmp, "b/src/utils.rs", "pub fn f() {}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_fallback_places.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    const char *target = ".b.src.utils.f";
+    int main_call = rust_nested_edge_count(s, project, "main", "f", target, false);
+    int inline_call = rust_nested_edge_count(s, project, "inline", "f", target, false);
+    int it_call = rust_nested_edge_count(s, project, "it", "f", target, false);
+    int bench_call = rust_nested_edge_count(s, project, "bench", "f", target, false);
+    int own = rust_nested_edge_count(s, project, "from_root", "f", target, false);
+    if (main_call || inline_call || it_call || bench_call || own != 1) {
+        printf("  rust fallback places (pad %d): main=%d inline=%d it=%d bench=%d own=%d\n",
+               pad_files, main_call, inline_call, it_call, bench_call, own);
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(main_call, 0);
+    ASSERT_EQ(inline_call, 0);
+    ASSERT_EQ(it_call, 0);
+    ASSERT_EQ(bench_call, 0);
+    ASSERT_EQ(own, 1);
+    PASS();
+}
+
+TEST(pipeline_rust_fallback_caller_places) {
+    return rust_fallback_caller_places_case(0);
+}
+
+TEST(pipeline_rust_fallback_caller_places_parallel) {
+    return rust_fallback_caller_places_case(60);
+}
+
+TEST(pipeline_rust_fallback_own_module) {
+    return rust_fallback_own_module_case(0);
+}
+
+TEST(pipeline_rust_fallback_own_module_parallel) {
+    return rust_fallback_own_module_case(60);
+}
+
+TEST(pipeline_rust_fallback_hyphen_crate) {
+    return rust_fallback_hyphen_crate_case(0);
+}
+
+TEST(pipeline_rust_fallback_hyphen_crate_parallel) {
+    return rust_fallback_hyphen_crate_case(60);
+}
+
+TEST(pipeline_rust_fallback_guard) {
+    return rust_fallback_guard_case(0);
+}
+
+TEST(pipeline_rust_fallback_guard_parallel) {
+    return rust_fallback_guard_case(52);
+}
+
+/* A method returning `Result<Self, E>` has its Self substituted inside the
+ * template in the cross-file registry: `let mut driver = Driver::new().expect(..);
+ * driver.step()` is typed to the constructor's own Driver, not a same-named
+ * Driver::step in another crate by the receiver-name field hint. */
+static int rust_self_in_template_return_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_self_template_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml", "[workspace]\nmembers = [\"levelsd\", \"hubd\"]\n");
+    write_temp_file(tmp, "levelsd/Cargo.toml",
+                    "[package]\nname = \"levelsd\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "levelsd/src/lib.rs", "pub mod driver;\npub mod use_driver;\n");
+    write_temp_file(tmp, "levelsd/src/driver.rs",
+                    "pub struct DriverError;\npub struct Driver {\n    pub n: u32,\n}\n\n"
+                    "impl Driver {\n"
+                    "    pub fn new() -> Result<Self, DriverError> {\n"
+                    "        Ok(Self { n: 1 })\n    }\n"
+                    "    pub fn step(&mut self) -> u32 {\n"
+                    "        self.n += 1;\n        self.n\n    }\n}\n");
+    write_temp_file(tmp, "levelsd/src/use_driver.rs",
+                    "use crate::driver::Driver;\n\npub fn call_step() -> u32 {\n"
+                    "    let mut driver = Driver::new().expect(\"driver\");\n"
+                    "    driver.step()\n}\n");
+    write_temp_file(tmp, "hubd/Cargo.toml",
+                    "[package]\nname = \"hubd\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "hubd/src/lib.rs",
+                    "pub struct Driver;\nimpl Driver {\n"
+                    "    pub fn new() -> Self {\n        Driver\n    }\n"
+                    "    pub fn step(&mut self) -> u32 {\n        0\n    }\n}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_self_template.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    int good = rust_nested_edge_count(s, project, "call_step", "step",
+                                      ".levelsd.src.driver.Driver.step", true);
+    int bad = rust_nested_edge_count(s, project, "call_step", "step",
+                                     ".hubd.src.lib.Driver.step", false);
+    if (good != 1 || bad != 0) {
+        printf("  rust self template return (pad %d): good=%d bad=%d\n", pad_files, good, bad);
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(good, 1);
+    ASSERT_EQ(bad, 0);
+    PASS();
+}
+
+TEST(pipeline_rust_self_in_template_return) {
+    return rust_self_in_template_return_case(0);
+}
+
+TEST(pipeline_rust_self_in_template_return_parallel) {
+    return rust_self_in_template_return_case(52);
+}
+
 /* A signature's types are read through its file's imports, to the project type
  * they name: under an alias, in a method, in an Option and in a Box, and with
  * a same-named type in two modules. The crate is named like a crate the
@@ -64816,6 +65155,16 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_wrapped_field_incremental_matches_full);
     RUN_TEST(pipeline_rust_bare_call_other_crate);
     RUN_TEST(pipeline_rust_bare_call_other_crate_parallel);
+    RUN_TEST(pipeline_rust_fallback_guard);
+    RUN_TEST(pipeline_rust_fallback_caller_places);
+    RUN_TEST(pipeline_rust_fallback_caller_places_parallel);
+    RUN_TEST(pipeline_rust_fallback_own_module);
+    RUN_TEST(pipeline_rust_fallback_own_module_parallel);
+    RUN_TEST(pipeline_rust_fallback_hyphen_crate);
+    RUN_TEST(pipeline_rust_fallback_hyphen_crate_parallel);
+    RUN_TEST(pipeline_rust_fallback_guard_parallel);
+    RUN_TEST(pipeline_rust_self_in_template_return);
+    RUN_TEST(pipeline_rust_self_in_template_return_parallel);
     RUN_TEST(pipeline_rust_signature_project_type);
     RUN_TEST(pipeline_rust_signature_project_type_parallel);
     RUN_TEST(pipeline_rust_signature_import_incremental_matches_full);

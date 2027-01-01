@@ -221,6 +221,14 @@ typedef enum {
     CBM_LANG_COUNT
 } CBMLanguage;
 
+/* Languages that write an element read and a call alike, `name(i)`. A name that
+ * a local variable or a parameter binds is indexed there, never called, so a
+ * call record of it names no definition of the project. */
+static inline bool cbm_lang_indexes_with_parens(CBMLanguage lang) {
+    return lang == CBM_LANG_VB6 || lang == CBM_LANG_VISUALBASIC || lang == CBM_LANG_FORTRAN ||
+           lang == CBM_LANG_MATLAB || lang == CBM_LANG_ADA || lang == CBM_LANG_SCALA;
+}
+
 // --- Extraction result structs ---
 
 typedef struct {
@@ -661,6 +669,9 @@ typedef struct {
     uint8_t call_form : 2;               // CBMCallForm: the kind of declaration the call's
                                          // syntax can name. Set for PHP and Rust; OTHER for every
                                          // other language. Shares the byte of source_origin.
+    uint8_t typed_receiver : 1;          // Objective-C and Dart: the callee is `Type.method`, the
+                                         // declared type of its receiver (typed_callee); the
+                                         // resolver takes it only where Type owns the method.
     bool in_loop_body : 1;               // in the body of an enclosing loop. loop_depth also counts
                                          // a loop's header: f in `for x in f():` has loop_depth 1
                                          // and not this. Shares a byte to keep the record's size.
@@ -1891,6 +1902,7 @@ typedef struct {
      * VB member call asks; allocated in `arena` (the receiver_type strings
      * outlive `scratch`). */
     void *vb_scope_types;
+    void *receiver_types; // declared types of locals, see typed_callee (extract_calls.c)
     /* Scala: the companion-object answers (helpers.c cbm_scala_is_companion_object),
      * NULL until the first object asks; allocated in `scratch` (or `arena`) and
      * tied to the `source` it was built for, so a copy of this context with

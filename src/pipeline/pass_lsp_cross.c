@@ -6949,6 +6949,122 @@ void cbm_pxc_dispatch_file_with_php_bindings(
     }
 }
 
+/* Parse the Cargo.toml at `path` into `out` (strings in `arena`); false when
+ * it cannot be read, leaving `out` untouched. */
+static bool pxc_parse_cargo_file(const char *path, CBMArena *arena, CBMCargoManifest *out) {
+    int len = 0;
+    char *toml = pxc_read_file(path, &len);
+    bool ok = toml && len > 0;
+    if (ok) {
+        memset(out, 0, sizeof(*out));
+        cbm_cargo_parse(arena, toml, len, out); /* copies into arena */
+    }
+    free(toml);
+    return ok;
+}
+
+typedef struct {
+    const cbm_pipeline_ctx_t *ctx;
+    CBMArena *arena;
+    CBMCargoManifest *out;
+    CBMCargoManifest member; /* one member's manifest, parsed in turn */
+    const CBMHashTable *pkgmap;
+    void **modules; /* the package map's modules, sorted before they are read */
+    int module_count;
+    int module_cap;
+} pxc_member_deps_t;
+
+/* Whether a crate of the project is called `name` (`-` and `_` alike). */
+static bool pxc_project_crate(const CBMHashTable *pkgmap, const char *name) {
+    char alt[CBM_SZ_256];
+    size_t n = strlen(name);
+    if (n >= sizeof(alt)) {
+        return false;
+    }
+    for (size_t i = 0; i <= n; i++) {
+        alt[i] = name[i] == '-' ? '_' : name[i] == '_' ? '-' : name[i];
+    }
+    return cbm_ht_get(pkgmap, name) || cbm_ht_get(pkgmap, alt);
+}
+
+/* A member crate's manifest (the package map keeps a Cargo package as the
+ * module `<project>.<dir>.src.lib`): its registry dependencies join the
+ * project's. A path dependency or one that names a crate of the project is
+ * the project's own. */
+/* Collect the package map's modules (cbm_ht_foreach). */
+static void pxc_collect_module(const char *key, void *value, void *userdata) {
+    (void)key;
+    pxc_member_deps_t *m = userdata;
+    if (m->module_count == m->module_cap) {
+        int want = m->module_cap ? m->module_cap * 2 : CBM_SZ_64;
+        void **grown = cbm_arena_alloc(m->arena, (size_t)want * sizeof(*grown));
+        if (!grown) {
+            return;
+        }
+        if (m->module_count) {
+            memcpy(grown, m->modules, (size_t)m->module_count * sizeof(*grown));
+        }
+        m->modules = grown;
+        m->module_cap = want;
+    }
+    m->modules[m->module_count++] = value;
+}
+
+static int pxc_module_cmp(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static void pxc_merge_member_deps(pxc_member_deps_t *m, const char *qn) {
+    const char *project = m->ctx->project_name;
+    size_t plen = project ? strlen(project) : 0;
+    size_t n = qn ? strlen(qn) : 0;
+    size_t tail = sizeof("src.lib") - SKIP_ONE;
+    if (!plen || n < plen + SKIP_ONE + tail || strncmp(qn, project, plen) != 0 || qn[plen] != '.' ||
+        strcmp(qn + n - tail, "src.lib") != 0) {
+        return;
+    }
+    char path[CBM_SZ_1K];
+    int w = snprintf(path, sizeof(path), "%s/", m->ctx->repo_path);
+    size_t dir_len = n - tail - plen - SKIP_ONE; /* `<dir>.`, or nothing for the root */
+    if (w <= 0 || (size_t)w + dir_len + sizeof("Cargo.toml") > sizeof(path)) {
+        return;
+    }
+    for (size_t i = 0; i < dir_len; i++) {
+        char c = qn[plen + SKIP_ONE + i];
+        path[w + (int)i] = c == '.' ? '/' : c;
+    }
+    memcpy(path + w + dir_len, "Cargo.toml", sizeof("Cargo.toml"));
+    const char *member_module = cbm_arena_strndup(m->arena, qn, n - tail - SKIP_ONE);
+    if (member_module && pxc_parse_cargo_file(path, m->arena, &m->member)) {
+        for (int i = 0; i < m->member.dep_count; i++) {
+            const CBMCargoDep *d = &m->member.deps[i];
+            bool own = !d->name || d->path || pxc_project_crate(m->pkgmap, d->name);
+            for (int k = 0; !own && k < m->member.dep_count; k++) {
+                own = m->member.deps[k].path && m->member.deps[k].name &&
+                      strcmp(m->member.deps[k].name, d->name) == 0;
+            }
+            if (own) {
+                continue;
+            }
+            CBMCargoManifest *o = m->out;
+            if (o->member_dep_count == o->member_dep_cap) {
+                int want = o->member_dep_cap ? o->member_dep_cap * 2 : CBM_SZ_64;
+                CBMCargoDep *grown = cbm_arena_alloc(m->arena, (size_t)want * sizeof(*grown));
+                if (!grown) {
+                    return;
+                }
+                if (o->member_dep_count) {
+                    memcpy(grown, o->member_deps, (size_t)o->member_dep_count * sizeof(*grown));
+                }
+                o->member_deps = grown;
+                o->member_dep_cap = want;
+            }
+            /* `path` holds the member's module here (cbm_cargo_qn_root_is_external_in) */
+            o->member_deps[o->member_dep_count++] = (CBMCargoDep){d->name, member_module};
+        }
+    }
+}
+
 /* Parse the project's root Cargo.toml (if present) into `out_m`, using
  * `marena` for the manifest's owned strings. Returns true when a manifest
  * was parsed (a workspace root or any [package]/[dependencies]); false when
@@ -6963,15 +7079,39 @@ bool cbm_pxc_build_rust_manifest(const cbm_pipeline_ctx_t *ctx, CBMArena *marena
     int n = snprintf(path, sizeof(path), "%s/Cargo.toml", ctx->repo_path);
     if (n <= 0 || (size_t)n >= sizeof(path))
         return false;
-    int toml_len = 0;
-    char *toml = pxc_read_file(path, &toml_len);
-    if (!toml || toml_len <= 0) {
-        free(toml);
+    /* A workspace need not sit at the root (`crates/Cargo.toml`): its members
+     * are read all the same. */
+    CBMCargoManifest *root = cbm_arena_alloc(marena, sizeof(*root));
+    if (!root) {
         return false;
     }
-    memset(out_m, 0, sizeof(*out_m));
-    cbm_cargo_parse(marena, toml, toml_len, out_m);
-    free(toml); /* cargo parser copies into marena */
+    bool have = pxc_parse_cargo_file(path, marena, root);
+    if (!have) {
+        memset(root, 0, sizeof(*root));
+    }
+    const CBMHashTable *pkgmap = cbm_pipeline_get_pkgmap();
+    pxc_member_deps_t *members = pkgmap ? cbm_arena_alloc(marena, sizeof(*members)) : NULL;
+    if (members) {
+        members->ctx = ctx;
+        members->arena = marena;
+        members->out = root;
+        members->pkgmap = pkgmap;
+        members->modules = NULL;
+        members->module_count = 0;
+        members->module_cap = 0;
+        cbm_ht_foreach(pkgmap, pxc_collect_module, members);
+        if (members->module_count > 1) {
+            qsort(members->modules, (size_t)members->module_count, sizeof(*members->modules),
+                  pxc_module_cmp);
+        }
+        for (int i = 0; i < members->module_count; i++) {
+            pxc_merge_member_deps(members, members->modules[i]);
+        }
+    }
+    if (!have && root->member_dep_count == 0) {
+        return false;
+    }
+    *out_m = *root;
     return true;
 }
 

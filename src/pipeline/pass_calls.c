@@ -1455,8 +1455,26 @@ static bool resolver_names_another(const CBMFileResult *result, const CBMCall *c
     return false;
 }
 
+/* Whether the method `qn` that `typed` (`Type.method`) resolved to belongs to
+ * Type: the segment before its own name is Type itself, not a name that ends
+ * in it. The registry has matched the method (an Objective-C selector may be
+ * stored by its first keyword). */
+static bool typed_target_owned(const char *qn, const char *typed) {
+    const char *dot = strchr(typed, '.');
+    const char *last = qn ? strrchr(qn, '.') : NULL;
+    if (!dot || !last) {
+        return false;
+    }
+    size_t type_len = (size_t)(dot - typed);
+    size_t owner_len = (size_t)(last - qn);
+    const char *owner = last - (owner_len >= type_len ? type_len : 0);
+    return owner_len >= type_len && strncmp(owner, typed, type_len) == 0 &&
+           (owner == qn || owner[-1] == '.');
+}
+
 /* The one binding-precedence choice of both call resolvers (MUST match
- * pass_parallel.c): a flat `require` member binding (#3406), then a whole-module
+ * pass_parallel.c): a `Type.method` of a declared receiver type (typed_receiver),
+ * then a flat `require` member binding (#3406), then a whole-module
  * binding of an anonymous `module.exports` function (#3446), before generic
  * name resolution, then the VB6 step (cbm_registry_resolve_vb6_call), then
  * OCaml's enclosing modules' binding written before the call, then a member of
@@ -1468,6 +1486,29 @@ cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const 
                                                  const char **import_map_vals, int import_map_count,
                                                  CBMLanguage lang, const CBMFileResult *result,
                                                  bool caller_test) {
+    /* `Type.method` from a receiver of a declared type: taken only where Type
+     * owns the method. An inherited method, an interface, a generic bound or a
+     * type outside the project leave it: Objective-C then resolves the
+     * selector as it did without the type, Dart, which had no callee there,
+     * binds nothing. Never a pick by the method's name alone. */
+    const char *typed_dot = call->typed_receiver ? strchr(call->callee_name, '.') : NULL;
+    if (typed_dot) {
+        cbm_resolution_t typed = cbm_registry_resolve_call_scoped(
+            r, call->callee_name, module_qn, import_map_keys, import_map_vals, import_map_count,
+            lang, call->enclosing_func_qn, caller_test);
+        if (typed_target_owned(typed.qualified_name, call->callee_name)) {
+            return typed;
+        }
+        if (lang != CBM_LANG_OBJC) {
+            return (cbm_resolution_t){0};
+        }
+        CBMCall bare = *call;
+        bare.callee_name = typed_dot + SKIP_ONE;
+        bare.typed_receiver = false;
+        return cbm_pipeline_resolve_bound_call(r, gb, &bare, module_qn, import_map_keys,
+                                               import_map_vals, import_map_count, lang, result,
+                                               caller_test);
+    }
     const CBMImportArray *imports = result ? &result->imports : NULL;
     cbm_resolution_t member = {0};
     if (cbm_registry_resolve_require_member(r, call, lang, imports, import_map_keys,
@@ -2047,6 +2088,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
          * other resolver exactly. */
         cbm_fsharp_suppress_dotnet_member(lang == CBM_LANG_FSHARP, call->callee_name,
                                           res.strategy) ||
+        cbm_suppress_paren_index_call(lang, call->callee_is_locally_bound) ||
         cbm_suppress_weak_local_binding_call(suppress_weak_local_binding,
                                              call->callee_is_locally_bound, res.strategy) ||
         cbm_js_binding_contradicts(ctx->registry, lang, call, result, ctx->gbuf, rel, &res,

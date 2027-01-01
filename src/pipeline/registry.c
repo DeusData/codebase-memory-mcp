@@ -1203,6 +1203,13 @@ bool cbm_weak_local_binding_guard_lang(CBMLanguage lang) {
            lang == CBM_LANG_TSX || lang == CBM_LANG_ARKTS;
 }
 
+/* `level(i)` where a local or a parameter binds `level`, in a language that
+ * indexes with parentheses: an element read. No strategy can make it a call, so
+ * unlike the guard above this one does not ask how the target was found. */
+bool cbm_suppress_paren_index_call(CBMLanguage lang, bool callee_is_locally_bound) {
+    return callee_is_locally_bound && cbm_lang_indexes_with_parens(lang);
+}
+
 /* A module specifier that names a path inside the indexed tree ("./x", "../x",
  * "/abs/x", and on Windows "C:\x", "C:/x", "\\server\share\x") rather than an
  * external package. Package specifiers are everything else — "drizzle-orm",

@@ -1792,6 +1792,524 @@ TEST(probe_wolfram_no_type_nodes) {
  * SUITE wiring
  * ══════════════════════════════════════════════════════════════════ */
 
+/* ══════════════════════════════════════════════════════════════════
+ * Calls between named functions
+ * ══════════════════════════════════════════════════════════════════ */
+
+typedef struct {
+    const char *caller;
+    const char *callee; /* the end of the target's qualified name */
+    int want;
+} GpdCall;
+
+static bool gpd_ends_with(const char *text, const char *end) {
+    size_t n = text ? strlen(text) : 0;
+    size_t m = strlen(end);
+    return n >= m && strcmp(text + n - m, end) == 0;
+}
+
+static int gpd_count_calls(cbm_store_t *store, const char *project, const GpdCall *call) {
+    cbm_edge_t *edges = NULL;
+    int count = 0;
+    int found = 0;
+    if (cbm_store_find_edges_by_type(store, project, "CALLS", &edges, &count) != CBM_STORE_OK) {
+        return -1;
+    }
+    for (int i = 0; i < count; i++) {
+        cbm_node_t from = {0};
+        cbm_node_t to = {0};
+        if (cbm_store_find_node_by_id(store, edges[i].source_id, &from) == CBM_STORE_OK) {
+            if (cbm_store_find_node_by_id(store, edges[i].target_id, &to) == CBM_STORE_OK) {
+                found += from.name && strcmp(from.name, call->caller) == 0 &&
+                         gpd_ends_with(to.qualified_name, call->callee);
+                cbm_node_free_fields(&to);
+            }
+            cbm_node_free_fields(&from);
+        }
+    }
+    cbm_store_free_edges(edges, count);
+    return found;
+}
+
+/* 0 when every call is there as often as wanted; prints the ones that are not. */
+static int gpd_wrong_calls(const GpdFile *files, int nfiles, const GpdCall *calls, int ncalls) {
+    GpdProj lp;
+    cbm_store_t *store = gpd_index_files(&lp, files, nfiles);
+    int wrong = store ? 0 : 1;
+    for (int i = 0; store && i < ncalls; i++) {
+        int got = gpd_count_calls(store, lp.project, &calls[i]);
+        if (got != calls[i].want) {
+            printf("    %s: %s -> %s: %d, want %d\n", files[0].name, calls[i].caller,
+                   calls[i].callee, got, calls[i].want);
+            wrong++;
+        }
+    }
+    gpd_cleanup(&lp, store);
+    return wrong;
+}
+
+#define GPD_COUNT(array) ((int)(sizeof(array) / sizeof((array)[0])))
+#define GPD_ASSERT_CALLS(files, calls) \
+    ASSERT_EQ(gpd_wrong_calls(files, GPD_COUNT(files), calls, GPD_COUNT(calls)), 0)
+
+/* Fixed-form Fortran: a comment line starts in column 1 with C or *, and any mark in
+ * column 6 continues the line before. */
+TEST(probe_fortran_fixed_form) {
+    const GpdFile files[] = {
+        {"old.f",
+         "      SUBROUTINE REPORT(N)\n"
+         "C     THE OLD WAY WAS\n"
+         "C     CALL GHOST(N)\n"
+         "*     CALL GHOST(N)\n"
+         "      INTEGER N\n"
+         "      CALL HELPER(N,\n"
+         "     1            N)\n"
+         "      END\n"
+         "      SUBROUTINE HELPER(N, M)\n"
+         "      INTEGER N, M\n"
+         "      N = M\n"
+         "      END\n"
+         "      SUBROUTINE GHOST(N)\n"
+         "      INTEGER N\n"
+         "      END\n"},
+    };
+    const GpdCall calls[] = {
+        {"REPORT", ".HELPER", 1},
+        {"REPORT", ".GHOST", 0},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Free form in a `.F` file: a line that starts with `call` is a call, no comment. */
+TEST(probe_fortran_free_form_in_upper_f) {
+    const GpdFile files[] = {
+        {"new.F",
+         "module m\n"
+         "contains\n"
+         "subroutine report(n)\n"
+         "integer :: n\n"
+         "call helper(n, &\n"
+         "n)\n"
+         "end subroutine\n"
+         "subroutine helper(n, m)\n"
+         "integer :: n, m\n"
+         "end subroutine\n"
+         "end module\n"},
+    };
+    const GpdCall calls[] = {
+        {"report", ".helper", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* VB.NET: `level(i)` reads the local array, whatever the case it is written in. */
+TEST(probe_vbnet_local_array_is_no_call) {
+    const GpdFile files[] = {
+        {"m.vb",
+         "Public Module M\n"
+         "    Public Function level(x As Integer) As Integer\n"
+         "        Return x\n"
+         "    End Function\n"
+         "    Public Function reads(i As Integer) As Integer\n"
+         "        Dim level() As Integer = {1, 2, 3}\n"
+         "        Return Level(i)\n"
+         "    End Function\n"
+         "    Public Function takes(level() As Integer) As Integer\n"
+         "        Return level(0)\n"
+         "    End Function\n"
+         "    Public Function calls(x As Integer) As Integer\n"
+         "        Return level(x)\n"
+         "    End Function\n"
+         "End Module\n"},
+    };
+    const GpdCall calls[] = {
+        {"reads", ".level", 0},
+        {"takes", ".level", 0},
+        {"calls", ".level", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* VB.NET: a local named like a class or a method, without case, leaves
+ * `New Proc()` and `Me.ShowJobs()` calls. */
+TEST(probe_vbnet_local_of_the_same_name_keeps_new_and_me_calls) {
+    const GpdFile files[] = {
+        {"m.vb",
+         "Public Class Proc\n"
+         "End Class\n"
+         "Public Class Form1\n"
+         "    Public Sub ShowJobs()\n"
+         "    End Sub\n"
+         "    Public Sub Build(p As Proc)\n"
+         "        Dim proc As Integer\n"
+         "        p = New Proc()\n"
+         "    End Sub\n"
+         "    Public Sub Work()\n"
+         "        Dim showJobs = 1\n"
+         "        Me.ShowJobs()\n"
+         "    End Sub\n"
+         "End Class\n"},
+    };
+    const GpdCall calls[] = {
+        {"Build", ".Proc", 1},
+        {"Work", ".ShowJobs", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* How many USAGE edges run from a node named `from` to a qualified name
+ * ending in `to`. */
+static int gpd_count_usages(const GpdFile *files, int nfiles, const char *from, const char *to) {
+    GpdProj lp;
+    cbm_store_t *store = gpd_index_files(&lp, files, nfiles);
+    cbm_edge_t *edges = NULL;
+    int count = 0;
+    int found = store ? 0 : -1;
+    if (store && cbm_store_find_edges_by_type(store, lp.project, "USAGE", &edges, &count) ==
+                     CBM_STORE_OK) {
+        for (int i = 0; i < count; i++) {
+            cbm_node_t a = {0};
+            cbm_node_t b = {0};
+            if (cbm_store_find_node_by_id(store, edges[i].source_id, &a) == CBM_STORE_OK) {
+                if (cbm_store_find_node_by_id(store, edges[i].target_id, &b) == CBM_STORE_OK) {
+                    found += a.name && strcmp(a.name, from) == 0 &&
+                             gpd_ends_with(b.qualified_name, to);
+                    cbm_node_free_fields(&b);
+                }
+                cbm_node_free_fields(&a);
+            }
+        }
+        cbm_store_free_edges(edges, count);
+    }
+    if (store) {
+        gpd_cleanup(&lp, store);
+    }
+    return found;
+}
+
+/* VB.NET: a parameter whose name matches a member's without case leaves the
+ * member read `M.Attachments` its USAGE edge. */
+TEST(probe_vbnet_same_named_parameter_keeps_member_read) {
+    const GpdFile files[] = {
+        {"m.vb",
+         "Public Class Muxer\n"
+         "    Public Property Attachments As Integer\n"
+         "End Class\n"
+         "Public Module Cmds\n"
+         "    Public M As New Muxer\n"
+         "    Sub Both(attachments As Integer)\n"
+         "        Dim n = M.Attachments\n"
+         "    End Sub\n"
+         "End Module\n"},
+    };
+    ASSERT_EQ(gpd_count_usages(files, GPD_COUNT(files), "Both", ".Muxer.Attachments"), 1);
+    PASS();
+}
+
+/* MATLAB: a variable is indexed as a function is called. */
+TEST(probe_matlab_local_array_is_no_call) {
+    const GpdFile files[] = {
+        {"m.m",
+         "function y = calls(x)\n"
+         "    y = level(x);\n"
+         "end\n"
+         "function y = reads(i)\n"
+         "    level = [1 2 3];\n"
+         "    y = level(i);\n"
+         "end\n"
+         "function y = takes(level)\n"
+         "    y = level(1);\n"
+         "end\n"
+         "function y = level(x)\n"
+         "    y = x + 1;\n"
+         "end\n"},
+    };
+    const GpdCall calls[] = {
+        {"reads", ".level", 0},
+        {"takes", ".level", 0},
+        {"calls", ".level", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Scala: `level(i)` on a val is an apply of the val; a local def is a function. */
+TEST(probe_scala_local_value_is_no_call) {
+    const GpdFile files[] = {
+        {"Lib.scala",
+         "package app\n"
+         "object Lib {\n"
+         "  def level(x: Int): Int = {\n"
+         "    x + 1\n"
+         "  }\n"
+         "}\n"},
+        {"Main.scala",
+         "package app\n"
+         "import app.Lib._\n"
+         "object Main {\n"
+         "  def reads(i: Int): Int = {\n"
+         "    val level = Array(1, 2, 3)\n"
+         "    level(i)\n"
+         "  }\n"
+         "  def calls(x: Int): Int = {\n"
+         "    level(x)\n"
+         "  }\n"
+         "}\n"},
+    };
+    const GpdCall calls[] = {
+        {"reads", ".level", 0},
+        {"calls", ".level", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Ada: an array component and a function call are written alike. */
+TEST(probe_ada_local_array_is_no_call) {
+    const GpdFile files[] = {
+        {"m.adb",
+         "package body M is\n"
+         "   function level (x : Integer) return Integer is\n"
+         "   begin\n"
+         "      return x + 1;\n"
+         "   end level;\n"
+         "   function reads (i : Integer) return Integer is\n"
+         "      level : array (1 .. 3) of Integer := (1, 2, 3);\n"
+         "   begin\n"
+         "      return level (i);\n"
+         "   end reads;\n"
+         "   function calls (x : Integer) return Integer is\n"
+         "   begin\n"
+         "      return level (x);\n"
+         "   end calls;\n"
+         "end M;\n"},
+    };
+    const GpdCall calls[] = {
+        {"reads", ".level", 0},
+        {"calls", ".level", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Fortran: a declaration with dimensions makes an array. One without them may state the
+ * type of an external function, which `level(i)` then calls. */
+TEST(probe_fortran_local_array_is_no_call) {
+    const GpdFile files[] = {
+        {"m.f90",
+         "integer function level(x)\n"
+         "    integer, intent(in) :: x\n"
+         "    level = x + 1\n"
+         "end function level\n"
+         "integer function reads(i)\n"
+         "    integer, intent(in) :: i\n"
+         "    integer :: LEVEL(3)\n"
+         "    LEVEL = 1\n"
+         "    reads = level(i)\n"
+         "end function reads\n"
+         "integer function attribute(i)\n"
+         "    integer, intent(in) :: i\n"
+         "    integer, dimension(3) :: level\n"
+         "    level = 1\n"
+         "    attribute = level(i)\n"
+         "end function attribute\n"
+         "integer function typed(i)\n"
+         "    integer, intent(in) :: i\n"
+         "    integer :: level\n"
+         "    typed = level(i)\n"
+         "end function typed\n"},
+    };
+    const GpdCall calls[] = {
+        {"reads", ".level", 0},
+        {"attribute", ".level", 0},
+        {"typed", ".level", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Objective-C: the declared class of the receiver says whose method runs. */
+TEST(probe_objc_message_to_typed_receiver) {
+    const GpdFile files[] = {
+        {"m.m",
+         "#import <Foundation/Foundation.h>\n"
+         "@interface Circle : NSObject\n"
+         "@end\n"
+         "@implementation Circle\n"
+         "- (int)area { return 3; }\n"
+         "+ (Circle *)make { return nil; }\n"
+         "@end\n"
+         "@interface Square : NSObject\n"
+         "@end\n"
+         "@implementation Square\n"
+         "- (int)area { return 4; }\n"
+         "+ (Square *)make { return nil; }\n"
+         "- (int)twice:(Circle *)c { return [c area]; }\n"
+         "@end\n"
+         "int parameter(Circle *c) {\n"
+         "    return [c area];\n"
+         "}\n"
+         "int local(void) {\n"
+         "    Square *s = [Square make];\n"
+         "    return [s area];\n"
+         "}\n"},
+    };
+    const GpdCall calls[] = {
+        {"parameter", ".Circle.area", 1},
+        {"parameter", ".Square.area", 0},
+        {"local", ".Square.area", 1},
+        {"local", ".Square.make", 1},
+        {"local", ".Circle.make", 0},
+        {"twice", ".Circle.area", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Dart: the declared class of a parameter or a local says whose method runs. */
+TEST(probe_dart_call_on_typed_receiver) {
+    const GpdFile files[] = {
+        {"m.dart",
+         "class Circle {\n"
+         "  int area() { return 3; }\n"
+         "}\n"
+         "class Square {\n"
+         "  int area() { return 4; }\n"
+         "}\n"
+         "int parameter(Circle c) {\n"
+         "  return c.area();\n"
+         "}\n"
+         "int local() {\n"
+         "  Square s = Square();\n"
+         "  return s.area();\n"
+         "}\n"},
+    };
+    const GpdCall calls[] = {
+        {"parameter", ".Circle.area", 1},
+        {"parameter", ".Square.area", 0},
+        {"local", ".Square.area", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Objective-C: a method the receiver's class inherits is not one of its own.
+ * `[self wait]` and `[s wait]` keep the edge the selector alone finds. */
+TEST(probe_objc_typed_receiver_inherited_method) {
+    const GpdFile files[] = {
+        {"m.m",
+         "#import <Foundation/Foundation.h>\n"
+         "@interface Base : NSObject\n"
+         "@end\n"
+         "@implementation Base\n"
+         "- (void)wait { }\n"
+         "@end\n"
+         "@interface Sub : Base\n"
+         "@end\n"
+         "@implementation Sub\n"
+         "- (void)run { [self wait]; }\n"
+         "@end\n"
+         "void outside(Sub *s) {\n"
+         "    [s wait];\n"
+         "}\n"},
+    };
+    const GpdCall calls[] = {
+        {"run", ".Base.wait", 1},
+        {"outside", ".Base.wait", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Dart: a type that does not itself define the method (inherited, an
+ * interface's, a generic bound's) names no other class's method of that name. */
+TEST(probe_dart_typed_receiver_without_own_method) {
+    const GpdFile files[] = {
+        {"lib/shapes.dart",
+         "class Shape {\n"
+         "  int area() { return 0; }\n"
+         "}\n"
+         "class Square extends Shape {}\n"
+         "class Circle {\n"
+         "  int area() { return 1; }\n"
+         "}\n"
+         "abstract class Repo {\n"
+         "  int load();\n"
+         "}\n"
+         "class Other {\n"
+         "  int load() { return 3; }\n"
+         "}\n"},
+        {"lib/use.dart",
+         "import 'shapes.dart';\n"
+         "int inherited(Square s) {\n"
+         "  return s.area();\n"
+         "}\n"
+         "int bound<T extends Shape>(T t) {\n"
+         "  return t.area();\n"
+         "}\n"
+         "int contract(Repo r) {\n"
+         "  return r.load();\n"
+         "}\n"},
+    };
+    const GpdCall calls[] = {
+        {"inherited", ".Circle.area", 0},
+        {"bound", ".Circle.area", 0},
+        {"contract", ".Other.load", 0},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Fortran: `c%area()` runs the procedure its type binds to `area`. */
+TEST(probe_fortran_type_bound_call) {
+    const GpdFile files[] = {
+        {"m.f90",
+         "module shape\n"
+         "    implicit none\n"
+         "    type :: Circle\n"
+         "        integer :: r\n"
+         "    contains\n"
+         "        procedure :: area => circle_area\n"
+         "        procedure :: grow\n"
+         "    end type\n"
+         "    type :: Square\n"
+         "        integer :: r\n"
+         "    contains\n"
+         "        procedure :: area => square_area\n"
+         "    end type\n"
+         "contains\n"
+         "    integer function circle_area(this)\n"
+         "        class(Circle), intent(in) :: this\n"
+         "        circle_area = this%r * 3\n"
+         "    end function\n"
+         "    subroutine grow(this)\n"
+         "        class(Circle), intent(inout) :: this\n"
+         "        this%r = this%r + 1\n"
+         "    end subroutine\n"
+         "    integer function square_area(this)\n"
+         "        class(Square), intent(in) :: this\n"
+         "        square_area = this%r * this%r\n"
+         "    end function\n"
+         "    integer function measure(c)\n"
+         "        type(CIRCLE), intent(inout) :: c\n"
+         "        call c%grow()\n"
+         "        measure = c%Area()\n"
+         "    end function\n"
+         "end module shape\n"},
+    };
+    const GpdCall calls[] = {
+        {"measure", ".circle_area", 1},
+        {"measure", ".square_area", 0},
+        {"measure", ".grow", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
 SUITE(grammar_probe_d) {
     /* Agda (.agda) */
     RUN_TEST(probe_agda_function);
@@ -1917,4 +2435,21 @@ SUITE(grammar_probe_d) {
     RUN_TEST(probe_wolfram_set_definition);
     RUN_TEST(probe_wolfram_get_import);
     RUN_TEST(probe_wolfram_no_type_nodes);
+
+    RUN_TEST(probe_fortran_fixed_form);
+    RUN_TEST(probe_fortran_free_form_in_upper_f);
+
+    RUN_TEST(probe_vbnet_local_array_is_no_call);
+    RUN_TEST(probe_vbnet_local_of_the_same_name_keeps_new_and_me_calls);
+    RUN_TEST(probe_vbnet_same_named_parameter_keeps_member_read);
+    RUN_TEST(probe_matlab_local_array_is_no_call);
+    RUN_TEST(probe_scala_local_value_is_no_call);
+    RUN_TEST(probe_ada_local_array_is_no_call);
+    RUN_TEST(probe_fortran_local_array_is_no_call);
+
+    RUN_TEST(probe_objc_message_to_typed_receiver);
+    RUN_TEST(probe_dart_call_on_typed_receiver);
+    RUN_TEST(probe_objc_typed_receiver_inherited_method);
+    RUN_TEST(probe_dart_typed_receiver_without_own_method);
+    RUN_TEST(probe_fortran_type_bound_call);
 }
