@@ -362,6 +362,18 @@ static bool cargo_is_own_crate(const CBMCargoManifest *m, const char *qn, size_t
     return true;
 }
 
+/* A crate name in code has `_` where its manifest may have `-`. */
+static bool cargo_name_equals(const char *name, const char *code, size_t len) {
+    for (size_t k = 0; k < len; k++) {
+        char a = name[k] == '-' ? '_' : name[k];
+        char b = code[k] == '-' ? '_' : code[k];
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool cbm_cargo_qn_root_is_external(const CBMCargoManifest* m, const char* qn) {
     if (!qn || !*qn) return false;
     /* `::std::path::x` canonicalises to `.std.path.x`: the leading separator
@@ -384,7 +396,7 @@ bool cbm_cargo_qn_root_is_external(const CBMCargoManifest* m, const char* qn) {
     bool declared = false;
     for (int i = 0; i < m->dep_count; i++) {
         const char* n = m->deps[i].name;
-        if (n && strlen(n) == len && memcmp(n, qn, len) == 0) {
+        if (n && strlen(n) == len && cargo_name_equals(n, qn, len)) {
             /* A path dependency (`cargo = { path = "" }` in cargo's own
              * [workspace.dependencies]) is source the index holds only when
              * its path stays inside the indexed tree; `path = "../other"` is

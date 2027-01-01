@@ -25443,6 +25443,49 @@ static int rust_fallback_guard_case(int pad_files) {
     PASS();
 }
 
+/* A crate whose folder is `build-rs` is `build_rs` in code: a path rooted at
+ * it keeps the short-name fallback's answer in that crate. */
+static int rust_fallback_hyphen_crate_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_fallback_hyphen_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "crates/Cargo.toml", "[workspace]\nmembers = [\"build-rs\", \"app\"]\n");
+    write_temp_file(tmp, "crates/build-rs/Cargo.toml",
+                    "[package]\nname = \"build-rs\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "crates/build-rs/src/lib.rs", "pub mod output;\n");
+    write_temp_file(tmp, "crates/build-rs/src/output.rs",
+                    "pub fn rerun_if_changed(_path: &str) {}\n");
+    write_temp_file(tmp, "crates/app/Cargo.toml",
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"
+                    "[dependencies]\nbuild-rs = { path = \"../build-rs\" }\n");
+    write_temp_file(tmp, "crates/app/build.rs",
+                    "fn main() {\n    build_rs::output::rerun_if_changed(\"build.rs\");\n}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_fallback_hyphen.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    int calls = rust_nested_edge_count(s, project, "main", "rerun_if_changed",
+                                       ".crates.build-rs.src.output.rerun_if_changed", true);
+    if (calls != 1) {
+        printf("  rust fallback hyphen crate (pad %d): calls=%d\n", pad_files, calls);
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(calls, 1);
+    PASS();
+}
+
+TEST(pipeline_rust_fallback_hyphen_crate) {
+    return rust_fallback_hyphen_crate_case(0);
+}
+
+TEST(pipeline_rust_fallback_hyphen_crate_parallel) {
+    return rust_fallback_hyphen_crate_case(60);
+}
+
 TEST(pipeline_rust_fallback_guard) {
     return rust_fallback_guard_case(0);
 }
@@ -61692,6 +61735,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_bare_call_other_crate);
     RUN_TEST(pipeline_rust_bare_call_other_crate_parallel);
     RUN_TEST(pipeline_rust_fallback_guard);
+    RUN_TEST(pipeline_rust_fallback_hyphen_crate);
+    RUN_TEST(pipeline_rust_fallback_hyphen_crate_parallel);
     RUN_TEST(pipeline_rust_fallback_guard_parallel);
     RUN_TEST(pipeline_rust_self_in_template_return);
     RUN_TEST(pipeline_rust_self_in_template_return_parallel);

@@ -2023,49 +2023,6 @@ static const CBMRegisteredFunc *rust_bare_call_by_name(RustLSPContext *ctx, cons
     return rust_unique_crate_func(ctx, name);
 }
 
-/* Does the path root of `qn` agree with the free function `func_qn` found by
- * the short-name fallback? A project-rooted name (`module_qn.tail`) always
- * does; for a path or a `use` alias rooted at a crate/module (`spine::chain::x`,
- * `common::dec_state`) the same root must occur as a segment of the target's
- * QN. This rejects the unrelated same-named function for an external root
- * (`libm::log` -> `chaind.service.log`, `minreq::get` -> a test helper `get`). */
-static bool rust_qn_root_matches_func(RustLSPContext *ctx, const char *qn, const char *func_qn) {
-    if (!ctx || !qn || !*qn || !func_qn || !*func_qn) {
-        return false;
-    }
-    const char *p = qn[0] == '.' ? qn + 1 : qn;
-    const char *dot = strchr(p, '.');
-    size_t len = dot ? (size_t)(dot - p) : strlen(p);
-    if (len == 0) {
-        return false;
-    }
-    if (ctx->module_qn && ctx->module_qn[0]) {
-        const char *project_dot = strchr(ctx->module_qn, '.');
-        size_t project_len =
-            project_dot ? (size_t)(project_dot - ctx->module_qn) : strlen(ctx->module_qn);
-        if (project_len == len && strncmp(ctx->module_qn, p, len) == 0) {
-            return true;
-        }
-    }
-    char *root = cbm_arena_strndup(ctx->arena, p, len);
-    if (root && (cbm_idxmemo_get(&ctx->declared_modules, root) >= 0 ||
-                 cbm_idxmemo_get(&ctx->local_modules, root) >= 0)) {
-        return true;
-    }
-    for (const char *seg = func_qn; seg && *seg;) {
-        const char *next = strchr(seg, '.');
-        size_t seg_len = next ? (size_t)(next - seg) : strlen(seg);
-        if (seg_len == len && strncmp(seg, p, len) == 0) {
-            return true;
-        }
-        if (!next) {
-            break;
-        }
-        seg = next + 1;
-    }
-    return false;
-}
-
 /* `!` or `()`: what a value has that diverges, `return` as well as
  * `{ log(); return; }` and `panic!()`, whose blocks and macros type as `()`. */
 static bool rust_type_has_no_value(const CBMType *t) {
@@ -5531,23 +5488,36 @@ static void rust_resolve_call_expression_inner(RustLSPContext *ctx, TSNode node)
          * is an untracked INTERNAL module are canonicalised to a root that is
          * neither a std root nor a declared dependency, so they keep this
          * fallback. */
-        const bool external_root =
-            cbm_cargo_qn_root_is_external((const CBMCargoManifest *)ctx->cargo_manifest, qn);
+        const CBMCargoManifest *manifest = (const CBMCargoManifest *)ctx->cargo_manifest;
+        bool external_root = cbm_cargo_qn_root_is_external(manifest, qn);
         bool block_declared = false;
         if (strcmp(ts_node_type(actual_func), "identifier") == 0) {
             const char *declared_path = NULL;
             block_declared = rust_block_declares(ctx, path, true, &declared_path);
+            if (block_declared && declared_path) {
+                /* A `use` in the block, no item of it: its path decides, as
+                 * any path does (`use crate::util::poll_read_buf;`). */
+                char *dotted = cbm_arena_strndup(ctx->arena, declared_path, strlen(declared_path));
+                for (char *c = dotted; c && (c = strstr(c, "::")) != NULL;) {
+                    memmove(c + SKIP_ONE, c + 2, strlen(c + 2) + SKIP_ONE);
+                    *c = '.';
+                }
+                block_declared = false;
+                external_root = external_root || cbm_cargo_qn_root_is_external(manifest, dotted);
+            }
         }
         if (!assoc_call && tail && *tail && ctx->module_qn) {
             const CBMRegisteredFunc *unique = NULL;
-            if (!external_root && !block_declared) {
+            if (!block_declared) {
                 unique = rust_unique_crate_func(ctx, tail);
                 if (!unique) {
                     /* Another crate of the project, whose items a glob import or a
                      * module path brings in (`use alpha::prelude::*`, `spine::chain::x()`). */
                     unique = rust_unique_func(ctx, tail, strcspn(ctx->module_qn, "."));
                 }
-                if (unique && rust_qn_root_matches_func(ctx, qn, unique->qualified_name)) {
+                /* A root not known to lie outside the project (a crate of the
+                 * workspace, a module of the file, `self::`) keeps the answer. */
+                if (unique && !external_root) {
                     rust_emit_resolved_call(ctx, unique->qualified_name, "lsp_short_name_unique",
                                             CBM_RUST_CONF_PROMOTED);
                     return;
