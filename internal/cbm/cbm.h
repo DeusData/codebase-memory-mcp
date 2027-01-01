@@ -1853,6 +1853,7 @@ typedef struct {
      * outlive `scratch`). */
     void *vb_scope_types;
     void *receiver_types; // declared types of locals, see typed_callee (extract_calls.c)
+    void *fortran_bindings; // type bindings of the file, see fortran_bound_procedure
     /* Scala: the companion-object answers (helpers.c cbm_scala_is_companion_object),
      * NULL until the first object asks; allocated in `scratch` (or `arena`) and
      * tied to the `source` it was built for, so a copy of this context with

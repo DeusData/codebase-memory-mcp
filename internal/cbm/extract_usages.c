@@ -3860,14 +3860,6 @@ static bool paren_index_locally_bound(CBMExtractCtx *ctx, WalkState *state, cons
     return scope && scope->kind != CBM_LEXICAL_SCOPE_MODULE;
 }
 
-/* VB6: a bare call whose name a local or a parameter binds (`Dim DayState()
- * As Long` ... `DayState(1)`) indexes or reads that local and calls nothing
- * (CBMCall.callee_is_locally_bound). A write to such a name (`Dim FontName`
- * ... `FontName = x`) writes the local, never a module member
- * (CBMReadWrite.local_shadow). A procedure's own name on the left of its body
- * (`Load = x` in Function Load) is its return value: no local binds it, so
- * that write is left as it was. When binding tracking failed nothing is
- * flagged: the resolver then answers as before. */
 /* Whether a call's occurrence starts with its bare callee: `level(i)`. A
  * constructor (`New Level()`) and a member call on the own object
  * (`Me.Level()`) carry the bare word as their callee too, but their
@@ -3884,6 +3876,14 @@ static bool paren_index_site_is_bare_name(const CBMExtractCtx *ctx, const CBMCal
     return !isalnum((unsigned char)next) && next != '_';
 }
 
+/* VB6: a bare call whose name a local or a parameter binds (`Dim DayState()
+ * As Long` ... `DayState(1)`) indexes or reads that local and calls nothing
+ * (CBMCall.callee_is_locally_bound). A write to such a name (`Dim FontName`
+ * ... `FontName = x`) writes the local, never a module member
+ * (CBMReadWrite.local_shadow). A procedure's own name on the left of its body
+ * (`Load = x` in Function Load) is its return value: no local binds it, so
+ * that write is left as it was. When binding tracking failed nothing is
+ * flagged: the resolver then answers as before. */
 static void flag_paren_index_bindings(CBMExtractCtx *ctx, WalkState *state) {
     if (!cbm_lang_indexes_with_parens(ctx->language) || state->lexical_binding_tracking_failed) {
         return;

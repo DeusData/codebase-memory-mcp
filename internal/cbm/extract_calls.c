@@ -6800,6 +6800,51 @@ static void receiver_types_visit(CBMExtractCtx *ctx, receiver_types_t *t, TSNode
     ts_tree_cursor_delete(&cursor);
 }
 
+/* Whether `node` starts a function whose receivers have a table of their own:
+ * Dart's function bodies, and the functions and procedures of the others. */
+static bool receiver_scope_boundary(const CBMExtractCtx *ctx, TSNode node) {
+    static const char *const functions[] = {"function_definition", "method_definition", "function",
+                                            "subroutine",          "module_procedure",  NULL};
+    const char *kind = ts_node_type(node);
+    if (ctx->language == CBM_LANG_DART) {
+        return strcmp(kind, "function_body") == 0;
+    }
+    for (int i = 0; functions[i]; i++) {
+        if (strcmp(kind, functions[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int receiver_type_cmp(const void *a, const void *b) {
+    return strcmp(((const receiver_type_t *)a)->name, ((const receiver_type_t *)b)->name);
+}
+
+/* The type `name` has in `t`: NULL when it has none, or two. */
+static const char *receiver_table_type(const receiver_types_t *t, const char *name) {
+    int lo = 0;
+    int hi = t ? t->count : 0;
+    while (lo < hi) {
+        cbm_resolve_stats_add(CBM_RESOLVE_STAT_RECEIVER_LOOKUP_STEPS, 1);
+        int mid = lo + (hi - lo) / 2;
+        if (strcmp(t->items[mid].name, name) < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    const char *found = NULL;
+    for (int i = lo; t && i < t->count && strcmp(t->items[i].name, name) == 0; i++) {
+        cbm_resolve_stats_add(CBM_RESOLVE_STAT_RECEIVER_LOOKUP_STEPS, 1);
+        if (found && strcmp(found, t->items[i].type) != 0) {
+            return NULL;
+        }
+        found = t->items[i].type;
+    }
+    return found;
+}
+
 /* The table of `scope`, a function around the call at `position`. Tables of
  * functions that end before `position` are done with. */
 static receiver_types_t *receiver_types_for(CBMExtractCtx *ctx, TSNode scope, uint32_t position) {
@@ -6837,8 +6882,12 @@ static receiver_types_t *receiver_types_for(CBMExtractCtx *ctx, TSNode scope, ui
     t->scope = scope;
     TSTreeCursor cursor = ts_tree_cursor_new(scope);
     for (bool more = true; more;) {
-        receiver_types_visit(ctx, t, ts_tree_cursor_current_node(&cursor));
-        if (ts_tree_cursor_goto_first_child(&cursor)) {
+        cbm_resolve_stats_add(CBM_RESOLVE_STAT_RECEIVER_TABLE_STEPS, 1);
+        TSNode here = ts_tree_cursor_current_node(&cursor);
+        receiver_types_visit(ctx, t, here);
+        /* a nested function's variables are its own table's */
+        bool nested = !ts_node_eq(here, scope) && receiver_scope_boundary(ctx, here);
+        if (!nested && ts_tree_cursor_goto_first_child(&cursor)) {
             continue;
         }
         while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
@@ -6849,43 +6898,24 @@ static receiver_types_t *receiver_types_for(CBMExtractCtx *ctx, TSNode scope, ui
         }
     }
     ts_tree_cursor_delete(&cursor);
+    if (t->count > 1) {
+        qsort(t->items, (size_t)t->count, sizeof(*t->items), receiver_type_cmp);
+    }
     return t;
 }
 
 /* The declared type of `receiver` in the function around it, or NULL. A name
  * declared twice with different types has none. */
 static const char *receiver_declared_type(CBMExtractCtx *ctx, TSNode receiver) {
-    static const char *const functions[] = {"function_definition", "method_definition", "function",
-                                            "subroutine",          "module_procedure",  NULL};
     TSNode scope = ts_node_parent(receiver);
-    while (!ts_node_is_null(scope)) {
-        const char *kind = ts_node_type(scope);
-        if (ctx->language == CBM_LANG_DART && strcmp(kind, "function_body") == 0) {
-            break;
-        }
-        bool function = false;
-        for (int i = 0; functions[i] && !function; i++) {
-            function = strcmp(kind, functions[i]) == 0;
-        }
-        if (function) {
-            break;
-        }
+    while (!ts_node_is_null(scope) && !receiver_scope_boundary(ctx, scope)) {
         scope = ts_node_parent(scope);
     }
     const char *name = receiver_key(ctx->arena, ctx->language, receiver, ctx->source);
     receiver_types_t *t = ts_node_is_null(scope) || !name
                               ? NULL
                               : receiver_types_for(ctx, scope, ts_node_start_byte(receiver));
-    const char *found = NULL;
-    for (int i = 0; t && i < t->count; i++) {
-        if (strcmp(t->items[i].name, name) == 0) {
-            if (found && strcmp(found, t->items[i].type) != 0) {
-                return NULL;
-            }
-            found = t->items[i].type;
-        }
-    }
-    return found;
+    return t ? receiver_table_type(t, name) : NULL;
 }
 
 /* Dart keeps a function's parameters in the signature before its body. */
@@ -6902,56 +6932,70 @@ static const char *dart_receiver_type(CBMExtractCtx *ctx, TSNode receiver) {
     const char *name = cbm_node_text(ctx->arena, receiver, ctx->source);
     receiver_types_t *t =
         name ? receiver_types_for(ctx, signature, ts_node_start_byte(receiver)) : NULL;
-    for (int i = 0; t && i < t->count; i++) {
-        if (strcmp(t->items[i].name, name) == 0) {
-            return t->items[i].type;
-        }
-    }
-    return NULL;
+    return t ? receiver_table_type(t, name) : NULL;
 }
 
-/* Fortran: the procedure that `binding` of `type` runs, `procedure :: area =>
- * circle_area`, when this file defines the type. */
-static const char *fortran_bound_procedure(CBMExtractCtx *ctx, TSNode node, const char *type,
-                                           const char *binding) {
-    TSNode top = node;
-    for (TSNode up = ts_node_parent(top); !ts_node_is_null(up); up = ts_node_parent(up)) {
-        if (strcmp(ts_node_type(up), "translation_unit") == 0) {
-            break;
+/* Fortran: which procedure a binding of a type runs, `procedure :: area =>
+ * circle_area`, for the types this file defines; one table per file, built
+ * when the first `%` call asks. */
+typedef struct {
+    const char *type;
+    const char *binding;
+    const char *target;
+    uint32_t unit; /* start of the module or program that defines the type */
+} fortran_binding_t;
+
+typedef struct {
+    fortran_binding_t *items;
+    int count;
+    int cap;
+} fortran_bindings_t;
+
+static int fortran_binding_cmp(const void *a, const void *b) {
+    const fortran_binding_t *x = a;
+    const fortran_binding_t *y = b;
+    int c = strcmp(x->type, y->type);
+    c = c ? c : strcmp(x->binding, y->binding);
+    return c ? c : (x->unit > y->unit) - (x->unit < y->unit);
+}
+
+static void fortran_bindings_add(CBMExtractCtx *ctx, fortran_bindings_t *t, fortran_binding_t b) {
+    if (t->count == t->cap) {
+        int want = t->cap ? t->cap * 2 : CBM_SZ_64;
+        fortran_binding_t *grown = cbm_arena_alloc(ctx->arena, (size_t)want * sizeof(*grown));
+        if (!grown) {
+            return;
         }
-        top = up;
+        if (t->count) {
+            memcpy(grown, t->items, (size_t)t->count * sizeof(*grown));
+        }
+        t->items = grown;
+        t->cap = want;
     }
-    TSNode definition = {0};
-    TSTreeCursor cursor = ts_tree_cursor_new(top);
-    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more && ts_node_is_null(definition);
-         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
-        TSNode child = ts_tree_cursor_current_node(&cursor);
-        if (strcmp(ts_node_type(child), "derived_type_definition") != 0) {
-            continue;
-        }
-        TSNode statement = cbm_find_child_by_kind(child, "derived_type_statement");
-        const char *name =
-            ts_node_is_null(statement)
-                ? NULL
-                : receiver_key(ctx->arena, ctx->language,
-                               cbm_find_child_by_kind(statement, "type_name"), ctx->source);
-        if (name && strcmp(name, type) == 0) {
-            definition = child;
-        }
-    }
-    ts_tree_cursor_delete(&cursor);
-    TSNode procedures = ts_node_is_null(definition)
-                            ? definition
-                            : cbm_find_child_by_kind(definition, "derived_type_procedures");
-    uint32_t statements = ts_node_is_null(procedures) ? 0 : ts_node_named_child_count(procedures);
+    t->items[t->count++] = b;
+}
+
+/* The bindings of one derived type definition. */
+static void fortran_bindings_of_type(CBMExtractCtx *ctx, fortran_bindings_t *t, TSNode definition,
+                                     uint32_t unit) {
+    TSNode statement = cbm_find_child_by_kind(definition, "derived_type_statement");
+    const char *type =
+        ts_node_is_null(statement)
+            ? NULL
+            : receiver_key(ctx->arena, ctx->language,
+                           cbm_find_child_by_kind(statement, "type_name"), ctx->source);
+    TSNode procedures = cbm_find_child_by_kind(definition, "derived_type_procedures");
+    uint32_t statements =
+        !type || ts_node_is_null(procedures) ? 0 : ts_node_named_child_count(procedures);
     for (uint32_t i = 0; i < statements; i++) {
-        TSNode statement = ts_node_named_child(procedures, i);
-        if (strcmp(ts_node_type(statement), "procedure_statement") != 0) {
+        TSNode procedure = ts_node_named_child(procedures, i);
+        if (strcmp(ts_node_type(procedure), "procedure_statement") != 0) {
             continue;
         }
-        uint32_t count = ts_node_named_child_count(statement);
+        uint32_t count = ts_node_named_child_count(procedure);
         for (uint32_t j = 0; j < count; j++) {
-            TSNode bound = ts_node_named_child(statement, j);
+            cbm_resolve_stats_add(CBM_RESOLVE_STAT_FORTRAN_BINDING_STEPS, 1);
+            TSNode bound = ts_node_named_child(procedure, j);
             TSNode name = cbm_find_child_by_kind(bound, "binding_name");
             TSNode target = cbm_find_child_by_kind(bound, "method_name");
             if (ts_node_is_null(name)) {
@@ -6959,12 +7003,69 @@ static const char *fortran_bound_procedure(CBMExtractCtx *ctx, TSNode node, cons
                 target = bound;
             }
             const char *key = receiver_key(ctx->arena, ctx->language, name, ctx->source);
-            if (key && strcmp(key, binding) == 0 && !ts_node_is_null(target)) {
-                return cbm_node_text(ctx->arena, target, ctx->source);
+            const char *text =
+                ts_node_is_null(target) ? NULL : cbm_node_text(ctx->arena, target, ctx->source);
+            if (key && text) {
+                fortran_bindings_add(ctx, t, (fortran_binding_t){type, key, text, unit});
             }
         }
     }
-    return NULL;
+}
+
+static fortran_bindings_t *fortran_bindings_of_file(CBMExtractCtx *ctx, TSNode root) {
+    if (ctx->fortran_bindings) {
+        return ctx->fortran_bindings;
+    }
+    fortran_bindings_t *t = cbm_arena_alloc(ctx->arena, sizeof(*t));
+    if (!t) {
+        return NULL;
+    }
+    memset(t, 0, sizeof(*t));
+    ctx->fortran_bindings = t;
+    uint32_t units = ts_node_named_child_count(root);
+    for (uint32_t u = 0; u < units; u++) {
+        TSNode unit = ts_node_named_child(root, u);
+        uint32_t count = ts_node_named_child_count(unit);
+        for (uint32_t i = 0; i < count; i++) {
+            cbm_resolve_stats_add(CBM_RESOLVE_STAT_FORTRAN_BINDING_STEPS, 1);
+            TSNode child = ts_node_named_child(unit, i);
+            if (strcmp(ts_node_type(child), "derived_type_definition") == 0) {
+                fortran_bindings_of_type(ctx, t, child, ts_node_start_byte(unit));
+            }
+        }
+    }
+    if (t->count > 1) {
+        qsort(t->items, (size_t)t->count, sizeof(*t->items), fortran_binding_cmp);
+    }
+    return t;
+}
+
+/* Fortran: the procedure that `binding` of `type` runs, when the module or
+ * program around the call defines the type. */
+static const char *fortran_bound_procedure(CBMExtractCtx *ctx, TSNode node, const char *type,
+                                           const char *binding) {
+    TSNode unit = node;
+    TSNode root = ts_node_parent(node);
+    while (!ts_node_is_null(root) && strcmp(ts_node_type(root), "translation_unit") != 0) {
+        unit = root;
+        root = ts_node_parent(root);
+    }
+    fortran_bindings_t *t = ts_node_is_null(root) ? NULL : fortran_bindings_of_file(ctx, root);
+    fortran_binding_t want = {type, binding, NULL, ts_node_start_byte(unit)};
+    int lo = 0;
+    int hi = t ? t->count : 0;
+    while (lo < hi) {
+        cbm_resolve_stats_add(CBM_RESOLVE_STAT_FORTRAN_BINDING_STEPS, 1);
+        int mid = lo + (hi - lo) / 2;
+        if (fortran_binding_cmp(&t->items[mid], &want) < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return t && lo < t->count && fortran_binding_cmp(&t->items[lo], &want) == 0
+               ? t->items[lo].target
+               : NULL;
 }
 
 static const char *typed_callee(CBMExtractCtx *ctx, TSNode node, const char *callee, bool *typed) {
