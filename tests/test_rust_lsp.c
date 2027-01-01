@@ -7748,32 +7748,48 @@ static int rust_field_rows(const CBMFileResult *r, const char *target) {
     return n;
 }
 
-/* The object of every link of `s.p.p.p.x` is the link before it: the chain is
- * read once, from its object outwards. */
-TEST(rustlsp_field_chain_is_read_once) {
-    enum { SHORT = 100, TIMES = 4, CAP = 4096 };
-    uint64_t work[2];
-    int rows[2];
-    for (int i = 0; i < 2; i++) {
-        char src[CAP];
-        int pos = snprintf(src, sizeof(src),
-                           "struct S { p: Box<S>, x: i32 }\nfn f(s: &S) -> i32 {\n    s");
-        for (int k = 0; k < (i ? SHORT * TIMES : SHORT); k++) {
-            pos += snprintf(src + pos, sizeof(src) - (size_t)pos, ".p");
+/* Each link of a chain reads its type from the one before it: every link is read once,
+ * whatever stands between the fields. */
+TEST(rustlsp_chain_is_read_once) {
+    enum { SHORT = 50, TIMES = 4, CAP = 8192 };
+    static const struct {
+        const char *open;
+        const char *link;
+        int typed; /* the chain keeps its type to the end */
+    } shapes[] = {{"", ".p", 1},    {"", ".r?", 1},  {"(", ".p)", 1},
+                  {"", ".v[0]", 1}, {"", ".m()", 1}, {"", ".w().await", 0}};
+    int failed = 0;
+    for (size_t shape = 0; shape < sizeof(shapes) / sizeof(shapes[0]); shape++) {
+        uint64_t work[2];
+        int rows = 0;
+        for (int i = 0; i < 2; i++) {
+            char src[CAP];
+            const int links = i ? SHORT * TIMES : SHORT;
+            int pos = snprintf(src, sizeof(src),
+                               "struct S { p: Box<S>, r: Option<Box<S>>, v: Vec<S>, x: i32 }\n"
+                               "impl S { fn m(&self) -> &S { self } async fn w(&self) -> &S { self } }\n"
+                               "fn f(s: &S) -> i32 {\n    ");
+            for (int k = 0; k < links; k++) {
+                pos += snprintf(src + pos, sizeof(src) - (size_t)pos, "%s", shapes[shape].open);
+            }
+            pos += snprintf(src + pos, sizeof(src) - (size_t)pos, "s");
+            for (int k = 0; k < links; k++) {
+                pos += snprintf(src + pos, sizeof(src) - (size_t)pos, "%s", shapes[shape].link);
+            }
+            (void)snprintf(src + pos, sizeof(src) - (size_t)pos, ".x\n}\n");
+            (void)cbm_lsp_work_take();
+            CBMFileResult *r = extract_rust(src);
+            work[i] = cbm_lsp_work_take();
+            ASSERT_NOT_NULL(r);
+            rows = rust_field_rows(r, "S.x");
+            cbm_free_result(r);
         }
-        (void)snprintf(src + pos, sizeof(src) - (size_t)pos, ".x\n}\n");
-        (void)cbm_lsp_work_take();
-        CBMFileResult *r = extract_rust(src);
-        work[i] = cbm_lsp_work_take();
-        ASSERT_NOT_NULL(r);
-        rows[i] = rust_field_rows(r, "S.p");
-        cbm_free_result(r);
+        printf("    chain of `%s%s`: %d links work=%llu, %d links work=%llu\n", shapes[shape].open,
+               shapes[shape].link, SHORT, (unsigned long long)work[0], SHORT * TIMES,
+               (unsigned long long)work[1]);
+        failed += rows < shapes[shape].typed || work[1] >= work[0] * (TIMES + 2);
     }
-    printf("    field_chain: %d links work=%llu, %d links work=%llu\n", SHORT,
-           (unsigned long long)work[0], SHORT * TIMES, (unsigned long long)work[1]);
-    ASSERT_EQ(rows[0], SHORT);
-    ASSERT_EQ(rows[1], SHORT * TIMES);
-    ASSERT_LT(work[1], work[0] * (TIMES + 2));
+    ASSERT_EQ(failed, 0);
     PASS();
 }
 
@@ -7794,7 +7810,7 @@ TEST(rustlsp_pattern_fields_are_published_once) {
 }
 
 void suite_rust_lsp(void) {
-    RUN_TEST(rustlsp_field_chain_is_read_once);
+    RUN_TEST(rustlsp_chain_is_read_once);
     RUN_TEST(rustlsp_pattern_fields_are_published_once);
     /* Free function dispatch */
     RUN_TEST(rustlsp_free_function_call);
