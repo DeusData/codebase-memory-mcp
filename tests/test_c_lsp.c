@@ -18202,6 +18202,39 @@ static uint64_t member_search_steps(int alone, int shared) {
     return steps;
 }
 
+/* The steps taken for the class `Item` of a parameter: two classes have one, and the
+ * method around stands in a class over `shared` levels of shared bases. */
+static uint64_t scope_search_steps(int shared) {
+    enum { CAP = 20000 };
+    char *src = malloc(CAP);
+    int pos = snprintf(src, CAP, "struct One { struct Item { void go() {} }; };\n"
+                                 "struct Two { struct Item { void go() {} }; };\n"
+                                 "struct A0 {};\nstruct B0 {};\n");
+    for (int i = 1; i < shared; i++) {
+        pos += snprintf(src + pos, (size_t)(CAP - pos),
+                        "struct A%d : A%d, B%d {};\nstruct B%d : A%d, B%d {};\n", i, i - 1, i - 1, i,
+                        i - 1, i - 1);
+    }
+    (void)snprintf(src + pos, (size_t)(CAP - pos),
+                   "struct Top : A%d, B%d { void top(Item &i) { i.go(); } };\n", shared - 1,
+                   shared - 1);
+    (void)cbm_lsp_work_take();
+    CBMFileResult *r = extract_cpp(src);
+    const uint64_t steps = cbm_lsp_work_take();
+    free(src);
+    cbm_free_result(r);
+    return steps;
+}
+
+TEST(clsp_scope_of_a_class_with_shared_bases) {
+    const uint64_t few = scope_search_steps(6);
+    const uint64_t many = scope_search_steps(15);
+    printf("    scope over shared bases: 6 levels=%llu steps, 15 levels=%llu\n",
+           (unsigned long long)few, (unsigned long long)many);
+    ASSERT_LT(many, few * 5);
+    PASS();
+}
+
 /* A class that several others derive from is asked once for a name, also where the
  * search ends at its limit. */
 TEST(clsp_many_levels_of_shared_bases) {
@@ -18345,6 +18378,7 @@ SUITE(c_lsp) {
     RUN_TEST(clsp_bare_member_names_in_a_long_chain_of_bases);
     RUN_TEST(clsp_long_way_to_a_base_does_not_hide_the_short_one);
     RUN_TEST(clsp_many_levels_of_shared_bases);
+    RUN_TEST(clsp_scope_of_a_class_with_shared_bases);
     RUN_TEST(clsp_parameters_hide_the_member);
     RUN_TEST(clsp_notes_the_types_of_other_files);
     RUN_TEST(clsp_bare_member_has_its_type);

@@ -38,6 +38,11 @@ typedef struct {
     int include_set_cap;
     int include_set_count;
     int include_set_seen;
+    // The classes that neither are a scope nor derive from it (c_class_has_scope), as
+    // hashes of the two. Same shape and ownership.
+    uint64_t *scope_misses;
+    int scope_misses_cap;
+    int scope_misses_count;
 
     // Namespace state
     const char *current_namespace; // current namespace QN (e.g., "proj.ns1.ns2")

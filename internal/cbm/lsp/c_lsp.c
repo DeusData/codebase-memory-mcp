@@ -3175,6 +3175,7 @@ static void c_neg_memo_free(CLSPContext *ctx) {
     c_u64_set_free(&ctx->neg_memo, &ctx->neg_memo_cap, &ctx->neg_memo_count);
     c_u64_set_free(&ctx->field_ref_seen, &ctx->field_ref_seen_cap, &ctx->field_ref_seen_count);
     c_u64_set_free(&ctx->include_set, &ctx->include_set_cap, &ctx->include_set_count);
+    c_u64_set_free(&ctx->scope_misses, &ctx->scope_misses_cap, &ctx->scope_misses_count);
     cbm_free(CBM_MEM_CLASS_EXTRACT, ctx->member_owners);
     ctx->member_owners = NULL;
     ctx->member_owner_cap = 0;
@@ -3212,8 +3213,9 @@ static bool c_ends_with_scope(const char *qn, size_t qn_len, const char *scope, 
            (qn_len == len || qn[qn_len - len - 1] == '.');
 }
 
-/* Whether the class `qn`, or one it derives from, is this scope. */
-static bool c_class_has_scope(const CLSPContext *ctx, const char *qn, const char *scope, size_t len,
+/* Whether the class `qn`, or one it derives from, is this scope. Each class is asked
+ * once for a scope, however many derive from it. */
+static bool c_class_has_scope(CLSPContext *ctx, const char *qn, const char *scope, size_t len,
                               int depth) {
     if (!qn || depth > CBM_LSP_MAX_LOOKUP_DEPTH) {
         return false;
@@ -3221,6 +3223,15 @@ static bool c_class_has_scope(const CLSPContext *ctx, const char *qn, const char
     if (c_ends_with_scope(qn, strlen(qn), scope, len)) {
         return true;
     }
+    uint64_t key = c_neg_memo_hash(qn, "");
+    for (size_t i = 0; i < len; i++) {
+        key = (key ^ (unsigned char)scope[i]) * 1099511628211ULL;
+    }
+    key = key ? key : 1;
+    if (c_u64_set_contains(ctx->scope_misses, ctx->scope_misses_cap, key)) {
+        return false;
+    }
+    CBM_LSP_WORK(1);
     const CBMRegisteredType *type = cbm_registry_lookup_type(ctx->registry, qn);
     const char *const *base = type ? type->embedded_types : NULL;
     for (; base && *base; base++) {
@@ -3228,6 +3239,8 @@ static bool c_class_has_scope(const CLSPContext *ctx, const char *qn, const char
             return true;
         }
     }
+    (void)c_u64_set_insert(&ctx->scope_misses, &ctx->scope_misses_cap, &ctx->scope_misses_count,
+                           key);
     return false;
 }
 
@@ -3237,7 +3250,7 @@ static bool c_class_has_scope(const CLSPContext *ctx, const char *qn, const char
  * another file wrote (`elsewhere`: the return type of its function) was looked up
  * from there. Of the scopes around the use only the outermost namespace, which
  * the files of a project share, still speaks for it. */
-static bool c_scope_open(const CLSPContext *ctx, const char *scope, size_t len, bool elsewhere) {
+static bool c_scope_open(CLSPContext *ctx, const char *scope, size_t len, bool elsewhere) {
     const char *ns = ctx->current_namespace;
     if (ns && c_qn_in_module(ns, ctx->module_qn)) {
         ns += ctx->module_qn_len + 1;
