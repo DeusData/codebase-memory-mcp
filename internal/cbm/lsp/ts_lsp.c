@@ -3675,17 +3675,17 @@ static const char *ts_caller_scope(const TSLSPContext *ctx) {
 }
 
 /* The element of a class makes an instance of it, as `new App()` does: whether `qn` names a
- * class, and then the row for it. */
+ * class, and then the row for it. An interface is none, nor is a type alias. */
 static bool ts_emit_class_element(TSLSPContext *ctx, const char *qn, const char *tag_name,
-                                  const char *written_leaf, TSNode tag) {
+                                  const char *written_leaf, bool imported, TSNode tag) {
     const CBMRegisteredType *t = qn ? cbm_registry_lookup_type(ctx->registry, qn) : NULL;
-    if (!t || t->is_interface || !t->qualified_name)
+    if (!t || t->is_interface || t->is_alias || !t->qualified_name)
         return false;
     const char *dot = strrchr(t->qualified_name, '.');
     bool renamed = strcmp(dot ? dot + 1 : t->qualified_name, written_leaf) != 0;
-    ts_emit_resolved_call_reason_at(ctx, t->qualified_name,
-                                    renamed ? "lsp_import_alias" : "lsp_ts_jsx_class", 0.95f,
-                                    renamed ? tag_name : NULL, tag);
+    const char *direct = imported ? "lsp_ts_jsx_import" : "lsp_ts_jsx_class";
+    ts_emit_resolved_call_reason_at(ctx, t->qualified_name, renamed ? "lsp_import_alias" : direct,
+                                    0.95f, renamed ? tag_name : NULL, tag);
     return true;
 }
 
@@ -3828,7 +3828,7 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
                                        : module && ts_is_namespace_import(ctx, on)
                                            ? cbm_arena_sprintf(ctx->arena, "%s.%s", module, mname)
                                            : NULL;
-                    if (ts_emit_class_element(ctx, part, tag_name, mname, tag))
+                    if (ts_emit_class_element(ctx, part, tag_name, mname, true, tag))
                         return;
                     ts_emit_unresolved_call_at(ctx, tag_name, "jsx_component_not_in_registry", tag);
                     /* An object, as wrappers give one (`Root = forwardRef(...)`), cannot be
@@ -3896,7 +3896,7 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
         const char *qn = own && !ts_is_namespace_import(ctx, tag_name)
                              ? ts_import_symbol_qn(ctx, own, member)
                              : NULL;
-        if (ts_emit_class_element(ctx, qn, tag_name, tag_name, tag))
+        if (ts_emit_class_element(ctx, qn, tag_name, tag_name, imported, tag))
             ts_emit_element_called(ctx, qn, tag_name, name_node);
         else
             ts_emit_unresolved_call_at(ctx, tag_name, "jsx_component_not_in_registry", tag);
@@ -6868,6 +6868,7 @@ static void ast_sweep_shapes(TSLSPContext *ctx, TSNode root, CBMTypeRegistry *re
                 rt.qualified_name = qn;
                 rt.short_name = nm;
                 rt.alias_of = alias_qn;
+                rt.is_alias = true;
                 cbm_registry_add_type(reg, rt);
             }
             continue;

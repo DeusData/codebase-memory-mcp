@@ -886,6 +886,26 @@ TEST(calls_jsx_whatever_the_path_reminds_of) {
     PASS();
 }
 
+/* An imported name that leads nowhere calls no definition of the file, a class inside a function
+ * as little as a function there. */
+TEST(calls_jsx_not_of_a_class_beside_an_import) {
+    static const EtFile files[] = {
+        {"app.tsx", "import { Row, Cell } from '@scope/ui';\n"
+                    "export function one() { class Row extends Base {} return use(Row); }\n"
+                    "export function two() { function Cell() { return <i />; } return use(Cell); }\n"
+                    "export function page() { return <Row><Cell /></Row>; }\nmount(<Row />);\n"},
+    };
+    int ok = 1;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        EtProj lp;
+        cbm_store_t *store = parallel ? et_index_parallel(&lp, files, 1) : et_index_files(&lp, files, 1);
+        ok = et_links_exact(store, lp.project, "CALLS", NULL, NULL, 0) && ok;
+        et_cleanup(&lp, store);
+    }
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 /* A bare element names what it uses. Where that is an object, as wrappers give one, no
  * call can be drawn, and the use stays. */
 TEST(usage_jsx_bare_element_without_a_call) {
@@ -3665,6 +3685,7 @@ SUITE(edge_types_probe) {
     RUN_TEST(calls_jsx_of_a_class);
     RUN_TEST(calls_jsx_outside_of_functions);
     RUN_TEST(calls_jsx_of_the_files_own_constant);
+    RUN_TEST(calls_jsx_not_of_a_class_beside_an_import);
     RUN_TEST(usage_jsx_bare_element_without_a_call);
     RUN_TEST(graphql_route_keyed_by_operation_name_issue598);
     RUN_TEST(graphql_operation_identity_parser_issue598);

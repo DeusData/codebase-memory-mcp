@@ -5435,9 +5435,16 @@ static void pxc_ts_check_jsx_locals(const CBMImportArray *imports, CBMResolvedCa
     if (!imports->count)
         return;
     int kept = 0;
+    bool dropped = false; /* the row before this one */
     for (int i = 0; i < out->count; ++i) {
         const CBMResolvedCall *row = &out->items[i];
-        if (row->strategy && strcmp(row->strategy, "lsp_ts_jsx") == 0 && row->callee_qn) {
+        /* a called element's second row says so at its name, right behind the call */
+        if (dropped && row->strategy && strcmp(row->strategy, "lsp_ts_jsx_called") == 0)
+            continue;
+        dropped = false;
+        if (row->strategy && row->callee_qn &&
+            (strcmp(row->strategy, "lsp_ts_jsx") == 0 ||
+             strcmp(row->strategy, "lsp_ts_jsx_class") == 0)) {
             const char *name = pxc_import_leaf(row->callee_qn);
             bool imported = false;
             for (int j = 0; name && j < imports->count; ++j) {
@@ -5448,6 +5455,7 @@ static void pxc_ts_check_jsx_locals(const CBMImportArray *imports, CBMResolvedCa
                     break;
                 }
             }
+            dropped = imported;
             if (imported)
                 continue;
         }
