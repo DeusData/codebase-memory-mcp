@@ -4821,6 +4821,9 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
                 !cbm_pipeline_usage_allows_semantic_reference(usage, semantic_reference)) {
                 semantic_reference = NULL;
             }
+            if (cbm_pipeline_reference_is_an_element_called(semantic_reference)) {
+                continue;
+            }
             if (cbm_pipeline_emit_grpc_stub(
                     ws->local_edge_buf, src, semantic_reference, usage->ref_name,
                     cbm_pipeline_caller_is_test(src, rel, lang), rc->main_gbuf, rc->project_name)) {

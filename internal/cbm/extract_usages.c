@@ -4072,7 +4072,8 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
     bool exact_callee =
         (!ts_node_is_null(state->callee_expr) && ts_node_eq(node, state->callee_expr)) ||
         (!ts_node_is_null(state->callee_leaf) && ts_node_eq(node, state->callee_leaf));
-    if (exact_callee) {
+    bool element_name = exact_callee && state->invocation_kind == CBM_INVOCATION_ELEMENT_NAME;
+    if (exact_callee && !element_name) {
         if (state->invocation_kind == CBM_INVOCATION_ELEMENT &&
             ts_node_eq(node, state->callee_leaf)) {
             /* `Part` of `<Ns.Part />`: a use where the resolver knows its definition,
@@ -4206,6 +4207,7 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
             }
         }
         stamp_usage_site(ctx, &usage, node, name, state);
+        usage.element_name = element_name;
         /* The usage first, then its side entry: a failed usages push (OOM)
          * must not leave the member evidence to the NEXT usage. */
         int vb_usages_before = ctx->result->usages.count;

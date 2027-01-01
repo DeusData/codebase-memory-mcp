@@ -849,6 +849,25 @@ TEST(calls_jsx_of_a_class) {
     PASS();
 }
 
+/* One element has one edge: the call of a function of the file is no use of it as well.
+ * Where no call is found, as for a name out of `await import(..)`, the use stays. */
+TEST(calls_jsx_once_for_an_element) {
+    static const EtFile files[] = {
+        {"own.tsx", "function App(p: any) { return <i />; }\nmount(<App><i /></App>);\n"
+                    "export function page() { return <App />; }\n"
+                    "export function passed() { return use({ c: App }); }\n"},
+        {"late.tsx", "export function Late() { return <i />; }\n"},
+        {"lazy.tsx", "export async function open() {\n  const { Late } = await import('./late');\n"
+                     "  show(() => <Late>x</Late>);\n}\n"},
+    };
+    static const EtLink calls[] = {{"own.tsx", "own.tsx", "own.tsx", "App"},
+                                   {"own.tsx", "page", "own.tsx", "App"}};
+    static const EtLink uses[] = {{"own.tsx", "passed", "own.tsx", "App"},
+                                  {"lazy.tsx", "open", "late.tsx", "Late"}};
+    ASSERT_TRUE(et_tsx_edges(files, ET_COUNT(files), calls, 2, uses, 2));
+    PASS();
+}
+
 /* A bare element names what it uses. Where that is an object, as wrappers give one, no
  * call can be drawn, and the use stays. */
 TEST(usage_jsx_bare_element_without_a_call) {
@@ -3623,6 +3642,7 @@ SUITE(edge_types_probe) {
     RUN_TEST(usage_jsx_part_of_a_namespace_parallel);
     RUN_TEST(usage_jsx_part_outside_of_functions_sequential);
     RUN_TEST(usage_jsx_part_outside_of_functions_parallel);
+    RUN_TEST(calls_jsx_once_for_an_element);
     RUN_TEST(calls_jsx_of_a_class);
     RUN_TEST(calls_jsx_outside_of_functions);
     RUN_TEST(calls_jsx_of_the_files_own_constant);

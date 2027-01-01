@@ -3678,6 +3678,14 @@ static bool ts_emit_class_element(TSLSPContext *ctx, const char *qn, const char 
     return true;
 }
 
+/* Say at the name of a bare element that the element has its call, so that the name is no
+ * use as well (cbm_pipeline_reference_is_an_element_called). */
+static void ts_emit_element_called(TSLSPContext *ctx, const char *callee_qn, const char *tag_name,
+                                   TSNode name_node) {
+    ts_emit_resolved_reference_reason(ctx, callee_qn, "lsp_ts_jsx_called", 0.95f, tag_name,
+                                      name_node);
+}
+
 /* The call that the extractor recorded for an element, `<App />` or `<Ns.Part />`. */
 typedef struct TsElementCall {
     uint32_t start; /* of the opening or self-closing tag */
@@ -3873,15 +3881,20 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
         const char *qn = own && !ts_is_namespace_import(ctx, tag_name)
                              ? ts_import_symbol_qn(ctx, own, member)
                              : NULL;
-        if (!ts_emit_class_element(ctx, qn, tag_name, tag_name, tag))
+        if (ts_emit_class_element(ctx, qn, tag_name, tag_name, tag))
+            ts_emit_element_called(ctx, qn, tag_name, name_node);
+        else
             ts_emit_unresolved_call_at(ctx, tag_name, "jsx_component_not_in_registry", tag);
-    } else if (member != tag_name) {
+        return;
+    }
+    if (member != tag_name) {
         ts_emit_resolved_call_reason_at(ctx, f->qualified_name, "lsp_import_alias", 0.95f, tag_name,
                                         tag);
     } else {
         ts_emit_jsx_resolved(ctx, f, tag_name, tag_name,
                              imported ? "lsp_ts_jsx_import" : "lsp_ts_jsx", tag);
     }
+    ts_emit_element_called(ctx, f->qualified_name, tag_name, name_node);
 }
 
 /* Namespace members need the same function boundary handling as top-level

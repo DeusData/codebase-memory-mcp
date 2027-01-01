@@ -1002,6 +1002,7 @@ typedef struct {
                                    // of selector shape (#1962). Default false.
     unsigned of_other_type : 1;    // Java and Kotlin, `X.f`: f is a member of the type X, which
                                    // is none of the classes around the reference
+    unsigned element_name : 1;     // JS/TS, `<App />`: no use when the resolver calls App there
 } CBMUsage;
 
 typedef struct {

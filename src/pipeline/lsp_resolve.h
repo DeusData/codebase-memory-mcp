@@ -189,7 +189,14 @@ static inline bool cbm_pipeline_usage_semantic_reference_candidate(const CBMUsag
         return false;
     }
     return usage->kind == CBM_USAGE_CALL_REFERENCE ||
-           (usage->kind == CBM_USAGE_VALUE && usage->may_be_call_reference);
+           (usage->kind == CBM_USAGE_VALUE &&
+            (usage->may_be_call_reference || usage->element_name));
+}
+
+/* JS/TS: the record at the name of an element whose call the resolver found. One element
+ * has one edge, its CALLS: both reference resolvers draw nothing for the name. */
+static inline bool cbm_pipeline_reference_is_an_element_called(const CBMResolvedCall *ref) {
+    return ref && ref->strategy && strcmp(ref->strategy, "lsp_ts_jsx_called") == 0;
 }
 
 /* Lexical extraction has whole-scope information that a source-order semantic
@@ -667,6 +674,7 @@ static inline bool cbm_pipeline_reference_reason_matches(const CBMResolvedCall *
                                 strcmp(resolved->strategy, "lsp_callable_value") == 0 ||
                                 strcmp(resolved->strategy, "lsp_reexport") == 0 ||
                                 strcmp(resolved->strategy, "lsp_ts_jsx_part") == 0 ||
+                                strcmp(resolved->strategy, "lsp_ts_jsx_called") == 0 ||
                                 strcmp(resolved->strategy, CBM_LSP_GRPC_STUB) == 0 ||
                                 strcmp(resolved->strategy, "lsp_callable_value_reference") == 0;
     return reason_join_strategy &&
