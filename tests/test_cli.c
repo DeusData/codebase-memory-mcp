@@ -8835,98 +8835,98 @@ TEST(cli_detect_agents_finds_cursor_issue222) {
     PASS();
 }
 
-TEST(cli_detect_agents_finds_agentty) {
+TEST(cli_detect_agents_finds_xibe) {
     char tmpdir[256];
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-detect-XXXXXX");
     if (!cbm_mkdtemp(tmpdir))
         FAIL("cbm_mkdtemp failed");
 
-    /* agentty lives in the table-driven registry, not the legacy detector. */
-    const cbm_agent_client_profile_t *profile = cbm_agent_client_by_stable_id("agentty");
+    /* xibe lives in the table-driven registry, not the legacy detector. */
+    const cbm_agent_client_profile_t *profile = cbm_agent_client_by_stable_id("xibe");
     ASSERT_NOT_NULL(profile);
 
     char dir[512];
-    snprintf(dir, sizeof(dir), "%s/.agentty", tmpdir);
+    snprintf(dir, sizeof(dir), "%s/.xibe", tmpdir);
     test_mkdirp(dir);
 
     cbm_agent_client_resolve_options_t options;
     memset(&options, 0, sizeof(options));
     options.home_dir = tmpdir;
-    ASSERT_TRUE(cbm_agent_client_detect(CBM_AGENT_CLIENT_AGENTTY, &options));
+    ASSERT_TRUE(cbm_agent_client_detect(CBM_AGENT_CLIENT_XIBE, &options));
 
     char config_path[512];
-    ASSERT_EQ(cbm_agent_client_resolve_path(CBM_AGENT_CLIENT_AGENTTY, &options, config_path,
+    ASSERT_EQ(cbm_agent_client_resolve_path(CBM_AGENT_CLIENT_XIBE, &options, config_path,
                                             sizeof(config_path)),
               0);
     char expected[512];
-    snprintf(expected, sizeof(expected), "%s/.agentty/mcp.json", tmpdir);
+    snprintf(expected, sizeof(expected), "%s/.xibe/mcp.json", tmpdir);
     ASSERT_STR_EQ(config_path, expected);
 
     test_rmdir_r(tmpdir);
     PASS();
 }
 
-TEST(cli_agentty_mcp_config_env_override) {
+TEST(cli_xibe_mcp_config_env_override) {
     char tmpdir[256];
-    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-agentty-env-XXXXXX");
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-xibe-env-XXXXXX");
     if (!cbm_mkdtemp(tmpdir))
         FAIL("cbm_mkdtemp failed");
 
-    char agentty_dir[512];
-    snprintf(agentty_dir, sizeof(agentty_dir), "%s/.agentty", tmpdir);
-    test_mkdirp(agentty_dir);
-    char *saved = save_test_env("AGENTTY_MCP_CONFIG");
+    char xibe_dir[512];
+    snprintf(xibe_dir, sizeof(xibe_dir), "%s/.xibe", tmpdir);
+    test_mkdirp(xibe_dir);
+    char *saved = save_test_env("XIBE_MCP_CONFIG");
     char override_path[512];
     snprintf(override_path, sizeof(override_path), "%s/override.json", tmpdir);
     char default_path[512];
-    snprintf(default_path, sizeof(default_path), "%s/.agentty/mcp.json", tmpdir);
+    snprintf(default_path, sizeof(default_path), "%s/.xibe/mcp.json", tmpdir);
 
     /* The registry option is the only input the resolver reads. */
     cbm_agent_client_resolve_options_t options;
     memset(&options, 0, sizeof(options));
     options.home_dir = tmpdir;
-    options.agentty_mcp_config = override_path;
+    options.xibe_mcp_config = override_path;
     char config_path[512];
-    ASSERT_EQ(cbm_agent_client_resolve_path(CBM_AGENT_CLIENT_AGENTTY, &options, config_path,
+    ASSERT_EQ(cbm_agent_client_resolve_path(CBM_AGENT_CLIENT_XIBE, &options, config_path,
                                             sizeof(config_path)),
               0);
     ASSERT_STR_EQ(config_path, override_path);
-    options.agentty_mcp_config = NULL;
-    ASSERT_EQ(cbm_agent_client_resolve_path(CBM_AGENT_CLIENT_AGENTTY, &options, config_path,
+    options.xibe_mcp_config = NULL;
+    ASSERT_EQ(cbm_agent_client_resolve_path(CBM_AGENT_CLIENT_XIBE, &options, config_path,
                                             sizeof(config_path)),
               0);
     ASSERT_STR_EQ(config_path, default_path);
 
-    /* The install plan reads $AGENTTY_MCP_CONFIG through the same registry
+    /* The install plan reads $XIBE_MCP_CONFIG through the same registry
      * env path as every other client override: an absolute or ~ value is
      * honored, a relative one is ignored instead of landing in whatever
      * directory install happens to run from. */
-    cbm_setenv("AGENTTY_MCP_CONFIG", override_path, 1);
+    cbm_setenv("XIBE_MCP_CONFIG", override_path, 1);
     char *json = cbm_build_install_plan_json(tmpdir, "/usr/local/bin/codebase-memory-mcp");
     bool absolute_honored = json && strstr(json, override_path) != NULL;
     free(json);
 
-    cbm_setenv("AGENTTY_MCP_CONFIG", "~/agentty-override.json", 1);
+    cbm_setenv("XIBE_MCP_CONFIG", "~/xibe-override.json", 1);
     char tilde_path[512];
-    snprintf(tilde_path, sizeof(tilde_path), "%s/agentty-override.json", tmpdir);
+    snprintf(tilde_path, sizeof(tilde_path), "%s/xibe-override.json", tmpdir);
     json = cbm_build_install_plan_json(tmpdir, "/usr/local/bin/codebase-memory-mcp");
     bool tilde_honored = json && strstr(json, tilde_path) != NULL;
     free(json);
 
-    cbm_setenv("AGENTTY_MCP_CONFIG", "agentty-relative.json", 1);
+    cbm_setenv("XIBE_MCP_CONFIG", "xibe-relative.json", 1);
     json = cbm_build_install_plan_json(tmpdir, "/usr/local/bin/codebase-memory-mcp");
     bool relative_ignored =
-        json && strstr(json, default_path) != NULL && strstr(json, "agentty-relative.json") == NULL;
+        json && strstr(json, default_path) != NULL && strstr(json, "xibe-relative.json") == NULL;
     free(json);
 
-    restore_test_env("AGENTTY_MCP_CONFIG", saved);
+    restore_test_env("XIBE_MCP_CONFIG", saved);
     test_rmdir_r(tmpdir);
     if (!absolute_honored)
-        FAIL("install plan must target an absolute $AGENTTY_MCP_CONFIG");
+        FAIL("install plan must target an absolute $XIBE_MCP_CONFIG");
     if (!tilde_honored)
-        FAIL("install plan must expand a leading ~ in $AGENTTY_MCP_CONFIG");
+        FAIL("install plan must expand a leading ~ in $XIBE_MCP_CONFIG");
     if (!relative_ignored)
-        FAIL("install plan must ignore a relative $AGENTTY_MCP_CONFIG");
+        FAIL("install plan must ignore a relative $XIBE_MCP_CONFIG");
     PASS();
 }
 
@@ -9048,13 +9048,13 @@ TEST(cli_supported_agent_surfaces_match_installers) {
         "Pi",
         "Sourcegraph Cody",
         "Oh My Pi (omp)",
-        "agentty",
+        "xibe",
         "MiniMax Code",
     };
     ASSERT_EQ(sizeof(required_agents) / sizeof(required_agents[0]), 48U);
-    /* The table-driven registry must carry agentty too — the legacy detector no
+    /* The table-driven registry must carry xibe too — the legacy detector no
      * longer knows about it. */
-    ASSERT_NOT_NULL(cbm_agent_client_by_stable_id("agentty"));
+    ASSERT_NOT_NULL(cbm_agent_client_by_stable_id("xibe"));
     char *data = read_test_file_alloc("README.md");
     if (!data)
         FAIL("could not read README.md for supported-agent contract");
@@ -9169,7 +9169,7 @@ TEST(cli_new_agent_install_plans_use_documented_paths) {
 #endif
         ".vibe",
         ".grok",
-        ".agentty",
+        ".xibe",
     };
     char path[768];
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
@@ -9220,9 +9220,9 @@ TEST(cli_new_agent_install_plans_use_documented_paths) {
         "/.grok/rules/codebase-memory.md",
         "/.grok/skills/codebase-memory/SKILL.md",
         "/.grok/agents/codebase-memory.md",
-        "\"agentty\"",
-        "/.agentty/mcp.json",
-        "/.agentty/skills/codebase-memory/SKILL.md",
+        "\"xibe\"",
+        "/.xibe/mcp.json",
+        "/.xibe/skills/codebase-memory/SKILL.md",
     };
     const char *missing = NULL;
     for (size_t i = 0; json && i < sizeof(expected) / sizeof(expected[0]); i++) {
@@ -9282,7 +9282,7 @@ TEST(cli_new_agent_configs_use_documented_schemas) {
 #endif
         ".vibe",
         ".grok",
-        ".agentty",
+        ".xibe",
     };
     char path[768];
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
@@ -9391,11 +9391,11 @@ TEST(cli_new_agent_configs_use_documented_schemas) {
     snprintf(path, sizeof(path), "%s/.grok/rules/codebase-memory.md", tmpdir);
     schemas_ok = schemas_ok && test_file_contains_all(path, durable_hint, 3);
 
-    /* agentty consumes the standard mcpServers shape and Claude-compatible
+    /* xibe consumes the standard mcpServers shape and Claude-compatible
      * SKILL.md — same fixtures as OpenHands/Cline. */
-    snprintf(path, sizeof(path), "%s/.agentty/mcp.json", tmpdir);
+    snprintf(path, sizeof(path), "%s/.xibe/mcp.json", tmpdir);
     schemas_ok = schemas_ok && test_file_contains_all(path, standard_json, 3);
-    snprintf(path, sizeof(path), "%s/.agentty/skills/codebase-memory/SKILL.md", tmpdir);
+    snprintf(path, sizeof(path), "%s/.xibe/skills/codebase-memory/SKILL.md", tmpdir);
     schemas_ok = schemas_ok && test_file_contains_all(path, shared_skill, 3);
 
     for (size_t i = 0; i < sizeof(env_names) / sizeof(env_names[0]); i++) {
@@ -9407,30 +9407,30 @@ TEST(cli_new_agent_configs_use_documented_schemas) {
     PASS();
 }
 
-TEST(cli_agentty_install_then_uninstall_roundtrip) {
+TEST(cli_xibe_install_then_uninstall_roundtrip) {
     char tmpdir[256];
-    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-agentty-XXXXXX");
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-xibe-XXXXXX");
     if (!cbm_mkdtemp(tmpdir))
         FAIL("cbm_mkdtemp failed");
 
     char *saved_home = save_test_env("HOME");
     char *saved_path = save_test_env("PATH");
     char *saved_cache = save_test_env("CBM_CACHE_DIR");
-    char *saved_override = save_test_env("AGENTTY_MCP_CONFIG");
+    char *saved_override = save_test_env("XIBE_MCP_CONFIG");
     cbm_setenv("HOME", tmpdir, 1);
     cbm_setenv("PATH", tmpdir, 1);
     cbm_unsetenv("CBM_CACHE_DIR");
 
-    char agentty_dir[512];
+    char xibe_dir[512];
     char mcp_path[512];
     char skills_dir[512];
     char skill_path[640];
     char user_dir[512];
     char user_file[640];
     char binary[512];
-    snprintf(agentty_dir, sizeof(agentty_dir), "%s/.agentty", tmpdir);
-    snprintf(mcp_path, sizeof(mcp_path), "%s/mcp.json", agentty_dir);
-    snprintf(skills_dir, sizeof(skills_dir), "%s/skills", agentty_dir);
+    snprintf(xibe_dir, sizeof(xibe_dir), "%s/.xibe", tmpdir);
+    snprintf(mcp_path, sizeof(mcp_path), "%s/mcp.json", xibe_dir);
+    snprintf(skills_dir, sizeof(skills_dir), "%s/skills", xibe_dir);
     snprintf(skill_path, sizeof(skill_path), "%s/codebase-memory/SKILL.md", skills_dir);
     snprintf(user_dir, sizeof(user_dir), "%s/keepme", skills_dir);
     snprintf(user_file, sizeof(user_file), "%s/SKILL.md", user_dir);
@@ -9440,7 +9440,7 @@ TEST(cli_agentty_install_then_uninstall_roundtrip) {
     snprintf(binary, sizeof(binary), "%s/.local/bin/codebase-memory-mcp", tmpdir);
 #endif
 
-    test_mkdirp(agentty_dir);
+    test_mkdirp(xibe_dir);
     test_mkdirp(user_dir);
     write_test_file(user_file, "user-owned skill\n");
     write_test_file(binary, "");
@@ -9467,12 +9467,12 @@ TEST(cli_agentty_install_then_uninstall_roundtrip) {
     bool user_kept = stat(user_file, &state) == 0;
     bool foreign_kept = mcp_after_uninstall && strstr(mcp_after_uninstall, "\"other-mcp\"") != NULL;
 
-    /* $AGENTTY_MCP_CONFIG redirects both install and uninstall: agentty never
-     * reads ~/.agentty/mcp.json while the variable points at an explicit
+    /* $XIBE_MCP_CONFIG redirects both install and uninstall: xibe never
+     * reads ~/.xibe/mcp.json while the variable points at an explicit
      * file, so writing there would silently no-op on the agent's side. */
     char override_path[640];
     snprintf(override_path, sizeof(override_path), "%s/override-mcp.json", tmpdir);
-    cbm_setenv("AGENTTY_MCP_CONFIG", override_path, 1);
+    cbm_setenv("XIBE_MCP_CONFIG", override_path, 1);
     cbm_install_agent_configs(tmpdir, binary, false, false);
     struct stat override_state;
     const char *const override_markers[] = {"mcpServers", "codebase-memory-mcp", binary};
@@ -9496,32 +9496,32 @@ TEST(cli_agentty_install_then_uninstall_roundtrip) {
     restore_test_env("HOME", saved_home);
     restore_test_env("PATH", saved_path);
     restore_test_env("CBM_CACHE_DIR", saved_cache);
-    restore_test_env("AGENTTY_MCP_CONFIG", saved_override);
+    restore_test_env("XIBE_MCP_CONFIG", saved_override);
     test_rmdir_r(tmpdir);
 
     if (!override_written)
-        FAIL("install must honor $AGENTTY_MCP_CONFIG and write the override file");
+        FAIL("install must honor $XIBE_MCP_CONFIG and write the override file");
     if (!default_untouched)
-        FAIL("install must not re-add the entry to ~/.agentty/mcp.json while "
-             "$AGENTTY_MCP_CONFIG is set");
+        FAIL("install must not re-add the entry to ~/.xibe/mcp.json while "
+             "$XIBE_MCP_CONFIG is set");
     if (!override_entry_removed)
-        FAIL("uninstall must honor $AGENTTY_MCP_CONFIG and clean the override file");
+        FAIL("uninstall must honor $XIBE_MCP_CONFIG and clean the override file");
     if (override_uninstall_rc != 0)
-        FAIL("uninstall must exit successfully when $AGENTTY_MCP_CONFIG is set");
+        FAIL("uninstall must exit successfully when $XIBE_MCP_CONFIG is set");
     if (!installed)
-        FAIL("install must register the codebase-memory server and skill for agentty");
+        FAIL("install must register the codebase-memory server and skill for xibe");
     if (!foreign_survives_install)
-        FAIL("install must preserve a pre-existing foreign server in ~/.agentty/mcp.json");
+        FAIL("install must preserve a pre-existing foreign server in ~/.xibe/mcp.json");
     if (!skill_removed)
         FAIL("uninstall must remove the codebase-memory skill directory");
     if (!mcp_entry_removed)
         FAIL("uninstall must remove the owned codebase-memory MCP entry");
     if (!user_kept)
-        FAIL("uninstall must not touch user-owned skills in ~/.agentty/skills/");
+        FAIL("uninstall must not touch user-owned skills in ~/.xibe/skills/");
     if (!foreign_kept)
-        FAIL("uninstall must preserve foreign servers in ~/.agentty/mcp.json");
+        FAIL("uninstall must preserve foreign servers in ~/.xibe/mcp.json");
     if (uninstall_rc != 0)
-        FAIL("uninstall must exit successfully for the agentty roundtrip");
+        FAIL("uninstall must exit successfully for the xibe roundtrip");
     PASS();
 }
 
@@ -23589,17 +23589,17 @@ TEST(cli_clients_selector_vocabulary_is_complete_and_strict_issue1558) {
     ASSERT_FALSE(registry.claude_code);
     ASSERT_FALSE(registry.cursor);
 
-    /* agentty is a registry client: selectable through the shared selector
+    /* xibe is a registry client: selectable through the shared selector
      * vocabulary, and a selection that omits it must drop it (a registry
      * install only ever runs when cli_clients_selects_registry_client passes). */
-    cbm_detected_agents_t agentty = all;
-    ASSERT_TRUE(cbm_cli_clients_apply_selection_for_testing("agentty", &agentty));
+    cbm_detected_agents_t xibe = all;
+    ASSERT_TRUE(cbm_cli_clients_apply_selection_for_testing("xibe", &xibe));
     cbm_detected_agents_t leak = all;
     ASSERT_TRUE(cbm_cli_clients_apply_selection_for_testing("claude,codex", &leak));
-    cbm_cli_set_client_selection_for_testing("agentty");
-    ASSERT_TRUE(cbm_cli_selects_registry_client_for_testing("agentty"));
+    cbm_cli_set_client_selection_for_testing("xibe");
+    ASSERT_TRUE(cbm_cli_selects_registry_client_for_testing("xibe"));
     cbm_cli_set_client_selection_for_testing("claude,codex");
-    ASSERT_FALSE(cbm_cli_selects_registry_client_for_testing("agentty"));
+    ASSERT_FALSE(cbm_cli_selects_registry_client_for_testing("xibe"));
     cbm_cli_set_client_selection_for_testing(NULL);
 
     /* Every token in the table must resolve — a client added to detection but
@@ -24567,9 +24567,9 @@ SUITE(cli_b) {
     RUN_TEST(cli_detect_agents_finds_codex);
     RUN_TEST(cli_detect_agents_finds_grok);
     RUN_TEST(cli_detect_agents_finds_cursor_issue222);
-    RUN_TEST(cli_detect_agents_finds_agentty);
-    RUN_TEST(cli_agentty_mcp_config_env_override);
-    RUN_TEST(cli_agentty_install_then_uninstall_roundtrip);
+    RUN_TEST(cli_detect_agents_finds_xibe);
+    RUN_TEST(cli_xibe_mcp_config_env_override);
+    RUN_TEST(cli_xibe_install_then_uninstall_roundtrip);
     RUN_TEST(cli_minimax_code_install_follows_data_dir);
     RUN_TEST(cli_install_plan_receipt_no_mutation_issue388);
     RUN_TEST(cli_supported_agent_surfaces_match_installers);
