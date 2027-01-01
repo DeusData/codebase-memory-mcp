@@ -728,6 +728,40 @@ TEST(store_search_pagination) {
     PASS();
 }
 
+/* Each page of a relationship search continues after the previous one, also for
+ * symbols that have both incoming and outgoing edges of that type. */
+TEST(store_search_relationship_pagination) {
+    int64_t ids[3];
+    cbm_store_t *s = setup_search_store(ids);
+    /* ids[0] already calls ids[1]; close the circle so that every symbol has both. */
+    cbm_edge_t e1 = {.project = "test", .source_id = ids[1], .target_id = ids[2], .type = "CALLS"};
+    cbm_edge_t e2 = {.project = "test", .source_id = ids[2], .target_id = ids[0], .type = "CALLS"};
+    ASSERT_GT(cbm_store_insert_edge(s, &e1), 0);
+    ASSERT_GT(cbm_store_insert_edge(s, &e2), 0);
+
+    static const char *const by_name[] = {"OrderService", "ProcessOrder", "SubmitOrder"};
+    /* Without and with a degree filter, which wraps the query. */
+    for (int min_degree = -1; min_degree <= 1; min_degree += 2) {
+        for (int i = 0; i < 3; i++) {
+            cbm_search_params_t params = {.project = "test",
+                                          .relationship = "CALLS",
+                                          .limit = 1,
+                                          .offset = i,
+                                          .min_degree = min_degree,
+                                          .max_degree = -1};
+            cbm_search_output_t out = {0};
+            ASSERT_EQ(cbm_store_search(s, &params, &out), CBM_STORE_OK);
+            ASSERT_EQ(out.total, 3);
+            ASSERT_EQ(out.count, 1);
+            ASSERT_STR_EQ(out.results[0].node.name, by_name[i]);
+            cbm_store_search_free(&out);
+        }
+    }
+
+    cbm_store_close(s);
+    PASS();
+}
+
 /* ── Search with degree filter ──────────────────────────────────── */
 
 static int search_result_index_by_name(const cbm_search_output_t *out, const char *name) {
@@ -2933,6 +2967,7 @@ SUITE(store_search) {
     RUN_TEST(store_search_by_file_pattern);
     RUN_TEST(store_search_file_pattern_substring_issue200);
     RUN_TEST(store_search_pagination);
+    RUN_TEST(store_search_relationship_pagination);
     RUN_TEST(store_search_exclude_test_callers);
     RUN_TEST(store_search_degree_filter);
     RUN_TEST(store_search_in_degree_filter);

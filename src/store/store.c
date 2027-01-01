@@ -7956,8 +7956,12 @@ static void search_where_advanced(const cbm_search_params_t *params, char *where
                                   int *wlen, int *nparams, search_bind_t *binds, int *bind_idx) {
     if (params->relationship) {
         char rel_clause[CBM_SZ_256];
+        /* The unary plus keeps SQLite from rewriting this EXISTS as a join.
+         * Up to 3.53.0 the OFFSET of such a join counts a node twice when it
+         * has both incoming and outgoing edges of the type, so pages overlap
+         * and the last rows are never returned. */
         snprintf(rel_clause, sizeof(rel_clause),
-                 "EXISTS(SELECT 1 FROM edges e WHERE "
+                 "+EXISTS(SELECT 1 FROM edges e WHERE "
                  "(e.source_id = n.id OR e.target_id = n.id) AND e.type = ?%d)",
                  *bind_idx + SKIP_ONE);
         *wlen = where_append(where, where_sz, *wlen, nparams, rel_clause);
