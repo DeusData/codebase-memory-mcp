@@ -1,0 +1,76 @@
+diff --git a/grammar.js b/grammar.js
+index d9f4366..0880750 100644
+--- a/grammar.js
++++ b/grammar.js
+@@ -61,6 +61,9 @@ export default grammar({
+   ],
+ 
+   conflicts: $ => [
++    // cbm fork (#1598): in a block without statement terminators, SET after
++    // a function body may instead begin the next statement.
++    [$.create_function],
+     [$.object_reference, $._qualified_field],
+     [$.field, $._qualified_field],
+     [$._column, $._qualified_field],
+diff --git a/grammar/statements/create-function.js b/grammar/statements/create-function.js
+index 283881a..ed982f0 100644
+--- a/grammar/statements/create-function.js
++++ b/grammar/statements/create-function.js
+@@ -1,4 +1,4 @@
+-import { paren_list, wrapped_in_parenthesis } from "../helpers.js";
++import { comma_list, paren_list, wrapped_in_parenthesis } from "../helpers.js";
+ 
+ export default {
+ 
+@@ -31,6 +31,7 @@ export default {
+         $.function_cost,
+         $.function_rows,
+         $.function_support,
++        $.function_setting,
+       ),
+     ),
+     // ensure that there's only one function body -- other specifiers are less
+@@ -47,6 +48,7 @@ export default {
+         $.function_cost,
+         $.function_rows,
+         $.function_support,
++        $.function_setting,
+       ),
+     ),
+   ),
+@@ -243,4 +245,35 @@ export default {
+     alias($._literal_string, $.literal),
+   ),
+ 
++  // cbm fork (#1598): a function option, not a standalone SET statement.
++  // Use $._identifier (not $.identifier) so T-SQL `@var` parameters cannot
++  // match here, and lower dynamic precedence so a SET statement after a
++  // function body in a terminator-less WHILE block stays standalone.
++  function_setting: $ => prec.dynamic(-1, seq(
++    $.keyword_set,
++    alias($._identifier, $.identifier),
++    optional(seq('.', alias($._identifier, $.identifier))),
++    choice(
++      seq($.keyword_from, $.keyword_current),
++      seq(
++        choice($.keyword_to, '='),
++        choice(
++          $.keyword_default,
++          comma_list(
++            choice(
++              alias($._identifier, $.identifier),
++              alias($._double_quote_string, $.identifier),
++              alias($._single_quote_string, $.literal),
++              alias($._integer, $.literal),
++              alias($._decimal_number, $.literal),
++              $.keyword_on,
++              $.keyword_off,
++            ),
++            true,
++          ),
++        ),
++      ),
++    ),
++  )),
++
+ };
