@@ -43,6 +43,7 @@ typedef struct {
     const char **import_alias_exports;
     int import_alias_count;
     size_t import_alias_capacity;
+    CBMNameRows import_alias_rows; // import_alias_locals by name
 
     // Namespace imports (`import * as M from "./m"`): the local bindings that
     // name the module itself rather than one of its exports. The import table
@@ -59,6 +60,15 @@ typedef struct {
     const char *caller_scope_qn;
     const char *enclosing_func_qn;  // current function being walked, NULL at module scope
     const char *enclosing_class_qn; // current class for `this` resolution
+
+    // `<Ns.Part />` outside of every function walked with its own QN. The extractor recorded
+    // who uses Part there (element_uses, NULL in the per-file run), and that is the caller of
+    // the row. With elements_only no other row is written.
+    struct TsElementUse *element_uses;
+    int element_use_count;
+    const char *element_caller_qn;
+    bool element_site;
+    bool elements_only;
 
     // Output: resolved calls accumulate here.
     CBMResolvedCallArray *resolved_calls;
@@ -164,12 +174,14 @@ void cbm_run_ts_lsp_cross(CBMArena *arena, const char *source, int source_len,
                           const char **import_qns, int import_count, TSTree *cached_tree,
                           CBMResolvedCallArray *out);
 
-// Same with a separate `caller_scope_qn` (see cbm_run_ts_lsp_cross_with_registry_scoped).
+// Same with a separate `caller_scope_qn` and with `import_exports` (see
+// cbm_run_ts_lsp_cross_with_registry_scoped).
 void cbm_run_ts_lsp_cross_scoped(CBMArena *arena, const char *source, int source_len,
                                  const char *module_qn, const char *caller_scope_qn, bool js_mode,
                                  bool jsx_mode, bool dts_mode, CBMLSPDef *defs, int def_count,
                                  const char **import_names, const char **import_qns,
-                                 int import_count, TSTree *cached_tree, CBMResolvedCallArray *out);
+                                 const char **import_exports, int import_count, TSTree *cached_tree,
+                                 const CBMUsageArray *usages, CBMResolvedCallArray *out);
 
 // Tier 2: build a project-wide TS/JS/TSX registry ONCE from all defs
 // (filters by lang). Shared READ-ONLY base; per-file overlays chain to
@@ -189,12 +201,15 @@ void cbm_run_ts_lsp_cross_with_registry(CBMArena *arena, const char *source, int
 
 // Same, where `module_qn` (all lookups, matched against def_module_qn) and `caller_scope_qn`
 // (the prefix of the file's function QNs, cbm_fqn_symbol_scope) differ for an index file.
+// `import_exports` (nullable) gives an import's name in its module, NULL for the one that the
+// import statement says.
 void cbm_run_ts_lsp_cross_with_registry_scoped(CBMArena *arena, const char *source, int source_len,
                                                const char *module_qn, const char *caller_scope_qn,
                                                bool js_mode, bool jsx_mode, bool dts_mode,
                                                CBMTypeRegistry *reg, CBMLSPDef *defs, int def_count,
                                                const char **import_names, const char **import_qns,
-                                               int import_count, TSTree *cached_tree,
+                                               const char **import_exports, int import_count,
+                                               TSTree *cached_tree, const CBMUsageArray *usages,
                                                CBMResolvedCallArray *out);
 
 // Register the TypeScript / JavaScript stdlib subset (Promise, Array<T>, Map<K,V>, Set<T>,

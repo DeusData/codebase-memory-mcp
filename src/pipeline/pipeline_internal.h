@@ -411,6 +411,14 @@ bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const
                                 const CBMFileResult *file, const cbm_gbuf_t *graph, const char *rel,
                                 const cbm_resolution_t *res, const char **keys, const char **vals,
                                 int count);
+/* Whether the declared calling file (cbm_registry_caller_file_begin) imports `local` straight
+ * from the file `target`, not through another one that passes it on. `local` is borrowed
+ * until that file ends: the IMPORTS edges are looked through once for each name. */
+bool cbm_js_imports_straight_from(const char *project, const char *local, const char *target);
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+/* Imports, IMPORTS edges and questions looked at by these two rules. */
+uint64_t cbm_registry_test_js_module_name_work(void);
+#endif
 /* JS/TS #3406: a bare callee a flat `const { m: c } = require('./x')` binds (in
  * `imports`) is member `m` of `x` or nothing. True when it claims the call, with
  * the answer in `res` (empty when the member is absent or `c` is shadowed). */
@@ -655,8 +663,6 @@ typedef struct cbm_tf_release {
     char *values;  /* owned (cbm_free); NULL: unknown */
 } cbm_tf_release_t;
 
-struct CBMTsBarrelStore; /* pass_lsp_cross.h */
-
 /* Shared context passed to each pass function.
  * Derived from cbm_pipeline_t fields during run. */
 typedef struct {
@@ -733,19 +739,15 @@ typedef struct {
      * files (pass_envjoin.c). Borrowed; NULL in a full run. */
     const cbm_envjoin_base_t *envjoin_base;
 
-    /* An incremental update: the stored edges its graph lacks while it
-     * resolves, for the JS/TS barrel walk (pass_lsp_cross.h
-     * CBMTsBarrelStore). Borrowed; NULL in a full build, whose graph holds
-     * every edge. */
-    const struct CBMTsBarrelStore *ts_barrel_store;
-
     /* An incremental repair: the buffer holds the unchanged files' nodes as
      * stand-ins (ids at or below standin_max_id) without their edges. A pass
      * that reads those edges loads them with load_standin_edges: the stored
-     * INHERITS, IMPLEMENTS and DEFINES_METHOD edges out of `node_ids`, as
-     * read-only stand-ins (cbm_gbuf_insert_standin_edge) that no writer
-     * persists. Returns the number loaded, -1 on failure. NULL in a full run. */
-    int (*load_standin_edges)(const void *ud, cbm_gbuf_t *gb, const int64_t *node_ids, int count);
+     * edges of `types` (NULL-terminated) out of `node_ids`, as read-only
+     * stand-ins (cbm_gbuf_insert_standin_edge) that no writer persists.
+     * Returns the number loaded, -1 on failure. NULL in a full run. A partial
+     * update of the whole graph lacks only the edges its purge took. */
+    int (*load_standin_edges)(const void *ud, cbm_gbuf_t *gb, const char *const *types,
+                              const int64_t *node_ids, int count);
     const void *standin_ud;
     int64_t standin_max_id;
     /* Set by a pass whose stand-in load failed: its edges would be short of a
@@ -3188,19 +3190,6 @@ int cbm_delta_data_flows(cbm_store_t *store, const char *project, const char *re
  * on failure. cbm_envjoin_base_free releases it. */
 int cbm_delta_envjoin_base(cbm_store_t *store, const char *project, cbm_envjoin_base_t *out);
 void cbm_envjoin_base_free(cbm_envjoin_base_t *b);
-/* The JS/TS barrel walk's stored edges for a closure repair
- * (ctx->ts_barrel_store): the edges of the unchanged files, read from
- * `store` as the walk reaches each node, and the inbound snapshot's
- * IMPORTS rows, whose targets the purge removed and the re-parse
- * made again in `gbuf` under the same QN. NULL `store`: `gbuf` holds the
- * unchanged files' edges itself (the whole-graph partial update), and only the
- * snapshot's rows are missing there. `store`, `gbuf` and `snapshot` must
- * outlive it. NULL on an allocation or SQL failure. */
-struct CBMTsBarrelStore *cbm_delta_barrel_store_new(cbm_store_t *store, const char *project,
-                                                    const cbm_gbuf_t *gbuf,
-                                                    const cbm_delta_saved_edge_t *snapshot,
-                                                    int snapshot_count);
-void cbm_delta_barrel_store_free(struct CBMTsBarrelStore *stored);
 /* The store's IMPORTS edges between files that leave a C, C++ or CUDA file,
  * into arena `a`; 0, or -1 on failure. */
 int cbm_delta_cpp_includes(cbm_store_t *store, const char *project, CBMArena *a,
@@ -3241,18 +3230,27 @@ int cbm_delta_drop_edges_from_label(cbm_store_t *store, const char *project, con
 /* Pre-seed proxy nodes with their REAL database ids and move the gbuf id
  * watermark above MAX(id); returns that max id, or -1 on failure. */
 int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *gbuf);
-/* Read the stored INHERITS, IMPLEMENTS and DEFINES_METHOD edges out of the
- * stand-in nodes `node_ids` into gbuf as stand-in edges
- * (cbm_gbuf_insert_standin_edge), where both ends stand in; returns how many,
- * or -1 on failure. The patch never writes them. */
-int cbm_delta_load_standin_edges(cbm_store_t *store, const char *project, cbm_gbuf_t *gbuf,
+/* Where an update reads stand-in edges from: the store, for edges between
+ * files that stay, and the inbound snapshot, for those from a file that stays
+ * into one the update makes again. The purge took the second kind; the
+ * snapshot names both ends by QN, and a target made again under its QN gets
+ * the edge. */
+typedef struct {
+    cbm_store_t *store; /* NULL: the graph holds the stored edges itself */
+    const char *project;
+    const cbm_delta_saved_edge_t *snapshot;
+    CBMHashTable *snap_first; /* source QN -> its first row + 1 */
+    int *snap_next;           /* row -> the next row of that source + 1, 0: none */
+} cbm_delta_standin_src_t;
+/* `store` and `snapshot` must outlive `src`. False when memory ran out; free
+ * `src` either way. */
+bool cbm_delta_standin_src_init(cbm_delta_standin_src_t *src, cbm_store_t *store,
+                                const char *project, const cbm_delta_saved_edge_t *snapshot,
+                                int snapshot_count);
+void cbm_delta_standin_src_free(cbm_delta_standin_src_t *src);
+/* ctx->load_standin_edges; `ud` is a cbm_delta_standin_src_t. */
+int cbm_delta_load_standin_edges(const void *ud, cbm_gbuf_t *gbuf, const char *const *types,
                                  const int64_t *node_ids, int count);
-/* The same edges where they ran from a stand-in into a file the repair
- * re-creates: the purge moved them into the inbound snapshot, which names both
- * ends by QN; a target re-created under its QN gets the stand-in edge. */
-int cbm_delta_load_standin_snapshot_edges(const cbm_delta_saved_edge_t *snapshot,
-                                          int snapshot_count, cbm_gbuf_t *gbuf,
-                                          const int64_t *node_ids, int count);
 int cbm_delta_patch(cbm_store_t *store, const char *project, cbm_gbuf_t *gbuf, int64_t max_db_id,
                     const cbm_delta_saved_edge_t *snapshot, int snapshot_count);
 /* discard helper shared with the delta executor (unlink stage + sidecars). */
