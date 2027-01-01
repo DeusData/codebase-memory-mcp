@@ -1302,6 +1302,35 @@ TEST(update_repair_real_edge_unmarks_standin) {
     PASS();
 }
 
+/* ── C++: two equally near classes, the edited file has one of them ── */
+
+static const ur_file_t tie_files[] = {
+    {"a/node.h", "#pragma once\nstruct Node { void run() {} int left; };\n"},
+    {"b/node.h", "#pragma once\nstruct Node { void run() {} int left; };\n"},
+    {"c/x.h", "#pragma once\n#include \"b/node.h\"\n"},
+    {"c/y.cpp", "#include \"x.h\"\nvoid g(Node& n) { n.run(); }\n"},
+};
+static const char *const tie_wanted[] = {"CALLS urinc.c.y.g>urinc.b.node.Node.run\n", NULL};
+static const ur_case_t tie_case = {tie_files,
+                                   UR_COUNT(tie_files),
+                                   "a/node.h",
+                                   "#pragma once\nstruct Node { void run() {} };\n",
+                                   "pad/pad_%d.cc",
+                                   "int pad%d(int x) { return x + %d; }\n",
+                                   false,
+                                   tie_wanted,
+                                   24};
+
+TEST(update_repair_cpp_equally_near_classes) {
+    ASSERT_TRUE(ur_case_run(&tie_case, false));
+    PASS();
+}
+
+TEST(update_repair_cpp_equally_near_classes_parallel) {
+    ASSERT_TRUE(ur_case_run(&tie_case, true));
+    PASS();
+}
+
 /* ── C++: a class private to an unchanged source file ───────────── */
 
 static const ur_file_t private_files[] = {
@@ -1446,6 +1475,8 @@ TEST(update_repair_dropped_standins_leave_real_edges) {
 }
 
 SUITE(update_repair) {
+    RUN_TEST(update_repair_cpp_equally_near_classes);
+    RUN_TEST(update_repair_cpp_equally_near_classes_parallel);
     RUN_TEST(update_repair_cpp_private_class);
     RUN_TEST(update_repair_cpp_private_class_parallel);
     RUN_TEST(update_repair_nearer_header);

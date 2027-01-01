@@ -60764,6 +60764,13 @@ static int check_cpp_receiver_scopes(bool parallel) {
         {"skip_use.cpp", "#include \"skips.h\"\n#include \"aa/iter.h\"\n"
                          "namespace db { class Mem { typedef Skip Tab;\n"
                          "void UseTab(Tab::Iter& i) { i.seek(); } }; }\n"},
+        /* Headers by other endings. */
+        {"mm/cog.inc", "class Cog { public: void mesh() {} };\n"},
+        {"zz/cog.h", ONCE "class Cog { public: void mesh() {} };\n"},
+        {"cog_use.cpp", "#include \"mm/cog.inc\"\nvoid UseCog(Cog& c) { c.mesh(); }\n"},
+        {"mm/cam.ixx", "class Cam { public: void mesh() {} };\n"},
+        {"zz/cam.h", ONCE "class Cam { public: void mesh() {} };\n"},
+        {"cam_use.cpp", "#include \"mm/cam.ixx\"\nvoid UseCam(Cam& c) { c.mesh(); }\n"},
         /* A name inherited from a base goes before an unrelated class. */
         {"zz/item.h", ONCE "class Item { public: void go() {} };\n"},
         {"aa/item.h", ONCE "class Item { public: void go() {} };\n"},
@@ -60971,6 +60978,8 @@ static int check_cpp_receiver_scopes(bool parallel) {
         {".UseAlias", ".turn", "base.Base.Slot.turn"},
         {".UseApi", ".send", "client.impl.Client.send"},
         {".UseTab", ".seek", "mm.skip.db.Skip.Iter.seek"},
+        {".UseCog", ".mesh", "mm.cog.Cog.mesh"},
+        {".UseCam", ".mesh", "mm.cam.Cam.mesh"},
         {".UseInherited", ".go", "base.Base.Item.go"},
         {".UseBox", ".peek", "box.dap.optional.peek"},
         {".UseWritten", ".value", "box.dap.optional.value"},

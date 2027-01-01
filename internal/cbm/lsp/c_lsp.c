@@ -3240,10 +3240,13 @@ static bool c_ends_with_scope(const char *qn, size_t qn_len, const char *scope, 
 }
 
 /* Whether the class `qn`, or one it derives from, is this scope. Each class is asked
- * once for a scope, however many derive from it. */
+ * once for a scope, however many derive from it; a search that ended at its limit
+ * answers only for classes at least as far from the one it is for. */
+#define C_SCOPE_MISS(key, from) (((key) + (uint64_t)((from) + 2) * 0x9e3779b97f4a7c15ULL) | 1)
 static bool c_class_has_scope(CLSPContext *ctx, const char *qn, const char *scope, size_t len,
                               int depth) {
     if (!qn || depth > CBM_LSP_MAX_LOOKUP_DEPTH) {
+        ctx->scope_cut |= qn != NULL;
         return false;
     }
     if (c_ends_with_scope(qn, strlen(qn), scope, len)) {
@@ -3253,11 +3256,17 @@ static bool c_class_has_scope(CLSPContext *ctx, const char *qn, const char *scop
     for (size_t i = 0; i < len; i++) {
         key = (key ^ (unsigned char)scope[i]) * 1099511628211ULL;
     }
-    key = key ? key : 1;
-    if (c_u64_set_contains(ctx->scope_misses, ctx->scope_misses_cap, key)) {
-        return false;
+    /* One entry for a full search, one for each depth a cut one began at. */
+    for (int from = -1; from <= depth; from++) {
+        if (c_u64_set_contains(ctx->scope_misses, ctx->scope_misses_cap,
+                               C_SCOPE_MISS(key, from))) {
+            ctx->scope_cut |= from >= 0;
+            return false;
+        }
     }
     CBM_LSP_WORK(1);
+    const bool cut_before = ctx->scope_cut;
+    ctx->scope_cut = false; /* of this class alone */
     const CBMRegisteredType *type = cbm_registry_lookup_type(ctx->registry, qn);
     const char *const *base = type ? type->embedded_types : NULL;
     for (; base && *base; base++) {
@@ -3266,7 +3275,8 @@ static bool c_class_has_scope(CLSPContext *ctx, const char *qn, const char *scop
         }
     }
     (void)c_u64_set_insert(&ctx->scope_misses, &ctx->scope_misses_cap, &ctx->scope_misses_count,
-                           key);
+                           C_SCOPE_MISS(key, ctx->scope_cut ? depth : -1));
+    ctx->scope_cut |= cut_before;
     return false;
 }
 
@@ -3583,9 +3593,9 @@ static void c_class_ask_includes(CLSPContext *ctx, c_class_t *cls, bool scoped,
  * short name speaks for the two -- one of the project that has the member, then
  * the one in the innermost scope, then one the name can reach. When nothing of
  * that tells them apart, the class nearer to the calling file stands, and of two
- * equally near the later one: definitions are registered in the order of their
- * paths, in an update as well. All of it costs lookups, so a class without a rival
- * is never asked. */
+ * equally near the last one by name, not the one registered last, which in an update
+ * is the one just edited. All of it costs lookups, so a class without a rival is never
+ * asked. */
 static bool c_class_wins_tie(CLSPContext *ctx, c_class_t *best, c_class_t *cls, bool scoped,
                              const char *type_qn, const char *member_name, bool call_target) {
     c_class_ask_includes(ctx, best, scoped, type_qn);
@@ -3606,8 +3616,10 @@ static bool c_class_wins_tie(CLSPContext *ctx, c_class_t *best, c_class_t *cls, 
     if (cls->in_reach != best->in_reach) {
         return cls->in_reach;
     }
-    return c_parts_shared(ctx->module_qn, cls->type->qualified_name) >=
-           c_parts_shared(ctx->module_qn, best->type->qualified_name);
+    const int nearer = c_parts_shared(ctx->module_qn, cls->type->qualified_name) -
+                       c_parts_shared(ctx->module_qn, best->type->qualified_name);
+    return nearer != 0 ? nearer > 0
+                       : strcmp(cls->type->qualified_name, best->type->qualified_name) > 0;
 }
 
 /* The class of the project that a type name means which resolves nowhere: it may

@@ -17828,7 +17828,8 @@ TEST(clsp_duplicate_receiver_include_selection) {
 
 /* Two unrelated classes `iterator`, one with the member: a name that only the
  * short name ties to them (a typedef of a pointer, say) is no reason to look for
- * the one that has it. The later one stands, whichever that is. Seen through a
+ * the one that has it. The last one by name stands, in whatever order they come,
+ * also when that is the one without the member. Seen through a
  * shared registry, whose misses are remembered: a miss for a call must not
  * answer the question which type comes out, nor the other way round. */
 TEST(clsp_short_name_alone_prefers_no_member) {
@@ -17838,6 +17839,10 @@ TEST(clsp_short_name_alone_prefers_no_member) {
         CBMTypeRegistry reg;
         cbm_registry_init(&reg, &arena);
         const char *qns[] = {"test.range.Range.iterator", "test.list.List.iterator"};
+        const bool with_member = reverse == 0;
+        if (with_member) {
+            qns[0] = "test.array.Array.iterator";
+        }
         for (int n = 0; n < 2; n++) {
             CBMRegisteredType t = {0};
             t.qualified_name = qns[reverse ? 1 - n : n];
@@ -17916,7 +17921,7 @@ TEST(clsp_member_goes_before_the_top_level_of_a_header) {
 }
 
 /* latch.h is included, latch_extra.h is not: a longer file name that starts alike
- * is no evidence, so the later class stands in both orders. */
+ * is no evidence, so the last class by name stands in both orders. */
 TEST(clsp_include_names_a_whole_module) {
     int extra = 0;
     for (int reverse = 0; reverse < 2; reverse++) {
@@ -17948,7 +17953,7 @@ TEST(clsp_include_names_a_whole_module) {
         extra += strcmp(f->qualified_name, "test.latch_extra.Twin.Acquire") == 0;
         cbm_arena_destroy(&arena);
     }
-    ASSERT_EQ(extra, 1);
+    ASSERT_EQ(extra, 0);
     PASS();
 }
 
@@ -18468,6 +18473,26 @@ TEST(clsp_nearer_member_hides_the_field_of_a_base) {
     PASS();
 }
 
+/* A search for the scope that ends at its limit says nothing for a class nearer to it. */
+TEST(clsp_scope_of_a_class_after_a_longer_search) {
+    enum { LEVELS = 31, CAP = 8192 };
+    char src[CAP];
+    int pos = snprintf(src, sizeof(src), "struct C0 { struct Item { void go() {} }; };\n");
+    for (int i = 1; i < LEVELS; i++) {
+        pos += snprintf(src + pos, sizeof(src) - (size_t)pos, "struct C%d : C%d {};\n", i, i - 1);
+    }
+    (void)snprintf(src + pos, sizeof(src) - (size_t)pos,
+                   "struct Far : C25 { void far(Item &i) { i.go(); } };\n"
+                   "struct Near : C10 { void near_by(Item &i) { i.go(); } };\n"
+                   "struct Quay { struct Item { void go() {} }; };\n");
+    CBMFileResult *r = extract_cpp(src);
+    ASSERT_NOT_NULL(r);
+    const int right = count_calls_from(r, "Near.near_by", "C0.Item.go");
+    cbm_free_result(r);
+    ASSERT_EQ(right, 1);
+    PASS();
+}
+
 /* A capture with an initializer is a local of the lambda, whatever its type. */
 TEST(clsp_init_capture_hides_the_member) {
     CBMFileResult *r = extract_cpp("struct Pane {\n  int grid;\n"
@@ -18498,6 +18523,7 @@ SUITE(c_lsp) {
     RUN_TEST(clsp_bare_member_names_in_a_long_chain_of_bases);
     RUN_TEST(clsp_long_way_to_a_base_does_not_hide_the_short_one);
     RUN_TEST(clsp_many_levels_of_shared_bases);
+    RUN_TEST(clsp_scope_of_a_class_after_a_longer_search);
     RUN_TEST(clsp_scope_of_a_class_with_shared_bases);
     RUN_TEST(clsp_parameters_hide_the_member);
     RUN_TEST(clsp_notes_the_types_of_other_files);

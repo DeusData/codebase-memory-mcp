@@ -46,6 +46,7 @@ typedef struct {
     uint64_t *scope_misses;
     int scope_misses_cap;
     int scope_misses_count;
+    bool scope_cut; // such a search ended at its depth limit
 
     // Namespace state
     const char *current_namespace; // current namespace QN (e.g., "proj.ns1.ns2")

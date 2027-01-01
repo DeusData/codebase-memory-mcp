@@ -2501,8 +2501,8 @@ bool cbm_pxc_is_c_source_file(const char *path) {
 }
 
 static bool pxc_is_c_header(const char *path) {
-    static const char *const endings[] = {".h",   ".hh",  ".hpp", ".hxx",
-                                          ".cuh", ".inl", ".ipp", NULL};
+    static const char *const endings[] = {".h",   ".hh",  ".hpp", ".hxx",  ".cuh", ".inl",
+                                          ".ipp", ".inc", ".ixx", ".cppm", ".ccm", NULL};
     const char *dot = strrchr(path, '.');
     for (const char *const *e = endings; dot && *e; e++) {
         if (strcmp(dot, *e) == 0) {
@@ -5415,7 +5415,8 @@ static int pxc_c_includes(const pxc_file_t *f, CBMArena *arena, const char ***pa
     const char *last = f->module_qn ? strrchr(f->module_qn, '.') : NULL;
     if (last && f->rel_path && !cbm_pxc_is_c_source_file(f->rel_path)) {
         (*paths)[count] = CBM_C_SOURCE_INCLUDE;
-        (*modules)[count++] = cbm_arena_strndup(arena, f->module_qn, (size_t)(last - f->module_qn));
+        (*modules)[count] = cbm_arena_strndup(arena, f->module_qn, (size_t)(last - f->module_qn));
+        count += (*modules)[count] != NULL;
     }
     return count;
 }
