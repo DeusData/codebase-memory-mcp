@@ -3126,8 +3126,21 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      of its bases and those property types. An index built without this lacks
  *      the calls and these facts for its unchanged files, so it rebuilds once
  *      on upgrade.
+ *  111: Fortran: fixed-form files and their extensions are read (cbm.c,
+ *      language.c, #3649). An element read `name(i)` of a local is no call in
+ *      VB.NET, Fortran, MATLAB, Ada and Scala (extract_usages.c, #3647), and a
+ *      call through a variable of a declared type names that type's method in
+ *      Objective-C, Dart and Fortran (extract_calls.c, #3648). Rust: `Self`
+ *      inside a nested type is its type, and the short-name fallback refuses
+ *      only roots outside the project (rust_lsp.c, rust_cargo.c, #3696).
+ *      C++ and Rust: a field access leads to the field of its object's type,
+ *      each access by its own position (#3706), and a member named without an
+ *      object to the one of its class or of a base; a read of a C++ array
+ *      member is a USAGE and no call (#3638) (c_lsp.c, rust_lsp.c,
+ *      lsp_resolve.h). An index built before holds other edges for its
+ *      unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 110 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 111 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
