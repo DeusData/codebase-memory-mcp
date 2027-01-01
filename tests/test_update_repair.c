@@ -572,6 +572,36 @@ TEST(update_repair_cpp_bare_member_parallel) {
     PASS();
 }
 
+/* A data member gets another type in its header alone: the calls through it in the
+ * unchanged source file follow. */
+static const ur_file_t cpp_retype_files[] = {
+    {"node.hpp", "#pragma once\nstruct Node { void run() {} };\nstruct Knot { void run() {} };\n"},
+    {"list.hpp", "#pragma once\n#include \"node.hpp\"\nclass List { Node head; public: void go(); };\n"},
+    {"list.cpp", "#include \"list.hpp\"\nvoid List::go() { head.run(); }\n"},
+};
+static const char *const cpp_retype_wanted[] = {
+    "CALLS urinc.list.List.go>urinc.node.Knot.run\n", NULL};
+static const ur_case_t cpp_retype_case = {
+    cpp_retype_files,
+    UR_COUNT(cpp_retype_files),
+    "list.hpp",
+    "#pragma once\n#include \"node.hpp\"\nclass List { Knot head; public: void go(); };\n",
+    "pad%d.cpp",
+    "int pad%d() { return %d; }\n",
+    false,
+    cpp_retype_wanted,
+    0};
+
+TEST(update_repair_cpp_member_retyped) {
+    ASSERT_TRUE(ur_case_run(&cpp_retype_case, false));
+    PASS();
+}
+
+TEST(update_repair_cpp_member_retyped_parallel) {
+    ASSERT_TRUE(ur_case_run(&cpp_retype_case, true));
+    PASS();
+}
+
 /* ── Rust: a trait implementation over a kept default (a removal falls
  *    back to a full rebuild in Rust, a re-typed definition repairs) ── */
 
@@ -1183,6 +1213,8 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_cpp_member_types_parallel);
     RUN_TEST(update_repair_cpp_bare_member);
     RUN_TEST(update_repair_cpp_bare_member_parallel);
+    RUN_TEST(update_repair_cpp_member_retyped);
+    RUN_TEST(update_repair_cpp_member_retyped_parallel);
     RUN_TEST(update_repair_java);
     RUN_TEST(update_repair_java_parallel);
     RUN_TEST(update_repair_csharp);

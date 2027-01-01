@@ -17877,6 +17877,55 @@ TEST(clsp_notes_the_types_of_other_files) {
     PASS();
 }
 
+static int count_calls_from(const CBMFileResult *r, const char *caller, const char *target) {
+    int n = 0;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *row = &r->resolved_calls.items[i];
+        n += row->kind == CBM_RESOLVED_INVOCATION && row->confidence > 0 &&
+             strstr(row->caller_qn, caller) && strstr(row->callee_qn, target);
+    }
+    return n;
+}
+
+/* `head.run()` in a method is `this->head.run()`, unless a local has the name. */
+TEST(clsp_bare_member_has_its_type) {
+    CBMFileResult *r = extract_cpp(
+        "struct Other { void run() {} int left; };\n"
+        "struct Node { void run() {} int left; Node *next; };\n"
+        "struct Root { Node deep; };\n"
+        "struct List : Root {\n  Node head;\n  Node *tail;\n  void (*hook)();\n"
+        "  void own() { head.run(); }\n"
+        "  void arrow() { tail->next->run(); }\n"
+        "  void base() { deep.run(); }\n"
+        "  void inner() { auto f = [this] { head.run(); }; f(); }\n"
+        "  void field() { use(head.left); }\n"
+        "  void local() { Other head; head.run(); }\n"
+        "  void param(Other head) { head.run(); }\n"
+        "  void blind() { auto head = unseen(); head.run(); }\n"
+        "  void later();\n};\n"
+        "void List::later() { head.run(); }\n"
+        "void hook() {}\nvoid loose() { head.run(); }\n");
+    ASSERT_NOT_NULL(r);
+    int typed = count_calls_from(r, "List.own", "Node.run") +
+                count_calls_from(r, "List.arrow", "Node.run") +
+                count_calls_from(r, "List.base", "Node.run") +
+                count_calls_from(r, "List.inner", "Node.run") +
+                count_calls_from(r, "List.later", "Node.run");
+    int field = count_field_rows(r, "List.field", "Node.left");
+    int hidden = count_calls_from(r, "List.local", "Node.run") +
+                 count_calls_from(r, "List.param", "Node.run") +
+                 count_calls_from(r, "List.blind", "Node.run") +
+                 count_calls_from(r, "loose", "Node.run");
+    int locals = count_calls_from(r, "List.local", "Other.run") +
+                 count_calls_from(r, "List.param", "Other.run");
+    cbm_free_result(r);
+    ASSERT_EQ(typed, 5);
+    ASSERT_EQ(field, 1);
+    ASSERT_EQ(hidden, 0);
+    ASSERT_EQ(locals, 2);
+    PASS();
+}
+
 /* A capture with an initializer is a local of the lambda, whatever its type. */
 TEST(clsp_init_capture_hides_the_member) {
     CBMFileResult *r = extract_cpp("struct Pane {\n  int grid;\n"
@@ -17901,6 +17950,7 @@ SUITE(c_lsp) {
     RUN_TEST(clsp_bare_member_names_in_a_long_chain_of_bases);
     RUN_TEST(clsp_parameters_hide_the_member);
     RUN_TEST(clsp_notes_the_types_of_other_files);
+    RUN_TEST(clsp_bare_member_has_its_type);
     RUN_TEST(clsp_init_capture_hides_the_member);
     RUN_TEST(clsp_qualified_type_annotations_skip_dead_registry_lookup);
     RUN_TEST(clsp_issue1527_depth_failure_reports_all_entry_points);

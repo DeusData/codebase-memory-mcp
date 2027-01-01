@@ -2699,6 +2699,42 @@ TEST(ei_cpp_each_access_has_its_own_field_parallel) {
     PASS();
 }
 
+/* Calls and accesses through a data member named without `this->`, whose class and whose
+ * type stand in other files. */
+static const EILangFile ei_cpp_member_files[] = {
+    {"cpp/node.h", "#pragma once\nstruct Node {\n  int left;\n  void run() {}\n};\n"},
+    {"cpp/a/decoy.h", "#pragma once\nstruct Decoy {\n  int left;\n  void run() {}\n};\n"},
+    {"cpp/list.h", "#pragma once\n#include \"node.h\"\nstruct Root { Node deep; };\n"
+                   "class List : public Root {\n  Node head;\n  Node* tail;\n public:\n"
+                   "  void go();\n  int count();\n  void far();\n"
+                   "  void here() { head.run(); }\n};\n"},
+    {"cpp/list.cpp", "#include \"list.h\"\nvoid List::go() { head.run(); }\n"
+                     "int List::count() { return tail->left; }\n"
+                     "void List::far() { deep.run(); }\n"},
+};
+static const EIEdgeRow ei_cpp_member_rows[] = {
+    {"CALLS", "cpp.list.List.go", "cpp.node.Node.run", false},
+    {"CALLS", "cpp.list.List.go", "cpp.a.decoy.Decoy.run", true},
+    {"CALLS", "cpp.list.List.far", "cpp.node.Node.run", false},
+    {"CALLS", "cpp.list.List.far", "cpp.a.decoy.Decoy.run", true},
+    {"CALLS", "cpp.list.List.here", "cpp.node.Node.run", false},
+    {"CALLS", "cpp.list.List.here", "cpp.a.decoy.Decoy.run", true},
+    {"USAGE", "cpp.list.List.count", "cpp.node.Node.left", false},
+    {"USAGE", "cpp.list.List.count", "cpp.a.decoy.Decoy.left", true},
+};
+
+TEST(ei_cpp_member_without_this_has_its_type) {
+    ASSERT_TRUE(ei_edge_table("cpp-member", ei_cpp_member_files, EI_COUNT(ei_cpp_member_files),
+                              ei_cpp_member_rows, EI_COUNT(ei_cpp_member_rows), 0));
+    PASS();
+}
+
+TEST(ei_cpp_member_without_this_has_its_type_parallel) {
+    ASSERT_TRUE(ei_edge_table("cpp-member", ei_cpp_member_files, EI_COUNT(ei_cpp_member_files),
+                              ei_cpp_member_rows, EI_COUNT(ei_cpp_member_rows), 60));
+    PASS();
+}
+
 /* A field that only a literal names, of a type of another file. */
 static const EILangFile ei_rust_named_files[] = {
     {"Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
@@ -6067,6 +6103,8 @@ SUITE(edge_imports) {
     RUN_TEST(ei_cpp_fields_bind_by_object_type_parallel);
     RUN_TEST(ei_cpp_each_access_has_its_own_field);
     RUN_TEST(ei_cpp_each_access_has_its_own_field_parallel);
+    RUN_TEST(ei_cpp_member_without_this_has_its_type);
+    RUN_TEST(ei_cpp_member_without_this_has_its_type_parallel);
     RUN_TEST(ei_rust_named_fields_of_other_files);
     RUN_TEST(ei_rust_named_fields_of_other_files_parallel);
     RUN_TEST(ei_rust_fields_bind_by_object_type);
