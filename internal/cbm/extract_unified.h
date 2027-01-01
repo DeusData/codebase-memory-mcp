@@ -2,6 +2,7 @@
 #define CBM_EXTRACT_UNIFIED_H
 
 #include "cbm.h"
+#include "java_scope.h"
 #include "lang_specs.h"
 
 // Scope kinds for the walk state stack.
@@ -101,8 +102,8 @@ typedef struct {
     bool prev_vb6_with_other;
     bool prev_vb6_with_outer;
     uint32_t prev_vb6_with_value_end;
-    uint32_t prev_java_local_end;
-    bool prev_java_in_condition;
+    uint32_t prev_java_block_end;
+    bool prev_java_condition_read;
     /* #1912: py_param_stack height on entry. Pop unwinds back to it, so a
      * frame unbinds exactly the parameters it bound and nothing else. */
     int prev_py_param_stack_count;
@@ -257,13 +258,13 @@ typedef struct {
     bool vb6_with_other;
     bool vb6_with_outer;
     uint32_t vb6_with_value_end;
-    /* Java: where the variable of a pattern (`o instanceof T x`) or a resource of
-     * a try that the walk meets here ends, 0 for with the block around it. A
-     * pattern holds to the end of its case, of the `if` branch or of its
-     * statement; after `if (!(o instanceof T x)) return;` in what follows. Saved
-     * per frame (SCOPE_JAVA_PLACE), so a name reads it in constant time. */
-    uint32_t java_local_end;
-    bool java_in_condition; /* of `if` or `while`: a `!` there turns a pattern round */
+    /* Java: the end of the block that the walk's node is a statement of, 0 when it
+     * is none; and whether the condition it stands in has been read for its
+     * patterns (java_enter_place). Saved per frame (SCOPE_JAVA_PLACE). */
+    uint32_t java_block_end;
+    bool java_condition_read;
+    cbm_java_scope_t java_scope;
+    bool java_inner_members; /* a ".x" is bound (java_bind_inner_member) */
 
     CBMArena *arena;
     CBMWalkScope *scopes;
@@ -380,6 +381,9 @@ bool cbm_walk_amd_dependency_binds(CBMExtractCtx *ctx, const WalkState *state, T
 // unified cursor walk, replacing the old recursive walk_* functions.
 CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                                      WalkState *state);
+/* Java: bind the pattern variables of the condition of `place` (java_scope.h);
+ * `block_end` as in cbm_java_pattern_ranges. */
+void cbm_walk_java_patterns(CBMExtractCtx *ctx, WalkState *state, TSNode place, uint32_t block_end);
 void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, WalkState *state);
 void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state);
 void handle_throws(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, WalkState *state);

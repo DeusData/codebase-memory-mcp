@@ -1073,6 +1073,135 @@ TEST(jlsp_pattern_out_of_scope) {
     PASS();
 }
 
+/* One pattern variable d, one use of d: does it mean the variable (a Dog) or the
+ * field of that name (a Cat)? */
+static const struct {
+    const char *body;
+    bool local;
+} jlsp_scope_bodies[] = {
+    {"if (o instanceof Dog d) d.speak();", true},
+    {"if (o instanceof Dog d) go(); d.speak();", false},
+    {"if (o instanceof Dog d) go(); else d.speak();", false},
+    {"if (!(o instanceof Dog d)) d.speak();", false},
+    {"if (!(o instanceof Dog d)) go(); else d.speak();", true},
+    {"if (!(o instanceof Dog d)) return; d.speak();", true},
+    {"if (!(o instanceof Dog d)) { go(); return; } d.speak();", true},
+    {"if (!(o instanceof Dog d)) go(); d.speak();", false},
+    {"if (o instanceof Dog d) go(); else return; d.speak();", true},
+    {"if (o instanceof Dog d) return; d.speak();", false},
+    {"if (k || !(o instanceof Dog d)) return; d.speak();", true},
+    {"if (k && !(o instanceof Dog d)) return; d.speak();", false},
+    {"if (!(o instanceof Dog d && k)) return; d.speak();", true},
+    {"if (!(k || o instanceof Dog d)) return; d.speak();", false},
+    {"if (!!(o instanceof Dog d)) d.speak();", true},
+    {"if (!!(o instanceof Dog d)) return; d.speak();", false},
+    {"if (o instanceof Dog d && k) d.speak();", true},
+    {"if (o instanceof Dog d || k) d.speak();", false},
+    {"if (k && (o instanceof Dog d && k)) d.speak();", true},
+    {"if ((o instanceof Dog d || k) && k) d.speak();", false},
+    {"if (!(!(o instanceof Dog d) || k)) d.speak();", true},
+    {"if (ok(o instanceof Dog d)) d.speak();", false},
+    {"if (!(o instanceof Dog d)) { if (k) return; else throw x; } d.speak();", true},
+    {"if (!(o instanceof Dog d)) { if (k) return; } d.speak();", false},
+    {"if (k) go(); else if (!(o instanceof Dog d)) return; d.speak();", false},
+    {"if (k) if (!(o instanceof Dog d)) return; d.speak();", false},
+    {"{ if (!(o instanceof Dog d)) return; } d.speak();", false},
+    {"if (!(o instanceof Dog d)) { for (;;) go(); } d.speak();", false},
+    {"boolean b = o instanceof Dog d && d.speak() != null;", true},
+    {"boolean b = o instanceof Dog d || d.speak() != null;", false},
+    {"boolean b = !(o instanceof Dog d) || d.speak() != null;", true},
+    {"boolean b = !(o instanceof Dog d) && d.speak() != null;", false},
+    {"boolean b = k && o instanceof Dog d && k && d.speak() != null;", true},
+    {"boolean b = (o instanceof Dog d && k) || d.speak() != null;", false},
+    {"boolean b = d.speak() != null && o instanceof Dog d;", false},
+    {"boolean b = (o instanceof Dog d) == (d.speak() != null);", false},
+    {"Object z = o instanceof Dog d ? d.speak() : null;", true},
+    {"Object z = o instanceof Dog d ? null : d.speak();", false},
+    {"Object z = !(o instanceof Dog d) ? null : d.speak();", true},
+    {"Object z = !(o instanceof Dog d) ? d.speak() : null;", false},
+    {"Object z = (o instanceof Dog d ? k : k) ? d.speak() : null;", false},
+    {"while (o instanceof Dog d) d.speak();", true},
+    {"while (o instanceof Dog d) go(); d.speak();", false},
+    {"while (!(o instanceof Dog d)) d.speak();", false},
+    {"while (!(o instanceof Dog d)) go(); d.speak();", true},
+    {"while (!(o instanceof Dog d)) { if (k) break; } d.speak();", false},
+    {"while (!(o instanceof Dog d)) { while (k) break; } d.speak();", true},
+    {"while (!(o instanceof Dog d)) { for (Object x : xs()) break; } d.speak();", true},
+    {"while (!(o instanceof Dog d)) { switch (n) { case 1: break; } } d.speak();", true},
+    {"while (!(o instanceof Dog d)) { run(() -> { for (;;) break; }); } d.speak();", true},
+    {"a: while (!(o instanceof Dog d)) { while (k) break a; } d.speak();", false},
+    {"for (; !(o instanceof Dog d); ) go(); d.speak();", true},
+    {"for (; !(o instanceof Dog d); ) break; d.speak();", false},
+    {"if (k) while (!(o instanceof Dog d)) go(); d.speak();", false},
+    {"switch (n) { case 1: while (!(o instanceof Dog d)) go(); d.speak(); break; default: }", true},
+    {"for (; o instanceof Dog d; d.speak()) go();", true},
+    {"for (; o instanceof Dog d; ) d.speak();", true},
+    {"for (; o instanceof Dog d; ) go(); d.speak();", false},
+    {"do d.speak(); while (o instanceof Dog d);", false},
+    {"do go(); while (!(o instanceof Dog d)); d.speak();", true},
+    {"do { if (k) break; } while (!(o instanceof Dog d)); d.speak();", false},
+    {"switch (n) { case 1: if (!(o instanceof Dog d)) return; d.speak(); break; default: }", true},
+    {"switch (n) { case 1: if (!(o instanceof Dog d)) return; break; case 2: d.speak(); }", false},
+    {"switch (n) { case 1: if (!(o instanceof Dog d)) return; } d.speak();", false},
+    {"switch (o) { case Dog d -> d.speak(); default -> go(); }", true},
+    {"switch (o) { case Dog d -> go(); default -> d.speak(); }", false},
+    {"switch (o) { case Dog d: d.speak(); break; default: }", true},
+    {"switch (o) { case Dog d: break; default: d.speak(); }", false},
+    {"switch (o) { case Dog d when d.speak() != null -> go(); default -> go(); }", true},
+    {"if (o instanceof Pair(Dog d, var x)) d.speak();", true},
+    {"if (o instanceof Pair(Dog d, var x)) go(); d.speak();", false},
+    {"switch (o) { case Pair(Dog d, var x) -> d.speak(); default -> go(); }", true},
+};
+enum { JLSP_SCOPE_BODIES = sizeof(jlsp_scope_bodies) / sizeof(jlsp_scope_bodies[0]) };
+
+/* Two readers decide where a pattern variable is in scope: this resolver for the
+ * type of a receiver, and the extractor for the fields a method uses
+ * (java_scope.h). They have to agree, and with the language. */
+TEST(jlsp_pattern_scope_is_the_same_for_the_field_uses) {
+    static char src[24576];
+    size_t len = (size_t)snprintf(src, sizeof(src), "%s", JLSP_PATTERN_SRC(""));
+    len -= 2; /* the brace of Main and its line end */
+    for (int i = 0; i < JLSP_SCOPE_BODIES; i++) {
+        len += (size_t)snprintf(src + len, sizeof(src) - len,
+                                "  Object m%d(Object o, boolean k, int n) { %s }\n", i,
+                                jlsp_scope_bodies[i].body);
+    }
+    ASSERT(len < sizeof(src) - 4);
+    snprintf(src + len, sizeof(src) - len, "}\n");
+    CBMFileResult *r = extract_java(src);
+    ASSERT_NOT_NULL(r);
+    int wrong = 0;
+    for (int i = 0; i < JLSP_SCOPE_BODIES; i++) {
+        char caller[32];
+        snprintf(caller, sizeof(caller), "m%d", i);
+        bool local = jlsp_scope_bodies[i].local;
+        int resolver = jlsp_speaks(r, caller, local ? "Dog" : "Cat");
+        int uses = 0;
+        int hidden = 0;
+        for (int u = 0; u < r->usages.count; u++) {
+            const CBMUsage *usage = &r->usages.items[u];
+            const char *from =
+                usage->enclosing_func_qn ? strrchr(usage->enclosing_func_qn, '.') : NULL;
+            if (from && strcmp(from + 1, caller) == 0 && strcmp(usage->ref_name, "d") == 0) {
+                uses++;
+                hidden += usage->semantic_reference_local_shadow;
+            }
+        }
+        if (resolver != 1 || uses != 1 || hidden != local) {
+            printf("  want %s, resolver %s, field use %s: %s\n", local ? "variable" : "field",
+                   resolver == 1 ? "right" : "wrong",
+                   uses != 1 ? "missing"
+                   : hidden  ? "hidden"
+                             : "kept",
+                   jlsp_scope_bodies[i].body);
+            wrong++;
+        }
+    }
+    cbm_free_result(r);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* ── Category 10: Optional / Streams / lambdas ───────────────────── */
 
 TEST(jlsp_optional_chain) {
@@ -2445,6 +2574,7 @@ void suite_java_lsp(void) {
     RUN_TEST(jlsp_pattern_after_guard);
     RUN_TEST(jlsp_pattern_switch);
     RUN_TEST(jlsp_pattern_out_of_scope);
+    RUN_TEST(jlsp_pattern_scope_is_the_same_for_the_field_uses);
 
     /* Optional / Streams / lambdas */
     RUN_TEST(jlsp_optional_chain);

@@ -996,7 +996,8 @@ typedef struct {
     unsigned is_member_access : 1; // token is the member half of a selector/attribute
                                    // (Go x.f — field_identifier). The extractor strips
                                    // the receiver, so this is the only surviving record
-                                   // of selector shape (#1962). Default false.
+                                   // of selector shape (#1962). Java: only the field half of
+                                   // `this.x` and its like, which no local hides. Default false.
     unsigned of_other_type : 1;    // Java and Kotlin, `X.f`: f is a member of the type X, which
                                    // is none of the classes around the reference
 } CBMUsage;

@@ -502,8 +502,8 @@ static bool push_scope(WalkState *state, uint8_t kind, uint32_t depth, const cha
     f->prev_vb6_with_other = state->vb6_with_other;
     f->prev_vb6_with_outer = state->vb6_with_outer;
     f->prev_vb6_with_value_end = state->vb6_with_value_end;
-    f->prev_java_local_end = state->java_local_end;
-    f->prev_java_in_condition = state->java_in_condition;
+    f->prev_java_block_end = state->java_block_end;
+    f->prev_java_condition_read = state->java_condition_read;
     switch (kind) {
     case SCOPE_FUNC:
         state->enclosing_func_qn = qn;
@@ -648,8 +648,8 @@ static void pop_expired_scopes(WalkState *state, uint32_t cur_depth) {
         state->vb6_with_other = f->prev_vb6_with_other;
         state->vb6_with_outer = f->prev_vb6_with_outer;
         state->vb6_with_value_end = f->prev_vb6_with_value_end;
-        state->java_local_end = f->prev_java_local_end;
-        state->java_in_condition = f->prev_java_in_condition;
+        state->java_block_end = f->prev_java_block_end;
+        state->java_condition_read = f->prev_java_condition_read;
         py_param_unwind_to(state, f->prev_py_param_stack_count);
     }
 }
@@ -2949,26 +2949,33 @@ static void vb6_enter_with(CBMExtractCtx *ctx, TSNode node, WalkState *state, ui
     state->vb6_with_value_end = ts_node_is_null(value) ? 0 : ts_node_end_byte(value);
 }
 
-/* Java: a statement or a case around a pattern, and a `!` in the condition of an
- * `if` or a `while` (WalkState.java_local_end). A lambda is a scope of its own. */
+/* Java: bind the variables of the patterns in the condition that starts here to
+ * the ranges they hold in (java_scope.h). A condition is read from its outermost
+ * node, once; what stands in it below another expression, such as an argument,
+ * is a condition of its own. */
 static void java_enter_place(CBMExtractCtx *ctx, TSNode node, WalkState *state, uint32_t depth) {
     if (ctx->language != CBM_LANG_JAVA || !ts_node_is_named(node)) {
         return;
     }
     const char *kind = ts_node_type(node);
-    bool branches = strcmp(kind, "if_statement") == 0;
-    bool resources = strcmp(kind, "try_with_resources_statement") == 0;
-    bool place = strstr(kind, "_statement") || strcmp(kind, "switch_rule") == 0 ||
-                 strcmp(kind, "local_variable_declaration") == 0;
-    bool turned = state->java_in_condition && strcmp(kind, "unary_expression") == 0;
-    if ((!place && !turned) || !push_scope(state, SCOPE_JAVA_PLACE, depth, NULL)) {
-        return;
+    bool joins = cbm_java_joins_conditions(node);
+    bool read = joins && state->java_condition_read;
+    if (!read && cbm_java_is_pattern_place(node)) {
+        cbm_walk_java_patterns(ctx, state, node, state->java_block_end);
+        read = true;
     }
-    TSNode part = branches    ? ts_node_child_by_field_name(node, TS_FIELD("consequence"))
-                  : resources ? ts_node_child_by_field_name(node, TS_FIELD("body"))
-                              : node;
-    state->java_local_end = turned ? 0 : ts_node_end_byte(ts_node_is_null(part) ? node : part);
-    state->java_in_condition = branches || strcmp(kind, "while_statement") == 0;
+    uint32_t block_end = state->java_block_end;
+    if (strcmp(kind, "block") == 0 || strcmp(kind, "constructor_body") == 0 ||
+        strcmp(kind, "switch_block_statement_group") == 0) {
+        block_end = ts_node_end_byte(node);
+    } else if (strstr(kind, "_statement")) {
+        block_end = 0;
+    }
+    if ((read != state->java_condition_read || block_end != state->java_block_end) &&
+        push_scope(state, SCOPE_JAVA_PLACE, depth, NULL)) {
+        state->java_condition_read = read;
+        state->java_block_end = block_end;
+    }
 }
 
 bool cbm_walk_vb6_with_member(const WalkState *state, uint32_t position) {
@@ -2995,7 +3002,14 @@ static void push_lexical_boundary(TSNode node, WalkState *state, uint32_t depth)
     CBMLexicalScopeKind kind;
     /* VB6: a local (`Dim`, `Static`, `Const`) holds for the whole procedure,
      * so a block (a With, For, Do, Select Case or If body) opens no scope. */
-    if (!node_already_has_lexical_scope(state, node) && lexical_boundary_kind(node, &kind) &&
+    /* Java: the locals of an old-style `switch` are one scope for all its cases. */
+    bool java_switch =
+        state->language == CBM_LANG_JAVA && strcmp(ts_node_type(node), "switch_block") == 0;
+    if (java_switch) {
+        kind = CBM_LEXICAL_SCOPE_BLOCK;
+    }
+    if (!node_already_has_lexical_scope(state, node) &&
+        (java_switch || lexical_boundary_kind(node, &kind)) &&
         !(state->language == CBM_LANG_VB6 && kind == CBM_LEXICAL_SCOPE_BLOCK)) {
         (void)push_lexical_scope(state, SCOPE_LEXICAL, depth, NULL, node, kind);
     }
@@ -3470,6 +3484,8 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
         }
     }
 
+    /* Before the scope of a `for`: what it hands on holds around it. */
+    java_enter_place(ctx, node, state, depth);
     push_lexical_boundary(node, state, depth);
     py_bind_scope_parameters(ctx, node, state);
     amd_track_bindings(ctx, node, state, depth);
@@ -3487,7 +3503,6 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
         push_scope(state, SCOPE_BRANCH, depth, NULL);
     }
     vb6_enter_with(ctx, node, state, depth);
-    java_enter_place(ctx, node, state, depth);
 }
 
 /* ST: the body of a FUNCTION_BLOCK or PROGRAM is the code that runs when the
