@@ -43,6 +43,8 @@ enum {
  * leaves it unnamed, so the engine needs a name for it. The binding slot is
  * real, which is why check_pattern_var_capacity counts it. */
 #define CYP_ANON_HEAD_VAR "_n0"
+#define CYP_ANON_TARGET_VAR "_n_t"
+#define CYP_ANON_EXTRA_VAR "_n_extra"
 
 #include <ctype.h>
 #include <limits.h> // INT_MAX
@@ -2535,6 +2537,15 @@ static const char *node_prop(const cbm_node_t *n, const char *prop, cbm_store_t 
     return NULL;
 }
 
+/* End the value of `len` bytes in `buf`. One that was `cut` there ends on a whole
+ * UTF-8 character. */
+static void end_on_character(char *buf, size_t len, bool cut) {
+    buf[len] = '\0';
+    if (cut) {
+        (void)cbm_utf8_trim_partial(buf);
+    }
+}
+
 /* Extract a string value from JSON properties_json by key.
  * Writes result to buf (up to buf_sz). Returns buf if found, NULL otherwise.
  * Handles both string values ("key":"value") and numeric values ("key":1.5). */
@@ -2565,7 +2576,7 @@ static const char *json_extract_prop(const char *json, const char *key, char *bu
             }
             buf[i++] = *p++;
         }
-        buf[i] = '\0';
+        end_on_character(buf, i, *p && *p != '"');
     } else if (*p == '[' || *p == '{') {
         /* Array/object value — copy the whole balanced construct. A scan-to-comma
          * truncates at the first comma INSIDE the value: e.g. a decorators array
@@ -2595,7 +2606,7 @@ static const char *json_extract_prop(const char *json, const char *key, char *bu
                 break; /* outer bracket closed */
             }
         }
-        buf[i] = '\0';
+        end_on_character(buf, i, depth != 0 || in_str);
     } else {
         /* Numeric or other scalar value */
         size_t i = 0;
@@ -3499,7 +3510,7 @@ static const char *apply_string_func(const char *func, const char *val, char *bu
         for (; i < buf_sz - SKIP_ONE && val[i]; i++) {
             buf[i] = (char)tolower((unsigned char)val[i]);
         }
-        buf[i] = '\0';
+        end_on_character(buf, i, val[i] != '\0');
         return buf;
     }
     if (strcmp(func, "toUpper") == 0) {
@@ -3507,7 +3518,7 @@ static const char *apply_string_func(const char *func, const char *val, char *bu
         for (; i < buf_sz - SKIP_ONE && val[i]; i++) {
             buf[i] = (char)toupper((unsigned char)val[i]);
         }
-        buf[i] = '\0';
+        end_on_character(buf, i, val[i] != '\0');
         return buf;
     }
     if (strcmp(func, "toString") == 0) {
@@ -3563,11 +3574,12 @@ static const char *apply_string_func(const char *func, const char *val, char *bu
             end--;
         }
         size_t n = (size_t)(end - start);
-        if (n >= buf_sz) {
+        bool cut = n >= buf_sz;
+        if (cut) {
             n = buf_sz - SKIP_ONE;
         }
         memcpy(buf, start, n);
-        buf[n] = '\0';
+        end_on_character(buf, n, cut);
         return buf;
     }
     if (strcmp(func, "reverse") == 0) {
@@ -3720,8 +3732,9 @@ static void process_edges(cbm_store_t *store, cbm_edge_t *edges, int edge_count,
      * to edges that actually reach the bound node — not overwrite the caller's
      * `f` binding with whatever node the edge leads to. Overwriting corrupted
      * the result of dead-code queries and produced wrong rows (#627). One bound
-     * to null has the id 0, which no edge reaches. */
-    cbm_node_t *bound_to = binding_entry(b, to_var);
+     * to null has the id 0, which no edge reaches. A node without a name is
+     * another one every time. */
+    cbm_node_t *bound_to = target_node->variable ? binding_entry(b, to_var) : NULL;
     int64_t bound_to_id = bound_to ? bound_to->id : 0;
     /* The budget caps MATERIALISATION, not detection: `match_count` must stay
      * truthful even after `new_count` hits `max_new`. Gating the loop itself
@@ -3804,7 +3817,7 @@ static void expand_var_length(cbm_store_t *store, cbm_rel_pattern_t *rel,
     if (tr.truncated) {
         g_cypher_trail_truncated = 1;
     }
-    cbm_node_t *bound_to = binding_entry(b, to_var);
+    cbm_node_t *bound_to = target_node->variable ? binding_entry(b, to_var) : NULL;
     int64_t bound_to_id = bound_to ? bound_to->id : 0;
     /* Same contract as process_edges: the budget caps materialisation, never
      * detection, so a saturated source cannot report match_count == 0 and get a
@@ -3904,7 +3917,8 @@ static void expand_pattern_rels(cbm_store_t *store, cbm_pattern_t *pat, binding_
         }
         cbm_rel_pattern_t *rel = &pat->rels[ri];
         cbm_node_pattern_t *target_node = &pat->nodes[ri + SKIP_ONE];
-        const char *to_var = target_node->variable ? target_node->variable : "_n_t";
+        /* Without a name the node is kept only to go on from it. */
+        const char *to_var = target_node->variable ? target_node->variable : CYP_ANON_TARGET_VAR;
 
         bool is_variable_length = rel_is_variable_length(rel);
 
@@ -3951,6 +3965,10 @@ static void expand_pattern_rels(cbm_store_t *store, cbm_pattern_t *pat, binding_
                 binding_t nb = {0};
                 binding_copy(&nb, b);
                 binding_set_missing(&nb, pat);
+                if (!target_node->variable) { /* none to go on from */
+                    static const cbm_node_t null_node = {0};
+                    binding_set(&nb, to_var, &null_node);
+                }
                 (void)binding_out_append(&new_bindings, &new_count, &new_cap, &nb);
             }
         }
@@ -4450,14 +4468,17 @@ static const char *eval_multiarg_func(binding_t *b, const cbm_return_item_t *ite
         size_t pos = 0;
         const char *pp = s;
         if (fromlen == 0) {
-            snprintf(buf, bufsz, "%s", s);
+            int whole = snprintf(buf, bufsz, "%s", s);
+            end_on_character(buf, strlen(buf), whole >= 0 && (size_t)whole >= bufsz);
             return buf;
         }
+        bool cut = false;
         while (*pp && pos < bufsz - SKIP_ONE) {
             if (strncmp(pp, from, fromlen) == 0) {
                 size_t cpy = tolen;
                 if (pos + cpy >= bufsz) {
                     cpy = bufsz - SKIP_ONE - pos;
+                    cut = cpy < tolen;
                 }
                 memcpy(buf + pos, to, cpy);
                 pos += cpy;
@@ -4466,7 +4487,7 @@ static const char *eval_multiarg_func(binding_t *b, const cbm_return_item_t *ite
                 buf[pos++] = *pp++;
             }
         }
-        buf[pos] = '\0';
+        end_on_character(buf, pos, cut || *pp);
         return buf;
     }
     return ""; /* wrong arity → null */
@@ -6129,10 +6150,11 @@ static int expand_additional_patterns(cbm_store_t *store, cbm_query_t *q, const 
     for (int pi = SKIP_ONE; pi < q->pattern_count; pi++) {
         cbm_pattern_t *patn = &q->patterns[pi];
         bool opt = q->pattern_optional[pi];
-        const char *nvar = patn->nodes[0].variable ? patn->nodes[0].variable : "_n_extra";
+        const char *nvar = patn->nodes[0].variable ? patn->nodes[0].variable : CYP_ANON_EXTRA_VAR;
         /* Every row has the names of the patterns before, bound to a node or to
          * null, so the first one speaks for all. */
-        bool start_bound = *bind_count > 0 && binding_entry(&(*bindings)[0], nvar) != NULL;
+        bool start_bound = patn->nodes[0].variable && *bind_count > 0 &&
+                           binding_entry(&(*bindings)[0], nvar) != NULL;
 
         if (start_bound && patn->rel_count > 0) {
             const char *tv = nvar;
@@ -6763,7 +6785,9 @@ static char *check_pattern_var_capacity(const cbm_query_t *q) {
      * execute_single binds it under CYP_ANON_HEAD_VAR when the query leaves it
      * unnamed. Count it first, or a query with an unnamed head and CYP_MAX_VARS
      * named nodes passes this check and still loses its last name in
-     * binding_set — the exact silence this guard exists to remove. */
+     * binding_set — the exact silence this guard exists to remove. An unnamed
+     * node anywhere else takes a slot too: one for all those after a
+     * relationship, and one for all those that start a later pattern. */
     if (q->pattern_count > 0 && q->patterns[0].node_count > 0 &&
         !q->patterns[0].nodes[0].variable) {
         node_vars[node_n++] = CYP_ANON_HEAD_VAR;
@@ -6772,6 +6796,9 @@ static char *check_pattern_var_capacity(const cbm_query_t *q) {
         const cbm_pattern_t *pat = &q->patterns[pi];
         for (int ni = 0; ni < pat->node_count; ni++) {
             const char *var = pat->nodes[ni].variable;
+            if (!var && (pi > 0 || ni > 0)) {
+                var = ni > 0 ? CYP_ANON_TARGET_VAR : CYP_ANON_EXTRA_VAR;
+            }
             if (!var || scope_holds(node_vars, node_n, var)) {
                 continue;
             }
