@@ -17822,7 +17822,7 @@ TEST(clsp_bare_member_names_walk_each_base_once) {
 
 /* A base far up: the answer does not depend on which class of the chain asked first. */
 TEST(clsp_bare_member_names_in_a_long_chain_of_bases) {
-    enum { LEVELS = 120, NEAR = 30, CAP = 40000 };
+    enum { LEVELS = 120, LOWER = 30, CAP = 40000 };
     char *src = malloc(CAP);
     ASSERT_NOT_NULL(src);
     int pos = snprintf(src, CAP, "struct L0 { int root; };\n");
@@ -17833,13 +17833,13 @@ TEST(clsp_bare_member_names_in_a_long_chain_of_bases) {
     (void)snprintf(src + pos, (size_t)(CAP - pos),
                    "struct Far : L%d { int far() { return root; } };\n"
                    "struct Near : L%d { int near() { return root; } };\n",
-                   LEVELS - 1, NEAR);
+                   LEVELS - 1, LOWER);
     CBMFileResult *r = extract_cpp(src);
     free(src);
     ASSERT_NOT_NULL(r);
-    int near = count_field_rows(r, "Near.near", "L0.root");
+    int below = count_field_rows(r, "Near.near", "L0.root");
     cbm_free_result(r);
-    ASSERT_EQ(near, 1);
+    ASSERT_EQ(below, 1);
     PASS();
 }
 
