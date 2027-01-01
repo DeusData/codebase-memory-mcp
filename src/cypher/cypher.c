@@ -3501,6 +3501,127 @@ static const char *binding_get_virtual(binding_t *b, const char *var, const char
 
 /* ── String function application ──────────────────────────────── */
 
+enum {
+    CYP_UTF8_CONT_MASK = 0xC0,
+    CYP_UTF8_CONT = 0x80,
+    CYP_UTF8_TWO_MIN = 0xC2,
+    CYP_UTF8_TWO_MAX = 0xDF,
+    CYP_UTF8_THREE_MIN = 0xE0,
+    CYP_UTF8_THREE_MAX = 0xEF,
+    CYP_UTF8_SURROGATE_LEAD = 0xED,
+    CYP_UTF8_FOUR_MIN = 0xF0,
+    CYP_UTF8_FOUR_MAX = 0xF4,
+    CYP_UTF8_THREE_LOW = 0xA0,
+    CYP_UTF8_SURROGATE_HIGH = 0x9F,
+    CYP_UTF8_FOUR_LOW = 0x90,
+    CYP_UTF8_FOUR_HIGH = 0x8F,
+    CYP_UTF8_TWO_BYTES = 2,
+    CYP_UTF8_THREE_BYTES = 3,
+    CYP_UTF8_FOUR_BYTES = 4,
+    CYP_TWO_ARGS = 2,
+    CYP_THREE_ARGS = 3,
+    CYP_THIRD_ARG = 2,
+};
+
+/* Return zero for malformed UTF-8, including non-scalar and overlong forms. */
+static size_t cyp_utf8_width(const unsigned char *p) {
+    unsigned char c = *p;
+    size_t width;
+    if (c < CYP_UTF8_CONT) {
+        return SKIP_ONE;
+    }
+    if (c >= CYP_UTF8_TWO_MIN && c <= CYP_UTF8_TWO_MAX) {
+        width = CYP_UTF8_TWO_BYTES;
+    } else if (c >= CYP_UTF8_THREE_MIN && c <= CYP_UTF8_THREE_MAX) {
+        width = CYP_UTF8_THREE_BYTES;
+    } else if (c >= CYP_UTF8_FOUR_MIN && c <= CYP_UTF8_FOUR_MAX) {
+        width = CYP_UTF8_FOUR_BYTES;
+    } else {
+        return 0;
+    }
+    unsigned char second = p[SKIP_ONE];
+    if ((c == CYP_UTF8_THREE_MIN && second < CYP_UTF8_THREE_LOW) ||
+        (c == CYP_UTF8_SURROGATE_LEAD && second > CYP_UTF8_SURROGATE_HIGH) ||
+        (c == CYP_UTF8_FOUR_MIN && second < CYP_UTF8_FOUR_LOW) ||
+        (c == CYP_UTF8_FOUR_MAX && second > CYP_UTF8_FOUR_HIGH)) {
+        return 0;
+    }
+    for (size_t i = SKIP_ONE; i < width; i++) {
+        if ((p[i] & CYP_UTF8_CONT_MASK) != CYP_UTF8_CONT) {
+            return 0;
+        }
+    }
+    return width;
+}
+
+/* Use byte operations for malformed input, as before. */
+static size_t cyp_string_length(const char *s, bool *utf8) {
+    const unsigned char *p = (const unsigned char *)s;
+    size_t count = 0;
+    *utf8 = true;
+    while (*p) {
+        size_t width = cyp_utf8_width(p);
+        if (!width) {
+            *utf8 = false;
+            return strlen(s);
+        }
+        p += width;
+        count++;
+    }
+    return count;
+}
+
+static const char *cyp_string_next(const char *p, bool utf8) {
+    p++;
+    if (utf8) {
+        while (((unsigned char)*p & CYP_UTF8_CONT_MASK) == CYP_UTF8_CONT) {
+            p++;
+        }
+    }
+    return p;
+}
+
+static const char *cyp_string_advance(const char *p, size_t count, bool utf8) {
+    while (count-- && *p) {
+        p = cyp_string_next(p, utf8);
+    }
+    return p;
+}
+
+/* Return the longest prefix of at most count characters that fits with a NUL. */
+static const char *cyp_bounded_end(const char *start, size_t count, size_t buf_sz, bool utf8) {
+    const char *p = start;
+    while (count-- && *p) {
+        const char *next = cyp_string_next(p, utf8);
+        if ((size_t)(next - start) >= buf_sz) {
+            break;
+        }
+        p = next;
+    }
+    return p;
+}
+
+static const char *cyp_string_reverse(const char *val, char *buf, size_t buf_sz) {
+    bool utf8;
+    size_t length = cyp_string_length(val, &utf8);
+    const char *end = cyp_bounded_end(val, length, buf_sz, utf8);
+    size_t pos = 0;
+    while (end > val) {
+        const char *start = end - SKIP_ONE;
+        if (utf8) {
+            while (start > val && ((unsigned char)*start & CYP_UTF8_CONT_MASK) == CYP_UTF8_CONT) {
+                start--;
+            }
+        }
+        size_t bytes = (size_t)(end - start);
+        memcpy(buf + pos, start, bytes);
+        pos += bytes;
+        end = start;
+    }
+    buf[pos] = '\0';
+    return buf;
+}
+
 static const char *apply_string_func(const char *func, const char *val, char *buf, size_t buf_sz) {
     if (!func || !val) {
         return val ? val : "";
@@ -3558,7 +3679,8 @@ static const char *apply_string_func(const char *func, const char *val, char *bu
         return ""; /* not a boolean → null */
     }
     if (strcmp(func, "size") == 0 || strcmp(func, "length") == 0) {
-        snprintf(buf, buf_sz, "%zu", strlen(val));
+        bool utf8;
+        (void)snprintf(buf, buf_sz, "%zu", cyp_string_length(val, &utf8));
         return buf;
     }
     if (strcmp(func, "trim") == 0 || strcmp(func, "ltrim") == 0 || strcmp(func, "rtrim") == 0) {
@@ -3583,15 +3705,7 @@ static const char *apply_string_func(const char *func, const char *val, char *bu
         return buf;
     }
     if (strcmp(func, "reverse") == 0) {
-        size_t len = strlen(val);
-        if (len >= buf_sz) {
-            len = buf_sz - SKIP_ONE;
-        }
-        for (size_t i = 0; i < len; i++) {
-            buf[i] = val[len - SKIP_ONE - i];
-        }
-        buf[len] = '\0';
-        return buf;
+        return cyp_string_reverse(val, buf, buf_sz);
     }
     return val;
 }
@@ -4406,6 +4520,55 @@ static const char *eval_func_arg(binding_t *b, const cbm_func_arg_t *a) {
     return binding_get_virtual(b, a->variable, a->property);
 }
 
+/* Evaluate substring, left and right using code-point offsets for valid UTF-8. */
+static const char *eval_string_slice(binding_t *b, const cbm_return_item_t *item, char *buf,
+                                     size_t bufsz) {
+    const char *f = item->func;
+    int n = item->arg_count;
+    const char *s = eval_func_arg(b, &item->args[0]);
+    long arg = strtol(eval_func_arg(b, &item->args[SKIP_ONE]), NULL, CBM_DECIMAL_BASE);
+    bool utf8;
+    size_t length = cyp_string_length(s, &utf8);
+    bool substring = strcmp(f, "substring") == 0;
+    bool right = strcmp(f, "right") == 0;
+    if (substring && (arg < 0 || (size_t)arg >= length)) {
+        return "";
+    }
+    size_t start = substring ? (size_t)arg : 0;
+    size_t take = arg > 0 ? (size_t)arg : 0;
+    if (substring) {
+        take = length - start;
+    }
+    if (substring && n >= CYP_THREE_ARGS) {
+        long limit = strtol(eval_func_arg(b, &item->args[CYP_THIRD_ARG]), NULL, CBM_DECIMAL_BASE);
+        if (limit <= 0) {
+            take = 0;
+        } else if ((size_t)limit < take) {
+            take = (size_t)limit;
+        }
+    }
+    if (take > length - start) {
+        take = length - start;
+    }
+    if (right) {
+        start = length - take;
+    }
+    const char *begin = cyp_string_advance(s, start, utf8);
+    const char *end;
+    if (right) {
+        end = cyp_string_advance(begin, take, utf8);
+        while ((size_t)(end - begin) >= bufsz) {
+            begin = cyp_string_next(begin, utf8);
+        }
+    } else {
+        end = cyp_bounded_end(begin, take, bufsz, utf8);
+    }
+    size_t bytes = (size_t)(end - begin);
+    memcpy(buf, begin, bytes);
+    buf[bytes] = '\0';
+    return buf;
+}
+
 /* Evaluate a multi-argument scalar function into func_buf (or a direct value). */
 static const char *eval_multiarg_func(binding_t *b, const cbm_return_item_t *item, char *buf,
                                       size_t bufsz) {
@@ -4420,44 +4583,9 @@ static const char *eval_multiarg_func(binding_t *b, const cbm_return_item_t *ite
         }
         return "";
     }
-    if (strcmp(f, "substring") == 0 && n >= 2) {
-        const char *s = eval_func_arg(b, &item->args[0]);
-        long start = strtol(eval_func_arg(b, &item->args[1]), NULL, CBM_DECIMAL_BASE);
-        size_t slen = strlen(s);
-        if (start < 0 || (size_t)start >= slen) {
-            return "";
-        }
-        size_t take = slen - (size_t)start;
-        if (n >= 3) {
-            long len = strtol(eval_func_arg(b, &item->args[2]), NULL, CBM_DECIMAL_BASE);
-            if (len < 0) {
-                len = 0;
-            }
-            if ((size_t)len < take) {
-                take = (size_t)len;
-            }
-        }
-        if (take >= bufsz) {
-            take = bufsz - SKIP_ONE;
-        }
-        memcpy(buf, s + start, take);
-        buf[take] = '\0';
-        return buf;
-    }
-    if ((strcmp(f, "left") == 0 || strcmp(f, "right") == 0) && n >= 2) {
-        const char *s = eval_func_arg(b, &item->args[0]);
-        long k = strtol(eval_func_arg(b, &item->args[1]), NULL, CBM_DECIMAL_BASE);
-        if (k < 0) {
-            k = 0;
-        }
-        size_t slen = strlen(s);
-        size_t take = (size_t)k < slen ? (size_t)k : slen;
-        if (take >= bufsz) {
-            take = bufsz - SKIP_ONE;
-        }
-        memcpy(buf, (strcmp(f, "left") == 0) ? s : s + (slen - take), take);
-        buf[take] = '\0';
-        return buf;
+    if ((strcmp(f, "substring") == 0 || strcmp(f, "left") == 0 || strcmp(f, "right") == 0) &&
+        n >= CYP_TWO_ARGS) {
+        return eval_string_slice(b, item, buf, bufsz);
     }
     if (strcmp(f, "replace") == 0 && n >= 3) {
         const char *s = eval_func_arg(b, &item->args[0]);
