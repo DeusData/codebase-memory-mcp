@@ -616,15 +616,19 @@ static TSNode unnamed_loop_body(TSNode loop) {
     const char *kind = ts_node_type(loop);
     bool first =
         strcmp(kind, "do_while_statement") == 0 || strcmp(kind, "repeat_while_statement") == 0;
-    TSNode condition = ts_node_child_by_field_name(loop, TS_FIELD("condition"));
-    uint32_t count = ts_node_named_child_count(loop);
-    for (uint32_t i = 0; i < count; i++) {
-        TSNode child = ts_node_named_child(loop, first ? i : count - SKIP_ONE - i);
-        if (!ts_node_is_extra(child)) {
-            return first && ts_node_eq(child, condition) ? (TSNode){0} : child;
+    TSNode body = {0};
+    TSTreeCursor cursor = ts_tree_cursor_new(loop);
+    bool more = ts_tree_cursor_goto_first_child(&cursor);
+    while (more && (!first || ts_node_is_null(body))) {
+        TSNode child = ts_tree_cursor_current_node(&cursor);
+        if (ts_node_is_named(child) && !ts_node_is_extra(child)) {
+            body = child;
         }
+        more = ts_tree_cursor_goto_next_sibling(&cursor);
     }
-    return (TSNode){0};
+    ts_tree_cursor_delete(&cursor);
+    TSNode condition = ts_node_child_by_field_name(loop, TS_FIELD("condition"));
+    return first && ts_node_eq(body, condition) ? (TSNode){0} : body;
 }
 
 /* A loop inside another loop's body keeps the outer span, which covers it. */
