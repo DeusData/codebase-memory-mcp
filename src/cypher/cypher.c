@@ -2941,40 +2941,74 @@ static bool eval_exists_condition(const cbm_condition_t *c, binding_t *b) {
     return c->negated ? !result : result;
 }
 
-/* a.x <op> b.y (#2591): the RHS operand is read from the same row. An unbound
- * RHS alias does not filter, like an unbound LHS. A missing (empty) property
- * on either side is NULL and the comparison is false, so two nodes that both
- * lack a property do not compare equal. */
-static bool eval_property_comparison(const cbm_condition_t *c, const char *actual, binding_t *b) {
+/* The value of a condition. UNKNOWN is openCypher's null: NOT keeps it, AND, OR
+ * and XOR follow the three-valued tables, and a row passes only on TRUE. */
+typedef enum { CYP_PARTIAL_FALSE = 0, CYP_PARTIAL_TRUE, CYP_PARTIAL_UNKNOWN } cyp_partial_t;
+
+static cyp_partial_t partial_of(bool value) {
+    return value ? CYP_PARTIAL_TRUE : CYP_PARTIAL_FALSE;
+}
+
+static bool partial_alias_unbound(binding_t *b, const char *alias) {
+    return alias && !binding_get(b, alias) && !binding_get_edge(b, alias);
+}
+
+/* Is a function's value null because of the variables it reads? One unbound
+ * argument is enough, except for coalesce, which skips null arguments. */
+static bool func_value_is_null(const cbm_condition_t *c, binding_t *b) {
+    if (c->arg_count == 0) {
+        return partial_alias_unbound(b, c->variable);
+    }
+    bool skips_null = strcmp(c->func, "coalesce") == 0;
+    for (int i = 0; i < c->arg_count; i++) {
+        bool null_arg = !c->args[i].literal && partial_alias_unbound(b, c->args[i].variable);
+        if (null_arg != skips_null) {
+            return null_arg;
+        }
+    }
+    return skips_null;
+}
+
+/* a.x <op> b.y (#2591): the RHS operand is read from the same row, and null when
+ * its alias is unbound. A missing (empty) property on either side makes the
+ * comparison false, so two nodes that both lack a property do not compare
+ * equal. */
+static cyp_partial_t eval_property_comparison(const cbm_condition_t *c, const char *actual,
+                                              binding_t *b) {
     cbm_condition_t rhs = {0};
     rhs.variable = c->rhs_variable;
     rhs.property = c->rhs_property;
     const char *expected = resolve_condition_value(&rhs, b);
     if (!expected) {
-        return true;
+        return CYP_PARTIAL_UNKNOWN;
     }
     if (actual[0] == '\0' || expected[0] == '\0') {
-        return false;
+        return CYP_PARTIAL_FALSE;
     }
     bool result = eval_comparison_op(c->op, actual, expected, true);
-    return c->negated ? !result : result;
+    return partial_of(c->negated ? !result : result);
 }
 
-/* Evaluate a WHERE condition against a binding */
-static bool eval_condition(const cbm_condition_t *c, binding_t *b) {
+/* Evaluate a WHERE condition against a binding. An alias without a value (an
+ * OPTIONAL MATCH that found nothing) is null: only IS NULL, IS NOT NULL and
+ * EXISTS have an answer for it. */
+static cyp_partial_t eval_condition(const cbm_condition_t *c, binding_t *b) {
     /* Label test: WHERE n:Label (#241) — compare the bound node's label
      * directly rather than a property value. */
     if (strcmp(c->op, "HAS_LABEL") == 0) {
+        if (partial_alias_unbound(b, c->variable)) {
+            return CYP_PARTIAL_UNKNOWN;
+        }
         cbm_node_t *n = binding_get(b, c->variable);
         bool result = n && n->label && c->value && strcmp(n->label, c->value) == 0;
-        return c->negated ? !result : result;
+        return partial_of(c->negated ? !result : result);
     }
 
     if (strcmp(c->op, "EXISTS") == 0) {
-        return eval_exists_condition(c, b);
+        return partial_of(eval_exists_condition(c, b));
     }
 
-    const char *actual = resolve_condition_value(c, b);
+    const char *actual = c->func && func_value_is_null(c, b) ? NULL : resolve_condition_value(c, b);
     /* coalesce(var.prop, literal) (#874): a missing/empty property value
      * falls back to the literal default before the operator runs. */
     if (c->coalesce_default && (!actual || actual[0] == '\0')) {
@@ -2982,7 +3016,10 @@ static bool eval_condition(const cbm_condition_t *c, binding_t *b) {
     }
     if (!actual) {
         static const char *const null_op[2] = {"IS NULL", "IS NOT NULL"};
-        return strcmp(c->op, null_op[(int)c->negated]) == 0;
+        if (strcmp(c->op, "IS NULL") != 0 && strcmp(c->op, "IS NOT NULL") != 0) {
+            return CYP_PARTIAL_UNKNOWN;
+        }
+        return partial_of(strcmp(c->op, null_op[(int)c->negated]) == 0);
     }
 
     bool result;
@@ -2990,11 +3027,11 @@ static bool eval_condition(const cbm_condition_t *c, binding_t *b) {
     /* IS NULL / IS NOT NULL */
     if (strcmp(c->op, "IS NULL") == 0) {
         result = (actual[0] == '\0');
-        return c->negated ? !result : result;
+        return partial_of(c->negated ? !result : result);
     }
     if (strcmp(c->op, "IS NOT NULL") == 0) {
         result = (actual[0] != '\0');
-        return c->negated ? !result : result;
+        return partial_of(c->negated ? !result : result);
     }
 
     /* IN [...] */
@@ -3006,86 +3043,15 @@ static bool eval_condition(const cbm_condition_t *c, binding_t *b) {
                 break;
             }
         }
-        return c->negated ? !result : result;
+        return partial_of(c->negated ? !result : result);
     }
 
     if (c->rhs_variable) {
         return eval_property_comparison(c, actual, b);
     }
     result = eval_comparison_op(c->op, actual, c->value, false);
-    return c->negated ? !result : result;
+    return partial_of(c->negated ? !result : result);
 }
-
-/* Expression tree evaluator. Recurses into NOT and into the left operand of a
- * binary node; a chain of one operator is linked along the right child (see
- * expr_chain_link) and is walked here in a loop. */
-static bool eval_expr(const cbm_expr_t *e, binding_t *b) { // NOLINT(misc-no-recursion)
-    if (!e) {
-        return true;
-    }
-    if (e->type == EXPR_CONDITION) {
-        return eval_condition(&e->cond, b);
-    }
-    if (e->type == EXPR_NOT) {
-        return (!eval_expr(e->left, b)) != 0;
-    }
-    /* AND / OR / XOR. The nested form `a OP (b OP (c ...))` evaluates a, then
-     * b, then c, and AND/OR stop at the first operand that decides the result;
-     * the loop does exactly that, one link per iteration. A right child that
-     * is not a link of the same operator is the chain's last operand. */
-    const cbm_expr_type_t type = e->type;
-    bool acc = eval_expr(e->left, b);
-    const cbm_expr_t *rest = e->right;
-    for (;;) {
-        if ((type == EXPR_AND && !acc) || (type == EXPR_OR && acc)) {
-            return acc;
-        }
-        bool linked = rest && rest->type == type;
-        bool v = eval_expr(linked ? rest->left : rest, b);
-        /* AND reaches here only with acc true, OR only with acc false, so the
-         * combined value is v itself; XOR keeps the running parity. */
-        acc = (type == EXPR_XOR) ? (acc != v) : v;
-        if (!linked) {
-            return acc;
-        }
-        rest = rest->right;
-    }
-}
-
-/* Evaluate WHERE clause — uses expression tree if available, falls back to legacy */
-static bool eval_where(const cbm_where_clause_t *w, binding_t *b) {
-    if (!w) {
-        return true;
-    }
-    if (w->root) {
-        return eval_expr(w->root, b);
-    }
-
-    /* Legacy flat evaluation */
-    if (w->count == 0) {
-        return true;
-    }
-    bool is_and = (w->op && strcmp(w->op, "AND") == 0) != 0;
-    for (int i = 0; i < w->count; i++) {
-        bool r = eval_condition(&w->conditions[i], b);
-        if (is_and && !r) {
-            return false;
-        }
-        if (!is_and && r) {
-            return true;
-        }
-    }
-    return is_and;
-}
-
-/* Three-valued WHERE evaluation for the early (seed-row) pass in
- * execute_single: only the first MATCH alias is bound there, so a leaf on
- * any other alias is UNKNOWN rather than true. The two-valued evaluator
- * returns true for an unbound alias, which NOT / XOR then invert -- pruning
- * every seed before relationship expansion (distilled from PR #1245). The
- * full evaluation reruns after expansion (Step 3), so the early pass only has
- * to prune on a definite false. Allocation-free, O(expression nodes). */
-typedef enum { CYP_PARTIAL_FALSE = 0, CYP_PARTIAL_TRUE, CYP_PARTIAL_UNKNOWN } cyp_partial_t;
 
 static cyp_partial_t partial_and(cyp_partial_t l, cyp_partial_t r) {
     if (l == CYP_PARTIAL_FALSE || r == CYP_PARTIAL_FALSE) {
@@ -3103,25 +3069,26 @@ static cyp_partial_t partial_or(cyp_partial_t l, cyp_partial_t r) {
                                                               : CYP_PARTIAL_UNKNOWN;
 }
 
-static bool partial_alias_unbound(binding_t *b, const char *alias) {
-    return alias && !binding_get(b, alias) && !binding_get_edge(b, alias);
-}
-
-/* A condition is UNKNOWN while any alias it reads is not bound yet: its own
- * variable, the RHS of a property comparison (the b in a.x = b.y), and every
- * function argument's -- a func condition is filed under its first argument's
- * alias, so the b in coalesce(a.x, b.name) is only seen here. A literal-only
- * LHS has nothing to wait for. */
-static cyp_partial_t eval_condition_partial(const cbm_condition_t *c, binding_t *b) {
-    if (partial_alias_unbound(b, c->variable) || partial_alias_unbound(b, c->rhs_variable)) {
+/* `early` is the pass over the start nodes in execute_chunk: only the first
+ * MATCH alias is bound there, so a condition is UNKNOWN while any alias it reads
+ * is not bound YET, IS NULL included: its own variable, the RHS of a property
+ * comparison (the b in a.x = b.y), and every function argument's -- a func
+ * condition is filed under its first argument's alias, so the b in
+ * coalesce(a.x, b.name) is only seen here. A literal-only LHS has nothing to
+ * wait for. That pass prunes on a definite FALSE only (distilled from PR #1245);
+ * the full evaluation runs after the relationships are expanded, and there an
+ * unbound alias is null for good. */
+static cyp_partial_t eval_condition_partial(const cbm_condition_t *c, binding_t *b, bool early) {
+    if (early &&
+        (partial_alias_unbound(b, c->variable) || partial_alias_unbound(b, c->rhs_variable))) {
         return CYP_PARTIAL_UNKNOWN;
     }
-    for (int i = 0; i < c->arg_count; i++) {
+    for (int i = 0; early && i < c->arg_count; i++) {
         if (partial_alias_unbound(b, c->args[i].variable)) {
             return CYP_PARTIAL_UNKNOWN;
         }
     }
-    return eval_condition(c, b) ? CYP_PARTIAL_TRUE : CYP_PARTIAL_FALSE;
+    return eval_condition(c, b);
 }
 
 static cyp_partial_t partial_xor(cyp_partial_t l, cyp_partial_t r) {
@@ -3142,23 +3109,22 @@ static cyp_partial_t partial_combine(cbm_expr_type_t type, cyp_partial_t acc, cy
     return partial_xor(acc, v);
 }
 
-/* Same walk as eval_expr: recurses into NOT and into each operand, and follows
- * a chain of one operator (linked along the right child, see expr_chain_link)
- * in a loop, so a chain's length never becomes stack depth. This runs on every
- * seed row of execute_single, so it sees every WHERE chain the parser accepts.
+/* Expression tree evaluator: recurses into NOT and into each operand, and
+ * follows a chain of one operator (linked along the right child, see
+ * expr_chain_link) in a loop, so a chain's length never becomes stack depth.
  * The operands are read in the order of the nested form `a OP (b OP (c ...))`,
  * with its short-circuits: AND stops at the first definite false, OR at the
  * first definite true, and XOR reads every operand. */
 static cyp_partial_t eval_expr_partial(const cbm_expr_t *e, // NOLINT(misc-no-recursion)
-                                       binding_t *b) {
+                                       binding_t *b, bool early) {
     if (!e) {
         return CYP_PARTIAL_TRUE;
     }
     if (e->type == EXPR_CONDITION) {
-        return eval_condition_partial(&e->cond, b);
+        return eval_condition_partial(&e->cond, b, early);
     }
     if (e->type == EXPR_NOT) {
-        cyp_partial_t child = eval_expr_partial(e->left, b);
+        cyp_partial_t child = eval_expr_partial(e->left, b, early);
         if (child == CYP_PARTIAL_UNKNOWN) {
             return CYP_PARTIAL_UNKNOWN;
         }
@@ -3169,7 +3135,7 @@ static cyp_partial_t eval_expr_partial(const cbm_expr_t *e, // NOLINT(misc-no-re
      * operator is read as more links, which the operator's associativity
      * (three-valued as well) makes the same value. */
     const cbm_expr_type_t type = e->type;
-    cyp_partial_t acc = eval_expr_partial(e->left, b);
+    cyp_partial_t acc = eval_expr_partial(e->left, b, early);
     const cbm_expr_t *rest = e->right;
     for (;;) {
         if ((type == EXPR_AND && acc == CYP_PARTIAL_FALSE) ||
@@ -3177,7 +3143,7 @@ static cyp_partial_t eval_expr_partial(const cbm_expr_t *e, // NOLINT(misc-no-re
             return acc;
         }
         bool linked = rest && rest->type == type;
-        cyp_partial_t v = eval_expr_partial(linked ? rest->left : rest, b);
+        cyp_partial_t v = eval_expr_partial(linked ? rest->left : rest, b, early);
         acc = partial_combine(type, acc, v);
         if (!linked) {
             return acc;
@@ -3186,12 +3152,13 @@ static cyp_partial_t eval_expr_partial(const cbm_expr_t *e, // NOLINT(misc-no-re
     }
 }
 
-static cyp_partial_t eval_where_partial(const cbm_where_clause_t *w, binding_t *b) {
+/* Evaluate WHERE clause: uses the expression tree if available, falls back to legacy */
+static cyp_partial_t eval_where_partial(const cbm_where_clause_t *w, binding_t *b, bool early) {
     if (!w) {
         return CYP_PARTIAL_TRUE;
     }
     if (w->root) {
-        return eval_expr_partial(w->root, b);
+        return eval_expr_partial(w->root, b, early);
     }
     /* Legacy flat evaluation */
     if (w->count == 0) {
@@ -3200,7 +3167,7 @@ static cyp_partial_t eval_where_partial(const cbm_where_clause_t *w, binding_t *
     bool is_and = (w->op && strcmp(w->op, "AND") == 0) != 0;
     cyp_partial_t result = is_and ? CYP_PARTIAL_TRUE : CYP_PARTIAL_FALSE;
     for (int i = 0; i < w->count; i++) {
-        cyp_partial_t r = eval_condition_partial(&w->conditions[i], b);
+        cyp_partial_t r = eval_condition_partial(&w->conditions[i], b, early);
         result = is_and ? partial_and(result, r) : partial_or(result, r);
     }
     return result;
@@ -3594,7 +3561,7 @@ static const char *eval_case_expr(const cbm_case_expr_t *k, binding_t *b) {
         return "";
     }
     for (int i = 0; i < k->branch_count; i++) {
-        if (eval_expr(k->branches[i].when_expr, b)) {
+        if (eval_expr_partial(k->branches[i].when_expr, b, false) == CYP_PARTIAL_TRUE) {
             return k->branches[i].then_val ? k->branches[i].then_val : "";
         }
     }
@@ -5153,7 +5120,7 @@ static void filter_bindings_where(const cbm_where_clause_t *where, binding_t *vb
                                   int *vcount) {
     int kept = 0;
     for (int i = 0; i < *vcount; i++) {
-        if (eval_where(where, &vbindings[i])) {
+        if (eval_where_partial(where, &vbindings[i], false) == CYP_PARTIAL_TRUE) {
             if (kept != i) {
                 vbindings[kept] = vbindings[i];
             }
@@ -6516,7 +6483,7 @@ static int execute_chunk(cbm_store_t *store, cbm_query_t *q, const char *project
         binding_t b = {0};
         b.store = store;
         binding_take_node(&b, var_name, &nodes[i]);
-        bool pass = eval_where_partial(q->where, &b) != CYP_PARTIAL_FALSE;
+        bool pass = eval_where_partial(q->where, &b, true) != CYP_PARTIAL_FALSE;
         if (pass) {
             bindings[bind_count++] = b;
         } else {

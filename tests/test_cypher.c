@@ -6287,6 +6287,71 @@ TEST(cypher_exec_optional_where_unbound_target) {
     PASS();
 }
 
+/* Without a match the optional variable is null, and a condition on null is
+ * neither true nor false: negating it, or combining it with XOR, does not keep
+ * the row. IS NULL, IS NOT NULL, coalesce with a default and EXISTS do have an
+ * answer. Six rows: three calls and the three nodes that call nothing. */
+TEST(cypher_exec_optional_where_null_is_not_negated_to_true) {
+    static const char *const calls[] = {"HandleOrder", "HandleOrder", "ValidateOrder"};
+    static const char *const other_calls[] = {"HandleOrder", "ValidateOrder"};
+    static const char *const no_calls[] = {"LogError", "SubmitOrder", "main"};
+    static const char *const one_or_none[] = {"HandleOrder", "LogError", "SubmitOrder", "main"};
+    static const char *const callee_calls_nothing[] = {"HandleOrder", "LogError", "SubmitOrder",
+                                                       "ValidateOrder", "main"};
+    static const struct {
+        const char *where;
+        const char *const *expected;
+        int count;
+    } cases[] = {
+        {"g.name <> 'ValidateOrder'", other_calls, 2},
+        {"NOT g.name = 'ValidateOrder'", other_calls, 2},
+        {"NOT (g.name = 'ValidateOrder')", other_calls, 2},
+        {"NOT (g.name = 'ValidateOrder' OR g.name = 'Nobody')", other_calls, 2},
+        {"NOT (NOT (g.name = 'ValidateOrder'))", calls, 1},
+        {"NOT (g.name IN ['ValidateOrder'])", other_calls, 2},
+        {"g.name = 'ValidateOrder' XOR f.name = 'main'", calls, 1},
+        {"g:Function", calls, 3},
+        {"NOT g:Function", NULL, 0},
+        {"NOT (g:Function)", NULL, 0},
+        {"f.name <> g.name", calls, 3},
+        {"NOT (f.name = g.name)", calls, 3},
+        {"NOT (g.name = f.name)", calls, 3},
+        {"NOT (type(r) = 'USES')", calls, 3},
+        {"toLower(g.name) <> 'nobody'", calls, 3},
+        {"g IS NULL", no_calls, 3},
+        {"NOT (g IS NULL)", calls, 3},
+        {"NOT (g IS NOT NULL)", no_calls, 3},
+        {"toLower(g.name) IS NULL", no_calls, 3},
+        {"g IS NULL OR g.name = 'ValidateOrder'", one_or_none, 4},
+        {"coalesce(g.name, 'none') = 'none'", no_calls, 3},
+        {"NOT (coalesce(g.name, 'none') = 'none')", calls, 3},
+        {"NOT EXISTS { (g)-[:CALLS]->() }", callee_calls_nothing, 5}};
+    cbm_store_t *s = setup_cypher_store();
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char query[256];
+        snprintf(query, sizeof(query), "OPTIONAL MATCH (f)-[r:CALLS]->(g) WHERE %s RETURN f.name",
+                 cases[i].where);
+        int rc = assert_name_set(s, query, cases[i].expected, cases[i].count);
+        if (rc != 0) {
+            printf("  where: %s\n", cases[i].where);
+        }
+        ASSERT_EQ(rc, 0);
+    }
+
+    cbm_cypher_result_t cr = {0};
+    ASSERT_EQ(cbm_cypher_execute(s,
+                                 "MATCH (f:Function) WHERE f.name = 'LogError' "
+                                 "OPTIONAL MATCH (f)-[:CALLS]->(g) RETURN CASE "
+                                 "WHEN NOT (g.name = 'X') THEN 'other' ELSE 'none' END AS callee",
+                                 "test", 0, &cr),
+              0);
+    ASSERT_EQ(cr.row_count, 1);
+    ASSERT_STR_EQ(cr.rows[0][0], "none");
+    cbm_cypher_result_free(&cr);
+    cbm_store_close(s);
+    PASS();
+}
+
 /* A chain and the same expression written out with parentheses, in both
  * associations, must agree row for row. The operands include a property the
  * `main` node does not have: file_path reads as the empty string there, so
@@ -7199,6 +7264,7 @@ SUITE(cypher) {
     RUN_TEST(cypher_exec_where_is_null);
     RUN_TEST(cypher_exec_where_is_not_null);
     RUN_TEST(cypher_exec_optional_where_unbound_target);
+    RUN_TEST(cypher_exec_optional_where_null_is_not_negated_to_true);
     RUN_TEST(cypher_exec_return_star);
     RUN_TEST(cypher_return_star_dedups_repeated_pattern_var);
     RUN_TEST(cypher_return_star_after_with_names_aliases);
