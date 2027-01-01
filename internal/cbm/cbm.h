@@ -995,7 +995,7 @@ typedef struct {
     bool is_member_access;         // var_name is the field half of a selector/member LHS
                                    // (`t.err = x` → "err"); the receiver is stripped here,
                                    // so this is the only record of selector shape (#1962)
-    bool local_shadow;             // VB6 only: a local or parameter of the enclosing
+    bool local_shadow;             // VB6, Java: a local or parameter of the enclosing
                                    // procedure binds var_name here (`Dim FontName`), so
                                    // the write names no module member. Default false.
     bool of_other_type;            // Java and Kotlin: as CBMUsage.of_other_type

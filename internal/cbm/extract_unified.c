@@ -502,6 +502,8 @@ static bool push_scope(WalkState *state, uint8_t kind, uint32_t depth, const cha
     f->prev_vb6_with_other = state->vb6_with_other;
     f->prev_vb6_with_outer = state->vb6_with_outer;
     f->prev_vb6_with_value_end = state->vb6_with_value_end;
+    f->prev_java_local_end = state->java_local_end;
+    f->prev_java_in_condition = state->java_in_condition;
     switch (kind) {
     case SCOPE_FUNC:
         state->enclosing_func_qn = qn;
@@ -646,6 +648,8 @@ static void pop_expired_scopes(WalkState *state, uint32_t cur_depth) {
         state->vb6_with_other = f->prev_vb6_with_other;
         state->vb6_with_outer = f->prev_vb6_with_outer;
         state->vb6_with_value_end = f->prev_vb6_with_value_end;
+        state->java_local_end = f->prev_java_local_end;
+        state->java_in_condition = f->prev_java_in_condition;
         py_param_unwind_to(state, f->prev_py_param_stack_count);
     }
 }
@@ -2945,6 +2949,28 @@ static void vb6_enter_with(CBMExtractCtx *ctx, TSNode node, WalkState *state, ui
     state->vb6_with_value_end = ts_node_is_null(value) ? 0 : ts_node_end_byte(value);
 }
 
+/* Java: a statement or a case around a pattern, and a `!` in the condition of an
+ * `if` or a `while` (WalkState.java_local_end). A lambda is a scope of its own. */
+static void java_enter_place(CBMExtractCtx *ctx, TSNode node, WalkState *state, uint32_t depth) {
+    if (ctx->language != CBM_LANG_JAVA || !ts_node_is_named(node)) {
+        return;
+    }
+    const char *kind = ts_node_type(node);
+    bool branches = strcmp(kind, "if_statement") == 0;
+    bool resources = strcmp(kind, "try_with_resources_statement") == 0;
+    bool place = strstr(kind, "_statement") || strcmp(kind, "switch_rule") == 0 ||
+                 strcmp(kind, "local_variable_declaration") == 0;
+    bool turned = state->java_in_condition && strcmp(kind, "unary_expression") == 0;
+    if ((!place && !turned) || !push_scope(state, SCOPE_JAVA_PLACE, depth, NULL)) {
+        return;
+    }
+    TSNode part = branches    ? ts_node_child_by_field_name(node, TS_FIELD("consequence"))
+                  : resources ? ts_node_child_by_field_name(node, TS_FIELD("body"))
+                              : node;
+    state->java_local_end = turned ? 0 : ts_node_end_byte(ts_node_is_null(part) ? node : part);
+    state->java_in_condition = branches || strcmp(kind, "while_statement") == 0;
+}
+
 bool cbm_walk_vb6_with_member(const WalkState *state, uint32_t position) {
     if (!state) {
         return false;
@@ -3461,6 +3487,7 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
         push_scope(state, SCOPE_BRANCH, depth, NULL);
     }
     vb6_enter_with(ctx, node, state, depth);
+    java_enter_place(ctx, node, state, depth);
 }
 
 /* ST: the body of a FUNCTION_BLOCK or PROGRAM is the code that runs when the
