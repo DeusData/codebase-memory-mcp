@@ -3551,6 +3551,49 @@ static bool js_module_matches(const char *rel, const char *path, const char *tar
            !strcmp(tail, ".mjs") || !strcmp(tail, ".tsx") || !strcmp(tail, ".jsx");
 }
 
+/* A bare `describe()` whose name nothing in the file binds is a global. It
+ * never names a member: that takes a receiver, or a binding that holds the
+ * member (`const { take } = api`). So no name guess stands on one (#1355). */
+static bool js_unbound_call_names_member(const cbm_registry_t *r, const CBMCall *call,
+                                         const cbm_resolution_t *res) {
+    if (!call->js_callee_unbound || !weak_short_name_strategy(res->strategy)) {
+        return false;
+    }
+    const char *label = cbm_registry_label_of(r, res->qualified_name);
+    return label && (strcmp(label, "Method") == 0 || strcmp(label, "Field") == 0);
+}
+
+/* `Logger.create()` with the class Logger of the imported module: what the import map
+ * finds beside Logger in that module is no member of it. */
+static bool js_names_neighbour(const cbm_registry_t *r, const CBMCall *call,
+                               const CBMFileResult *file, const cbm_resolution_t *res,
+                               const char **keys, const char **vals, int count) {
+    const char *dot = call->callee_name ? strchr(call->callee_name, '.') : NULL;
+    size_t n = dot ? (size_t)(dot - call->callee_name) : 0;
+    char local[CBM_SZ_256];
+    if (n == 0 || n >= sizeof(local) || strncmp(res->strategy, "import_map", 10) != 0) {
+        return false;
+    }
+    memcpy(local, call->callee_name, n);
+    local[n] = '\0';
+    const char *module = import_map_lookup(local, keys, vals, count);
+    char own[CBM_SZ_512];
+    int len = module ? snprintf(own, sizeof(own), "%s.%s", module, local) : 0;
+    const char *label = len > 0 && (size_t)len < sizeof(own) ? cbm_registry_label_of(r, own) : NULL;
+    if (!label || strcmp(label, "Class") != 0 ||
+        (strncmp(res->qualified_name, own, (size_t)len) == 0 && res->qualified_name[len] == '.')) {
+        return false;
+    }
+    for (int i = 0; i < file->imports.count; i++) {
+        const CBMImport *imp = &file->imports.items[i];
+        if (imp->local_name && strcmp(imp->local_name, local) == 0 && !imp->is_default &&
+            (!imp->member || !imp->member[0])) {
+            return false; /* the module itself, under the name of something in it */
+        }
+    }
+    return true;
+}
+
 /* A file-level match cannot see a shadowing local. A destructured member
  * can keep a name guess only in its producer's own module (#3213). Never
  * veto a semantic answer, such as a method on a typed return value. */
@@ -3559,8 +3602,14 @@ bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const
                                 const cbm_resolution_t *res, const char **keys, const char **vals,
                                 int count) {
     int index = call->js_producer_call;
-    if ((!index && !call->callee_is_locally_bound) || !js_ts_family(lang) || !res->qualified_name ||
-        !res->strategy) {
+    if (!js_ts_family(lang) || !res->qualified_name || !res->strategy) {
+        return false;
+    }
+    if (js_unbound_call_names_member(r, call, res) ||
+        js_names_neighbour(r, call, file, res, keys, vals, count)) {
+        return true;
+    }
+    if (!index && !call->callee_is_locally_bound) {
         return false;
     }
     bool same_file = strcmp(res->strategy, "same_module") == 0;
@@ -3601,8 +3650,15 @@ bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const
     if (!dot)
         return true;
     size_t len = (size_t)(dot - res->qualified_name);
-    if (module)
-        return strlen(module) != len || memcmp(res->qualified_name, module, len) != 0;
+    if (module) {
+        /* The producer's module, or the producer: an import through another file, or
+         * under another name, holds the definition (pxc_ts_barrel_value). */
+        size_t n = strlen(module);
+        const char *leaf =
+            n != len && cbm_registry_label_of(r, module) ? strrchr(module, '.') : NULL;
+        n = leaf ? (size_t)(leaf - module) : n;
+        return n != len || memcmp(res->qualified_name, module, len) != 0;
+    }
     return !same_file || !same_module_candidate(r, res->qualified_name, len, producer);
 }
 
