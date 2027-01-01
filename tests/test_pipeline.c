@@ -60875,7 +60875,8 @@ static int check_cpp_receiver_scopes(bool parallel) {
                             "}\n"},
         {"parq.h", ONCE "namespace parq { class Dec { public: int read() { return 1; } };\n"
                         "class Kind { public: Dec DEC; int UseField(); }; }\n"},
-        {"parq.cpp", "#include \"parq.h\"\nnamespace parq {\n"
+        {"parq.cpp", "#include \"parq.h\"\nstruct Near { int read() { return 2; } };\n"
+                     "namespace parq {\n"
                      "int Kind::UseField() { return this->DEC.read(); }\n}\n"},
         /* Two scopes that both end in `detail` are not the same. */
         {"aa/op.h", ONCE "class Op { public: int arity() { return 1; } };\n"},

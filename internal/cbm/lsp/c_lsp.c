@@ -3752,7 +3752,7 @@ static const CBMRegisteredFunc *c_lookup_member_depth(CLSPContext *ctx, const ch
             c_class_by_short_name(ctx, type_qn, member_name, call_target, false);
         f = type ? c_lookup_member_depth(ctx, type->qualified_name, member_name, 1, call_target)
                  : NULL;
-        if (!f && type && !call_target) {
+        if (!f && type && !rt && !call_target) {
             type = c_class_by_short_name(ctx, type_qn, member_name, false, true);
             f = type ? c_lookup_member_depth(ctx, type->qualified_name, member_name, 1, false)
                      : NULL;
