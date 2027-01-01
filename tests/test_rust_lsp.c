@@ -7793,6 +7793,56 @@ TEST(rustlsp_chain_is_read_once) {
     PASS();
 }
 
+/* A value that stands inside another one (the end of a block, an arm, an element, an
+ * argument) is read from every level around it, so only so many levels deep. */
+TEST(rustlsp_value_inside_a_value_stays_in_bounds) {
+    enum { SHORT = 40, TIMES = 3, CAP = 8192 };
+    static const struct {
+        const char *open;
+        const char *close;
+    } shapes[] = {{"{", "}.p"},
+                  {"{ let q = 1; ", "}.p"},
+                  {"(match s { _ => ", "}).p"},
+                  {"(if c { ", "} else { s }).p"},
+                  {"(", ", 1).0.p"},
+                  {"[", "][0].p"},
+                  {"id(", ").p"}};
+    int failed = 0;
+    for (size_t shape = 0; shape < sizeof(shapes) / sizeof(shapes[0]); shape++) {
+        uint64_t work[2];
+        int near = 0;
+        for (int i = 0; i < 2; i++) {
+            char src[CAP];
+            const int levels = i ? SHORT * TIMES : SHORT;
+            int pos = snprintf(src, sizeof(src),
+                               "struct S { p: Box<S>, x: i32 }\nfn id<T>(t: &T) -> &T { t }\n"
+                               "fn g(s: &S, c: bool) -> i32 { %ss%s.x }\n"
+                               "fn f(s: &S, c: bool) -> i32 {\n    ",
+                               shapes[shape].open, shapes[shape].close);
+            for (int k = 0; k < levels; k++) {
+                pos += snprintf(src + pos, sizeof(src) - (size_t)pos, "%s", shapes[shape].open);
+            }
+            pos += snprintf(src + pos, sizeof(src) - (size_t)pos, "s");
+            for (int k = 0; k < levels; k++) {
+                pos += snprintf(src + pos, sizeof(src) - (size_t)pos, "%s", shapes[shape].close);
+            }
+            (void)snprintf(src + pos, sizeof(src) - (size_t)pos, ".x\n}\n");
+            (void)cbm_lsp_work_take();
+            CBMFileResult *r = extract_rust(src);
+            work[i] = cbm_lsp_work_take();
+            ASSERT_NOT_NULL(r);
+            near = rust_field_rows(r, "S.x");
+            cbm_free_result(r);
+        }
+        printf("    `%ss%s`: %d levels work=%llu, %d levels work=%llu, rows=%d\n",
+               shapes[shape].open, shapes[shape].close, SHORT, (unsigned long long)work[0],
+               SHORT * TIMES, (unsigned long long)work[1], near);
+        failed += near < 1 || work[1] >= work[0] * (TIMES + 3);
+    }
+    ASSERT_EQ(failed, 0);
+    PASS();
+}
+
 /* A pattern names its fields once, however often the match around it is evaluated. */
 TEST(rustlsp_pattern_fields_are_published_once) {
     CBMFileResult *r = extract_rust("struct P { a: Q }\nstruct Q { b: R }\nstruct R { c: i32 }\n"
@@ -7811,6 +7861,7 @@ TEST(rustlsp_pattern_fields_are_published_once) {
 
 void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_chain_is_read_once);
+    RUN_TEST(rustlsp_value_inside_a_value_stays_in_bounds);
     RUN_TEST(rustlsp_pattern_fields_are_published_once);
     /* Free function dispatch */
     RUN_TEST(rustlsp_free_function_call);
