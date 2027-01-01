@@ -17632,7 +17632,8 @@ TEST(pipeline_axios_baseurl_static_expressions_issue3366) {
 
 /* An index can pass a client on as its default (`export { client as default }`) while the
  * client's own module has another default. The path then gets no base rather than the
- * other one's; a default that is the client itself gives its base, through an index too. */
+ * other one's; a default that is the client itself gives its base, through an index too.
+ * Straight from that module, the default is the default, whatever the import calls it. */
 TEST(pipeline_axios_client_passed_on_as_default) {
     char tmp[256];
     char db[512];
@@ -17649,6 +17650,9 @@ TEST(pipeline_axios_client_passed_on_as_default) {
     write_temp_file(tmp, "src/other.ts",
                     "import client from './index';\n"
                     "export function loadOther(): unknown { return client.get('/items'); }\n");
+    write_temp_file(tmp, "src/straight.ts",
+                    "import client from './client';\n"
+                    "export function loadStraight(): unknown { return client.get('/items'); }\n");
     write_temp_file(tmp, "src/own.ts",
                     "import axios from 'axios';\n"
                     "const api = axios.create({ baseURL: '/own' });\n"
@@ -17665,6 +17669,7 @@ TEST(pipeline_axios_client_passed_on_as_default) {
     const char *proj = p ? cbm_pipeline_project_name(p) : NULL;
     cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
     int two = s ? named_edge_count(s, proj, "HTTP_CALLS", "loadOther", "/two/items") : -1;
+    int straight = s ? named_edge_count(s, proj, "HTTP_CALLS", "loadStraight", "/two/items") : -1;
     int same = s ? named_edge_count(s, proj, "HTTP_CALLS", "loadSame", "/own/items") : -1;
     int through = s ? named_edge_count(s, proj, "HTTP_CALLS", "loadThrough", "/own/items") : -1;
     if (s) {
@@ -17673,6 +17678,7 @@ TEST(pipeline_axios_client_passed_on_as_default) {
     cbm_pipeline_free(p);
     th_rmtree(tmp);
     ASSERT_EQ(two, 0);
+    ASSERT_EQ(straight, 1);
     ASSERT_EQ(same, 1);
     ASSERT_EQ(through, 1);
     PASS();
