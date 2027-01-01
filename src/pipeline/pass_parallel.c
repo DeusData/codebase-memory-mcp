@@ -1850,7 +1850,8 @@ static int register_and_link_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *d
      * rule), judged on the path the def's node stores. */
     if (cbm_label_is_registry_symbol(def->label)) {
         if (cbm_def_props_typed_only(def->extra_props)) {
-            cbm_registry_add_typed_only(ctx->registry, def->qualified_name, def->label);
+            cbm_registry_add_typed_only(ctx->registry, def->qualified_name, def->label,
+                                        cbm_def_props_signature(def->extra_props));
         } else if (cbm_def_props_generated(def->extra_props)) {
             cbm_registry_add_qn_only(ctx->registry, def->qualified_name, def->label);
         } else {
@@ -4444,6 +4445,10 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             cbm_suppress_external_import_shadow(call->callee_name, res.strategy, &result->imports,
                                                 imp_keys, imp_count, cbm_pipeline_get_pkgmap(),
                                                 cbm_pipeline_get_nsmap()) ||
+            /* MUST match pass_calls.c, where an engine's answer has returned already. */
+            (!lsp_target && call->call_form != CBM_CALL_FORM_OTHER &&
+             cbm_call_names_other_kind(call->call_form,
+                                       cbm_registry_label_of(rc->registry, res.qualified_name))) ||
             /* MUST match pass_calls.c exactly. */
             (lang == CBM_LANG_PHP && cbm_suppress_weak_member_match(true, true, res.strategy) &&
              cbm_pipeline_lsp_index_php_receiver_unindexed(&lsp_index, &result->resolved_calls,

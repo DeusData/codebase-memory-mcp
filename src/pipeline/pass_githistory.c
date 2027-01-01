@@ -109,9 +109,11 @@ static void commit_free(commit_t *c) {
 
 /* ── git log parsing (popen "git log") ────────────────────────────── */
 
-static int parse_git_log(const char *repo_path, commit_t **out, int *out_count) {
+/* *complete: git ended without an error, so the commits are all there are. */
+static int parse_git_log(const char *repo_path, commit_t **out, int *out_count, bool *complete) {
     *out = NULL;
     *out_count = 0;
+    *complete = false;
 
     if (!cbm_validate_shell_path_arg(repo_path)) {
         return CBM_NOT_FOUND;
@@ -184,7 +186,7 @@ static int parse_git_log(const char *repo_path, commit_t **out, int *out_count) 
         commit_free(&current);
     }
 
-    cbm_pclose(fp);
+    *complete = cbm_pclose(fp) == 0;
     *out = commits;
     *out_count = count;
     return 0;
@@ -356,10 +358,13 @@ int cbm_pipeline_githistory_compute(const char *repo_path, cbm_githistory_result
     result->commit_count = 0;
     result->file_temporal = NULL;
     result->file_temporal_count = 0;
+    result->failed = false;
 
     commit_t *commits = NULL;
     int commit_count = 0;
-    int rc = parse_git_log(repo_path, &commits, &commit_count);
+    bool complete = false;
+    int rc = parse_git_log(repo_path, &commits, &commit_count, &complete);
+    result->failed = !complete;
     if (rc != 0 || commit_count == 0) {
         free(commits);
         return 0;
@@ -370,6 +375,7 @@ int cbm_pipeline_githistory_compute(const char *repo_path, cbm_githistory_result
     /* Convert to testable format */
     cbm_commit_files_t *cf = calloc((size_t)commit_count, sizeof(cbm_commit_files_t));
     if (!cf) {
+        result->failed = true;
         for (int c = 0; c < commit_count; c++) {
             commit_free(&commits[c]);
         }
@@ -392,6 +398,7 @@ int cbm_pipeline_githistory_compute(const char *repo_path, cbm_githistory_result
     cbm_file_temporal_t *ft_arr =
         calloc(MAX_FILE_TEMPORAL, sizeof(cbm_file_temporal_t)); /* defined reads
         even under the analyzer's cross-iteration view of the index map */
+    result->failed = result->failed || !ft_arr;
     if (ft_arr) {
         int ft_count = 0;
         CBMHashTable *file_idx = cbm_ht_create(CBM_SZ_1K);
@@ -445,12 +452,12 @@ int cbm_pipeline_githistory_compute(const char *repo_path, cbm_githistory_result
     return 0;
 }
 
-/* Return `props` (a JSON object) with last_modified and change_count set,
- * and extension added when absent; every other key is kept. Caller frees.
- * NULL when `props` is missing or not an object. The result is released with
- * cbm_free(CBM_MEM_CLASS_OTHER, ...). */
+/* Return `props` (a JSON object) with last_modified and change_count of `ft`,
+ * without them when it is NULL, and extension added when absent; every other
+ * key is kept. Caller frees. NULL when `props` is missing or not an object. The
+ * result is released with cbm_free(CBM_MEM_CLASS_OTHER, ...). */
 static char *githistory_merge_file_props(const char *props, const char *ext,
-                                         long long last_modified, int change_count) {
+                                         const cbm_file_temporal_t *ft) {
     if (!props) {
         return NULL;
     }
@@ -466,12 +473,19 @@ static char *githistory_merge_file_props(const char *props, const char *ext,
         }
         yyjson_mut_obj_remove_key(root, "last_modified");
         yyjson_mut_obj_remove_key(root, "change_count");
-        ok = ok && yyjson_mut_obj_add_sint(mdoc, root, "last_modified", last_modified) &&
-             yyjson_mut_obj_add_sint(mdoc, root, "change_count", change_count);
+        if (ft) {
+            ok = ok && yyjson_mut_obj_add_sint(mdoc, root, "last_modified", ft->last_modified) &&
+                 yyjson_mut_obj_add_sint(mdoc, root, "change_count", ft->change_count);
+        }
         out = ok ? cbm_json_write_text(mdoc, cbm_json_writer_allocator(), NULL) : NULL;
     }
     yyjson_mut_doc_free(mdoc);
     return out;
+}
+
+static void githistory_edge_props(const cbm_change_coupling_t *cc, char *out, size_t size) {
+    snprintf(out, size, "{\"co_changes\":%d,\"coupling_score\":%.2f,\"last_co_change\":%lld}",
+             cc->co_change_count, cc->coupling_score, cc->last_co_change);
 }
 
 /* Apply pre-computed couplings to the graph buffer (must be on main thread). */
@@ -495,9 +509,7 @@ int cbm_pipeline_githistory_apply(cbm_pipeline_ctx_t *ctx, const cbm_githistory_
         }
 
         char props[CBM_SZ_128];
-        snprintf(props, sizeof(props),
-                 "{\"co_changes\":%d,\"coupling_score\":%.2f,\"last_co_change\":%lld}",
-                 cc->co_change_count, cc->coupling_score, cc->last_co_change);
+        githistory_edge_props(cc, props, sizeof(props));
 
         cbm_gbuf_insert_edge(ctx->gbuf, node_a->id, node_b->id, "FILE_CHANGES_WITH", props);
         edge_count++;
@@ -523,8 +535,7 @@ int cbm_pipeline_githistory_apply(cbm_pipeline_ctx_t *ctx, const cbm_githistory_
         /* Merge into the File node's existing properties: earlier passes
          * store `package`, `docstring` and other keys there, and replacing
          * the whole object dropped them for every file with git history. */
-        char *merged = githistory_merge_file_props(node->properties_json, ext ? ext : "",
-                                                   ft->last_modified, ft->change_count);
+        char *merged = githistory_merge_file_props(node->properties_json, ext ? ext : "", ft);
         if (merged) {
             (void)cbm_gbuf_node_set_properties_json(ctx->gbuf, (cbm_gbuf_node_t *)node, merged);
             cbm_free(CBM_MEM_CLASS_OTHER, merged);
@@ -546,6 +557,92 @@ int cbm_pipeline_githistory_apply(cbm_pipeline_ctx_t *ctx, const cbm_githistory_
     return edge_count;
 }
 
+/* ── After a commit that changed no file ─────────────────────────── */
+
+static void githistory_result_free(cbm_githistory_result_t *result) {
+    free(result->couplings);
+    free(result->file_temporal);
+}
+
+static bool githistory_refresh_edges(cbm_store_t *s, const char *project,
+                                     const cbm_githistory_result_t *result,
+                                     const CBMHashTable *files) {
+    bool ok = cbm_store_delete_edges_by_type(s, project, "FILE_CHANGES_WITH") == CBM_STORE_OK;
+    for (int i = 0; ok && i < result->count; i++) {
+        const cbm_change_coupling_t *cc = &result->couplings[i];
+        const cbm_node_t *a = cbm_ht_get(files, cc->file_a);
+        const cbm_node_t *b = cbm_ht_get(files, cc->file_b);
+        if (!a || !b || a == b) {
+            continue;
+        }
+        char props[CBM_SZ_128];
+        githistory_edge_props(cc, props, sizeof(props));
+        cbm_edge_t edge = {.project = project,
+                           .source_id = a->id,
+                           .target_id = b->id,
+                           .type = "FILE_CHANGES_WITH",
+                           .properties_json = props};
+        ok = cbm_store_insert_edge(s, &edge) > 0;
+    }
+    return ok;
+}
+
+static bool githistory_refresh_nodes(cbm_store_t *s, const cbm_githistory_result_t *result,
+                                     cbm_node_t *nodes, int count) {
+    CBMHashTable *temporal = cbm_ht_create((uint32_t)result->file_temporal_count + CBM_SZ_64);
+    if (!temporal) {
+        return false;
+    }
+    for (int i = 0; i < result->file_temporal_count; i++) {
+        cbm_ht_set(temporal, result->file_temporal[i].file_path, &result->file_temporal[i]);
+    }
+    bool ok = true;
+    for (int i = 0; ok && i < count; i++) {
+        const char *path = nodes[i].file_path;
+        const char *props = nodes[i].properties_json;
+        const cbm_file_temporal_t *ft = path ? cbm_ht_get(temporal, path) : NULL;
+        if (!ft && (!props || !strstr(props, "\"change_count\""))) {
+            continue;
+        }
+        const char *base = strrchr(path ? path : "", '/');
+        const char *ext = strrchr(base ? base + SKIP_ONE : (path ? path : ""), '.');
+        char *merged = githistory_merge_file_props(props ? props : "{}", ext ? ext : "", ft);
+        cbm_node_t node = nodes[i];
+        node.properties_json = merged;
+        ok = merged && cbm_store_upsert_node(s, &node) > 0;
+        cbm_free(CBM_MEM_CLASS_OTHER, merged);
+    }
+    cbm_ht_free(temporal);
+    return ok;
+}
+
+int cbm_pipeline_githistory_refresh(cbm_store_t *s, const char *project, const char *repo_path) {
+    cbm_githistory_result_t result = {0};
+    (void)cbm_pipeline_githistory_compute(repo_path, &result);
+    if (result.failed) {
+        /* No answer is not "no history". */
+        cbm_log_warn("githistory.refresh", "reason", "git_log_failed", "kept", "stored history");
+        githistory_result_free(&result);
+        return CBM_STORE_OK;
+    }
+    cbm_node_t *nodes = NULL;
+    int count = 0;
+    CBMHashTable *files = NULL;
+    bool ok = cbm_store_find_nodes_by_label(s, project, "File", &nodes, &count) == CBM_STORE_OK &&
+              (files = cbm_ht_create((uint32_t)count + CBM_SZ_64)) != NULL;
+    for (int i = 0; ok && i < count; i++) {
+        if (nodes[i].file_path) {
+            cbm_ht_set(files, nodes[i].file_path, &nodes[i]);
+        }
+    }
+    ok = ok && githistory_refresh_edges(s, project, &result, files) &&
+         githistory_refresh_nodes(s, &result, nodes, count);
+    cbm_ht_free(files);
+    cbm_store_free_nodes(nodes, count);
+    githistory_result_free(&result);
+    return ok ? CBM_STORE_OK : CBM_STORE_ERR;
+}
+
 /* ── Main pass (original serial interface) ───────────────────────── */
 
 int cbm_pipeline_pass_githistory(cbm_pipeline_ctx_t *ctx) {
@@ -559,8 +656,7 @@ int cbm_pipeline_pass_githistory(cbm_pipeline_ctx_t *ctx) {
         edge_count = cbm_pipeline_githistory_apply(ctx, &result);
     }
 
-    free(result.couplings);
-    free(result.file_temporal);
+    githistory_result_free(&result);
 
     cbm_log_info("pass.done", "pass", "githistory", "commits", itoa_log(result.commit_count),
                  "edges", itoa_log(edge_count));

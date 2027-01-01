@@ -802,6 +802,18 @@ int cbm_store_delete_edges_by_type(cbm_store_t *s, const char *project, const ch
 int cbm_store_upsert_file_hash(cbm_store_t *s, const char *project, const char *rel_path,
                                const char *sha256, int64_t mtime_ns, int64_t size);
 
+/* Atomically refresh only git-context metadata on an existing generation:
+ * Branch node name and properties (matched by branch_qn; `feat/x` and `feat-x`
+ * share one), index_checkout sha and the
+ * git-context row in file_hashes. Graph nodes/edges, coverage and other hashes
+ * are untouched. Returns CBM_STORE_NOT_FOUND when branch_qn is not present. */
+int cbm_store_update_git_context_metadata(cbm_store_t *s, const char *project,
+                                          const char *branch_qn, const char *branch_name,
+                                          const char *branch_props_json,
+                                          const char *indexed_checkout_sha,
+                                          const char *manifest_rel_path,
+                                          const char *manifest_sha256);
+
 int cbm_store_get_file_hashes(cbm_store_t *s, const char *project, cbm_file_hash_t **out,
                               int *count);
 
@@ -908,6 +920,12 @@ int cbm_store_coverage_get_unresolved_path(cbm_store_t *s, const char *project,
 int cbm_store_unresolved_calls_by_leaf(cbm_store_t *s, const char *project, const char *leaf,
                                        bool include_tests, int offset, int cap,
                                        cbm_unresolved_call_t **out, int *count, int *total);
+/* Whether a file that lists only part of its sites may have one of that name: it
+ * names one, listed or dropped, or it does not say which it drops. The page
+ * above may then miss some, and a dropped site may call any function of that
+ * name. Names are compared as written. *out is also true on failure. */
+int cbm_store_unresolved_leaf_incomplete(cbm_store_t *s, const char *project, const char *leaf,
+                                         bool *out);
 void cbm_store_unresolved_calls_free(cbm_unresolved_call_t *rows, int count);
 /* Indexed candidate existence; truncated/malformed evidence also returns true
  * because omitted candidates cannot prove an exact inbound total. */
