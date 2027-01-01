@@ -886,6 +886,89 @@ TEST(calls_jsx_whatever_the_path_reminds_of) {
     PASS();
 }
 
+/* What hides the component: an element of a parameter, of a name out of a pattern and of a
+ * loop's variable is none of the component that has the name in the file or its imports. */
+TEST(calls_jsx_not_of_a_hidden_component) {
+#define ET_ICONS "import { Icon, Plus } from './ui';\nimport * as Ui from './ui';\n"
+    static const EtFile files[] = {
+        {"ui.tsx", "export function Icon() { return <i />; }\nexport function Plus() { return <i />; }\n"},
+        {"given.tsx", ET_ICONS "export const a = list.map(Icon => <Icon />);\n"
+                               "export const b = list.map(async Ui => <Ui.Icon />);\n"
+                               "export function inside() { return list.map(Icon => <Icon />); }\n"},
+        {"fallback.tsx",
+         ET_ICONS "export const a = list.map(({ icon: Icon = Plus }) => <Icon />);\n"
+                  "export const b = list.map(({ Icon = Plus }) => <Icon />);\n"
+                  "export const c = list.map(([Icon = Plus]) => <Icon />);\n"
+                  "export const d = list.map(({ n: Ui = other }) => <Ui.Icon />);\n"
+                  "export function props({ icon: Icon = Plus }: any) { return <Icon />; }\n"
+                  "export function inner(p: any) { const { Icon = Plus } = p; return <Icon />; }\n"},
+        {"own.tsx", "const Icon = () => <i />;\nconst Plus = () => <i />;\n"
+                    "export const a = list.map(({ icon: Icon = Plus }) => <Icon />);\n"
+                    "export function props({ icon: Icon = Plus }: any) { return <Icon />; }\n"},
+        {"loops.tsx", ET_ICONS "for (const Icon of list) mount(<Icon />);\n"
+                               "for (const { Icon } of list) mount(<Icon />);\n"
+                               "for (let Icon = first; Icon; Icon = Icon.next) mount(<Icon />);\n"
+                               "switch (kind) { case 1: const Icon = pick(); mount(<Icon />); }\n"
+                               "try { go(); } catch (Icon) { mount(<Icon />); }\n"},
+        {"named.tsx", ET_ICONS "export const a = list.map((p: Icon) => <Icon />);\n"
+                               "export const b = list.map((p: typeof Plus) => <Plus />);\n"
+                               "export function key({ Plus: x }: any) { return <Plus />; }\n"},
+        {"seen.tsx", ET_ICONS "for (const x of list) mount(<Icon x={x} />);\n"
+                              "export const a = list.map(({ x = 1 }) => <Ui.Plus x={x} />);\n"
+                              "switch (kind) { case 1: mount(<Plus />); }\n"},
+    };
+#undef ET_ICONS
+    static const EtLink calls[] = {{"named.tsx", "named.tsx", "ui.tsx", "Icon"},
+                                   {"named.tsx", "named.tsx", "ui.tsx", "Plus"},
+                                   {"named.tsx", "key", "ui.tsx", "Plus"},
+                                   {"seen.tsx", "seen.tsx", "ui.tsx", "Icon"},
+                                   {"seen.tsx", "seen.tsx", "ui.tsx", "Plus"}};
+    int ok = 1;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        EtProj lp;
+        cbm_store_t *store = parallel ? et_index_parallel(&lp, files, ET_COUNT(files))
+                                      : et_index_files(&lp, files, ET_COUNT(files));
+        ok = et_links_exact(store, lp.project, "CALLS", NULL, calls, ET_COUNT(calls)) && ok;
+        et_cleanup(&lp, store);
+    }
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* A constant at the top of a file is called only when its own value is the component: no type,
+ * object member or inner definition of its name takes the element. A function that it wraps
+ * under that name is the component. */
+TEST(calls_jsx_of_a_constant_only_by_its_value) {
+#define ET_USED "mount(<Box />);\nexport function inside() { return <Box />; }\n"
+    static const EtFile files[] = {
+        {"first.tsx", "const Box = styled.button`x`;\ntype Box = typeof Box;\n" ET_USED},
+        {"second.tsx", "type Box = { a: string };\nconst Box = styled.button`x`;\n" ET_USED},
+        {"later.tsx", "type Box = { a: string };\nlet Box: any;\n" ET_USED},
+        {"member.tsx",
+         "const Box = styled.a`x`;\nexport const parts = { Box: (p: any) => <a {...p} /> };\n" ET_USED},
+        {"arrow.tsx", "const Box = memo(Inner);\n"
+                      "export function outer() { const Box = () => <i />; return use(Box); }\n" ET_USED},
+        {"wraps.tsx", "const Box = memo(forwardRef(function Box(p, r) { return <i />; }));\n" ET_USED},
+        {"plain.tsx", "interface Box { a: string }\nconst Box = (p: any) => <i />;\n" ET_USED},
+        {"required.tsx", "const { Box } = require('./plain');\n" ET_USED},
+    };
+#undef ET_USED
+    static const EtLink calls[] = {{"wraps.tsx", "wraps.tsx", "wraps.tsx", "Box"},
+                                   {"wraps.tsx", "inside", "wraps.tsx", "Box"},
+                                   {"plain.tsx", "plain.tsx", "plain.tsx", "Box"},
+                                   {"plain.tsx", "inside", "plain.tsx", "Box"},
+                                   {"required.tsx", "required.tsx", "plain.tsx", "Box"},
+                                   {"required.tsx", "inside", "plain.tsx", "Box"}};
+    static const EtLink uses[] = {{"first.tsx", "first.tsx", "first.tsx", "Box"},
+                                  {"first.tsx", "inside", "first.tsx", "Box"},
+                                  {"second.tsx", "second.tsx", "second.tsx", "Box"},
+                                  {"second.tsx", "inside", "second.tsx", "Box"},
+                                  {"later.tsx", "later.tsx", "later.tsx", "Box"},
+                                  {"later.tsx", "inside", "later.tsx", "Box"}};
+    ASSERT_TRUE(et_tsx_edges(files, ET_COUNT(files), calls, ET_COUNT(calls), uses, ET_COUNT(uses)));
+    PASS();
+}
+
 /* An imported name that leads nowhere calls no definition of the file, a class inside a function
  * as little as a function there. */
 TEST(calls_jsx_not_of_a_class_beside_an_import) {
@@ -3685,6 +3768,8 @@ SUITE(edge_types_probe) {
     RUN_TEST(calls_jsx_of_a_class);
     RUN_TEST(calls_jsx_outside_of_functions);
     RUN_TEST(calls_jsx_of_the_files_own_constant);
+    RUN_TEST(calls_jsx_not_of_a_hidden_component);
+    RUN_TEST(calls_jsx_of_a_constant_only_by_its_value);
     RUN_TEST(calls_jsx_not_of_a_class_beside_an_import);
     RUN_TEST(usage_jsx_bare_element_without_a_call);
     RUN_TEST(graphql_route_keyed_by_operation_name_issue598);

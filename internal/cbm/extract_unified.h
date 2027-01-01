@@ -144,6 +144,12 @@ typedef struct {
     bool names_no_definition;
     bool js_local_target : 1;
     bool js_loader : 1;
+    /* JSX files: under this binding `<Row />` is no element of a definition named Row
+     * (js_note_component), and `<Row.Cell />` none of an import or object named Row. */
+    bool js_no_component : 1;
+    bool js_no_namespace : 1;
+    bool js_no_value : 1;      /* a type, a member's key, a mention in a parameter's type */
+    bool js_elements_only : 1; /* says nothing about a plain call (js_note_loop_variable) */
     /* What the binding hides: a plain read of its name, and the name of a
      * member access. Both for every language but Dart, whose member accesses
      * are hidden only by the bindings that hid them before its local names

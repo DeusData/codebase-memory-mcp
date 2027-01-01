@@ -3701,7 +3701,8 @@ static void ts_emit_element_called(TSLSPContext *ctx, const char *callee_qn, con
 typedef struct TsElementCall {
     uint32_t start; /* of the opening or self-closing tag */
     const char *caller_qn;
-    bool seen; /* the element was resolved, found or not */
+    bool name_taken; /* CBMCall.callee_is_locally_bound */
+    bool seen;       /* the element was resolved, found or not */
 } TsElementCall;
 
 static int ts_element_call_cmp(const void *a, const void *b) {
@@ -3724,8 +3725,12 @@ static void ts_note_element_calls(TSLSPContext *ctx, const CBMCallArray *calls) 
         const CBMCall *c = &calls->items[i];
         if (c->requires_lsp_resolution && c->enclosing_func_qn)
             noted[ctx->element_call_count++] =
-                (TsElementCall){.start = c->site_start_byte, .caller_qn = c->enclosing_func_qn};
+                (TsElementCall){.start = c->site_start_byte,
+                                .caller_qn = c->enclosing_func_qn,
+                                .name_taken = c->callee_is_locally_bound};
     }
+    if (!noted)
+        cbm_log_warn("lsp.ts.elements.skipped", "reason", "no_memory", "module", ctx->module_qn);
     if (ctx->element_call_count > 1)
         qsort(noted, (size_t)ctx->element_call_count, sizeof(*noted), ts_element_call_cmp);
     ctx->element_calls = noted;
@@ -3757,7 +3762,9 @@ static bool ts_enter_element(TSLSPContext *ctx, TSNode tag) {
     if (call)
         call->seen = true;
     ctx->element_caller_qn = call ? call->caller_qn : NULL;
-    return (ctx->enclosing_func_qn && !ctx->elements_only) || (call && !seen);
+    ctx->element_name_taken = call && call->name_taken;
+    return (ctx->enclosing_func_qn && !ctx->elements_only) ||
+           (ctx->cross_file_mode && call && !seen);
 }
 
 static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
@@ -3799,7 +3806,12 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
 
         if (node_kind_is(obj, "identifier")) {
             char *on = node_text(ctx, obj);
-            if (on && !ts_scope_has_binding(ctx->current_scope, on)) {
+            bool bound = on && ts_scope_has_binding(ctx->current_scope, on);
+            if (!bound && ctx->element_name_taken) {
+                ts_emit_unresolved_call_at(ctx, tag_name, "jsx_component_not_in_registry", tag);
+                return;
+            }
+            if (on && !bound) {
                 /* 1. Barrel-resolved dotted namespace entry (`"List.Root" -> def QN`). */
                 bool dotted_imported = false;
                 const char *dotted_target =
@@ -3861,9 +3873,10 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
      * symbols.  They may still be callable at runtime, but without a graph
      * node for that lexical value we must fail closed instead of redirecting
      * the tag to a same-named component definition. A top-level constant of the
-     * file (`const App = () => ..`) is that definition. */
+     * file is that definition when it is a component (`const App = () => ..`), and
+     * the extractor knows that, and every binding that this walk does not see. */
     const CBMScope *owner = ts_scope_binding_owner(ctx->current_scope, tag_name);
-    if (owner && owner->parent)
+    if (ctx->element_name_taken || (owner && owner->parent))
         return;
 
     /* A sibling's nested arrow can be registered under this module's QN.
@@ -4774,7 +4787,7 @@ void ts_lsp_process_file(TSLSPContext *ctx, TSNode root) {
     // Pass 3: the elements in none of these, as in a route table, in `render(<App />)`, in
     // a wrapped component or a class's field.
     ctx->elements_only = true;
-    for (uint32_t i = 0; i < kn; i++) {
+    for (uint32_t i = 0; ctx->cross_file_mode && i < kn; i++) {
         int at = ts_element_call_from(ctx, ts_node_start_byte(kids[i]));
         uint32_t end = ts_node_end_byte(kids[i]);
         while (at < ctx->element_call_count && ctx->element_calls[at].start < end &&
@@ -7079,6 +7092,7 @@ void cbm_run_ts_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
                 dts_mode, &result->resolved_calls);
     ctx.caller_scope_qn = caller_scope_qn;
     ctx.usages = &result->usages;
+    ts_note_element_calls(&ctx, &result->calls);
 
     // Add imports early so type-resolution passes can rewrite NAMED references that
     // refer to imported symbols. ts_parse_type_node consults these via

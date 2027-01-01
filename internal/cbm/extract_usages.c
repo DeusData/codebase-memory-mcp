@@ -2435,6 +2435,120 @@ static bool js_binding_names_no_definition(CBMExtractCtx *ctx, TSNode node, bool
            js_value_makes_value(ctx, value);
 }
 
+/* `value` without the parentheses, casts and `!` around it. */
+static TSNode js_bare_value(TSNode value) {
+    static const char *const wrappers[] = {"parenthesized_expression", "as_expression",
+                                           "satisfies_expression", "non_null_expression", NULL};
+    while (!ts_node_is_null(value) && kind_in_exact_set(ts_node_type(value), wrappers)) {
+        value = ts_node_named_child(value, 0);
+    }
+    return value;
+}
+
+static bool js_same_text(const CBMExtractCtx *ctx, TSNode a, TSNode b) {
+    uint32_t length = ts_node_end_byte(a) - ts_node_start_byte(a);
+    return ts_node_end_byte(b) - ts_node_start_byte(b) == length &&
+           memcmp(ctx->source + ts_node_start_byte(a), ctx->source + ts_node_start_byte(b),
+                  length) == 0;
+}
+
+/* Whether the constant `name` is a component of its own: its value is a function or a class, or
+ * wraps one of that same name, which the graph holds under it
+ * (`const Row = memo(forwardRef(function Row() {..}))`). */
+static bool js_value_is_component(CBMExtractCtx *ctx, TSNode value, TSNode name) {
+    static const char *const components[] = {"arrow_function", "function_expression",
+                                             "generator_function", "class", NULL};
+    enum { JS_WRAPPER_DEPTH = 4, JS_WRAPPER_ARGUMENTS = 4 };
+    value = js_bare_value(value);
+    if (!ts_node_is_null(value) && kind_in_exact_set(ts_node_type(value), components)) {
+        return true;
+    }
+    for (int depth = 0; depth < JS_WRAPPER_DEPTH && !ts_node_is_null(value); depth++) {
+        TSNode inner = {0};
+        TSNode args = strcmp(ts_node_type(value), "call_expression") == 0
+                          ? ts_node_child_by_field_name(value, TS_FIELD("arguments"))
+                          : inner;
+        for (uint32_t i = 0; !ts_node_is_null(args) && i < JS_WRAPPER_ARGUMENTS; i++) {
+            TSNode arg = js_bare_value(ts_node_named_child(args, i));
+            if (ts_node_is_null(arg)) {
+                break;
+            }
+            TSNode own = kind_in_exact_set(ts_node_type(arg), components)
+                             ? ts_node_child_by_field_name(arg, TS_FIELD("name"))
+                             : (TSNode){0};
+            if (!ts_node_is_null(own) && js_same_text(ctx, own, name)) {
+                return true;
+            }
+            if (ts_node_is_null(inner) && strcmp(ts_node_type(arg), "call_expression") == 0) {
+                inner = arg;
+            }
+        }
+        value = inner;
+    }
+    return false;
+}
+
+static const char *const js_patterns[] = {
+    "object_pattern",     "array_pattern",             "pair_pattern",
+    "assignment_pattern", "object_assignment_pattern", "rest_pattern",
+    NULL};
+
+static bool js_has_elements(const CBMExtractCtx *ctx) {
+    return ctx->language == CBM_LANG_TSX || ctx->language == CBM_LANG_JAVASCRIPT;
+}
+
+/* JSX files: say on `binding`, the one of `node`, whether it gives the name to something that is
+ * no component of the project. A parameter, a name out of a pattern (with a default too), and the
+ * variable of a loop or a catch hide whatever else has the name. A constant is its value
+ * (js_value_is_component), and what comes out of `require('./row')` is an import. */
+static void js_note_component(CBMExtractCtx *ctx, WalkState *state, TSNode node, bool parameter,
+                              CBMLexicalBinding *binding) {
+    static const char *const names[] = {"identifier", "shorthand_property_identifier_pattern",
+                                        NULL};
+    static const char *const parameters[] = {"formal_parameters", "required_parameter",
+                                             "optional_parameter", "arrow_function", NULL};
+    if (!js_has_elements(ctx)) {
+        return;
+    }
+    /* `type Row = ..`, `(p: Row)` and `{ Row: r }` bind no value named Row */
+    binding->js_no_value = !kind_in_exact_set(ts_node_type(node), names);
+    if (binding->js_no_value) {
+        return;
+    }
+    TSTreeCursor *cursor = binding_climb_cursor(ctx, state, node);
+    TSNode parent = climb_parent(cursor, node);
+    bool pattern = false;
+    while (!ts_node_is_null(parent) && kind_in_exact_set(ts_node_type(parent), js_patterns)) {
+        pattern = true;
+        parent = climb_parent(cursor, parent);
+    }
+    if (ts_node_is_null(parent)) {
+        return;
+    }
+    const char *kind = ts_node_type(parent);
+    if (parameter) {
+        binding->js_no_value = !kind_in_exact_set(kind, parameters); /* `(p: typeof Row)` */
+        binding->js_no_component = binding->js_no_namespace = !binding->js_no_value;
+        return;
+    }
+    if (strcmp(kind, "for_in_statement") == 0 || strcmp(kind, "catch_clause") == 0) {
+        binding->js_no_component = binding->js_no_namespace = true;
+    }
+    if (strcmp(kind, "variable_declarator") != 0) {
+        return;
+    }
+    TSNode value = ts_node_child_by_field_name(parent, TS_FIELD("value"));
+    TSNode loaded = js_bare_value(value);
+    while (!ts_node_is_null(loaded) && strcmp(ts_node_type(loaded), "member_expression") == 0) {
+        loaded = js_bare_value(ts_node_child_by_field_name(loaded, TS_FIELD("object")));
+    }
+    if (ts_node_is_null(value) || js_loader_call(ctx, loaded)) {
+        return;
+    }
+    binding->js_no_namespace = pattern;
+    binding->js_no_component = pattern || !js_value_is_component(ctx, value, node);
+}
+
 static bool import_kind_matches(TSNode node, const CBMLangSpec *spec) {
     /* Like the unified walker, preserve ordinary expressions in CFML tags. */
     return spec->language != CBM_LANG_CFML &&
@@ -2729,6 +2843,10 @@ static void append_lexical_binding(WalkState *state, uint32_t scope_id, uint32_t
     binding->js_name_byte = 0;
     binding->js_local_target = false;
     binding->js_loader = false;
+    binding->js_no_component = false;
+    binding->js_no_namespace = false;
+    binding->js_no_value = false;
+    binding->js_elements_only = false;
 }
 
 /* Fortran: whether the declaration of `node` gives it dimensions, on the name
@@ -2945,6 +3063,9 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
     if (state->lexical_binding_count > count_before && js_family_language(ctx->language)) {
         CBMLexicalBinding *binding = &state->lexical_bindings[count_before];
         binding->js_name_byte = ts_node_start_byte(node) + 1;
+        if (!import_binding && ts_node_is_null(function_declaration)) {
+            js_note_component(ctx, state, node, parameter, binding);
+        }
         binding->names_no_definition = !import_binding && ts_node_is_null(function_declaration) &&
                                        js_binding_names_no_definition(ctx, node, parameter);
         if (binding->names_no_definition && !parameter) {
@@ -2978,13 +3099,65 @@ static void js_note_destructured_member(CBMExtractCtx *ctx, WalkState *state, TS
         return;
     }
     uint32_t current_id = active_lexical_scope_id(state);
-    uint32_t scope_id =
-        binding_is_parameter(ctx, node, spec, binding_climb_cursor(ctx, state, node))
-            ? lexical_ancestor_of_kind(state, current_id, true, false)
-            : js_binding_scope(state, current_id, js_var_binding(node));
+    bool parameter = binding_is_parameter(ctx, node, spec, binding_climb_cursor(ctx, state, node));
+    uint32_t scope_id = parameter ? lexical_ancestor_of_kind(state, current_id, true, false)
+                                  : js_binding_scope(state, current_id, js_var_binding(node));
     const CBMLexicalScope *scope = usage_lexical_scope(state, scope_id);
+    int count_before = state->lexical_binding_count;
     if (scope) {
         append_lexical_binding(state, scope_id, scope->start_byte, 0, name, false, false);
+    }
+    if (state->lexical_binding_count > count_before) {
+        js_note_component(ctx, state, node, parameter, &state->lexical_bindings[count_before]);
+    }
+}
+
+/* JSX files: `Row` of `for (const Row of rows)` and of `catch (Row)`, also out of a pattern. It is
+ * noted for the elements alone; what a plain call makes of such a name stays as it is. Only an
+ * upper-case name can be an element's. */
+static void js_note_loop_variable(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
+    if (!js_has_elements(ctx) || strcmp(ts_node_type(node), "identifier") != 0) {
+        return;
+    }
+    char first = ctx->source[ts_node_start_byte(node)];
+    if (first < 'A' || first > 'Z') {
+        return;
+    }
+    TSTreeCursor *cursor = binding_climb_cursor(ctx, state, node);
+    TSNode inner = node;
+    TSNode parent = climb_parent(cursor, node);
+    while (!ts_node_is_null(parent) && kind_in_exact_set(ts_node_type(parent), js_patterns)) {
+        /* not the key of `{ key: Row }`, nor the default of `Row = Other` */
+        TSNode key = ts_node_child_by_field_name(parent, TS_FIELD("key"));
+        TSNode other = ts_node_child_by_field_name(parent, TS_FIELD("right"));
+        if ((!ts_node_is_null(key) && ts_node_eq(key, inner)) ||
+            (!ts_node_is_null(other) && ts_node_eq(other, inner))) {
+            return;
+        }
+        inner = parent;
+        parent = climb_parent(cursor, parent);
+    }
+    const char *kind = ts_node_is_null(parent) ? "" : ts_node_type(parent);
+    TSNode variable = {0};
+    if (strcmp(kind, "catch_clause") == 0) {
+        variable = ts_node_child_by_field_name(parent, TS_FIELD("parameter"));
+    } else if (strcmp(kind, "for_in_statement") == 0 &&
+               !ts_node_is_null(ts_node_child_by_field_name(parent, TS_FIELD("kind")))) {
+        variable = ts_node_child_by_field_name(parent, TS_FIELD("left"));
+    }
+    if (ts_node_is_null(variable) || !ts_node_eq(variable, inner)) {
+        return;
+    }
+    uint32_t scope_id = js_binding_scope(state, active_lexical_scope_id(state), false);
+    const CBMLexicalScope *scope = usage_lexical_scope(state, scope_id);
+    const char *name = cbm_node_text(ctx->arena, node, ctx->source);
+    int count_before = state->lexical_binding_count;
+    if (scope && name) {
+        append_lexical_binding(state, scope_id, scope->start_byte, 0, name, false, false);
+    }
+    if (state->lexical_binding_count > count_before) {
+        CBMLexicalBinding *binding = &state->lexical_bindings[count_before];
+        binding->js_no_component = binding->js_no_namespace = binding->js_elements_only = true;
     }
 }
 
@@ -3694,6 +3867,41 @@ static void js_note_local_targets(CBMExtractCtx *ctx, const WalkState *state,
     }
 }
 
+/* `<Row />`, `<Row.Cell />`: whether the nearest scope that binds Row binds it to nothing an
+ * element of the project could mean (js_note_component). */
+static void flag_js_element(const WalkState *state, CBMCall *call) {
+    char head[CBM_SZ_256];
+    const char *name = call->callee_name;
+    size_t length = name ? strcspn(name, ".") : 0;
+    bool dotted = length > 0 && name[length] == '.';
+    if (length == 0 || length >= sizeof(head)) {
+        return;
+    }
+    memcpy(head, name, length);
+    head[length] = '\0';
+    uint32_t scope_id = lexical_scope_at(state, call->site_start_byte);
+    for (int remaining = state->lexical_scope_count; scope_id != 0 && remaining > 0; remaining--) {
+        bool bound = false;
+        bool none = true;
+        for (int b = lexical_binding_lower_bound(state, scope_id, head);
+             b < state->lexical_binding_count &&
+             compare_binding_key(&state->lexical_bindings[b], scope_id, head) == 0;
+             b++) {
+            const CBMLexicalBinding *binding = &state->lexical_bindings[b];
+            if (!binding->js_no_value) {
+                bound = true;
+                none = none && (dotted ? binding->js_no_namespace : binding->js_no_component);
+            }
+        }
+        if (bound) {
+            call->callee_is_locally_bound = none;
+            return;
+        }
+        const CBMLexicalScope *scope = usage_lexical_scope(state, scope_id);
+        scope_id = scope ? scope->lookup_parent_id : 0;
+    }
+}
+
 /* JS/TS: flag every bare call `name()` whose nearest binding of `name` is a
  * local one that names no definition (js_binding_names_no_definition). The
  * resolver then refuses a weak short-name match for it, as it does for a
@@ -3717,6 +3925,10 @@ static void flag_js_locally_bound_callees(CBMExtractCtx *ctx, const WalkState *s
     for (int i = state->call_start_index; i < ctx->result->calls.count; i++) {
         CBMCall *call = &ctx->result->calls.items[i];
         const char *name = call->callee_name;
+        if (call->requires_lsp_resolution) {
+            flag_js_element(state, call);
+            continue;
+        }
         if (!name || !name[0] || strchr(name, '.') || call->site_end_byte == 0) {
             continue;
         }
@@ -3734,6 +3946,9 @@ static void flag_js_locally_bound_callees(CBMExtractCtx *ctx, const WalkState *s
                 const CBMLexicalBinding *binding = &state->lexical_bindings[b];
                 if (binding->scope_id != scope_id || strcmp(binding->name, name) != 0) {
                     break;
+                }
+                if (binding->js_elements_only) {
+                    continue;
                 }
                 uint32_t active_end = binding->active_end ? binding->active_end : scope->end_byte;
                 if (binding->active_start <= call->site_start_byte &&
@@ -4292,6 +4507,7 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
         js_renamed_member(node, binding_climb_cursor(ctx, state, node))) {
         js_note_destructured_member(ctx, state, node, spec);
     }
+    js_note_loop_variable(ctx, state, node);
     if (is_write_occurrence(ctx, node, spec, state)) {
         if (ctx->language == CBM_LANG_OBJECTSCRIPT_UDL ||
             ctx->language == CBM_LANG_OBJECTSCRIPT_ROUTINE) {
