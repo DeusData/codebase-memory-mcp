@@ -17984,6 +17984,8 @@ TEST(clsp_bare_member_has_its_type) {
         "  void local() { Other head; head.run(); }\n"
         "  void param(Other head) { head.run(); }\n"
         "  void blind() { auto head = unseen(); head.run(); }\n"
+        "  template <class... A> void pack(A... head) { use(head.run()...); }\n"
+        "  void each() { for (auto &head : unseen()) head.run(); }\n"
         "  void later();\n};\n"
         "void List::later() { head.run(); }\n"
         "void loose() { head.run(); }\n");
@@ -17998,6 +18000,8 @@ TEST(clsp_bare_member_has_its_type) {
     int hidden = count_calls_from(r, "List.local", "Node.run") +
                  count_calls_from(r, "List.param", "Node.run") +
                  count_calls_from(r, "List.blind", "Node.run") +
+                 count_calls_from(r, "List.pack", "Node.run") +
+                 count_calls_from(r, "List.each", "Node.run") +
                  count_calls_from(r, "loose", "Node.run");
     int locals = count_calls_from(r, "List.local", "Other.run") +
                  count_calls_from(r, "List.param", "Other.run");
