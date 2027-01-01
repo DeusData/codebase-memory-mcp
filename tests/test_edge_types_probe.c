@@ -658,6 +658,67 @@ TEST(usage_jsx_part_of_a_namespace_parallel) {
     PASS();
 }
 
+/* An element with a dot outside of every function: in a route table, in a call, as a default,
+ * in a wrapped component and in an index file the module uses it. In a member of an object
+ * (`render`) the source is that member, and in a class's field the field, as the extractor
+ * recorded them. A parameter hides the namespace, and a package has no part here; no other
+ * Info is meant. */
+static int et_tsx_outside_run(int parallel) {
+#define ET_NS "import * as Pages from './pages';\n"
+    static const EtFile files[] = {
+        {"pages/Home.tsx", "export function Home() { return <i />; }\n"},
+        {"pages/About.tsx", "import { memo } from 'react';\n"
+                            "export const About = memo(() => <b />);\n"},
+        {"pages/index.ts", "export { Home } from './Home';\n"
+                           "export { About as Info } from './About';\n"},
+        {"other.tsx", "export function Info() { return <u />; }\n"
+                      "export function Home() { return <u />; }\n"},
+        {"Routes.tsx", ET_NS "export const router = make([{ element: <Pages.Home /> },\n"
+                             "  { element: <Pages.Info /> }]);\n"},
+        {"Render.tsx", ET_NS "mount(<Pages.Info />, document.body);\n"},
+        {"Default.tsx", ET_NS "export default () => <Pages.Info />;\n"},
+        {"Wrapped.tsx", ET_NS "export const App = wrap(() => <Pages.Info />);\n"},
+        {"site/index.tsx", "import * as Pages from '../pages';\n"
+                           "const el = <Pages.Info />;\n"},
+        {"Member.tsx",
+         ET_NS "export const page = { body: { render() { return <Pages.Info />; } } };\n"},
+        {"Field.tsx", ET_NS "export class Panel { field = () => <Pages.Info />; }\n"},
+        {"Hidden.tsx", ET_NS "export const App = wrap((Pages: any) => <Pages.Info />);\n"},
+        {"Package.tsx", "import * as Pages from '@x/pages';\nconst el = <Pages.Info />;\n"},
+    };
+#undef ET_NS
+    static const EtLink uses[] = {
+        {"Routes.tsx", "Routes.tsx", "pages/About.tsx", "About"},
+        {"Render.tsx", "Render.tsx", "pages/About.tsx", "About"},
+        {"Default.tsx", "Default.tsx", "pages/About.tsx", "About"},
+        {"Wrapped.tsx", "Wrapped.tsx", "pages/About.tsx", "About"},
+        {"site/index.tsx", "site/index.tsx", "pages/About.tsx", "About"},
+        {"Member.tsx", "render", "pages/About.tsx", "About"},
+        {"Field.tsx", "field", "pages/About.tsx", "About"},
+        {"Field.tsx", "Field.tsx", "Field.tsx", "field"},
+    };
+    static const EtLink calls[] = {{"Routes.tsx", "Routes.tsx", "pages/Home.tsx", "Home"}};
+    const int n = (int)(sizeof(files) / sizeof(files[0]));
+    EtProj lp;
+    cbm_store_t *store =
+        parallel ? et_index_parallel(&lp, files, n) : et_index_files(&lp, files, n);
+    int ok = et_links_exact(store, lp.project, "USAGE", NULL, uses,
+                            (int)(sizeof(uses) / sizeof(uses[0])));
+    ok = et_links_exact(store, lp.project, "CALLS", NULL, calls, 1) && ok;
+    et_cleanup(&lp, store);
+    return ok;
+}
+
+TEST(usage_jsx_part_outside_of_functions_sequential) {
+    ASSERT_TRUE(et_tsx_outside_run(0));
+    PASS();
+}
+
+TEST(usage_jsx_part_outside_of_functions_parallel) {
+    ASSERT_TRUE(et_tsx_outside_run(1));
+    PASS();
+}
+
 /* A bare element names what it uses. Where that is an object, as wrappers give one, no
  * call can be drawn, and the use stays. */
 TEST(usage_jsx_bare_element_without_a_call) {
@@ -3430,6 +3491,8 @@ SUITE(edge_types_probe) {
     RUN_TEST(calls_jsx_namespace_member_parallel_issue3434);
     RUN_TEST(usage_jsx_part_of_a_namespace_sequential);
     RUN_TEST(usage_jsx_part_of_a_namespace_parallel);
+    RUN_TEST(usage_jsx_part_outside_of_functions_sequential);
+    RUN_TEST(usage_jsx_part_outside_of_functions_parallel);
     RUN_TEST(usage_jsx_bare_element_without_a_call);
     RUN_TEST(graphql_route_keyed_by_operation_name_issue598);
     RUN_TEST(graphql_operation_identity_parser_issue598);

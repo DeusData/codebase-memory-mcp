@@ -279,16 +279,26 @@ static TSNode find_first_kind(TSNode node, const char *kind) {
     return null_node;
 }
 
+/* The caller of a row that is written here, or NULL for no row. */
+static const char *ts_row_caller(const TSLSPContext *ctx) {
+    if (!ctx)
+        return NULL;
+    if (ctx->enclosing_func_qn && !ctx->elements_only)
+        return ctx->enclosing_func_qn;
+    return ctx->element_site ? ctx->element_caller_qn : NULL;
+}
+
 /* `reason` carries the name written at the site when it differs from the
  * callee's leaf (`bar()` through `import { foo as bar }`): the pipeline joins an
  * alias strategy by that name instead of by the callee QN's last segment. */
 static void ts_emit_resolved_call_reason_at(TSLSPContext *ctx, const char *callee_qn,
                                             const char *strategy, float confidence,
                                             const char *reason, TSNode site) {
-    if (!ctx || !ctx->resolved_calls || !callee_qn || !ctx->enclosing_func_qn)
+    const char *caller_qn = ts_row_caller(ctx);
+    if (!caller_qn || !ctx->resolved_calls || !callee_qn)
         return;
     CBMResolvedCall rc = {0};
-    rc.caller_qn = ctx->enclosing_func_qn;
+    rc.caller_qn = caller_qn;
     rc.callee_qn = callee_qn;
     rc.strategy = strategy ? strategy : "lsp_ts";
     rc.confidence = confidence;
@@ -309,12 +319,12 @@ static void ts_emit_resolved_call_at(TSLSPContext *ctx, const char *callee_qn, c
 static void ts_emit_resolved_reference_reason(TSLSPContext *ctx, const char *callee_qn,
                                               const char *strategy, float confidence,
                                               const char *reason, TSNode site) {
-    if (!ctx || !ctx->resolved_calls || !callee_qn || !ctx->enclosing_func_qn ||
-        ts_node_is_null(site)) {
+    const char *caller_qn = ts_row_caller(ctx);
+    if (!caller_qn || !ctx->resolved_calls || !callee_qn || ts_node_is_null(site)) {
         return;
     }
     CBMResolvedCall rc = {0};
-    rc.caller_qn = ctx->enclosing_func_qn;
+    rc.caller_qn = caller_qn;
     rc.callee_qn = callee_qn;
     rc.strategy = strategy ? strategy : "lsp_ts_value_reference";
     rc.confidence = confidence;
@@ -332,10 +342,11 @@ static void ts_emit_resolved_reference(TSLSPContext *ctx, const char *callee_qn,
 
 static void ts_emit_unresolved_call_at(TSLSPContext *ctx, const char *expr_text, const char *reason,
                                        TSNode site) {
-    if (!ctx || !ctx->resolved_calls || !ctx->enclosing_func_qn)
+    const char *caller_qn = ts_row_caller(ctx);
+    if (!caller_qn || !ctx->resolved_calls)
         return;
     CBMResolvedCall rc = {0};
-    rc.caller_qn = ctx->enclosing_func_qn;
+    rc.caller_qn = caller_qn;
     rc.callee_qn = expr_text ? expr_text : "?";
     rc.strategy = "lsp_unresolved";
     rc.confidence = 0.0f;
@@ -3647,6 +3658,67 @@ static void ts_emit_jsx_resolved(TSLSPContext *ctx, const CBMRegisteredFunc *f,
 // `<Foo prop={x}/>`, `<Foo>...</Foo>`, and `<Ns.Part />` (including lowercase
 // namespace receivers like `<low.Panel />`) all invoke the component as a function.
 // A bare lowercase tag (`<div />`) is a JSX intrinsic (HTML element) and ignored.
+/* The use of `Part` that the extractor recorded for a `<Ns.Part />`. */
+typedef struct TsElementUse {
+    uint32_t start;
+    const char *caller_qn;
+    bool seen; /* the element was resolved, found or not */
+} TsElementUse;
+
+static int ts_element_use_cmp(const void *a, const void *b) {
+    uint32_t x = ((const TsElementUse *)a)->start;
+    uint32_t y = ((const TsElementUse *)b)->start;
+    return (x > y) - (x < y);
+}
+
+/* The uses that wait for a row, in the order of the file. An element's is among them;
+ * others are never asked for, since no element stands at their place. */
+static void ts_note_element_uses(TSLSPContext *ctx, const CBMUsageArray *usages) {
+    if (!usages || !ctx->jsx_mode || usages->count <= 0)
+        return;
+    TsElementUse *uses =
+        (TsElementUse *)cbm_arena_alloc(ctx->arena, (size_t)usages->count * sizeof(*uses));
+    for (int i = 0; uses && i < usages->count; i++) {
+        const CBMUsage *u = &usages->items[i];
+        if (u->semantic_reference_blocked && u->semantic_reference_local_shadow &&
+            u->may_be_call_reference && u->enclosing_func_qn)
+            uses[ctx->element_use_count++] =
+                (TsElementUse){.start = u->site_start_byte, .caller_qn = u->enclosing_func_qn};
+    }
+    if (ctx->element_use_count > 1)
+        qsort(uses, (size_t)ctx->element_use_count, sizeof(*uses), ts_element_use_cmp);
+    ctx->element_uses = uses;
+}
+
+/* The first noted use at or behind `start`, or the end. */
+static int ts_element_use_from(const TSLSPContext *ctx, uint32_t start) {
+    int lo = 0;
+    int hi = ctx->element_use_count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (ctx->element_uses[mid].start < start)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+/* Whether the element whose last name is `part` gets its rows here: in a function that is
+ * walked with its own QN, or else once, from the caller that the extractor recorded. */
+static bool ts_enter_member_element(TSLSPContext *ctx, TSNode part) {
+    int at = ts_element_use_from(ctx, ts_node_start_byte(part));
+    TsElementUse *use =
+        at < ctx->element_use_count && ctx->element_uses[at].start == ts_node_start_byte(part)
+            ? &ctx->element_uses[at]
+            : NULL;
+    bool seen = use && use->seen;
+    if (use)
+        use->seen = true;
+    ctx->element_caller_qn = use ? use->caller_qn : NULL;
+    return (ctx->enclosing_func_qn && !ctx->elements_only) || (use && !seen);
+}
+
 static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
     if (!ctx->jsx_mode)
         return;
@@ -3675,7 +3747,7 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
         if (ts_node_is_null(obj) || ts_node_is_null(prop))
             return;
         char *mname = node_text(ctx, prop);
-        if (!mname || !mname[0])
+        if (!mname || !mname[0] || !ts_enter_member_element(ctx, prop))
             return;
         TSNode empty_args = {0};
 
@@ -3733,6 +3805,10 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
         ts_emit_unresolved_call_at(ctx, tag_name, "jsx_component_not_in_registry", tag);
         return;
     }
+
+    /* Outside of every function a bare element has the use by its name. */
+    if (ctx->elements_only || !ctx->enclosing_func_qn)
+        return;
 
     // Bare lowercase first -> intrinsic (HTML element). Skip emission.
     if (tag_name[0] >= 'a' && tag_name[0] <= 'z')
@@ -3975,7 +4051,9 @@ static void process_node(TSLSPContext *ctx, TSNode node) {
     // JSX element resolution (TSX / JSX modes).
     if (ctx->jsx_mode &&
         (strcmp(kind, "jsx_element") == 0 || strcmp(kind, "jsx_self_closing_element") == 0)) {
+        ctx->element_site = true;
         resolve_jsx_element(ctx, node);
+        ctx->element_site = false;
     }
 
     // Switch-statement narrowing: `switch (x.kind) { case 'foo': ... }` — narrow x
@@ -4230,8 +4308,14 @@ static void process_node(TSLSPContext *ctx, TSNode node) {
             uint32_t nc = ts_node_named_child_count(body);
             for (uint32_t i = 0; i < nc; i++) {
                 TSNode m = ts_node_named_child(body, i);
-                if (!node_kind_is(m, "method_definition"))
+                if (!node_kind_is(m, "method_definition")) {
+                    /* a field: only its elements, with the callers on record */
+                    TSNode value =
+                        ts_node_child_by_field_name(m, "value", TS_LSP_FIELD_LEN("value"));
+                    if (ctx->elements_only && !ts_node_is_null(value))
+                        process_node(ctx, value);
                     continue;
+                }
                 TSNode mname = ts_node_child_by_field_name(m, "name", TS_LSP_FIELD_LEN("name"));
                 if (ts_node_is_null(mname))
                     continue;
@@ -4632,6 +4716,21 @@ void ts_lsp_process_file(TSLSPContext *ctx, TSNode root) {
         }
         // Other top-level expression_statement bodies are not graphed as functions.
     }
+
+    // Pass 3: the elements with a dot in none of these, as in a route table, in
+    // `render(<Ns.App />)`, in a wrapped component or a class's field. The extractor draws
+    // no use by their last name, so they need their rows from here.
+    ctx->elements_only = true;
+    for (uint32_t i = 0; i < kn; i++) {
+        int at = ts_element_use_from(ctx, ts_node_start_byte(kids[i]));
+        uint32_t end = ts_node_end_byte(kids[i]);
+        while (at < ctx->element_use_count && ctx->element_uses[at].start < end &&
+               ctx->element_uses[at].seen)
+            at++;
+        if (at < ctx->element_use_count && ctx->element_uses[at].start < end)
+            process_node(ctx, kids[i]);
+    }
+    ctx->elements_only = false;
     cbm_ht_free(ctx->literal_args);
     ctx->literal_args = NULL;
 }
@@ -7149,7 +7248,7 @@ void cbm_run_ts_lsp_cross_with_registry(CBMArena *arena, const char *source, int
                                         TSTree *cached_tree, CBMResolvedCallArray *out) {
     cbm_run_ts_lsp_cross_with_registry_scoped(
         arena, source, source_len, module_qn, module_qn, js_mode, jsx_mode, dts_mode, reg, defs,
-        def_count, import_names, import_qns, NULL, import_count, cached_tree, out);
+        def_count, import_names, import_qns, NULL, import_count, cached_tree, NULL, out);
 }
 
 void cbm_run_ts_lsp_cross_with_registry_scoped(CBMArena *arena, const char *source, int source_len,
@@ -7158,7 +7257,8 @@ void cbm_run_ts_lsp_cross_with_registry_scoped(CBMArena *arena, const char *sour
                                                CBMTypeRegistry *reg, CBMLSPDef *defs, int def_count,
                                                const char **import_names, const char **import_qns,
                                                const char **import_exports, int import_count,
-                                               TSTree *cached_tree, CBMResolvedCallArray *out) {
+                                               TSTree *cached_tree, const CBMUsageArray *usages,
+                                               CBMResolvedCallArray *out) {
     if (!arena || !out || !reg)
         return;
 
@@ -7210,6 +7310,7 @@ void cbm_run_ts_lsp_cross_with_registry_scoped(CBMArena *arena, const char *sour
                 out);
     ctx.caller_scope_qn = caller_scope_qn;
     ctx.cross_file_mode = true;
+    ts_note_element_uses(&ctx, usages);
     ts_lsp_add_imports(&ctx, import_names, import_qns, import_exports, import_count);
     ts_lsp_collect_import_aliases(&ctx, root);
 
@@ -7231,7 +7332,7 @@ void cbm_run_ts_lsp_cross(CBMArena *arena, const char *source, int source_len,
                           CBMResolvedCallArray *out) {
     cbm_run_ts_lsp_cross_scoped(arena, source, source_len, module_qn, module_qn, js_mode, jsx_mode,
                                 dts_mode, defs, def_count, import_names, import_qns, NULL,
-                                import_count, cached_tree, out);
+                                import_count, cached_tree, NULL, out);
 }
 
 void cbm_run_ts_lsp_cross_scoped(CBMArena *arena, const char *source, int source_len,
@@ -7239,7 +7340,7 @@ void cbm_run_ts_lsp_cross_scoped(CBMArena *arena, const char *source, int source
                                  bool jsx_mode, bool dts_mode, CBMLSPDef *defs, int def_count,
                                  const char **import_names, const char **import_qns,
                                  const char **import_exports, int import_count, TSTree *cached_tree,
-                                 CBMResolvedCallArray *out) {
+                                 const CBMUsageArray *usages, CBMResolvedCallArray *out) {
     if (!arena || !out)
         return;
 
@@ -7444,6 +7545,7 @@ void cbm_run_ts_lsp_cross_scoped(CBMArena *arena, const char *source, int source
     ts_lsp_init(&ctx, arena, source, source_len, &reg, module_qn, js_mode, jsx_mode, dts_mode, out);
     ctx.caller_scope_qn = caller_scope_qn;
     ctx.cross_file_mode = true;
+    ts_note_element_uses(&ctx, usages);
 
     // Add imports early so type passes can resolve imported types.
     ts_lsp_add_imports(&ctx, import_names, import_qns, import_exports, import_count);

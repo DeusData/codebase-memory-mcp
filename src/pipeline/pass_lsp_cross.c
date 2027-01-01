@@ -5510,7 +5510,7 @@ static bool pxc_ts_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     cbm_run_ts_lsp_cross_with_registry_scoped(
         w->scratch, f->source, f->source_len, f->module_qn, pxc_ts_symbol_scope(f, w->scratch), js,
         jsx, dts, w->reg, ts_defs, ts_def_count, f->imp_keys, imports.modules, imports.names,
-        f->imp_count, f->result->cached_tree, w->out);
+        f->imp_count, f->result->cached_tree, &f->result->usages, w->out);
     cbm_free(CBM_MEM_CLASS_EXTRACT, ts_filtered);
     if (jsx)
         pxc_ts_check_jsx_locals(&f->result->imports, w->out);
@@ -5526,7 +5526,7 @@ static bool pxc_ts_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
     cbm_run_ts_lsp_cross_scoped(w->scratch, f->source, f->source_len, f->module_qn,
                                 pxc_ts_symbol_scope(f, w->scratch), js, jsx, dts, w->defs,
                                 w->def_count, f->imp_keys, imports.modules, imports.names,
-                                f->imp_count, f->result->cached_tree, w->out);
+                                f->imp_count, f->result->cached_tree, &f->result->usages, w->out);
     if (jsx)
         pxc_ts_check_jsx_locals(&f->result->imports, w->out);
     return true;

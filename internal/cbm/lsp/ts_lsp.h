@@ -61,6 +61,15 @@ typedef struct {
     const char *enclosing_func_qn;  // current function being walked, NULL at module scope
     const char *enclosing_class_qn; // current class for `this` resolution
 
+    // `<Ns.Part />` outside of every function walked with its own QN. The extractor recorded
+    // who uses Part there (element_uses, NULL in the per-file run), and that is the caller of
+    // the row. With elements_only no other row is written.
+    struct TsElementUse *element_uses;
+    int element_use_count;
+    const char *element_caller_qn;
+    bool element_site;
+    bool elements_only;
+
     // Output: resolved calls accumulate here.
     CBMResolvedCallArray *resolved_calls;
     // Optional raw usages owned by the per-file extraction result. The scope
@@ -172,7 +181,7 @@ void cbm_run_ts_lsp_cross_scoped(CBMArena *arena, const char *source, int source
                                  bool jsx_mode, bool dts_mode, CBMLSPDef *defs, int def_count,
                                  const char **import_names, const char **import_qns,
                                  const char **import_exports, int import_count, TSTree *cached_tree,
-                                 CBMResolvedCallArray *out);
+                                 const CBMUsageArray *usages, CBMResolvedCallArray *out);
 
 // Tier 2: build a project-wide TS/JS/TSX registry ONCE from all defs
 // (filters by lang). Shared READ-ONLY base; per-file overlays chain to
@@ -200,7 +209,8 @@ void cbm_run_ts_lsp_cross_with_registry_scoped(CBMArena *arena, const char *sour
                                                CBMTypeRegistry *reg, CBMLSPDef *defs, int def_count,
                                                const char **import_names, const char **import_qns,
                                                const char **import_exports, int import_count,
-                                               TSTree *cached_tree, CBMResolvedCallArray *out);
+                                               TSTree *cached_tree, const CBMUsageArray *usages,
+                                               CBMResolvedCallArray *out);
 
 // Register the TypeScript / JavaScript stdlib subset (Promise, Array<T>, Map<K,V>, Set<T>,
 // Object, Function, console, JSON) into a registry. v1 is hand-curated; a generator script
