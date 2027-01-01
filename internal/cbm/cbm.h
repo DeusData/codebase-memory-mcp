@@ -304,6 +304,14 @@ typedef struct {
      * (cbm_kotlin_decl_is_override). False for every other definition and
      * language. Kept in is_singleton's padding: the record does not grow. */
     bool is_override;
+    /* C# only: an extension method (`static R M(this T self, ...)`),
+     * callable as `x.M(...)` on any `x` its first parameter's type admits. */
+    bool is_extension;
+    /* C# only, on an extension whose receiver is one of the method's own type
+     * parameters (`this TB b`): the first type its `where TB : X` clause
+     * names; "" when it names none (`class`, `new()`, or no clause), so any
+     * receiver fits. NULL when the receiver is no type parameter. */
+    const char *extension_bound;
     /* Ruby only, on a class/module def: the `include`/`prepend`/`extend`
      * macros of its body as "|"-separated "<k>:<Const>" pairs, k one of i, p,
      * e, in source order ("i:Auditable|e:Finders"). NULL when none. */

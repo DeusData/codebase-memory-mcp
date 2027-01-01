@@ -40,6 +40,12 @@ typedef enum {
      * owner's name in value position never does (`Status.close()` where
      * `Status` is also a value names the value's member). */
     CBM_FUNC_FLAG_SIGNATURE = 1 << 14,
+    /* C# only: the free-function entry of an extension method the project
+     * defines (cs_register_extension_twin). */
+    CBM_FUNC_FLAG_CS_EXTENSION = 1 << 15,
+    /* C# only, on such an entry: a fluent extension `TB M<TB>(this TB b, ...)`,
+     * whose call has its receiver's type (cs_eval_invocation_type). */
+    CBM_FUNC_FLAG_CS_FLUENT = 1 << 16,
 } CBMFuncFlags;
 
 // Registered function/method with full type signature.

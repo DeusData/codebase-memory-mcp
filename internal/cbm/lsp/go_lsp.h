@@ -126,6 +126,10 @@ typedef struct {
      * In is_singleton's padding: the record does not grow. */
     bool is_override;
     const char *mixin_refs;
+    /* C# only: an extension method, and the bound of a type-parameter
+     * receiver (see CBMDefinition). */
+    bool is_extension;
+    const char *extension_bound;
     /* Identities of the type names this def's declared types write, resolved
      * once in the scope of the file that wrote them (src/pipeline/type_scope.h):
      * "spelling=QN|spelling=QN". Read with cbm_type_scope_find (type_rep.h).

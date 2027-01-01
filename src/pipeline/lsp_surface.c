@@ -147,8 +147,13 @@
  * its parameters a call may leave out. A version-20 row has neither: a call in
  * an edited file to a member that an unchanged file's type inherits through a
  * using would lose the target a full index gives, and one that a default value
- * completes would too; it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 21 };
+ * completes would too; it must be re-extracted.
+ * 22: a C# extension method carries "ex", "eb" when its receiver is a type
+ * parameter (the bound its `where` clause names, "" for none), and "us" like a
+ * type with bases: its receiver is read in the scope of its file. A version-21
+ * row has none: a call `x.M()` in an edited file would not reach the extension M
+ * of an unchanged file; it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 22 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
@@ -1448,6 +1453,11 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         if (d->is_override) {
             yyjson_mut_obj_add_bool(doc, o, "ov", true);
         }
+        /* A C# extension method's, the same way. */
+        if (d->is_extension) {
+            yyjson_mut_obj_add_bool(doc, o, "ex", true);
+            add_str_or_null(doc, o, "eb", d->extension_bound);
+        }
         add_str_or_null(doc, o, "mx", d->mixin_refs);
         yyjson_mut_obj_add_bool(doc, o, "gt", d->is_getter);
         yyjson_mut_obj_add_bool(doc, o, "st", d->is_setter);
@@ -2033,6 +2043,8 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->is_singleton = yyjson_get_bool(yyjson_obj_get(o, "sg"));
         d->members_unread = yyjson_get_bool(yyjson_obj_get(o, "mu"));
         d->is_override = yyjson_get_bool(yyjson_obj_get(o, "ov"));
+        d->is_extension = yyjson_get_bool(yyjson_obj_get(o, "ex"));
+        d->extension_bound = arena_str_or_null(arena, yyjson_obj_get(o, "eb"));
         d->mixin_refs = arena_str_or_null(arena, yyjson_obj_get(o, "mx"));
         d->type_params = arena_str_or_null(arena, yyjson_obj_get(o, "tp"));
         d->usings = d->embedded_types || d->field_defs ? usings : NULL;
