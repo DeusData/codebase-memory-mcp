@@ -303,9 +303,6 @@ struct cbm_query {
     cbm_return_clause_t *ret;            /* NULL if no RETURN */
     cbm_query_t *union_next;             /* next query in UNION chain (NULL if none) */
     bool union_all;                      /* true = UNION ALL, false = UNION */
-    /* UNWIND expr AS var */
-    const char *unwind_expr;  /* expression (literal list or var ref) */
-    const char *unwind_alias; /* variable name */
     cbm_with_stage_t *earlier_with;
     int earlier_with_count;
 };

@@ -1975,6 +1975,112 @@ static void inject_legacy_after_exact_render_ambiguity(CBMFileResult **result_ca
     }
 }
 
+/* The targets a cursor yields, one letter each: 'A' for p.A.x. */
+static const char *field_owners(cbm_pipeline_lsp_field_cursor_t cursor, char *out, size_t cap) {
+    size_t n = 0;
+    const CBMResolvedCall *row;
+    while ((row = cbm_pipeline_lsp_field_next(&cursor)) != NULL && n + 1 < cap) {
+        out[n++] = row->callee_qn[2];
+    }
+    out[n] = '\0';
+    return out;
+}
+
+TEST(parallel_lsp_field_rows_by_position) {
+    enum { CHAINS = 150, WIDTH = 10, INNER = 3, OUTER = 5 };
+    static CBMResolvedCall rows[(2 * CHAINS) + 7];
+    int count = 0;
+    const CBMResolvedCall row = {.caller_qn = "p.f",
+                                 .callee_qn = "p.A.x",
+                                 .confidence = 0.95F,
+                                 .kind = CBM_RESOLVED_FIELD_REFERENCE};
+    for (uint32_t i = 1; i <= CHAINS; i++) {
+        /* `a.x.x`: two accesses that start together and end apart */
+        rows[count] = row;
+        rows[count].site_start_byte = i * WIDTH;
+        rows[count++].site_end_byte = (i * WIDTH) + INNER;
+        rows[count] = rows[count - 1];
+        rows[count].callee_qn = "p.B.x";
+        rows[count++].site_end_byte = (i * WIDTH) + OUTER;
+    }
+    rows[count] = rows[0];
+    rows[count++].callee_qn = "p.C.y";
+    rows[count] = rows[0];
+    rows[count].caller_qn = "p.g";
+    rows[count++].callee_qn = "p.C.x";
+    /* rows without a position, as C has them: each owner once, however often */
+    for (int i = 0; i < 4; i++) {
+        rows[count] = row;
+        rows[count].caller_qn = "p.c";
+        rows[count++].callee_qn = i % 2 ? "p.D.x" : "p.E.x";
+    }
+    /* an access of the expanded text */
+    rows[count] = rows[0];
+    rows[count].caller_qn = "p.e";
+    rows[count++].source_origin = CBM_SOURCE_ORIGIN_PREPROCESSED;
+    CBMResolvedCallArray arr = {.items = rows, .count = count};
+    cbm_pipeline_lsp_field_index_t index = {0};
+    ASSERT_TRUE(cbm_pipeline_lsp_field_index_build(&arr, &index));
+    int wrong = 0;
+    char got[16];
+    for (int linear = 0; linear < 2; linear++) {
+        const cbm_pipeline_lsp_field_index_t *ix = linear ? NULL : &index;
+        for (uint32_t i = 1; i <= CHAINS; i++) {
+            const uint32_t at = i * WIDTH;
+            const CBMUsage inner = {
+                .enclosing_func_qn = "p.f", .ref_name = "x", .site_end_byte = at + INNER};
+            const CBMUsage outer = {
+                .enclosing_func_qn = "p.f", .ref_name = "x", .site_end_byte = at + OUTER};
+            const CBMReadWrite write = {
+                .enclosing_func_qn = "p.f", .var_name = "x", .site_start_byte = at};
+            CBMUsage expanded = inner;
+            expanded.source_origin = CBM_SOURCE_ORIGIN_PREPROCESSED;
+            const CBMCall call = {.enclosing_func_qn = "p.f",
+                                  .callee_name = "a.x",
+                                  .site_start_byte = at,
+                                  .site_end_byte = at + INNER + 1};
+            wrong += strcmp(field_owners(cbm_pipeline_lsp_usage_owners(&arr, ix, &inner), got,
+                                         sizeof(got)),
+                            "A") != 0;
+            wrong += strcmp(field_owners(cbm_pipeline_lsp_usage_owners(&arr, ix, &outer), got,
+                                         sizeof(got)),
+                            "B") != 0;
+            /* `a.x.x = 1` writes the outer x, `a.x(1).x(2)` calls the inner one first */
+            wrong += strcmp(field_owners(cbm_pipeline_lsp_rw_owners(&arr, ix, &write), got,
+                                         sizeof(got)),
+                            "B") != 0;
+            /* the same place of the expanded text is another access */
+            wrong += field_owners(cbm_pipeline_lsp_usage_owners(&arr, ix, &expanded), got,
+                                  sizeof(got))[0] != '\0';
+            wrong += strcmp(field_owners(cbm_pipeline_lsp_call_owners(&arr, ix, &call), got,
+                                         sizeof(got)),
+                            "A") != 0;
+        }
+        CBMUsage of_text = {
+            .enclosing_func_qn = "p.e", .ref_name = "x", .site_end_byte = WIDTH + INNER};
+        wrong += field_owners(cbm_pipeline_lsp_usage_owners(&arr, ix, &of_text), got,
+                              sizeof(got))[0] != '\0';
+        of_text.source_origin = CBM_SOURCE_ORIGIN_PREPROCESSED;
+        wrong += strcmp(field_owners(cbm_pipeline_lsp_usage_owners(&arr, ix, &of_text), got,
+                                     sizeof(got)),
+                        "A") != 0;
+        const CBMUsage elsewhere = {
+            .enclosing_func_qn = "p.f", .ref_name = "x", .site_end_byte = 5};
+        wrong += field_owners(cbm_pipeline_lsp_usage_owners(&arr, ix, &elsewhere), got,
+                              sizeof(got))[0] != '\0';
+    }
+    const CBMResolvedCall *two = cbm_pipeline_lsp_only_owner(&arr, &index, "p.f", "x");
+    const CBMResolvedCall *one = cbm_pipeline_lsp_only_owner(&arr, &index, "p.g", "x");
+    const CBMUsage in_c = {.enclosing_func_qn = "p.c", .ref_name = "x", .site_end_byte = 77};
+    field_owners(cbm_pipeline_lsp_usage_owners(&arr, &index, &in_c), got, sizeof(got));
+    cbm_pipeline_lsp_field_index_free(&index);
+    ASSERT_EQ(wrong, 0);
+    ASSERT_STR_EQ(got, "DE");
+    ASSERT_NULL(two);
+    ASSERT_TRUE(one && strcmp(one->callee_qn, "p.C.x") == 0);
+    PASS();
+}
+
 TEST(parallel_lsp_index_exact_ambiguity_does_not_fall_through_to_legacy) {
     char tmpdir[256];
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_lsp_ambiguous_legacy_XXXXXX");
@@ -4593,6 +4699,142 @@ TEST(parallel_cuda_preprocessed_coordinate_collision_preserves_hidden_target) {
     return assert_cpp_like_preprocessed_collision_graph(CBM_LANG_CUDA, "cu", "cbm_cuda_origin");
 }
 
+/* #2668: none of these imports has a definition in the project. Check the
+ * exact caller and route in both passes, including two callers of one route. */
+TEST(parallel_java_http_calls_issue2668) {
+    static const char client[] =
+        "package shop;\n"
+        "import org.springframework.web.client.RestTemplate;\n"
+        "import com.acme.http.AcmeHttpClientBuilder;\n"
+        "import com.acme.cache.Lookup;\n"
+        "import com.acme.net.AcmeHttpClient;\n"
+        "import com.acme.net.HttpClientCache;\n"
+        "import com.acme.net.RestTemplateRegistry;\n"
+        "import org.springframework.boot.test.web.client.TestRestTemplate;\n"
+        "import org.springframework.security.oauth2.client.OAuth2RestTemplate;\n"
+        "import okhttp3.OkHttpClient;\n"
+        "import okhttp3.Request;\n"
+        "import okhttp3.RequestBody;\n"
+        "import okhttp3.Callback;\n"
+        "class Client {\n"
+        "  RestTemplate restTemplate;\n"
+        "  AcmeHttpClientBuilder builder;\n"
+        "  TestRestTemplate testRestTemplate;\n"
+        "  OAuth2RestTemplate oauthRestTemplate;\n"
+        "  void ofSpringTest() { testRestTemplate.getForObject(\"/v1/orders\", String.class); }\n"
+        "  void ofSpringSecurity() { oauthRestTemplate.getForObject(\"/v1/orders\", "
+        "String.class); }\n"
+        "  void ofOtherName(TestRestTemplate rest, AcmeHttpClient api) {\n"
+        "    rest.getForObject(\"/v1/rest\", String.class);\n"
+        "    api.postForObject(\"/v1/api\", null, String.class); }\n"
+        "  void ofVendor(AcmeHttpClient httpClient) {\n"
+        "    httpClient.getForObject(\"/v1/orders\", String.class); }\n"
+        "  void literal() { new RestTemplate().getForObject(\"/v1/orders\", String.class); }\n"
+        "  void concat(String b) { new RestTemplate().getForObject(b + \"/state\", String.class); "
+        "}\n"
+        "  void field() { restTemplate.getForObject(\"/v1/orders\", String.class); }\n"
+        "  void param(RestTemplate rt) { rt.getForObject(\"/v1/orders\", String.class); }\n"
+        "  void local(RestTemplate rt) { var t = rt;\n"
+        "    t.getForObject(\"/v1/orders/{id}\", String.class, \"42\"); }\n"
+        "  void wrapper() { builder.build().getForObject(\"/v1/orders\", String.class); }\n"
+        "  void inlineFormat(String b, String id) { new RestTemplate().getForObject(\n"
+        "    \"%s/orders/%s\".formatted(b, id), String.class); }\n"
+        "  void verified(String b, String id, String t) { restTemplate.getForObject(\n"
+        "    \"%s/challenges/%s/verified/%s\".formatted(b, id, t), String.class); }\n"
+        "  void formattedPost(String b, int id) { restTemplate.postForEntity(\n"
+        "    String.format(\"%s/orders/%d\", b, id), \"/payload\", String.class); }\n"
+        "  void order() throws Exception {\n"
+        "    Request r = new Request.Builder().url(\"/v1/orders\").get().build();\n"
+        "    new OkHttpClient().newCall(r).execute(); }\n"
+        "  void submit(OkHttpClient c, RequestBody body, Callback cb) {\n"
+        "    Request r = new Request.Builder().url(\"/send\").post(body).build();\n"
+        "    Request unused = new Request.Builder().url(\"/unused\").build();\n"
+        "    c.newCall(r).enqueue(cb); }\n"
+        "  void direct(OkHttpClient c) throws Exception {\n"
+        "    c.newCall(new Request.Builder().url(\"/direct\").build()).execute(); }\n"
+        "  void qualified(OkHttpClient c, RequestBody b) throws Exception {\n"
+        "    var r = new okhttp3.Request.Builder().url(\"/qualified\").method(\"PATCH\", "
+        "b).build();\n"
+        "    c.newCall(r).execute(); }\n"
+        "  void pending(OkHttpClient c) {\n"
+        "    Request r = new okhttp3.Request.Builder().url(\"/pending\").build(); c.newCall(r); }\n"
+        "  void reassigned(OkHttpClient c, Request other) throws Exception {\n"
+        "    Request r = new Request.Builder().url(\"/stale\").build();\n"
+        "    r = other; c.newCall(r).execute(); }\n"
+        "  void nestedWrite(OkHttpClient c, Request other) throws Exception {\n"
+        "    var r = new Request.Builder().url(\"/stale\").build();\n"
+        "    var copy = (r = other); c.newCall(r).execute(); }\n"
+        "  void cached(HttpClientCache httpClient, RestTemplateRegistry restTemplate) {\n"
+        "    httpClient.getForObject(\"/cached\", String.class);\n"
+        "    restTemplate.getForObject(\"/registered\", String.class); }\n"
+        "  void shadow(Lookup restTemplate, Lookup builder) {\n"
+        "    restTemplate.getForObject(\"/local\", String.class);\n"
+        "    builder.build().getForObject(\"/not-http\", String.class); }\n"
+        "  void misleading(Lookup httpClient, String id) throws Exception {\n"
+        "    var r = new Request.Builder().url(\"/wrong-client\").build();\n"
+        "    httpClient.newCall(r).execute();\n"
+        "    httpClient.getForObject(\"/cache/%s\".formatted(id), String.class); }\n"
+        "  void dynamic(String format, String id) {\n"
+        "    restTemplate.getForObject(format.formatted(id), String.class);\n"
+        "    restTemplate.getForObject(\"%s/%s\".formatted(format, id), String.class);\n"
+        "    restTemplate.getForObject(\"%s/%s?x=1\".formatted(format, id), String.class);\n"
+        "    restTemplate.getForObject(\"/bad/%s/%s\".formatted(id), String.class);\n"
+        "    restTemplate.postForObject(format, \"/body\", String.class); }\n"
+        "}\n";
+    static const struct {
+        const char *caller;
+        const char *route;
+    } expected[] = {
+        {"Client.literal", "__route__GET__/v1/orders"},
+        {"Client.concat", "__route__GET__/state"},
+        {"Client.field", "__route__GET__/v1/orders"},
+        {"Client.ofSpringTest", "__route__GET__/v1/orders"},
+        {"Client.ofSpringSecurity", "__route__GET__/v1/orders"},
+        {"Client.ofVendor", "__route__GET__/v1/orders"},
+        {"Client.ofOtherName", "__route__GET__/v1/rest"},
+        {"Client.ofOtherName", "__route__POST__/v1/api"},
+        {"Client.param", "__route__GET__/v1/orders"},
+        {"Client.local", "__route__GET__/v1/orders/{}"},
+        {"Client.wrapper", "__route__GET__/v1/orders"},
+        {"Client.inlineFormat", "__route__GET__/orders/{}"},
+        {"Client.verified", "__route__GET__/challenges/{}/verified/{}"},
+        {"Client.formattedPost", "__route__POST__/orders/{}"},
+        {"Client.order", "__route__GET__/v1/orders"},
+        {"Client.submit", "__route__POST__/send"},
+        {"Client.direct", "__route__GET__/direct"},
+        {"Client.qualified", "__route__PATCH__/qualified"},
+    };
+    char *tmp = th_mktempdir("cbm_java_http");
+    ASSERT_NOT_NULL(tmp);
+    char path[512];
+    snprintf(path, sizeof(path), "%s/Client.java", tmp);
+    ASSERT_EQ(th_write_file(path, client), 0);
+    cbm_file_info_t file = {.path = path, .rel_path = "Client.java", .language = CBM_LANG_JAVA};
+    cbm_gbuf_t *graphs[] = {run_sequential_with_lsp_cross("shop", tmp, &file, 1),
+                            run_parallel("shop", tmp, &file, 1, 1)};
+    bool ok = true;
+    for (int g = 0; g < 2; g++) {
+        cbm_gbuf_t *graph = graphs[g];
+        int total = graph ? cbm_gbuf_edge_count_by_type(graph, "HTTP_CALLS") : -1;
+        if (total != (int)(sizeof(expected) / sizeof(expected[0]))) {
+            printf("  %s: %d HTTP_CALLS\n", g ? "parallel" : "sequential", total);
+            ok = false;
+        }
+        for (size_t i = 0; graph && i < sizeof(expected) / sizeof(expected[0]); i++) {
+            if (!has_edge_from_callable_to_qn(graph, expected[i].caller, expected[i].route,
+                                              "HTTP_CALLS")) {
+                printf("  %s: missing %s -> %s\n", g ? "parallel" : "sequential",
+                       expected[i].caller, expected[i].route);
+                ok = false;
+            }
+        }
+        cbm_gbuf_free(graph);
+    }
+    th_rmtree(tmp);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 /* Exercise the fused resolver directly, independent of the file-count threshold. */
 TEST(parallel_java_nested_interface_import) {
     char *tmp = th_mktempdir("cbm_par_jnested");
@@ -4906,6 +5148,240 @@ static void rust_fixture_calls_both_routes(const char *project, const char *dir,
     }
 }
 
+/* The CALLS edges from `source_tail` to a node named `name` of this label, -1
+ * when the source or every such node is missing. */
+static int calls_from_to_label(const cbm_gbuf_t *gbuf, const char *source_tail, const char *name,
+                               const char *label) {
+    const cbm_gbuf_node_t *source = find_unique_callable_node_by_tail(gbuf, source_tail);
+    const cbm_gbuf_node_t **nodes = NULL;
+    int node_count = 0;
+    if (!source || cbm_gbuf_find_by_name(gbuf, name, &nodes, &node_count) != 0) {
+        return -1;
+    }
+    int found = -1;
+    for (int i = 0; i < node_count; i++) {
+        if (strcmp(nodes[i]->label, label) == 0) {
+            found = (found < 0 ? 0 : found) +
+                    (has_edge_from_callable_to_node(gbuf, source_tail, nodes[i], "CALLS") ? 1 : 0);
+        }
+    }
+    return found;
+}
+
+/* A call that no engine row binds takes a definition by its name alone. Where the
+ * call is written as one of a method, a function is no answer to it, and the other
+ * way round. Whether a path leads through a type or a module is not read from upper
+ * and lower case alone. Both routes. */
+TEST(parallel_rust_name_guess_of_another_kind_is_no_call) {
+    static const char store_rs[] = "pub struct Store { pub limit: u32 }\n"
+                                   "impl Store {\n"
+                                   "    pub fn persist(&self) -> u32 { self.limit }\n"
+                                   "    pub fn sweep_all(&self) -> u32 { 1 }\n"
+                                   "}\n"
+                                   "pub struct Runner;\n"
+                                   "pub enum Fault { Disk(u32), Net }\n"
+                                   "pub struct raw_db(pub u32);\n"
+                                   "impl raw_db { pub fn attach_raw() -> raw_db { raw_db(1) } }\n"
+                                   "pub type old_db = raw_db;\n"
+                                   "pub struct Queue;\n"
+                                   "pub fn spin_up() -> u32 { 2 }\n"
+                                   "make_types!(raw_ring);\n"
+                                   "impl raw_ring { pub fn grab_ring() -> u32 { 1 } }\n"
+                                   "impl clock::Ext for clock::timeval {\n"
+                                   "    fn from_milli() -> u32 { 1 }\n"
+                                   "}\n"
+                                   "pub fn flush_queue() -> u32 { 3 }\n"
+                                   "pub fn open_gate() -> u32 { 4 }\n";
+    static const char gpu_rs[] = "pub mod Queue { pub fn submit_all() -> u32 { 1 } }\n"
+                                 "pub mod Deep { pub fn sink_low() -> u32 { 1 } }\n";
+    static const char calls_rs[] =
+        "use crate::store::*;\n"
+        "use crate::*;\n\n"
+        "pub fn member_onto_function(x: u32) { frame(x).flush_queue(); }\n"
+        "pub fn member_onto_field(x: u32) { frame(x).limit(5); }\n"
+        "pub fn member_onto_method(x: u32) { frame(x).persist(); }\n"
+        "pub fn bare_onto_method() { sweep_all(); }\n"
+        "pub fn module_onto_method() { codec::sweep_all(); }\n"
+        "pub fn module_onto_function() { store::open_gate(); }\n"
+        "pub fn make_frame() {}\n"
+        "pub fn type_onto_function() { Runner::make_frame(); }\n"
+        "pub fn foreign_type_onto_function() { Parser::make_frame(); }\n"
+        "pub fn lower_case_type() { raw_db::attach_raw(); }\n"
+        "pub fn lower_case_alias() { old_db::attach_raw(); }\n"
+        "pub fn type_of_a_macro() { raw_ring::grab_ring(); }\n"
+        "pub fn type_of_a_dependency() { timeval::from_milli(); }\n"
+        "pub fn upper_case_module() { Gpu::Deep::sink_low(); }\n"
+        "pub fn module_named_like_a_type() { Gpu::Queue::submit_all(); }\n"
+        "pub fn module_of_the_crate_named_so() { crate::Gpu::Queue::submit_all(); }\n"
+        "pub fn type_in_a_module() { store::Runner::spin_up(); }\n"
+        "pub fn type_in_the_crate() { crate::store::Runner::spin_up(); }\n"
+        "pub fn inline_module_of_the_crate() { crate::Inline::lift_up(); }\n"
+        "pub mod Near { pub fn close_by() {} }\n"
+        "pub fn inline_module_of_the_file() { Near::close_by(); }\n"
+        "pub fn variant() -> Fault { Fault::Disk(1) }\n";
+    static const struct {
+        const char *source;
+        const char *name;
+        const char *label;
+        int calls;
+    } want[] = {
+        {"calls.member_onto_function", "flush_queue", "Function", 0},
+        {"calls.member_onto_field", "limit", "Field", 0},
+        {"calls.member_onto_method", "persist", "Method", 1},
+        {"calls.bare_onto_method", "sweep_all", "Method", 0},
+        {"calls.module_onto_method", "sweep_all", "Method", 0},
+        {"calls.module_onto_function", "open_gate", "Function", 1},
+        {"calls.type_onto_function", "make_frame", "Function", 0},
+        {"calls.foreign_type_onto_function", "make_frame", "Function", 0},
+        {"calls.lower_case_type", "attach_raw", "Method", 1},
+        {"calls.lower_case_alias", "attach_raw", "Method", 1},
+        {"calls.type_of_a_macro", "grab_ring", "Method", 1},
+        {"calls.type_of_a_dependency", "from_milli", "Method", 1},
+        {"calls.upper_case_module", "sink_low", "Function", 1},
+        {"calls.module_named_like_a_type", "submit_all", "Function", 1},
+        {"calls.module_of_the_crate_named_so", "submit_all", "Function", 1},
+        {"calls.type_in_a_module", "spin_up", "Function", 0},
+        {"calls.type_in_the_crate", "spin_up", "Function", 0},
+        {"calls.inline_module_of_the_crate", "lift_up", "Function", 1},
+        {"calls.inline_module_of_the_file", "close_by", "Function", 1},
+        {"calls.variant", "Disk", "Variable", -1}, /* a variant is no node */
+    };
+    enum { WANT = sizeof(want) / sizeof(want[0]), TEXTS = 5, FILES = TEXTS - 1 };
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_rust_kind_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    static const char *const rels[TEXTS] = {"Cargo.toml", "src/lib.rs", "src/store.rs",
+                                            "src/calls.rs", "src/Gpu/mod.rs"};
+    const char *const texts[TEXTS] = {"[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+                                      "pub mod Gpu;\npub mod calls;\npub mod store;\n"
+                                      "pub mod Inline { pub fn lift_up() -> u32 { 1 } }\n"
+                                      "pub fn open_gate() -> u32 { 5 }\n",
+                                      store_rs, calls_rs, gpu_rs};
+    char paths[TEXTS][512];
+    cbm_file_info_t files[FILES] = {0};
+    for (int i = 0; i < TEXTS; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", tmpdir, rels[i]);
+        if (th_write_file(paths[i], texts[i]) != 0) {
+            th_rmtree(tmpdir);
+            FAIL("fixture write failed");
+        }
+        if (i > 0) {
+            files[i - 1].path = paths[i];
+            files[i - 1].rel_path = (char *)rels[i];
+            files[i - 1].language = CBM_LANG_RUST;
+        }
+    }
+    cbm_gbuf_t *graphs[2] = {
+        run_sequential_with_lsp_cross_and_mutator("cbm_rust_kind", tmpdir, files, FILES, NULL, NULL,
+                                                  true),
+        run_parallel_with_extract_opts_and_mutator("cbm_rust_kind", tmpdir, files, FILES, 2, NULL,
+                                                   NULL, NULL, true),
+    };
+    int wrong = 0;
+    for (int route = 0; route < 2; route++) {
+        for (int i = 0; i < WANT; i++) {
+            int got = graphs[route] ? calls_from_to_label(graphs[route], want[i].source,
+                                                          want[i].name, want[i].label)
+                                    : -2;
+            if (got != want[i].calls) {
+                printf("  route %d: %s -> %s: %d calls, want %d\n", route, want[i].source,
+                       want[i].name, got, want[i].calls);
+                wrong++;
+            }
+        }
+        cbm_gbuf_free(graphs[route]);
+    }
+    th_rmtree(tmpdir);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* The bodies that a trait gives its methods, with the types of their receivers in another
+ * file. Two types have a method of each name, so a guess by name cannot be right twice.
+ * Both routes. */
+TEST(parallel_rust_trait_bodies_call_by_type) {
+    static const char store_rs[] = "pub struct Config { pub id: u32 }\n"
+                                   "impl Config {\n"
+                                   "    pub fn describe(&self) -> u32 { 1 }\n"
+                                   "    pub fn make() -> Config { Config { id: 1 } }\n"
+                                   "}\n"
+                                   "pub struct Job { pub id: u32 }\n"
+                                   "impl Job {\n"
+                                   "    pub fn describe(&self) -> u32 { 2 }\n"
+                                   "    pub fn make() -> Job { Job { id: 1 } }\n"
+                                   "}\n";
+    static const char draw_rs[] =
+        "use crate::store::{Config, Job};\n"
+        "pub trait Draw {\n"
+        "    fn blank() -> u32 { 0 }\n"
+        "    fn cleared(&self) -> u32 { Self::blank() }\n"
+        "    fn on_first(&self) -> u32 { let first = Config::make(); first.describe() }\n"
+        "    fn on_second(&self) -> u32 { let second = Job::make(); second.describe() }\n"
+        "    fn in_closure(&self, v: Vec<Job>) -> bool { v.iter().any(|j| j.describe() > 1) }\n"
+        "}\n";
+    static const struct {
+        const char *source;
+        const char *target;
+        bool calls;
+    } want[] = {
+        {"Draw.cleared", "Draw.blank", true},          {"Draw.on_first", "Config.describe", true},
+        {"Draw.on_first", "Job.describe", false},      {"Draw.on_second", "Job.describe", true},
+        {"Draw.on_second", "Config.describe", false},  {"Draw.in_closure", "Job.describe", true},
+        {"Draw.in_closure", "Config.describe", false},
+    };
+    enum { WANT = sizeof(want) / sizeof(want[0]), TEXTS = 4, FILES = TEXTS - 1 };
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_rust_trait_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    static const char *const rels[TEXTS] = {"Cargo.toml", "src/lib.rs", "src/store.rs",
+                                            "src/draw.rs"};
+    const char *const texts[TEXTS] = {"[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+                                      "pub mod draw;\npub mod store;\n", store_rs, draw_rs};
+    char paths[TEXTS][512];
+    cbm_file_info_t files[FILES] = {0};
+    for (int i = 0; i < TEXTS; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", tmpdir, rels[i]);
+        if (th_write_file(paths[i], texts[i]) != 0) {
+            th_rmtree(tmpdir);
+            FAIL("fixture write failed");
+        }
+        if (i > 0) {
+            files[i - 1].path = paths[i];
+            files[i - 1].rel_path = (char *)rels[i];
+            files[i - 1].language = CBM_LANG_RUST;
+        }
+    }
+    cbm_gbuf_t *graphs[2] = {
+        run_sequential_with_lsp_cross_and_mutator("cbm_rust_trait", tmpdir, files, FILES, NULL,
+                                                  NULL, true),
+        run_parallel_with_extract_opts_and_mutator("cbm_rust_trait", tmpdir, files, FILES, 2, NULL,
+                                                   NULL, NULL, true),
+    };
+    int wrong = 0;
+    for (int route = 0; route < 2; route++) {
+        for (int i = 0; i < WANT; i++) {
+            const cbm_gbuf_node_t *target =
+                graphs[route] ? find_unique_callable_node_by_tail(graphs[route], want[i].target)
+                              : NULL;
+            bool calls = target && has_edge_from_callable_to_node(graphs[route], want[i].source,
+                                                                  target, "CALLS");
+            if (!target || calls != want[i].calls) {
+                printf("  route %d: %s -> %s: %d, want %d\n", route, want[i].source, want[i].target,
+                       target ? calls : -1, want[i].calls);
+                wrong++;
+            }
+        }
+        cbm_gbuf_free(graphs[route]);
+    }
+    th_rmtree(tmpdir);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* #3404 (cargo's src/bin/cargo/commands/package.rs): `use cargo::ops;` binds
  * `ops` to the package's own library, which cargo's root manifest also
  * declares as `cargo = { path = "" }`. Neither makes the path external, so
@@ -5209,6 +5685,56 @@ TEST(parallel_rust_ambiguous_project_trait_keeps_no_leaf) {
     ASSERT_TRUE(node[1]);
     ASSERT_FALSE(ufcs[0]);
     ASSERT_FALSE(ufcs[1]);
+    PASS();
+}
+
+/* #600: orm_call_in_loop reaches the graph on both routes, and tells a query
+ * repeated by a loop from one that ran before it. */
+TEST(parallel_orm_call_in_loop_property_both_routes) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_orm_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/orm.py", tmpdir);
+    if (th_write_file(path, "def outside(pks):\n"
+                            "    rows = list(Model.objects.filter(active=True))\n"
+                            "    for r in rows:\n"
+                            "        do(r)\n\n\n"
+                            "def inside(pks):\n"
+                            "    for pk in pks:\n"
+                            "        do(Model.objects.get(pk=pk))\n") != 0) {
+        th_rmtree(tmpdir);
+        FAIL("fixture write failed");
+    }
+    cbm_file_info_t file = {0};
+    file.path = path;
+    file.rel_path = "orm.py";
+    file.language = CBM_LANG_PYTHON;
+    const char *project = "cbm_orm";
+    cbm_gbuf_t *graphs[2] = {run_sequential(project, tmpdir, &file, 1),
+                             run_parallel(project, tmpdir, &file, 1, 2)};
+    bool outside[2] = {false, false};
+    bool inside[2] = {false, false};
+    for (int route = 0; route < 2; route++) {
+        if (!graphs[route]) {
+            continue;
+        }
+        const cbm_gbuf_node_t *out =
+            find_unique_callable_node_by_tail(graphs[route], "orm.outside");
+        const cbm_gbuf_node_t *in = find_unique_callable_node_by_tail(graphs[route], "orm.inside");
+        outside[route] = out && out->properties_json &&
+                         strstr(out->properties_json, "\"orm_call_in_loop\":0,") != NULL;
+        inside[route] = in && in->properties_json &&
+                        strstr(in->properties_json, "\"orm_call_in_loop\":1,") != NULL;
+        cbm_gbuf_free(graphs[route]);
+    }
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(outside[0]);
+    ASSERT_TRUE(outside[1]);
+    ASSERT_TRUE(inside[0]);
+    ASSERT_TRUE(inside[1]);
     PASS();
 }
 
@@ -7724,6 +8250,7 @@ SUITE(parallel) {
     RUN_TEST(parallel_python_lsp_override_emits_lsp_strategy_edges);
     RUN_TEST(parallel_lsp_index_exact_site_beats_legacy_record_in_graph);
     RUN_TEST(parallel_lsp_index_distinct_exact_targets_fail_closed_in_graph);
+    RUN_TEST(parallel_lsp_field_rows_by_position);
     RUN_TEST(parallel_lsp_index_exact_ambiguity_does_not_fall_through_to_legacy);
     RUN_TEST(parallel_lsp_long_exact_key_never_yields_legacy_target);
     RUN_TEST(parallel_lsp_exact_index_handles_repeated_synthetic_occurrences_without_linear_scan);
@@ -7756,12 +8283,15 @@ SUITE(parallel) {
     RUN_TEST(parallel_go_cross_package_field_chain_resolves);
     RUN_TEST(parallel_cross_file_reread_preserves_unretained_edges);
     RUN_TEST(cross_file_cpp_lsp_after_crlf_string_splice_issue1546);
+    RUN_TEST(parallel_java_http_calls_issue2668);
     RUN_TEST(parallel_java_nested_interface_import);
     RUN_TEST(parallel_java_kotlin_lsp_override_cross_file_emits_lsp_strategy_edges);
     RUN_TEST(parallel_rust_external_target_contract);
     RUN_TEST(parallel_rust_external_call_path_contract);
     RUN_TEST(parallel_rust_std_path_call_never_binds_same_named_local_fn);
     RUN_TEST(parallel_rust_own_crate_path_keeps_short_name_fallback);
+    RUN_TEST(parallel_rust_name_guess_of_another_kind_is_no_call);
+    RUN_TEST(parallel_rust_trait_bodies_call_by_type);
     RUN_TEST(parallel_rust_std_trait_ufcs_binds_receiver_impl);
     RUN_TEST(parallel_rust_std_trait_ufcs_cross_file_binds_receiver_impl);
     RUN_TEST(parallel_rust_ambiguous_project_trait_keeps_no_leaf);
@@ -7783,6 +8313,7 @@ SUITE(parallel) {
     RUN_TEST(parallel_empty_files);
     RUN_TEST(parallel_args_json_no_overflow);
     RUN_TEST(parallel_wide_definition_keeps_fp_sp_bt_f14);
+    RUN_TEST(parallel_orm_call_in_loop_property_both_routes);
 
     /* Cleanup shared state */
     parity_teardown();

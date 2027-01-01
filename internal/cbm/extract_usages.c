@@ -2102,6 +2102,7 @@ static bool lexical_identifier_case_insensitive(CBMLanguage language) {
     case CBM_LANG_COBOL:
     case CBM_LANG_VHDL:
     case CBM_LANG_VB6:
+    case CBM_LANG_VISUALBASIC:
         return true;
     default:
         return false;
@@ -2834,6 +2835,8 @@ static void append_lexical_binding(WalkState *state, uint32_t scope_id, uint32_t
     binding->hides_reads = hides_reads;
     binding->hides_members = hides_members;
     binding->names_no_definition = false;
+    binding->names_local_value = false;
+    binding->names_definition = false;
     binding->js_name_byte = 0;
     binding->js_local_target = false;
     binding->js_loader = false;
@@ -2861,6 +2864,43 @@ static void java_bind_inner_member(WalkState *state, uint32_t around, TSNode cla
         append_lexical_binding(state, around, end, 0, of_object, true, false);
         state->java_inner_members = true;
     }
+}
+
+/* Fortran: whether the declaration of `node` gives it dimensions, on the name
+ * (`integer :: level(3)`) or on the whole statement (`integer, dimension(3) ::
+ * level`). Without any, `INTEGER TAX` may just as well state the result type of
+ * an external function, and `TAX(I)` calls it. */
+static bool fortran_declares_array(CBMExtractCtx *ctx, TSNode node) {
+    TSNode declarator = ts_node_parent(node);
+    if (ts_node_is_null(declarator)) {
+        return false;
+    }
+    if (strcmp(ts_node_type(declarator), "sized_declarator") == 0) {
+        /* `level(n)`: the name comes first, `n` is a read */
+        return ts_node_eq(ts_node_named_child(declarator, 0), node);
+    }
+    TSNode declaration = node;
+    enum { FORTRAN_DECLARATOR_DEPTH = 4 };
+    for (int depth = 0; depth < FORTRAN_DECLARATOR_DEPTH && !ts_node_is_null(declaration) &&
+                        strcmp(ts_node_type(declaration), "variable_declaration") != 0;
+         depth++) {
+        declaration = ts_node_parent(declaration);
+    }
+    if (ts_node_is_null(declaration) ||
+        strcmp(ts_node_type(declaration), "variable_declaration") != 0) {
+        return false;
+    }
+    uint32_t count = ts_node_named_child_count(declaration);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode child = ts_node_named_child(declaration, i);
+        if (strcmp(ts_node_type(child), "type_qualifier") == 0) {
+            const char *text = cbm_node_text(ctx->arena, child, ctx->source);
+            if (text && strncasecmp(text, "dimension", sizeof("dimension") - 1) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode node,
@@ -3048,6 +3088,18 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
     int count_before = state->lexical_binding_count;
     append_lexical_binding(state, scope_id, whole_scope ? scope->start_byte : active_start,
                            active_end, name, hides_reads, hides_members);
+    if (state->lexical_binding_count > count_before &&
+        cbm_lang_indexes_with_parens(ctx->language)) {
+        CBMLexicalBinding *binding = &state->lexical_bindings[count_before];
+        binding->names_definition =
+            import_binding || !ts_node_is_null(function_declaration) ||
+            (!ts_node_is_null(class_declaration) &&
+             /* Ada lists its variables among the class kinds */
+             strcmp(ts_node_type(class_declaration), "object_declaration") != 0);
+        binding->names_local_value =
+            !binding->names_definition &&
+            (ctx->language != CBM_LANG_FORTRAN || fortran_declares_array(ctx, node));
+    }
     if (state->lexical_binding_count > count_before && js_family_language(ctx->language)) {
         CBMLexicalBinding *binding = &state->lexical_bindings[count_before];
         binding->js_name_byte = ts_node_start_byte(node) + 1;
@@ -3058,6 +3110,39 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
             binding->js_loader =
                 js_loader_call(ctx, ts_node_child_by_field_name(decl, TS_FIELD("value")));
         }
+    }
+}
+
+/* The name `b` of `{ a: b }` or `{ a: b = 1 }` in a JS/TS object pattern. */
+static bool js_renamed_member(TSNode node, TSTreeCursor *cursor) {
+    TSNode parent = climb_parent(cursor, node);
+    if (!ts_node_is_null(parent) && strcmp(ts_node_type(parent), "assignment_pattern") == 0 &&
+        field_contains_node(parent, "left", node)) {
+        node = parent;
+        parent = climb_parent(cursor, node);
+    }
+    return !ts_node_is_null(parent) && strcmp(ts_node_type(parent), "pair_pattern") == 0 &&
+           field_contains_node(parent, "value", node);
+}
+
+/* JS family: `take` in `const { take } = api` or `function f({ take })`. The
+ * member may be a method, so a bare `take()` can still reach one: record the
+ * name for CBMCall.js_callee_unbound. It hides nothing, as before. */
+static void js_note_destructured_member(CBMExtractCtx *ctx, WalkState *state, TSNode node,
+                                        const CBMLangSpec *spec) {
+    char *name = cbm_node_text(ctx->arena, node, ctx->source);
+    if (!name || !name[0]) {
+        state->lexical_binding_tracking_failed |= !name;
+        return;
+    }
+    uint32_t current_id = active_lexical_scope_id(state);
+    uint32_t scope_id =
+        binding_is_parameter(ctx, node, spec, binding_climb_cursor(ctx, state, node))
+            ? lexical_ancestor_of_kind(state, current_id, true, false)
+            : js_binding_scope(state, current_id, js_var_binding(node));
+    const CBMLexicalScope *scope = usage_lexical_scope(state, scope_id);
+    if (scope) {
+        append_lexical_binding(state, scope_id, scope->start_byte, 0, name, false, false);
     }
 }
 
@@ -3854,12 +3939,13 @@ static void flag_js_locally_bound_callees(CBMExtractCtx *ctx, const WalkState *s
                 if (binding->scope_id != scope_id || strcmp(binding->name, name) != 0) {
                     break;
                 }
-                if (!binding->hides_reads) {
-                    continue;
-                }
                 uint32_t active_end = binding->active_end ? binding->active_end : scope->end_byte;
                 if (binding->active_start <= call->site_start_byte &&
                     call->site_start_byte < active_end) {
+                    call->js_callee_unbound = false;
+                    if (!binding->hides_reads) {
+                        continue;
+                    }
                     bound = true;
                     no_definition = no_definition && binding->names_no_definition;
                     call->js_local_target |= binding->js_local_target;
@@ -3944,6 +4030,42 @@ static void dart_finalize_call_bindings(CBMExtractCtx *ctx, WalkState *state) {
     }
 }
 
+/* Languages that index with parentheses: whether the nearest scope that binds
+ * `name` at `position` binds it to a variable or a parameter. A nested function
+ * or an import of that name is a target, so the call keeps its edge. VB6 has
+ * neither and is answered by name_locally_bound. */
+static bool paren_index_names_value(CBMExtractCtx *ctx, WalkState *state, const char *name,
+                                    uint32_t position) {
+    const char *key = lexical_binding_key(ctx, state, name);
+    uint32_t scope_id = key ? lexical_scope_at(state, position) : 0;
+    int remaining = state->lexical_scope_count;
+    while (scope_id != 0 && remaining-- > 0) {
+        const CBMLexicalScope *scope = usage_lexical_scope(state, scope_id);
+        if (!scope || scope->kind == CBM_LEXICAL_SCOPE_MODULE) {
+            return false;
+        }
+        bool value = false;
+        for (int b = lexical_binding_lower_bound(state, scope_id, key);
+             b < state->lexical_binding_count; b++) {
+            const CBMLexicalBinding *binding = &state->lexical_bindings[b];
+            if (binding->scope_id != scope_id || strcmp(binding->name, key) != 0) {
+                break;
+            }
+            if (binding->names_definition) {
+                return false;
+            }
+            uint32_t end = binding->active_end ? binding->active_end : scope->end_byte;
+            value = value || (binding->names_local_value && binding->active_start <= position &&
+                              position < end);
+        }
+        if (value) {
+            return true;
+        }
+        scope_id = scope->lookup_parent_id;
+    }
+    return false;
+}
+
 /* VB6: whether a local or a parameter of the enclosing procedure binds `name`
  * at `position` (a module-level declaration does not). */
 static bool name_locally_bound(CBMExtractCtx *ctx, WalkState *state, const char *name,
@@ -3963,8 +4085,24 @@ static bool name_locally_bound(CBMExtractCtx *ctx, WalkState *state, const char 
  * body (`Load = x` in Function Load) is its return value: no local binds it, so
  * that write is left as it was (flag_local_writes). When binding tracking failed nothing is
  * flagged: the resolver then answers as before. */
-static void vb6_flag_local_bindings(CBMExtractCtx *ctx, WalkState *state) {
-    if (ctx->language != CBM_LANG_VB6 || state->lexical_binding_tracking_failed) {
+/* Whether a call's occurrence starts with its bare callee: `level(i)`. A
+ * constructor (`New Level()`) and a member call on the own object
+ * (`Me.Level()`) carry the bare word as their callee too, but their
+ * occurrence starts with `New` or `Me`, and a local of the same name, which
+ * VB.NET compares without case, says nothing about them. */
+static bool paren_index_site_is_bare_name(const CBMExtractCtx *ctx, const CBMCall *call) {
+    size_t n = strlen(call->callee_name);
+    size_t at = call->site_start_byte;
+    if (!ctx->source || ctx->source_len < 0 || at + n > (size_t)ctx->source_len ||
+        strncasecmp(ctx->source + at, call->callee_name, n) != 0) {
+        return false;
+    }
+    char next = at + n < (size_t)ctx->source_len ? ctx->source[at + n] : '\0';
+    return !isalnum((unsigned char)next) && next != '_';
+}
+
+static void flag_paren_index_bindings(CBMExtractCtx *ctx, WalkState *state) {
+    if (!cbm_lang_indexes_with_parens(ctx->language) || state->lexical_binding_tracking_failed) {
         return;
     }
     for (int i = state->call_start_index; i < ctx->result->calls.count; i++) {
@@ -3972,7 +4110,10 @@ static void vb6_flag_local_bindings(CBMExtractCtx *ctx, WalkState *state) {
         const char *name = call->callee_name;
         if (name && name[0] && !strchr(name, '.') && call->site_end_byte != 0) {
             call->callee_is_locally_bound =
-                name_locally_bound(ctx, state, name, call->site_start_byte);
+                ctx->language == CBM_LANG_VB6
+                    ? name_locally_bound(ctx, state, name, call->site_start_byte)
+                    : paren_index_site_is_bare_name(ctx, call) &&
+                          paren_index_names_value(ctx, state, name, call->site_start_byte);
         }
     }
 }
@@ -3993,6 +4134,37 @@ static void flag_local_writes(CBMExtractCtx *ctx, WalkState *state) {
     }
 }
 
+/* A parameter or a local that hides an imported constant is not that constant
+ * (#1147): the URL that names it is dropped. */
+static void drop_hidden_url_refs(CBMExtractCtx *ctx, const WalkState *state) {
+    for (int i = 0; i < ctx->result->call_url_refs.count; i++) {
+        CBMCallUrlRef *ref = &ctx->result->call_url_refs.items[i];
+        if (ref->call_index < (uint32_t)state->call_start_index) {
+            continue;
+        }
+        uint32_t pos = ctx->result->calls.items[ref->call_index].site_start_byte;
+        const char *p = ref->url;
+        while (p && (p = strstr(p, "{@")) != NULL) {
+            p += PAIR_LEN;
+            const char *name = cbm_arena_strndup(ctx->arena, p, strcspn(p, ".}"));
+            const CBMLexicalScope *scope =
+                name ? lexical_binding_scope_at(state, lexical_scope_at(state, pos), name, pos,
+                                                false)
+                     : NULL;
+            if (scope && scope->kind != CBM_LEXICAL_SCOPE_MODULE) {
+                ref->url = NULL;
+                break;
+            }
+        }
+    }
+}
+
+/* `Part` of `<Ns.Part />` is no name of the file, so none that the file binds is meant. Only
+ * such a use is marked before the bindings are looked up (handle_usages). */
+static bool usage_is_element_part(const CBMUsage *usage) {
+    return usage->semantic_reference_blocked && usage->semantic_reference_local_shadow;
+}
+
 void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
     if (!ctx || !state) {
         return;
@@ -4004,15 +4176,23 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
     note_binding_ends(state);
     if (js_family_language(ctx->language)) {
         if (state->lexical_binding_tracking_failed) {
-            for (int i = state->call_start_index; i < ctx->result->calls.count; ++i)
+            for (int i = state->call_start_index; i < ctx->result->calls.count; ++i) {
                 ctx->result->calls.items[i].js_producer_call = 0;
+                ctx->result->calls.items[i].js_callee_unbound = false;
+            }
         } else {
             flag_js_locally_bound_callees(ctx, state);
+            drop_hidden_url_refs(ctx, state);
         }
     }
     for (int i = state->usage_start_index; i < ctx->result->usages.count; i++) {
         CBMUsage *usage = &ctx->result->usages.items[i];
-        if (!usage->ref_name || !usage->ref_name[0]) {
+        if (!usage->ref_name || !usage->ref_name[0] || usage_is_element_part(usage)) {
+            continue;
+        }
+        /* VB.NET: `M.Attachments` reads a member, whatever local a name
+         * without case matches (a parameter `attachments`). */
+        if (ctx->language == CBM_LANG_VISUALBASIC && usage->is_member_access) {
             continue;
         }
         const char *name = lexical_binding_key(ctx, state, usage->ref_name);
@@ -4033,7 +4213,7 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
     }
 
     dart_finalize_call_bindings(ctx, state);
-    vb6_flag_local_bindings(ctx, state);
+    flag_paren_index_bindings(ctx, state);
     flag_local_writes(ctx, state);
 
     /* Allocation failure must never widen textual fallback. Exact semantic
@@ -4042,6 +4222,9 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
     if (state->lexical_binding_tracking_failed) {
         for (int i = state->usage_start_index; i < ctx->result->usages.count; i++) {
             CBMUsage *usage = &ctx->result->usages.items[i];
+            if (usage_is_element_part(usage)) {
+                continue;
+            }
             usage->semantic_reference_blocked = true;
             const CBMLexicalScope *scope = usage_lexical_scope(state, usage->lexical_scope_id);
             usage->semantic_reference_local_shadow =
@@ -4239,6 +4422,10 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
     }
     if (js_family_language(ctx->language) && strcmp(ts_node_type(node), "call_expression") == 0)
         js_note_factory(ctx, state, node);
+    if (js_family_language(ctx->language) &&
+        strcmp(ts_node_type(node), "shorthand_property_identifier_pattern") == 0) {
+        js_note_destructured_member(ctx, state, node, spec);
+    }
     bool reference_node = is_reference_node(node, ctx->language);
     const CBMOccurrenceSpec *occurrence = &occurrence_specs[ctx->language];
     bool possible_binding_leaf =
@@ -4257,6 +4444,24 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
         (!ts_node_is_null(state->callee_expr) && ts_node_eq(node, state->callee_expr)) ||
         (!ts_node_is_null(state->callee_leaf) && ts_node_eq(node, state->callee_leaf));
     if (exact_callee) {
+        if (state->invocation_kind == CBM_INVOCATION_ELEMENT &&
+            ts_node_eq(node, state->callee_leaf)) {
+            /* `Part` of `<Ns.Part />`: a use where the resolver knows its definition,
+             * and never one by its name. */
+            CBMUsage usage = {.ref_name = reference_name(ctx, node),
+                              .enclosing_func_qn = state->enclosing_func_qn,
+                              .lexical_scope_id = usage_lexical_scope_id_for_node(ctx, state, node),
+                              .site_start_byte = ts_node_start_byte(node),
+                              .site_end_byte = ts_node_end_byte(node),
+                              .kind = CBM_USAGE_VALUE,
+                              .may_be_call_reference = true,
+                              .semantic_reference_blocked = true,
+                              .semantic_reference_local_shadow = true};
+            if (usage.ref_name && usage.ref_name[0]) {
+                cbm_usages_push(&ctx->result->usages, ctx->arena, usage);
+            }
+            return;
+        }
         if (reference_node && state->invocation_kind == CBM_INVOCATION_CALLABLE_REFERENCE) {
             char *name = reference_name(ctx, node);
             if (name && name[0] && !cbm_is_keyword(name, ctx->language)) {
@@ -4310,6 +4515,10 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
     }
     if (!reference_node) {
         return;
+    }
+    if (js_family_language(ctx->language) &&
+        js_renamed_member(node, binding_climb_cursor(ctx, state, node))) {
+        js_note_destructured_member(ctx, state, node, spec);
     }
     if (is_write_occurrence(ctx, node, spec, state)) {
         if (ctx->language == CBM_LANG_OBJECTSCRIPT_UDL ||

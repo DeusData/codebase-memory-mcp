@@ -159,6 +159,9 @@ int cbm_gbuf_delete_unreferenced(cbm_gbuf_t *gb, const char *label, const char *
  * never makes it. */
 int cbm_gbuf_delete_edgeless(cbm_gbuf_t *gb, const char *label);
 
+/* Set the file of node `id`; nothing else of the node changes. */
+void cbm_gbuf_set_file_path(cbm_gbuf_t *gb, int64_t id, const char *file_path);
+
 /* Bulk-load all nodes and edges for a project from an existing SQLite DB
  * into this graph buffer. Returns 0 on success. */
 int cbm_gbuf_load_from_db(cbm_gbuf_t *gb, const char *db_path, const char *project);
@@ -201,7 +204,11 @@ void cbm_gbuf_note_handler(cbm_gbuf_t *gb, int64_t source_id, int64_t route_id,
  * (cbm_gbuf_insert_edge) unmarks the stand-in, which is then written. Returns
  * the edge's temp ID, 0 on error. */
 int64_t cbm_gbuf_insert_standin_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
-                                     const char *type);
+                                     const char *type, const char *properties_json);
+
+/* Take every stand-in edge out again, for a reader that needs them only while
+ * it runs. */
+void cbm_gbuf_drop_standin_edges(cbm_gbuf_t *gb);
 
 /* True when `edge` was inserted as a stand-in. */
 bool cbm_gbuf_edge_is_standin(const cbm_gbuf_t *gb, const cbm_gbuf_edge_t *edge);

@@ -321,10 +321,18 @@ typedef struct {
  * walker's life: the answers it keeps carry the flag. */
 typedef bool (*CBMMemberLocal)(void *ctx, const char *type_qn);
 
+/* The type of the property `name` that the type declares itself, or NULL. An engine with
+ * an index of its own sets it; otherwise the type's field_names are scanned. They list
+ * the names in both cases: a large group of members is asked through an index of them.
+ * Set before the first lookup and fixed for the walker's life. */
+typedef const CBMType *(*CBMMemberField)(void *ctx, const char *type_qn, const char *name);
+
 typedef struct {
     uint64_t work; /* steps read, orders built, index entries made: the counted growth unit */
     CBMMemberLocal local; /* optional, see CBMMemberLocal */
     void *local_ctx;
+    CBMMemberField field; /* optional, see CBMMemberField */
+    void *field_ctx;
     CBMMemberOrders *orders;
     void *state; /* answers kept across lookups, the frame stack, indexes (member_walk.c) */
     /* COLLECT / HIDE_BY_SIGNATURE: every hit of the last lookup. */

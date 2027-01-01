@@ -272,6 +272,11 @@ TEST(lang_ext_elm) {
     PASS();
 }
 TEST(lang_ext_fortran) {
+    static const char *const exts[] = {".f",   ".for", ".ftn", ".f77", ".fpp",
+                                       ".F",   ".FOR", ".F77", ".FPP"};
+    for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
+        ASSERT_EQ(cbm_language_for_extension(exts[i]), CBM_LANG_FORTRAN);
+    }
     ASSERT_EQ(cbm_language_for_extension(".f90"), CBM_LANG_FORTRAN);
     PASS();
 }

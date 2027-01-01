@@ -43,4 +43,22 @@ const char *cbm_url_fold_call_raw(CBMExtractCtx *ctx, TSNode arg);
  * value (CBMCallArg.value). */
 const char *cbm_url_fold_exact(CBMExtractCtx *ctx, TSNode arg);
 
+/* --- constants of another module (JS/TS, #1147) ----------------------- */
+
+/* The fold of a call's URL argument with each imported name left as a
+ * reference (CBMCallUrlRef), or NULL when it names none. */
+const char *cbm_url_fold_import_ref(CBMExtractCtx *ctx, TSNode arg);
+
+/* Give the definition of each module-level constant its URLs
+ * (CBM_PROP_URL_CONSTANTS). Runs once the unified walk has read them. */
+void cbm_url_fold_export_constants(CBMExtractCtx *ctx);
+
+/* The value of the imported constant `name` ("NAME" or "NAME.KEY"). */
+typedef bool (*cbm_url_constant_fn)(const void *ud, const char *name, char *out, size_t out_sz);
+
+/* Fill in the references of `url`, by the rules of cbm_url_fold_call_url. False
+ * when none is known, or when what is left is no URL. */
+bool cbm_url_fold_resolve_refs(const char *url, cbm_url_constant_fn constant, const void *ud,
+                               char *out, size_t out_sz);
+
 #endif /* CBM_EXTRACT_URL_FOLD_H */

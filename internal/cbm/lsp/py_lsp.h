@@ -328,6 +328,10 @@ CBMPyBaseIndex *cbm_py_base_index_new(const CBMFileResult *r, const char *module
 void cbm_py_base_index_free(CBMPyBaseIndex *ix);
 CBMPyBaseBinding cbm_py_base_binding_ix(const CBMPyBaseIndex *ix, const CBMDefinition *d,
                                         const char *bname, const CBMPyNamespaceFact **import);
+/* Whether the definition `d` reads `name` (of its decorator) as a class or
+ * function the module itself defines: the last binding of the name before d's
+ * own statement, by the order the base-binding rule uses. */
+bool cbm_py_reads_own_def_ix(const CBMPyBaseIndex *ix, const CBMDefinition *d, const char *name);
 const char *cbm_py_typing_spelling_ix(const CBMPyBaseIndex *ix, const char *spelling);
 /* The module-level definitions of `name`, by line (file order on a tie). */
 int cbm_py_base_index_module_defs(const CBMPyBaseIndex *ix, const char *name,

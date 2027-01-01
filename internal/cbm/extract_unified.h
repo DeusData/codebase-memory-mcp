@@ -55,6 +55,7 @@ typedef enum {
     CBM_INVOCATION_NONE = 0,
     CBM_INVOCATION_PRIMARY,
     CBM_INVOCATION_CALLABLE_REFERENCE,
+    CBM_INVOCATION_ELEMENT, /* `<Ns.Part />`: Part is what it names, by proof only */
 } CBMInvocationKind;
 
 typedef struct {
@@ -99,6 +100,8 @@ typedef struct {
     bool prev_dart_in_member_body;
     int prev_loop_depth;
     int prev_branch_depth;
+    uint32_t prev_loop_body_start;
+    uint32_t prev_loop_body_end;
     bool prev_vb6_with_other;
     bool prev_vb6_with_outer;
     uint32_t prev_vb6_with_value_end;
@@ -139,6 +142,8 @@ typedef struct {
      * (`const [open, setOpen] = useState()`). No project definition carries
      * the name through this binding, so a bare call of it cannot be placed by
      * short name. Before `name`, it sits in the padding after active_end. */
+    bool names_local_value; // languages that index with `name(i)`: a variable or a parameter
+    bool names_definition;  // a function, a class or an import of that name
     bool names_no_definition;
     bool js_local_target : 1;
     bool js_loader : 1;
@@ -245,6 +250,11 @@ typedef struct {
     bool inside_import;                 // within an import_node_types subtree
     int loop_depth;                     // count of enclosing loop scopes (for bottleneck metrics)
     int branch_depth;                   // count of enclosing branch scopes
+    /* Byte span of the enclosing loop body: the outermost one around the walk,
+     * or, before any body is entered, that of the loop whose header it is in.
+     * Empty outside loops. Saved per frame. */
+    uint32_t loop_body_start;
+    uint32_t loop_body_end;
     /* Dart: the walk is inside a member's body (the body after a
      * method_signature), where the parameters and locals around a call are
      * modelled; class-level code (a field initialiser, a constructor's

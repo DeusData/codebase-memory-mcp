@@ -11,6 +11,7 @@
 #include "helpers.h"
 #include "lang_specs.h"
 #include "extract_unified.h"
+#include "extract_url_fold.h"
 #include "lsp/go_lsp.h"
 #include "lsp/c_lsp.h"
 #include "lsp/php_lsp.h"
@@ -429,6 +430,33 @@ const char *cbm_vb_call_receiver_type(const CBMFileResult *result, int call_inde
             return result->vb_call_receivers.items[mid].receiver_type;
         }
         if (have < (uint32_t)call_index) {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return NULL;
+}
+
+void cbm_call_url_ref_push(CBMCallUrlRefArray *arr, CBMArena *a, uint32_t call_index,
+                           const char *url) {
+    if (!url) {
+        return;
+    }
+    GROW_ARRAY(arr, a);
+    arr->items[arr->count++] = (CBMCallUrlRef){call_index, url};
+}
+
+const char *cbm_call_url_ref(const CBMFileResult *result, int call_index) {
+    int lo = 0;
+    int hi = result && call_index >= 0 ? result->call_url_refs.count - 1 : -1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        const CBMCallUrlRef *ref = &result->call_url_refs.items[mid];
+        if (ref->call_index == (uint32_t)call_index) {
+            return ref->url;
+        }
+        if (ref->call_index < (uint32_t)call_index) {
             lo = mid + 1;
         } else {
             hi = mid - 1;
@@ -1230,6 +1258,136 @@ static bool is_alloc_name(const char *n) {
                                       "append",  "push_back", "emplace_back", "concat", "strcat",
                                       "strncat", "push",      "pushback",     NULL};
     return name_in_set(n, set);
+}
+
+static bool name_is_span(const char *name, const char *s, size_t len) {
+    return strlen(name) == len && strncmp(s, name, len) == 0;
+}
+
+static bool span_in_set(const char *s, size_t len, const char *const *set) {
+    for (; *set; set++) {
+        if (name_is_span(*set, s, len)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool span_ends_with(const char *s, size_t len, const char *suffix) {
+    size_t n = strlen(suffix);
+    return len >= n && strncmp(s + len - n, suffix, n) == 0;
+}
+
+// The identifier that ends just before `end` in `text` ("objects" for the '.'
+// before "get" in "Model.objects.get"). Its length is 0 when a call result or a
+// subscript stands there, so only the first call of a method chain has one.
+static size_t segment_before(const char *text, const char *end, const char **out) {
+    const char *p = end;
+    while (p > text && (isalnum((unsigned char)p[-1]) || p[-1] == '_')) {
+        p--;
+    }
+    *out = p;
+    return (size_t)(end - p);
+}
+
+// Whether a call starts an ORM query, judged by its receiver together with the
+// method: `get`, `filter` and `execute` alone name far too much. Known are
+// Django managers and querysets, SQLAlchemy sessions, Prisma clients, and the
+// finders of model classes and repositories (Sequelize, Mongoose, TypeORM,
+// Spring Data). Case-sensitive, as these names are.
+static bool is_orm_call(const CBMCall *c) {
+    static const char *const queryset[] = {"aggregate",
+                                           "all",
+                                           "annotate",
+                                           "bulk_create",
+                                           "bulk_update",
+                                           "count",
+                                           "create",
+                                           "distinct",
+                                           "exclude",
+                                           "exists",
+                                           "filter",
+                                           "first",
+                                           "get",
+                                           "get_or_create",
+                                           "in_bulk",
+                                           "last",
+                                           "only",
+                                           "order_by",
+                                           "prefetch_related",
+                                           "raw",
+                                           "select_related",
+                                           "update_or_create",
+                                           "values",
+                                           "values_list",
+                                           NULL};
+    static const char *const querysets[] = {"qs", "queryset", NULL};
+    static const char *const model_vars[] = {"cls", "model", NULL};
+    static const char *const session[] = {"execute", "query",          "scalar", "scalars",
+                                          "stream",  "stream_scalars", NULL};
+    static const char *const prisma[] = {"aggregate",
+                                         "count",
+                                         "create",
+                                         "createMany",
+                                         "delete",
+                                         "deleteMany",
+                                         "findFirst",
+                                         "findFirstOrThrow",
+                                         "findMany",
+                                         "findUnique",
+                                         "findUniqueOrThrow",
+                                         "groupBy",
+                                         "update",
+                                         "updateMany",
+                                         "upsert",
+                                         NULL};
+    static const char *const finders[] = {
+        "findAll",   "findAllById",   "findAndCount",      "findAndCountAll",
+        "findBy",    "findById",      "findByIdAndDelete", "findByIdAndUpdate",
+        "findByPk",  "findOne",       "findOneAndDelete",  "findOneAndUpdate",
+        "findOneBy", "findOneOrFail", "findOrCreate",      NULL};
+
+    const char *text = c->callee_name;
+    const char *dot = strrchr(text, '.');
+    if (!dot) {
+        return false;
+    }
+    const char *method = dot + 1;
+    const char *recv = NULL;
+    size_t len = segment_before(text, dot, &recv);
+    if (len == 0) {
+        return false;
+    }
+    const char *owner = NULL; // the segment before the receiver: Model in Model.objects
+    size_t owner_len = recv > text && recv[-1] == '.' ? segment_before(text, recv - 1, &owner) : 0;
+
+    if (name_is_span("objects", recv, len)) {
+        // `self.objects` is as likely a plain container as a manager.
+        return owner_len > 0 &&
+               (isupper((unsigned char)owner[0]) || span_in_set(owner, owner_len, model_vars)) &&
+               span_in_set(method, strlen(method), queryset);
+    }
+    if (span_in_set(recv, len, querysets) || span_ends_with(recv, len, "_qs") ||
+        span_ends_with(recv, len, "_queryset")) {
+        return span_in_set(method, strlen(method), queryset);
+    }
+    if (span_ends_with(recv, len, "session") || name_is_span("Session", recv, len)) {
+        // session.get(User, pk) loads a row; an HTTP session's get takes a URL.
+        if (strcmp(method, "get") == 0) {
+            bool two = c->arg_count > 1 && !c->args[0].keyword && !c->args[1].keyword;
+            const char *arg = two ? c->args[0].expr : NULL;
+            const char *leaf = arg ? strrchr(arg, '.') : NULL;
+            leaf = leaf ? leaf + 1 : arg;
+            return leaf && isupper((unsigned char)leaf[0]);
+        }
+        return span_in_set(method, strlen(method), session);
+    }
+    if (owner_len > 0 && name_is_span("prisma", owner, owner_len)) {
+        return span_in_set(method, strlen(method), prisma);
+    }
+    return (isupper((unsigned char)recv[0]) || span_ends_with(recv, len, "Repository") ||
+            span_ends_with(recv, len, "repository")) &&
+           span_in_set(method, strlen(method), finders);
 }
 
 // Extract the receiver identifier from a def's receiver text — Go's
@@ -3788,7 +3946,7 @@ static bool cbm_restore_namespace_node(cbm_ns_restore_t *st, TSNode node, const 
     }
     uint32_t lo = st->pp->original_line_by_expanded_line[first];
     uint32_t hi = st->pp->original_line_by_expanded_line[last];
-    const char *text = cbm_node_text(ctx->arena, name, ctx->source);
+    char *text = cbm_node_text(ctx->arena, name, ctx->source);
     uint32_t line = first;
     if (!lo || !hi || !text || !text[0] ||
         !cbm_line_spells_namespace(st->source, st->source_len, lo, text) ||
@@ -3798,8 +3956,9 @@ static bool cbm_restore_namespace_node(cbm_ns_restore_t *st, TSNode node, const 
         return false;
     }
     /* The QN the definition walk gives the members (compute_class_qn). */
-    *members = scope ? cbm_arena_sprintf(ctx->arena, "%s.%s", scope, text)
-                     : cbm_fqn_compute_source_lang(ctx->arena, ctx->project, ctx->rel_path, text,
+    const char *path = cbm_cpp_namespace_segments(ctx->arena, text);
+    *members = scope ? cbm_arena_sprintf(ctx->arena, "%s.%s", scope, path)
+                     : cbm_fqn_compute_source_lang(ctx->arena, ctx->project, ctx->rel_path, path,
                                                    ctx->language);
     size_t fixed = ctx->result->module_qn ? strlen(ctx->result->module_qn) : 0;
     if (!*members || fixed == 0 || strncmp(*members, ctx->result->module_qn, fixed) != 0 ||
@@ -4221,7 +4380,86 @@ const char *cbm_c_mask_crlf_splices(CBMArena *a, const char *source, int source_
     return out ? out : source;
 }
 
-/* The bytes the grammar parses. PHP that leaves PHP mode (`?> markup <?php`)
+/* A copy of `source` to rewrite in place, NUL-terminated; NULL on failure. */
+static char *parse_view_copy(CBMArena *a, const char *source, int source_len) {
+    char *view = (char *)cbm_arena_alloc(a, (size_t)source_len + SKIP_ONE);
+    if (view) {
+        memcpy(view, source, (size_t)source_len);
+        view[source_len] = '\0';
+    }
+    return view;
+}
+
+enum { FORTRAN_CONTINUATION_COLUMN = 5 }; /* column 6, counted from 0 */
+
+/* Fixed-form Fortran keeps columns 1 to 5 for labels and comment marks. A line
+ * whose text starts there with a letter that is no comment mark, or that ends
+ * in the `&` of free form, says the file is free form, whatever its extension
+ * (CP2K names free-form files `.F`). */
+static bool fortran_is_fixed_form(const char *source, int source_len) {
+    bool marks = false;
+    for (int i = 0; i < source_len;) {
+        int end = i;
+        while (end < source_len && source[end] != '\n') {
+            end++;
+        }
+        int last = end;
+        while (last > i && isspace((unsigned char)source[last - 1])) {
+            last--;
+        }
+        int first = i;
+        while (first < last && source[first] == ' ') {
+            first++;
+        }
+        char c = i < last ? source[i] : ' ';
+        bool comment = c == 'C' || c == 'c' || c == '*' || (first < last && source[first] == '!');
+        if (first < last && !comment && c != '#') {
+            if (first - i < FORTRAN_CONTINUATION_COLUMN && isalpha((unsigned char)source[first])) {
+                return false;
+            }
+            if (source[last - 1] == '&' && last - i <= 72) {
+                return false;
+            }
+        }
+        marks = marks || c == 'C' || c == 'c' || c == '*' ||
+                (first - i == FORTRAN_CONTINUATION_COLUMN && first < last && source[first] != '!');
+        i = end + SKIP_ONE;
+    }
+    return marks;
+}
+
+/* The grammar reads free form. In a fixed-form file a comment line starts with
+ * C, c or * in column 1, and `C     CALL OLD(N)` became a call; each such mark
+ * becomes `!`, and any continuation mark in column 6 becomes `&`. */
+static const char *fortran_mask_fixed_form(CBMArena *a, const char *source, int source_len) {
+    if (!a || !source || !fortran_is_fixed_form(source, source_len)) {
+        return source;
+    }
+    char *view = parse_view_copy(a, source, source_len);
+    if (!view) {
+        return source;
+    }
+    for (int i = 0; i < source_len;) {
+        int end = i;
+        while (end < source_len && source[end] != '\n') {
+            end++;
+        }
+        if (source[i] == 'C' || source[i] == 'c' || source[i] == '*') {
+            view[i] = '!';
+        } else if (end - i > FORTRAN_CONTINUATION_COLUMN &&
+                   strncmp(source + i, "     ", FORTRAN_CONTINUATION_COLUMN) == 0) {
+            char mark = source[i + FORTRAN_CONTINUATION_COLUMN];
+            if (!isspace((unsigned char)mark) && mark != '0' && mark != '!') {
+                view[i + FORTRAN_CONTINUATION_COLUMN] = '&';
+            }
+        }
+        i = end + SKIP_ONE;
+    }
+    return view;
+}
+
+/* The bytes the grammar parses. Fixed-form Fortran is rewritten to the free
+ * form its grammar reads. PHP that leaves PHP mode (`?> markup <?php`)
  * is parsed with its markup blanked (#2000), and a C-family line splice before
  * a CRLF is rewritten (#1546); both rewrites keep the length and every line
  * break, so offsets and line numbers still refer to the file on disk. Every
@@ -4233,6 +4471,9 @@ static const char *extract_parse_bytes(CBMArena *a, CBMLanguage language, const 
     }
     if (c_splice_lang(language)) {
         return cbm_c_mask_crlf_splices(a, source, source_len);
+    }
+    if (language == CBM_LANG_FORTRAN) {
+        return fortran_mask_fixed_form(a, source, source_len);
     }
     return source;
 }
@@ -5677,6 +5918,7 @@ static CBMFileResult *extract_file_ex_body(
     }
     cbm_test_declarations_finish(&ctx);
     cbm_extract_imports(&ctx);
+    cbm_js_settle_shared_members(&ctx);
     cbm_extract_python_namespace_facts(&ctx);
     // The scope facts (extract_scope.c) step on the unified walk's cursor: one
     // traversal of the tree for both. Begin reads the file's definitions and
@@ -5695,6 +5937,7 @@ static CBMFileResult *extract_file_ex_body(
         cbm_scope_walk_tree(scope);
     }
     cbm_scope_end(scope);
+    cbm_url_fold_export_constants(&ctx);
     cbm_swift_type_imports(result, language);
     cbm_go_grpc_types(result, source, source_len, language);
     cbm_py_grpc_types(result, source, source_len, language);
@@ -5900,6 +6143,9 @@ static CBMFileResult *extract_file_ex_body(
                     }
                     for (int i = usages_before; i < result->usages.count; i++) {
                         result->usages.items[i].source_origin = CBM_SOURCE_ORIGIN_PREPROCESSED;
+                    }
+                    for (int i = rw_before; i < result->rw.count; i++) {
+                        result->rw.items[i].source_origin = CBM_SOURCE_ORIGIN_PREPROCESSED;
                     }
 
                     // Also run LSP on expanded source for additional type-resolved
@@ -6416,6 +6662,9 @@ static CBMFileResult *extract_file_ex_body(
         }
         if (in_loop && is_alloc_name(callee_short)) {
             d->alloc_in_loop++; // repeated allocation/append inside a loop
+        }
+        if (c->in_loop_body && is_orm_call(c)) {
+            d->orm_call_in_loop++; // N+1: one query per iteration
         }
     }
 

@@ -10,6 +10,7 @@
 #include "pipeline/pipeline_internal.h" /* cbm_python_import_binding_contradicts (#2127) */
 #include "cbm.h"     /* cbm_extract_test_mark_typed_only */
 #include "sqlite3.h" /* the indexed graph, read back */
+#include "store/store.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -2713,9 +2714,16 @@ TEST(call_onto_field_follows_language_and_shape) {
     ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "text.size", "Field", "src/a.h",
                                          "p.src.b.main", "p.src.a.Box.size", NULL),
               CBM_FIELD_CALL_BY_OWNER);
-    /* The same language as the Field keeps its resolution too. */
+    /* Go: `s.fn()` calls what the field holds; a bare `stop()` names a local. */
     ASSERT_EQ(
         cbm_call_onto_field_policy(CBM_LANG_GO, "s.fn", "Field", "pkg/s.go", NULL, NULL, NULL),
+        CBM_FIELD_CALL_KEEP);
+    ASSERT_EQ(
+        cbm_call_onto_field_policy(CBM_LANG_GO, "stop", "Field", "pkg/s.go", NULL, NULL, NULL),
+        CBM_FIELD_CALL_DROP);
+    /* The same language as the Field keeps its resolution too. */
+    ASSERT_EQ(
+        cbm_call_onto_field_policy(CBM_LANG_JAVA, "run", "Field", "src/A.java", NULL, NULL, NULL),
         CBM_FIELD_CALL_KEEP);
     /* VB.NET writes indexing like a call: `items(0)` on a Field references it
      * (a USAGE, as C#'s `items[0]`), it calls nothing. */
@@ -2738,6 +2746,30 @@ TEST(call_onto_field_follows_language_and_shape) {
  * by a weak name-only pick is a phantom (`list.Add(x)` bound
  * CmHomeConstBase.ADD — 6,115 bogus USAGE edges); bare indexing and
  * receiver/module-aware binds keep their USAGE. */
+TEST(cpp_field_type_says_whether_it_can_be_called) {
+    ASSERT_FALSE(cbm_cpp_field_type_callable("Array1D<double>"));
+    ASSERT_FALSE(cbm_cpp_field_type_callable("const Array2D<std::pair<int, int>> &"));
+    ASSERT_FALSE(cbm_cpp_field_type_callable("std::vector<std::function<void()>>"));
+    ASSERT_FALSE(cbm_cpp_field_type_callable("unsigned long"));
+    ASSERT_FALSE(cbm_cpp_field_type_callable("mutable int"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable("void (*)(int)"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable("std::vector<int> (*)(int)"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable("std::function<void(int)>"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable("llvm::function_ref<bool(int)>"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable("folly::Function<void()>"));
+    /* A name behind the arguments is a plain name, and so is a text cut off. */
+    ASSERT_TRUE(cbm_cpp_field_type_callable("Traits<int>::Callback"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable("const Traits<std::pair<int, int>>::Callback &"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable("Array1D<std::pair<int"));
+    ASSERT_FALSE(cbm_cpp_field_type_callable("Array1D<std::pair<int, a::b>>"));
+    /* A plain name may be a typedef of a function type. */
+    ASSERT_TRUE(cbm_cpp_field_type_callable("close_cb"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable("interval_t"));
+    ASSERT_TRUE(cbm_cpp_field_type_callable(""));
+    ASSERT_TRUE(cbm_cpp_field_type_callable(NULL));
+    PASS();
+}
+
 TEST(visual_basic_member_call_onto_field_drops_weak_name_picks) {
     ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "list.Add", "Field", "src/a.vb",
                                          NULL, NULL, "suffix_match"),
@@ -5762,6 +5794,1332 @@ TEST(import_reach_ends_at_segments) {
     PASS();
 }
 
+/* The calls (or references) of one file, "<caller QN from the file stem on>><callee name>",
+ * sorted and joined with spaces. */
+static void jsc_edges(const char *db, const char *type, const char *file, const char *stem,
+                      char *out, size_t cap) {
+    sqlite3 *h = NULL;
+    sqlite3_stmt *st = NULL;
+    out[0] = '\0';
+    if (sqlite3_open_v2(db, &h, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(
+            h,
+            "SELECT group_concat(x, ' ') FROM (SELECT DISTINCT substr(s.qualified_name, "
+            "instr(s.qualified_name, ?3) + 1) || '>' || t.name AS x FROM edges e JOIN nodes s ON "
+            "s.id = e.source_id JOIN nodes t ON t.id = e.target_id WHERE e.type = ?1 AND "
+            "s.file_path = ?2 ORDER BY x)",
+            -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, type, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, file, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 3, stem, -1, SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_ROW && sqlite3_column_text(st, 0)) {
+            snprintf(out, cap, "%s", (const char *)sqlite3_column_text(st, 0));
+        }
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(h);
+}
+
+static bool jsc_expect(const char *db, const char *type, const char *file, const char *stem,
+                       const char *want) {
+    char got[CBM_SZ_2K];
+    jsc_edges(db, type, file, stem, got, sizeof(got));
+    if (strcmp(got, want) != 0) {
+        printf("\n  %s %s\n    want %s\n    got  %s", file, type, want, got);
+        return false;
+    }
+    return true;
+}
+
+static const char JSC_SERVICES[] = "export function load() {}\n"
+                                   "export function save() {}\n"
+                                   "export function mark() {}\n"
+                                   "export const LIMIT = 1;\n"
+                                   "export const SPAN = 2;\n"
+                                   "export function each(callback) {}\n";
+
+/* Object members that share a name are functions of their own: the last keeps
+ * the plain name, the others are numbered, and a call or reference belongs to
+ * the member it stands in, two on one line included. */
+TEST(js_same_named_object_members_own_their_calls) {
+    char dir[256];
+    char db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "services.ts", JSC_SERVICES);
+    tmb_write(dir, "pairs.ts",
+              "import {load, save, LIMIT, SPAN} from './services';\n"
+              "export const a = {run() { load(); return LIMIT; }}; "
+              "export const b = {run() { save(); return SPAN; }};\n");
+    tmb_write(dir, "hooks.js",
+              "import {load, save} from './services';\n"
+              "export const hooks = [\n"
+              "  {handler: () => load()},\n"
+              "  {handler: async () => { helper(); }},\n"
+              "  {handler: () => save()},\n"
+              "];\n"
+              "function helper() {}\n");
+    /* Only the type of `s` tells Store.put from Decoy.put. */
+    tmb_write(dir, "decoy.ts", "export class Decoy { put() {} take() {} first() {} last() {} }\n");
+    tmb_write(dir, "typed.ts",
+              "import {each} from './services';\n"
+              "class Store { put() {} take() {} first() {} last() {} }\n"
+              "export const x = {act(s: Store) { s.put(); each(s.first); }};\n"
+              "export const y = {act(s: Store) { s.take(); each(s.last); }};\n");
+    tmb_write(dir, "outside.ts", "export function outsider() { act(); handler(); }\n");
+    /* A member that passes a call or a value of its own name on to something
+     * else: the last member of that name is found by name alone. */
+    tmb_write(dir, "relay.ts",
+              "import {each} from './services';\n"
+              "export const x = {send(socket) { socket.send(); each(send); }};\n"
+              "export const y = {send(socket) { socket.send(); each(send); }};\n");
+    bool ok = true;
+    for (int par = 0; par < 2; par++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, par);
+        ok = tmb_index(dir, db, par ? "4" : "1") == 0 && ok;
+        ok = jsc_expect(db, "CALLS", "pairs.ts", ".pairs",
+                        "pairs.run#callback1>load pairs.run>save") &&
+             ok;
+        ok = jsc_expect(db, "USAGE", "pairs.ts", ".pairs",
+                        "pairs.run#callback1>LIMIT pairs.run>SPAN") &&
+             ok;
+        ok = jsc_expect(db, "CALLS", "hooks.js", ".hooks",
+                        "hooks.handler#callback1>load hooks.handler#callback2>helper "
+                        "hooks.handler>save") &&
+             ok;
+        ok = jsc_expect(db, "CALLS", "typed.ts", ".typed",
+                        "typed.act#callback1>each typed.act#callback1>put "
+                        "typed.act>each typed.act>take") &&
+             ok;
+        ok = jsc_expect(db, "CALL_REFERENCE", "typed.ts", ".typed",
+                        "typed.act#callback1>first typed.act>last") &&
+             ok;
+        ok = tmb_int(db,
+                     "SELECT count(*) FROM edges e JOIN nodes s ON s.id = e.source_id JOIN nodes t "
+                     "ON t.id = e.target_id WHERE s.file_path = ?1 AND t.file_path = ?2",
+                     "typed.ts", "decoy.ts") == 0 &&
+             ok;
+        ok = jsc_expect(db, "CALLS", "relay.ts", ".relay",
+                        "relay.send#callback1>each relay.send>each") &&
+             ok;
+        ok = tmb_int(db,
+                     "SELECT count(*) FROM edges e JOIN nodes s ON s.id = e.source_id JOIN nodes t "
+                     "ON t.id = e.target_id WHERE s.file_path = ?1 AND t.name = ?2 AND "
+                     "e.type <> 'DEFINES'",
+                     "relay.ts", "send") == 0 &&
+             ok;
+        /* A name alone is no target when members of several objects share it. */
+        ok = jsc_expect(db, "CALLS", "outside.ts", ".outside", "") && ok;
+        ok = tmb_int(db,
+                     "SELECT count(*) FROM edges e JOIN nodes t ON t.id = e.target_id WHERE "
+                     "e.type = ?1 AND instr(t.qualified_name, ?2) > 0",
+                     "CALLS", CBM_JS_CALLBACK_QN_SUFFIX) == 0 &&
+             ok;
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* A named function inside a class member has no node, so its calls are the
+ * member's, never the file's or a same-named method's. Its parameter hides the
+ * import of that name in its own body alone. */
+TEST(js_local_function_of_a_class_member_calls_as_the_member) {
+    char dir[256];
+    char db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "services.ts", JSC_SERVICES);
+    tmb_write(dir, "worker.ts",
+              "import {load, save, mark, each} from './services';\n"
+              "export class Worker {\n"
+              "  build() {\n"
+              "    const first = () => load();\n"
+              "    function halt() { save(); }\n"
+              "    const last = {set(mark: number) { each(mark); }};\n"
+              "    each(mark);\n"
+              "    return {stop: () => this.halt(), make() { first(); }, halt, last};\n"
+              "  }\n"
+              "  field = () => {\n"
+              "    const inner = () => save();\n"
+              "    return inner;\n"
+              "  };\n"
+              "  halt() {}\n"
+              "}\n");
+    tmb_write(dir, "space.ts",
+              "import {load} from './services';\n"
+              "export namespace Tools {\n"
+              "  export function fix() {\n"
+              "    const step = () => load();\n"
+              "    step();\n"
+              "  }\n"
+              "}\n");
+    bool ok = true;
+    for (int par = 0; par < 2; par++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, par);
+        ok = tmb_index(dir, db, par ? "4" : "1") == 0 && ok;
+        ok = jsc_expect(db, "CALLS", "worker.ts", ".worker",
+                        "worker.Worker.build>each worker.Worker.build>halt "
+                        "worker.Worker.build>load "
+                        "worker.Worker.build>save worker.Worker.field>save") &&
+             ok;
+        ok = jsc_expect(db, "CALL_REFERENCE", "worker.ts", ".worker", "worker.Worker.build>mark") &&
+             ok;
+        ok = jsc_expect(db, "CALLS", "space.ts", ".space",
+                        "space.Tools.fix>step space.Tools.step>load") &&
+             ok;
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* The scripts of one page are one module: a name is numbered over the whole
+ * file, and the last member of the file keeps it, in one block or in several. */
+TEST(js_same_named_object_members_are_numbered_over_all_script_blocks) {
+    char dir[256];
+    char db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "twice.html",
+              "<html><body>\n"
+              "<script>\n"
+              "function one() {}\nfunction two() {}\nfunction three() {}\nfunction four() {}\n"
+              "const a = {run() { one(); }};\n"
+              "const b = {run() { two(); }};\n"
+              "</script>\n"
+              "<script>\n"
+              "const c = {run() { three(); }};\n"
+              "const d = {run() { four(); }};\n"
+              "</script>\n"
+              "</body></html>\n");
+    tmb_write(dir, "single.html",
+              "<html><body>\n"
+              "<script>\nfunction one() {}\nfunction two() {}\n"
+              "const a = {run() { one(); }};\n</script>\n"
+              "<script>\nconst b = {run() { two(); }};\n</script>\n"
+              "</body></html>\n");
+    /* Frontmatter and scripts are found by two walks of the page. */
+    tmb_write(dir, "parts.astro",
+              "---\n"
+              "function one() {}\nfunction two() {}\nfunction three() {}\nfunction four() {}\n"
+              "const a = {run() { one(); }};\n"
+              "const b = {run() { two(); }};\n"
+              "---\n"
+              "<div></div>\n"
+              "<script>\n"
+              "const c = {run() { three(); }};\n"
+              "const d = {run() { four(); }};\n"
+              "</script>\n");
+    bool ok = true;
+    for (int par = 0; par < 2; par++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, par);
+        ok = tmb_index(dir, db, par ? "4" : "1") == 0 && ok;
+        ok = jsc_expect(db, "CALLS", "twice.html", ".twice",
+                        "twice.run#callback1>one twice.run#callback2>two "
+                        "twice.run#callback3>three twice.run>four") &&
+             ok;
+        ok = jsc_expect(db, "CALLS", "single.html", ".single",
+                        "single.run#callback1>one single.run>two") &&
+             ok;
+        ok = jsc_expect(db, "CALLS", "parts.astro", ".parts",
+                        "parts.run#callback1>one parts.run#callback2>two "
+                        "parts.run#callback3>three parts.run>four") &&
+             ok;
+        ok = tmb_int(db,
+                     "SELECT count(*) FROM nodes WHERE instr(qualified_name, ?1) > 0 AND "
+                     "instr(properties, ?2) = 0",
+                     CBM_JS_CALLBACK_QN_SUFFIX,
+                     "\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"") == 0 &&
+             ok;
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* A function that is no direct member of the class never answers to a method of
+ * the class. In an object in a field it has no node, so its calls start at the
+ * file, whether a method has its name or not; a method of an unnamed class in a
+ * member belongs to that member. */
+TEST(js_function_inside_a_class_is_no_same_named_method) {
+    char dir[256];
+    char db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "services.ts", JSC_SERVICES);
+    tmb_write(dir, "field.ts",
+              "import {load, save, mark, each} from './services';\n"
+              "export class A {\n"
+              "  plain = mark();\n"
+              "  h = { run() { load(); }, stop: () => save(), lone() { each(); } };\n"
+              "  run() {}\n"
+              "  stop() {}\n"
+              "}\n");
+    tmb_write(dir, "unnamed.ts",
+              "import {load, save} from './services';\n"
+              "export class A {\n"
+              "  build() {\n"
+              "    return class { halt() { save(); } wait = () => load(); };\n"
+              "  }\n"
+              "  halt() {}\n"
+              "  wait() {}\n"
+              "}\n");
+    bool ok = true;
+    for (int par = 0; par < 2; par++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, par);
+        ok = tmb_index(dir, db, par ? "4" : "1") == 0 && ok;
+        static const char from_label[] = "SELECT count(*) FROM edges e JOIN nodes s ON s.id = "
+                                         "e.source_id WHERE e.type = 'CALLS' "
+                                         "AND s.file_path = ?1 AND s.label = ?2";
+        ok = tmb_int(db, from_label, "field.ts", "Method") == 0 && ok;
+        ok = tmb_int(db, from_label, "field.ts", "File") == 3 && ok;
+        ok = tmb_int(db, from_label, "field.ts", "Module") == 1 && ok; /* plain = mark() */
+        ok = jsc_expect(db, "CALLS", "unnamed.ts", ".unnamed",
+                        "unnamed.A.build>load unnamed.A.build>save") &&
+             ok;
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* What a numbered member throws and writes is its own too; onto the name it
+ * shares, neither draws an edge. An accessor pair is two functions of one name,
+ * and a quoted key is a name like any other. */
+TEST(js_same_named_object_members_own_throws_writes_and_accessors) {
+    char dir[256];
+    char db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "services.ts", JSC_SERVICES);
+    tmb_write(dir, "effects.ts",
+              "export class Broken extends Error {}\n"
+              "export class Refused extends Error {}\n"
+              "export let low = 0;\n"
+              "export let high = 0;\n"
+              "export const a = {act() { low = 1; throw new Broken(); }};\n"
+              "export const b = {act() { high = 1; throw new Refused(); }};\n");
+    tmb_write(dir, "own.ts",
+              "export class Lost extends Error {}\n"
+              "export let total = 0;\n"
+              "export const a = {total() { total = 1; }, Lost() { throw new Lost(); }};\n"
+              "export const b = {total() { total = 2; }, Lost() { throw new Lost(); }};\n");
+    tmb_write(dir, "pair.ts",
+              "import {load, save} from './services';\n"
+              "export const box = {get size() { return load(); }, set size(v) { save(); }};\n");
+    tmb_write(dir, "quoted.ts",
+              "import {load, save} from './services';\n"
+              "export const a = {'on-open'() { load(); }};\n"
+              "export const b = {'on-open'() { save(); }};\n");
+    bool ok = true;
+    for (int par = 0; par < 2; par++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, par);
+        ok = tmb_index(dir, db, par ? "4" : "1") == 0 && ok;
+        ok = jsc_expect(db, "WRITES", "effects.ts", ".effects",
+                        "effects.act#callback1>low effects.act>high") &&
+             ok;
+        ok = jsc_expect(db, "THROWS", "effects.ts", ".effects",
+                        "effects.act#callback1>Broken effects.act>Refused") &&
+             ok;
+        ok = jsc_expect(db, "WRITES", "own.ts", ".own", "") && ok;
+        ok = jsc_expect(db, "THROWS", "own.ts", ".own", "") && ok;
+        ok = jsc_expect(db, "CALLS", "pair.ts", ".pair",
+                        "pair.size#callback1>load pair.size>save") &&
+             ok;
+        ok = jsc_expect(db, "CALLS", "quoted.ts", ".quoted",
+                        "quoted.'on-open'#callback1>load quoted.'on-open'>save") &&
+             ok;
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* `want` edges of a type lead from a node to another, each named by the end of its
+ * qualified name ("" is any node). */
+static bool jsc_between(const char *db, const char *type, const char *source, const char *target,
+                        int want) {
+    sqlite3 *h = NULL;
+    sqlite3_stmt *st = NULL;
+    int n = -1;
+    if (sqlite3_open_v2(db, &h, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(
+            h,
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id = e.source_id JOIN nodes t ON "
+            "t.id = e.target_id WHERE e.type = ?1 AND "
+            "(?2 = '' OR substr(s.qualified_name, -length(?2)) = ?2) AND "
+            "(?3 = '' OR substr(t.qualified_name, -length(?3)) = ?3)",
+            -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, type, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, source, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 3, target, -1, SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            n = sqlite3_column_int(st, 0);
+        }
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(h);
+    if (n != want) {
+        printf("\n    want %d %s %s -> %s\n    got  %d", want, type, source, target, n);
+    }
+    return n == want;
+}
+
+/* A member an interface declares and object members of its name in one file: a
+ * call through the interface reaches the declaration, from a numbered member
+ * too, where the engine names the caller by the shared name; the implementation
+ * overrides the declaration alone; the object members own their calls. */
+TEST(js_same_named_object_members_beside_a_member_signature) {
+    char dir[256];
+    char db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "services.ts", JSC_SERVICES);
+    tmb_write(dir, "ports.ts",
+              "import {load, save} from './services';\n"
+              "export interface Port { run(): void; stop(): void; }\n"
+              "export class Impl implements Port { run() {} stop() {} }\n"
+              "export const a = {run() { load(); }};\n"
+              "export const b = {run() { save(); }};\n"
+              "export const c = {act(p: Port) { p.run(); }};\n"
+              "export const d = {act(p: Port) { p.stop(); }};\n"
+              "export function use(p: Port) { p.run(); }\n");
+    /* Here the declaration and the object members have one qualified name. */
+    tmb_write(dir, "merged.ts",
+              "import {load, save} from './services';\n"
+              "export interface Shape { area(): void; }\n"
+              "export namespace Shape {\n"
+              "  export const a = {area() { load(); }};\n"
+              "  export const b = {area() { save(); }};\n"
+              "}\n");
+    bool ok = true;
+    for (int par = 0; par < 2; par++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, par);
+        ok = tmb_index(dir, db, par ? "4" : "1") == 0 && ok;
+        ok = jsc_expect(db, "CALLS", "ports.ts", ".ports",
+                        "ports.act#callback1>run ports.act>stop ports.run#callback1>load "
+                        "ports.run>save ports.use>run") &&
+             ok;
+        ok = jsc_between(db, "CALLS", ".ports.act#callback1", ".ports.Port.run", 1) && ok;
+        ok = jsc_between(db, "CALLS", ".ports.act", ".ports.Port.stop", 1) && ok;
+        ok = jsc_between(db, "CALLS", ".ports.use", ".ports.Port.run", 1) && ok;
+        ok = jsc_between(db, "OVERRIDE", ".ports.Impl.run", ".ports.Port.run", 1) && ok;
+        ok = jsc_between(db, "OVERRIDE", ".ports.Impl.run", "", 1) && ok;
+        ok = jsc_between(db, "OVERRIDE", "", ".ports.run", 0) && ok;
+        ok = jsc_between(db, "OVERRIDE", "", ".ports.run#callback1", 0) && ok;
+        ok = jsc_expect(db, "CALLS", "merged.ts", ".merged",
+                        "merged.Shape.area#callback1>load merged.Shape.area>save") &&
+             ok;
+        ok = tmb_int(db,
+                     "SELECT count(*) FROM nodes WHERE file_path = ?1 AND "
+                     "json_extract(properties, '$.generated') = ?2",
+                     "merged.ts", "signature") == 0 &&
+             ok;
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* Who uses or calls the components A and B of parts/ in `file`, and nobody else. */
+static bool jsc_elements(const char *db, const char *file, const char *stem, const char *want) {
+    sqlite3 *h = NULL;
+    sqlite3_stmt *st = NULL;
+    char got[CBM_SZ_2K] = "";
+    if (sqlite3_open_v2(db, &h, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(
+            h,
+            "SELECT group_concat(x, ' ') FROM (SELECT DISTINCT substr(s.qualified_name, "
+            "instr(s.qualified_name, ?2) + 1) || '>' || t.name AS x FROM edges e JOIN nodes s ON "
+            "s.id = e.source_id JOIN nodes t ON t.id = e.target_id WHERE e.type IN ('CALLS', "
+            "'USAGE') AND s.file_path = ?1 AND t.name IN ('A', 'B') ORDER BY x)",
+            -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, file, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, stem, -1, SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_ROW && sqlite3_column_text(st, 0)) {
+            snprintf(got, sizeof(got), "%s", (const char *)sqlite3_column_text(st, 0));
+        }
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(h);
+    if (strcmp(got, want) != 0) {
+        printf("\n  elements of %s\n    want %s\n    got  %s", file, want, got);
+    }
+    return strcmp(got, want) == 0;
+}
+
+/* An element `<Ns.Part />` in same-named object members belongs to the member it
+ * stands in. In an object of a declaration the engine names the caller by the
+ * shared name, in an object inside a call it takes the caller on record, which
+ * has the number. A is a function, so its element is a call; B is a value, so its
+ * element is a use. Outside of every member the source is the module. */
+TEST(js_elements_in_same_named_object_members_have_their_own_source) {
+    char dir[256];
+    char db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    char parts[300];
+    snprintf(parts, sizeof(parts), "%s/parts", dir);
+    ASSERT_EQ(cbm_mkdir(parts), 0);
+    tmb_write(dir, "parts/A.tsx", "export function A() { return <i />; }\n");
+    tmb_write(dir, "parts/B.tsx",
+              "import { memo } from 'react';\nexport const B = memo(() => <b />);\n");
+    tmb_write(dir, "parts/index.ts", "export { A } from './A';\nexport { B } from './B';\n");
+    tmb_write(dir, "other.tsx",
+              "export function A() { return <u />; }\nexport function B() { return <u />; }\n");
+    tmb_write(dir, "direct.tsx",
+              "import * as Ns from './parts';\n"
+              "export const a = { render() { return <Ns.A />; } };\n"
+              "export const b = { render() { return <Ns.B />; } };\n");
+    tmb_write(dir, "back.tsx",
+              "import * as Ns from './parts';\n"
+              "export const a = { render() { return <Ns.B />; } };\n"
+              "export const b = { render() { return <Ns.A />; } };\n");
+    tmb_write(dir, "listed.tsx",
+              "import * as Ns from './parts';\n"
+              "export const all = make([{ render() { return <Ns.A />; } },\n"
+              "  { render() { return <Ns.B />; } }]);\n");
+    tmb_write(dir, "listback.tsx",
+              "import * as Ns from './parts';\n"
+              "export const all = make([{ render() { return <Ns.B />; } },\n"
+              "  { render() { return <Ns.A />; } }]);\n");
+    /* The file has the names of the parts itself, for other components. */
+    tmb_write(dir, "named.tsx",
+              "import * as Ns from './parts';\nimport { A, B } from './other';\n"
+              "export const a = { render() { return <Ns.B />; } };\n"
+              "export const b = { render() { return <Ns.A />; } };\n");
+    tmb_write(dir, "top.tsx",
+              "import * as Ns from './parts';\n"
+              "mount(<Ns.A />, document.body);\nmount(<Ns.B />, document.body);\n"
+              "export const a = { render() { return <Ns.A />; } };\n"
+              "export const b = { render() { return null; } };\n");
+    bool ok = true;
+    for (int par = 0; par < 2; par++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, par);
+        ok = tmb_index(dir, db, par ? "4" : "1") == 0 && ok;
+        ok = jsc_elements(db, "direct.tsx", ".direct",
+                          "direct.render#callback1>A direct.render>B") &&
+             ok;
+        ok = jsc_elements(db, "back.tsx", ".back", "back.render#callback1>B back.render>A") && ok;
+        ok = jsc_elements(db, "listed.tsx", ".listed",
+                          "listed.render#callback1>A listed.render>B") &&
+             ok;
+        ok = jsc_elements(db, "listback.tsx", ".listback",
+                          "listback.render#callback1>B listback.render>A") &&
+             ok;
+        ok = jsc_elements(db, "named.tsx", ".named", "named.render#callback1>B named.render>A") &&
+             ok;
+        ok = jsc_elements(db, "top.tsx", ".top", "top.render#callback1>A top>A top>B") && ok;
+        ok = tmb_int(db,
+                     "SELECT count(*) FROM edges e JOIN nodes t ON t.id = e.target_id WHERE "
+                     "t.file_path = ?1 AND e.type IN ('CALLS', 'USAGE')",
+                     "other.tsx", NULL) == 0 &&
+             ok;
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* Every edge of the graph as "source|type|target", sorted. */
+static char *jsc_graph(const char *db) {
+    sqlite3 *h = NULL;
+    sqlite3_stmt *st = NULL;
+    char *all = NULL;
+    if (sqlite3_open_v2(db, &h, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(h,
+                           "SELECT group_concat(x, char(10)) FROM (SELECT s.qualified_name || '|' "
+                           "|| e.type || '|' || t.qualified_name || '|' || s.start_line || '|' || "
+                           "ifnull(json_extract(t.properties, '$.typed_only'), '') AS x FROM "
+                           "edges e JOIN nodes s ON s.id = e.source_id JOIN nodes t ON t.id = "
+                           "e.target_id ORDER BY x)",
+                           -1, &st, NULL) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW && sqlite3_column_text(st, 0)) {
+        all = strdup((const char *)sqlite3_column_text(st, 0));
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(h);
+    return all;
+}
+
+typedef enum { JSC_SWAP, JSC_ADD_FIRST, JSC_DROP_LAST } jsc_edit_t;
+
+/* An incremental update leaves the graph a full index makes: bodies that change
+ * hands (the closure route), a member added in front, which renumbers the ones
+ * behind it (the stored graph's route), and the last member dropped, whose plain
+ * name the one before it takes: it is alone with it then, and found by it. */
+static bool jsc_incremental_equals_full(jsc_edit_t edit) {
+    static const char *const after[] = {
+        [JSC_SWAP] = ("import {load, save} from './services';\n"
+                      "// swapped\n"
+                      "export const a = {run() { save(); }};\n"
+                      "export const b = {run() { load(); }};\n"),
+        [JSC_ADD_FIRST] = ("import {load, save} from './services';\n"
+                           "export const z = {run() { load(); save(); }};\n"
+                           "export const a = {run() { load(); }};\n"
+                           "export const b = {run() { save(); }};\n"),
+        [JSC_DROP_LAST] = ("import {load, save} from './services';\n"
+                           "export const a = {run() { load(); }};\n"),
+    };
+    static const char *const expected[] = {
+        [JSC_SWAP] = ("pairs.run#callback1>save pairs.run>load"),
+        [JSC_ADD_FIRST] = ("pairs.run#callback1>load pairs.run#callback1>save "
+                           "pairs.run#callback2>load pairs.run>save"),
+        [JSC_DROP_LAST] = ("pairs.run>load"),
+    };
+    char dir[256];
+    char db[320];
+    char fresh[320];
+    if (!tmb_repo(dir, sizeof(dir), 0)) {
+        return false;
+    }
+    snprintf(db, sizeof(db), "%s.db", dir);
+    snprintf(fresh, sizeof(fresh), "%s_fresh.db", dir);
+    tmb_write(dir, "services.ts", JSC_SERVICES);
+    tmb_write(dir, "pairs.ts",
+              "import {load, save} from './services';\n"
+              "export const a = {run() { load(); }};\n"
+              "export const b = {run() { save(); }};\n");
+    tmb_write(dir, "use.ts", "import {a} from './pairs';\nexport function go() { a.run(); }\n");
+    int first = tmb_index(dir, db, "1");
+    tmb_write(dir, "pairs.ts", after[edit]);
+    if (edit == JSC_ADD_FIRST) {
+        cbm_pipeline_incremental_test_force_legacy_partial_once();
+    }
+    int second = tmb_index(dir, db, "1");
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+    int full = tmb_index(dir, fresh, "1");
+    char *updated = jsc_graph(db);
+    char *built = jsc_graph(fresh);
+    bool same = updated && built && strcmp(updated, built) == 0;
+    if (!same) {
+        printf("\n  incremental:\n%s\n  full:\n%s", updated ? updated : "", built ? built : "");
+    }
+    bool named = jsc_expect(db, "CALLS", "pairs.ts", ".pairs", expected[edit]);
+    free(updated);
+    free(built);
+    tmb_rm_db(db);
+    tmb_rm_db(fresh);
+    th_rmtree(dir);
+    static const cbm_incremental_route_t routes[] = {
+        [JSC_SWAP] = CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+        [JSC_ADD_FIRST] = CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL,
+        [JSC_DROP_LAST] = CBM_INCREMENTAL_ROUTE_FORCED_FULL,
+    };
+    bool routed = route == routes[edit];
+    if (!routed) {
+        printf("\n  edit %d took route %d", (int)edit, (int)route);
+    }
+    return first == 0 && second == 0 && full == 0 && same && named && routed;
+}
+
+TEST(js_same_named_object_members_incremental_equals_full) {
+    ASSERT_TRUE(jsc_incremental_equals_full(JSC_SWAP));
+    ASSERT_TRUE(jsc_incremental_equals_full(JSC_ADD_FIRST));
+    ASSERT_TRUE(jsc_incremental_equals_full(JSC_DROP_LAST));
+    PASS();
+}
+
+/* A database query in the body of a loop counts for the member it stands in, not
+ * for the last member of that name. */
+TEST(js_query_in_a_loop_counts_for_its_own_object_member) {
+    char dir[256];
+    char db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "orders.ts",
+              "export const a = {load(prisma, ids) {\n"
+              "  for (const id of ids) { prisma.order.findMany({where: {id}}); }\n"
+              "}};\n"
+              "export const b = {load(prisma) { return prisma.order.findMany(); }};\n");
+    static const char queries[] = "SELECT json_extract(properties, '$.orm_call_in_loop') FROM nodes "
+                                  "WHERE file_path = ?1 AND "
+                                  "substr(qualified_name, -length(?2)) = ?2";
+    bool ok = true;
+    for (int par = 0; par < 2; par++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, par);
+        ok = tmb_index(dir, db, par ? "4" : "1") == 0 && ok;
+        ok = tmb_int(db, queries, "orders.ts", ".orders.load#callback1") == 1 && ok;
+        ok = tmb_int(db, queries, "orders.ts", ".orders.load") == 0 && ok;
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* A function that returns a URL is found by the name it has in the source, not
+ * by that of its scope: the local function of a class member, not the member;
+ * two object members of one name, whose URLs differ, name none; and a callback
+ * without a name lends its URL to no function around it. */
+TEST(js_url_builder_has_the_name_of_its_own_function) {
+    char dir[256];
+    char db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "api.ts",
+              "import axios from 'axios';\n"
+              "export class Api {\n"
+              "  load() {\n"
+              "    const ordersPath = () => { return '/api/orders'; };\n"
+              "    return axios.get(ordersPath());\n"
+              "  }\n"
+              "  static make() {\n"
+              "    function usersUrl() { return '/api/users'; }\n"
+              "    return axios.get(usersUrl());\n"
+              "  }\n"
+              "}\n"
+              "export function other() { return axios.get(load()); }\n");
+    tmb_write(dir, "p.ts", "export function path() { return String(Date.now()); }\n");
+    tmb_write(dir, "twins.ts",
+              "import axios from 'axios';\n"
+              "import { path } from './p';\n"
+              "export const a = {path() { return '/api/a'; }};\n"
+              "export const b = {path() { return '/api/b'; }};\n"
+              "export function go() { return axios.get(path()); }\n");
+    tmb_write(dir, "inner.ts",
+              "import axios from 'axios';\n"
+              "function ids() { return [1].map(() => { return '/api/ids'; }); }\n"
+              "export function go() { return axios.get(ids()); }\n");
+    bool ok = true;
+    for (int par = 0; par < 2; par++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, par);
+        ok = tmb_index(dir, db, par ? "4" : "1") == 0 && ok;
+        ok = jsc_expect(db, "HTTP_CALLS", "api.ts", ".api",
+                        "api.Api.load>/api/orders api.Api.make>/api/users") &&
+             ok;
+        ok = jsc_expect(db, "HTTP_CALLS", "twins.ts", ".twins", "") && ok;
+        ok = jsc_expect(db, "HTTP_CALLS", "inner.ts", ".inner", "") && ok;
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* `#callback` is also the name a private method may have. It has no ordinal and
+ * shares its name with nothing: a row without a span answers its calls as those
+ * of any other method. */
+TEST(js_private_method_named_callback_keeps_its_rows) {
+    CBMResolvedCall row = {.caller_qn = "p.m.A.#callback",
+                           .callee_qn = "p.m.load",
+                           .strategy = "lsp_ts_local",
+                           .confidence = 0.95f};
+    CBMResolvedCallArray rows = {.items = &row, .count = 1, .cap = 1};
+    CBMCall call = {.callee_name = "load",
+                    .enclosing_func_qn = "p.m.A.#callback",
+                    .site_start_byte = 10,
+                    .site_end_byte = 16};
+    cbm_pipeline_lsp_index_t index;
+    cbm_pipeline_lsp_index_build(&index, &rows, NULL, NULL, false);
+    const CBMResolvedCall *hit =
+        cbm_pipeline_lsp_index_find(&index, &rows, &call, false, NULL, NULL);
+    cbm_pipeline_lsp_index_free(&index);
+    ASSERT_TRUE(hit == &row);
+    ASSERT_FALSE(cbm_js_callback_shares_qn("p.m.A.#callback1", "p.m.A."));
+    PASS();
+}
+
+/* The edges of `type` from `file` onto a definition `name`. */
+static int jsc_onto(const char *db, const char *type, const char *file, const char *name) {
+    sqlite3 *h = NULL;
+    sqlite3_stmt *st = NULL;
+    int n = -1;
+    if (sqlite3_open_v2(db, &h, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(h,
+                           "SELECT count(*) FROM edges e JOIN nodes s ON s.id = e.source_id JOIN "
+                           "nodes t ON t.id = e.target_id WHERE e.type = ?1 AND s.file_path = ?2 "
+                           "AND t.name = ?3",
+                           -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, type, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, file, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 3, name, -1, SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            n = sqlite3_column_int(st, 0);
+        }
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(h);
+    return n;
+}
+
+/* A name alone names no object member when members of two objects of one file share
+ * it: no call, use or write found by name leads to the last of them, outside of a
+ * function (where the engine has no row) as inside. One member alone keeps its
+ * edges, and so does a function declared beside such members. */
+TEST(js_shared_object_member_name_is_no_target_by_name) {
+    char dir[256];
+    char db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "services.ts", JSC_SERVICES);
+    tmb_write(dir, "pairs.ts",
+              "import {load, save} from './services';\n"
+              "export const one = {run() { load(); }};\n"
+              "export const two = {run() { save(); }};\n"
+              "export function go() { one.run(); run(); return two.run; }\n");
+    tmb_write(dir, "single.ts",
+              "import {load} from './services';\n"
+              "export const lone = {step() { load(); }};\n"
+              "export function walk() { lone.step(); return lone.step; }\n");
+    tmb_write(dir, "declared.ts",
+              "import {load, save} from './services';\n"
+              "export function fire() {}\n"
+              "export const one = {fire() { load(); }};\n"
+              "export const two = {fire() { save(); }};\n"
+              "export function near() { fire(); }\n"
+              "fire();\n"
+              "export const list = [fire];\n");
+    tmb_write(dir, "far.ts",
+              "import {one} from './pairs';\n"
+              "import {lone} from './single';\n"
+              "import {fire} from './declared';\n"
+              "one.run();\n"
+              "lone.step();\n"
+              "fire();\n"
+              "export const list = [one.run];\n");
+    tmb_write(dir, "inside.ts",
+              "import {one} from './pairs';\n"
+              "import {lone} from './single';\n"
+              "import {fire} from './declared';\n"
+              "import * as all from './declared';\n"
+              "export function first() { one.run(); }\n"
+              "export function second() { lone.step(); }\n"
+              "export function third() { fire(); }\n"
+              "export function fourth() { all.fire(); }\n");
+    /* A function that is passed on, an element, a receiver typed by what the name gives. */
+    tmb_write(dir, "parts.tsx",
+              "export class Box { close() {} }\n"
+              "export const one = {Part(): Box { return new Box(); }};\n"
+              "export const two = {Part(): Box { return new Box(); }};\n"
+              "export const lone = {Sole(): Box { return new Box(); }};\n"
+              "export function a() { offer(Part); offer(Sole); }\n"
+              "export function b() { return <Part />; }\n"
+              "export function c() { Part().close(); }\n"
+              "export function d() { return <Sole />; }\n"
+              "export function e() { Sole().close(); }\n"
+              "export {Part, Sole};\n");
+    tmb_write(dir, "show.tsx",
+              "import {Part, Sole} from './parts';\n"
+              "import * as all from './parts';\n"
+              "export function f() { offer(Part); offer(Sole); }\n"
+              "export function g() { return <Part />; }\n"
+              "export function h() { return <all.Part />; }\n"
+              "export function i() { Part().close(); }\n"
+              "export function j() { return <Sole />; }\n");
+    tmb_write(dir, "hub.ts",
+              "export * from './parts';\nexport {Part as Turn, Sole as Still} from './parts';\n");
+    tmb_write(dir, "shown.tsx",
+              "import * as hub from './hub';\n"
+              "export function k() { hub.Part(); hub.Turn(); hub.Still(); }\n"
+              "export function l() { return <hub.Part />; }\n"
+              "export function m() { return <hub.Turn />; }\n"
+              "export function n() { return <hub.Sole />; }\n");
+    /* Two objects of one expression; a page. */
+    tmb_write(dir, "either.ts",
+              "export const way = Math.random() > 1 ? {turn() {}} : {turn() {}};\n"
+              "way.turn();\n");
+    tmb_write(dir, "page.html",
+              "<html><body>\n"
+              "<script>const a = {flip() {}};</script>\n"
+              "<script>const b = {flip() {}}; a.flip();</script>\n"
+              "</body></html>\n");
+    bool ok = true;
+    for (int par = 0; par < 2; par++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, par);
+        ok = tmb_index(dir, db, par ? "4" : "1") == 0 && ok;
+        ok = jsc_expect(db, "CALLS", "pairs.ts", ".pairs",
+                        "pairs.run#callback1>load pairs.run>save") &&
+             ok;
+        ok = jsc_expect(db, "USAGE", "pairs.ts", ".pairs", "pairs.go>one pairs.go>two") && ok;
+        ok = jsc_expect(db, "CALLS", "single.ts", ".single", "single.step>load single.walk>step") &&
+             ok;
+        ok = jsc_expect(db, "USAGE", "single.ts", ".single", "single.walk>lone single.walk>step") &&
+             ok;
+        ok = jsc_expect(db, "CALLS", "declared.ts", ".declared",
+                        "declared.fire#callback1>load declared.fire>save declared.near>fire "
+                        "declared>fire") &&
+             ok;
+        ok = jsc_expect(db, "USAGE", "declared.ts", ".declared", "declared>fire") && ok;
+        ok = jsc_expect(db, "CALLS", "far.ts", ".far", "far>fire far>step") && ok;
+        ok = jsc_expect(db, "USAGE", "far.ts", ".far", "far>lone far>one") && ok;
+        ok = jsc_expect(db, "CALLS", "inside.ts", ".inside",
+                        "inside.fourth>fire inside.second>step inside.third>fire") &&
+             ok;
+        ok = jsc_expect(db, "CALLS", "parts.tsx", ".parts",
+                        "parts.Part#callback1>Box parts.Part>Box parts.Sole>Box parts.d>Sole "
+                        "parts.e>Sole parts.e>close") &&
+             ok;
+        ok = jsc_expect(db, "CALL_REFERENCE", "parts.tsx", ".parts", "parts.a>Sole") && ok;
+        ok = jsc_onto(db, "USAGE", "parts.tsx", "Part") == 0 && ok;
+        ok = jsc_expect(db, "CALLS", "show.tsx", ".show", "show.j>Sole") && ok;
+        ok = jsc_expect(db, "CALL_REFERENCE", "show.tsx", ".show", "show.f>Sole") && ok;
+        ok = jsc_onto(db, "USAGE", "show.tsx", "Part") == 0 && ok;
+        ok = jsc_expect(db, "CALLS", "shown.tsx", ".shown", "shown.k>Sole shown.n>Sole") && ok;
+        ok = jsc_onto(db, "CALL_REFERENCE", "shown.tsx", "Part") == 0 && ok;
+        ok = jsc_between(db, "CALLS", "", ".either.turn", 0) && ok;
+        ok = jsc_between(db, "CALLS", "", ".page.flip", 0) && ok;
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* Whatever else the scope has under the name owns it, whether it stands before the
+ * members or after them: each call outside of a function reaches it by name. */
+TEST(js_shared_object_member_name_has_an_owner) {
+    static const char *const owners[] = {
+        "export function NN(a) { return a; }",
+        "export const NN = (a) => a;",
+        "export async function* NN(a) { yield a; }",
+        "export default function NN(a) { return a; }",
+        "let NN;\nNN = function (a) { return a; };",
+        "var zz = 1, NN = (a) => a;",
+        "export const NN = debounce((a) => a, 100);",
+        "export const NN = memo(function (a) { return a; });",
+        "const NN = useCallback(async (a) => a, []);",
+        "const NN = other.thing.bind(other);",
+        "export const NN = flag ? (a) => a : (b) => b;",
+        "export const NN = ((a) => a) as Handler;",
+        "export const NN = Object.assign((a) => a, {extra: 1});",
+        "const {NN} = lib.make();",
+        "const {inner: NN} = lib.make();",
+        "const [NN] = lib.make();",
+        "const NN = require('./ext').NN;",
+        "export class NN { go() {} }",
+        "let NN = 0;",
+    };
+    enum { OWNERS = sizeof(owners) / sizeof(owners[0]) };
+    char dir[256];
+    char db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    for (int i = 0; i < 2 * OWNERS; i++) {
+        char file[64];
+        char name[32];
+        char decl[256];
+        char text[1024];
+        snprintf(file, sizeof(file), "own%d.ts", i);
+        snprintf(name, sizeof(name), "own%dname", i);
+        size_t n = 0;
+        for (const char *p = owners[i % OWNERS]; *p; p++) {
+            bool here = p[0] == 'N' && p[1] == 'N';
+            n += (size_t)snprintf(decl + n, sizeof(decl) - n, "%.*s", here ? (int)strlen(name) : 1,
+                                  here ? name : p);
+            p += here;
+        }
+        const char *first = i < OWNERS ? decl : "";
+        const char *last = i < OWNERS ? "" : decl;
+        snprintf(text, sizeof(text),
+                 "%s\nconst one = {%s() { return 1; }};\nconst two = {%s() { return 2; }};\n%s\n"
+                 "%s(1);\n",
+                 first, name, name, last, name);
+        tmb_write(dir, file, text);
+    }
+    /* On one line with the last member; a getter and its setter beside the variable
+     * behind them; one key twice in one object. */
+    tmb_write(dir, "line.ts",
+              "function tight() {} const one = {tight() {}}, two = {tight() {}};\ntight();\n");
+    tmb_write(dir, "theme.js",
+              "let theme = 0;\n"
+              "export const store = {\n"
+              "  get theme() { return theme; },\n"
+              "  set theme(v) { theme = v; },\n"
+              "};\n"
+              "export function reset() { theme = 0; }\n");
+    tmb_write(dir, "panel.js",
+              "export const panel = {get width() { return 1; }, set width(v) {}};\n"
+              "export const twice = {wake() { return 1; }, wake() { return 2; }};\n"
+              "export function grow() { twice.wake(); return panel.width; }\n");
+    /* Two files of one qualified name: the node is that of dual.js. */
+    tmb_write(dir, "dual.js", "export function dual() {}\n");
+    tmb_write(dir, "dual.ts", "const one = {dual() {}};\nconst two = {dual() {}};\n");
+    tmb_write(dir, "twin.ts", "import {dual} from './dual';\ndual();\n");
+    /* An import brings the module's definition and never makes a member the one that is
+     * meant, also where nothing is known about the module. */
+    tmb_write(dir, "crane.ts", "export function lift() {}\n");
+    tmb_write(dir, "taken.ts",
+              "import {lift} from './crane';\nimport {drop} from './nowhere';\n"
+              "const one = {lift() {}, drop() {}};\nconst two = {lift() {}, drop() {}};\n"
+              "export function use() {\n  lift();\n  drop();\n}\n"
+              "export function give() {\n  offer(lift, drop);\n}\n"
+              "lift();\ndrop();\n");
+    bool ok = true;
+    for (int par = 0; par < 2; par++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, par);
+        ok = tmb_index(dir, db, par ? "4" : "1") == 0 && ok;
+        for (int i = 0; i < 2 * OWNERS; i++) {
+            char file[64];
+            char name[32];
+            snprintf(file, sizeof(file), "own%d.ts", i);
+            snprintf(name, sizeof(name), "own%dname", i);
+            if (jsc_onto(db, "CALLS", file, name) != 1) {
+                printf("\n  workers %d, %s: %s", par ? 4 : 1,
+                       i < OWNERS ? "before the members" : "behind them", owners[i % OWNERS]);
+                ok = false;
+            }
+        }
+        ok = jsc_onto(db, "CALLS", "line.ts", "tight") == 1 && ok;
+        ok = jsc_expect(db, "WRITES", "theme.js", ".theme", "theme.reset>theme") && ok;
+        ok = jsc_onto(db, "USAGE", "panel.js", "width") == 1 && ok;
+        ok = jsc_onto(db, "CALLS", "panel.js", "wake") == 1 && ok;
+        ok = jsc_onto(db, "CALLS", "twin.ts", "dual") == 1 && ok;
+        static const char marked[] = "SELECT count(*) FROM nodes WHERE name = ?1 AND "
+                                     "instr(properties, ?2) > 0";
+        ok = jsc_onto(db, "CALLS", "taken.ts", "lift") == 2 && ok;
+        ok = jsc_between(db, "CALLS", "", ".crane.lift", 2) && ok;
+        ok = jsc_between(db, "CALL_REFERENCE", "", ".crane.lift", 1) && ok;
+        ok = jsc_onto(db, "CALL_REFERENCE", "taken.ts", "lift") == 1 && ok;
+        ok = jsc_onto(db, "CALL_REFERENCE", "taken.ts", "drop") == 0 && ok;
+        ok = jsc_onto(db, "CALLS", "taken.ts", "drop") == 0 && ok;
+        ok = jsc_onto(db, "USAGE", "taken.ts", "drop") == 0 && ok;
+        ok = tmb_int(db, marked, "lift", "\"" CBM_PROP_SHARED_MEMBER "\":\"true\"") == 1 && ok;
+        ok = tmb_int(db, marked, "drop", "\"" CBM_PROP_SHARED_MEMBER "\":\"true\"") == 1 && ok;
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* The call that loses its edge to a member keeps what its text says: the HTTP
+ * request and the route it goes to, and the route that a handler serves. */
+TEST(js_shared_object_member_name_keeps_requests_and_routes) {
+    char dir[256];
+    char db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "client.ts",
+              "import axios from 'axios';\n"
+              "export const one = {get() {}};\n"
+              "export const two = {get() {}};\n"
+              "export function pull() { return axios.get('/api/orders'); }\n");
+    tmb_write(dir, "server.js",
+              "const express = require('express');\n"
+              "const app = express();\n"
+              "const one = {post() {}};\n"
+              "const two = {post() {}};\n"
+              "function keep(req, res) {}\n"
+              "app.post('/api/items', keep);\n");
+    bool ok = true;
+    for (int par = 0; par < 2; par++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, par);
+        ok = tmb_index(dir, db, par ? "4" : "1") == 0 && ok;
+        ok = jsc_expect(db, "CALLS", "client.ts", ".client", "") && ok;
+        ok = jsc_expect(db, "HTTP_CALLS", "client.ts", ".client", "client.pull>/api/orders") && ok;
+        ok = jsc_expect(db, "HANDLES", "server.js", ".server", "server.keep>/api/items") && ok;
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* A call that is refused for its name is among the unresolved calls of its file,
+ * outside of a function as well, with the member it would have got. One that another
+ * rule refuses, as it does for a member nobody shares, is not. */
+TEST(js_shared_object_member_name_leaves_an_unresolved_call) {
+    char dir[256];
+    char db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "pairs.ts",
+              "export const one = {run() {}};\n"
+              "export const two = {run() {}};\n");
+    tmb_write(dir, "far.ts",
+              "import {one} from './pairs';\n"
+              "one.run();\n"
+              "export function first() { run(); }\n");
+    tmb_write(dir, "mocks.js",
+              "export const a = {map() {}, get() {}, then() {}};\n"
+              "export const b = {map() {}, get() {}, then() {}};\n");
+    tmb_write(dir, "app.js",
+              "list.map((x) => x);\n"
+              "cache.get('a');\n"
+              "load().then((r) => r);\n"
+              "export function look(xs, get) {\n"
+              "  get('b');\n"
+              "  cache.get('c');\n"
+              "  return xs.map((x) => x);\n"
+              "}\n"
+              "map();\n");
+    static const char *const leaves[] = {"map", "get", "then"};
+    bool ok = true;
+    for (int par = 0; par < 2; par++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, par);
+        ok = tmb_index(dir, db, par ? "4" : "1") == 0 && ok;
+        cbm_store_t *store = cbm_store_open_path(db);
+        char *project = cbm_project_name_from_path(dir);
+        cbm_unresolved_call_t *rows = NULL;
+        int count = 0;
+        int total = 0;
+        ok = store && project &&
+             cbm_store_unresolved_calls_by_leaf(store, project, "run", true, 0, 10, &rows, &count,
+                                                &total) == CBM_STORE_OK &&
+             ok;
+        bool outside = false;
+        bool inside = false;
+        for (int i = 0; i < count; i++) {
+            const char *caller = rows[i].caller_qn ? rows[i].caller_qn : "";
+            size_t len = strlen(caller);
+            outside = outside || (len > 4 && strcmp(caller + len - 4, ".far") == 0);
+            inside = inside || (len > 10 && strcmp(caller + len - 10, ".far.first") == 0);
+        }
+        if (!outside || !inside) {
+            printf("\n  workers %d: %d rows, outside %d, inside %d", par ? 4 : 1, count, outside,
+                   inside);
+            ok = false;
+        }
+        cbm_store_unresolved_calls_free(rows, count);
+        for (int i = 0; i < 3; i++) {
+            rows = NULL;
+            total = -1;
+            ok = store && project &&
+                 cbm_store_unresolved_calls_by_leaf(store, project, leaves[i], true, 0, 10, &rows,
+                                                    &count, &total) == CBM_STORE_OK &&
+                 ok;
+            /* the engine has rows of its own, for what it cannot type */
+            int refused = 0;
+            for (int k = 0; k < count; k++) {
+                refused += rows[k].reason && strcmp(rows[k].reason, "shared_object_member") == 0;
+            }
+            if (refused != (i == 0)) {
+                printf("\n  workers %d: %d rows for %s", par ? 4 : 1, refused, leaves[i]);
+                ok = false;
+            }
+            cbm_store_unresolved_calls_free(rows, count);
+        }
+        free(project);
+        cbm_store_close(store);
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+static bool jsc_copy(const char *from, const char *to) {
+    FILE *in = fopen(from, "rb");
+    FILE *out = fopen(to, "wb");
+    char buf[CBM_SZ_4K];
+    size_t n = 0;
+    bool ok = in && out;
+    while (ok && (n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        ok = fwrite(buf, 1, n, out) == n;
+    }
+    if (in) {
+        fclose(in);
+    }
+    if (out) {
+        ok = fclose(out) == 0 && ok;
+    }
+    return ok;
+}
+
+#define JSC_ONE "export const one = {\n  run() { return 1; },\n};\n"
+#define JSC_TWO "export const two = {\n  run() { return 2; },\n};\n"
+#define JSC_FUN "export function run() {\n  return 0;\n}\n"
+#define JSC_VAR "export const run = wrap(() => 1);\n"
+
+/* A file that defines a name in one of these ways. */
+static const char *const JSC_STATES[] = {
+    JSC_ONE,
+    JSC_ONE JSC_TWO,
+    JSC_FUN JSC_ONE JSC_TWO,
+    JSC_ONE JSC_TWO JSC_FUN,
+    JSC_VAR JSC_ONE JSC_TWO,
+    JSC_ONE JSC_TWO JSC_VAR,
+    "export class run {\n  go() {}\n}\n" JSC_ONE JSC_TWO,
+    "export const zip = 1;\n",
+    JSC_FUN,
+    "export function run() {} export const one = { run() {} }, two = { run() {} };\n",
+    "let run = 0;\nexport const one = {\n  get run() { return run; },\n"
+    "  set run(v) { run = v; },\n};\n",
+    JSC_VAR,
+    JSC_VAR JSC_ONE,
+};
+enum { JSC_STATE_COUNT = sizeof(JSC_STATES) / sizeof(JSC_STATES[0]) };
+
+/* Changes from one state to another that take an owner from the name, or give it one,
+ * while its short name stays. The first JSC_SCRIPT_CHANGES are made in a script, all
+ * of them in a page, where a function is found by name alone. */
+static const int JSC_CHANGES[][2] = {{4, 0}, {9, 0},  {10, 0}, {4, 8},   {4, 11}, {9, 11}, {2, 9},
+                                     {4, 2}, {4, 12}, {9, 2},  {9, 8},   {9, 12}, {4, 3},  {4, 5},
+                                     {9, 3}, {9, 5},  {10, 8}, {10, 11}, {10, 12}};
+enum {
+    JSC_CHANGE_COUNT = sizeof(JSC_CHANGES) / sizeof(JSC_CHANGES[0]),
+    JSC_SCRIPT_CHANGES = 12,
+};
+
+static void jsc_write_state(const char *dir, const char *file, bool page, int state) {
+    char text[CBM_SZ_1K];
+    snprintf(text, sizeof(text), "%s%s%s", page ? "<script>\n" : "", JSC_STATES[state],
+             page ? "</script>\n" : "");
+    tmb_write(dir, file, text);
+}
+
+/* How many of the changes leave another graph than a full index makes, for files that
+ * import the name and that guess it. */
+static int jsc_state_changes(const char *file, bool page) {
+    char dir[256];
+    char db[320];
+    char kept[JSC_STATE_COUNT][340];
+    char *graph[JSC_STATE_COUNT] = {0};
+    char text[512];
+    int bad = 0;
+    if (!tmb_repo(dir, sizeof(dir), 0)) {
+        return -1;
+    }
+    snprintf(db, sizeof(db), "%s.db", dir);
+    snprintf(text, sizeof(text),
+             "import {one, run} from './%s';\n"
+             "export function a() {\n  one.run();\n  run();\n}\n"
+             "one.run();\nrun();\nexport const l = [one.run, run];\n",
+             page ? file : "pairs");
+    tmb_write(dir, "use.ts", text);
+    tmb_write(dir, "guess.ts", "export function guess() {\n  run();\n  return run;\n}\nrun();\n");
+    for (int i = 0; i < (page ? JSC_CHANGE_COUNT : JSC_SCRIPT_CHANGES); i++) {
+        for (int side = 0; side < 2; side++) {
+            int state = JSC_CHANGES[i][side];
+            if (!graph[state]) {
+                snprintf(kept[state], sizeof(kept[state]), "%s_%d.db", dir, state);
+                jsc_write_state(dir, file, page, state);
+                bad += tmb_index(dir, kept[state], "1") != 0;
+                graph[state] = jsc_graph(kept[state]);
+            }
+        }
+        int from = JSC_CHANGES[i][0];
+        int to = JSC_CHANGES[i][1];
+        jsc_write_state(dir, file, page, to);
+        bool ran = jsc_copy(kept[from], db) && tmb_index(dir, db, "1") == 0;
+        char *updated = ran ? jsc_graph(db) : NULL;
+        if (!updated || !graph[to] || strcmp(updated, graph[to]) != 0) {
+            printf("\n  %s: state %d to %d differs from a full index", file, from, to);
+            bad++;
+        }
+        free(updated);
+        tmb_rm_db(db);
+    }
+    for (int i = 0; i < JSC_STATE_COUNT; i++) {
+        if (graph[i]) {
+            free(graph[i]);
+            tmb_rm_db(kept[i]);
+        }
+    }
+    th_rmtree(dir);
+    return bad;
+}
+
+TEST(js_shared_object_member_name_updates_equal_full) {
+    ASSERT_EQ(jsc_state_changes("pairs.ts", false), 0);
+    ASSERT_EQ(jsc_state_changes("pairs.vue", true), 0);
+    PASS();
+}
+
+/* The members go while another file has a function of the name: the calls that were
+ * refused have no edge into the changed file, and find that function. A change in
+ * the body of a member, or of a caller, is repaired without a full index. */
+TEST(js_shared_object_member_name_change_is_a_full_update) {
+    static const char both[] = "export const one = {run() { return 1; }};\n"
+                               "export const two = {run() { return 2; }};\n";
+    static const struct {
+        const char *file;
+        const char *text; /* NULL: the file is deleted */
+        cbm_incremental_route_t route;
+        int guess; /* edges of guess.ts onto run */
+    } steps[] = {
+        {"pairs.ts",
+         "export const one = {run() { return 3; }};\n"
+         "export const two = {run() { return 4; }};\n",
+         CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, 0},
+        {"guess.ts", "// moved\nexport function guess() { run(); }\n",
+         CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, 0},
+        {"pairs.ts", "export const one = 1;\nexport const two = 2;\n",
+         CBM_INCREMENTAL_ROUTE_FORCED_FULL, 1},
+        {"pairs.ts", both, CBM_INCREMENTAL_ROUTE_FORCED_FULL, 0},
+        {"pairs.ts", NULL, CBM_INCREMENTAL_ROUTE_FORCED_FULL, 1},
+        {"page.vue",
+         "<script>\nexport const one = {run() { return 1; }};\n"
+         "export const two = {run() { return 2; }};\n</script>\n",
+         CBM_INCREMENTAL_ROUTE_FORCED_FULL, 0},
+        {"page.vue", NULL, CBM_INCREMENTAL_ROUTE_FORCED_FULL, 1},
+    };
+    char dir[256];
+    char db[320];
+    char fresh[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), 0));
+    snprintf(db, sizeof(db), "%s.db", dir);
+    snprintf(fresh, sizeof(fresh), "%s_fresh.db", dir);
+    tmb_write(dir, "pairs.ts", both);
+    tmb_write(dir, "zone.ts", "export function run() {}\n");
+    tmb_write(dir, "guess.ts", "export function guess() { run(); }\n");
+    bool ok = tmb_index(dir, db, "1") == 0;
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        if (steps[i].text) {
+            tmb_write(dir, steps[i].file, steps[i].text);
+        } else {
+            char path[512];
+            snprintf(path, sizeof(path), "%s/%s", dir, steps[i].file);
+            remove(path);
+        }
+        ok = tmb_index(dir, db, "1") == 0 && ok;
+        cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+        ok = tmb_index(dir, fresh, "1") == 0 && ok;
+        char *updated = jsc_graph(db);
+        char *built = jsc_graph(fresh);
+        int guess = jsc_onto(db, "CALLS", "guess.ts", "run");
+        bool same = updated && built && strcmp(updated, built) == 0;
+        if (!same || guess != steps[i].guess || route != steps[i].route) {
+            printf("\n  step %d: same %d, route %d (want %d), guess %d (want %d)", (int)i,
+                   (int)same, (int)route, (int)steps[i].route, guess, steps[i].guess);
+            ok = false;
+        }
+        free(updated);
+        free(built);
+        tmb_rm_db(fresh);
+    }
+    tmb_rm_db(db);
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* Twice the same-named members in a file, twice the work to name them and to
+ * join their calls: no member and no call reads all the rows of the file. */
+TEST(js_same_named_object_members_join_grows_linearly) {
+    enum { SMALL = 200, LINE = 64 };
+    uint64_t work[2] = {0, 0};
+    uint64_t naming[2] = {0, 0};
+    int calls[2] = {0, 0};
+    for (int big = 0; big < 2; big++) {
+        char dir[256];
+        char db[320];
+        int members = SMALL << big;
+        ASSERT_TRUE(tmb_repo(dir, sizeof(dir), 0));
+        snprintf(db, sizeof(db), "%s.db", dir);
+        char *text = malloc((size_t)(members + 2) * LINE);
+        ASSERT_NOT_NULL(text);
+        int at = snprintf(text, LINE, "class Store { put() {} }\n");
+        for (int i = 0; i < members; i++) {
+            at += snprintf(text + at, LINE, "const o%d = {act(s: Store) { s.put(); }};\n", i);
+        }
+        tmb_write(dir, "many.ts", text);
+        free(text);
+        cbm_js_callback_test_reset();
+        cbm_pp_lsp_linear_fallback_rows_reset();
+        int rc = tmb_index(dir, db, "1");
+        work[big] = cbm_pp_lsp_scan_rows() + cbm_pp_lsp_index_lookups();
+        naming[big] = cbm_js_callback_test_work();
+        calls[big] = tmb_calls(db, "act", "put");
+        tmb_rm_db(db);
+        th_rmtree(dir);
+        ASSERT_EQ(rc, 0);
+        ASSERT_EQ(calls[big], members);
+    }
+    ASSERT_TRUE(work[0] > 0);
+    ASSERT_TRUE(work[1] <= 3 * work[0]);
+    /* One settle step a member and a binary search a function. */
+    ASSERT_GTE(naming[0], SMALL);
+    ASSERT_TRUE(naming[1] <= 3 * naming[0]);
+    PASS();
+}
+
 SUITE(registry) {
     RUN_TEST(import_reach_ends_at_segments);
     RUN_TEST(python_symbol_scope_len_preserves_file_identity);
@@ -5901,6 +7259,7 @@ SUITE(registry) {
     RUN_TEST(registry_python_type_root_judged_at_import_fallback);
     RUN_TEST(registry_scala_same_file_candidate_outranks_imported_namesake);
     RUN_TEST(call_onto_field_follows_language_and_shape);
+    RUN_TEST(cpp_field_type_says_whether_it_can_be_called);
     RUN_TEST(visual_basic_member_call_onto_field_drops_weak_name_picks);
     RUN_TEST(visual_basic_member_access_field_ref_suppression);
     RUN_TEST(c_bare_call_does_not_weigh_field_namesakes);
@@ -5919,6 +7278,24 @@ SUITE(registry) {
     RUN_TEST(typed_only_companion_member_is_a_miss_in_scala_probes);
     RUN_TEST(typed_only_mark_holds_on_full_routes);
     RUN_TEST(typed_only_mark_holds_on_incremental_routes);
+    RUN_TEST(js_same_named_object_members_own_their_calls);
+    RUN_TEST(js_local_function_of_a_class_member_calls_as_the_member);
+    RUN_TEST(js_same_named_object_members_are_numbered_over_all_script_blocks);
+    RUN_TEST(js_function_inside_a_class_is_no_same_named_method);
+    RUN_TEST(js_same_named_object_members_own_throws_writes_and_accessors);
+    RUN_TEST(js_query_in_a_loop_counts_for_its_own_object_member);
+    RUN_TEST(js_url_builder_has_the_name_of_its_own_function);
+    RUN_TEST(js_private_method_named_callback_keeps_its_rows);
+    RUN_TEST(js_same_named_object_members_beside_a_member_signature);
+    RUN_TEST(js_elements_in_same_named_object_members_have_their_own_source);
+    RUN_TEST(js_same_named_object_members_incremental_equals_full);
+    RUN_TEST(js_shared_object_member_name_is_no_target_by_name);
+    RUN_TEST(js_shared_object_member_name_has_an_owner);
+    RUN_TEST(js_shared_object_member_name_keeps_requests_and_routes);
+    RUN_TEST(js_shared_object_member_name_leaves_an_unresolved_call);
+    RUN_TEST(js_shared_object_member_name_updates_equal_full);
+    RUN_TEST(js_shared_object_member_name_change_is_a_full_update);
+    RUN_TEST(js_same_named_object_members_join_grows_linearly);
     RUN_TEST(typed_only_mark_blinds_config_keys);
     RUN_TEST(typed_only_mark_blinds_override_matching);
     RUN_TEST(typed_only_mark_blinds_import_targets);

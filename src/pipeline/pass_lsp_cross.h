@@ -158,6 +158,12 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
  * project: NULL. */
 const char *cbm_pxc_ts_annotation_type_name(CBMArena *arena, const char *text);
 
+/* Python annotation text -> the one type name it declares, or NULL. Strips a
+ * string-literal forward reference and unwraps `Optional[X]`, `X | None` and
+ * `None | X`; anything else with brackets, commas or a real union (generics,
+ * Callable, Union[A, B]) names no single receiver type and is dropped. */
+const char *cbm_pxc_py_annotation_type_name(CBMArena *arena, const char *text);
+
 /* Detect TS dialect flags from a relative path. */
 void cbm_pxc_ts_modes(CBMLanguage lang, const char *rel_path, bool *out_js, bool *out_jsx,
                       bool *out_dts);
@@ -204,9 +210,14 @@ bool cbm_pxc_needs_lsp_map(CBMLanguage lang, const CBMFileResult *result);
 
 void cbm_pxc_free_import_map(const char **keys, const char **vals, int count);
 
+/* The module's own class `name`: the first in file order that the registry holds
+ * as a type, or NULL. */
+const char *cbm_pxc_python_own_class(const struct CBMPyBaseIndex *ix, const cbm_registry_t *reg,
+                                     const char *name);
+
 /* ── JS/TS barrel registry ──
  *
- * A JS/TS named import whose IMPORTS edge lands on a barrel (a Folder through
+ * A JS/TS named or default import that lands on a barrel (a Folder through
  * its index file, or a module that only re-exports the name) binds the
  * definition the barrel's re-export chain reaches. The (barrel, name) ->
  * definition answers are computed once per pass, after every IMPORTS edge
@@ -221,39 +232,24 @@ typedef struct CBMTsBarrels CBMTsBarrels;
 
 CBMTsBarrels *cbm_pxc_ts_barrels_new(void);
 void cbm_pxc_ts_barrels_free(CBMTsBarrels *barrels);
-/* Record the member a JS/TS named import binds from `target`, the node its
- * IMPORTS edge reaches. Default, namespace and re-export records, and other
+/* Record the member a JS/TS named or default import binds from `target`, the node its
+ * IMPORTS edge reaches. A namespace import is noted for the file's calls
+ * (cbm_pxc_ts_barrels_request_namespace_calls). Re-export records, and other
  * languages, are ignored. NULL barrels is a no-op. */
 void cbm_pxc_ts_barrels_request(CBMTsBarrels *barrels, const char *rel_path, const CBMImport *imp,
                                 const cbm_gbuf_node_t *target);
-/* One stored edge out of a node: its target (a database id) and properties. */
-typedef struct CBMStoredEdge {
-    int64_t target_id;
-    const char *properties_json;
-} CBMStoredEdge;
-
-/* The edges a closure repair's graph lacks. That repair resolves against
- * proxies of the unchanged files' nodes, which carry their database ids but
- * no edges, so the search behind a re-parsed importer reads the IMPORTS of
- * the unchanged files here, one node at a time as it reaches them. `edges`
- * writes the `type` edges out of `source_id` into *out (allocated in `arena`,
- * strings too) and returns their count, -1 on a failure. A partial update that
- * loads the whole graph lacks only the edges
- * the purge removed, and uses it for those. NULL in a full build: there the
- * graph holds every edge. */
-typedef struct CBMTsBarrelStore {
-    int (*edges)(void *ud, int64_t source_id, const char *type, CBMArena *arena,
-                 const CBMStoredEdge **out);
-    void *ud;
-} CBMTsBarrelStore;
-
+/* Record barrel requests for the `<Ns>.<Member>` calls of a file, whose imports have all
+ * been given to cbm_pxc_ts_barrels_request: those through a JS/TS namespace import
+ * (`import * as Ns from './folder'`). NULL barrels/result is a no-op. */
+void cbm_pxc_ts_barrels_request_namespace_calls(CBMTsBarrels *barrels, const CBMFileResult *result);
 /* Keep the import and export lines of a JS/TS file's scope
  * (CBMFileResult.doc_scope) until the requests are answered. */
 void cbm_pxc_ts_barrels_scope(CBMTsBarrels *barrels, const char *rel_path, const char *scope);
 /* Answer every recorded request from the scopes, this run's and those of
- * ctx->doc_link_base, and from the IMPORTS edges, the graph's and those of
- * ctx->ts_barrel_store. */
-void cbm_pxc_ts_barrels_resolve(CBMTsBarrels *barrels, const cbm_pipeline_ctx_t *ctx);
+ * ctx->doc_link_base, and from the IMPORTS edges of the graph. An update loads
+ * those of the files that it does not re-parse as it reaches them
+ * (ctx->load_standin_edges). */
+void cbm_pxc_ts_barrels_resolve(CBMTsBarrels *barrels, cbm_pipeline_ctx_t *ctx);
 /* Make `barrels` the registry the import-map builders read (takes ownership
  * and frees the previous one). */
 void cbm_pxc_ts_barrels_publish(CBMTsBarrels *barrels);

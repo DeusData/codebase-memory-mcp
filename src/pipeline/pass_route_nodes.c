@@ -2244,6 +2244,97 @@ int cbm_pipeline_post_resolve_routes(cbm_gbuf_t *gb, const cbm_file_info_t *file
     return rc;
 }
 
+bool cbm_pipeline_declares_route(const char *edge_type, const char *edge_props,
+                                 const char *source_props, const char *route_qn) {
+    if (strcmp(edge_type, "CALLS") == 0) {
+        return edge_props && strstr(edge_props, CBM_ROUTE_REGISTRATION_PROP);
+    }
+    /* A registration names its handler in a HANDLES edge too: only a handler
+     * that makes the Route by itself declares it. */
+    return strcmp(edge_type, "HANDLES") == 0 &&
+           ((edge_props && strstr(edge_props, "\"framework\":\"sveltekit\"")) ||
+            cbm_pipeline_decorates_route(source_props, route_qn));
+}
+
+const char *cbm_pipeline_pick_route_file(const char *a, const char *b) {
+    if (!a || !a[0] || !b || !b[0]) {
+        return a && a[0] ? a : b;
+    }
+    bool a_test = cbm_is_test_file_path(a);
+    if (a_test != cbm_is_test_file_path(b)) {
+        return a_test ? b : a;
+    }
+    return strcmp(a, b) <= 0 ? a : b;
+}
+
+void cbm_pipeline_attribute_routes(cbm_gbuf_t *gb) {
+    static const char *const types[] = {"CALLS", "HANDLES"};
+    const cbm_gbuf_node_t **routes = NULL;
+    int route_count = 0;
+    if (!gb || cbm_gbuf_find_by_label(gb, "Route", &routes, &route_count) != 0) {
+        return;
+    }
+    for (int i = 0; i < route_count; i++) {
+        const char *file = NULL;
+        for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
+            const cbm_gbuf_edge_t **edges = NULL;
+            int count = 0;
+            cbm_gbuf_find_edges_by_target_type(gb, routes[i]->id, types[t], &edges, &count);
+            for (int e = 0; e < count; e++) {
+                const cbm_gbuf_node_t *source = cbm_gbuf_find_by_id(gb, edges[e]->source_id);
+                if (source && cbm_pipeline_declares_route(types[t], edges[e]->properties_json,
+                                                          source->properties_json,
+                                                          routes[i]->qualified_name)) {
+                    file = cbm_pipeline_pick_route_file(file, source->file_path);
+                }
+            }
+        }
+        if (file && file[0]) {
+            cbm_gbuf_set_file_path(gb, routes[i]->id, file);
+        }
+    }
+}
+
+/* Whether a file outside `purged` declares or calls the Route. */
+static bool route_outlives(const cbm_gbuf_t *gb, const cbm_gbuf_node_t *route,
+                           const CBMHashTable *purged) {
+    static const char *const types[] = {"CALLS", "HANDLES", "HTTP_CALLS", "ASYNC_CALLS"};
+    enum { DECLARING_TYPES = 2 };
+    for (int t = 0; t < (int)(sizeof(types) / sizeof(types[0])); t++) {
+        const cbm_gbuf_edge_t **edges = NULL;
+        int count = 0;
+        cbm_gbuf_find_edges_by_target_type(gb, route->id, types[t], &edges, &count);
+        for (int e = 0; e < count; e++) {
+            const cbm_gbuf_node_t *source = cbm_gbuf_find_by_id(gb, edges[e]->source_id);
+            if (source && !(source->file_path && cbm_ht_has(purged, source->file_path)) &&
+                (t >= DECLARING_TYPES ||
+                 cbm_pipeline_declares_route(types[t], edges[e]->properties_json,
+                                             source->properties_json, route->qualified_name))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void cbm_pipeline_release_routes(cbm_gbuf_t *gb, const char *const *paths, int path_count) {
+    const cbm_gbuf_node_t **routes = NULL;
+    int route_count = 0;
+    CBMHashTable *purged = cbm_ht_create((uint32_t)path_count);
+    for (int i = 0; purged && i < path_count; i++) {
+        cbm_ht_set(purged, paths[i], (void *)paths[i]);
+    }
+    if (purged && cbm_gbuf_find_by_label(gb, "Route", &routes, &route_count) == 0) {
+        for (int i = 0; i < route_count; i++) {
+            if (routes[i]->file_path && routes[i]->file_path[0] &&
+                route_outlives(gb, routes[i], purged)) {
+                cbm_gbuf_set_file_path(gb, routes[i]->id, "");
+            }
+        }
+    }
+    cbm_ht_free(purged);
+}
+
 void cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb) {
     if (!gb) {
         return;
@@ -2278,4 +2369,7 @@ void cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb) {
      * the same code for the files it re-parsed. They stay after phase 3, which
      * never pairs callers with them in a full build. */
     cbm_pipeline_post_resolve_routes_all(gb);
+
+    /* Last, when every edge that declares a Route is there. */
+    cbm_pipeline_attribute_routes(gb);
 }

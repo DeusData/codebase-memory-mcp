@@ -17742,12 +17742,248 @@ TEST(clsp_qualified_type_annotations_skip_dead_registry_lookup) {
     printf("    qualified_types (N=%d): work=%llu real=%d\n", N, (unsigned long long)work,
            resolved);
     ASSERT_EQ(resolved, 2 * N);
-    ASSERT_LT(work, (uint64_t)20000);
+    /* 43 steps for each function; the lookup would add three. */
+    ASSERT_LT(work, (uint64_t)22000);
     cbm_free_result(r);
     PASS();
 }
 
+static int count_field_rows(const CBMFileResult *r, const char *caller, const char *target) {
+    int n = 0;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *row = &r->resolved_calls.items[i];
+        n += row->kind == CBM_RESOLVED_FIELD_REFERENCE && strstr(row->caller_qn, caller) &&
+             strstr(row->callee_qn, target);
+    }
+    return n;
+}
+
+/* A name of a method body is looked up in the fields of its class once, not at
+ * every occurrence. */
+TEST(clsp_bare_member_names_are_looked_up_once) {
+    enum { FIELDS = 400, USES = 400, CAP = 40000 };
+    char *src = malloc(CAP);
+    ASSERT_NOT_NULL(src);
+    int pos = snprintf(src, CAP, "struct Wide {\n");
+    for (int i = 0; i < FIELDS; i++) {
+        pos += snprintf(src + pos, (size_t)(CAP - pos), "  int f%d;\n", i);
+    }
+    pos += snprintf(src + pos, (size_t)(CAP - pos), "  void run() {\n");
+    for (int i = 0; i < USES; i++) {
+        pos += snprintf(src + pos, (size_t)(CAP - pos), "    use(kUnit, f%d);\n", FIELDS - 1);
+    }
+    (void)snprintf(src + pos, (size_t)(CAP - pos), "  }\n};\n");
+    (void)cbm_lsp_work_take();
+    CBMFileResult *r = extract_cpp(src);
+    uint64_t work = cbm_lsp_work_take();
+    free(src);
+    ASSERT_NOT_NULL(r);
+    int rows = count_field_rows(r, "Wide.run", "Wide.f399");
+    cbm_free_result(r);
+    printf("    bare_names (%d fields, %d uses): work=%llu\n", FIELDS, USES,
+           (unsigned long long)work);
+    ASSERT_EQ(rows, USES);
+    ASSERT_LT(work, (uint64_t)20000);
+    PASS();
+}
+
+/* Bases that share their bases: a name is asked for once in every class, not once on
+ * every way to it. */
+TEST(clsp_bare_member_names_walk_each_base_once) {
+    enum { LAYERS = 5, WIDE = 10, CAP = 40000 };
+    char *src = malloc(CAP);
+    ASSERT_NOT_NULL(src);
+    int pos = snprintf(src, CAP, "struct Root { int deep; };\n");
+    for (int layer = 0; layer < LAYERS; layer++) {
+        for (int i = 0; i < WIDE; i++) {
+            pos += snprintf(src + pos, (size_t)(CAP - pos), "struct L%d_%d : ", layer, i);
+            for (int k = 0; k < (layer ? WIDE : 1); k++) {
+                pos += layer ? snprintf(src + pos, (size_t)(CAP - pos), "%sL%d_%d", k ? ", " : "",
+                                        layer - 1, k)
+                             : snprintf(src + pos, (size_t)(CAP - pos), "Root");
+            }
+            pos += snprintf(src + pos, (size_t)(CAP - pos), " { int own%d; };\n", i);
+        }
+    }
+    (void)snprintf(src + pos, (size_t)(CAP - pos),
+                   "struct Top : L4_0 { void run() { use(deep, kUnit, kOther); } };\n");
+    (void)cbm_lsp_work_take();
+    CBMFileResult *r = extract_cpp(src);
+    uint64_t work = cbm_lsp_work_take();
+    free(src);
+    ASSERT_NOT_NULL(r);
+    int rows = count_field_rows(r, "Top.run", "Root.deep");
+    cbm_free_result(r);
+    printf("    layered_bases (%d x %d): work=%llu\n", LAYERS, WIDE, (unsigned long long)work);
+    ASSERT_EQ(rows, 1);
+    ASSERT_LT(work, (uint64_t)20000);
+    PASS();
+}
+
+/* A base far up: the answer does not depend on which class of the chain asked first. */
+TEST(clsp_bare_member_names_in_a_long_chain_of_bases) {
+    enum { LEVELS = 120, LOWER = 60, CAP = 40000 };
+    char *src = malloc(CAP);
+    ASSERT_NOT_NULL(src);
+    int pos = snprintf(src, CAP, "struct L0 { int root; };\n");
+    for (int i = 1; i < LEVELS; i++) {
+        pos += snprintf(src + pos, (size_t)(CAP - pos), "struct L%d : L%d { int f%d; };\n", i,
+                        i - 1, i);
+    }
+    (void)snprintf(src + pos, (size_t)(CAP - pos),
+                   "struct Far : L%d { int far() { return root; } };\n"
+                   "struct Near : L%d { int near() { return root; } };\n",
+                   LEVELS - 1, LOWER);
+    CBMFileResult *r = extract_cpp(src);
+    free(src);
+    ASSERT_NOT_NULL(r);
+    int below = count_field_rows(r, "Near.near", "L0.root");
+    cbm_free_result(r);
+    ASSERT_EQ(below, 1);
+    PASS();
+}
+
+/* A search that ends at its limit says nothing for a class nearer to the one that has
+ * the member, also when that class has another base and was asked in between. */
+TEST(clsp_long_way_to_a_base_does_not_hide_the_short_one) {
+    enum { LEVELS = 61, FIRST = 10, SECOND = 20, CAP = 20000 };
+    char *src = malloc(CAP);
+    ASSERT_NOT_NULL(src);
+    int pos = snprintf(src, CAP, "struct L0 { int root; };\nstruct Plain {};\n");
+    for (int i = 1; i < LEVELS; i++) {
+        pos += snprintf(src + pos, (size_t)(CAP - pos), "struct L%d : L%d {};\n", i, i - 1);
+    }
+    pos += snprintf(src + pos, (size_t)(CAP - pos),
+                    "struct Mid : L%d, Plain {};\nstruct F0 : L%d {};\nstruct S0 : Mid {};\n",
+                    LEVELS - 1, LEVELS - 1);
+    for (int i = 1; i < SECOND; i++) {
+        pos += snprintf(src + pos, (size_t)(CAP - pos), "struct F%d : F%d {};\nstruct S%d : S%d {};\n",
+                        i, i - 1, i, i - 1);
+    }
+    (void)snprintf(src + pos, (size_t)(CAP - pos),
+                   "struct One : F%d { int one() { return root; } };\n"
+                   "struct Two : S%d { int two() { return root; } };\n"
+                   "struct Direct : Mid { int direct() { return root; } };\n",
+                   FIRST, SECOND - 1);
+    CBMFileResult *r = extract_cpp(src);
+    free(src);
+    ASSERT_NOT_NULL(r);
+    const int direct = count_field_rows(r, "Direct.direct", "L0.root");
+    cbm_free_result(r);
+    ASSERT_EQ(direct, 1);
+    PASS();
+}
+
+/* The steps taken for a name that no class has: `alone` levels of one class each, then
+ * `shared` levels of two classes that have both classes below as bases. */
+static uint64_t member_search_steps(int alone, int shared) {
+    enum { CAP = 20000 };
+    char *src = malloc(CAP);
+    int pos = snprintf(src, CAP, "struct A0 { int a; };\nstruct B0 { int b; };\n");
+    for (int i = 1; i < shared; i++) {
+        pos += snprintf(src + pos, (size_t)(CAP - pos),
+                        "struct A%d : A%d, B%d {};\nstruct B%d : A%d, B%d {};\n", i, i - 1, i - 1, i,
+                        i - 1, i - 1);
+    }
+    pos += snprintf(src + pos, (size_t)(CAP - pos), "struct C0 : A%d, B%d {};\n", shared - 1,
+                    shared - 1);
+    for (int i = 1; i <= alone; i++) {
+        pos += snprintf(src + pos, (size_t)(CAP - pos), "struct C%d : C%d {};\n", i, i - 1);
+    }
+    (void)snprintf(src + pos, (size_t)(CAP - pos),
+                   "struct Top : C%d { int top() { return missing + 1; } };\n", alone);
+    (void)cbm_lsp_work_take();
+    CBMFileResult *r = extract_cpp(src);
+    const uint64_t steps = cbm_lsp_work_take();
+    free(src);
+    cbm_free_result(r);
+    return steps;
+}
+
+/* A class that several others derive from is asked once for a name, also where the
+ * search ends at its limit. */
+TEST(clsp_many_levels_of_shared_bases) {
+    const uint64_t within = member_search_steps(50, 8);
+    const uint64_t beyond = member_search_steps(50, 24);
+    printf("    shared bases: 8 levels=%llu steps, 24 levels=%llu\n", (unsigned long long)within,
+           (unsigned long long)beyond);
+    ASSERT_LT(beyond, within * 3);
+    const uint64_t few = member_search_steps(0, 65);
+    const uint64_t many = member_search_steps(0, 130);
+    printf("    shared bases: 65 levels=%llu steps, 130 levels=%llu\n", (unsigned long long)few,
+           (unsigned long long)many);
+    ASSERT_LT(many, few * 3);
+    PASS();
+}
+
+/* Every form of a parameter hides the member of its name. */
+TEST(clsp_parameters_hide_the_member) {
+    CBMFileResult *r = extract_cpp(
+        "struct Par {\n  int width;\n  int plain() { return width; }\n"
+        "  int hid1(int width = 0) { return width; }\n"
+        "  int hid2(int width[]) { return width[0]; }\n"
+        "  int hid3(int (&width)[3]) { return width[1]; }\n"
+        "  int hid4(int*& width) { return *width; }\n"
+        "  int hid5(int (*width)(int)) { return use(width); }\n"
+        "  template <class... A> int hid6(A&&... width) { return use(width...); }\n"
+        "  int hid7(int Par::*width) { return use(width); }\n"
+        "  int hid8(int (Par::*width)(int)) { return use(width); }\n"
+        "  int hid9(int lib::Par::*const width) { return use(width); }\n"
+        "  int hid10() { int Par::*width = 0; return use(width); }\n"
+        "  int hid11() { int (Par::*width)(int); return use(width); }\n"
+        "  int hid12() { int Par::**width = nullptr; return use(width); }\n};\n");
+    ASSERT_NOT_NULL(r);
+    int plain = count_field_rows(r, "Par.plain", "Par.width");
+    int hidden = count_field_rows(r, "Par.hid", "Par.width");
+    cbm_free_result(r);
+    ASSERT_EQ(plain, 1);
+    ASSERT_EQ(hidden, 0);
+    PASS();
+}
+
+/* A member named without an object may belong to a type of another file: the file says
+ * which types those are. A name of a type is no member. */
+TEST(clsp_notes_the_types_of_other_files) {
+    CBMFileResult *r = extract_cpp("#include \"deck.h\"\nstruct Own { int own; };\n"
+                                   "int Deck::sum() const { return total; }\n"
+                                   "struct Hand : Base<int> { int get() { return total; } };\n"
+                                   "int lid() { return use<lib::Text>(Limits::most + Own::own); }\n"
+                                   "int lip() { return low::Limits::least + Limits::mean; }\n");
+    ASSERT_NOT_NULL(r);
+    char names[256];
+    snprintf(names, sizeof(names), "%s", r->open_type_names ? r->open_type_names : "");
+    cbm_free_result(r);
+    ASSERT_STR_EQ(names, "Deck|Base|Limits");
+    PASS();
+}
+
+/* A capture with an initializer is a local of the lambda, whatever its type. */
+TEST(clsp_init_capture_hides_the_member) {
+    CBMFileResult *r = extract_cpp("struct Pane {\n  int grid;\n"
+                                   "  void go(Unseen& u) { auto f = [grid = u.copy()] { use(grid); }; f(); }\n"
+                                   "  void plain() { auto f = [this] { use(grid); }; f(); }\n};\n"
+                                   "struct Timer { int left; };\n"
+                                   "void start(Timer t) { auto f = [t = t.copy()] { use(t.left); }; f(); }\n");
+    ASSERT_NOT_NULL(r);
+    int moved = count_field_rows(r, "start", "Timer.left");
+    int hidden = count_field_rows(r, "Pane.go", "Pane.grid");
+    int plain = count_field_rows(r, "Pane.plain", "Pane.grid");
+    cbm_free_result(r);
+    ASSERT_EQ(hidden, 0);
+    ASSERT_EQ(plain, 1);
+    ASSERT_EQ(moved, 1);
+    PASS();
+}
+
 SUITE(c_lsp) {
+    RUN_TEST(clsp_bare_member_names_are_looked_up_once);
+    RUN_TEST(clsp_bare_member_names_walk_each_base_once);
+    RUN_TEST(clsp_bare_member_names_in_a_long_chain_of_bases);
+    RUN_TEST(clsp_long_way_to_a_base_does_not_hide_the_short_one);
+    RUN_TEST(clsp_many_levels_of_shared_bases);
+    RUN_TEST(clsp_parameters_hide_the_member);
+    RUN_TEST(clsp_notes_the_types_of_other_files);
+    RUN_TEST(clsp_init_capture_hides_the_member);
     RUN_TEST(clsp_qualified_type_annotations_skip_dead_registry_lookup);
     RUN_TEST(clsp_issue1527_depth_failure_reports_all_entry_points);
     RUN_TEST(scope_issue1527_recovery_sizes_from_all_bindings);

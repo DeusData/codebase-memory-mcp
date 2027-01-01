@@ -2713,6 +2713,96 @@ static bool cross_repo_grpc_route_ends(const cross_repo_fixture_t *fixture, cons
     return ok;
 }
 
+/* A PHP client held in a property: typed, promoted, created in the constructor
+ * or of a class that extends the generated one. The service is that of its
+ * type on both call resolvers. A method only __call answers has no such type:
+ * its target names no rpc. */
+TEST(cross_repo_php_grpc_client_in_a_property_issue953) {
+    static const char GEN[] =
+        "<?php\nnamespace Shop\\V1;\n\n"
+        "class CartServiceClient extends \\Grpc\\BaseStub {\n"
+        "    public function GetCart($argument, $metadata = [], $options = []) {\n"
+        "        return $this->_simpleRequest('/shop.v1.CartService/GetCart', $argument, [], "
+        "$metadata, $options);\n    }\n}\n";
+    static const char PAGES[] =
+        "<?php\nnamespace App;\n\n"
+        "use Shop\\V1\\CartServiceClient;\nuse App\\Magic\\StockServiceClient;\n\n"
+        "class TracedClient extends CartServiceClient {}\n\n"
+        "class Typed {\n    private CartServiceClient $basketClient;\n"
+        "    public function viaTyped($r) { return $this->basketClient->GetCart($r); }\n}\n\n"
+        "class Promoted {\n"
+        "    public function __construct(private CartServiceClient $basketClient) {}\n"
+        "    public function viaPromoted($r) { return $this->basketClient->GetCart($r); }\n}\n\n"
+        "class Untyped {\n    private $basketClient;\n"
+        "    public function __construct() { $this->basketClient = new CartServiceClient('h'); }\n"
+        "    public function viaUntyped($r) { return $this->basketClient->GetCart($r); }\n}\n\n"
+        "class Inherited {\n    private TracedClient $basketClient;\n"
+        "    public function viaInherited($r) { return $this->basketClient->GetCart($r); }\n}\n\n"
+        "class Dynamic {\n    private StockServiceClient $stockClient;\n"
+        "    public function viaDynamic($r) { return $this->stockClient->GetStock($r); }\n}\n";
+    static const char MAGIC[] = "<?php\nnamespace App\\Magic;\n\nclass StockServiceClient {\n"
+                                "    public function __call($name, $args) { return null; }\n}\n";
+    static const char *const workers[] = {"1", "2"}; /* one takes the sequential route */
+    cross_repo_fixture_t fixture;
+    if (!cross_repo_fixture_begin(&fixture)) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to initialize cross-repo fixture");
+    }
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    int wrong = 0;
+    for (int i = 0; i < 2; i++) {
+        cbm_setenv("CBM_WORKERS", workers[i], 1);
+        char client_dir[256] = "/tmp/cbm_cr953p_cli_XXXXXX";
+        char server_dir[256] = "/tmp/cbm_cr953p_srv_XXXXXX";
+        char client[256] = {0};
+        char server[256] = {0};
+        bool have_client = cbm_mkdtemp(client_dir) != NULL;
+        bool have_server = cbm_mkdtemp(server_dir) != NULL;
+        bool ok = have_client && have_server &&
+                  th_write_file(TH_PATH(client_dir, "gen/CartServiceClient.php"), GEN) == 0 &&
+                  th_write_file(TH_PATH(client_dir, "src/StockServiceClient.php"), MAGIC) == 0 &&
+                  th_write_file(TH_PATH(client_dir, "src/pages.php"), PAGES) == 0 &&
+                  th_write_file(TH_PATH(server_dir, "proto/cart.proto"),
+                                "syntax = \"proto3\";\npackage shop.v1;\n\n"
+                                "message GetCartRequest { string id = 1; }\n"
+                                "message GetCartResponse { string id = 1; }\n\n"
+                                "service CartService {\n"
+                                "  rpc GetCart(GetCartRequest) returns (GetCartResponse);\n"
+                                "}\n") == 0 &&
+                  cross_repo_index(client_dir, client, sizeof(client)) &&
+                  cross_repo_index(server_dir, server, sizeof(server));
+        char ends[2048] = {0};
+        int links = -1;
+        int dynamic = -1;
+        if (ok) {
+            const char *target = server;
+            cbm_cross_repo_result_t result = cbm_cross_repo_match(client, &target, 1);
+            cbm_cross_repo_result_free(&result);
+            links = cross_repo_count_edges(&fixture, client, "CROSS_GRPC_CALLS");
+            dynamic =
+                cross_repo_count_props_equal(&fixture, client, "GRPC_CALLS", "$.method", "__call");
+            ok = cross_repo_grpc_route_ends(&fixture, client, ends, sizeof(ends));
+        }
+        if (!ok || links != 4 || dynamic != 0) {
+            printf("  %s workers: ok %d, links %d (want 4), to __call %d, route ends:\n%s",
+                   workers[i], ok, links, dynamic, ends);
+            wrong++;
+        }
+        if (have_client) {
+            th_rmtree(client_dir);
+        }
+        if (have_server) {
+            th_rmtree(server_dir);
+        }
+    }
+    saved_workers ? cbm_setenv("CBM_WORKERS", saved_workers, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved_workers);
+    cross_repo_fixture_end(&fixture);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* A service without a package: its Go server, its .proto, a typed client and a
  * go-kit client of it meet on one Route, __grpc__.CartService/GetCart, on both
  * call resolvers. And a client in another project
@@ -3465,6 +3555,7 @@ SUITE(cross_repo) {
     RUN_TEST(cross_repo_grpc_unknown_package_needs_one_service_issue953);
     RUN_TEST(cross_repo_python_grpc_module_picks_the_proto);
     RUN_TEST(cross_repo_grpc_service_is_named_by_the_client_type_issue953);
+    RUN_TEST(cross_repo_php_grpc_client_in_a_property_issue953);
     RUN_TEST(cross_repo_grpc_service_without_package_issue953);
     RUN_TEST(cross_repo_grpc_call_reaches_the_go_server_issue953);
     RUN_TEST(cross_repo_grpc_server_is_told_by_its_generated_package);
