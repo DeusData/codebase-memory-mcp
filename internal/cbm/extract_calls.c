@@ -6634,6 +6634,323 @@ static const char *resolve_swift_delegating_init(CBMExtractCtx *ctx, const WalkS
     return callee;
 }
 
+/* ---- Method calls through a variable of a declared type ----
+ * `c.area()`, `[c area]` and `c%area()` name no class, so with two classes that
+ * have an `area` no call found its method. Where the enclosing function states
+ * the type of `c`, the callee is written with it: `Circle.area`. */
+typedef struct {
+    const char *name;
+    const char *type;
+} receiver_type_t;
+
+typedef struct {
+    TSNode scope; /* the function the table was built from */
+    receiver_type_t *items;
+    int count;
+    int cap;
+} receiver_types_t;
+
+static const char *receiver_key(CBMArena *a, CBMLanguage lang, TSNode node, const char *source) {
+    char *text = ts_node_is_null(node) ? NULL : cbm_node_text(a, node, source);
+    for (char *c = lang == CBM_LANG_FORTRAN ? text : NULL; c && *c; c++) {
+        *c = (char)tolower((unsigned char)*c);
+    }
+    return text;
+}
+
+static void receiver_types_add(CBMExtractCtx *ctx, receiver_types_t *t, TSNode name, TSNode type) {
+    const char *key = receiver_key(ctx->arena, ctx->language, name, ctx->source);
+    const char *type_name = receiver_key(ctx->arena, ctx->language, type, ctx->source);
+    if (!key || !type_name) {
+        return;
+    }
+    if (t->count >= t->cap) {
+        int want = t->cap ? t->cap * 2 : 16;
+        receiver_type_t *grown = cbm_arena_alloc(ctx->arena, (size_t)want * sizeof(*grown));
+        if (!grown) {
+            return;
+        }
+        if (t->count) {
+            memcpy(grown, t->items, (size_t)t->count * sizeof(*grown));
+        }
+        t->items = grown;
+        t->cap = want;
+    }
+    t->items[t->count++] = (receiver_type_t){key, type_name};
+}
+
+/* The identifier a declarator declares: `*b = x`, `c(3)`, `b`. */
+static TSNode receiver_declared_name(TSNode declarator) {
+    enum { DECLARATOR_DEPTH = 6 };
+    for (int depth = 0; depth < DECLARATOR_DEPTH && !ts_node_is_null(declarator); depth++) {
+        if (strcmp(ts_node_type(declarator), "identifier") == 0) {
+            return declarator;
+        }
+        TSNode inner = ts_node_child_by_field_name(declarator, TS_FIELD("declarator"));
+        declarator =
+            ts_node_is_null(inner) ? cbm_find_child_by_kind(declarator, "identifier") : inner;
+    }
+    return (TSNode){0};
+}
+
+static void receiver_types_visit(CBMExtractCtx *ctx, receiver_types_t *t, TSNode node) {
+    const char *kind = ts_node_type(node);
+    TSNode type = {0};
+    if (ctx->language == CBM_LANG_DART) {
+        if (strcmp(kind, "formal_parameter") != 0 &&
+            strcmp(kind, "initialized_variable_definition") != 0) {
+            return;
+        }
+        type = cbm_find_child_by_kind(node, "type_identifier");
+        receiver_types_add(ctx, t, ts_node_child_by_field_name(node, TS_FIELD("name")), type);
+        return;
+    }
+    if (ctx->language == CBM_LANG_OBJC && strcmp(kind, "method_parameter") == 0) {
+        TSNode method_type = cbm_find_child_by_kind(node, "method_type");
+        TSNode type_name = ts_node_is_null(method_type)
+                               ? method_type
+                               : cbm_find_child_by_kind(method_type, "type_name");
+        if (!ts_node_is_null(type_name)) {
+            type = cbm_find_child_by_kind(type_name, "type_identifier");
+        }
+        receiver_types_add(ctx, t, cbm_find_child_by_kind(node, "identifier"), type);
+        return;
+    }
+    if (ctx->language == CBM_LANG_FORTRAN
+            ? strcmp(kind, "variable_declaration") != 0
+            : strcmp(kind, "declaration") != 0 && strcmp(kind, "parameter_declaration") != 0) {
+        return;
+    }
+    type = ts_node_child_by_field_name(node, TS_FIELD("type"));
+    if (ctx->language == CBM_LANG_FORTRAN && !ts_node_is_null(type)) {
+        type = ts_node_child_by_field_name(type, TS_FIELD("name"));
+    }
+    if (ts_node_is_null(type) ||
+        strcmp(ts_node_type(type),
+               ctx->language == CBM_LANG_FORTRAN ? "type_name" : "type_identifier") != 0) {
+        return;
+    }
+    TSTreeCursor cursor = ts_tree_cursor_new(node);
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        const char *field = ts_tree_cursor_current_field_name(&cursor);
+        if (field && strcmp(field, "declarator") == 0) {
+            receiver_types_add(ctx, t, receiver_declared_name(ts_tree_cursor_current_node(&cursor)),
+                               type);
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+}
+
+/* The table of the function around a call. Calls arrive in document order, so
+ * keeping the last one builds each function's table once. */
+static receiver_types_t *receiver_types_for(CBMExtractCtx *ctx, TSNode scope) {
+    receiver_types_t *t = ctx->receiver_types;
+    if (t && ts_node_eq(t->scope, scope)) {
+        return t;
+    }
+    if (!t) {
+        t = cbm_arena_alloc(ctx->arena, sizeof(*t));
+        if (!t) {
+            return NULL;
+        }
+        ctx->receiver_types = t;
+    }
+    memset(t, 0, sizeof(*t));
+    t->scope = scope;
+    TSTreeCursor cursor = ts_tree_cursor_new(scope);
+    for (bool more = true; more;) {
+        receiver_types_visit(ctx, t, ts_tree_cursor_current_node(&cursor));
+        if (ts_tree_cursor_goto_first_child(&cursor)) {
+            continue;
+        }
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                more = false;
+                break;
+            }
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    return t;
+}
+
+/* The declared type of `receiver` in the function around it, or NULL. A name
+ * declared twice with different types has none. */
+static const char *receiver_declared_type(CBMExtractCtx *ctx, TSNode receiver) {
+    static const char *const functions[] = {"function_definition", "method_definition", "function",
+                                            "subroutine",          "module_procedure",  NULL};
+    TSNode scope = ts_node_parent(receiver);
+    while (!ts_node_is_null(scope)) {
+        const char *kind = ts_node_type(scope);
+        if (ctx->language == CBM_LANG_DART && strcmp(kind, "function_body") == 0) {
+            break;
+        }
+        bool function = false;
+        for (int i = 0; functions[i] && !function; i++) {
+            function = strcmp(kind, functions[i]) == 0;
+        }
+        if (function) {
+            break;
+        }
+        scope = ts_node_parent(scope);
+    }
+    const char *name = receiver_key(ctx->arena, ctx->language, receiver, ctx->source);
+    receiver_types_t *t = ts_node_is_null(scope) || !name ? NULL : receiver_types_for(ctx, scope);
+    const char *found = NULL;
+    for (int i = 0; t && i < t->count; i++) {
+        if (strcmp(t->items[i].name, name) == 0) {
+            if (found && strcmp(found, t->items[i].type) != 0) {
+                return NULL;
+            }
+            found = t->items[i].type;
+        }
+    }
+    return found;
+}
+
+/* Dart keeps a function's parameters in the signature before its body. */
+static const char *dart_receiver_type(CBMExtractCtx *ctx, TSNode receiver) {
+    const char *type = receiver_declared_type(ctx, receiver);
+    TSNode body = ts_node_parent(receiver);
+    while (!ts_node_is_null(body) && strcmp(ts_node_type(body), "function_body") != 0) {
+        body = ts_node_parent(body);
+    }
+    TSNode signature = ts_node_is_null(body) ? body : ts_node_prev_named_sibling(body);
+    if (type || ts_node_is_null(signature)) {
+        return type;
+    }
+    const char *name = cbm_node_text(ctx->arena, receiver, ctx->source);
+    receiver_types_t *t = name ? receiver_types_for(ctx, signature) : NULL;
+    for (int i = 0; t && i < t->count; i++) {
+        if (strcmp(t->items[i].name, name) == 0) {
+            return t->items[i].type;
+        }
+    }
+    return NULL;
+}
+
+/* Fortran: the procedure that `binding` of `type` runs, `procedure :: area =>
+ * circle_area`, when this file defines the type. */
+static const char *fortran_bound_procedure(CBMExtractCtx *ctx, TSNode node, const char *type,
+                                           const char *binding) {
+    TSNode top = node;
+    for (TSNode up = ts_node_parent(top); !ts_node_is_null(up); up = ts_node_parent(up)) {
+        if (strcmp(ts_node_type(up), "translation_unit") == 0) {
+            break;
+        }
+        top = up;
+    }
+    TSNode definition = {0};
+    TSTreeCursor cursor = ts_tree_cursor_new(top);
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more && ts_node_is_null(definition);
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode child = ts_tree_cursor_current_node(&cursor);
+        if (strcmp(ts_node_type(child), "derived_type_definition") != 0) {
+            continue;
+        }
+        TSNode statement = cbm_find_child_by_kind(child, "derived_type_statement");
+        const char *name =
+            ts_node_is_null(statement)
+                ? NULL
+                : receiver_key(ctx->arena, ctx->language,
+                               cbm_find_child_by_kind(statement, "type_name"), ctx->source);
+        if (name && strcmp(name, type) == 0) {
+            definition = child;
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    TSNode procedures = ts_node_is_null(definition)
+                            ? definition
+                            : cbm_find_child_by_kind(definition, "derived_type_procedures");
+    uint32_t statements = ts_node_is_null(procedures) ? 0 : ts_node_named_child_count(procedures);
+    for (uint32_t i = 0; i < statements; i++) {
+        TSNode statement = ts_node_named_child(procedures, i);
+        if (strcmp(ts_node_type(statement), "procedure_statement") != 0) {
+            continue;
+        }
+        uint32_t count = ts_node_named_child_count(statement);
+        for (uint32_t j = 0; j < count; j++) {
+            TSNode bound = ts_node_named_child(statement, j);
+            TSNode name = cbm_find_child_by_kind(bound, "binding_name");
+            TSNode target = cbm_find_child_by_kind(bound, "method_name");
+            if (ts_node_is_null(name)) {
+                name = bound; /* `procedure :: area` runs `area` */
+                target = bound;
+            }
+            const char *key = receiver_key(ctx->arena, ctx->language, name, ctx->source);
+            if (key && strcmp(key, binding) == 0 && !ts_node_is_null(target)) {
+                return cbm_node_text(ctx->arena, target, ctx->source);
+            }
+        }
+    }
+    return NULL;
+}
+
+static const char *typed_callee(CBMExtractCtx *ctx, TSNode node, const char *callee) {
+    const char *kind = ts_node_type(node);
+    if (ctx->language == CBM_LANG_OBJC && callee && strcmp(kind, "message_expression") == 0) {
+        TSNode receiver = ts_node_child_by_field_name(node, TS_FIELD("receiver"));
+        if (ts_node_is_null(receiver) || strcmp(ts_node_type(receiver), "identifier") != 0) {
+            return callee;
+        }
+        const char *type = receiver_declared_type(ctx, receiver);
+        const char *name = cbm_node_text(ctx->arena, receiver, ctx->source);
+        if (!type && name && isupper((unsigned char)name[0])) {
+            type = name; /* `[Circle make]` */
+        }
+        if (!type && name && strcmp(name, "self") == 0) {
+            TSNode owner = ts_node_parent(node);
+            while (!ts_node_is_null(owner) &&
+                   strcmp(ts_node_type(owner), "class_implementation") != 0) {
+                owner = ts_node_parent(owner);
+            }
+            TSNode own =
+                ts_node_is_null(owner) ? owner : cbm_find_child_by_kind(owner, "identifier");
+            type = ts_node_is_null(own) ? NULL : cbm_node_text(ctx->arena, own, ctx->source);
+        }
+        TSNode method = ts_node_child_by_field_name(node, TS_FIELD("method"));
+        return type && !ts_node_is_null(method)
+                   ? cbm_arena_sprintf(ctx->arena, "%s.%s", type,
+                                       cbm_node_text(ctx->arena, method, ctx->source))
+                   : callee;
+    }
+    /* `s.area()`: identifier, selector `.area`, selector `()` */
+    if (ctx->language == CBM_LANG_DART && !callee && strcmp(kind, "selector") == 0 &&
+        dart_selector_has_arguments(node)) {
+        TSNode member = ts_node_prev_named_sibling(node);
+        TSNode receiver = ts_node_is_null(member) ? member : ts_node_prev_named_sibling(member);
+        TSNode access = ts_node_is_null(member)
+                            ? member
+                            : cbm_find_child_by_kind(member, "unconditional_assignable_selector");
+        TSNode name =
+            ts_node_is_null(access) ? access : cbm_find_child_by_kind(access, "identifier");
+        if (ts_node_is_null(name) || ts_node_is_null(receiver) ||
+            strcmp(ts_node_type(receiver), "identifier") != 0) {
+            return callee;
+        }
+        const char *type = dart_receiver_type(ctx, receiver);
+        return type ? cbm_arena_sprintf(ctx->arena, "%s.%s", type,
+                                        cbm_node_text(ctx->arena, name, ctx->source))
+                    : callee;
+    }
+    if (ctx->language == CBM_LANG_FORTRAN) {
+        TSNode member = cbm_find_child_by_kind(node, "derived_type_member_expression");
+        TSNode receiver =
+            ts_node_is_null(member) ? member : cbm_find_child_by_kind(member, "identifier");
+        TSNode binding =
+            ts_node_is_null(member) ? member : cbm_find_child_by_kind(member, "type_member");
+        if (ts_node_is_null(receiver) || ts_node_is_null(binding)) {
+            return callee;
+        }
+        const char *type = receiver_declared_type(ctx, receiver);
+        const char *key = receiver_key(ctx->arena, ctx->language, binding, ctx->source);
+        const char *target = type && key ? fortran_bound_procedure(ctx, node, type, key) : NULL;
+        return target ? target : callee;
+    }
+    return callee;
+}
+
 // Produce the textual callee and the AST occurrence from one operation. The
 // generic fallback retains the former field/terminal behavior, while grammars
 // whose extractor uses a sibling, a special field, or a synthetic literal are
@@ -6645,6 +6962,7 @@ static CBMPrimaryCalleeSelection select_primary_callee(CBMExtractCtx *ctx, TSNod
     selection.name = extract_callee_name(ctx->arena, node, ctx->source, ctx->language);
     selection.name = resolve_objectscript_callee(ctx, node, state, selection.name);
     selection.name = resolve_swift_delegating_init(ctx, state, selection.name);
+    selection.name = typed_callee(ctx, node, selection.name);
     if (!selection.name || !selection.name[0]) {
         return selection;
     }

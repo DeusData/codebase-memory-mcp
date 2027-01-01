@@ -2132,6 +2132,117 @@ TEST(probe_fortran_local_array_is_no_call) {
     PASS();
 }
 
+/* Objective-C: the declared class of the receiver says whose method runs. */
+TEST(probe_objc_message_to_typed_receiver) {
+    const GpdFile files[] = {
+        {"m.m",
+         "#import <Foundation/Foundation.h>\n"
+         "@interface Circle : NSObject\n"
+         "@end\n"
+         "@implementation Circle\n"
+         "- (int)area { return 3; }\n"
+         "+ (Circle *)make { return nil; }\n"
+         "@end\n"
+         "@interface Square : NSObject\n"
+         "@end\n"
+         "@implementation Square\n"
+         "- (int)area { return 4; }\n"
+         "+ (Square *)make { return nil; }\n"
+         "- (int)twice:(Circle *)c { return [c area]; }\n"
+         "@end\n"
+         "int parameter(Circle *c) {\n"
+         "    return [c area];\n"
+         "}\n"
+         "int local(void) {\n"
+         "    Square *s = [Square make];\n"
+         "    return [s area];\n"
+         "}\n"},
+    };
+    const GpdCall calls[] = {
+        {"parameter", ".Circle.area", 1},
+        {"parameter", ".Square.area", 0},
+        {"local", ".Square.area", 1},
+        {"local", ".Square.make", 1},
+        {"local", ".Circle.make", 0},
+        {"twice", ".Circle.area", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Dart: the declared class of a parameter or a local says whose method runs. */
+TEST(probe_dart_call_on_typed_receiver) {
+    const GpdFile files[] = {
+        {"m.dart",
+         "class Circle {\n"
+         "  int area() { return 3; }\n"
+         "}\n"
+         "class Square {\n"
+         "  int area() { return 4; }\n"
+         "}\n"
+         "int parameter(Circle c) {\n"
+         "  return c.area();\n"
+         "}\n"
+         "int local() {\n"
+         "  Square s = Square();\n"
+         "  return s.area();\n"
+         "}\n"},
+    };
+    const GpdCall calls[] = {
+        {"parameter", ".Circle.area", 1},
+        {"parameter", ".Square.area", 0},
+        {"local", ".Square.area", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Fortran: `c%area()` runs the procedure its type binds to `area`. */
+TEST(probe_fortran_type_bound_call) {
+    const GpdFile files[] = {
+        {"m.f90",
+         "module shape\n"
+         "    implicit none\n"
+         "    type :: Circle\n"
+         "        integer :: r\n"
+         "    contains\n"
+         "        procedure :: area => circle_area\n"
+         "        procedure :: grow\n"
+         "    end type\n"
+         "    type :: Square\n"
+         "        integer :: r\n"
+         "    contains\n"
+         "        procedure :: area => square_area\n"
+         "    end type\n"
+         "contains\n"
+         "    integer function circle_area(this)\n"
+         "        class(Circle), intent(in) :: this\n"
+         "        circle_area = this%r * 3\n"
+         "    end function\n"
+         "    subroutine grow(this)\n"
+         "        class(Circle), intent(inout) :: this\n"
+         "        this%r = this%r + 1\n"
+         "    end subroutine\n"
+         "    integer function square_area(this)\n"
+         "        class(Square), intent(in) :: this\n"
+         "        square_area = this%r * this%r\n"
+         "    end function\n"
+         "    integer function measure(c)\n"
+         "        type(CIRCLE), intent(inout) :: c\n"
+         "        call c%grow()\n"
+         "        measure = c%Area()\n"
+         "    end function\n"
+         "end module shape\n"},
+    };
+    const GpdCall calls[] = {
+        {"measure", ".circle_area", 1},
+        {"measure", ".square_area", 0},
+        {"measure", ".grow", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
 SUITE(grammar_probe_d) {
     /* Agda (.agda) */
     RUN_TEST(probe_agda_function);
@@ -2268,4 +2379,8 @@ SUITE(grammar_probe_d) {
     RUN_TEST(probe_scala_local_value_is_no_call);
     RUN_TEST(probe_ada_local_array_is_no_call);
     RUN_TEST(probe_fortran_local_array_is_no_call);
+
+    RUN_TEST(probe_objc_message_to_typed_receiver);
+    RUN_TEST(probe_dart_call_on_typed_receiver);
+    RUN_TEST(probe_fortran_type_bound_call);
 }
