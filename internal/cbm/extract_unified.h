@@ -148,6 +148,11 @@ typedef struct {
     bool hides_reads;
     bool hides_members;
     uint32_t js_name_byte; /* one-based source position, zero for non-JS */
+    /* The furthest end of the bindings of this scope and name up to this one, in
+     * the sorted order (note_binding_ends): of those that hide reads, and of
+     * those that hide member accesses. */
+    uint32_t reads_hidden_to;
+    uint32_t members_hidden_to;
     const char *name;
 } CBMLexicalBinding;
 

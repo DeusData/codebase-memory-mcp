@@ -2993,27 +2993,46 @@ static int lexical_binding_lower_bound(const WalkState *state, uint32_t scope_id
     return low;
 }
 
+/* After the sort: how far the bindings of one scope and name reach, so that a
+ * lookup reads one of them, however many there are. */
+static void note_binding_ends(WalkState *state) {
+    for (int i = 0; i < state->lexical_binding_count; i++) {
+        CBMLexicalBinding *binding = &state->lexical_bindings[i];
+        const CBMLexicalBinding *before = i > 0 ? binding - 1 : NULL;
+        if (before && compare_binding_key(before, binding->scope_id, binding->name) != 0) {
+            before = NULL;
+        }
+        binding->reads_hidden_to = before ? before->reads_hidden_to : 0;
+        binding->members_hidden_to = before ? before->members_hidden_to : 0;
+        const CBMLexicalScope *scope = usage_lexical_scope(state, binding->scope_id);
+        uint32_t end = binding->active_end ? binding->active_end : scope ? scope->end_byte : 0;
+        if (binding->hides_reads && end > binding->reads_hidden_to) {
+            binding->reads_hidden_to = end;
+        }
+        if (binding->hides_members && end > binding->members_hidden_to) {
+            binding->members_hidden_to = end;
+        }
+    }
+}
+
 static bool lexical_binding_active_at(const WalkState *state, uint32_t scope_id, const char *name,
                                       uint32_t position, bool member_access) {
-    const CBMLexicalScope *scope = usage_lexical_scope(state, scope_id);
-    if (!scope) {
-        return false;
-    }
-    int index = lexical_binding_lower_bound(state, scope_id, name);
-    while (index < state->lexical_binding_count) {
-        const CBMLexicalBinding *binding = &state->lexical_bindings[index++];
-        if (binding->scope_id != scope_id || strcmp(binding->name, name) != 0) {
-            break;
-        }
-        if (member_access ? !binding->hides_members : !binding->hides_reads) {
-            continue;
-        }
-        uint32_t active_end = binding->active_end ? binding->active_end : scope->end_byte;
-        if (binding->active_start <= position && position < active_end) {
-            return true;
+    /* The last binding of the name in the scope that starts at or before the position. */
+    int low = 0;
+    int high = state->lexical_binding_count;
+    while (low < high) {
+        int middle = low + (high - low) / PAIR_LEN;
+        const CBMLexicalBinding *binding = &state->lexical_bindings[middle];
+        int order = compare_binding_key(binding, scope_id, name);
+        if (order < 0 || (order == 0 && binding->active_start <= position)) {
+            low = middle + 1;
+        } else {
+            high = middle;
         }
     }
-    return false;
+    const CBMLexicalBinding *last = low > 0 ? &state->lexical_bindings[low - 1] : NULL;
+    return last && compare_binding_key(last, scope_id, name) == 0 &&
+           position < (member_access ? last->members_hidden_to : last->reads_hidden_to);
 }
 
 /* The scope whose binding of `name` hides an occurrence at `position` in the
@@ -3830,6 +3849,7 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
         qsort(state->lexical_bindings, (size_t)state->lexical_binding_count,
               sizeof(*state->lexical_bindings), compare_lexical_bindings);
     }
+    note_binding_ends(state);
     if (js_family_language(ctx->language)) {
         if (state->lexical_binding_tracking_failed) {
             for (int i = state->call_start_index; i < ctx->result->calls.count; ++i)
