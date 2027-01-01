@@ -2569,7 +2569,8 @@ static uint64_t cx_py_layers_steps(int layers) {
                                        i > 0 ? ")" : "");
         }
     }
-    snprintf(source + length, room - length, "def f(x: Library[L%d_0]):\n    x.a.nope()\n",
+    snprintf(source + length, room - length,
+             "def f(x: Library[L%d_0], y: L%d_0):\n    x.a.nope()\n    z = y.nope\n", layers - 1,
              layers - 1);
     int resolved = 0;
     uint64_t digest = 0;
