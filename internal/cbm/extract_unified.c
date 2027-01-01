@@ -1200,6 +1200,12 @@ static bool csharp_is_extension_member(const CBMExtractCtx *ctx, TSNode node,
 // Compute function QN for scope tracking (mirrors cbm_enclosing_func_qn logic).
 static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                                    WalkState *state) {
+    if (ctx->js_callback_count > 0) {
+        const char *callback_qn = cbm_js_callback_qn(ctx, node);
+        if (callback_qn) {
+            return callback_qn;
+        }
+    }
     /* Raw configured definitions already own the canonical QN, including
      * namespace scope. Never rederive it from the bare macro identifier. */
     const char *configured_qn = cbm_test_definition_qn(ctx, node);
@@ -1998,9 +2004,14 @@ static void handle_url_builders(CBMExtractCtx *ctx, TSNode node, const WalkState
     if (ts_node_is_null(func) || !builder_returns_only_urls(ctx, func)) {
         return;
     }
-    const char *name = strrchr(state->enclosing_func_qn, '.');
-    name = name ? name + 1 : state->enclosing_func_qn;
-    record_url_builder(ctx, name, url);
+    /* A call finds the builder by the name the source gives this function. The
+     * scope's QN may be another one: a function in a class member has no scope of
+     * its own, and the QN of an object member may end in an ordinal. */
+    TSNode name = cbm_resolve_func_name(func, ctx->language);
+    if (!ts_node_is_null(name)) {
+        record_url_builder(
+            ctx, cbm_func_name_node_text(ctx->arena, name, ctx->source, ctx->language), url);
+    }
 }
 
 // --- YAML nested field extraction (D2) ---
@@ -3254,6 +3265,25 @@ static void split_pending_consumed(WalkState *state) {
     state->split_function_qn = top->qn;
 }
 
+/* JS family: a function inside a class that is no direct member of it: in the
+ * body of a member (`const pluck = () => ..`, an object's method), in an object
+ * in a field, in an unnamed class in a member. The definitions walk makes nodes
+ * of a class's direct members only, so this one has none, and its name says
+ * nothing about a method of the class. */
+static bool js_local_of_class_member(const CBMExtractCtx *ctx, TSNode node,
+                                     const WalkState *state) {
+    if (!amd_js_walk(ctx->language) || ts_node_is_null(state->enclosing_class_node) ||
+        cbm_is_namespace_scope_kind(ctx->language, ts_node_type(state->enclosing_class_node))) {
+        return false;
+    }
+    TSNode body = ts_node_parent(node);
+    if (!ts_node_is_null(body) && (strcmp(ts_node_type(body), "public_field_definition") == 0 ||
+                                   strcmp(ts_node_type(body), "field_definition") == 0)) {
+        body = ts_node_parent(body);
+    }
+    return ts_node_is_null(body) || !ts_node_eq(ts_node_parent(body), state->enclosing_class_node);
+}
+
 // Push scope markers for function, class, call, and import boundary nodes.
 static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                                  WalkState *state, uint32_t depth,
@@ -3280,8 +3310,20 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
                 }
             }
         }
-        if (!skip_nested) {
+        bool js_local = js_local_of_class_member(ctx, node, state);
+        if (js_local && state->enclosing_func_qn && state->enclosing_func_qn != ctx->module_qn) {
+            /* In a member. No function scope: the source of its calls is kept. Its
+             * parameters and locals bind in its own body alone. */
+            (void)push_lexical_scope(state, SCOPE_LEXICAL, depth, NULL, node,
+                                     CBM_LEXICAL_SCOPE_FUNCTION);
+        } else if (!skip_nested) {
             const char *fqn = compute_func_qn(ctx, node, spec, state);
+            if (js_local && fqn) {
+                /* In a field. Its body is no code of the module's top level, so it
+                 * has a function scope, under a name that no node has: a call in it
+                 * starts at the file, as in every function without a node. */
+                fqn = cbm_arena_sprintf(ctx->arena, "%s#local", fqn);
+            }
             if (fqn && push_function_scope(state, depth, fqn, node)) {
                 const char *node_kind = ts_node_type(node);
                 bool split_signature = (ctx->language == CBM_LANG_DART &&

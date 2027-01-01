@@ -3438,7 +3438,7 @@ static const CBMResolvedCall *lsp_idx_site_choice(const cbm_pipeline_lsp_index_t
         }
         bool caller_matches =
             tail_phase ? cbm_pipeline_invocation_tail_caller_matches(rc, call, call_tail, site_rank)
-                       : strcmp(rc->caller_qn, call->enclosing_func_qn) == 0;
+                       : cbm_pipeline_row_caller_matches(rc, call->enclosing_func_qn, true);
         if (!caller_matches || !cbm_pipeline_invocation_leaf_matches(rc, call, site_rank)) {
             continue;
         }
@@ -4003,6 +4003,14 @@ const CBMResolvedCall *cbm_pipeline_lsp_index_find(const cbm_pipeline_lsp_index_
      * key could be built and was the call's; elsewhere the matcher decides. */
     bool key_built = true;
     bool ambiguous = false;
+    if (site_present && call->enclosing_func_qn && call->callee_name &&
+        cbm_js_callback_base_len(call->enclosing_func_qn) > 0) {
+        /* The tables hold the engine's row under the name this caller shares
+         * with others: only the rows at the occurrence can be its own. */
+        return idx->site_complete ? lsp_idx_site_choice(idx, arr, call, false, allow_tail, gbuf,
+                                                        project_name, &any)
+                                  : lsp_idx_scan(arr, call, allow_tail, gbuf, project_name);
+    }
     if (site_present) {
         const CBMResolvedCall *exact =
             lsp_idx_lookup(idx->exact, call, true, &key_built, &ambiguous);
@@ -4200,7 +4208,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
              * lands on the caller itself (e.g. a Rust wrapper delegating to a
              * same-named function in another module, `launchd::status()`) must
              * not block the registry/import_map fallback (#3484). */
-            if (lsp_target && lsp_target->id == source_node->id) {
+            if (lsp_target && cbm_pipeline_is_own_target(source_node, lsp_target)) {
                 lsp_target = NULL;
                 lsp_self_target = true;
             }
@@ -4695,7 +4703,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                 rc->registry, rc->main_gbuf, imp_keys, imp_vals, imp_count, route_mount, lang);
             continue;
         }
-        if (!target_node || source_node->id == target_node->id) {
+        if (!target_node || cbm_pipeline_is_own_target(source_node, target_node)) {
             /* HTTP/ASYNC calls to an EXTERNAL client library (`requests.get(url)`)
              * resolve to an unindexed QN (target_node == NULL), but their edge
              * target is a synthesized route node, not the library — emit them
@@ -4948,7 +4956,7 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
                 continue;
             }
         }
-        if (!tgt || src->id == tgt->id) {
+        if (!tgt || cbm_pipeline_is_own_target(src, tgt)) {
             continue;
         }
         /* 512, matching the sequential twin in pass_usages.c. esc_ref holds up
@@ -5014,7 +5022,7 @@ static void resolve_file_throws(resolve_ctx_t *rc, resolve_worker_state_t *ws,
             continue;
         }
         const cbm_gbuf_node_t *tgt = cbm_gbuf_find_by_qn(rc->main_gbuf, res.qualified_name);
-        if (!tgt || src->id == tgt->id) {
+        if (!tgt || cbm_pipeline_is_own_target(src, tgt)) {
             continue;
         }
         cbm_gbuf_insert_edge(ws->local_edge_buf, src->id, tgt->id, edge_type, "{}");
@@ -5079,7 +5087,7 @@ static void resolve_file_rw(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFi
         }
         const cbm_gbuf_node_t *tgt = cbm_gbuf_find_by_qn(
             rc->main_gbuf, cbm_registry_value_target(rc->registry, res.qualified_name));
-        if (!tgt || src->id == tgt->id) {
+        if (!tgt || cbm_pipeline_is_own_target(src, tgt)) {
             continue;
         }
         /* #1928: every resolution here is a bare-name registry guess — never
