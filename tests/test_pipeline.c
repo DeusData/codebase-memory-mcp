@@ -60908,7 +60908,7 @@ static int check_cpp_receiver_scopes(bool parallel) {
          * header beside it after the class. */
         {"txt/init.inc.cpp", "struct Init { int make() { return 1; } };\n"},
         {"zz/init.h", ONCE "struct Init { int make() { return 1; } };\n"},
-        {"txt/user.cpp", "#include \"init.inc.cpp\"\nint UseInit(Init& i) { return i.make(); }\n"},
+        {"zz/user.cpp", "#include \"../txt/init.inc.cpp\"\nint UseInit(Init& i) { return i.make(); }\n"},
         {"mid/whole.cpp", "class Part { public: int size() { return 1; } };\n"
                           "#include \"part.h\"\n"},
         {"mid/part.h", "inline int UsePart(Part& p) { return p.size(); }\n"},

@@ -3271,26 +3271,22 @@ static bool c_class_is_nested(const CLSPContext *ctx, const char *qn) {
     return dot && c_type_of_parts(ctx, qn, (size_t)(dot - qn), "") != NULL;
 }
 
-/* Whether another source file keeps the class for itself. A file that says `class
- * Counter;` has it in reach. C_MAYBE_PRIVATE: it lies beside this file, a header, which
- * it may include after the class. */
-enum { C_NOT_PRIVATE = 0, C_MAYBE_PRIVATE, C_PRIVATE };
-#define C_NAMED_CLASS "class" /* the kind of such an entry in include_set */
+#define C_NAMED_CLASS "class" /* the kind of an entry of include_set for `class Counter;` */
 
-static int c_class_private(CLSPContext *ctx, const CBMRegisteredType *type) {
+/* Whether another source file keeps the class for itself. Not when this file includes
+ * it or says `class Counter;`, nor when it lies beside this one, a header, which it may
+ * include after the class. */
+static bool c_class_private(CLSPContext *ctx, const CBMRegisteredType *type) {
     const char *module = type->origin_module;
-    if (!type->in_source_file || !module || c_qn_in_module(type->qualified_name, ctx->module_qn) ||
-        c_includes_module(ctx, module, true) ||
+    if (!type->in_source_file || !module || c_includes_module(ctx, module, true) ||
         c_u64_set_contains(ctx->include_set, ctx->include_set_cap,
                            c_neg_memo_hash(type->short_name, C_NAMED_CLASS))) {
-        return C_NOT_PRIVATE;
+        return false;
     }
     char folder[1024];
     const char *last = strrchr(module, '.');
     int len = last ? snprintf(folder, sizeof(folder), "%.*s", (int)(last - module), module) : 0;
-    return len > 0 && (size_t)len < sizeof(folder) && c_includes_module(ctx, folder, true)
-               ? C_MAYBE_PRIVATE
-               : C_PRIVATE;
+    return len <= 0 || (size_t)len >= sizeof(folder) || !c_includes_module(ctx, folder, true);
 }
 
 /* The next part of a dotted type name, template arguments left out:
@@ -3375,13 +3371,12 @@ static int c_written_scope_says(const CLSPContext *ctx, const char *type_qn,
 /* Whether the name at the use can mean the class: the qualifiers written for it
  * say so (`scoped`: the name shares more than its last part with the class), or
  * there are none and it stands at the top level of its file (in C every struct
- * does) or in a scope that is open there. A bare `Node` is not Links::Node. A class
- * that another source file keeps for itself is out of reach, and so is a typedef:
- * `typedef struct Engine Engine;` in one header must not hide the struct that
- * another one defines. */
+ * does) or in a scope that is open there. A bare `Node` is not Links::Node. A typedef
+ * is out of reach: `typedef struct Engine Engine;` in one header must not hide the
+ * struct that another one defines. */
 static bool c_class_in_reach(CLSPContext *ctx, const CBMRegisteredType *type, const char *type_qn,
                              bool scoped) {
-    if (type->is_typedef || c_class_private(ctx, type) != C_NOT_PRIVATE) {
+    if (type->is_typedef) {
         return false;
     }
     const int says = scoped ? 1 : c_written_scope_says(ctx, type_qn, type);
@@ -3446,52 +3441,22 @@ typedef struct {
     int has_member; /* a class of the project that has the member, or C_NOT_ASKED */
 } c_class_t;
 
-enum { C_NOT_ASKED = -1, C_OPENED = 1 /* c_class_t.open under a `using namespace` */ };
+enum { C_NOT_ASKED = -1 };
 
-/* The names a type written without a qualifier can stand for at the use: under
- * each enclosing namespace, as a `using ns::Name` says, then (from *weak on) under
- * each `using namespace`, whose names the enclosing ones hide. */
-static const char **c_scope_hints(CLSPContext *ctx, const char *type_qn, int *count, int *weak) {
-    const char *bare = c_module_bare_name(ctx, type_qn);
-    int cap = ctx->using_decl_count + ctx->using_ns_count;
-    for (const char *p = bare ? ctx->current_namespace : NULL; p && *p; p++) {
-        cap += *p == '.';
-    }
-    const char **hints =
-        bare && cap > 0 ? cbm_arena_alloc(ctx->arena, (size_t)cap * sizeof(*hints)) : NULL;
-    if (!hints) {
-        return NULL;
-    }
-    size_t at = 0;
-    const char *ns_qn;
-    while (ctx->current_namespace && *count < cap && (ns_qn = c_enclosing_ns_qn(ctx, &at, bare))) {
-        hints[(*count)++] = ns_qn;
-    }
-    for (int i = 0; i < ctx->using_decl_count && *count < cap; i++) {
-        if (strcmp(ctx->using_decl_names[i], bare) == 0) {
-            hints[(*count)++] = ctx->using_decl_qns[i];
-        }
-    }
-    *weak = *count;
-    for (int i = 0; i < ctx->using_ns_count && *count < cap; i++) {
-        hints[(*count)++] = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->using_namespaces[i], bare);
-    }
-    return hints;
-}
-
-/* The length of a hint that names the class with its whole scope, else 0: that both
- * end in `detail` tells nothing. */
-static size_t c_hint_fits(const CLSPContext *ctx, const CBMRegisteredType *type, const char *hint) {
-    const char *name = c_qn_in_module(hint, ctx->module_qn) ? hint + ctx->module_qn_len + 1 : hint;
+/* For a type written without a qualifier: how long the scope of the class is when it
+ * is a namespace around the use, else 0. */
+static size_t c_class_scope_around(const CLSPContext *ctx, const CBMRegisteredType *type,
+                                   const char *type_qn) {
+    const char *ns = ctx->current_namespace;
     const char *scope = type->qualified_name;
     scope += type->origin_module ? strlen(type->origin_module) + 1 : 0;
-    const char *name_end = strrchr(name, '.');
-    const char *scope_end = strrchr(scope, '.');
-    return name_end && scope_end &&
-                   c_ends_with_scope(scope, (size_t)(scope_end - scope), name,
-                                     (size_t)(name_end - name))
-               ? strlen(name)
-               : 0;
+    const char *end = strrchr(scope, '.');
+    if (!ns || !end || !c_qn_in_module(ns, ctx->module_qn) || !c_module_bare_name(ctx, type_qn)) {
+        return 0;
+    }
+    ns += ctx->module_qn_len + 1;
+    const size_t len = (size_t)(end - scope);
+    return strncmp(ns, scope, len) == 0 && (ns[len] == '.' || ns[len] == '\0') ? len : 0;
 }
 
 /* > 0: a stands above b; 0: nothing in their names tells them apart. */
@@ -3499,12 +3464,10 @@ static int c_class_order(const c_class_t *a, const c_class_t *b) {
     if (a->origin != b->origin) {
         return a->origin ? 1 : -1;
     }
-    /* A scope around the use goes before one it opens, and both before the shared
-     * tail, which for a bare name is the file's. */
-    const size_t a_open = a->open > C_OPENED ? C_OPENED + 1 : a->open;
-    const size_t b_open = b->open > C_OPENED ? C_OPENED + 1 : b->open;
-    if (a_open != b_open) {
-        return a_open > b_open ? 1 : -1;
+    /* A scope around the use goes before the shared tail, which for a bare name is the
+     * file's. */
+    if ((a->open > 0) != (b->open > 0)) {
+        return a->open > 0 ? 1 : -1;
     }
     if (a->shared != b->shared) {
         return a->shared > b->shared ? 1 : -1;
@@ -3565,9 +3528,9 @@ static void c_class_ask_includes(CLSPContext *ctx, c_class_t *cls, bool scoped,
  * short name speaks for the two -- one of the project that has the member, then
  * the one in the innermost scope, then one the name can reach. When nothing of
  * that tells them apart, the class nearer to the calling file stands, and of two
- * equally near the later one, but the earlier one of two in this module:
- * definitions are registered in the order of their paths, in an update as well.
- * All of it costs lookups, so a class without a rival is never asked. */
+ * equally near the later one: definitions are registered in the order of their
+ * paths, in an update as well. All of it costs lookups, so a class without a rival
+ * is never asked. */
 static bool c_class_wins_tie(CLSPContext *ctx, c_class_t *best, c_class_t *cls, bool scoped,
                              const char *type_qn, const char *member_name, bool call_target) {
     c_class_ask_includes(ctx, best, scoped, type_qn);
@@ -3591,8 +3554,8 @@ static bool c_class_wins_tie(CLSPContext *ctx, c_class_t *best, c_class_t *cls, 
     if (cls->in_reach != best->in_reach) {
         return cls->in_reach;
     }
-    return !cls->in_module && c_parts_shared(ctx->module_qn, cls->type->qualified_name) >=
-                                  c_parts_shared(ctx->module_qn, best->type->qualified_name);
+    return c_parts_shared(ctx->module_qn, cls->type->qualified_name) >=
+           c_parts_shared(ctx->module_qn, best->type->qualified_name);
 }
 
 /* The class of the project that a type name means which resolves nowhere: it may
@@ -3626,9 +3589,6 @@ static const CBMRegisteredType *c_class_by_short_name(CLSPContext *ctx, const ch
     size_t origin_len = dot ? (size_t)(dot - type_qn) : 0;
     const size_t short_len = strlen(shortn);
     c_class_t best = {0};
-    int hint_count = 0;
-    int weak = 0;
-    const char **hints = c_scope_hints(ctx, type_qn, &hint_count, &weak);
     const bool std_name = call_target && c_name_in_std_class(type_qn);
     CBMTypeShortIter it;
     cbm_registry_types_by_short_name_chain(ctx->registry, shortn, &it);
@@ -3640,19 +3600,15 @@ static const CBMRegisteredType *c_class_by_short_name(CLSPContext *ctx, const ch
         }
         c_class_t cls = {.type = type,
                          .shared = cbm_qn_shared_tail(q, type_qn),
+                         .open = c_class_scope_around(ctx, type, type_qn),
                          .in_module = c_qn_in_module(q, ctx->module_qn),
                          .included = C_NOT_ASKED,
                          .has_member = C_NOT_ASKED};
         cls.origin = origin_len > 0 && strncmp(q, type_qn, origin_len) == 0 && q[origin_len] == '.';
         if ((with_member && !c_class_has_member(ctx, &cls, member_name, call_target)) ||
-            (call_target && c_class_private(ctx, type) == C_PRIVATE) ||
+            (call_target && c_class_private(ctx, type)) ||
             (call_target && !c_qn_in_project(ctx, q) && !c_written_name_fits(ctx, type_qn, q))) {
             continue;
-        }
-        for (int i = 0; i < hint_count; i++) {
-            size_t open = c_hint_fits(ctx, type, hints[i]);
-            open = open > 0 && i >= weak ? C_OPENED : open;
-            cls.open = open > cls.open ? open : cls.open;
         }
         int order = best.type ? c_class_order(&cls, &best) : 1;
         bool scoped = cls.open > 0 || cls.shared > short_len;
