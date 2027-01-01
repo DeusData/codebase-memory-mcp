@@ -648,6 +648,11 @@ int cbm_semantic_base_edges(const cbm_pipeline_ctx_t *ctx, cbm_gbuf_t *edges,
     int count = 0;
     for (int b = 0; def->base_classes && def->base_classes[b]; b++) {
         const cbm_gbuf_node_t *base = sem_resolve_base(ctx, def, b, scope);
+        if (base && def->label && strcmp(def->label, "Function") == 0) {
+            /* A member of a typed object literal: no class relation. */
+            count += cbm_semantic_member_override(ctx->gbuf, edges, node, base);
+            continue;
+        }
         if (base && node->id != base->id) {
             cbm_gbuf_insert_edge(edges, node->id, base->id, cbm_semantic_base_edge_type(base),
                                  "{}");
@@ -850,6 +855,24 @@ const char *cbm_semantic_base_edge_type(const cbm_gbuf_node_t *base_node) {
     return (base_node && base_node->label && strcmp(base_node->label, "Interface") == 0)
                ? "IMPLEMENTS"
                : "INHERITS";
+}
+
+int cbm_semantic_member_override(const cbm_gbuf_t *read, cbm_gbuf_t *write,
+                                 const cbm_gbuf_node_t *member, const cbm_gbuf_node_t *type) {
+    if (!member || !member->name || !type || member->id == type->id) {
+        return 0;
+    }
+    const cbm_gbuf_edge_t **dm = NULL;
+    int n = 0;
+    cbm_gbuf_find_edges_by_source_type(read, type->id, "DEFINES_METHOD", &dm, &n);
+    for (int e = 0; e < n; e++) {
+        const cbm_gbuf_node_t *m = cbm_gbuf_find_by_id(read, dm[e]->target_id);
+        if (m && m->name && m->id != member->id && strcmp(m->name, member->name) == 0) {
+            cbm_gbuf_insert_edge(write, member->id, m->id, "OVERRIDE", "{}");
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* ── Explicit OVERRIDE: nearest declaring ancestor (#1278) ──────────
