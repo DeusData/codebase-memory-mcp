@@ -3898,6 +3898,11 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
         if (!usage->ref_name || !usage->ref_name[0]) {
             continue;
         }
+        /* VB.NET: `M.Attachments` reads a member, whatever local a name
+         * without case matches (a parameter `attachments`). */
+        if (ctx->language == CBM_LANG_VISUALBASIC && usage->is_member_access) {
+            continue;
+        }
         const char *name = lexical_binding_key(ctx, state, usage->ref_name);
         if (!name) {
             continue;

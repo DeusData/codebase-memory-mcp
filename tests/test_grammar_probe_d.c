@@ -1961,6 +1961,55 @@ TEST(probe_vbnet_local_of_the_same_name_keeps_new_and_me_calls) {
     PASS();
 }
 
+/* How many USAGE edges run from a node named `from` to a qualified name
+ * ending in `to`. */
+static int gpd_count_usages(const GpdFile *files, int nfiles, const char *from, const char *to) {
+    GpdProj lp;
+    cbm_store_t *store = gpd_index_files(&lp, files, nfiles);
+    cbm_edge_t *edges = NULL;
+    int count = 0;
+    int found = store ? 0 : -1;
+    if (store && cbm_store_find_edges_by_type(store, lp.project, "USAGE", &edges, &count) ==
+                     CBM_STORE_OK) {
+        for (int i = 0; i < count; i++) {
+            cbm_node_t a = {0};
+            cbm_node_t b = {0};
+            if (cbm_store_find_node_by_id(store, edges[i].source_id, &a) == CBM_STORE_OK) {
+                if (cbm_store_find_node_by_id(store, edges[i].target_id, &b) == CBM_STORE_OK) {
+                    found += a.name && strcmp(a.name, from) == 0 &&
+                             gpd_ends_with(b.qualified_name, to);
+                    cbm_node_free_fields(&b);
+                }
+                cbm_node_free_fields(&a);
+            }
+        }
+        cbm_store_free_edges(edges, count);
+    }
+    if (store) {
+        gpd_cleanup(&lp, store);
+    }
+    return found;
+}
+
+/* VB.NET: a parameter whose name matches a member's without case leaves the
+ * member read `M.Attachments` its USAGE edge. */
+TEST(probe_vbnet_same_named_parameter_keeps_member_read) {
+    const GpdFile files[] = {
+        {"m.vb",
+         "Public Class Muxer\n"
+         "    Public Property Attachments As Integer\n"
+         "End Class\n"
+         "Public Module Cmds\n"
+         "    Public M As New Muxer\n"
+         "    Sub Both(attachments As Integer)\n"
+         "        Dim n = M.Attachments\n"
+         "    End Sub\n"
+         "End Module\n"},
+    };
+    ASSERT_EQ(gpd_count_usages(files, GPD_COUNT(files), "Both", ".Muxer.Attachments"), 1);
+    PASS();
+}
+
 /* MATLAB: a variable is indexed as a function is called. */
 TEST(probe_matlab_local_array_is_no_call) {
     const GpdFile files[] = {
@@ -2214,6 +2263,7 @@ SUITE(grammar_probe_d) {
 
     RUN_TEST(probe_vbnet_local_array_is_no_call);
     RUN_TEST(probe_vbnet_local_of_the_same_name_keeps_new_and_me_calls);
+    RUN_TEST(probe_vbnet_same_named_parameter_keeps_member_read);
     RUN_TEST(probe_matlab_local_array_is_no_call);
     RUN_TEST(probe_scala_local_value_is_no_call);
     RUN_TEST(probe_ada_local_array_is_no_call);
