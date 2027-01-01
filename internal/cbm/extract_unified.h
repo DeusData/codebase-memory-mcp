@@ -53,6 +53,7 @@ typedef enum {
     CBM_INVOCATION_NONE = 0,
     CBM_INVOCATION_PRIMARY,
     CBM_INVOCATION_CALLABLE_REFERENCE,
+    CBM_INVOCATION_ELEMENT, /* `<Ns.Part />`: Part is what it names, by proof only */
 } CBMInvocationKind;
 
 typedef struct {
