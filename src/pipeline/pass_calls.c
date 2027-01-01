@@ -1145,7 +1145,7 @@ static bool calls_emit_lsp_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
                                                                       lsp->callee_qn, allow_tail)
                                 : cbm_pipeline_lsp_target_node(ctx->gbuf, ctx->project_name,
                                                                lsp->callee_qn, allow_tail);
-    if (target_node && source_node->id == target_node->id) {
+    if (target_node && cbm_pipeline_is_own_target(source_node, target_node)) {
         *self_target = true;
         return false;
     }
@@ -1830,7 +1830,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
         return SKIP_ONE;
     }
 
-    if (!target_node || source_node->id == target_node->id) {
+    if (!target_node || cbm_pipeline_is_own_target(source_node, target_node)) {
         return 0;
     }
     /* A call that resolved onto a struct Field: refused across languages and

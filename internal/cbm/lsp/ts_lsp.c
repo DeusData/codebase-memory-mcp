@@ -1570,8 +1570,9 @@ static void ts_block_shadowed_reference_usage(TSLSPContext *ctx, const char *nam
         CBMUsage *usage = &ctx->usages->items[i];
         if (usage->kind == CBM_USAGE_VALUE && usage->may_be_call_reference && usage->ref_name &&
             usage->enclosing_func_qn && strcmp(usage->ref_name, name) == 0 &&
-            strcmp(usage->enclosing_func_qn, ctx->enclosing_func_qn) == 0 &&
-            usage->site_start_byte == start && usage->site_end_byte == end) {
+            usage->site_start_byte == start && usage->site_end_byte == end &&
+            (strcmp(usage->enclosing_func_qn, ctx->enclosing_func_qn) == 0 ||
+             cbm_js_callback_shares_qn(usage->enclosing_func_qn, ctx->enclosing_func_qn))) {
             usage->semantic_reference_blocked = true;
             usage->semantic_reference_local_shadow = binding_scope->parent != NULL;
             return;
