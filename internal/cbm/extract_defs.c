@@ -13370,6 +13370,17 @@ static void extract_fsharp_members(CBMExtractCtx *ctx, TSNode class_node, const 
     }
 }
 
+/* Does C#'s `#if` stand around `node`, at any distance? */
+static bool csharp_below_condition(TSNode node) {
+    const char **blocks = cbm_conditional_block_types(CBM_LANG_CSHARP);
+    for (TSNode p = ts_node_parent(node); !ts_node_is_null(p); p = ts_node_parent(p)) {
+        if (cbm_kind_in_set(p, blocks)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Extract methods inside a class body
 static void extract_class_methods(CBMExtractCtx *ctx, TSNode class_node, const char *class_qn,
                                   const CBMLangSpec *spec) {
@@ -13382,6 +13393,7 @@ static void extract_class_methods(CBMExtractCtx *ctx, TSNode class_node, const c
         return;
     }
 
+    int class_below_condition = -1; /* C#: asked at the first extension method */
     member_iter_t it;
     member_iter_init(&it, body, ctx->language, false);
     TSNode child;
@@ -13508,9 +13520,14 @@ static void extract_class_methods(CBMExtractCtx *ctx, TSNode class_node, const c
 
         int before = ctx->result->defs.count;
         push_method_def(ctx, method_node, class_node, class_qn, spec, name_node);
-        if (it.depth > 0 && ctx->result->defs.count > before) {
-            CBMDefinition *def = &ctx->result->defs.items[ctx->result->defs.count - 1];
-            def->is_conditional = def->is_extension;
+        CBMDefinition *def = ctx->result->defs.count > before
+                                 ? &ctx->result->defs.items[ctx->result->defs.count - 1]
+                                 : NULL;
+        if (def && def->is_extension) {
+            if (class_below_condition < 0) {
+                class_below_condition = csharp_below_condition(class_node);
+            }
+            def->is_conditional = it.depth > 0 || class_below_condition;
         }
     }
     member_iter_done(&it);

@@ -40,6 +40,7 @@
  */
 
 #include "cs_lsp.h"
+#include "../../../src/foundation/hash_table.h"
 #include "lsp_name_rows.h"
 #include "lsp_work.h"
 #include "lsp_node_iter.h"
@@ -85,6 +86,8 @@ static void cs_register_type_decls(CSLSPContext *ctx, CBMTypeRegistry *reg, TSNo
 static char *cs_node_text_cached(CSLSPContext *ctx, TSNode node);
 static const CBMType *cs_unwrap_task(CSLSPContext *ctx, const CBMType *t);
 static const CBMType *cs_unwrap_nullable(const CBMType *t);
+static const CBMType *cs_nullable_of(CBMArena *arena, const CBMType *t);
+static bool cs_is_value_type_name(const char *name);
 static const char *cs_resolve_callable_value(CSLSPContext *ctx, TSNode node, TSNode *callable_leaf);
 static const char *cs_top_level_namespace(const char *type_qn, const char *short_name,
                                           const char *module_qn, const char *namespace_name);
@@ -285,10 +288,15 @@ static void cs_append_using(CSLSPContext *ctx, CBMCSUsing u) {
     ctx->usings[ctx->using_count++] = u;
 }
 
-/* Add a using directive unless it is there; `in_namespace` marks one declared
- * inside a namespace body (CBMCSUsing.in_namespace). */
+/* Where a using directive stands: in a file's own scope or in a namespace body. */
+typedef enum { CS_USING_SOMEWHERE, CS_USING_OF_FILE, CS_USING_IN_NAMESPACE } cs_using_place_t;
+
+/* Add a using directive unless it is there. `scope_qn` is the namespace whose body
+ * has it (CBMCSUsing.scope_qn). */
 static void cs_add_using_scoped(CSLSPContext *ctx, CBMCSUsingKind kind, const char *local_name,
-                                const char *target_qn, bool is_global, bool in_namespace) {
+                                const char *target_qn, bool is_global, cs_using_place_t place,
+                                const char *scope_qn) {
+    bool in_namespace = place == CS_USING_IN_NAMESPACE;
     if (!target_qn)
         return;
     /* Dedupe by (kind, local_name, target). The cross-file entry pre-loads
@@ -304,7 +312,13 @@ static void cs_add_using_scoped(CSLSPContext *ctx, CBMCSUsingKind kind, const ch
         const char *b = u->local_name ? u->local_name : "";
         if (strcmp(a, b) != 0)
             continue;
+        if (in_namespace && !u->in_namespace) {
+            u->scope_qn = scope_qn;
+        } else if (in_namespace && (!u->scope_qn || strcmp(u->scope_qn, scope_qn) != 0)) {
+            u->scope_qn = NULL;
+        }
         u->in_namespace = u->in_namespace || in_namespace;
+        u->of_file = u->of_file || place == CS_USING_OF_FILE;
         return;
     }
     cs_append_using(
@@ -312,12 +326,14 @@ static void cs_add_using_scoped(CSLSPContext *ctx, CBMCSUsingKind kind, const ch
                           .local_name = local_name ? cbm_arena_strdup(ctx->arena, local_name) : "",
                           .target_qn = cbm_arena_strdup(ctx->arena, target_qn),
                           .is_global = is_global,
-                          .in_namespace = in_namespace});
+                          .in_namespace = in_namespace,
+                          .scope_qn = scope_qn,
+                          .of_file = place == CS_USING_OF_FILE});
 }
 
 void cs_lsp_add_using(CSLSPContext *ctx, CBMCSUsingKind kind, const char *local_name,
                       const char *target_qn, bool is_global) {
-    cs_add_using_scoped(ctx, kind, local_name, target_qn, is_global, false);
+    cs_add_using_scoped(ctx, kind, local_name, target_qn, is_global, CS_USING_SOMEWHERE, NULL);
 }
 
 /* ── namespace stack ────────────────────────────────────────────── */
@@ -1272,6 +1288,11 @@ static const CBMRegisteredFunc *cs_lookup_seed_extension(CSLSPContext *ctx, cons
  * registers (of a framework) by its simple name, and by the number of its type
  * arguments (`IRule`1`). */
 static bool cs_is_one_type(CSLSPContext *ctx, const char *have, const char *want) {
+    size_t len = strcspn(cs_short_name(have), "`");
+    if (strcspn(cs_short_name(want), "`") != len ||
+        strncmp(cs_short_name(have), cs_short_name(want), len) != 0) {
+        return false; /* whatever makes them one, they have one simple name */
+    }
     if (cs_base_names(ctx, have, want)) {
         return true;
     }
@@ -1284,45 +1305,55 @@ static bool cs_is_one_type(CSLSPContext *ctx, const char *have, const char *want
                strcmp(h->namespace_qn, w->namespace_qn) == 0;
     }
     if (!h && w && w->is_seed) {
-        size_t len = strcspn(have_name, "`");
-        const char *name = cs_short_name(want);
-        return strlen(name) == len && strncmp(have_name, name, len) == 0;
+        return cs_short_name(want)[len] == '\0';
     }
     return !h && !w && strcmp(have_name, cs_short_name(want)) == 0;
 }
 
-/* How many steps up from the type `type_qn` the type `want` is: 0 for itself, 1
- * for a base written on any part of it; -1 when it is none of its ancestors. */
-static int cs_steps_to(CSLSPContext *ctx, const char *type_qn, const char *want) {
-    const char *names[CS_LSP_PARENT_WALK_MAX] = {type_qn};
-    int steps[CS_LSP_PARENT_WALK_MAX] = {0};
-    int count = 1;
-    for (int at = 0; at < count; at++) {
-        if (cs_is_one_type(ctx, names[at], want)) {
-            return steps[at];
-        }
+/* A type and its ancestors, the nearest first: 0 steps for the type itself, 1 for a
+ * base written on any part of it. */
+typedef struct {
+    const char *names[CS_LSP_PARENT_WALK_MAX];
+    int steps[CS_LSP_PARENT_WALK_MAX];
+    int count;
+} cs_ancestors_t;
+
+static void cs_list_ancestors(CSLSPContext *ctx, const char *type_qn, cs_ancestors_t *out) {
+    out->names[0] = type_qn;
+    out->steps[0] = 0;
+    out->count = 1;
+    for (int at = 0; at < out->count; at++) {
         const CBMRegisteredType *parts[CS_LSP_PARENT_WALK_MAX + 1];
-        parts[0] = cs_lookup_type_qn(ctx, names[at]);
+        parts[0] = cs_lookup_type_qn(ctx, out->names[at]);
         if (!parts[0]) {
             /* `List`1` of a framework that the seed knows as List */
-            size_t len = cbm_csharp_plain_base_len(names[at]);
-            const char *plain = len ? cbm_arena_strndup(ctx->arena, names[at], len) : NULL;
+            size_t len = cbm_csharp_plain_base_len(out->names[at]);
+            const char *plain = len ? cbm_arena_strndup(ctx->arena, out->names[at], len) : NULL;
             parts[0] = plain && cs_is_seed_type(ctx, plain) ? cs_lookup_type_qn(ctx, plain) : NULL;
         }
         int n =
             parts[0] ? 1 + cs_namespace_twins(ctx, parts[0], parts + 1, CS_LSP_PARENT_WALK_MAX) : 0;
         for (int p = 0; p < n; p++) {
             const char **bases = parts[p]->embedded_types;
-            for (int b = 0; bases && bases[b] && count < CS_LSP_PARENT_WALK_MAX; b++) {
+            for (int b = 0; bases && bases[b] && out->count < CS_LSP_PARENT_WALK_MAX; b++) {
                 int k = 0;
-                while (k < count && strcmp(names[k], bases[b]) != 0) {
+                while (k < out->count && strcmp(out->names[k], bases[b]) != 0) {
                     k++;
                 }
-                if (k == count) {
-                    names[count] = bases[b];
-                    steps[count++] = steps[at] + 1;
+                if (k == out->count) {
+                    out->names[out->count] = bases[b];
+                    out->steps[out->count++] = out->steps[at] + 1;
                 }
             }
+        }
+    }
+}
+
+/* How many steps up the type `want` is; -1 when it is none of them. */
+static int cs_steps_to(CSLSPContext *ctx, const cs_ancestors_t *up, const char *want) {
+    for (int i = 0; i < up->count; i++) {
+        if (cs_is_one_type(ctx, up->names[i], want)) {
+            return up->steps[i];
         }
     }
     return -1;
@@ -1358,26 +1389,107 @@ static bool cs_takes_only_itself(const char *name) {
     return false;
 }
 
-/* Does an argument of type `arg` plainly not fit the parameter type `param`? A
- * type of the project says so by its ancestors, and a parameter of a sealed
- * framework type takes no other type and no lambda. All else may fit: C# converts
- * the built-in and the framework's types in ways not known here. */
-static bool cs_arg_misfits(CSLSPContext *ctx, const CBMType *arg, const CBMType *param) {
+/* An argument: its type and, once asked for, the ancestors of that type. */
+typedef struct {
+    const CBMType *type;
+    cs_ancestors_t *up;
+} cs_arg_t;
+
+/* Does the argument plainly not fit the parameter type `param`? A type of the project
+ * says so by its ancestors, and a parameter of a sealed framework type takes no other
+ * type and no lambda. All else may fit: C# converts the built-in and the framework's
+ * types in ways not known here. */
+static bool cs_arg_misfits(CSLSPContext *ctx, cs_arg_t *arg, const CBMType *param) {
     const char *want =
         param && param->kind == CBM_TYPE_NAMED ? param->data.named.qualified_name : NULL;
-    if (!want || !arg || strcmp(want, "System.Object") == 0) {
+    if (!want || !arg->type || strcmp(want, "System.Object") == 0) {
         return false;
     }
-    const char *have = cs_receiver_name(ctx, arg);
+    const char *have = cs_receiver_name(ctx, arg->type);
     const CBMRegisteredType *w = cs_lookup_type_qn(ctx, want);
     bool of_project = w && !w->is_seed;
     if (!of_project && cs_takes_only_itself(cs_short_name(want))) {
-        return arg->kind == CBM_TYPE_FUNC ||
+        return arg->type->kind == CBM_TYPE_FUNC ||
                (have && strcmp(cs_short_name(have), cs_short_name(want)) != 0);
     }
     const CBMRegisteredType *t = have ? cs_lookup_type_qn(ctx, have) : NULL;
-    return t && !t->is_seed && (of_project || cs_ancestry_known(ctx, have)) &&
-           cs_steps_to(ctx, have, want) < 0;
+    if (!t || t->is_seed || (!of_project && !cs_ancestry_known(ctx, have))) {
+        return false;
+    }
+    if (!arg->up) {
+        arg->up = (cs_ancestors_t *)cbm_arena_alloc(ctx->arena, sizeof(*arg->up));
+        if (!arg->up) {
+            return false;
+        }
+        cs_list_ancestors(ctx, have, arg->up);
+    }
+    return cs_steps_to(ctx, arg->up, want) < 0;
+}
+
+static bool cs_is_string(const CBMType *t) {
+    return t && t->kind == CBM_TYPE_NAMED &&
+           strcmp(cs_short_name(t->data.named.qualified_name), "String") == 0;
+}
+
+/* The type of a value, unknown where cs_eval_expr_type has only a guess: the left
+ * side's type for an operator, the tested value's for `switch`. Of `+` one thing is
+ * sure: a string on either side makes a string. `read` is what cs_eval_expr_type gave
+ * for the node, NULL when it was not asked: nested calls must not read a node twice. */
+static const CBMType *cs_sure_type(CSLSPContext *ctx, // NOLINT(misc-no-recursion)
+                                   TSNode node, const CBMType *read) {
+    bool sum = false; /* inside a chain of `+`, going down its left sides */
+    for (;;) {
+        const char *kind = ts_node_is_null(node) ? "" : ts_node_type(node);
+        if (strcmp(kind, "parenthesized_expression") == 0 ||
+            strcmp(kind, "prefix_unary_expression") == 0 ||
+            strcmp(kind, "postfix_unary_expression") == 0) {
+            node = cs_first_named_child(node);
+            continue;
+        }
+        if (strcmp(kind, "conditional_expression") == 0) {
+            node = ts_node_child_by_field_name(node, "consequence", 11);
+            continue;
+        }
+        if (strcmp(kind, "switch_expression") == 0) {
+            return cbm_type_unknown();
+        }
+        if (strcmp(kind, "binary_expression") != 0) {
+            break;
+        }
+        TSNode op = ts_node_child_by_field_name(node, "operator", 8);
+        const char *text = ts_node_is_null(op) ? "" : cs_node_text(ctx, op);
+        static const char *const sure[] = {"==", "!=", "<", ">", "<=", ">=", "&&", "||", "??"};
+        size_t k = 0;
+        while (k < sizeof(sure) / sizeof(sure[0]) && strcmp(sure[k], text) != 0) {
+            k++;
+        }
+        if (k < sizeof(sure) / sizeof(sure[0])) {
+            break;
+        }
+        if (strcmp(text, "+") != 0) {
+            return cbm_type_unknown();
+        }
+        if (ctx->eval_depth >= CS_EVAL_MAX_DEPTH) {
+            return cbm_type_unknown();
+        }
+        ctx->eval_depth++;
+        TSNode right = ts_node_child_by_field_name(node, "right", 5);
+        bool text_right = cs_is_string(cs_sure_type(ctx, right, NULL));
+        ctx->eval_depth--;
+        if (text_right) {
+            return cbm_type_named(ctx->arena, "System.String");
+        }
+        sum = true;
+        node = ts_node_child_by_field_name(node, "left", 4);
+    }
+    /* an operator has the type of its left side there, so `read` is this one's too */
+    const CBMType *t = read || ts_node_is_null(node) ? read : cs_eval_expr_type(ctx, node);
+    return t && (!sum || cs_is_string(t)) ? t : cbm_type_unknown();
+}
+
+/* An operation or a `switch` that is a receiver stands in parentheses. */
+static bool cs_in_parentheses(TSNode node) {
+    return strcmp(ts_node_type(node), "parenthesized_expression") == 0;
 }
 
 /* The type of an argument. A lambda is a function and nothing else is said of it.
@@ -1387,7 +1499,7 @@ static const CBMType *cs_arg_type(CSLSPContext *ctx, TSNode value) {
     if (strcmp(kind, "lambda_expression") == 0) {
         return cbm_type_func(ctx->arena, NULL, NULL, NULL);
     }
-    const CBMType *t = cs_unwrap_nullable(cs_eval_expr_type(ctx, value));
+    const CBMType *t = cs_unwrap_nullable(cs_sure_type(ctx, value, NULL));
     if ((!t || cbm_type_is_unknown(t)) && strcmp(kind, "member_access_expression") == 0) {
         TSNode of = ts_node_child_by_field_name(value, "expression", 10);
         const char *name = ts_node_is_null(of) ? NULL : cs_node_text(ctx, of);
@@ -1400,18 +1512,18 @@ static const CBMType *cs_arg_type(CSLSPContext *ctx, TSNode value) {
 
 /* The arguments of a call, their types read once for all the candidates. */
 typedef struct {
-    TSNode list;           /* null for a method group: it says nothing */
-    const CBMType **types; /* NULL until asked for */
+    TSNode list;     /* null for a method group: it says nothing */
+    cs_arg_t *items; /* NULL until asked for */
     int count;
     bool named; /* `M(x: 1)`: counted, not placed */
 } cs_call_args_t;
 
 static void cs_read_args(CSLSPContext *ctx, cs_call_args_t *args) {
-    args->types = (const CBMType **)cbm_arena_alloc(ctx->arena, (size_t)(args->count + 1) *
-                                                                    sizeof(*args->types));
+    args->items =
+        (cs_arg_t *)cbm_arena_alloc(ctx->arena, (size_t)(args->count + 1) * sizeof(*args->items));
     int n = 0;
     uint32_t children = ts_node_named_child_count(args->list);
-    for (uint32_t i = 0; args->types && i < children && n < args->count; i++) {
+    for (uint32_t i = 0; args->items && i < children && n < args->count; i++) {
         TSNode a = ts_node_named_child(args->list, i);
         if (strcmp(ts_node_type(a), "argument") != 0) {
             continue;
@@ -1419,7 +1531,11 @@ static void cs_read_args(CSLSPContext *ctx, cs_call_args_t *args) {
         args->named |= !ts_node_is_null(ts_node_child_by_field_name(a, "name", 4));
         uint32_t parts = ts_node_named_child_count(a);
         TSNode value = parts > 0 ? ts_node_named_child(a, parts - 1) : (TSNode){0};
-        args->types[n++] = parts > 0 ? cs_arg_type(ctx, value) : cbm_type_unknown();
+        args->items[n++] =
+            (cs_arg_t){.type = parts > 0 ? cs_arg_type(ctx, value) : cbm_type_unknown()};
+    }
+    while (args->items && n < args->count) {
+        args->items[n++] = (cs_arg_t){.type = cbm_type_unknown()};
     }
 }
 
@@ -1433,16 +1549,16 @@ static bool cs_extension_takes(CSLSPContext *ctx, const CBMRegisteredFunc *f,
     if (!cs_takes(f, args->count + 1)) {
         return false;
     }
-    if (!args->types) {
+    if (!args->items) {
         cs_read_args(ctx, args);
     }
     const CBMType *const *params = f->signature->data.func.param_types;
-    for (int i = 0; args->types && !args->named && i < args->count && params[i + 1]; i++) {
+    for (int i = 0; args->items && !args->named && i < args->count && params[i + 1]; i++) {
         bool last = !params[i + 2];
         if (last && (f->flags & CBM_FUNC_FLAG_VARARG)) {
             break; /* an element or the array */
         }
-        if (cs_arg_misfits(ctx, args->types[i], params[i + 1])) {
+        if (cs_arg_misfits(ctx, &args->items[i], params[i + 1])) {
             return false;
         }
     }
@@ -1450,21 +1566,33 @@ static bool cs_extension_takes(CSLSPContext *ctx, const CBMRegisteredFunc *f,
 }
 
 /* What an extension method of the project is registered under: the namespace of its
- * class in the place of the receiver, and its name after CS_EXTENSION_MARK, so that
- * no lookup of a method, and none of a function, finds it. */
+ * class in the place of the receiver, and for the name CS_EXTENSION_MARK, its own name
+ * and the simple name of its receiver's type. So no lookup of a method, and none of a
+ * function, finds it, and a call asks only those that its receiver may fit. A second
+ * entry, under the receiver cs_any_extension, says that one of the name exists. */
 #define CS_EXTENSION_MARK "this "
 static const char cs_global_namespace[] = "global::";
+static const char cs_any_extension[] = "this";
+enum { CS_EXTENSION_NAMES = 64 }; /* first size of the set of names */
 
 /* The search for the extension of one call. */
 typedef struct {
-    const char *type_qn; /* the receiver's type */
-    const char *name;    /* with CS_EXTENSION_MARK */
+    const char *name;
+    cs_ancestors_t up; /* the receiver's type and what it derives from */
     cs_call_args_t args;
     const CBMRegisteredFunc *best;
-    int steps; /* from type_qn up to the receiver of best */
+    int steps; /* from the receiver's type up to the one best takes */
     int idx;   /* of best, for a choice that does not hang on the order */
     bool two;  /* another one fits as well */
+    const char *keys[CS_LSP_PARENT_WALK_MAX]; /* cs_extension_key of each in `up` */
 } cs_extension_search_t;
+
+/* The name to register or look up the extension `name` of the type `type_qn` by. */
+static const char *cs_extension_key(CBMArena *arena, const char *name, const char *type_qn) {
+    const char *type = cs_short_name(type_qn);
+    return cbm_arena_sprintf(arena, CS_EXTENSION_MARK "%s %.*s", name, (int)strcspn(type, "`"),
+                             type);
+}
 
 /* Is the extension `f` declared in a class called `cls`? */
 static bool cs_is_extension_of(const CBMRegisteredFunc *f, const char *cls) {
@@ -1478,40 +1606,53 @@ static bool cs_is_extension_of(const CBMRegisteredFunc *f, const char *cls) {
  * for the nearest ancestor of the receiver that can take the arguments. */
 static void cs_weigh_extensions(CSLSPContext *ctx, cs_extension_search_t *s, const char *ns,
                                 const char *cls) {
-    CBMMethodIter it;
-    cbm_registry_methods_chain(ctx->registry, ns && ns[0] ? ns : cs_global_namespace, s->name, &it);
-    int i;
-    /* two for the very type: none is nearer, whatever follows */
-    while (!(s->two && s->steps == 0) && (i = cbm_method_iter_next(&it)) >= 0) {
-        const CBMRegisteredFunc *f = &it.reg->funcs[i];
-        if (cls && !cs_is_extension_of(f, cls)) {
-            continue;
+    for (int a = 0; a < s->up.count; a++) {
+        int steps = s->up.steps[a];
+        /* None further up is nearer, and two for one type stay two. */
+        if (s->best && (steps > s->steps || (s->two && steps == s->steps))) {
+            return;
         }
-        CBM_LSP_WORK(1);
-        int steps = cs_steps_to(ctx, s->type_qn,
-                                f->signature->data.func.param_types[0]->data.named.qualified_name);
-        if (steps < 0 || (s->best && steps > s->steps) || !cs_extension_takes(ctx, f, &s->args)) {
-            continue;
-        }
-        bool nearer = !s->best || steps < s->steps;
-        s->two = !nearer && (s->two || strcmp(s->best->qualified_name, f->qualified_name) != 0);
-        if (nearer || i < s->idx) {
-            s->best = f;
-            s->steps = steps;
-            s->idx = i;
+        CBMMethodIter it;
+        cbm_registry_methods_chain(ctx->registry, ns && ns[0] ? ns : cs_global_namespace,
+                                   s->keys[a], &it);
+        int i;
+        while (!(s->two && steps == s->steps) && (i = cbm_method_iter_next(&it)) >= 0) {
+            const CBMRegisteredFunc *f = &it.reg->funcs[i];
+            CBM_LSP_WORK(1);
+            if ((cls && !cs_is_extension_of(f, cls)) ||
+                !cs_is_one_type(
+                    ctx, s->up.names[a],
+                    f->signature->data.func.param_types[0]->data.named.qualified_name) ||
+                !cs_extension_takes(ctx, f, &s->args)) {
+                continue;
+            }
+            bool nearer = !s->best || steps < s->steps;
+            s->two = !nearer && (s->two || strcmp(s->best->qualified_name, f->qualified_name) != 0);
+            if (nearer || i < s->idx) {
+                s->best = f;
+                s->steps = steps;
+                s->idx = i;
+            }
         }
     }
 }
 
-/* Weigh what the usings give: those written in a namespace, or those of the file. */
-static void cs_weigh_used_extensions(CSLSPContext *ctx, cs_extension_search_t *s,
-                                     bool in_namespace) {
+/* Weigh what the usings give that stand in the body of the namespace `ns`, or for NULL
+ * those of the file. `innermost`: `ns` is the namespace of the call. Returns whether
+ * System.Linq is one of them. */
+static bool cs_weigh_used_extensions(CSLSPContext *ctx, cs_extension_search_t *s, const char *ns,
+                                     bool innermost) {
+    bool linq = false;
     for (int i = 0; i < ctx->using_count; i++) {
         const CBMCSUsing *u = &ctx->usings[i];
-        if (u->in_namespace != in_namespace || !u->target_qn) {
+        bool here =
+            !ns ? u->of_file || !u->in_namespace
+                : u->in_namespace && (u->scope_qn ? strcmp(u->scope_qn, ns) == 0 : innermost);
+        if (!here || !u->target_qn) {
             continue;
         }
         if (u->kind == CBM_CS_USING_NAMESPACE) {
+            linq = linq || strcmp(u->target_qn, "System.Linq") == 0;
             cs_weigh_extensions(ctx, s, u->target_qn, NULL);
         } else if (u->kind == CBM_CS_USING_STATIC) {
             const char *dot = strrchr(u->target_qn, '.');
@@ -1522,6 +1663,7 @@ static void cs_weigh_used_extensions(CSLSPContext *ctx, cs_extension_search_t *s
                 dot ? dot + 1 : u->target_qn);
         }
     }
+    return linq;
 }
 
 /* Does System.Linq have an extension `name` of IEnumerable<T>? The seed has most of
@@ -1542,64 +1684,75 @@ static bool cs_linq_has(CSLSPContext *ctx, const char *name) {
            NULL;
 }
 
-/* Is the extension of the project that was found, through the usings of the file when
- * `of_file`, level with System.Linq's of that name? A project keeps its own copy for an
- * old framework and leaves the choice to `#if`: what the build takes is not said here. */
-static bool cs_level_with_linq(CSLSPContext *ctx, const cs_extension_search_t *s, const char *name,
-                               bool of_file) {
-    bool imported = false;
-    for (int i = 0; i < ctx->using_count && !imported; i++) {
-        const CBMCSUsing *u = &ctx->usings[i];
-        imported = u->kind == CBM_CS_USING_NAMESPACE && strcmp(u->target_qn, "System.Linq") == 0 &&
-                   (of_file || u->in_namespace);
-    }
-    if (!imported || !cs_linq_has(ctx, name)) {
+/* Does System.Linq, whose using was met `before` the place where the search ended or
+ * `beside` it, have an extension of the name that fits the receiver as well? A project
+ * keeps its own copy for an old framework and leaves the choice to `#if`: what the build
+ * takes is not said here. */
+static bool cs_level_with_linq(CSLSPContext *ctx, const cs_extension_search_t *s, bool before,
+                               bool beside) {
+    if ((!before && !beside) || !cs_linq_has(ctx, s->name)) {
         return false;
     }
-    int linq = cs_steps_to(ctx, s->type_qn, "System.Collections.Generic.IEnumerable");
-    return linq >= 0 && linq <= s->steps;
+    int linq = cs_steps_to(ctx, &s->up, "System.Collections.Generic.IEnumerable");
+    return linq >= 0 && (before || linq <= s->steps);
 }
 
 /* The project's extension method that `x.name(...)` calls on a receiver of the
  * type `type_qn`, after no instance method took the call: of those the call sees,
  * whose receiver is that type or one of its ancestors and that can take the
- * arguments, the one in the nearest namespace, then the one for the nearest
- * ancestor (C# 12.8.10.3). NULL when two are left, in two classes or in two parts of
- * a `partial` one: that would be a guess.
+ * arguments, the one in the nearest place, then the one for the nearest ancestor
+ * (C# 12.8.10.3). The places are the namespace of the call, the usings in its body,
+ * the namespace around it and so on, at last the global namespace and the usings of
+ * the file. NULL when two are left, in two classes or in two parts of a `partial`
+ * one: that would be a guess.
  * The pass over a single file answers only when it has the type and its
  * ancestors: an instance method in another file comes first. */
 static const CBMRegisteredFunc *cs_lookup_project_extension(CSLSPContext *ctx, const char *type_qn,
                                                             const char *name, TSNode arg_list) {
-    if (ctx->single_file &&
+    bool nullable = strchr(type_qn, '?') != NULL; /* nothing is missing of `int?` */
+    if (ctx->single_file && !nullable &&
         (!cs_lookup_type_qn(ctx, type_qn) || !cs_ancestry_known(ctx, type_qn))) {
         return NULL;
     }
-    cs_extension_search_t s = {.type_qn = type_qn,
-                               .name = cbm_arena_sprintf(ctx->arena, CS_EXTENSION_MARK "%s", name),
+    if (!cbm_registry_lookup_method(ctx->registry, cs_any_extension, name)) {
+        return NULL;
+    }
+    cs_extension_search_t s = {.name = name,
                                .args = {.list = arg_list, .count = cs_count_args(arg_list)}};
+    cs_list_ancestors(ctx, type_qn, &s.up);
+    for (int a = 0; a < s.up.count; a++) {
+        s.keys[a] = cs_extension_key(ctx->arena, name, s.up.names[a]);
+    }
     const char *around = cs_namespace_qn(ctx);
     char *ns = cbm_arena_strdup(ctx->arena, around ? around : "");
-    bool of_file = !ns || !ns[0];
-    for (bool first = true; !of_file && !s.best; first = false) {
+    bool before = false; /* System.Linq */
+    bool beside = false;
+    bool innermost = true;
+    for (char *end = ns; end && ns[0] && !s.best; innermost = false) {
+        before = before || beside;
+        beside = false;
         cs_weigh_extensions(ctx, &s, ns, NULL);
-        if (first) {
-            cs_weigh_used_extensions(ctx, &s, true);
+        if (!s.best) {
+            beside = cs_weigh_used_extensions(ctx, &s, ns, innermost);
         }
-        char *dot = strrchr(ns, '.');
-        if (!s.best && !dot) {
-            of_file = true;
-        } else if (!s.best) {
-            *dot = '\0';
+        end = strrchr(ns, '.');
+        if (end && !s.best) {
+            *end = '\0';
         }
     }
-    if (of_file) {
+    if (!s.best) {
+        before = before || beside;
+        beside = false;
         cs_weigh_extensions(ctx, &s, NULL, NULL);
-        cs_weigh_used_extensions(ctx, &s, false);
     }
-    return !s.best || s.two || cs_level_with_linq(ctx, &s, name, of_file) ? NULL : s.best;
+    if (!s.best) {
+        beside = cs_weigh_used_extensions(ctx, &s, NULL, false);
+    }
+    return !s.best || s.two || cs_level_with_linq(ctx, &s, before, beside) ? NULL : s.best;
 }
 
-/* The extension method that `x.name(...)` calls. `base.M()` calls none. */
+/* The extension method that `x.name(...)` calls on a receiver of the type `type`, which
+ * may be a nullable one; `type_qn` names it without that. `base.M()` calls none. */
 static const CBMRegisteredFunc *cs_lookup_extension(CSLSPContext *ctx, TSNode receiver,
                                                     const CBMType *type, const char *type_qn,
                                                     const char *name, TSNode arg_list) {
@@ -1609,9 +1762,17 @@ static const CBMRegisteredFunc *cs_lookup_extension(CSLSPContext *ctx, TSNode re
          strncmp(ctx->source + ts_node_start_byte(receiver), "base", 4) == 0)) {
         return NULL;
     }
-    const char *as_base = cs_receiver_name(ctx, type);
+    /* Most receivers have the type they were read with. */
+    const CBMType *sure = ts_node_is_null(receiver) || !cs_in_parentheses(receiver)
+                              ? type
+                              : cs_sure_type(ctx, receiver, type);
+    const CBMType *plain = cs_unwrap_nullable(sure);
+    const char *as_base = cs_receiver_name(ctx, plain);
+    if (as_base && plain != sure) {
+        as_base = cbm_arena_sprintf(ctx->arena, "%s?", as_base); /* as `this int? x` has it */
+    }
     const CBMRegisteredFunc *f =
-        cs_lookup_project_extension(ctx, as_base ? as_base : type_qn, name, arg_list);
+        as_base ? cs_lookup_project_extension(ctx, as_base, name, arg_list) : NULL;
     return f ? f : cs_lookup_seed_extension(ctx, type_qn, name);
 }
 
@@ -1630,8 +1791,8 @@ typedef struct {
 
 /* The type name `text` means in `scope`, kept in `arena`: the project's or the
  * seed's type, else the simple name a framework type is known by, with the number
- * of its type arguments. NULL when it is neither (`Box<int>` where the project
- * has only Box). */
+ * of its type arguments. The mark of a nullable type is dropped. NULL when it is neither
+ * (`Box<int>` where the project has only Box). */
 static const char *cs_type_name_in(CBMArena *arena, CSLSPContext *scope, const char *text) {
     size_t n = text ? strlen(text) : 0;
     while (n > 0 && (text[n - 1] == ' ' || text[n - 1] == '?')) {
@@ -1658,20 +1819,33 @@ static bool cs_same_project(const char *a, const char *b) {
     return strncmp(a, b, n) == 0 && a[n] == '.';
 }
 
+/* The type the extension takes: as cs_type_name_in, and `int?` is another than `int`. */
+static const char *cs_extension_receiver(CBMArena *arena, CSLSPContext *scope, const char *text) {
+    const char *name = cs_type_name_in(arena, scope, text);
+    return name && strchr(text, '?') && cs_is_value_type_name(cs_short_name(name))
+               ? cbm_arena_sprintf(arena, "%s?", name)
+               : name;
+}
+
 /* Register the extension `d` of a class in the namespace `ns` a second time, for the
  * lookup by receiver (CS_EXTENSION_MARK): a call without a receiver reaches it as the
  * method it is. `scope` reads the names its file writes. An extension of every type - `this object
  * o`, `this T x` without a bound - is left out: which call it answers, only the missing instance
  * method would say. So is one of an array: the element type is not compared. And so is one of a
  * library's type below `#if`: it stands in for a method that other versions of the library have,
- * and which of the two a build calls is not in the project. */
+ * and which of the two a build calls is not in the project.
+ * `known` holds the names that have their cs_any_extension entry. */
 static void cs_register_extension(CBMArena *arena, CBMTypeRegistry *reg, CSLSPContext *scope,
-                                  const char *ns, const cs_extension_def_t *d) {
-    const char *written = d->bound ? d->bound : d->param_count > 0 ? d->param_texts[0] : NULL;
+                                  const char *ns, const cs_extension_def_t *d,
+                                  CBMHashTable *known) {
+    if (d->param_count < 1 || !d->param_texts || !d->name) {
+        return; /* a stored row may be incomplete */
+    }
+    const char *written = d->bound ? d->bound : d->param_texts[0];
     if (!written || !written[0] || strchr(written, '[')) {
         return;
     }
-    const char *want = cs_type_name_in(arena, scope, written);
+    const char *want = cs_extension_receiver(arena, scope, written);
     if (!want || strcmp(want, "System.Object") == 0 ||
         (d->conditional && !cs_same_project(want, d->qn))) {
         return;
@@ -1699,7 +1873,7 @@ static void cs_register_extension(CBMArena *arena, CBMTypeRegistry *reg, CSLSPCo
     CBMRegisteredFunc rf = {.qualified_name = d->qn,
                             .receiver_type =
                                 ns && ns[0] ? cbm_arena_strdup(arena, ns) : cs_global_namespace,
-                            .short_name = cbm_arena_sprintf(arena, CS_EXTENSION_MARK "%s", d->name),
+                            .short_name = cs_extension_key(arena, d->name, want),
                             .type_param_names = d->type_params};
     cs_param_shape(&rf, d->param_marks, d->param_count);
     /* `TB AddX<TB>(this TB b)` has its receiver's type */
@@ -1707,7 +1881,19 @@ static void cs_register_extension(CBMArena *arena, CBMTypeRegistry *reg, CSLSPCo
         rf.flags |= CBM_FUNC_FLAG_CS_FLUENT;
     }
     rf.signature = cbm_type_func(arena, names, params, rets);
+    if (!rf.signature || rf.signature->kind != CBM_TYPE_FUNC ||
+        !rf.signature->data.func.param_types || !rf.signature->data.func.param_types[0]) {
+        return; /* no memory for it */
+    }
     cbm_registry_add_func(reg, rf);
+    if (!known || !cbm_ht_has(known, d->name)) {
+        if (known) {
+            (void)cbm_ht_set(known, d->name, (void *)d->name);
+        }
+        cbm_registry_add_func(reg, (CBMRegisteredFunc){.qualified_name = rf.short_name,
+                                                       .receiver_type = cs_any_extension,
+                                                       .short_name = d->name});
+    }
 }
 
 /* ── type AST parsing ───────────────────────────────────────────── */
@@ -1733,7 +1919,7 @@ const CBMType *cs_parse_type_node(CSLSPContext *ctx, TSNode node) {
             inner = cs_first_named_child(node);
         if (ts_node_is_null(inner))
             return cbm_type_unknown();
-        return cs_parse_type_node(ctx, inner);
+        return cs_nullable_of(ctx->arena, cs_parse_type_node(ctx, inner));
     }
     if (strcmp(kind, "array_type") == 0) {
         TSNode inner = ts_node_child_by_field_name(node, "type", 4);
@@ -1866,6 +2052,32 @@ static const CBMType *cs_unwrap_task(CSLSPContext *ctx, const CBMType *t) {
     return t;
 }
 
+/* Is `name` a framework type that `?` makes another type: a value type, as far as its
+ * simple name is known here? */
+static bool cs_is_value_type_name(const char *name) {
+    static const char *const names[] = {
+        "Int32",   "UInt32",   "Int64",    "UInt64",         "Int16",
+        "UInt16",  "Byte",     "SByte",    "Single",         "Double",
+        "Decimal", "Boolean",  "Char",     "IntPtr",         "UIntPtr",
+        "Guid",    "DateTime", "TimeSpan", "DateTimeOffset", "CancellationToken"};
+    for (size_t i = 0; name && i < sizeof(names) / sizeof(names[0]); i++) {
+        if (strcmp(names[i], name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* `T?`: Nullable<T> for a value type known as one, T itself for every other. */
+static const CBMType *cs_nullable_of(CBMArena *arena, const CBMType *t) {
+    if (!t || t->kind != CBM_TYPE_NAMED ||
+        !cs_is_value_type_name(cs_short_name(t->data.named.qualified_name))) {
+        return t;
+    }
+    const CBMType *args[] = {t};
+    return cbm_type_template(arena, "System.Nullable", args, 1);
+}
+
 static const CBMType *cs_unwrap_nullable(const CBMType *t) {
     if (!t)
         return t;
@@ -1966,6 +2178,13 @@ const CBMType *cs_eval_expr_type(CSLSPContext *ctx, TSNode node) {
                 left = cs_first_named_child(node);
             if (!ts_node_is_null(left))
                 result = cs_eval_expr_type(ctx, left);
+            /* `a ?? b` is null only when b can be */
+            if (opt && strcmp(opt, "??") == 0 && cs_unwrap_nullable(result) != result) {
+                TSNode right = ts_node_child_by_field_name(node, "right", 5);
+                const CBMType *other =
+                    ts_node_is_null(right) ? NULL : cs_eval_expr_type(ctx, right);
+                result = cs_unwrap_nullable(other) == other ? cs_unwrap_nullable(result) : result;
+            }
         }
     } else if (strcmp(kind, "assignment_expression") == 0) {
         TSNode rhs = ts_node_child_by_field_name(node, "right", 5);
@@ -2285,6 +2504,7 @@ static const CBMType *cs_eval_invocation_type(CSLSPContext *ctx, TSNode call) {
         const CBMType *recv_type = cbm_type_unknown();
         if (!ts_node_is_null(recv))
             recv_type = cs_eval_expr_type(ctx, recv);
+        const CBMType *written_type = recv_type;
         recv_type = cs_unwrap_nullable(recv_type);
 
         const char *type_qn = NULL;
@@ -2301,7 +2521,7 @@ static const CBMType *cs_eval_invocation_type(CSLSPContext *ctx, TSNode call) {
         const CBMRegisteredFunc *f = cs_lookup_method(ctx, type_qn, bare_name);
         ctx->call_args = outer_args;
         if (!f)
-            f = cs_lookup_extension(ctx, recv, recv_type, type_qn, bare_name,
+            f = cs_lookup_extension(ctx, recv, written_type, type_qn, bare_name,
                                     cs_child_named_kind(call, "argument_list"));
         /* None fits, and no base is unknown: what the parse has of the
          * parameters is then not all. */
@@ -2809,7 +3029,8 @@ static const char *cs_resolve_callable_value(CSLSPContext *ctx, TSNode node,
         }
     }
 
-    const CBMType *receiver_type = cs_unwrap_nullable(cs_eval_expr_type(ctx, receiver));
+    const CBMType *written_type = cs_eval_expr_type(ctx, receiver);
+    const CBMType *receiver_type = cs_unwrap_nullable(written_type);
     const char *type_qn = NULL;
     if (receiver_type && receiver_type->kind == CBM_TYPE_NAMED) {
         type_qn = receiver_type->data.named.qualified_name;
@@ -2820,7 +3041,7 @@ static const char *cs_resolve_callable_value(CSLSPContext *ctx, TSNode node,
         return NULL;
     const CBMRegisteredFunc *f = cs_lookup_method(ctx, type_qn, member_name);
     if (!f)
-        f = cs_lookup_extension(ctx, receiver, receiver_type, type_qn, member_name, (TSNode){0});
+        f = cs_lookup_extension(ctx, receiver, written_type, type_qn, member_name, (TSNode){0});
     if (f && callable_leaf)
         *callable_leaf = cs_callable_name_leaf(member);
     return f ? f->qualified_name : NULL;
@@ -3228,6 +3449,7 @@ static void cs_resolve_invocation(CSLSPContext *ctx, TSNode call) {
         const CBMType *recv_type = cbm_type_unknown();
         if (!ts_node_is_null(recv))
             recv_type = cs_eval_expr_type(ctx, recv);
+        const CBMType *written_type = recv_type;
         recv_type = cs_unwrap_nullable(recv_type);
         const char *type_qn = NULL;
         if (recv_type && recv_type->kind == CBM_TYPE_NAMED) {
@@ -3248,7 +3470,7 @@ static void cs_resolve_invocation(CSLSPContext *ctx, TSNode call) {
             return;
         }
         /* Try extension method. */
-        f = cs_lookup_extension(ctx, recv, recv_type, type_qn, bare,
+        f = cs_lookup_extension(ctx, recv, written_type, type_qn, bare,
                                 cs_child_named_kind(call, "argument_list"));
         if (f) {
             cs_emit_resolved(ctx, f->qualified_name, "cs_extension_method", 0.90f);
@@ -3955,15 +4177,24 @@ static void cs_process_type_decl(CSLSPContext *ctx, TSNode node) {
 
 /* ── using collection ───────────────────────────────────────────── */
 
+/* The name of the namespace that `ns_node` declares inside `outer` (NULL: none). */
+static const char *cs_inner_namespace(CSLSPContext *ctx, const char *outer, TSNode ns_node) {
+    TSNode nm = ts_node_child_by_field_name(ns_node, "name", 4);
+    char *raw = ts_node_is_null(nm) ? NULL : cs_node_text(ctx, nm);
+    const char *name = raw ? cs_normalize_name(ctx->arena, raw) : NULL;
+    return !name ? outer : outer ? cbm_arena_sprintf(ctx->arena, "%s.%s", outer, name) : name;
+}
+
 static void cs_collect_imports(CSLSPContext *ctx, TSNode root) {
     /* Walk the entire tree once at top — using directives can appear at file
      * scope or inside namespace blocks. `in_ns` records per stacked node
      * whether it sits inside a namespace declaration: a block namespace's
      * body, or the compilation-unit siblings after a file-scoped namespace
-     * (the grammar may attach those either way). */
+     * (the grammar may attach those either way); `ns` is that namespace. */
     typedef struct {
         TSNode node;
         bool in_ns;
+        const char *ns;
     } cs_import_walk_t;
     enum { CS_IMPORT_WALK_INLINE = 256 };
     cs_import_walk_t held[CS_IMPORT_WALK_INLINE];
@@ -3973,6 +4204,7 @@ static void cs_collect_imports(CSLSPContext *ctx, TSNode root) {
     while (top > 0) {
         TSNode n = stack[--top].node;
         bool n_in_ns = stack[top].in_ns;
+        const char *n_ns = stack[top].ns;
         if (ts_node_is_null(n))
             continue;
         const char *k = ts_node_type(n);
@@ -4055,22 +4287,26 @@ static void cs_collect_imports(CSLSPContext *ctx, TSNode root) {
                     target = cs_normalize_name(ctx->arena, t);
             }
             if (target) {
+                cs_using_place_t place = n_in_ns ? CS_USING_IN_NAMESPACE : CS_USING_OF_FILE;
                 if (is_alias) {
                     cs_add_using_scoped(ctx, CBM_CS_USING_ALIAS, alias_name ? alias_name : "",
-                                        target, is_global, n_in_ns);
+                                        target, is_global, place, n_ns);
                 } else if (is_static) {
-                    cs_add_using_scoped(ctx, CBM_CS_USING_STATIC, "", target, is_global, n_in_ns);
+                    cs_add_using_scoped(ctx, CBM_CS_USING_STATIC, "", target, is_global, place,
+                                        n_ns);
                 } else {
-                    cs_add_using_scoped(ctx, CBM_CS_USING_NAMESPACE, "", target, is_global,
-                                        n_in_ns);
+                    cs_add_using_scoped(ctx, CBM_CS_USING_NAMESPACE, "", target, is_global, place,
+                                        n_ns);
                 }
             }
         }
         /* Push children for traversal. We don't recurse into method bodies
          * (using directives can't appear there), but namespace bodies may
          * contain more usings. */
-        bool child_in_ns = n_in_ns || strcmp(k, "namespace_declaration") == 0 ||
-                           strcmp(k, "file_scoped_namespace_declaration") == 0;
+        bool is_ns = strcmp(k, "namespace_declaration") == 0 ||
+                     strcmp(k, "file_scoped_namespace_declaration") == 0;
+        bool child_in_ns = n_in_ns || is_ns;
+        const char *child_ns = is_ns ? cs_inner_namespace(ctx, n_ns, n) : n_ns;
         uint32_t cnc = ts_node_child_count(n);
         for (uint32_t i = 0; i < cnc; i++) {
             TSNode c = ts_node_child(n, i);
@@ -4090,10 +4326,12 @@ static void cs_collect_imports(CSLSPContext *ctx, TSNode root) {
                 stack = grown;
                 capacity *= 2;
             }
-            stack[top++] = (cs_import_walk_t){.node = c, .in_ns = child_in_ns};
+            stack[top++] = (cs_import_walk_t){.node = c, .in_ns = child_in_ns, .ns = child_ns};
             /* A file-scoped namespace covers the siblings that follow it. */
-            if (strcmp(ck, "file_scoped_namespace_declaration") == 0)
+            if (strcmp(ck, "file_scoped_namespace_declaration") == 0) {
                 child_in_ns = true;
+                child_ns = cs_inner_namespace(ctx, n_ns, c);
+            }
         }
     }
 }
@@ -4813,8 +5051,11 @@ static const CBMType *cs_parse_return_type_text(CSLSPContext *ctx, const char *t
         return cbm_type_unknown();
     /* Strip trailing whitespace + '?' nullability. */
     size_t n = strlen(p);
-    while (n > 0 && (p[n - 1] == ' ' || p[n - 1] == '?'))
+    bool nullable = false;
+    while (n > 0 && (p[n - 1] == ' ' || p[n - 1] == '?')) {
         n--;
+        nullable = nullable || p[n] == '?';
+    }
     if (n == 0)
         return cbm_type_unknown();
     char *trimmed = cbm_arena_strndup(ctx->arena, p, n);
@@ -4822,9 +5063,8 @@ static const CBMType *cs_parse_return_type_text(CSLSPContext *ctx, const char *t
     if (!resolved)
         return cbm_type_unknown();
     const char *pre = cs_predefined_alias(resolved);
-    if (pre)
-        return cbm_type_named(ctx->arena, pre);
-    return cbm_type_named(ctx->arena, resolved);
+    const CBMType *t = cbm_type_named(ctx->arena, pre ? pre : resolved);
+    return nullable ? cs_nullable_of(ctx->arena, t) : t;
 }
 
 static const CBMType *cs_signature_param_type_adapter(CBMArena *arena, const char *text,
@@ -4924,6 +5164,8 @@ void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
     const char **type_qns = cs_qn_snapshot(&scratch, &reg, true);
     CBMNameRows func_rows = {0};
     CBMNameRows type_rows = {0};
+    /* Each parameter and each extension below asks for the types it names. */
+    cbm_registry_index_types_into(&reg, &scratch);
 
     /* Phase C: build context for type resolution + run the resolver. */
     CSLSPContext ctx;
@@ -4993,6 +5235,7 @@ void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
 
     /* The extension methods, their types read with the file's usings and in the
      * namespace of their class. */
+    CBMHashTable *extension_names = cbm_ht_create(CS_EXTENSION_NAMES);
     for (int i = 0; i < result->defs.count; i++) {
         const CBMDefinition *d = &result->defs.items[i];
         if (!d->is_extension || !d->qualified_name || !d->parent_class) {
@@ -5017,9 +5260,11 @@ void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
                 .return_text =
                     d->return_types && d->return_types[0] ? d->return_types[0] : d->return_type,
                 .bound = d->extension_bound,
-                .conditional = d->is_conditional});
+                .conditional = d->is_conditional},
+            extension_names);
     }
     ctx.enclosing_class_qn = NULL;
+    cbm_ht_free(extension_names);
 
     /* Phase B.1: collect typed properties + fields. */
     {
@@ -5278,9 +5523,12 @@ static void cs_register_type_fields(CBMArena *arena, CBMTypeRegistry *reg, const
             const CBMType *ftype = cs_method_type_param(arena, slot->type_param_names, ftext);
             if (!ftype) {
                 ftype = cs_parse_return_type_text(ctx, ftext);
-                ftype = ftype && ftype->kind == CBM_TYPE_NAMED
-                            ? cbm_type_named(arena, ftype->data.named.qualified_name)
+                const CBMType *plain = cs_unwrap_nullable(ftype);
+                bool nullable = plain != ftype;
+                ftype = plain && plain->kind == CBM_TYPE_NAMED
+                            ? cbm_type_named(arena, plain->data.named.qualified_name)
                             : cbm_type_unknown();
+                ftype = nullable ? cs_nullable_of(arena, ftype) : ftype;
             }
             if (!fname) {
                 continue;
@@ -5383,6 +5631,7 @@ static void cs_resolve_registered_bases(CBMArena *arena, CBMTypeRegistry *reg, i
  * receiver is read in the scope of the file that declares it. */
 static void cs_register_extensions(CBMArena *arena, CBMTypeRegistry *reg, const CBMLSPDef *defs,
                                    int def_count) {
+    CBMHashTable *extension_names = cbm_ht_create(CS_EXTENSION_NAMES);
     cs_file_scope_t scope = {0};
     cbm_arena_init_lazy(&scope.scratch, CS_SCRATCH_ARENA_BLOCK);
     for (int i = 0; i < def_count; i++) {
@@ -5410,8 +5659,10 @@ static void cs_register_extensions(CBMArena *arena, CBMTypeRegistry *reg, const 
                                    : NULL,
                 .return_text = d->return_types,
                 .bound = d->extension_bound,
-                .conditional = d->is_conditional});
+                .conditional = d->is_conditional},
+            extension_names);
     }
+    cbm_ht_free(extension_names);
     cbm_arena_destroy(&scope.scratch);
 }
 

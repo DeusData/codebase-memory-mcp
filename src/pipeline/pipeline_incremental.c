@@ -3781,6 +3781,42 @@ static bool closure_same_text(const char *a, const char *b) {
     return strcmp(a ? a : "", b ? b : "") == 0;
 }
 
+/* Is the extension method `d` among the definitions from `*at` on, as it is? */
+static bool closure_has_csharp_extension(const CBMLSPDef *defs, int count, int *at,
+                                         const CBMLSPDef *d) {
+    while (*at < count) {
+        const CBMLSPDef *o = &defs[(*at)++];
+        bool same = o->is_extension && o->is_conditional == d->is_conditional &&
+                    closure_same_text(o->qualified_name, d->qualified_name) &&
+                    closure_same_text(o->extension_bound, d->extension_bound) &&
+                    closure_same_text(o->type_params, d->type_params) &&
+                    closure_same_text(o->usings, d->usings) &&
+                    o->signature_param_count == d->signature_param_count;
+        for (int i = 0; same && i < d->signature_param_count; i++) {
+            same = closure_same_text(o->signature_param_types ? o->signature_param_types[i] : NULL,
+                                     d->signature_param_types ? d->signature_param_types[i] : NULL);
+        }
+        if (same) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Does the file lack an extension method that it had? Where two fit a call alike it has
+ * no link into either file, so no dependent tells that the other one is right now. */
+static bool closure_csharp_extension_gone(const CBMLSPDef *stored, int stored_count,
+                                          const CBMLSPDef *fresh, int fresh_count) {
+    int at = 0;
+    for (int i = 0; i < stored_count; i++) {
+        if (stored[i].is_extension &&
+            !closure_has_csharp_extension(fresh, fresh_count, &at, &stored[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* The same for C#: a call can go through a member without an edge into the file
  * that writes its type: `Maker.Make().Prop.Go()` names neither the class of
  * Prop nor its type, and which class that type is depends on the usings of
@@ -3813,6 +3849,7 @@ static bool closure_csharp_types_decline(const char *rel_path, const char *store
                (!is->field_defs || closure_same_text(was->usings, is->usings)) &&
                closure_same_text(was->signature_param_marks, is->signature_param_marks);
     }
+    same = same && !closure_csharp_extension_gone(stored, stored_count, fresh, fresh_count);
     cbm_arena_destroy(&a);
     return !same;
 }

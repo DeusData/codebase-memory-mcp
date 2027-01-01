@@ -3207,6 +3207,34 @@ TEST(complexity_csharp_pass_registration_is_linear) {
     PASS();
 }
 
+/* A mapper for every model, all of one name and in one namespace: a call asks those of
+ * its receiver's type, not all of them. */
+static const char *cx_line_csharp_mappers(char *out, size_t cap, int i) {
+    snprintf(out, cap,
+             "class M%d { } static class X%d { public static int To(this M%d m) => 1; } "
+             "class U%d { int Go(M%d m) { return m.To(); } }\n",
+             i, i, i, i, i);
+    return out;
+}
+TEST(complexity_csharp_extensions_of_one_name_are_linear) {
+    enum { MAPPERS = 400 };
+    int resolved[2];
+    uint64_t digest[2];
+    uint64_t first =
+        cx_extract_lsp_steps(CBM_LANG_CSHARP, "map.cs", "namespace App.Mapping {\n",
+                             cx_line_csharp_mappers, "}\n", MAPPERS, &resolved[0], &digest[0]);
+    uint64_t second =
+        cx_extract_lsp_steps(CBM_LANG_CSHARP, "map.cs", "namespace App.Mapping {\n",
+                             cx_line_csharp_mappers, "}\n", MAPPERS * 2, &resolved[1], &digest[1]);
+    double ratio = cx_ratio((double)second, (double)first);
+    printf("    map.cs lsp steps %llu -> %llu (ratio %.2f); resolved %d, %d\n",
+           (unsigned long long)first, (unsigned long long)second, ratio, resolved[0], resolved[1]);
+    ASSERT_GTE(resolved[0], MAPPERS);
+    ASSERT_GTE(resolved[1], MAPPERS * 2);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
 TEST(complexity_php_import_uses_are_linear) {
     static const CxImportShape shape = {CBM_LANG_PHP,
                                         "uses.php",
@@ -3321,6 +3349,7 @@ SUITE(complexity_b) {
     RUN_TEST(complexity_rust_pass_registration_is_linear);
     RUN_TEST(complexity_rust_derive_registration_is_linear);
     RUN_TEST(complexity_csharp_pass_registration_is_linear);
+    RUN_TEST(complexity_csharp_extensions_of_one_name_are_linear);
     RUN_TEST(complexity_php_import_uses_are_linear);
     RUN_TEST(complexity_php_short_name_fallback_is_linear);
     RUN_TEST(complexity_php_method_returns_are_linear);

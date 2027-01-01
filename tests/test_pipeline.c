@@ -46529,6 +46529,67 @@ TEST(pipeline_csharp_extension_method_incremental) {
     PASS();
 }
 
+/* Whether `caller` is linked to the extension `callee` by its receiver's type. */
+static bool csharp_extension_link(cbm_store_t *s, const char *project, const char *caller,
+                                  const char *callee) {
+    return count_calls_with(s, project, caller, callee, "cs_extension_method") == 1;
+}
+
+/* Two classes that fit alike give no link, so nothing leads from the caller to either
+ * file. When one of them stops fitting, an update has to find the other one. */
+TEST(pipeline_csharp_extension_rival_goes_away_incremental) {
+    static const char rival[] = "namespace Lib;\n\npublic static class E2\n{\n"
+                                "    public static void Other(this Box b) { }\n"
+                                "    public static void Foo%s { }\n}\n";
+    static const char *const fits = "<T>(this T t) where T : Root";
+    static const char *const edits[] = {
+        /* the whole method, its bound, its type, and its file's view of it */
+        "namespace Lib;\n\npublic static class E2\n{\n"
+        "    public static void Other(this Box b) { }\n}\n",
+        "namespace Lib;\n\npublic static class E2\n{\n"
+        "    public static void Other(this Box b) { }\n"
+        "    public static void Foo<T>(this T t) where T : Box { }\n}\n",
+        "namespace Lib;\n\npublic static class E2\n{\n"
+        "    public static void Other(this Box b) { }\n"
+        "    public static void Foo(this Box t) { }\n}\n",
+        "namespace Far;\n\nusing Lib;\n\npublic static class E2\n{\n"
+        "    public static void Other(this Box b) { }\n"
+        "    public static void Foo<T>(this T t) where T : Root { }\n}\n"};
+    char text[CBM_SZ_1K];
+    snprintf(text, sizeof(text), rival, fits);
+    for (size_t e = 0; e < sizeof(edits) / sizeof(edits[0]); e++) {
+        char tmp[CBM_SZ_512] = "/tmp/cbm_cs_rival_XXXXXX";
+        ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+        write_temp_file(tmp, "Tool.cs",
+                        "namespace Lib;\n\npublic class Root { }\npublic class Tool : Root { }\n"
+                        "public class Box { }\n");
+        write_temp_file(tmp, "E1.cs",
+                        "namespace Lib;\n\npublic static class E1\n{\n"
+                        "    public static void Foo(this Root r) { }\n}\n");
+        write_temp_file(tmp, "Use.cs",
+                        "namespace Lib;\n\npublic class Use\n{\n"
+                        "    public void Go(Tool t) { t.Foo(); }\n}\n");
+        bool linked[2] = {false, false};
+        for (int i = 0; i < 2; i++) {
+            write_temp_file(tmp, "E2.cs", i == 0 ? text : edits[e]);
+            cbm_pipeline_t *p = NULL;
+            cbm_store_t *s = rust_fixture_run(tmp, 0, "cs_rival.db", &p);
+            ASSERT_NOT_NULL(s);
+            linked[i] =
+                csharp_extension_link(s, cbm_pipeline_project_name(p), "Use.Use.Go", "E1.E1.Foo");
+            cbm_store_close(s);
+            cbm_pipeline_free(p);
+        }
+        th_rmtree(tmp);
+        if (linked[0] || !linked[1]) {
+            printf("  edit %zu: linked %d, then %d\n", e, linked[0], linked[1]);
+        }
+        ASSERT_FALSE(linked[0]);
+        ASSERT_TRUE(linked[1]);
+    }
+    PASS();
+}
+
 /* C# local functions do not have graph nodes yet. Their calls must stay
  * attributed to the enclosing method, whose definition span contains the call
  * site, instead of falling back to the file node (#2964). */
@@ -64598,6 +64659,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_extension_method_of_several);
     RUN_TEST(pipeline_csharp_extension_method_beside_system_linq);
     RUN_TEST(pipeline_csharp_extension_method_incremental);
+    RUN_TEST(pipeline_csharp_extension_rival_goes_away_incremental);
     RUN_TEST(pipeline_csharp_arguments_have_to_fit_in_the_own_file);
     RUN_TEST(pipeline_csharp_unknown_base_in_its_own_file);
     RUN_TEST(pipeline_csharp_an_interface_gives_no_member);
