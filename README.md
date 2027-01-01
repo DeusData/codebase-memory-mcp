@@ -456,10 +456,10 @@ Share a compressed graph snapshot so teammates can reuse an indexed baseline.
 - **Format**: SQLite database, indexes stripped, `VACUUM INTO` compacted, then zstd 1.5.7 compressed (8 to 13:1 ratio typical)
 - **Two tiers**:
   - **Best** (`zstd -9` + index strip + `VACUUM INTO`); written by `index_repository` with `persistence: true`
-  - **Fast** (`zstd -3`); refreshes an existing artifact on every other index, including the watcher's low-latency incremental updates
+  - **Fast** (`zstd -3`); refreshes an existing artifact on other indexes. A full rebuild always refreshes it; an incremental update does once 10 files changed or were deleted since the last export, once that export is an hour old, or when the project's ADR changed. Set `CBM_ARTIFACT_EXPORT_MIN_CHANGES` (`0` exports on every update) and `CBM_ARTIFACT_EXPORT_MAX_AGE_S` to change these limits. A skipped export is logged as `artifact.export_skipped`
 - **Bootstrap**: when no local DB exists but the artifact is present, `index_repository` imports the artifact first, then runs incremental indexing, reusing the shared baseline where possible
 - **Merge policy**: the first export creates `.codebase-memory/.gitattributes` with `merge=ours`. Check your repository's Git merge-driver setup before relying on it for concurrent artifact updates.
-- **Commit it deliberately**: the artifact is rewritten on every index, including the watcher's Fast tier, and git stores each rewrite as a full new blob. Committing every refresh is what turns a 20 MB file into gigabytes of history; one team reached ~6 GB across ~350 commits of this single path. Pick a cadence (a release, a milestone, a nightly job) rather than committing every save.
+- **Commit it deliberately**: the artifact is rewritten often, also by the watcher's Fast tier, and git stores each rewrite as a full new blob. Committing every refresh is what turns a 20 MB file into gigabytes of history; one team reached ~6 GB across ~350 commits of this single path. Pick a cadence (a release, a milestone, a nightly job) rather than committing every save.
 - **Git LFS, if it must move on every commit**: track it from the **repo-root** `.gitattributes` and leave the auto-created `.codebase-memory/.gitattributes` in place; the nearer file goes on supplying `merge=ours`, and only `filter` comes from the root:
   ```gitattributes
   .codebase-memory/graph.db.zst filter=lfs diff=lfs merge=lfs -text
@@ -1083,14 +1083,14 @@ visible on continuation pages and when an output budget prevents rows from fitti
 
 `query_graph` is a read-only openCypher subset:
 
-- **Clauses**: `MATCH`, `OPTIONAL MATCH`, multiple `MATCH`, `WHERE`, `WITH` (+ `WITH … WHERE`), `RETURN`, `ORDER BY`, `SKIP`, `LIMIT`, `DISTINCT`, `UNWIND`, `UNION` / `UNION ALL`, `CASE`.
+- **Clauses**: `MATCH`, `OPTIONAL MATCH`, multiple `MATCH`, `WHERE`, `WITH` (+ `WITH … WHERE`), `RETURN`, `ORDER BY`, `SKIP`, `LIMIT`, `DISTINCT`, `UNION` / `UNION ALL`, `CASE`.
 - **Patterns**: labelled nodes, label alternation `(n:A|B)`, relationship types/direction, variable-length paths `[*1..3]`, inline property maps.
-- **WHERE**: `= <> < <= > >=`, `AND/OR/XOR/NOT`, `IN`, `CONTAINS`, `STARTS WITH`, `ENDS WITH`, `IS [NOT] NULL`, regex `=~`, label test `n:Label`, and single-hop existence on a bound node: `EXISTS { (n)-[:TYPE]->() }`, `EXISTS { MATCH (n)-[:TYPE]->() }` or a bare `(n)-[:TYPE]->()`, with `[:A|B]` for either type; inside braces the anchor may carry a label and the far node or relationship a new variable, as in `EXISTS { (n:Function)-[r:CALLS]->(m) }` (great for dead-code, e.g. `WHERE NOT EXISTS { (f)<-[:CALLS]-() }`). A variable in `WHERE` must be bound by an earlier `MATCH`, `UNWIND` or `WITH`.
+- **WHERE**: `= <> < <= > >=`, `AND/OR/XOR/NOT`, `IN`, `CONTAINS`, `STARTS WITH`, `ENDS WITH`, `IS [NOT] NULL`, regex `=~`, label test `n:Label`, and single-hop existence on a bound node: `EXISTS { (n)-[:TYPE]->() }`, `EXISTS { MATCH (n)-[:TYPE]->() }` or a bare `(n)-[:TYPE]->()`, with `[:A|B]` for either type; inside braces the anchor may carry a label and the far node or relationship a new variable, as in `EXISTS { (n:Function)-[r:CALLS]->(m) }` (great for dead-code, e.g. `WHERE NOT EXISTS { (f)<-[:CALLS]-() }`). A variable in `WHERE` must be bound by an earlier `MATCH` or `WITH`.
 - **ORDER BY**: a returned column, or any expression on a bound variable; after an aggregation or `DISTINCT`, only returned columns.
 - **Aggregates**: `count` (+`DISTINCT`), `sum`, `avg`, `min`, `max`, `collect`.
 - **Functions**: `labels`, `type`, `id`, `keys`, `properties`; `toLower/toUpper/toString/toInteger/toFloat/toBoolean`; `size`, `length`, `trim/ltrim/rtrim`, `reverse`; `coalesce`, `substring`, `replace`, `left`, `right`.
 
-Anything outside this subset (write/`MERGE`/`CALL` clauses, unsupported functions, list/map literals, comprehensions, path functions, parameters) **fails with a clear `unsupported …` error** rather than returning empty results.
+Anything outside this subset (write/`MERGE`/`CALL`/`UNWIND` clauses, unsupported functions, list/map literals, comprehensions, path functions, parameters, reading the relationship `r` of a variable-length path `-[r*1..3]->`) **fails with a clear `unsupported …` error** rather than returning empty results.
 
 ## Ignoring Files
 
