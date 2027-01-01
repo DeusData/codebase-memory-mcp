@@ -1978,8 +1978,8 @@ cbm_field_call_policy_t cbm_call_onto_field_policy_from(
      *     unique_name exemption of the CALLS guard (#1572) is about functions;
      *     for a Field the #1928 reference rule applies, with its JS/TS and
      *     C/C++ family exemptions;
-     *   - a bare C call (`socket(...)`, a function-pointer parameter
-     *     `want(x)`): a bare C name is never a struct member;
+     *   - a bare C or Go call (`socket(...)`, a function-pointer parameter
+     *     `want(x)`, a Go `stop()`): a bare name is never a struct member there;
      *   - a C or C++ member call (`cb.close(ctx)`, `text.size()`): the type of
      *     the object decides which struct's member is called, never the
      *     member name alone. The C LSP publishes owners in both modes.
@@ -2023,6 +2023,9 @@ cbm_field_call_policy_t cbm_call_onto_field_policy_from(
             return CBM_FIELD_CALL_DROP;
         }
         return CBM_FIELD_CALL_AS_USAGE;
+    }
+    if (caller_lang == CBM_LANG_GO) {
+        return callee_text && !strchr(callee_text, '.') ? CBM_FIELD_CALL_DROP : CBM_FIELD_CALL_KEEP;
     }
     if (caller_lang != CBM_LANG_C && caller_lang != CBM_LANG_CPP) {
         return CBM_FIELD_CALL_KEEP;

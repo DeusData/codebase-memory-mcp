@@ -2713,9 +2713,16 @@ TEST(call_onto_field_follows_language_and_shape) {
     ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "text.size", "Field", "src/a.h",
                                          "p.src.b.main", "p.src.a.Box.size", NULL),
               CBM_FIELD_CALL_BY_OWNER);
-    /* The same language as the Field keeps its resolution too. */
+    /* Go: `s.fn()` calls what the field holds; a bare `stop()` names a local. */
     ASSERT_EQ(
         cbm_call_onto_field_policy(CBM_LANG_GO, "s.fn", "Field", "pkg/s.go", NULL, NULL, NULL),
+        CBM_FIELD_CALL_KEEP);
+    ASSERT_EQ(
+        cbm_call_onto_field_policy(CBM_LANG_GO, "stop", "Field", "pkg/s.go", NULL, NULL, NULL),
+        CBM_FIELD_CALL_DROP);
+    /* The same language as the Field keeps its resolution too. */
+    ASSERT_EQ(
+        cbm_call_onto_field_policy(CBM_LANG_JAVA, "run", "Field", "src/A.java", NULL, NULL, NULL),
         CBM_FIELD_CALL_KEEP);
     /* VB.NET writes indexing like a call: `items(0)` on a Field references it
      * (a USAGE, as C#'s `items[0]`), it calls nothing. */
