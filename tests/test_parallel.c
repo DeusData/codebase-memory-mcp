@@ -4601,6 +4601,9 @@ TEST(parallel_java_http_calls_issue2668) {
         "import org.springframework.web.client.RestTemplate;\n"
         "import com.acme.http.AcmeHttpClientBuilder;\n"
         "import com.acme.cache.Lookup;\n"
+        "import com.acme.net.AcmeHttpClient;\n"
+        "import org.springframework.boot.test.web.client.TestRestTemplate;\n"
+        "import org.springframework.security.oauth2.client.OAuth2RestTemplate;\n"
         "import okhttp3.OkHttpClient;\n"
         "import okhttp3.Request;\n"
         "import okhttp3.RequestBody;\n"
@@ -4608,6 +4611,13 @@ TEST(parallel_java_http_calls_issue2668) {
         "class Client {\n"
         "  RestTemplate restTemplate;\n"
         "  AcmeHttpClientBuilder builder;\n"
+        "  TestRestTemplate testRestTemplate;\n"
+        "  OAuth2RestTemplate oauthRestTemplate;\n"
+        "  void ofSpringTest() { testRestTemplate.getForObject(\"/v1/orders\", String.class); }\n"
+        "  void ofSpringSecurity() { oauthRestTemplate.getForObject(\"/v1/orders\", "
+        "String.class); }\n"
+        "  void ofVendor(AcmeHttpClient httpClient) {\n"
+        "    httpClient.getForObject(\"/v1/orders\", String.class); }\n"
         "  void literal() { new RestTemplate().getForObject(\"/v1/orders\", String.class); }\n"
         "  void concat(String b) { new RestTemplate().getForObject(b + \"/state\", String.class); "
         "}\n"
@@ -4664,6 +4674,9 @@ TEST(parallel_java_http_calls_issue2668) {
         {"Client.literal", "__route__GET__/v1/orders"},
         {"Client.concat", "__route__GET__/state"},
         {"Client.field", "__route__GET__/v1/orders"},
+        {"Client.ofSpringTest", "__route__GET__/v1/orders"},
+        {"Client.ofSpringSecurity", "__route__GET__/v1/orders"},
+        {"Client.ofVendor", "__route__GET__/v1/orders"},
         {"Client.param", "__route__GET__/v1/orders"},
         {"Client.local", "__route__GET__/v1/orders/{}"},
         {"Client.wrapper", "__route__GET__/v1/orders"},

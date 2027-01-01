@@ -449,8 +449,14 @@ cbm_svc_kind_t cbm_pipeline_java_http_kind(CBMLanguage lang, const CBMCall *call
             cbm_str_starts_with(qn, "org.springframework.web.client.RestOperations.")) {
             return CBM_SVC_HTTP;
         }
-        /* A variable named httpClient may be a Lookup. Its type wins. */
-        return CBM_SVC_NONE;
+        /* A variable named httpClient may be a Lookup. Its type wins, and the
+         * type's own name may say that it is a client: TestRestTemplate,
+         * AcmeHttpClient. */
+        const char *type = strrchr(qn, '.');
+        while (type && type > qn && type[-SKIP_ONE] != '.') {
+            type--;
+        }
+        return type && cbm_service_pattern_match(type) == CBM_SVC_HTTP ? fallback : CBM_SVC_NONE;
     }
 
     /* A jar gives us no return signature for builder.build(). Match the
