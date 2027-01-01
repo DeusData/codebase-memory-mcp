@@ -3087,8 +3087,19 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      member belongs to that member (extract_unified.c). An index built before
  *      names the last member of that name, or the file, as the caller, so it
  *      rebuilds once on upgrade.
+ *  106: Routes name the file that declares them (pass_route_nodes.c, #1366), carry
+ *      the prefix of their FastAPI router (helpers.c, #678) and none comes from
+ *      the label of a log line or an event (service_patterns.c, #1248); two
+ *      parameters in one segment are both parameters (route_path.c, #3672).
+ *      HTTP calls follow imported URL constants (extract_url_fold.c,
+ *      pass_calls.c, #1147) and injected Java clients, formatted URLs and OkHttp
+ *      builders (extract_calls.c, #2668). PHP: a static call is no guess when the
+ *      method comes from outside the project (registry.c, #1186), and a property
+ *      has the type that its `@var` or its constructor names (php_lsp.c, #953).
+ *      An index built before holds the old routes and calls for its unchanged
+ *      files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 105 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 106 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
