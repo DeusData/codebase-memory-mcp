@@ -61,6 +61,13 @@ int cbm_artifact_import(const char *repo_path, const char *cache_db_path);
  * and schema_version is compatible. */
 bool cbm_artifact_exists(const char *repo_path);
 
+/* Whether an update run should export the artifact again (#1884). True when at
+ * least CBM_ARTIFACT_EXPORT_MIN_CHANGES files (default 10; 0 exports on every
+ * run) changed or disappeared since the last export, when that export is
+ * CBM_ARTIFACT_EXPORT_MAX_AGE_S seconds old (default 3600), or when either cannot
+ * be told. A skip is logged as artifact.export_skipped with both limits. */
+bool cbm_artifact_refresh_due(const char *db_path, const char *repo_path, const char *project_name);
+
 /* Get the git commit hash from artifact metadata. Caller must free().
  * Returns NULL if artifact doesn't exist or has no commit field. */
 char *cbm_artifact_commit(const char *repo_path);

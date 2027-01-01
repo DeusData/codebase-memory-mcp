@@ -16,6 +16,9 @@
 #include <stdio.h>
 #ifndef _WIN32
 #include <unistd.h> /* symlink for the checked-in artifact-dir link */
+#include <utime.h>
+#else
+#include <sys/utime.h>
 #endif
 #include <stdarg.h>
 #include <string.h>
@@ -936,8 +939,7 @@ TEST(store_deep_integrity_detects_page_corruption) {
         char name[64];
         char qn[192];
         snprintf(name, sizeof(name), "deep_probe_%04d", i);
-        snprintf(qn, sizeof(qn), "deep.rather.long.module.path.for.page.fill.%s_pad_pad_pad",
-                 name);
+        snprintf(qn, sizeof(qn), "deep.rather.long.module.path.for.page.fill.%s_pad_pad_pad", name);
         cbm_node_t n = {.project = "deep",
                         .label = "Function",
                         .name = name,
@@ -975,7 +977,6 @@ TEST(store_deep_integrity_detects_page_corruption) {
     cbm_store_close(bad);
     PASS();
 }
-
 
 /* ── Bootstrap reconciliation ─────────────────────────────────────────────────
  *
@@ -1685,6 +1686,148 @@ TEST(artifact_reconcile_skips_non_regular_and_symlink_rows) {
     PASS();
 }
 
+/* ── Refresh gate (#1884) ────────────────────────────────────────── */
+
+/* Enough files that ten edits stay an update and never become a full rebuild. */
+enum { REFRESH_FILES = 64 };
+
+static bool refresh_set_mtime(const char *path, time_t seconds) {
+#ifdef _WIN32
+    struct _utimbuf times = {seconds, seconds};
+    return _utime(path, &times) == 0;
+#else
+    struct utimbuf times = {seconds, seconds};
+    return utime(path, &times) == 0;
+#endif
+}
+
+/* A whole index run logs more than the capture holds; keep the lines tested. */
+static void refresh_log_sink(const char *line) {
+    if (strstr(line, "msg=artifact.export")) {
+        capture_log_sink(line);
+    }
+}
+
+static bool refresh_index(void) {
+    cbm_pipeline_t *p = cbm_pipeline_new(g_repo, g_db, CBM_MODE_FAST);
+    if (!p || !cbm_pipeline_set_project_name(p, "refresh-proj")) {
+        cbm_pipeline_free(p);
+        return false;
+    }
+    capture_logs_start();
+    cbm_log_set_sink(refresh_log_sink);
+    int rc = cbm_pipeline_run(p);
+    (void)capture_logs_end();
+    cbm_pipeline_free(p);
+    return rc == 0;
+}
+
+static void refresh_file(char *out, size_t n, int i) {
+    snprintf(out, n, "%s/f%d.c", g_repo, i);
+}
+
+/* An indexed repository whose files are all older than its artifact. */
+static bool refresh_setup(void) {
+    setup_artifact_test();
+    char path[1200];
+    for (int i = 0; i < REFRESH_FILES; i++) {
+        char text[64];
+        refresh_file(path, sizeof(path), i);
+        snprintf(text, sizeof(text), "int f%d(void) { return %d; }\n", i, i);
+        write_text_file(path, text);
+        if (!refresh_set_mtime(path, 1000000000)) {
+            return false;
+        }
+    }
+    return refresh_index() && cbm_artifact_export(g_db, g_repo, "refresh-proj", 0) == 0;
+}
+
+static void refresh_edit(int i) {
+    char path[1200];
+    char text[64];
+    refresh_file(path, sizeof(path), i);
+    snprintf(text, sizeof(text), "int f%d(void) { return %d + 1; }\n", i, i);
+    write_text_file(path, text);
+}
+
+static bool refresh_skipped(void) {
+    return strstr(g_log_capture, "artifact.export_skipped") != NULL &&
+           strstr(g_log_capture, "msg=artifact.export ") == NULL;
+}
+
+TEST(artifact_refresh_waits_for_enough_changes) {
+    ASSERT_TRUE(refresh_setup());
+    refresh_edit(0);
+    ASSERT_TRUE(refresh_index());
+    ASSERT_TRUE(refresh_skipped());
+    ASSERT_NOT_NULL(strstr(g_log_capture, "min_changes=10"));
+    /* Small updates add up: the run that brings the tenth change exports. */
+    for (int i = 1; i < 9; i++) {
+        refresh_edit(i);
+    }
+    ASSERT_TRUE(refresh_index());
+    ASSERT_TRUE(refresh_skipped());
+    refresh_edit(9);
+    ASSERT_TRUE(refresh_index());
+    ASSERT_FALSE(refresh_skipped());
+    ASSERT_NOT_NULL(strstr(g_log_capture, "msg=artifact.export "));
+    cleanup_dir(g_tmpdir);
+    PASS();
+}
+
+TEST(artifact_refresh_counts_deleted_files) {
+    ASSERT_TRUE(refresh_setup());
+    char path[1200];
+    for (int i = 0; i < 9; i++) {
+        refresh_file(path, sizeof(path), i);
+        ASSERT_EQ(cbm_unlink(path), 0);
+    }
+    ASSERT_TRUE(refresh_index());
+    ASSERT_TRUE(cbm_artifact_refresh_due(g_db, g_repo, "refresh-proj") == false);
+    refresh_file(path, sizeof(path), 9);
+    ASSERT_EQ(cbm_unlink(path), 0);
+    ASSERT_TRUE(refresh_index());
+    ASSERT_FALSE(refresh_skipped());
+    cleanup_dir(g_tmpdir);
+    PASS();
+}
+
+TEST(artifact_refresh_limits_from_environment) {
+    ASSERT_TRUE(refresh_setup());
+    refresh_edit(0);
+    cbm_setenv("CBM_ARTIFACT_EXPORT_MIN_CHANGES", "0", 1);
+    bool every_run = refresh_index() && !refresh_skipped();
+    cbm_unsetenv("CBM_ARTIFACT_EXPORT_MIN_CHANGES");
+    cbm_setenv("CBM_ARTIFACT_EXPORT_MAX_AGE_S", "0", 1);
+    bool aged = cbm_artifact_refresh_due(g_db, g_repo, "refresh-proj");
+    cbm_unsetenv("CBM_ARTIFACT_EXPORT_MAX_AGE_S");
+    ASSERT_TRUE(every_run);
+    ASSERT_TRUE(aged);
+    ASSERT_FALSE(cbm_artifact_refresh_due(g_db, g_repo, "refresh-proj"));
+    cleanup_dir(g_tmpdir);
+    PASS();
+}
+
+/* An artifact.json of an older version, a damaged one, or one from the future
+ * never blocks a refresh. */
+TEST(artifact_refresh_when_export_time_is_unusable) {
+    ASSERT_TRUE(refresh_setup());
+    char meta[1200];
+    snprintf(meta, sizeof(meta), "%s/.codebase-memory/artifact.json", g_repo);
+    static const char *const bad[] = {
+        "{\"schema_version\": 2, \"indexed_at\": \"2026-01-01T00:00:00Z\"}",
+        "{\"schema_version\": 2, \"exported_epoch\": 9223372036854775807, \"files\": 12}",
+        "{\"schema_version\": 2, \"exported_epoch\": -5, \"files\": 12}",
+        "not json",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        write_text_file(meta, bad[i]);
+        ASSERT_TRUE(cbm_artifact_refresh_due(g_db, g_repo, "refresh-proj"));
+    }
+    cleanup_dir(g_tmpdir);
+    PASS();
+}
+
 SUITE(artifact) {
     RUN_TEST(artifact_fast_export_snapshots_live_wal_store);
     RUN_TEST(store_deep_integrity_detects_page_corruption);
@@ -1719,4 +1862,8 @@ SUITE(artifact) {
     RUN_TEST(artifact_reconcile_skips_without_git);
     RUN_TEST(artifact_reconcile_roundtrip_matches_incremental_and_export);
     RUN_TEST(artifact_reconcile_skips_non_regular_and_symlink_rows);
+    RUN_TEST(artifact_refresh_waits_for_enough_changes);
+    RUN_TEST(artifact_refresh_counts_deleted_files);
+    RUN_TEST(artifact_refresh_limits_from_environment);
+    RUN_TEST(artifact_refresh_when_export_time_is_unusable);
 }
