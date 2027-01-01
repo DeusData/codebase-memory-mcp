@@ -4376,6 +4376,13 @@ static const cbm_gbuf_node_t *resolve_import_after_path(
                     if (language == CBM_LANG_VB6 && !cbm_label_is_type_like(cand->label)) {
                         continue;
                     }
+                    /* Julia: `using MLUtils: mapobs` names a module's member. A
+                     * function that spells the module (`function
+                     * MLUtils.getobs(...)`, which adds to a package) holds none. */
+                    if (language == CBM_LANG_JULIA && ci > 0 && cand->label &&
+                        strcmp(cand->label, "Function") == 0) {
+                        continue;
+                    }
                     /* A Python def-local (#1548) is no importable name. */
                     if (import_candidate_is_python_local(ctx->gbuf, cand)) {
                         continue;

@@ -935,6 +935,25 @@ bool cbm_fsharp_suppress_dotnet_member(bool enabled, const char *callee_name,
     return false;
 }
 
+/* In PHP `count($xs)` never calls a method named count, and `$x->render()` never a
+ * function render. The name chain knows no such border, so its answer of the other
+ * kind is refused, whatever step found it. A veto, never a re-pick: the call stays
+ * unresolved.
+ *
+ * Only a member's label refuses `f()`. A variable, a class and a function of one name
+ * at the top level of one file share a QN, and the registry holds one label for the
+ * three, so those labels decide nothing. A member's QN holds its class too; a function
+ * shares it only where a file a/X.php stands beside a file a.php with a class X. */
+bool cbm_call_names_other_kind(uint8_t call_form, const char *target_label) {
+    if (!target_label) {
+        return false;
+    }
+    if (call_form == CBM_CALL_FORM_FUNCTION) {
+        return strcmp(target_label, "Method") == 0 || strcmp(target_label, "Field") == 0;
+    }
+    return call_form == CBM_CALL_FORM_METHOD && strcmp(target_label, "Function") == 0;
+}
+
 /* ── Python builtin-type members ─────────────────────────────────────────
  * Methods of Python's builtin types (str, bytes, list, dict, set, file objects)
  * plus the builtin functions that appear as attribute calls. Like PERL_BUILTINS
@@ -4994,6 +5013,12 @@ static cbm_resolution_t registry_resolve_chain(const cbm_registry_t *r, const ch
      * exactly as it does without the definition (cbm_registry_add_typed_only). */
     cbm_resolution_t res =
         resolve_import_map(r, prefix, suffix, import_map_keys, import_map_vals, import_map_count);
+    /* Haskell: `S` of `import qualified Data.Tool as S` names the module, and
+     * only in `S.f`. A bare `S x` is the constructor S. */
+    if (file_lang == CBM_LANG_HASKELL && !suffix && res.qualified_name && res.qualified_name[0] &&
+        strcmp(simple_name(res.qualified_name), prefix) != 0) {
+        res = empty_result();
+    }
     /* An index file's definitions leave its stem out (lang_scope_len), so
      * their scope is the directory. A Python package (`__init__`) keeps its
      * one scope unfiltered, as before. */

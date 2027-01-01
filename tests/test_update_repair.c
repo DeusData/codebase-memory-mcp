@@ -935,6 +935,37 @@ TEST(update_repair_csharp_parameters_parallel) {
     PASS();
 }
 
+/* ── PHP: a function and a global variable of its name in one file share a QN, and the
+ *    update reads one of the two labels back where a full index keeps the first. An
+ *    edit of the calling file alone keeps the call ──────────────────── */
+
+static const ur_file_t php_menu_files[] = {
+    {"src/menu.php", "<?php\nfunction menu() {\n    return [1];\n}\n$menu = menu();\n"},
+    {"src/show.php", "<?php\nfunction show() {\n    return menu();\n}\n"},
+};
+static const char *const php_menu_wanted[] = {"CALLS urinc.src.show.show>urinc.src.menu.menu\n",
+                                              NULL};
+static const ur_case_t php_menu_case = {
+    php_menu_files,
+    UR_COUNT(php_menu_files),
+    "src/show.php",
+    "<?php\nfunction show() {\n    $x = menu();\n    return $x;\n}\n",
+    "src/Pad%d.php",
+    "<?php\nnamespace Demo;\nclass Pad%d { function p() { return %d; } }\n",
+    false,
+    php_menu_wanted,
+    0};
+
+TEST(update_repair_php_function_beside_variable) {
+    ASSERT_TRUE(ur_case_run(&php_menu_case, false));
+    PASS();
+}
+
+TEST(update_repair_php_function_beside_variable_parallel) {
+    ASSERT_TRUE(ur_case_run(&php_menu_case, true));
+    PASS();
+}
+
 /* ── Python: no edit found that takes the repair route (removals,
  *    re-typed definitions and body edits rebuild in full), so the graph is
  *    compared whatever the route ─────────────────────────────────── */
@@ -1087,6 +1118,8 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_typescript_parallel);
     RUN_TEST(update_repair_php);
     RUN_TEST(update_repair_php_parallel);
+    RUN_TEST(update_repair_php_function_beside_variable);
+    RUN_TEST(update_repair_php_function_beside_variable_parallel);
     RUN_TEST(update_repair_go);
     RUN_TEST(update_repair_go_parallel);
     RUN_TEST(update_repair_go_sibling_import);

@@ -1858,6 +1858,32 @@ const char *cbm_pipeline_indexed_checkout_sha(const cbm_pipeline_t *p) {
     return p ? p->git_ctx.head_sha : NULL;
 }
 
+const char *cbm_pipeline_branch_git_qn(const cbm_pipeline_t *p) {
+    return p ? p->branch_qn : NULL;
+}
+
+const char *cbm_pipeline_branch_git_name(const cbm_pipeline_t *p) {
+    return p && p->git_ctx.branch ? p->git_ctx.branch : "working-tree";
+}
+
+int cbm_pipeline_branch_git_props_json(const cbm_pipeline_t *p, char *buf, int buf_size) {
+    return (p && buf) ? cbm_git_context_props_json(&p->git_ctx, buf, buf_size) : 0;
+}
+
+int cbm_pipeline_upsert_branch_git_node(cbm_pipeline_t *p, cbm_gbuf_t *gbuf) {
+    if (!p || !gbuf || !p->branch_qn) {
+        return 0;
+    }
+    char branch_props[CBM_SZ_2K];
+    if (cbm_git_context_props_json(&p->git_ctx, branch_props, sizeof(branch_props)) <= 0) {
+        return 0;
+    }
+    return cbm_gbuf_upsert_node(gbuf, "Branch", cbm_pipeline_branch_git_name(p), p->branch_qn, NULL,
+                                0, 0, branch_props) > 0
+               ? 1
+               : 0;
+}
+
 atomic_int *cbm_pipeline_cancelled_ptr(cbm_pipeline_t *p) {
     return p ? p->cancelled : NULL;
 }
@@ -4392,7 +4418,22 @@ static int dump_and_persist_hashes(cbm_pipeline_t *p, const cbm_file_hash_t *bas
                                                         manifest, manifest_count)
                   : cbm_pipeline_semantic_manifests_equal(baseline_manifest, baseline_count,
                                                           manifest, manifest_count);
+    if (!manifests_equal && !p->frozen &&
+        cbm_pipeline_manifests_equal_ignoring_git_context(baseline_manifest, baseline_count,
+                                                          manifest, manifest_count) &&
+        cbm_pipeline_align_manifest_git_context(manifest, manifest_count, baseline_manifest,
+                                                baseline_count) == 0) {
+        /* Only HEAD/git metadata moved mid-build while every file/config byte
+         * stayed identical: publish the consistent run-start git snapshot
+         * (#1213) instead of discarding the completed graph build. */
+        cbm_log_info("pipeline.git_context_drift_accepted", "detail", "publishing_run_start_git");
+        manifests_equal = true;
+    }
     if (!manifests_equal) {
+        if (!p->frozen) {
+            cbm_pipeline_log_manifest_diff("semantic_inputs_changed", baseline_manifest,
+                                           baseline_count, manifest, manifest_count);
+        }
         if (p->frozen)
             p->frozen->failure = CBM_PIPELINE_FROZEN_INPUT_CHANGED;
         cbm_log_warn("pipeline.abort", "reason", "semantic_inputs_changed");

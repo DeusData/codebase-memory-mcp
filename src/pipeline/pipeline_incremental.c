@@ -746,6 +746,166 @@ bool cbm_pipeline_semantic_manifests_equal(const cbm_file_hash_t *left, int left
     return equal;
 }
 
+static bool manifest_is_git_context_row(const cbm_file_hash_t *row) {
+    return row->rel_path && strcmp(row->rel_path, CBM_SEMANTIC_INPUT_GIT_CONTEXT) == 0;
+}
+
+static const char *manifest_git_context_sha(const cbm_file_hash_t *manifest, int count) {
+    for (int i = 0; manifest && i < count; i++) {
+        if (manifest_is_git_context_row(&manifest[i])) {
+            return manifest[i].sha256;
+        }
+    }
+    return NULL;
+}
+
+bool cbm_pipeline_manifests_equal_ignoring_git_context(const cbm_file_hash_t *left, int left_count,
+                                                       const cbm_file_hash_t *right,
+                                                       int right_count) {
+    if (left_count < 0 || right_count < 0 || (left_count > 0 && !left) ||
+        (right_count > 0 && !right)) {
+        return false;
+    }
+    cbm_file_hash_t *lf =
+        left_count ? cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)left_count * sizeof(*lf)) : NULL;
+    cbm_file_hash_t *rf =
+        right_count ? cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)right_count * sizeof(*rf)) : NULL;
+    if ((left_count && !lf) || (right_count && !rf)) {
+        cbm_free(CBM_MEM_CLASS_OTHER, lf);
+        cbm_free(CBM_MEM_CLASS_OTHER, rf);
+        return false;
+    }
+    int ln = 0;
+    int rn = 0;
+    bool valid = true;
+    for (int i = 0; i < left_count && valid; i++) {
+        valid = left[i].rel_path && left[i].sha256;
+        if (valid && !manifest_is_git_context_row(&left[i])) {
+            lf[ln++] = left[i];
+        }
+    }
+    for (int i = 0; i < right_count && valid; i++) {
+        valid = right[i].rel_path && right[i].sha256;
+        if (valid && !manifest_is_git_context_row(&right[i])) {
+            rf[rn++] = right[i];
+        }
+    }
+    bool equal = valid && cbm_pipeline_semantic_manifests_equal(lf, ln, rf, rn);
+    cbm_free(CBM_MEM_CLASS_OTHER, lf);
+    cbm_free(CBM_MEM_CLASS_OTHER, rf);
+    return equal;
+}
+
+int cbm_pipeline_align_manifest_git_context(cbm_file_hash_t *manifest, int manifest_count,
+                                            const cbm_file_hash_t *baseline, int baseline_count) {
+    if (!manifest || !baseline) {
+        return -1;
+    }
+    const char *baseline_sha = manifest_git_context_sha(baseline, baseline_count);
+    if (!baseline_sha) {
+        return 0;
+    }
+    for (int i = 0; i < manifest_count; i++) {
+        if (manifest_is_git_context_row(&manifest[i])) {
+            char *copy = cbm_strdup(baseline_sha);
+            if (!copy) {
+                return -1;
+            }
+            safe_str_free(&manifest[i].sha256);
+            manifest[i].sha256 = copy;
+            manifest[i].mtime_ns = 0;
+            manifest[i].size = 0;
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static void manifest_diff_note(const char *rel, CBMHashTable *seen, char *sample, size_t sample_cap,
+                               int *count, bool *git_changed) {
+    if (cbm_ht_has(seen, rel)) {
+        return;
+    }
+    cbm_ht_set(seen, rel, (void *)rel);
+    (*count)++;
+    if (strcmp(rel, CBM_SEMANTIC_INPUT_GIT_CONTEXT) == 0) {
+        *git_changed = true;
+    }
+    size_t cur = strlen(sample);
+    if (*count <= 8 && cur + 1 < sample_cap) {
+        (void)snprintf(sample + cur, sample_cap - cur, "%s%s", cur ? "," : "", rel);
+    }
+}
+
+int cbm_pipeline_log_manifest_diff(const char *reason, const cbm_file_hash_t *left, int left_count,
+                                   const cbm_file_hash_t *right, int right_count) {
+    int lc = left_count > 0 ? left_count : 0;
+    int rc = right_count > 0 ? right_count : 0;
+    uint64_t lcap = (uint64_t)lc * 2U + CBM_SZ_64;
+    uint64_t rcap = (uint64_t)rc * 2U + CBM_SZ_64;
+    uint64_t scap = (uint64_t)(lc + rc) * 2U + CBM_SZ_64;
+    if (lcap > UINT32_MAX || rcap > UINT32_MAX || scap > UINT32_MAX) {
+        return -1;
+    }
+    CBMHashTable *left_map = cbm_ht_create((uint32_t)lcap);
+    CBMHashTable *right_map = cbm_ht_create((uint32_t)rcap);
+    CBMHashTable *seen = cbm_ht_create((uint32_t)scap);
+    if (!left_map || !right_map || !seen) {
+        if (left_map) {
+            cbm_ht_free(left_map);
+        }
+        if (right_map) {
+            cbm_ht_free(right_map);
+        }
+        if (seen) {
+            cbm_ht_free(seen);
+        }
+        return -1;
+    }
+    for (int i = 0; left && i < left_count; i++) {
+        if (left[i].rel_path && left[i].sha256) {
+            cbm_ht_set(left_map, left[i].rel_path, (void *)left[i].sha256);
+        }
+    }
+    for (int i = 0; right && i < right_count; i++) {
+        if (right[i].rel_path && right[i].sha256) {
+            cbm_ht_set(right_map, right[i].rel_path, (void *)right[i].sha256);
+        }
+    }
+
+    char sample[1024];
+    sample[0] = '\0';
+    int diff_count = 0;
+    bool git_changed = false;
+    for (int i = 0; right && i < right_count; i++) {
+        if (!right[i].rel_path || !right[i].sha256) {
+            continue;
+        }
+        const char *lsha = cbm_ht_get(left_map, right[i].rel_path);
+        if (!lsha || strcmp(lsha, right[i].sha256) != 0) {
+            manifest_diff_note(right[i].rel_path, seen, sample, sizeof(sample), &diff_count,
+                               &git_changed);
+        }
+    }
+    for (int i = 0; left && i < left_count; i++) {
+        if (!left[i].rel_path || !left[i].sha256) {
+            continue;
+        }
+        if (!cbm_ht_has(right_map, left[i].rel_path)) {
+            manifest_diff_note(left[i].rel_path, seen, sample, sizeof(sample), &diff_count,
+                               &git_changed);
+        }
+    }
+
+    cbm_log_warn("pipeline.manifest_diff", "reason", reason ? reason : "unknown", "diff_count",
+                 itoa_buf(diff_count), "git_context_changed", git_changed ? "true" : "false",
+                 "sample_paths", sample);
+    cbm_ht_free(left_map);
+    cbm_ht_free(right_map);
+    cbm_ht_free(seen);
+    return diff_count;
+}
+
 /* Frozen manifests use the same rows and source controls, but never ambient
  * config/Git refresh, parallel hashing, or non-cancellable qsort. */
 static int frozen_manifest_seed(semantic_manifest_builder_t *builder, cbm_pipeline_t *p) {
@@ -5344,10 +5504,25 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
     cbm_pipeline_persist_test_run_before_final_manifest();
 #endif
+    bool git_drift_refreshed = false;
     int manifest_rc =
         cbm_pipeline_build_fresh_semantic_manifest(p, project, &manifest, &manifest_count);
-    if (manifest_rc != 0 || !cbm_pipeline_semantic_manifests_equal(
-                                baseline_manifest, baseline_count, manifest, manifest_count)) {
+    bool delta_manifest_equal =
+        manifest_rc == 0 && cbm_pipeline_semantic_manifests_equal(baseline_manifest, baseline_count,
+                                                                  manifest, manifest_count);
+    if (!delta_manifest_equal && manifest_rc == 0 &&
+        cbm_pipeline_manifests_equal_ignoring_git_context(baseline_manifest, baseline_count,
+                                                          manifest, manifest_count) &&
+        cbm_pipeline_align_manifest_git_context(manifest, manifest_count, baseline_manifest,
+                                                baseline_count) == 0) {
+        delta_manifest_equal = true;
+        git_drift_refreshed = true;
+    }
+    if (manifest_rc != 0 || !delta_manifest_equal) {
+        if (manifest_rc == 0) {
+            cbm_pipeline_log_manifest_diff("delta_semantic_inputs_changed", baseline_manifest,
+                                           baseline_count, manifest, manifest_count);
+        }
         cbm_log_warn("delta.abort", "reason", "semantic_inputs_changed");
         result = manifest_rc == CBM_DISCOVER_LIMIT_EXCEEDED ? CBM_PIPELINE_RESOURCE_LIMIT
                                                             : CBM_PIPELINE_ABORT_PRESERVE_DB;
@@ -5435,6 +5610,19 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
              * are replaced by none, so turning it off leaves no stale rows. */
             .doc_candidates_in_place = cbm_pipeline_doc_candidates_enabled(p),
         };
+        if (git_drift_refreshed) {
+            const char *git_sha = manifest_git_context_sha(manifest, manifest_count);
+            const char *branch_qn = cbm_pipeline_branch_git_qn(p);
+            char branch_props[CBM_SZ_2K];
+            if (!git_sha || !branch_qn ||
+                cbm_pipeline_branch_git_props_json(p, branch_props, sizeof(branch_props)) <= 0 ||
+                cbm_store_update_git_context_metadata(
+                    staging, project, branch_qn, cbm_pipeline_branch_git_name(p), branch_props,
+                    cbm_pipeline_indexed_checkout_sha(p), CBM_SEMANTIC_INPUT_GIT_CONTEXT,
+                    git_sha) != CBM_STORE_OK) {
+                goto out;
+            }
+        }
         cbm_store_close(staging);
         staging = NULL;
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
@@ -5647,6 +5835,61 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
             incr_test_set_last_route(CBM_INCREMENTAL_ROUTE_FORCED_FULL);
 #endif
             cbm_log_info("incremental.force_full", "reason", "mode_downgrade_changed");
+            return CBM_PIPELINE_FORCE_FULL_REINDEX;
+        }
+        if (metadata_current && doc_links_current &&
+            cbm_pipeline_manifests_equal_ignoring_git_context(stored, stored_count,
+                                                              baseline_manifest, baseline_count)) {
+            /* Only git-context moved (empty commit, or commit of an already-
+             * indexed dirty file): refresh Branch/checkout/manifest git
+             * metadata on the private stage copy and let the outer run publish
+             * it atomically, instead of forcing a full graph rebuild. */
+            const char *git_sha = manifest_git_context_sha(baseline_manifest, baseline_count);
+            const char *branch_qn = cbm_pipeline_branch_git_qn(p);
+            char branch_props[CBM_SZ_2K];
+            bool props_ok =
+                branch_qn && git_sha &&
+                cbm_pipeline_branch_git_props_json(p, branch_props, sizeof(branch_props)) > 0;
+            cbm_store_free_file_hashes(stored, stored_count);
+            stored = NULL;
+            cbm_store_close(store);
+            store = NULL;
+
+            int meta_rc = CBM_STORE_ERR;
+            if (props_ok) {
+                cbm_store_t *wstore = cbm_store_open_path(db_path);
+                if (wstore && cbm_store_begin(wstore) == CBM_STORE_OK) {
+                    /* fast mode takes nothing from the commit history */
+                    meta_rc = cbm_pipeline_get_mode(p) == CBM_MODE_FAST
+                                  ? CBM_STORE_OK
+                                  : cbm_pipeline_githistory_refresh(wstore, project,
+                                                                    cbm_pipeline_repo_path(p));
+                    if (meta_rc == CBM_STORE_OK) {
+                        meta_rc = cbm_store_update_git_context_metadata(
+                            wstore, project, branch_qn, cbm_pipeline_branch_git_name(p),
+                            branch_props, cbm_pipeline_indexed_checkout_sha(p),
+                            CBM_SEMANTIC_INPUT_GIT_CONTEXT, git_sha);
+                    }
+                    if (meta_rc != CBM_STORE_OK) {
+                        (void)cbm_store_rollback(wstore);
+                    } else if (cbm_store_commit(wstore) != CBM_STORE_OK) {
+                        meta_rc = CBM_STORE_ERR;
+                    }
+                }
+                if (wstore) {
+                    cbm_store_close(wstore);
+                }
+            }
+            if (meta_rc == CBM_STORE_OK) {
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+                incr_test_set_last_route(CBM_INCREMENTAL_ROUTE_NOOP);
+#endif
+                cbm_log_info("incremental.noop", "reason", "git_context_only_refreshed");
+                cbm_log_info("incremental.done", "elapsed_ms", itoa_buf((int)elapsed_ms(t0)));
+                return 0;
+            }
+            cbm_log_warn("incremental.git_context_refresh_declined", "reason",
+                         meta_rc == CBM_STORE_NOT_FOUND ? "branch_moved" : "store_update_failed");
             return CBM_PIPELINE_FORCE_FULL_REINDEX;
         }
         /* Manifest delta. Closure repair recomputes exactly the changed
@@ -6178,9 +6421,23 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     int manifest_rc = flows_ok ? cbm_pipeline_build_fresh_semantic_manifest(p, project, &manifest,
                                                                             &manifest_count)
                                : 0;
-    if (!flows_ok || manifest_rc != 0 ||
-        !cbm_pipeline_semantic_manifests_equal(baseline_manifest, baseline_count, manifest,
-                                               manifest_count)) {
+    bool incr_manifest_equal = flows_ok && manifest_rc == 0 &&
+                               cbm_pipeline_semantic_manifests_equal(
+                                   baseline_manifest, baseline_count, manifest, manifest_count);
+    if (!incr_manifest_equal && flows_ok && manifest_rc == 0 &&
+        cbm_pipeline_manifests_equal_ignoring_git_context(baseline_manifest, baseline_count,
+                                                          manifest, manifest_count) &&
+        cbm_pipeline_align_manifest_git_context(manifest, manifest_count, baseline_manifest,
+                                                baseline_count) == 0) {
+        if (cbm_pipeline_upsert_branch_git_node(p, existing) > 0) {
+            incr_manifest_equal = true;
+        }
+    }
+    if (!flows_ok || !incr_manifest_equal) {
+        if (flows_ok && manifest_rc == 0) {
+            cbm_pipeline_log_manifest_diff("incremental_semantic_inputs_changed", baseline_manifest,
+                                           baseline_count, manifest, manifest_count);
+        }
         cbm_log_warn("incremental.abort", "reason",
                      flows_ok ? "semantic_inputs_changed" : "data_flows");
         cbm_pipeline_free_semantic_manifest(manifest, manifest_count);

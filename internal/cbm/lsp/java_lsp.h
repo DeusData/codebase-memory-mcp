@@ -162,6 +162,14 @@ typedef struct {
     const char **enclosing_class_stack; /* nested-class stack (enclosing_class_qn at each depth) */
     int enclosing_class_depth;
     int enclosing_class_cap;
+    CBMScope *class_scope; /* field scope of the nearest class body */
+    /* Pattern variables (JLS 6.3): the frame the variables of the condition
+     * being walked go into (one per condition, opened by its first variable),
+     * the frame the ifs of the block being walked hand theirs on in, and the
+     * frame the locals of a `case` group go into (the switch block's). */
+    CBMScope *pattern_frame;
+    CBMScope *hand_frame;
+    CBMScope *group_locals;
 
     /* Output: resolved + diagnostic call edges. */
     CBMResolvedCallArray *resolved_calls;
