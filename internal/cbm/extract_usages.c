@@ -2755,17 +2755,24 @@ static bool fortran_declares_array(CBMExtractCtx *ctx, TSNode node) {
         strcmp(ts_node_type(declaration), "variable_declaration") != 0) {
         return false;
     }
-    uint32_t count = ts_node_named_child_count(declaration);
-    for (uint32_t i = 0; i < count; i++) {
-        TSNode child = ts_node_named_child(declaration, i);
+    /* The qualifiers stand before the names: stop at the first declarator,
+     * so `integer :: a, b, c` does not cost names times names. */
+    bool dimension = false;
+    TSTreeCursor cursor = ts_tree_cursor_new(declaration);
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more && !dimension;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        const char *field = ts_tree_cursor_current_field_name(&cursor);
+        if (field && strcmp(field, "declarator") == 0) {
+            break;
+        }
+        TSNode child = ts_tree_cursor_current_node(&cursor);
         if (strcmp(ts_node_type(child), "type_qualifier") == 0) {
             const char *text = cbm_node_text(ctx->arena, child, ctx->source);
-            if (text && strncasecmp(text, "dimension", sizeof("dimension") - 1) == 0) {
-                return true;
-            }
+            dimension = text && strncasecmp(text, "dimension", sizeof("dimension") - 1) == 0;
         }
     }
-    return false;
+    ts_tree_cursor_delete(&cursor);
+    return dimension;
 }
 
 static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode node,

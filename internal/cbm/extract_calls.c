@@ -6985,17 +6985,25 @@ static void fortran_bindings_of_type(CBMExtractCtx *ctx, fortran_bindings_t *t, 
             : receiver_key(ctx->arena, ctx->language,
                            cbm_find_child_by_kind(statement, "type_name"), ctx->source);
     TSNode procedures = cbm_find_child_by_kind(definition, "derived_type_procedures");
-    uint32_t statements =
-        !type || ts_node_is_null(procedures) ? 0 : ts_node_named_child_count(procedures);
-    for (uint32_t i = 0; i < statements; i++) {
-        TSNode procedure = ts_node_named_child(procedures, i);
+    if (!type || ts_node_is_null(procedures)) {
+        return;
+    }
+    /* cursors: ts_node_named_child(node, i) counts from the first child */
+    TSTreeCursor statements = ts_tree_cursor_new(procedures);
+    for (bool more = ts_tree_cursor_goto_first_child(&statements); more;
+         more = ts_tree_cursor_goto_next_sibling(&statements)) {
+        TSNode procedure = ts_tree_cursor_current_node(&statements);
         if (strcmp(ts_node_type(procedure), "procedure_statement") != 0) {
             continue;
         }
-        uint32_t count = ts_node_named_child_count(procedure);
-        for (uint32_t j = 0; j < count; j++) {
+        TSTreeCursor bindings = ts_tree_cursor_new(procedure);
+        for (bool next = ts_tree_cursor_goto_first_child(&bindings); next;
+             next = ts_tree_cursor_goto_next_sibling(&bindings)) {
             cbm_resolve_stats_add(CBM_RESOLVE_STAT_FORTRAN_BINDING_STEPS, 1);
-            TSNode bound = ts_node_named_child(procedure, j);
+            TSNode bound = ts_tree_cursor_current_node(&bindings);
+            if (!ts_node_is_named(bound)) {
+                continue;
+            }
             TSNode name = cbm_find_child_by_kind(bound, "binding_name");
             TSNode target = cbm_find_child_by_kind(bound, "method_name");
             if (ts_node_is_null(name)) {
@@ -7009,7 +7017,9 @@ static void fortran_bindings_of_type(CBMExtractCtx *ctx, fortran_bindings_t *t, 
                 fortran_bindings_add(ctx, t, (fortran_binding_t){type, key, text, unit});
             }
         }
+        ts_tree_cursor_delete(&bindings);
     }
+    ts_tree_cursor_delete(&statements);
 }
 
 static fortran_bindings_t *fortran_bindings_of_file(CBMExtractCtx *ctx, TSNode root) {
@@ -7022,18 +7032,22 @@ static fortran_bindings_t *fortran_bindings_of_file(CBMExtractCtx *ctx, TSNode r
     }
     memset(t, 0, sizeof(*t));
     ctx->fortran_bindings = t;
-    uint32_t units = ts_node_named_child_count(root);
-    for (uint32_t u = 0; u < units; u++) {
-        TSNode unit = ts_node_named_child(root, u);
-        uint32_t count = ts_node_named_child_count(unit);
-        for (uint32_t i = 0; i < count; i++) {
+    TSTreeCursor units = ts_tree_cursor_new(root);
+    for (bool more = ts_tree_cursor_goto_first_child(&units); more;
+         more = ts_tree_cursor_goto_next_sibling(&units)) {
+        TSNode unit = ts_tree_cursor_current_node(&units);
+        TSTreeCursor children = ts_tree_cursor_new(unit);
+        for (bool next = ts_tree_cursor_goto_first_child(&children); next;
+             next = ts_tree_cursor_goto_next_sibling(&children)) {
             cbm_resolve_stats_add(CBM_RESOLVE_STAT_FORTRAN_BINDING_STEPS, 1);
-            TSNode child = ts_node_named_child(unit, i);
+            TSNode child = ts_tree_cursor_current_node(&children);
             if (strcmp(ts_node_type(child), "derived_type_definition") == 0) {
                 fortran_bindings_of_type(ctx, t, child, ts_node_start_byte(unit));
             }
         }
+        ts_tree_cursor_delete(&children);
     }
+    ts_tree_cursor_delete(&units);
     if (t->count > 1) {
         qsort(t->items, (size_t)t->count, sizeof(*t->items), fortran_binding_cmp);
     }
