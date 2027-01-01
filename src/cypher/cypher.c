@@ -3729,6 +3729,10 @@ static void process_edges(cbm_store_t *store, cbm_edge_t *edges, int edge_count,
     }
 }
 
+static bool rel_is_variable_length(const cbm_rel_pattern_t *rel) {
+    return rel->min_hops != SKIP_ONE || rel->max_hops != SKIP_ONE;
+}
+
 /* Expand variable-length relationship via BFS */
 /* Set when a variable-length hop range is clamped to the engine ceiling
  * during the CURRENT execution; cbm_cypher_execute turns it into
@@ -3871,7 +3875,7 @@ static void expand_pattern_rels(cbm_store_t *store, cbm_pattern_t *pat, binding_
         cbm_node_pattern_t *target_node = &pat->nodes[ri + SKIP_ONE];
         const char *to_var = target_node->variable ? target_node->variable : "_n_t";
 
-        bool is_variable_length = (rel->min_hops != SKIP_ONE || rel->max_hops != SKIP_ONE);
+        bool is_variable_length = rel_is_variable_length(rel);
 
         /* #1196: the hop's output buffer GROWS to hold every matched row —
          * the old bind_cap*10 ceiling silently dropped edges before WHERE and
@@ -6734,6 +6738,120 @@ static char *check_pattern_var_capacity(const cbm_query_t *q) {
     return NULL;
 }
 
+/* ── The relationship of a variable-length path ──────────────────
+ *
+ * `-[r:CALLS*1..3]->` walks several relationships, so r is no single one: in
+ * openCypher it is a list, and the engine binds nothing to it. Every read of it
+ * used to answer without a word, and wrongly: r.confidence and type(r) were
+ * empty, count(r) was 0, and a WHERE on it kept every row or none. Refuse such a
+ * query instead. A name that is never read stays legal, and so does `*1..1`,
+ * which is one hop and binds r. */
+
+static bool cond_reads(const cbm_condition_t *c, const char *name) {
+    bool reads = (c->variable && strcmp(c->variable, name) == 0) ||
+                 (c->rhs_variable && strcmp(c->rhs_variable, name) == 0);
+    for (int i = 0; !reads && i < c->arg_count; i++) {
+        reads = c->args[i].variable && strcmp(c->args[i].variable, name) == 0;
+    }
+    return reads;
+}
+
+/* A chain of one operator is linked along the right child and followed in a
+ * loop, as in eval_expr_partial. */
+static bool expr_reads(const cbm_expr_t *e, const char *name) { // NOLINT(misc-no-recursion)
+    for (; e; e = e->right) {
+        if (e->type == EXPR_CONDITION) {
+            return cond_reads(&e->cond, name);
+        }
+        if (expr_reads(e->left, name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool where_reads(const cbm_where_clause_t *w, const char *name) {
+    bool reads = w && expr_reads(w->root, name);
+    for (int i = 0; w && !reads && i < w->count; i++) {
+        reads = cond_reads(&w->conditions[i], name);
+    }
+    return reads;
+}
+
+static bool item_reads(const cbm_return_item_t *item, const char *name) {
+    bool reads = !item->kase && item->variable && strcmp(item->variable, name) == 0;
+    for (int i = 0; !reads && i < item->arg_count; i++) {
+        reads = item->args[i].variable && strcmp(item->args[i].variable, name) == 0;
+    }
+    for (int i = 0; item->kase && !reads && i < item->kase->branch_count; i++) {
+        reads = expr_reads(item->kase->branches[i].when_expr, name);
+    }
+    return reads;
+}
+
+/* Does a WITH or RETURN read `name`? `*` reads every name, and a sort key does
+ * unless it is a column of the clause itself. */
+static bool clause_reads(const cbm_return_clause_t *rc, const char *name) {
+    bool reads = rc && rc->star;
+    for (int i = 0; rc && !reads && i < rc->count; i++) {
+        reads = item_reads(&rc->items[i], name);
+    }
+    size_t len = strlen(name);
+    for (int k = 0; rc && !reads && k < rc->order_key_count; k++) {
+        const char *key = rc->order_keys[k];
+        reads = strncmp(key, name, len) == 0 && (key[len] == '.' || key[len] == '\0') &&
+                cbm_with_sorts_unprojected(rc, key);
+    }
+    return reads;
+}
+
+/* Is `name` bound to one thing by another part of the patterns? */
+static bool pattern_binds_one(const cbm_query_t *q, const char *name) {
+    for (int pi = 0; pi < q->pattern_count; pi++) {
+        const cbm_pattern_t *pat = &q->patterns[pi];
+        for (int ni = 0; ni < pat->node_count; ni++) {
+            const char *var = pat->nodes[ni].variable;
+            if (var && strcmp(var, name) == 0) {
+                return true;
+            }
+        }
+        for (int ri = 0; ri < pat->rel_count; ri++) {
+            const cbm_rel_pattern_t *rel = &pat->rels[ri];
+            if (!rel_is_variable_length(rel) && rel->variable && strcmp(rel->variable, name) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Answers NULL, or a heap message naming the first such relationship. Only the
+ * first WITH reads the patterns; a later clause reads what it left behind. */
+static char *check_path_relationship_use(const cbm_query_t *q) {
+    const cbm_return_clause_t *reader = q->with_clause ? q->with_clause : q->ret;
+    if (q->earlier_with_count > 0) {
+        reader = q->earlier_with[0].clause;
+    }
+    for (int pi = 0; pi < q->pattern_count; pi++) {
+        for (int ri = 0; ri < q->patterns[pi].rel_count; ri++) {
+            const cbm_rel_pattern_t *rel = &q->patterns[pi].rels[ri];
+            const char *name = rel->variable;
+            if (!name || !rel_is_variable_length(rel) || pattern_binds_one(q, name) ||
+                !(where_reads(q->where, name) || clause_reads(reader, name))) {
+                continue;
+            }
+            char buf[CBM_SZ_512];
+            snprintf(buf, sizeof(buf),
+                     "unsupported Cypher feature: reading relationship '%s' of a variable-length "
+                     "path - use the nodes instead, match single hops (-[%s]->), or leave the "
+                     "name off",
+                     name, name);
+            return heap_strdup(buf);
+        }
+    }
+    return NULL;
+}
+
 /* Answers NULL when the query is fine, or a heap message naming the first
  * variable that is not in scope. Checks one query; the caller walks a UNION. */
 static char *check_projection_scope(const cbm_query_t *q) {
@@ -6742,6 +6860,10 @@ static char *check_projection_scope(const cbm_query_t *q) {
     char *capacity_err = check_pattern_var_capacity(q);
     if (capacity_err) {
         return capacity_err;
+    }
+    char *path_err = check_path_relationship_use(q);
+    if (path_err) {
+        return path_err;
     }
 
     const char *declared[CYP_SCOPE_MAX_NAMES];

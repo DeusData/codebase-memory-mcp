@@ -6352,6 +6352,67 @@ TEST(cypher_exec_optional_where_null_is_not_negated_to_true) {
     PASS();
 }
 
+/* The relationship of a variable-length path is no single one and bound to
+ * nothing: every read of it is refused, wherever it stands. A name that nobody
+ * reads, a name a WITH gives anew, and the single hop `*1..1` stay legal. */
+TEST(cypher_exec_rejects_reading_the_relationship_of_a_path) {
+    static const char *const refused[] = {
+        "MATCH (f)-[r:CALLS*1..3]->(g) WHERE r.confidence > 0.5 RETURN f.name",
+        "MATCH (f)-[r:CALLS*1..3]->(g) WHERE r IS NOT NULL RETURN f.name",
+        "MATCH (f)-[r:CALLS*1..3]->(g) WHERE type(r) = 'CALLS' RETURN f.name",
+        "MATCH (f)-[r:CALLS*1..3]->(g) WHERE NOT (r.confidence > 0.5) RETURN f.name",
+        "MATCH (f)-[r:CALLS*1..3]->(g) WHERE g.name = 'x' OR r.line > 1 RETURN f.name",
+        "MATCH (f)-[r:CALLS*1..3]->(g) WHERE g.x = 'x' XOR f.x = 'y' XOR r.line > 1 RETURN f.x",
+        "MATCH (f)-[r:CALLS*1..3]->(g) WHERE f.name = r.name RETURN f.name",
+        "MATCH (f)-[r:CALLS*1..3]->(g) WHERE coalesce(f.x, r.y) = 'z' RETURN f.name",
+        "MATCH (f)-[r:CALLS*]->(g) WHERE r.confidence > 0.5 RETURN f.name",
+        "MATCH (f)-[r:CALLS*2]->(g) RETURN type(r)",
+        "MATCH (f)-[r:CALLS*1..3]->(g) RETURN r",
+        "MATCH (f)-[r:CALLS*1..3]->(g) RETURN f.name, r.confidence",
+        "MATCH (f)-[r:CALLS*1..3]->(g) RETURN count(r)",
+        "MATCH (f)-[r:CALLS*1..3]->(g) RETURN coalesce(f.x, r.y)",
+        "MATCH (f)-[r:CALLS*1..3]->(g) RETURN *",
+        "MATCH (f)-[r:CALLS*1..3]->(g) RETURN CASE WHEN r.line > 1 THEN 'a' ELSE 'b' END AS c",
+        "MATCH (f)-[r:CALLS*1..3]->(g) RETURN f.name ORDER BY r.confidence",
+        "MATCH (f)-[r:CALLS*1..3]->(g) WITH f, count(r) AS n RETURN f.name, n",
+        "MATCH (f)-[r:CALLS*1..3]->(g) WITH f, r WITH f RETURN f.name",
+        "MATCH (f) OPTIONAL MATCH (f)-[r:CALLS*1..3]->(g) WHERE r IS NULL RETURN f.name",
+        "MATCH (f) RETURN f.name UNION MATCH (f)-[r:CALLS*1..3]->(g) RETURN type(r)"};
+    static const char *const allowed[] = {
+        "MATCH (f)-[r:CALLS*1..3]->(g) WHERE g.name = 'LogError' RETURN f.name, g.name",
+        "MATCH (f)-[:CALLS*1..3]->(g) RETURN *",
+        "MATCH (f)-[r:CALLS*1..1]->(g) WHERE type(r) = 'CALLS' RETURN f.name, type(r)",
+        "MATCH (f)-[r:CALLS]->(g) WHERE type(r) = 'CALLS' RETURN f.name, r.note",
+        "MATCH (f)-[r:CALLS*1..3]->(g) WITH f, count(g) AS r WHERE r > 0 RETURN f.name, r",
+        "MATCH (f)-[r:CALLS*1..3]->(g) RETURN f.name AS r ORDER BY r",
+        "MATCH (f)-[r:CALLS]->(g) MATCH (g)-[r:CALLS*1..3]->(h) RETURN type(r)"};
+    cbm_store_t *s = setup_cypher_store();
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        cbm_cypher_result_t r = {0};
+        int rc = cbm_cypher_execute(s, refused[i], "test", 0, &r);
+        if (rc >= 0 || !r.error || !strstr(r.error, "reading relationship 'r'")) {
+            printf("  not refused: %s\n", refused[i]);
+        }
+        ASSERT_LT(rc, 0);
+        ASSERT_NOT_NULL(r.error);
+        ASSERT_NOT_NULL(strstr(r.error, "unsupported Cypher feature: reading relationship 'r'"));
+        ASSERT_EQ(r.row_count, 0);
+        cbm_cypher_result_free(&r);
+    }
+    for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+        cbm_cypher_result_t r = {0};
+        int rc = cbm_cypher_execute(s, allowed[i], "test", 0, &r);
+        if (rc != 0) {
+            printf("  refused: %s: %s\n", allowed[i], r.error ? r.error : "(none)");
+        }
+        ASSERT_EQ(rc, 0);
+        ASSERT_GT(r.row_count, 0);
+        cbm_cypher_result_free(&r);
+    }
+    cbm_store_close(s);
+    PASS();
+}
+
 /* A chain and the same expression written out with parentheses, in both
  * associations, must agree row for row. The operands include a property the
  * `main` node does not have: file_path reads as the empty string there, so
@@ -7265,6 +7326,7 @@ SUITE(cypher) {
     RUN_TEST(cypher_exec_where_is_not_null);
     RUN_TEST(cypher_exec_optional_where_unbound_target);
     RUN_TEST(cypher_exec_optional_where_null_is_not_negated_to_true);
+    RUN_TEST(cypher_exec_rejects_reading_the_relationship_of_a_path);
     RUN_TEST(cypher_exec_return_star);
     RUN_TEST(cypher_return_star_dedups_repeated_pattern_var);
     RUN_TEST(cypher_return_star_after_with_names_aliases);

@@ -1090,7 +1090,7 @@ visible on continuation pages and when an output budget prevents rows from fitti
 - **Aggregates**: `count` (+`DISTINCT`), `sum`, `avg`, `min`, `max`, `collect`.
 - **Functions**: `labels`, `type`, `id`, `keys`, `properties`; `toLower/toUpper/toString/toInteger/toFloat/toBoolean`; `size`, `length`, `trim/ltrim/rtrim`, `reverse`; `coalesce`, `substring`, `replace`, `left`, `right`.
 
-Anything outside this subset (write/`MERGE`/`CALL`/`UNWIND` clauses, unsupported functions, list/map literals, comprehensions, path functions, parameters) **fails with a clear `unsupported …` error** rather than returning empty results.
+Anything outside this subset (write/`MERGE`/`CALL`/`UNWIND` clauses, unsupported functions, list/map literals, comprehensions, path functions, parameters, reading the relationship `r` of a variable-length path `-[r*1..3]->`) **fails with a clear `unsupported …` error** rather than returning empty results.
 
 ## Ignoring Files
 
