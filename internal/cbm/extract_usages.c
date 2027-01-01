@@ -3800,6 +3800,12 @@ static void vb6_flag_local_bindings(CBMExtractCtx *ctx, WalkState *state) {
     }
 }
 
+/* `Part` of `<Ns.Part />` is no name of the file, so none that the file binds is meant. Only
+ * such a use is marked before the bindings are looked up (handle_usages). */
+static bool usage_is_element_part(const CBMUsage *usage) {
+    return usage->semantic_reference_blocked && usage->semantic_reference_local_shadow;
+}
+
 void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
     if (!ctx || !state) {
         return;
@@ -3820,7 +3826,7 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
     }
     for (int i = state->usage_start_index; i < ctx->result->usages.count; i++) {
         CBMUsage *usage = &ctx->result->usages.items[i];
-        if (!usage->ref_name || !usage->ref_name[0]) {
+        if (!usage->ref_name || !usage->ref_name[0] || usage_is_element_part(usage)) {
             continue;
         }
         const char *name = lexical_binding_key(ctx, state, usage->ref_name);
@@ -3845,6 +3851,9 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
     if (state->lexical_binding_tracking_failed) {
         for (int i = state->usage_start_index; i < ctx->result->usages.count; i++) {
             CBMUsage *usage = &ctx->result->usages.items[i];
+            if (usage_is_element_part(usage)) {
+                continue;
+            }
             usage->semantic_reference_blocked = true;
             const CBMLexicalScope *scope = usage_lexical_scope(state, usage->lexical_scope_id);
             usage->semantic_reference_local_shadow =

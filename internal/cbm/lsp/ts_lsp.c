@@ -3806,7 +3806,8 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
         return;
     }
 
-    /* Outside of every function a bare element has the use by its name. */
+    /* Outside of every function a bare element gets no row. An object has the use by its
+     * name there; a function component has no edge yet. */
     if (ctx->elements_only || !ctx->enclosing_func_qn)
         return;
 
