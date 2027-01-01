@@ -293,6 +293,7 @@ struct cbm_pipeline {
     bool live_noop;
     /* This run updated the previous generation instead of rebuilding it. */
     bool updated_in_place;
+    int64_t started;          /* when the run began, seconds since 1970 */
     const char *live_db_path; /* borrowed from cbm_pipeline_run */
 
     /* Per-file LSP surfaces serialized at the collect_all_defs seam (the only
@@ -5472,7 +5473,8 @@ static int seal_staging_db(const char *staging_path) {
 static int export_after_publish(cbm_pipeline_t *p, const char *final_path) {
     if (p->persistence) {
         CBM_PROF_START(t_art);
-        int rc = cbm_artifact_export(final_path, p->repo_path, p->project_name, CBM_ARTIFACT_BEST);
+        int rc = cbm_artifact_export_since(final_path, p->repo_path, p->project_name,
+                                           CBM_ARTIFACT_BEST, p->started);
         CBM_PROF_END("persist", "6_artifact_export", t_art);
         if (rc != 0) {
             const char *err = cbm_artifact_export_last_error();
@@ -5491,7 +5493,8 @@ static int export_after_publish(cbm_pipeline_t *p, const char *final_path) {
     if (p->repo_path && cbm_artifact_exists(p->repo_path) &&
         (!p->updated_in_place ||
          cbm_artifact_refresh_due(final_path, p->repo_path, p->project_name))) {
-        (void)cbm_artifact_export(final_path, p->repo_path, p->project_name, CBM_ARTIFACT_FAST);
+        (void)cbm_artifact_export_since(final_path, p->repo_path, p->project_name,
+                                        CBM_ARTIFACT_FAST, p->started);
     }
     return 0;
 }
@@ -5746,6 +5749,7 @@ int cbm_pipeline_run(cbm_pipeline_t *p) {
      * that stops before it is named by the last step printed. */
     cbm_log_debug("pipeline.setup", "step", "stage");
     pipeline_release_test_config(p);
+    p->started = (int64_t)time(NULL);
     p->export_error[0] = '\0';
     p->resource_violation = (cbm_index_resource_violation_t){0};
     char *final_path = resolve_db_path(p);

@@ -1775,17 +1775,90 @@ TEST(artifact_refresh_waits_for_enough_changes) {
     PASS();
 }
 
+static bool refresh_logged(const char *text) {
+    return strstr(g_log_capture, text) != NULL;
+}
+
+/* Deleted files count as well. Documents: a deleted source file rebuilds the
+ * index in full, and that exports without counting. */
 TEST(artifact_refresh_counts_deleted_files) {
+    enum { NOTES = 12 };
     ASSERT_TRUE(refresh_setup());
     char path[1200];
-    for (int i = 0; i < 9; i++) {
-        refresh_file(path, sizeof(path), i);
-        ASSERT_EQ(cbm_unlink(path), 0);
+    for (int i = 0; i < NOTES; i++) {
+        snprintf(path, sizeof(path), "%s/note%d.md", g_repo, i);
+        write_text_file(path, "# Note\n\ntext\n");
+        ASSERT_TRUE(refresh_set_mtime(path, 1000000000));
     }
     ASSERT_TRUE(refresh_index());
-    ASSERT_TRUE(cbm_artifact_refresh_due(g_db, g_repo, "refresh-proj") == false);
-    refresh_file(path, sizeof(path), 9);
-    ASSERT_EQ(cbm_unlink(path), 0);
+    ASSERT_FALSE(refresh_skipped());
+    for (int i = 0; i < 10; i++) {
+        snprintf(path, sizeof(path), "%s/note%d.md", g_repo, i);
+        ASSERT_EQ(cbm_unlink(path), 0);
+        if (i == 8) {
+            ASSERT_TRUE(refresh_index());
+            ASSERT_TRUE(refresh_skipped());
+            ASSERT_TRUE(refresh_logged("changed=9 "));
+        }
+    }
+    ASSERT_TRUE(refresh_index());
+    ASSERT_FALSE(refresh_skipped());
+    ASSERT_TRUE(refresh_logged("msg=artifact.export "));
+    cleanup_dir(g_tmpdir);
+    PASS();
+}
+
+/* The artifact carries the project's ADR: a new, a changed and a deleted one are
+ * exported with the next update, and then it is left alone again. */
+TEST(artifact_refresh_when_the_adr_changed) {
+    ASSERT_TRUE(refresh_setup());
+    static const char *const adrs[] = {"# One\n", "# Two\n", NULL};
+    for (size_t i = 0; i < sizeof(adrs) / sizeof(adrs[0]); i++) {
+        cbm_store_t *s = cbm_store_open_path(g_db);
+        ASSERT_NOT_NULL(s);
+        int rc = adrs[i] ? cbm_store_adr_store(s, "refresh-proj", adrs[i])
+                         : cbm_store_adr_delete(s, "refresh-proj");
+        cbm_store_close(s);
+        ASSERT_EQ(rc, CBM_STORE_OK);
+        ASSERT_TRUE(refresh_index());
+        ASSERT_FALSE(refresh_skipped());
+        ASSERT_TRUE(refresh_logged("msg=artifact.export "));
+        ASSERT_TRUE(refresh_index());
+        ASSERT_TRUE(refresh_skipped());
+    }
+    cleanup_dir(g_tmpdir);
+    PASS();
+}
+
+/* A graph.db.zst that is not the one artifact.json describes, a pointer of Git LFS
+ * for example, is written anew with the next update. */
+TEST(artifact_refresh_when_the_file_is_damaged) {
+    ASSERT_TRUE(refresh_setup());
+    char path[1200];
+    snprintf(path, sizeof(path), "%s/.codebase-memory/graph.db.zst", g_repo);
+    write_text_file(path, "version https://git-lfs.github.com/spec/v1\n");
+    ASSERT_TRUE(refresh_index());
+    ASSERT_FALSE(refresh_skipped());
+    ASSERT_TRUE(cbm_file_size(path) > 100);
+    ASSERT_TRUE(refresh_index());
+    ASSERT_TRUE(refresh_skipped());
+    cleanup_dir(g_tmpdir);
+    PASS();
+}
+
+/* A file saved while the run was still working is not in its graph: changes count
+ * from the start of the run, not from the end of the export. */
+TEST(artifact_refresh_counts_from_the_start_of_the_run) {
+    ASSERT_TRUE(refresh_setup());
+    time_t now = time(NULL);
+    ASSERT_EQ(cbm_artifact_export_since(g_db, g_repo, "refresh-proj", CBM_ARTIFACT_FAST, now - 60),
+              0);
+    char path[1200];
+    for (int i = 0; i < 10; i++) {
+        refresh_edit(i);
+        refresh_file(path, sizeof(path), i);
+        ASSERT_TRUE(refresh_set_mtime(path, now - 30));
+    }
     ASSERT_TRUE(refresh_index());
     ASSERT_FALSE(refresh_skipped());
     cleanup_dir(g_tmpdir);
@@ -1864,6 +1937,9 @@ SUITE(artifact) {
     RUN_TEST(artifact_reconcile_skips_non_regular_and_symlink_rows);
     RUN_TEST(artifact_refresh_waits_for_enough_changes);
     RUN_TEST(artifact_refresh_counts_deleted_files);
+    RUN_TEST(artifact_refresh_when_the_adr_changed);
+    RUN_TEST(artifact_refresh_when_the_file_is_damaged);
+    RUN_TEST(artifact_refresh_counts_from_the_start_of_the_run);
     RUN_TEST(artifact_refresh_limits_from_environment);
     RUN_TEST(artifact_refresh_when_export_time_is_unusable);
 }
