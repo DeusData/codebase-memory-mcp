@@ -279,14 +279,13 @@ static TSNode find_first_kind(TSNode node, const char *kind) {
     return null_node;
 }
 
-/* The caller of a row that is written here, or NULL for no row. An element's is the one on
- * record, wherever there is one: it tells object members of one name apart. */
+/* The caller of a row that is written here, or NULL for no row. */
 static const char *ts_row_caller(const TSLSPContext *ctx) {
     if (!ctx)
         return NULL;
-    if (ctx->element_site && ctx->element_caller_qn)
-        return ctx->element_caller_qn;
-    return ctx->elements_only ? NULL : ctx->enclosing_func_qn;
+    if (ctx->enclosing_func_qn && !ctx->elements_only)
+        return ctx->enclosing_func_qn;
+    return ctx->element_site ? ctx->element_caller_qn : NULL;
 }
 
 /* `reason` carries the name written at the site when it differs from the

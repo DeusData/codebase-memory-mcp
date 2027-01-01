@@ -62,8 +62,8 @@ typedef struct {
     const char *enclosing_class_qn; // current class for `this` resolution
 
     // The extractor recorded who calls an element (element_calls, NULL in the per-file run),
-    // and that is the caller of its row, in a function and outside of every one. With
-    // elements_only no other row is written.
+    // and that is the caller of its row outside of every function walked with its own QN.
+    // With elements_only no other row is written.
     struct TsElementCall *element_calls;
     int element_call_count;
     const char *element_caller_qn;
