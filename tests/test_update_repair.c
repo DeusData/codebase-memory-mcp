@@ -1109,6 +1109,73 @@ TEST(update_repair_failed_import_load_rebuilds_parallel) {
     PASS();
 }
 
+/* TypeScript: a member without a body changes its type behind an index that imports the
+ * interface under another name, or its default. The files behind the index are read again:
+ * what they do with the result leads elsewhere. */
+#define UR_PORT(t)                                                \
+    "export class A {\n  go(): number {\n    return 1;\n  }\n}\n" \
+    "export class B {\n  go(): number {\n    return 2;\n  }\n}\n" \
+    "export interface Port {\n  make(): " t ";\n}\n"              \
+    "export default interface Dock {\n  make(): " t ";\n}\n"
+static const ur_file_t ts_signature_files[] = {
+    {"src/port.ts", UR_PORT("A")},
+    {"src/lib/index.ts", "export { Port as P, default as D } from '../port';\n"},
+    {"src/app.ts", "import { P as Q } from './lib';\nexport function app(p: Q): number {\n"
+                   "  return p.make().go();\n}\n"},
+    {"src/dflt.ts", "import { D } from './lib';\nexport function dflt(d: D): number {\n"
+                    "  return d.make().go();\n}\n"},
+};
+static const char *const ts_signature_wanted[] = {
+    "CALLS urinc.src.app.app>urinc.src.port.B.go\n",
+    "CALLS urinc.src.app.app>urinc.src.port.Port.make\n",
+    "CALLS urinc.src.dflt.dflt>urinc.src.port.B.go\n",
+    "CALLS urinc.src.dflt.dflt>urinc.src.port.Dock.make\n", NULL};
+static const ur_case_t ts_signature_case = {ts_signature_files,
+                                            UR_COUNT(ts_signature_files),
+                                            "src/port.ts",
+                                            UR_PORT("B"),
+                                            "src/pad%d.ts",
+                                            "export function pad%d(): number { return %d; }\n",
+                                            false,
+                                            ts_signature_wanted,
+                                            12};
+#undef UR_PORT
+
+TEST(update_repair_ts_signature_behind_an_index) {
+    ASSERT_TRUE(ur_case_run(&ts_signature_case, false));
+    PASS();
+}
+
+TEST(update_repair_ts_signature_behind_an_index_parallel) {
+    ASSERT_TRUE(ur_case_run(&ts_signature_case, true));
+    PASS();
+}
+
+/* Of the saved edges out of a node only those of the types asked for stand in. */
+TEST(update_repair_saved_edges_stand_in_by_type) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("p", "/tmp");
+    ASSERT_NOT_NULL(gb);
+    int64_t from = cbm_gbuf_upsert_node(gb, "File", "a.ts", "p.a", "a.ts", 1, 1, "{}");
+    ASSERT_TRUE(from > 0 &&
+                cbm_gbuf_upsert_node(gb, "File", "b.ts", "p.b", "b.ts", 1, 1, "{}") > 0);
+    char a[] = "p.a";
+    char b[] = "p.b";
+    char imports[] = "IMPORTS";
+    char usage[] = "USAGE";
+    char props[] = "{}";
+    const cbm_delta_saved_edge_t saved[] = {{a, b, usage, props}, {a, b, imports, props}};
+    cbm_delta_standin_src_t src;
+    ASSERT_TRUE(cbm_delta_standin_src_init(&src, NULL, "p", saved, 2));
+    static const char *const types[] = {"IMPORTS", NULL};
+    int loaded = cbm_delta_load_standin_edges(&src, gb, types, &from, 1);
+    int edges = cbm_gbuf_edge_count(gb);
+    cbm_delta_standin_src_free(&src);
+    cbm_gbuf_free(gb);
+    ASSERT_EQ(loaded, 1);
+    ASSERT_EQ(edges, 1);
+    PASS();
+}
+
 /* The same edge as a stand-in and as a real one, in either order: the real
  * insert wins, and the edge gets written. */
 TEST(update_repair_real_edge_unmarks_standin) {
@@ -1175,6 +1242,9 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_failed_standin_load_rebuilds_parallel);
     RUN_TEST(update_repair_failed_import_load_rebuilds);
     RUN_TEST(update_repair_failed_import_load_rebuilds_parallel);
+    RUN_TEST(update_repair_ts_signature_behind_an_index);
+    RUN_TEST(update_repair_ts_signature_behind_an_index_parallel);
+    RUN_TEST(update_repair_saved_edges_stand_in_by_type);
     RUN_TEST(update_repair_cpp);
     RUN_TEST(update_repair_cpp_parallel);
     RUN_TEST(update_repair_java);
