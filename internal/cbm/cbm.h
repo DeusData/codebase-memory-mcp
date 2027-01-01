@@ -1095,18 +1095,24 @@ typedef struct {
     const char *enclosing_func_qn; // QN of enclosing function
 } CBMThrow;
 
+/* The strategy of a field-owner row for `A::x`, a member named through its class. */
+#define CBM_LSP_STRATEGY_SCOPED_FIELD "lsp_scoped_field"
+
 typedef struct {
     const char *var_name;          // variable name
     const char *enclosing_func_qn; // QN of enclosing function
-    bool is_write;                 // true = write, false = read
-    bool is_member_access;         // var_name is the field half of a selector/member LHS
-                                   // (`t.err = x` → "err"); the receiver is stripped here,
-                                   // so this is the only record of selector shape (#1962)
-    bool local_shadow;             // VB6 only: a local or parameter of the enclosing
-                                   // procedure binds var_name here (`Dim FontName`), so
-                                   // the write names no module member. Default false.
-    bool of_other_type;            // Java and Kotlin: as CBMUsage.of_other_type
-    uint32_t site_start_byte;      // the written name's start byte; 0 when not recorded
+    /* The bit-fields and the origin share four bytes: the record packs tight, as
+     * CBMUsage does. */
+    bool is_write : 1;         // true = write, false = read
+    bool is_member_access : 1; // var_name is the field half of a selector/member LHS
+                               // (`t.err = x` → "err"); the receiver is stripped here,
+                               // so this is the only record of selector shape (#1962)
+    bool local_shadow : 1;     // VB6 only: a local or parameter of the enclosing
+                               // procedure binds var_name here (`Dim FontName`), so
+                               // the write names no module member. Default false.
+    bool of_other_type : 1;    // Java and Kotlin: as CBMUsage.of_other_type
+    uint8_t source_origin;     // CBMSourceOrigin: as CBMUsage.source_origin
+    uint32_t site_start_byte;  // the written name's start byte; 0 when not recorded
 } CBMReadWrite;
 
 typedef struct {
@@ -1664,6 +1670,10 @@ typedef struct CBMFileResult {
      * unified-extractor defs stay). Set by cbm_extract_file_ex, honoured by
      * cbm_pxc_dispatch_file -- one site for every language. */
     bool lsp_skipped;
+    /* The per-file walk met a member name with no object in front of it, in a Rust
+     * literal or pattern (`Deck { total }`) of a type that this file does not
+     * declare: only the cross-file resolve can say whose member it is. */
+    bool open_member_names;
     /* The unified walk stopped at its CPU budget: defs/calls/usages found up
      * to that point are kept, the rest of the file is not walked. Implies
      * lsp_skipped. */
@@ -1696,6 +1706,10 @@ typedef struct CBMFileResult {
      * the Rust inner docs (//!). NULL for other languages and undocumented
      * files. */
     const char *module_doc;
+    /* As open_member_names, for C++ (`total`, `Base::total` in a method): the names of the
+     * types, or bases of them, that this file does not declare, joined by '|'. Where
+     * the project has no type of such a name either, no other file can answer. */
+    const char *open_type_names;
     /* A consumed configured definition could not be mapped safely. Only an
      * allocation failure (OOM) still aborts publication: any other status is
      * degraded per file by cbm_test_declarations_degrade. error_msg is

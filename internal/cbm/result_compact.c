@@ -523,6 +523,7 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
     cr_str(c, &r->error_msg);
     cr_str(c, &r->error_ranges);
     cr_str(c, &r->module_doc);
+    cr_str(c, &r->open_type_names);
     cr_array(c, (void **)&r->doc_links.items, r->doc_links.count, sizeof(CBMDocLink));
     for (int i = 0; i < r->doc_links.count && r->doc_links.items; i++) {
         cr_str(c, &r->doc_links.items[i].source_qn);

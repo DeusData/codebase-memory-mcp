@@ -1337,9 +1337,10 @@ void cbm_pipeline_emit_field_call_usage(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t 
     char props[CBM_SZ_512];
     /* Evidence for the Field read (TZ member-access-resolution 3.3): the
      * occurrence's shape (member-access or bare) and its line. */
-    /* member_access: a dotted receiver, or a Me.X() self-call reduced to the
+    /* member_access: a dotted or arrow receiver, or a Me.X() self-call reduced to the
      * bare member name (its empty marker in the VB side array). */
-    bool member_access = (call->callee_name && strchr(call->callee_name, '.')) ||
+    bool member_access = (call->callee_name &&
+                          (strchr(call->callee_name, '.') || strstr(call->callee_name, "->"))) ||
                          (vb_receiver_type && vb_receiver_type[0] == '\0');
     snprintf(props, sizeof(props), "{\"callee\":\"%s\",\"member_access\":%s,\"line\":%d}", esc_ref,
              member_access ? "true" : "false", call->start_line);
@@ -1347,13 +1348,11 @@ void cbm_pipeline_emit_field_call_usage(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t 
 }
 
 /* Apply the field-call policy after a registry target has been found. */
-static const cbm_gbuf_node_t *calls_field_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
-                                                 const CBMResolvedCallArray *lsp_calls,
-                                                 CBMLanguage lang, const char *rel,
-                                                 const cbm_gbuf_node_t *source_node,
-                                                 const cbm_gbuf_node_t *target_node,
-                                                 bool arrow_bound, cbm_resolution_t *res,
-                                                 const char *vb_receiver_type) {
+static const cbm_gbuf_node_t *calls_field_target(
+    cbm_pipeline_ctx_t *ctx, const CBMCall *call, const CBMResolvedCallArray *lsp_calls,
+    const cbm_pipeline_lsp_field_index_t *field_index, CBMLanguage lang, const char *rel,
+    const cbm_gbuf_node_t *source_node, const cbm_gbuf_node_t *target_node, bool arrow_bound,
+    cbm_resolution_t *res, const char *vb_receiver_type) {
     switch (cbm_call_onto_field_policy_from(lang, rel, call->callee_name, target_node->label,
                                             target_node->file_path, source_node->qualified_name,
                                             target_node->qualified_name, res->strategy)) {
@@ -1367,8 +1366,8 @@ static const cbm_gbuf_node_t *calls_field_target(cbm_pipeline_ctx_t *ctx, const 
         /* An arrow call was already bound this way by registry resolution. */
         if (!arrow_bound) {
             target_node = cbm_pipeline_c_member_call_resolve(
-                lsp_calls, NULL, ctx->gbuf, ctx->registry, ctx->project_name,
-                call->enclosing_func_qn, call->callee_name, cbm_c_member_rule_file(lang, rel), res);
+                lsp_calls, field_index, ctx->gbuf, ctx->registry, ctx->project_name, call,
+                cbm_c_member_rule_file(lang, rel), res);
         }
         if (!target_node || source_node->id == target_node->id) {
             return NULL;
@@ -1376,6 +1375,14 @@ static const cbm_gbuf_node_t *calls_field_target(cbm_pipeline_ctx_t *ctx, const 
         break;
     case CBM_FIELD_CALL_KEEP:
         break;
+    }
+    /* `grid(i)` on a C++ array member reads the array; it calls nothing. MUST
+     * match pass_parallel.c. */
+    if (lang == CBM_LANG_CPP && target_node->label && strcmp(target_node->label, "Field") == 0 &&
+        !cbm_cpp_field_node_callable(target_node)) {
+        cbm_pipeline_emit_field_call_usage(ctx->gbuf, source_node, target_node, call,
+                                           vb_receiver_type);
+        return NULL;
     }
     return target_node;
 }
@@ -1738,8 +1745,9 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                const CBMImportArray *imports, const char *route_mount,
                                const cbm_php_vendor_names_t *php_vendor,
                                cbm_external_import_index_t *ext_imports,
-                               const cbm_pipeline_lsp_index_t *lsp_index, CBMCallEvidence *evidence,
-                               cbm_site_file_t *site) {
+                               const cbm_pipeline_lsp_index_t *lsp_index,
+                               const cbm_pipeline_lsp_field_index_t *field_index,
+                               CBMCallEvidence *evidence, cbm_site_file_t *site) {
     const CBMResolvedCallArray *lsp_calls = &result->resolved_calls;
     /* VB.NET receiver-type evidence lives in the file result's side array,
      * keyed by the call's index (review #3402: CBMCall keeps main's size). */
@@ -1941,8 +1949,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
     if ((!res.qualified_name || res.qualified_name[0] == '\0') &&
         cbm_c_arrow_member_call(lang, call->callee_name)) {
         arrow_bound = cbm_pipeline_c_member_call_resolve(
-                          lsp_calls, NULL, ctx->gbuf, ctx->registry, ctx->project_name,
-                          call->enclosing_func_qn, call->callee_name,
+                          lsp_calls, field_index, ctx->gbuf, ctx->registry, ctx->project_name, call,
                           cbm_c_member_rule_file(lang, rel), &res) != NULL;
     }
     /* The LSP answer named the caller itself and was set aside for the name
@@ -2150,8 +2157,8 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
     /* A call that resolved onto a struct Field: refused across languages and
      * for a bare C call; a C/C++ member call takes the Field its object's type
      * names instead of the one the member name happened to find. */
-    target_node = calls_field_target(ctx, call, lsp_calls, lang, rel, source_node, target_node,
-                                     arrow_bound, &res, vb_receiver_type);
+    target_node = calls_field_target(ctx, call, lsp_calls, field_index, lang, rel, source_node,
+                                     target_node, arrow_bound, &res, vb_receiver_type);
     if (!target_node) {
         return 0;
     }
@@ -2408,6 +2415,12 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         cbm_pipeline_lsp_index_build(&lsp_index, &result->resolved_calls, ctx->gbuf,
                                      ctx->project_name,
                                      cbm_pipeline_lsp_allow_tail_match(files[i].language));
+        /* The owners of member calls (`cb->close(ctx)`), a C-family rule. */
+        cbm_pipeline_lsp_field_index_t field_index = {0};
+        const bool field_index_ready =
+            (files[i].language == CBM_LANG_C || files[i].language == CBM_LANG_CPP ||
+             files[i].language == CBM_LANG_CUDA) &&
+            cbm_pipeline_lsp_field_index_build(&result->resolved_calls, &field_index);
 
         /* Resolve each call.
          * WHY: the registry borrows project_names from _begin until
@@ -2438,6 +2451,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
             if (resolve_single_call(ctx, call, result, rel, module_qn, imp_keys, imp_vals,
                                     imp_count, files[i].language, &result->imports, route_mount,
                                     &php_vendor, &ext_imports, &lsp_index,
+                                    field_index_ready ? &field_index : NULL,
                                     calls_evidence_at(evidence, c, &fallback), &site)) {
                 resolved++;
             } else {
@@ -2450,6 +2464,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         cbm_registry_project_names_end();
         cbm_pipeline_external_import_index_free(&ext_imports);
         cbm_pipeline_lsp_index_free(&lsp_index);
+        cbm_pipeline_lsp_field_index_free(&field_index);
 
         cbm_pipeline_note_shared_member_calls(result, evidence);
         cbm_pipeline_record_unresolved_calls(ctx->pipeline, rel, result, evidence);

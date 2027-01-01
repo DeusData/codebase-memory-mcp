@@ -3946,7 +3946,7 @@ static bool cbm_restore_namespace_node(cbm_ns_restore_t *st, TSNode node, const 
     }
     uint32_t lo = st->pp->original_line_by_expanded_line[first];
     uint32_t hi = st->pp->original_line_by_expanded_line[last];
-    const char *text = cbm_node_text(ctx->arena, name, ctx->source);
+    char *text = cbm_node_text(ctx->arena, name, ctx->source);
     uint32_t line = first;
     if (!lo || !hi || !text || !text[0] ||
         !cbm_line_spells_namespace(st->source, st->source_len, lo, text) ||
@@ -3956,8 +3956,9 @@ static bool cbm_restore_namespace_node(cbm_ns_restore_t *st, TSNode node, const 
         return false;
     }
     /* The QN the definition walk gives the members (compute_class_qn). */
-    *members = scope ? cbm_arena_sprintf(ctx->arena, "%s.%s", scope, text)
-                     : cbm_fqn_compute_source_lang(ctx->arena, ctx->project, ctx->rel_path, text,
+    const char *path = cbm_cpp_namespace_segments(ctx->arena, text);
+    *members = scope ? cbm_arena_sprintf(ctx->arena, "%s.%s", scope, path)
+                     : cbm_fqn_compute_source_lang(ctx->arena, ctx->project, ctx->rel_path, path,
                                                    ctx->language);
     size_t fixed = ctx->result->module_qn ? strlen(ctx->result->module_qn) : 0;
     if (!*members || fixed == 0 || strncmp(*members, ctx->result->module_qn, fixed) != 0 ||
@@ -6142,6 +6143,9 @@ static CBMFileResult *extract_file_ex_body(
                     }
                     for (int i = usages_before; i < result->usages.count; i++) {
                         result->usages.items[i].source_origin = CBM_SOURCE_ORIGIN_PREPROCESSED;
+                    }
+                    for (int i = rw_before; i < result->rw.count; i++) {
+                        result->rw.items[i].source_origin = CBM_SOURCE_ORIGIN_PREPROCESSED;
                     }
 
                     // Also run LSP on expanded source for additional type-resolved

@@ -9645,6 +9645,39 @@ TEST(cpp_variadic_and_template_template_class_methods_belong_to_the_class) {
     PASS();
 }
 
+/* `namespace a::b {}` is `namespace a { namespace b {} }`: both spellings give
+ * the members, and the calls in their bodies, the same qualified name. */
+TEST(cpp_joined_namespace_is_one_scope_per_name) {
+    static const char *const sources[] = {
+        "namespace a { namespace b { void f() {} void g() { f(); } struct S { void m(); }; } }\n",
+        "namespace a::b { void f() {} void g() { f(); } struct S { void m(); }; }\n",
+        "namespace a :: b { void f() {} void g() { f(); } struct S { void m(); }; }\n",
+        "namespace a::inline b { void f() {} void g() { f(); } struct S { void m(); }; }\n",
+    };
+    for (size_t s = 0; s < sizeof(sources) / sizeof(sources[0]); s++) {
+        CBMFileResult *r = extract(sources[s], CBM_LANG_CPP, "t", "m.cpp");
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        int function = 0;
+        int type = 0;
+        int caller = 0;
+        for (int i = 0; i < r->defs.count; i++) {
+            const char *qn = r->defs.items[i].qualified_name;
+            function += qn && strcmp(qn, "t.m.a.b.f") == 0;
+            type += qn && strcmp(qn, "t.m.a.b.S") == 0;
+        }
+        for (int i = 0; i < r->calls.count; i++) {
+            const char *owner = r->calls.items[i].enclosing_func_qn;
+            caller += owner && strcmp(owner, "t.m.a.b.g") == 0;
+        }
+        cbm_free_result(r);
+        ASSERT_EQ(function, 1);
+        ASSERT_EQ(type, 1);
+        ASSERT_EQ(caller, 1);
+    }
+    PASS();
+}
+
 TEST(cpp_namespace_qualified_definition_stays_a_function) {
     CBMFileResult *r = extract("int helper(int x) { return x; }\n"
                                "namespace ns {\n"
@@ -26770,6 +26803,7 @@ SUITE(extraction) {
     RUN_TEST(cpp_template_out_of_line_method_is_a_method_of_its_class);
     RUN_TEST(cpp_partial_specialization_out_of_line_method_belongs_to_its_specialization);
     RUN_TEST(cpp_variadic_and_template_template_class_methods_belong_to_the_class);
+    RUN_TEST(cpp_joined_namespace_is_one_scope_per_name);
     RUN_TEST(cpp_namespace_qualified_definition_stays_a_function);
     RUN_TEST(cpp_nested_and_namespaced_out_of_line_methods_belong_to_their_class);
     RUN_TEST(cpp_namespace_opened_after_many_sibling_blocks_stays_a_function);
