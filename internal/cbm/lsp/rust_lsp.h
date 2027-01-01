@@ -288,6 +288,7 @@ typedef struct {
     /* > 0 while an expression is evaluated: its patterns bind names but publish
      * nothing, the walk comes to them itself. */
     int evaluating;
+    int eval_inside;        // how many blocks, arms, elements deep the evaluation is
     bool open_member_names; /* see CBMFileResult.open_member_names */
 } RustLSPContext;
 

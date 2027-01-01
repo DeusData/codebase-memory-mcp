@@ -2016,7 +2016,34 @@ static void rust_forget_node_types(RustLSPContext *ctx) {
 static const CBMType *rust_eval_member_access(RustLSPContext *ctx, const CBMType *recv,
                                               const char *member, bool prefer_field);
 
+static const CBMType *rust_eval_node_type(RustLSPContext *ctx, TSNode node, const char *kind);
+
+/* Whether the type of `node` comes from expressions inside of it: the end of a block,
+ * the arm of a match, an element, an argument. */
+static bool rust_reads_inside(TSNode node, const char *kind) {
+    static const char *const kinds[] = {"block",
+                                        "match_expression",
+                                        "tuple_expression",
+                                        "array_expression",
+                                        "range_expression",
+                                        "macro_invocation"};
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+        if (strcmp(kind, kinds[i]) == 0) {
+            return true;
+        }
+    }
+    if (strcmp(kind, "call_expression") != 0) {
+        return false;
+    }
+    TSNode function = ts_node_child_by_field_name(node, "function", 8);
+    return !ts_node_is_null(function) && strcmp(ts_node_type(function), "field_expression") != 0;
+}
+
+/* The type of an expression. What a node has its type from is known by now when it is
+ * an operand (rust_read_operands), and is read anew for each level when it stands
+ * inside: that goes INSIDE_DEEP levels down, and what lies deeper is unknown. */
 const CBMType *rust_eval_expr_type(RustLSPContext *ctx, TSNode node) {
+    enum { INSIDE_DEEP = 32 };
     if (ts_node_is_null(node)) {
         return cbm_type_unknown();
     }
@@ -2024,9 +2051,19 @@ const CBMType *rust_eval_expr_type(RustLSPContext *ctx, TSNode node) {
     if (kept) {
         return kept;
     }
-    CBM_LSP_WORK(1);
     const char *kind = ts_node_type(node);
+    const bool inside = rust_reads_inside(node, kind);
+    if (inside && ctx->eval_inside >= INSIDE_DEEP) {
+        return cbm_type_unknown();
+    }
+    CBM_LSP_WORK(1);
+    ctx->eval_inside += inside;
+    const CBMType *type = rust_eval_node_type(ctx, node, kind);
+    ctx->eval_inside -= inside;
+    return type;
+}
 
+static const CBMType *rust_eval_node_type(RustLSPContext *ctx, TSNode node, const char *kind) {
     /* Identifier: scope or registered symbol. */
     if (strcmp(kind, "identifier") == 0) {
         char *name = rust_node_text(ctx, node);

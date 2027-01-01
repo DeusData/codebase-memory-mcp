@@ -196,7 +196,8 @@ static inline bool cbm_pipeline_usage_semantic_reference_candidate(const CBMUsag
  * walk can lack. In Python and JS/TS, a later local binding makes an earlier
  * same-named value local too; an LSP row that still points at the module
  * function must not override that proof. A callable-alias row is different:
- * it explicitly resolves the local binding itself to its assigned callable. */
+ * it explicitly resolves the local binding itself to its assigned callable. And the
+ * part of an element (`<Ns.Part />`) is no name of its own: its row says what it is. */
 static inline bool cbm_pipeline_usage_allows_semantic_reference(const CBMUsage *usage,
                                                                 const CBMResolvedCall *resolved) {
     if (!usage || !resolved) {
@@ -206,7 +207,8 @@ static inline bool cbm_pipeline_usage_allows_semantic_reference(const CBMUsage *
         !usage->semantic_reference_local_shadow) {
         return true;
     }
-    return resolved->strategy && strcmp(resolved->strategy, "lsp_callable_alias") == 0;
+    return resolved->strategy && (strcmp(resolved->strategy, "lsp_callable_alias") == 0 ||
+                                  strcmp(resolved->strategy, "lsp_ts_jsx_part") == 0);
 }
 
 /* A blocked module value can still retain an ordinary edge to a same-named
@@ -499,6 +501,28 @@ static inline bool cbm_pipeline_invocation_row(const CBMResolvedCall *rc) {
            !(rc->confidence < CBM_LSP_CONFIDENCE_FLOOR);
 }
 
+/* A call, reference, throw or write that lands on its own caller draws no edge.
+ * The name an object member shares with others of its file (cbm.h
+ * CBM_JS_CALLBACK_QN_SUFFIX) counts as its own as well, although the node that
+ * has it is another one: `{ send() { socket.send(); } }` finds it by that name
+ * alone. The call may mean it, be it the last member or a declaration, but the
+ * name cannot tell, so no edge is drawn. */
+static inline bool cbm_pipeline_is_own_target(const cbm_gbuf_node_t *source,
+                                              const cbm_gbuf_node_t *target) {
+    return source->id == target->id ||
+           (source->qualified_name && target->qualified_name &&
+            cbm_js_callback_shares_qn(source->qualified_name, target->qualified_name));
+}
+
+/* The caller test of the first phase and of a reference: the row names the
+ * caller, or, at the exact occurrence, the name an object member shares with
+ * others of its file (cbm.h CBM_JS_CALLBACK_QN_SUFFIX). */
+static inline bool cbm_pipeline_row_caller_matches(const CBMResolvedCall *rc, const char *caller_qn,
+                                                   bool exact_site) {
+    return strcmp(rc->caller_qn, caller_qn) == 0 ||
+           (exact_site && cbm_js_callback_shares_qn(caller_qn, rc->caller_qn));
+}
+
 /* The tail phase's caller test (JVM callers only): the row's caller and the
  * call's caller share their Class.method tail, or, for a row at the call's
  * exact occurrence, their bare last segment (Kotlin's package-against-file
@@ -583,11 +607,10 @@ static inline const CBMResolvedCall *cbm_pipeline_find_lsp_resolution_in_graph(
         if (!cbm_pipeline_invocation_row(rc)) {
             continue;
         }
-        if (strcmp(rc->caller_qn, call->enclosing_func_qn) != 0) {
-            continue;
-        }
         int site_rank = cbm_pipeline_invocation_site_rank(rc, call);
-        if (site_rank == 0 || !cbm_pipeline_invocation_leaf_matches(rc, call, site_rank)) {
+        if (site_rank == 0 ||
+            !cbm_pipeline_row_caller_matches(rc, call->enclosing_func_qn, site_rank == 2) ||
+            !cbm_pipeline_invocation_leaf_matches(rc, call, site_rank)) {
             continue;
         }
         if (!best_exact_caller || site_rank > best_exact_caller_rank) {
@@ -664,6 +687,7 @@ static inline bool cbm_pipeline_reference_reason_matches(const CBMResolvedCall *
                                 strcmp(resolved->strategy, "lsp_callable_alias") == 0 ||
                                 strcmp(resolved->strategy, "lsp_callable_value") == 0 ||
                                 strcmp(resolved->strategy, "lsp_reexport") == 0 ||
+                                strcmp(resolved->strategy, "lsp_ts_jsx_part") == 0 ||
                                 strcmp(resolved->strategy, CBM_LSP_GRPC_STUB) == 0 ||
                                 strcmp(resolved->strategy, "lsp_callable_value_reference") == 0;
     return reason_join_strategy &&
@@ -1001,10 +1025,10 @@ static inline const CBMResolvedCall *cbm_pipeline_find_lsp_reference_view_in_gra
             rc->confidence < CBM_LSP_CONFIDENCE_FLOOR) {
             continue;
         }
-        if (strcmp(rc->caller_qn, usage->enclosing_func_qn) != 0 ||
-            !cbm_pipeline_source_occurrence_eq(usage->site_start_byte, usage->site_end_byte,
+        if (!cbm_pipeline_source_occurrence_eq(usage->site_start_byte, usage->site_end_byte,
                                                usage->source_origin, rc->site_start_byte,
-                                               rc->site_end_byte, rc->source_origin)) {
+                                               rc->site_end_byte, rc->source_origin) ||
+            !cbm_pipeline_row_caller_matches(rc, usage->enclosing_func_qn, true)) {
             continue;
         }
         bool name_matches = strcmp(cbm_lsp_bare_segment(rc->callee_qn), ref_leaf) == 0;

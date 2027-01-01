@@ -3648,13 +3648,15 @@ TEST(ei_typescript_long_reexport_names_keep_whole_properties) {
  * repair resolves a re-parsed importer against proxies of the unchanged
  * files' nodes, which carry no edges, so its barrel walk found no re-export of
  * an unchanged barrel, and the import fell to the name fallback: onto a decoy
- * of the same public name here. It reads those edges from the store now
- * (cbm_delta_barrel_store_new): a named re-export; a named one into a star
+ * of the same public name here. It loads those edges as stand-ins now
+ * (cbm_delta_load_standin_edges): a named re-export; a named one into a star
  * barrel over a plain module, whose definitions are stored too; and a named
  * one into a file the same update re-parses, whose edge the purge removed and
- * the inbound snapshot keeps. Every call must reach the same definition with
- * the same strategy as in the full index, on the closure route and on the
- * legacy route, each proven by the route probe. Every re-export renames, so
+ * the inbound snapshot keeps. Every call must reach the same definition as in
+ * the full index, on the closure route and on the legacy route, each proven by
+ * the route probe, and on the closure route with the same strategy. The legacy
+ * route, which only a test takes, runs no engine across files: the import map
+ * answers there, for the direct import of `useDirect` too. Every re-export renames, so
  * the TypeScript resolver's own `export *` chase cannot bind a call, and no
  * barrel sits in a folder above its definitions. */
 TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
@@ -3670,6 +3672,8 @@ TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
                                "export function apiStar(): number { return 8; }\n"
                                "export function apiLate(): number { return 9; }\n"},
         {"src/app/main.ts", "import { apiHelper, apiStar, apiLate } from '../api';\n"
+                            "import { helper } from '../lib/impl';\n"
+                            "export function useDirect(): number { return helper(); }\n"
                             "export function useHelper(): number { return apiHelper(); }\n"
                             "export function useStar(): number { return apiStar(); }\n"
                             "export function useLate(): number { return apiLate(); }\n"},
@@ -3678,6 +3682,8 @@ TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
      * re-export (a new definition name would decline the closure route). */
     static const EILangFile edit1[] = {
         {"src/app/main.ts", "import { apiHelper, apiStar, apiLate } from '../api';\n"
+                            "import { helper } from '../lib/impl';\n"
+                            "export function useDirect(): number { return helper(); }\n"
                             "export function useHelper(): number { return apiHelper() * 1; }\n"
                             "export function useStar(): number { return apiStar() * 1; }\n"
                             "export function useLate(): number { return apiLate() * 1; }\n"},
@@ -3685,6 +3691,8 @@ TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
     };
     static const EILangFile edit2[] = {
         {"src/app/main.ts", "import { apiHelper, apiStar, apiLate } from '../api';\n"
+                            "import { helper } from '../lib/impl';\n"
+                            "export function useDirect(): number { return helper(); }\n"
                             "export function useHelper(): number { return apiHelper() * 2; }\n"
                             "export function useStar(): number { return apiStar() * 2; }\n"
                             "export function useLate(): number { return apiLate() * 2; }\n"},
@@ -3694,6 +3702,7 @@ TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
         {"useHelper", "lib.impl.helper", "other.decoy.apiHelper"},
         {"useStar", "lib.stars.viaStar", "other.decoy.apiStar"},
         {"useLate", "lib.late.lateFn", "other.decoy.apiLate"},
+        {"useDirect", "lib.impl.helper", "other.decoy.apiHelper"},
     };
     enum { EI_BARREL_CALLS = (int)(sizeof(calls) / sizeof(calls[0])) };
     char full[EI_BARREL_CALLS][64];
@@ -3712,7 +3721,7 @@ TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
                decoy, full[i]);
         ASSERT_EQ(right, 1);
         ASSERT_EQ(decoy, 0);
-        ASSERT_TRUE(full[i][0] != '\0');
+        ASSERT_TRUE(strncmp(full[i], "lsp_", 4) == 0);
     }
 
     for (int round = 0; round < 2; round++) {
@@ -3735,7 +3744,7 @@ TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
                    legacy ? "legacy" : "closure", calls[i].caller, right, decoy, strategy);
             ASSERT_EQ(right, 1);
             ASSERT_EQ(decoy, 0);
-            ASSERT_STR_EQ(strategy, full[i]);
+            ASSERT_STR_EQ(strategy, legacy ? "import_map" : full[i]);
         }
     }
 
@@ -3855,6 +3864,50 @@ TEST(ei_ts_export_under_another_name_full_equals_update) {
     PASS();
 }
 
+enum { EI_RUNS = 7 };
+/* An edit of a project, and what holds after it: how many files the update reads again,
+ * and the definition that each run<i> calls (NULL: none that is known). */
+typedef struct {
+    EILangFile file;
+    int read;
+    const char *def[EI_RUNS];
+} ei_follow_t;
+
+/* Whether each edit, one after the other, is repaired with these results. */
+static bool ei_updates_follow(const char *what, const EILangFile *files, int nfiles,
+                              const ei_follow_t *edits, int count) {
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, nfiles);
+    bool ok = store != NULL;
+    for (int i = 0; ok && i < count; i++) {
+        store = ei_rewrite_and_reindex(&lp, store, &edits[i].file);
+        ok = store != NULL;
+        int route = (int)cbm_pipeline_incremental_test_last_route();
+        int read = cbm_pipeline_incremental_test_last_closure_plan().files;
+        printf("  [%s] edit %d of %s: route %d, %d files read\n", what, i, edits[i].file.name,
+               route, read);
+        for (int c = 0; ok && c < EI_RUNS; c++) {
+            char caller[8];
+            char strategy[64];
+            int right = 0;
+            int decoy = 0;
+            const char *def = edits[i].def[c];
+            snprintf(caller, sizeof(caller), "run%d", c + 1);
+            ei_barrel_call_t call = {caller, def ? def : "none", "none"};
+            ok = ei_barrel_call_read(store, lp.project, &call, &right, &decoy, strategy,
+                                     sizeof(strategy)) &&
+                 right == (def ? 1 : 0) && !(def && strcmp(strategy, "suffix_match") == 0);
+            if (!ok) {
+                printf("  %s: %d calls to %s, strategy %s\n", caller, right, def ? def : "none",
+                       strategy);
+            }
+        }
+        ok = ok && route == (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR && read == edits[i].read;
+    }
+    ei_cleanup(&lp, store);
+    return ok;
+}
+
 /* A file that imports through an index has its edge into the index, not into the
  * file that defines the name. When that file's declarations change, an update
  * reads it again all the same, as if it had imported the file directly: a class
@@ -3901,12 +3954,7 @@ TEST(ei_ts_importers_through_an_index_follow_an_update) {
         {"src/app7.ts", "import { ring } from './lib';\n"
                         "export function run7(): number { return ring(); }\n"},
     };
-    enum { EI_RUNS = 7 };
-    static const struct {
-        EILangFile file;
-        int read; /* files read again */
-        const char *def[EI_RUNS];
-    } edits[] = {
+    static const ei_follow_t edits[] = {
         {{"src/one.ts", "export function dup(): number { return 7; }\n"
                         "export function bare(): number { return 1; }\n"},
          1,
@@ -3936,35 +3984,80 @@ TEST(ei_ts_importers_through_an_index_follow_an_update) {
           "src.two.rest", "src.one.dup"}},
     };
 #undef EI_BASE
-    EILangProj lp;
-    cbm_store_t *store = ei_index_files(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
-    for (int i = 0; i < (int)(sizeof(edits) / sizeof(edits[0])); i++) {
-        store = ei_rewrite_and_reindex(&lp, store, &edits[i].file);
-        ASSERT_NOT_NULL(store);
-        cbm_incremental_closure_plan_t plan = cbm_pipeline_incremental_test_last_closure_plan();
-        printf("  [ts/index-importers] edit %d of %s: route %d, %d files read\n", i,
-               edits[i].file.name, (int)cbm_pipeline_incremental_test_last_route(), plan.files);
-        for (int c = 0; c < EI_RUNS; c++) {
-            char caller[8];
-            char strategy[64];
-            int right = 0;
-            int decoy = 0;
-            snprintf(caller, sizeof(caller), "run%d", c + 1);
-            const char *def = edits[i].def[c];
-            ei_barrel_call_t call = {caller, def ? def : "none", "none"};
-            ASSERT_TRUE(ei_barrel_call_read(store, lp.project, &call, &right, &decoy, strategy,
-                                            sizeof(strategy)));
-            if (def && (right != 1 || strcmp(strategy, "suffix_match") == 0)) {
-                printf("  %s: %d calls to %s, strategy %s\n", caller, right, def, strategy);
-                right = 0;
-            }
-            ASSERT_EQ(right, def ? 1 : 0);
-        }
-        ASSERT_EQ((int)cbm_pipeline_incremental_test_last_route(),
-                  (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
-        ASSERT_EQ(plan.files, edits[i].read);
-    }
-    ei_cleanup(&lp, store);
+    ASSERT_TRUE(ei_updates_follow("ts/index-importers", f, (int)(sizeof(f) / sizeof(f[0])), edits,
+                                  (int)(sizeof(edits) / sizeof(edits[0]))));
+    PASS();
+}
+
+/* The same through a default export, under whatever name it is imported: as a type (`run1`
+ * through an index, `run3` directly), called (`run2`, through two files), and under a
+ * string name, which has its quotes in the source and none in what it is compared with
+ * (`run4`, `run5`). An edit of a default function reads what imports it, not what imports
+ * the index's other names. `run6` has the whole index as `U`, whose names can be any of
+ * them: it is read with each. `run7` has a type by the default import of a second index. */
+TEST(ei_ts_default_exports_follow_an_update) {
+#define EI_BASE "import { Base, Other } from './base';\n"
+    static const EILangFile f[] = {
+        {"src/base.ts", "export class Base { go(): number { return 1; } }\n"
+                        "export class Other { go(): number { return 2; } }\n"},
+        {"src/Pill.ts", EI_BASE "export default class Pill extends Base {}\n"},
+        {"src/fab.ts", "function make(): number { return 1; }\nexport default make;\n"},
+        {"src/ui/index.ts", "export { default as Pill } from '../Pill';\n"
+                            "export { default as build } from '../fab';\n"
+                            "export { default as \"a b\" } from '../Pill';\n"},
+        {"src/top/index.ts", "export { build as default } from '../ui';\n"},
+        {"src/app1.ts", "import { Pill } from './ui';\n"
+                        "export function run1(p: Pill): number { return p.go(); }\n"},
+        {"src/app2.ts", "import make from './top';\n"
+                        "export function run2(): number { return make(); }\n"},
+        {"src/app3.ts", "import Any from './Pill';\n"
+                        "export function run3(p: Any): number { return p.go(); }\n"},
+        {"src/app4.ts", "import { \"a b\" as P } from './ui';\n"
+                        "export function run4(p: P): number { return p.go(); }\n"},
+        {"src/app5.ts", "import { \"Pill\" as Q } from './ui';\n"
+                        "export function run5(p: Q): number { return p.go(); }\n"},
+        {"src/app6.tsx", "import * as U from './ui';\n"
+                         "export function run6() { return <U.build />; }\n"},
+        {"src/kit/index.ts", "export { Pill as default } from '../ui';\n"},
+        {"src/app7.ts", "import Kit from './kit';\n"
+                        "export function run7(p: Kit): number { return p.go(); }\n"},
+    };
+    static const ei_follow_t edits[] = {
+        /* Pill.ts, its index, app1.ts, app3.ts, app4.ts, app5.ts, app6.tsx, app7.ts */
+        {{"src/Pill.ts", EI_BASE "export default class Pill extends Other {}\n"},
+         8,
+         {"src.base.Other.go", "src.fab.make", "src.base.Other.go", "src.base.Other.go",
+          "src.base.Other.go", "src.fab.make", "src.base.Other.go"}},
+        /* fab.ts, the index, app2.ts, app6.tsx */
+        {{"src/fab.ts", "function make(n: string): number { return 1; }\nexport default make;\n"},
+         4,
+         {"src.base.Other.go", "src.fab.make", "src.base.Other.go", "src.base.Other.go",
+          "src.base.Other.go", "src.fab.make", "src.base.Other.go"}},
+    };
+#undef EI_BASE
+    ASSERT_TRUE(ei_updates_follow("ts/default-importers", f, (int)(sizeof(f) / sizeof(f[0])), edits,
+                                  (int)(sizeof(edits) / sizeof(edits[0]))));
+    PASS();
+}
+
+/* `lib.foo()` after `const lib = require('./lib')`, where two files behind the index have a
+ * foo: when the first loses it, an update calls the second, as a full index does. */
+TEST(ei_js_require_of_an_index_follows_an_update) {
+    static const EILangFile f[] = {
+        {"src/lib/index.ts", "export * from './a';\nexport * from './b';\n"},
+        {"src/lib/a.ts", "export function foo() { return 1; }\n"
+                         "export function rest() { return 1; }\n"},
+        {"src/lib/b.ts", "export function foo() { return 2; }\n"},
+        {"src/app.js", "const lib = require('./lib');\n"
+                       "function run1() { return lib.foo(); }\n"
+                       "module.exports = run1;\n"},
+    };
+    static const ei_follow_t edits[] = {
+        /* a.ts, the index, app.js */
+        {{"src/lib/a.ts", "export function rest() { return 1; }\n"}, 3, {"src.lib.b.foo"}},
+    };
+    ASSERT_TRUE(
+        ei_updates_follow("js/require-index", f, (int)(sizeof(f) / sizeof(f[0])), edits, 1));
     PASS();
 }
 
@@ -6122,6 +6215,8 @@ SUITE(edge_imports) {
     RUN_TEST(ei_ts_explicit_export_update_keeps_targets);
     RUN_TEST(ei_ts_export_under_another_name_full_equals_update);
     RUN_TEST(ei_ts_importers_through_an_index_follow_an_update);
+    RUN_TEST(ei_ts_default_exports_follow_an_update);
+    RUN_TEST(ei_js_require_of_an_index_follows_an_update);
     RUN_TEST(ei_ts_every_value_of_a_row_counts);
     RUN_TEST(ei_ts_field_types_follow_an_update_however_they_are_found);
     RUN_TEST(ei_ts_every_change_that_importers_see_counts);

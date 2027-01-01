@@ -388,7 +388,14 @@ static bool pc_receiver_client_base(const cbm_gbuf_t *gbuf, const char *project,
             return false;
         }
         if (imp->is_default) {
-            return pc_node_is_http_client(t, base, base_sz);
+            /* Behind an index, `export { client as default }` is no default export of the
+             * module. When its own is another client, nothing here says which one is meant. */
+            char named[CBM_SZ_256];
+            return pc_node_is_http_client(t, base, base_sz) &&
+                   (!pc_node_is_http_client(pc_module_var(gbuf, project, t->file_path, recv), named,
+                                            sizeof(named)) ||
+                    strcmp(named, base) == 0 ||
+                    cbm_js_imports_straight_from(project, imp->local_name, t->file_path));
         }
         return pc_node_is_http_client(pc_module_var(gbuf, project, t->file_path, recv), base,
                                       base_sz);
@@ -1136,7 +1143,7 @@ static bool calls_emit_lsp_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
                                                                       lsp->callee_qn, allow_tail)
                                 : cbm_pipeline_lsp_target_node(ctx->gbuf, ctx->project_name,
                                                                lsp->callee_qn, allow_tail);
-    if (target_node && source_node->id == target_node->id) {
+    if (target_node && cbm_pipeline_is_own_target(source_node, target_node)) {
         *self_target = true;
         return false;
     }
@@ -1821,7 +1828,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
         return SKIP_ONE;
     }
 
-    if (!target_node || source_node->id == target_node->id) {
+    if (!target_node || cbm_pipeline_is_own_target(source_node, target_node)) {
         return 0;
     }
     /* A call that resolved onto a struct Field: refused across languages and
