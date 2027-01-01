@@ -2057,6 +2057,24 @@ TEST(csharp_class) {
     PASS();
 }
 
+/* #3776: null-conditional invocations must be extracted as calls. */
+TEST(csharp_null_conditional_calls_issue3776) {
+    const char *src = "class Node { public Node Next; public int Run() => 1; }\n"
+                      "class Use {\n"
+                      "  int Conditional(Node n) => n?.Run() ?? 0;\n"
+                      "  int Chained(Node n) => n?.Next?.Run() ?? 0;\n"
+                      "  void Statement(Node n) { n?.Run(); }\n"
+                      "  int Plain(Node n) => n.Run();\n"
+                      "}\n";
+    CBMFileResult *r = extract(src, CBM_LANG_CSHARP, "t", "Use.cs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int calls = count_calls_named(r, "Run") + count_calls_named(r, "n.Run");
+    cbm_free_result(r);
+    ASSERT_EQ(calls, 4);
+    PASS();
+}
+
 TEST(csharp_interface) {
     CBMFileResult *r = extract("public interface IService { void Execute(); string GetStatus(); }",
                                CBM_LANG_CSHARP, "t", "IService.cs");
@@ -26622,6 +26640,7 @@ SUITE(extraction) {
     RUN_TEST(ruby_module);
     RUN_TEST(ruby_constructor_callee_is_constant_path);
     RUN_TEST(csharp_class);
+    RUN_TEST(csharp_null_conditional_calls_issue3776);
     RUN_TEST(csharp_method_return_type);
     RUN_TEST(jvm_csharp_is_exported_from_access_keywords);
     RUN_TEST(csharp_interface);

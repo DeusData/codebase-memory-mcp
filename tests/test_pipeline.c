@@ -45570,6 +45570,40 @@ static bool cs_arity_edge(cbm_store_t *s, const char *proj, const char *src, con
     return found;
 }
 
+TEST(pipeline_csharp_null_conditional_calls_issue3776) {
+    const char *files[] = {"Use.cs"};
+    const char *contents[] = {
+        "public class Node { public Node Next; public int Run() { return 1; } }\n"
+        "public class Use {\n"
+        "  public int Conditional(Node n) { return n?.Run() ?? 0; }\n"
+        "  public int Chained(Node n) { return n?.Next?.Run() ?? 0; }\n"
+        "  public void Statement(Node n) { n?.Run(); }\n"
+        "  public int Plain(Node n) { return n.Run(); }\n"
+        "}\n"};
+    if (setup_lang_repo(files, contents, 1) != 0)
+        FAIL("tmpdir");
+    char db[512];
+    snprintf(db, sizeof(db), "%s/test.db", g_lang_tmpdir);
+    cbm_pipeline_t *p = cbm_pipeline_new(g_lang_tmpdir, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    cbm_store_t *s = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(s);
+    const char *proj = cbm_pipeline_project_name(p);
+    bool conditional = cs_arity_edge(s, proj, "Use.Use.Conditional", "Use.Node.Run", "CALLS");
+    bool chained = cs_arity_edge(s, proj, "Use.Use.Chained", "Use.Node.Run", "CALLS");
+    bool statement = cs_arity_edge(s, proj, "Use.Use.Statement", "Use.Node.Run", "CALLS");
+    bool plain = cs_arity_edge(s, proj, "Use.Use.Plain", "Use.Node.Run", "CALLS");
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    teardown_lang_repo();
+    ASSERT_TRUE(conditional);
+    ASSERT_TRUE(chained);
+    ASSERT_TRUE(statement);
+    ASSERT_TRUE(plain);
+    PASS();
+}
+
 /* `class Box` and `class Box<T>` in one file are two types. A generic type's QN
  * carries its arity (Box`1); its members, its bases, the calls on it and its
  * own calls follow. */
@@ -66300,6 +66334,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_kotlin_project);
     RUN_TEST(pipeline_lua_anonymous_functions);
     RUN_TEST(pipeline_csharp_modern);
+    RUN_TEST(pipeline_csharp_null_conditional_calls_issue3776);
     RUN_TEST(pipeline_csharp_generic_arity_types_are_distinct);
     RUN_TEST(pipeline_csharp_generic_arity_nested_types_agree);
     RUN_TEST(pipeline_csharp_generic_base_never_binds_plain_project_type);
