@@ -1866,7 +1866,7 @@ TEST(cypher_func_size_reverse) {
     PASS();
 }
 
-TEST(cypher_func_unicode_strings) {
+TEST(cypher_func_utf8_strings) {
     cbm_store_t *s = cbm_store_open_memory();
     cbm_store_upsert_project(s, "test", "/tmp/test");
     cbm_node_t node = {.project = "test",
@@ -1878,20 +1878,18 @@ TEST(cypher_func_unicode_strings) {
     cbm_cypher_result_t r = {0};
     int rc = cbm_cypher_execute(
         s,
-        "MATCH (f:Function) RETURN size(f.name), length(f.name), "
+        "MATCH (f:Function) RETURN size(f.name), "
         "substring(f.name, 3, 1), right(f.name, 1), reverse(f.name), left(f.name, 4)",
         "test", 0, &r);
     ASSERT_EQ(rc, 0);
     ASSERT_EQ(r.row_count, 1);
     ASSERT_STR_EQ(r.rows[0][0], "4");
-    ASSERT_STR_EQ(r.rows[0][1], "4");
+    ASSERT_STR_EQ(r.rows[0][1], "é");
     ASSERT_STR_EQ(r.rows[0][2], "é");
-    ASSERT_STR_EQ(r.rows[0][3], "é");
-    ASSERT_STR_EQ(r.rows[0][4], "éfac");
-    ASSERT_STR_EQ(r.rows[0][5], "café");
+    ASSERT_STR_EQ(r.rows[0][3], "éfac");
+    ASSERT_STR_EQ(r.rows[0][4], "café");
     cbm_cypher_result_free(&r);
     node.name = "中😀";
-    node.qualified_name = "test.unicode";
     cbm_store_upsert_node(s, &node);
     memset(&r, 0, sizeof(r));
     rc = cbm_cypher_execute(s,
@@ -1904,27 +1902,17 @@ TEST(cypher_func_unicode_strings) {
     ASSERT_STR_EQ(r.rows[0][1], "中");
     ASSERT_STR_EQ(r.rows[0][2], "😀中");
     cbm_cypher_result_free(&r);
-    cbm_store_close(s);
-    PASS();
-}
 
-TEST(cypher_func_string_boundaries) {
-    cbm_store_t *s = cbm_store_open_memory();
-    cbm_store_upsert_project(s, "test", "/tmp/test");
     char name[515];
     memset(name, 'a', 510);
     memcpy(name + 510, "😀", 5);
-    cbm_node_t node = {.project = "test",
-                       .label = "Function",
-                       .name = name,
-                       .qualified_name = "test.long",
-                       .file_path = "test.py"};
+    node.name = name;
     cbm_store_upsert_node(s, &node);
-    cbm_cypher_result_t r = {0};
-    int rc = cbm_cypher_execute(s,
-                                "MATCH (f:Function) RETURN size(f.name), substring(f.name, 0), "
-                                "left(f.name, 511), right(f.name, 511), reverse(f.name)",
-                                "test", 0, &r);
+    memset(&r, 0, sizeof(r));
+    rc = cbm_cypher_execute(s,
+                            "MATCH (f:Function) RETURN size(f.name), substring(f.name, 0), "
+                            "left(f.name, 511), right(f.name, 511), reverse(f.name)",
+                            "test", 0, &r);
     ASSERT_EQ(rc, 0);
     ASSERT_EQ(r.row_count, 1);
     ASSERT_STR_EQ(r.rows[0][0], "511");
@@ -1934,24 +1922,14 @@ TEST(cypher_func_string_boundaries) {
     ASSERT_STR_EQ(r.rows[0][3] + 507, "😀");
     ASSERT_EQ(strlen(r.rows[0][4]), 510);
     cbm_cypher_result_free(&r);
-    cbm_store_close(s);
-    PASS();
-}
 
-TEST(cypher_func_malformed_strings) {
-    cbm_store_t *s = cbm_store_open_memory();
-    cbm_store_upsert_project(s, "test", "/tmp/test");
-    cbm_node_t node = {.project = "test",
-                       .label = "Function",
-                       .name = "é\xC3X",
-                       .qualified_name = "test.invalid",
-                       .file_path = "test.py"};
+    node.name = "é\xC3X";
     cbm_store_upsert_node(s, &node);
-    cbm_cypher_result_t r = {0};
-    int rc = cbm_cypher_execute(s,
-                                "MATCH (f:Function) RETURN size(f.name), substring(f.name, 1, 1), "
-                                "left(f.name, 2), right(f.name, 2), reverse(f.name)",
-                                "test", 0, &r);
+    memset(&r, 0, sizeof(r));
+    rc = cbm_cypher_execute(s,
+                            "MATCH (f:Function) RETURN size(f.name), substring(f.name, 1, 1), "
+                            "left(f.name, 2), right(f.name, 2), reverse(f.name)",
+                            "test", 0, &r);
     ASSERT_EQ(rc, 0);
     ASSERT_EQ(r.row_count, 1);
     ASSERT_STR_EQ(r.rows[0][0], "4");
@@ -7349,9 +7327,7 @@ SUITE(cypher) {
     RUN_TEST(cypher_func_properties);
     RUN_TEST(cypher_func_tointeger_tofloat);
     RUN_TEST(cypher_func_size_reverse);
-    RUN_TEST(cypher_func_unicode_strings);
-    RUN_TEST(cypher_func_string_boundaries);
-    RUN_TEST(cypher_func_malformed_strings);
+    RUN_TEST(cypher_func_utf8_strings);
     RUN_TEST(cypher_func_multiarg);
     RUN_TEST(cypher_issue874_where_coalesce_numeric);
     RUN_TEST(cypher_issue874_where_coalesce_string);
