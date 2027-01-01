@@ -64056,10 +64056,73 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_kotlin_operator_lookup_work_grows_linearly);
 }
 
+/* #3714 across files: the subclass in one file has an overload of the name
+ * that does not take the count, the superclass in another has one that does;
+ * the caller in a third reaches the superclass's, on both call passes. */
+static int jb_inherited_overload_case(int pads, const char *workers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_jb_inh_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return -1;
+    }
+    write_temp_file(tmp, "p/Base.java",
+                    "package p;\n\npublic class Base {\n"
+                    "    public void text() {}\n}\n");
+    write_temp_file(tmp, "p/Doc.java",
+                    "package p;\n\npublic class Doc extends Base {\n"
+                    "    public void text(String s) {}\n}\n");
+    write_temp_file(tmp, "q/Main.java",
+                    "package q;\n\nimport p.Doc;\n\npublic class Main {\n"
+                    "    void empty(Doc d) { d.text(); }\n"
+                    "    void single(Doc d) { d.text(\"x\"); }\n}\n");
+    for (int i = 0; i < pads; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "pad/Pad%02d.java", i);
+        snprintf(body, sizeof(body), "package pad;\npublic class Pad%02d { void p() {} }\n", i);
+        write_temp_file(tmp, name, body);
+    }
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", workers, 1);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/jb.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int run = p ? cbm_pipeline_run(p) : -1;
+    saved ? cbm_setenv("CBM_WORKERS", saved, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved);
+    int wrong = -1;
+    cbm_store_t *s = run == 0 ? cbm_store_open_path(db_path) : NULL;
+    if (s) {
+        const char *project = cbm_pipeline_project_name(p);
+        int base = count_calls_with(s, project, ".Main.empty", ".Base.text", NULL);
+        int doc = count_calls_with(s, project, ".Main.empty", ".Doc.text", NULL);
+        int single = count_calls_with(s, project, ".Main.single", ".Doc.text", NULL);
+        wrong = (base != 1) + (doc != 0) + (single != 1);
+        if (wrong) {
+            printf("  [workers %s] empty->Base.text %d, empty->Doc.text %d, single->Doc.text %d\n",
+                   workers, base, doc, single);
+        }
+        cbm_store_close(s);
+    }
+    if (p) {
+        cbm_pipeline_free(p);
+    }
+    th_rmtree(tmp);
+    return wrong;
+}
+
+TEST(pipeline_java_inherited_overload_across_files) {
+    ASSERT_EQ(jb_inherited_overload_case(0, "1"), 0);
+    ASSERT_EQ(jb_inherited_overload_case(60, "4"), 0);
+    PASS();
+}
+
 /* Second half of SUITE(pipeline), split at the ~50%-runtime boundary so both
  * halves execute concurrently across CI shards without
  * leaving a single long-tail pipeline process on Windows/MSan/TSan. */
 SUITE(pipeline_d) {
+    RUN_TEST(pipeline_java_inherited_overload_across_files);
     RUN_TEST(pipeline_lsp_index_find_agrees_with_the_matcher);
     RUN_TEST(pipeline_lsp_index_built_without_tail_asks_the_matcher);
     RUN_TEST(pipeline_lsp_index_own_caller_disagreement_ends_the_lookup);

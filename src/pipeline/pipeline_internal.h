@@ -3055,8 +3055,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      the name, so a builtin such as count() does not reach a method count
  *      (extract_calls.c, registry.c). An index built without this holds such
  *      edges for its unchanged files, so it rebuilds once on upgrade.
+ *  102: Java: `this.x` is the field and never a parameter or local of the name
+ *      (#3709), a call goes to an inherited overload when the nearer class has
+ *      none of that number of arguments (#3695), and pattern variables have
+ *      their types (#3721). An index built before holds other edges for its
+ *      unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 101 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 102 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
