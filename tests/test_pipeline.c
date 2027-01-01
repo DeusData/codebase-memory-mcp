@@ -60908,17 +60908,20 @@ static int check_cpp_receiver_scopes(bool parallel) {
         {"info_use.cpp", "#include \"info.h\"\nvoid UseInfo(const Info& i) { i.meter().inc(); }\n"},
         /* One name, two meanings in one file. */
         {"parts.h", ONCE "namespace right { class Part { public: void spin() {} }; }\n"
-                         "namespace left { class Part { public: void stop() {} }; }\n"},
+                         "namespace wrong { class Part { public: void stop() {} }; }\n"},
         {"parts_use.cpp", "#include \"parts.h\"\n"
-                          "namespace left { void TryLeft(Part& p) { p.spin(); } }\n"
+                          "namespace wrong { void TryWrong(Part& p) { p.spin(); } }\n"
                           "namespace right { void UseRight(Part& p) { p.spin(); } }\n"},
-        {"parts_late.cpp", "#include \"parts.h\"\nvoid TryEarly(Part& p) { p.spin(); }\n"
-                           "using namespace right;\nvoid UseLate(Part& p) { p.spin(); }\n"},
+        {"all_parts.h", ONCE "#include \"parts.h\"\n"},
+        {"parts_late.cpp", "#include \"all_parts.h\"\nvoid TryEarly(Part& p) { p.spin(); }\n"
+                           "void UseLate() { using namespace right; Part p; p.spin(); }\n"},
         /* What a source file declares it keeps for itself, nested or not; what a
          * module exports it does not. */
         {"probe.cpp", "struct Probe { void read() {} };\nvoid own(Probe& p) { p.read(); }\n"},
         {"probe_use.cpp", "void UseProbe(Probe& p) { p.read(); }\n"},
-        {"sluice.cpp", "namespace dam { class Gate { public: void lift() {} };\n"
+        {"lock.h", ONCE "namespace dam { class Lock { public: void lift() {} }; }\n"},
+        {"sluice.cpp", "#include \"lock.h\"\nstruct Hoist { void lift() {} };\n"
+                       "namespace dam { class Gate : public Lock {};\n"
                        "class Dam { Gate* gate_; void UseGate() { gate_->lift(); } }; }\n"},
         {"aa/gate.h", ONCE "class Gate { public: void lift() {} };\n"},
         {"probe_named.cpp", "struct Probe;\nvoid UseNamed(Probe& p) { p.read(); }\n"},
@@ -60997,12 +61000,13 @@ static int check_cpp_receiver_scopes(bool parallel) {
         {".UseProxy", ".count", "proxy.arrow.proxy.Schema.count"},
         {".UseInfo", ".meter", NULL},
         {".UseInfo", ".inc", "info.Meter.inc"},
-        {".TryLeft", ".spin", NULL},
+        {".TryWrong", ".spin", NULL},
         {".UseRight", ".spin", "parts.right.Part.spin"},
+        {".TryEarly", ".spin", NULL},
         {".UseLate", ".spin", "parts.right.Part.spin"},
         {".own", ".read", "probe.Probe.read"},
         {".UseProbe", ".read", NULL},
-        {".UseGate", ".lift", "sluice.dam.Gate.lift"},
+        {".UseGate", ".lift", "lock.dam.Lock.lift"},
         {".UseNamed", ".read", "probe.Probe.read"},
         {".UseValve", ".turn", "valve.Valve.turn"},
         {".UseInit", ".make", "txt.init.inc.Init.make"},
