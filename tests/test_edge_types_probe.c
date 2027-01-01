@@ -770,6 +770,51 @@ TEST(calls_jsx_of_the_files_own_constant) {
     PASS();
 }
 
+/* `<App />` outside of every function: in `render(..)`, as a constant, in a route table, in
+ * a wrapped component, in the same file as its constant. The source is the module, or the
+ * member or field that holds it. An object is used, a parameter hides the component, and
+ * names that are not there, a package's and HTML's have no edge. */
+TEST(calls_jsx_outside_of_functions) {
+#define ET_UI "import { App, Shown, Obj } from './ui';\n"
+    static const EtFile files[] = {
+        {"ui/parts.tsx", "import { wrap } from 'lib';\nexport function App() { return <i />; }\n"
+                         "export const Obj = wrap(() => <b />);\n"
+                         "export default function Main() { return <i />; }\n"},
+        {"ui/index.ts", "export { App, App as Shown, Obj } from './parts';\n"},
+        {"other.tsx", "export function Shown() { return <u />; }\n"
+                      "export function Gone() { return <u />; }\n"
+                      "export function Q() { return <u />; }\n"},
+        {"main.tsx", ET_UI "createRoot(document.body).render(<Strict><App /></Strict>);\n"},
+        {"routes.tsx", ET_UI "export const r = [{ element: <Shown /> }, { element: <Obj /> }];\n"},
+        {"constant.tsx", "import Any from './ui/parts';\nexport const shown = <Any />;\n"},
+        {"renamed.tsx", "import { App as Q } from './ui';\nmount(<Q />);\n"},
+        {"wrapped.tsx", ET_UI "export const W = wrap(() => <App />);\n"},
+        {"member.tsx", ET_UI "export const page = { body: { render() { return <App />; } } };\n"},
+        {"field.tsx", ET_UI "export class Panel { field = () => <App />; }\n"},
+        {"same.tsx", "const Root = () => <i />;\nmount(<Root />);\n"},
+        {"hidden.tsx", ET_UI "items.map((App) => <App />);\n"},
+        {"none.tsx", "import { Gone } from './ui';\nimport { App } from '@x/ui';\n"
+                     "mount(<div><Gone /><App /></div>);\n"},
+    };
+#undef ET_UI
+    static const EtLink calls[] = {
+        {"main.tsx", "main.tsx", "ui/parts.tsx", "App"},
+        {"routes.tsx", "routes.tsx", "ui/parts.tsx", "App"},
+        {"constant.tsx", "constant.tsx", "ui/parts.tsx", "Main"},
+        {"renamed.tsx", "renamed.tsx", "ui/parts.tsx", "App"},
+        {"wrapped.tsx", "wrapped.tsx", "ui/parts.tsx", "App"},
+        {"member.tsx", "render", "ui/parts.tsx", "App"},
+        {"field.tsx", "field", "ui/parts.tsx", "App"},
+        {"same.tsx", "same.tsx", "same.tsx", "Root"},
+    };
+    static const EtLink uses[] = {
+        {"routes.tsx", "routes.tsx", "ui/parts.tsx", "Obj"},
+        {"field.tsx", "field.tsx", "field.tsx", "field"},
+    };
+    ASSERT_TRUE(et_tsx_edges(files, ET_COUNT(files), calls, ET_COUNT(calls), uses, ET_COUNT(uses)));
+    PASS();
+}
+
 /* A bare element names what it uses. Where that is an object, as wrappers give one, no
  * call can be drawn, and the use stays. */
 TEST(usage_jsx_bare_element_without_a_call) {
@@ -3544,6 +3589,7 @@ SUITE(edge_types_probe) {
     RUN_TEST(usage_jsx_part_of_a_namespace_parallel);
     RUN_TEST(usage_jsx_part_outside_of_functions_sequential);
     RUN_TEST(usage_jsx_part_outside_of_functions_parallel);
+    RUN_TEST(calls_jsx_outside_of_functions);
     RUN_TEST(calls_jsx_of_the_files_own_constant);
     RUN_TEST(usage_jsx_bare_element_without_a_call);
     RUN_TEST(graphql_route_keyed_by_operation_name_issue598);
