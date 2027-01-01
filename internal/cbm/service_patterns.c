@@ -959,11 +959,14 @@ bool cbm_service_pattern_is_reporting(const char *callee_name) {
     /* What follows "log" in a name that writes one. Any other word is the
      * program's own verb: logIn, log_out, logWorkout. */
     static const char *const log_objects[] = {
-        "request",  "requests", "response", "responses", "event",   "events", "error",
-        "errors",   "err",      "warn",     "warning",   "info",    "debug",  "trace",
-        "notice",   "fatal",    "critical", "exception", "message", "msg",    "metric",
-        "metrics",  "action",   "access",   "line",      "entry",   "usage",  "page",
-        "pageview", "view",     "click",    "to",        "with",    NULL};
+        "request",  "requests",   "response", "responses", "event",   "events",  "error",
+        "errors",   "err",        "warn",     "warning",   "info",    "debug",   "trace",
+        "notice",   "fatal",      "critical", "exception", "message", "msg",     "metric",
+        "metrics",  "action",     "access",   "line",      "entry",   "usage",   "page",
+        "pageview", "view",       "click",    "to",        "with",    "url",     "route",
+        "path",     "navigation", "http",     "visit",     "hit",     "api",     "call",
+        "query",    "sql",        "status",   "result",    "start",   "success", "failure",
+        "audit",    "handler",    NULL};
     static const char *const metric_receivers[] = {"metrics",   "statsd", "analytics",
                                                    "telemetry", "gtag",   NULL};
     static const char *const metric_methods[] = {
