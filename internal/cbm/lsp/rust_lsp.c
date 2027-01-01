@@ -5923,6 +5923,8 @@ static void rust_process_function(RustLSPContext *ctx, TSNode func_node, const c
 
     const char *prefix = parent_qn ? parent_qn : ctx->module_qn;
     ctx->enclosing_func_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", prefix, name);
+    /* A hint that no closure took (`v.iter().any(is_big)`) is none for this body. */
+    ctx->pending_closure_param_type = NULL;
 
     CBMScope *saved = ctx->current_scope;
     ctx->current_scope = cbm_scope_push(ctx->arena, ctx->current_scope);

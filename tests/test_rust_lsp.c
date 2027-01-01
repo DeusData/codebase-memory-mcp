@@ -7677,6 +7677,34 @@ TEST(rustlsp_bodies_of_a_trait_are_walked) {
     PASS();
 }
 
+/* `any(is_big)` has no closure to take the element type it knows: that type is no hint
+ * for the closure of a later function. */
+TEST(rustlsp_closure_hint_ends_with_its_function) {
+    CBMFileResult *r =
+        extract_rust("pub struct Alpha;\n"
+                     "impl Alpha { pub fn describe(&self) -> u32 { 1 } }\n"
+                     "pub struct Beta;\n"
+                     "impl Beta { pub fn describe(&self) -> u32 { 2 } }\n"
+                     "pub fn is_big(b: &Beta) -> bool { true }\n"
+                     "pub fn with_alpha(f: impl Fn(&Alpha) -> u32) -> u32 { f(&Alpha) }\n"
+                     "pub fn by_path(v: Vec<Beta>) -> bool { v.iter().any(is_big) }\n"
+                     "pub fn later() -> u32 { with_alpha(|s| s.describe()) }\n"
+                     "pub trait Scan {\n"
+                     "    fn by_trait(&self, v: Vec<Beta>) -> bool { v.iter().any(is_big) }\n"
+                     "}\n"
+                     "pub fn after_trait() -> u32 { with_alpha(|s| s.describe()) }\n"
+                     "pub fn in_place(v: Vec<Beta>) -> bool { v.iter().any(|b| b.describe() > 1) }\n");
+    ASSERT_NOT_NULL(r);
+    int later = find_confident(&r->resolved_calls, "later", ".Beta.describe");
+    int after_trait = find_confident(&r->resolved_calls, "after_trait", ".Beta.describe");
+    int in_place = find_confident(&r->resolved_calls, "in_place", ".Beta.describe");
+    cbm_free_result(r);
+    ASSERT_LT(later, 0);
+    ASSERT_LT(after_trait, 0);
+    ASSERT_GTE(in_place, 0);
+    PASS();
+}
+
 /* ── C: real-world idiom corpus (compressed) ──────────────── */
 /*
  * RUST_LSP_FOLLOWUP §C asks for a real-corpus harness. The shell
@@ -8426,6 +8454,7 @@ void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_partial_hm_multi_var);
     RUN_TEST(rustlsp_partial_hm_tuple_return);
     RUN_TEST(rustlsp_bodies_of_a_trait_are_walked);
+    RUN_TEST(rustlsp_closure_hint_ends_with_its_function);
 
     /* FOLLOWUP C: real-world idiom corpus */
     RUN_TEST(rustlsp_followup_c_real_world_idioms);
