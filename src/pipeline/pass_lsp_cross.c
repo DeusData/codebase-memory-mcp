@@ -6987,10 +6987,6 @@ static bool pxc_project_crate(const CBMHashTable *pkgmap, const char *name) {
     return cbm_ht_get(pkgmap, name) || cbm_ht_get(pkgmap, alt);
 }
 
-/* A member crate's manifest (the package map keeps a Cargo package as the
- * module `<project>.<dir>.src.lib`): its registry dependencies join the
- * project's. A path dependency or one that names a crate of the project is
- * the project's own. */
 /* Collect the package map's modules (cbm_ht_foreach). */
 static void pxc_collect_module(const char *key, void *value, void *userdata) {
     (void)key;
@@ -7014,6 +7010,10 @@ static int pxc_module_cmp(const void *a, const void *b) {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
+/* A member crate's manifest (the package map keeps a Cargo package as the
+ * module `<project>.<dir>.src.lib`): its registry dependencies join the
+ * project's. A path dependency or one that names a crate of the project is
+ * the project's own. */
 static void pxc_merge_member_deps(pxc_member_deps_t *m, const char *qn) {
     const char *project = m->ctx->project_name;
     size_t plen = project ? strlen(project) : 0;
@@ -7108,6 +7108,7 @@ bool cbm_pxc_build_rust_manifest(const cbm_pipeline_ctx_t *ctx, CBMArena *marena
             pxc_merge_member_deps(members, members->modules[i]);
         }
     }
+    cbm_cargo_index_member_deps(root);
     if (!have && root->member_dep_count == 0) {
         return false;
     }
