@@ -17843,6 +17843,37 @@ TEST(clsp_bare_member_names_in_a_long_chain_of_bases) {
     PASS();
 }
 
+/* A search that ends at its limit says nothing for a class nearer to the one that has
+ * the member, also when that class has another base and was asked in between. */
+TEST(clsp_long_way_to_a_base_does_not_hide_the_short_one) {
+    enum { LEVELS = 61, FIRST = 10, SECOND = 20, CAP = 20000 };
+    char *src = malloc(CAP);
+    ASSERT_NOT_NULL(src);
+    int pos = snprintf(src, CAP, "struct L0 { int root; };\nstruct Plain {};\n");
+    for (int i = 1; i < LEVELS; i++) {
+        pos += snprintf(src + pos, (size_t)(CAP - pos), "struct L%d : L%d {};\n", i, i - 1);
+    }
+    pos += snprintf(src + pos, (size_t)(CAP - pos),
+                    "struct Mid : L%d, Plain {};\nstruct F0 : L%d {};\nstruct S0 : Mid {};\n",
+                    LEVELS - 1, LEVELS - 1);
+    for (int i = 1; i < SECOND; i++) {
+        pos += snprintf(src + pos, (size_t)(CAP - pos), "struct F%d : F%d {};\nstruct S%d : S%d {};\n",
+                        i, i - 1, i, i - 1);
+    }
+    (void)snprintf(src + pos, (size_t)(CAP - pos),
+                   "struct One : F%d { int one() { return root; } };\n"
+                   "struct Two : S%d { int two() { return root; } };\n"
+                   "struct Direct : Mid { int direct() { return root; } };\n",
+                   FIRST, SECOND - 1);
+    CBMFileResult *r = extract_cpp(src);
+    free(src);
+    ASSERT_NOT_NULL(r);
+    const int direct = count_field_rows(r, "Direct.direct", "L0.root");
+    cbm_free_result(r);
+    ASSERT_EQ(direct, 1);
+    PASS();
+}
+
 /* The steps taken for a name that no class has: `alone` levels of one class each, then
  * `shared` levels of two classes that have both classes below as bases. */
 static uint64_t member_search_steps(int alone, int shared) {
@@ -17948,6 +17979,7 @@ SUITE(c_lsp) {
     RUN_TEST(clsp_bare_member_names_are_looked_up_once);
     RUN_TEST(clsp_bare_member_names_walk_each_base_once);
     RUN_TEST(clsp_bare_member_names_in_a_long_chain_of_bases);
+    RUN_TEST(clsp_long_way_to_a_base_does_not_hide_the_short_one);
     RUN_TEST(clsp_many_levels_of_shared_bases);
     RUN_TEST(clsp_parameters_hide_the_member);
     RUN_TEST(clsp_notes_the_types_of_other_files);
