@@ -3147,6 +3147,61 @@ TEST(tool_get_file_outline_shows_doc_candidates_of_file_and_folders) {
     PASS();
 }
 
+/* A path the index does not hold is an error, a file it holds without matching
+ * declarations stays an empty outline. */
+TEST(tool_get_file_outline_rejects_path_outside_the_index) {
+    cbm_mcp_server_t *srv = setup_mcp_with_data();
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ(cbm_store_upsert_project(store, "outline-paths", "/tmp/outline-paths"), CBM_STORE_OK);
+    cbm_mcp_server_set_project(srv, "outline-paths");
+    cbm_node_t function = {.project = "outline-paths",
+                           .label = "Function",
+                           .name = "alpha",
+                           .qualified_name = "outline-paths.src.main.alpha",
+                           .file_path = "src/main.c",
+                           .start_line = 1,
+                           .end_line = 3};
+    ASSERT_GT(cbm_store_upsert_node(store, &function), 0);
+    cbm_node_t folder = {.project = "outline-paths",
+                         .label = "Folder",
+                         .name = "src",
+                         .qualified_name = "outline-paths.src",
+                         .file_path = "src"};
+    ASSERT_GT(cbm_store_upsert_node(store, &folder), 0);
+    ASSERT_EQ(cbm_store_upsert_file_hash(store, "outline-paths", "src/empty.c", "", 1, 0),
+              CBM_STORE_OK);
+
+    static const char *const missing[] = {
+        "{\"project\":\"outline-paths\",\"file_path\":\"src/mian.c\"}",
+        "{\"project\":\"outline-paths\",\"file_path\":\"src/mian.c\",\"format\":\"json\"}",
+        "{\"project\":\"outline-paths\",\"file_path\":\"src/mian.c\",\"offset\":5}",
+        "{\"project\":\"outline-paths\",\"file_path\":\"src\"}",
+    };
+    for (size_t i = 0; i < sizeof(missing) / sizeof(missing[0]); i++) {
+        char *response = cbm_mcp_handle_tool(srv, "get_file_outline", missing[i]);
+        ASSERT_NOT_NULL(response);
+        ASSERT_NOT_NULL(strstr(response, "file not in the index"));
+        ASSERT_NOT_NULL(strstr(response, "\"isError\":true"));
+        free(response);
+    }
+
+    static const char *const held[] = {
+        "{\"project\":\"outline-paths\",\"file_path\":\"src/empty.c\"}",
+        "{\"project\":\"outline-paths\",\"file_path\":\"src/main.c\",\"labels\":[\"Class\"]}",
+    };
+    for (size_t i = 0; i < sizeof(held) / sizeof(held[0]); i++) {
+        char *response = cbm_mcp_handle_tool(srv, "get_file_outline", held[i]);
+        ASSERT_NOT_NULL(response);
+        ASSERT_NOT_NULL(strstr(response, "total: 0"));
+        ASSERT_NULL(strstr(response, "\"isError\":true"));
+        free(response);
+    }
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 TEST(tool_get_file_outline_validates_json_path_limit_and_cancel_issue469) {
     cbm_mcp_server_t *srv = setup_mcp_with_data();
     cbm_store_t *store = cbm_mcp_server_store(srv);
@@ -36557,6 +36612,7 @@ SUITE(mcp) {
     RUN_TEST(tool_compare_graphs_cancel_and_readonly_handles_release_issue525);
     RUN_TEST(tool_get_file_outline_returns_bounded_filtered_columnar_rows_issue469);
     RUN_TEST(tool_get_file_outline_shows_doc_candidates_of_file_and_folders);
+    RUN_TEST(tool_get_file_outline_rejects_path_outside_the_index);
     RUN_TEST(tool_get_file_outline_validates_json_path_limit_and_cancel_issue469);
     RUN_TEST(tool_search_graph_basic);
     RUN_TEST(tool_search_graph_exclude_test_callers);

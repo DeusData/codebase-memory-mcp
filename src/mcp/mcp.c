@@ -18755,6 +18755,30 @@ static bool file_outline_request_cancelled(void *context) {
     return mcp_request_cancelled((const cbm_mcp_server_t *)context);
 }
 
+/* Whether the index holds this file at all: an empty outline of a file it holds
+ * means "no declarations here", of any other path it means "wrong path". A
+ * failed read counts as held, so it is never reported as a missing file. */
+static bool file_outline_path_indexed(cbm_store_t *store, const char *project,
+                                      const char *file_path) {
+    cbm_file_hash_t hash = {0};
+    int rc = cbm_store_get_file_hash(store, project, file_path, &hash);
+    cbm_store_clear_file_hash(&hash);
+    if (rc != CBM_STORE_NOT_FOUND) {
+        return true;
+    }
+    /* Not every index records hashes, but the nodes of a file name it too. So
+     * does a Folder node with its own path, and a folder is not a file. */
+    cbm_node_t *nodes = NULL;
+    int count = 0;
+    bool held =
+        cbm_store_find_nodes_by_file(store, project, file_path, &nodes, &count) != CBM_STORE_OK;
+    for (int i = 0; i < count && !held; i++) {
+        held = !nodes[i].label || strcmp(nodes[i].label, "Folder") != 0;
+    }
+    cbm_store_free_nodes(nodes, count);
+    return held;
+}
+
 static char *handle_get_file_outline(cbm_mcp_server_t *srv, const char *args) {
     const char *args_text = args ? args : "{}";
     yyjson_doc *args_doc = yyjson_read(args_text, strlen(args_text), 0);
@@ -18891,6 +18915,16 @@ static char *handle_get_file_outline(cbm_mcp_server_t *srv, const char *args) {
                                        true);
         }
         return cbm_mcp_text_result("get_file_outline query failed", true);
+    }
+    if (total == 0 && !file_outline_path_indexed(store, project, normalized_path)) {
+        cbm_store_free_file_outline(rows, row_count);
+        safe_free(project);
+        yyjson_doc_free(args_doc);
+        return cbm_mcp_text_result(
+            "file not in the index: file_path must be the exact repository-relative path. Use "
+            "search_graph(file_pattern=\"...\") to find it, or check_index_coverage to see why an "
+            "existing file is missing.",
+            true);
     }
 
     char *payload = NULL;
