@@ -218,6 +218,13 @@ static inline bool cbm_pipeline_usage_allows_semantic_reference(const CBMUsage *
                                   strcmp(resolved->strategy, "lsp_ts_jsx_part") == 0);
 }
 
+/* The call of a JS/TS element, `<App />`. It renders a component and is never a request, a
+ * route or a remote operation, whatever library the component's path reminds of. */
+static inline bool cbm_pipeline_call_is_an_element(const CBMCall *call, CBMLanguage lang) {
+    return call->requires_lsp_resolution &&
+           (lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX);
+}
+
 /* A blocked module value can still retain an ordinary edge to a same-named
  * non-callable declaration, but it must never fall back to an executable
  * declaration. A local lexical shadow rejects every raw-name fallback because

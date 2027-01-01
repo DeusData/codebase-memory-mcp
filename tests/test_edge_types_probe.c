@@ -868,6 +868,24 @@ TEST(calls_jsx_once_for_an_element) {
     PASS();
 }
 
+/* An element renders a component: it is no GraphQL operation because the component lies in a
+ * folder named like a library, nor a remote call because of its name. */
+TEST(calls_jsx_whatever_the_path_reminds_of) {
+    static const EtFile files[] = {
+        {"src/gql/panel.tsx", "export function Panel() { return <i />; }\n"
+                              "export function UserServiceClient() { return <i />; }\n"},
+        {"app.tsx", "import { Panel, UserServiceClient } from './src/gql/panel';\n"
+                    "mount(<Panel />);\n"
+                    "export function inside() { return <Panel />; }\n"
+                    "export function client() { return <UserServiceClient />; }\n"},
+    };
+    static const EtLink calls[] = {{"app.tsx", "app.tsx", "src/gql/panel.tsx", "Panel"},
+                                   {"app.tsx", "inside", "src/gql/panel.tsx", "Panel"},
+                                   {"app.tsx", "client", "src/gql/panel.tsx", "UserServiceClient"}};
+    ASSERT_TRUE(et_tsx_edges(files, ET_COUNT(files), calls, 3, NULL, 0));
+    PASS();
+}
+
 /* A bare element names what it uses. Where that is an object, as wrappers give one, no
  * call can be drawn, and the use stays. */
 TEST(usage_jsx_bare_element_without_a_call) {
@@ -3642,6 +3660,7 @@ SUITE(edge_types_probe) {
     RUN_TEST(usage_jsx_part_of_a_namespace_parallel);
     RUN_TEST(usage_jsx_part_outside_of_functions_sequential);
     RUN_TEST(usage_jsx_part_outside_of_functions_parallel);
+    RUN_TEST(calls_jsx_whatever_the_path_reminds_of);
     RUN_TEST(calls_jsx_once_for_an_element);
     RUN_TEST(calls_jsx_of_a_class);
     RUN_TEST(calls_jsx_outside_of_functions);
