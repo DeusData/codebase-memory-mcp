@@ -350,6 +350,29 @@ static const cbm_gbuf_node_t *pc_module_var(const cbm_gbuf_t *gbuf, const char *
                : NULL;
 }
 
+/* Whether the file `rel` imports `local` straight from the module `target`, not through
+ * another file that passes it on. */
+static bool pc_imports_straight_from(const cbm_gbuf_t *gbuf, const char *project, const char *rel,
+                                     const char *local, const cbm_gbuf_node_t *target) {
+    const cbm_gbuf_node_t *file = cbm_pipeline_file_node(gbuf, project, rel);
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    char binds[CBM_SZ_256];
+    int n = snprintf(binds, sizeof(binds), "\"local_name\":\"%s\"", local);
+    if (!file || !target->file_path || n <= 0 || (size_t)n >= sizeof(binds) ||
+        cbm_gbuf_find_edges_by_source_type(gbuf, file->id, "IMPORTS", &edges, &count) != 0) {
+        return false;
+    }
+    for (int i = 0; i < count; i++) {
+        const cbm_gbuf_node_t *to = cbm_gbuf_find_by_id(gbuf, edges[i]->target_id);
+        if (to && to->file_path && strcmp(to->file_path, target->file_path) == 0 &&
+            edges[i]->properties_json && strstr(edges[i]->properties_json, binds)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Resolve the binding `recv` names in the calling file to a client node:
  * a same-file declaration first, then its ES import (default import → the
  * module's default export; named import → that module's Variable). */
@@ -388,7 +411,14 @@ static bool pc_receiver_client_base(const cbm_gbuf_t *gbuf, const char *project,
             return false;
         }
         if (imp->is_default) {
-            return pc_node_is_http_client(t, base, base_sz);
+            /* Behind an index, `export { client as default }` is no default export of the
+             * module. When its own is another client, nothing here says which one is meant. */
+            char named[CBM_SZ_256];
+            return pc_node_is_http_client(t, base, base_sz) &&
+                   (!pc_node_is_http_client(pc_module_var(gbuf, project, t->file_path, recv), named,
+                                            sizeof(named)) ||
+                    strcmp(named, base) == 0 ||
+                    pc_imports_straight_from(gbuf, project, rel, recv, t));
         }
         return pc_node_is_http_client(pc_module_var(gbuf, project, t->file_path, recv), base,
                                       base_sz);

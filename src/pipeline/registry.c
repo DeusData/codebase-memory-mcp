@@ -638,12 +638,25 @@ static CBM_TLS CBMHashTable *_resolve_cache = NULL;
 static CBM_TLS const cbm_gbuf_t *_caller_graph = NULL;
 static CBM_TLS const char *_caller_file = NULL;
 
+/* JS/TS: the names by which the calling file's imports bind a whole module, built on the
+ * first question (js_import_is_module) and borrowed from the file's result. */
+static CBM_TLS CBMHashTable *_js_module_names = NULL;
+static CBM_TLS const CBMFileResult *_js_module_names_of = NULL;
+
+static void js_module_names_drop(void) {
+    cbm_ht_free(_js_module_names);
+    _js_module_names = NULL;
+    _js_module_names_of = NULL;
+}
+
 void cbm_registry_caller_file_begin(const cbm_gbuf_t *gbuf, const char *rel_path) {
+    js_module_names_drop();
     _caller_graph = rel_path ? gbuf : NULL;
     _caller_file = gbuf ? rel_path : NULL;
 }
 
 void cbm_registry_caller_file_end(void) {
+    js_module_names_drop();
     _caller_graph = NULL;
     _caller_file = NULL;
 }
@@ -3551,6 +3564,91 @@ static bool js_module_matches(const char *rel, const char *path, const char *tar
            !strcmp(tail, ".mjs") || !strcmp(tail, ".tsx") || !strcmp(tail, ".jsx");
 }
 
+/* A bare `describe()` whose name nothing in the file binds is a global. It
+ * never names a member: that takes a receiver, or a binding that holds the
+ * member (`const { take } = api`). So no name guess stands on one (#1355). */
+static bool js_unbound_call_names_member(const cbm_registry_t *r, const CBMCall *call,
+                                         const cbm_resolution_t *res) {
+    if (!call->js_callee_unbound || !weak_short_name_strategy(res->strategy)) {
+        return false;
+    }
+    const char *label = cbm_registry_label_of(r, res->qualified_name);
+    return label && (strcmp(label, "Method") == 0 || strcmp(label, "Field") == 0);
+}
+
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+static _Atomic uint64_t g_js_module_name_work;
+uint64_t cbm_registry_test_js_module_name_work(void) {
+    return atomic_load_explicit(&g_js_module_name_work, memory_order_relaxed);
+}
+#define JS_MODULE_NAME_WORK() \
+    atomic_fetch_add_explicit(&g_js_module_name_work, 1, memory_order_relaxed)
+#else
+#define JS_MODULE_NAME_WORK() ((void)0)
+#endif
+
+static bool js_binds_module(const CBMImport *imp) {
+    return imp->local_name && !imp->is_default && (!imp->member || !imp->member[0]);
+}
+
+/* Whether an import of the file binds `local` to a whole module. Every import is looked at
+ * once per file, not once per call; outside of a declared calling file, or without memory,
+ * once per question. */
+static bool js_import_is_module(const CBMFileResult *file, const char *local) {
+    const CBMImportArray *imports = &file->imports;
+    JS_MODULE_NAME_WORK();
+    if (_caller_file && _js_module_names_of != file) {
+        js_module_names_drop();
+        _js_module_names = cbm_ht_create(CBM_SZ_16);
+        bool ok = _js_module_names != NULL;
+        for (int i = 0; ok && i < imports->count; i++) {
+            const CBMImport *imp = &imports->items[i];
+            JS_MODULE_NAME_WORK();
+            if (js_binds_module(imp)) {
+                cbm_ht_set(_js_module_names, imp->local_name, (void *)imp->local_name);
+                ok = cbm_ht_has(_js_module_names, imp->local_name);
+            }
+        }
+        _js_module_names_of = ok ? file : NULL;
+    }
+    if (_js_module_names_of == file) {
+        return cbm_ht_has(_js_module_names, local);
+    }
+    for (int i = 0; i < imports->count; i++) {
+        JS_MODULE_NAME_WORK();
+        if (js_binds_module(&imports->items[i]) &&
+            strcmp(imports->items[i].local_name, local) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* `Logger.create()` with the class Logger of the imported module: what the import map
+ * finds beside Logger in that module is no member of it. */
+static bool js_names_neighbour(const cbm_registry_t *r, const CBMCall *call,
+                               const CBMFileResult *file, const cbm_resolution_t *res,
+                               const char **keys, const char **vals, int count) {
+    const char *dot = call->callee_name ? strchr(call->callee_name, '.') : NULL;
+    size_t n = dot ? (size_t)(dot - call->callee_name) : 0;
+    char local[CBM_SZ_256];
+    if (n == 0 || n >= sizeof(local) || strncmp(res->strategy, "import_map", 10) != 0) {
+        return false;
+    }
+    memcpy(local, call->callee_name, n);
+    local[n] = '\0';
+    const char *module = import_map_lookup(local, keys, vals, count);
+    char own[CBM_SZ_512];
+    int len = module ? snprintf(own, sizeof(own), "%s.%s", module, local) : 0;
+    const char *label = len > 0 && (size_t)len < sizeof(own) ? cbm_registry_label_of(r, own) : NULL;
+    if (!label || strcmp(label, "Class") != 0 ||
+        (strncmp(res->qualified_name, own, (size_t)len) == 0 && res->qualified_name[len] == '.')) {
+        return false;
+    }
+    /* not for the module itself, under the name of something in it */
+    return !js_import_is_module(file, local);
+}
+
 /* A file-level match cannot see a shadowing local. A destructured member
  * can keep a name guess only in its producer's own module (#3213). Never
  * veto a semantic answer, such as a method on a typed return value. */
@@ -3559,8 +3657,14 @@ bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const
                                 const cbm_resolution_t *res, const char **keys, const char **vals,
                                 int count) {
     int index = call->js_producer_call;
-    if ((!index && !call->callee_is_locally_bound) || !js_ts_family(lang) || !res->qualified_name ||
-        !res->strategy) {
+    if (!js_ts_family(lang) || !res->qualified_name || !res->strategy) {
+        return false;
+    }
+    if (js_unbound_call_names_member(r, call, res) ||
+        js_names_neighbour(r, call, file, res, keys, vals, count)) {
+        return true;
+    }
+    if (!index && !call->callee_is_locally_bound) {
         return false;
     }
     bool same_file = strcmp(res->strategy, "same_module") == 0;
@@ -3601,8 +3705,15 @@ bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const
     if (!dot)
         return true;
     size_t len = (size_t)(dot - res->qualified_name);
-    if (module)
-        return strlen(module) != len || memcmp(res->qualified_name, module, len) != 0;
+    if (module) {
+        /* The producer's module, or the producer: an import through another file, or
+         * under another name, holds the definition (pxc_ts_barrel_value). */
+        size_t n = strlen(module);
+        const char *leaf =
+            n != len && cbm_registry_label_of(r, module) ? strrchr(module, '.') : NULL;
+        n = leaf ? (size_t)(leaf - module) : n;
+        return n != len || memcmp(res->qualified_name, module, len) != 0;
+    }
     return !same_file || !same_module_candidate(r, res->qualified_name, len, producer);
 }
 

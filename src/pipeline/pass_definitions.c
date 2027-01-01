@@ -1006,6 +1006,7 @@ static int create_import_edges_for_file(cbm_pipeline_ctx_t *ctx, const CBMFileRe
                 count++;
             }
         }
+        cbm_pxc_ts_barrels_request_namespace_calls(barrels, result);
     }
     free(file_qn);
     return count;

@@ -362,7 +362,8 @@ static bool go_load_kept_interfaces(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node
             kept[n++] = iface->id;
         }
     }
-    bool ok = n == 0 || ctx->load_standin_edges(ctx->standin_ud, ctx->gbuf, kept, n) >= 0;
+    static const char *const types[] = {"DEFINES_METHOD", NULL};
+    bool ok = n == 0 || ctx->load_standin_edges(ctx->standin_ud, ctx->gbuf, types, kept, n) >= 0;
     cbm_free(CBM_MEM_CLASS_SEMANTIC, kept);
     return ok;
 }
@@ -1204,7 +1205,8 @@ static bool ovr_load_kept_ancestors(cbm_pipeline_ctx_t *ctx, const ovr_id_list_t
         }
         ovr_ids_normalize(&seen);
         if (ok && kept.count > 0) {
-            ok = ctx->load_standin_edges(ctx->standin_ud, gb, kept.ids, kept.count) >= 0;
+            static const char *const types[] = {"INHERITS", "IMPLEMENTS", "DEFINES_METHOD", NULL};
+            ok = ctx->load_standin_edges(ctx->standin_ud, gb, types, kept.ids, kept.count) >= 0;
         }
         level.count = 0;
         for (int i = 0; i < fresh.count && ok; i++) {

@@ -1661,27 +1661,6 @@ static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
     }
 }
 
-/* The staging store a repair reads stand-in edges from (ctx.load_standin_edges). */
-typedef struct {
-    cbm_store_t *store;
-    const char *project;
-    const cbm_delta_saved_edge_t *snapshot; /* edges the purge took into the closure */
-    int snapshot_count;
-} incr_standin_src_t;
-
-static int incr_load_standin_edges(const void *ud, cbm_gbuf_t *gb, const int64_t *node_ids,
-                                   int count) {
-    const incr_standin_src_t *src = (const incr_standin_src_t *)ud;
-    if (!src) {
-        return -1;
-    }
-    int stored = cbm_delta_load_standin_edges(src->store, src->project, gb, node_ids, count);
-    int inbound = stored < 0 ? -1
-                             : cbm_delta_load_standin_snapshot_edges(
-                                   src->snapshot, src->snapshot_count, gb, node_ids, count);
-    return inbound < 0 ? -1 : stored + inbound;
-}
-
 static void seed_order_visitor(const cbm_gbuf_node_t *node, void *userdata) {
     seed_order_t *order = userdata;
     if (order->failed || !incr_label_is_registry_symbol(node->label)) {
@@ -3553,16 +3532,20 @@ static bool index_walk_pass_on(void *ud, const char *name, size_t n) {
     return !w->failed;
 }
 
-/* The string property `key` ("\"x\":\"") of an edge. *whole is false when it has
- * an escape, which is not decoded here. */
+/* The string property `key` ("\"x\":\"") of an edge, a string name (`x as "y"`)
+ * without its quotes. *whole is false when it has an escape, which is not
+ * decoded here. */
 static const char *index_walk_prop(const char *props, const char *key, size_t *n, bool *whole) {
     const char *text = strstr(props, key);
     if (!text) {
         return NULL;
     }
     text += strlen(key);
-    *n = strcspn(text, "\"\\");
-    *whole = *whole && text[*n] == '"';
+    const char *quote = strncmp(text, "\\\"", PAIR_LEN) == 0 ? "\\\"" : text[0] == '\'' ? "'" : "";
+    text += strlen(quote);
+    *n = strcspn(text, "'\"\\");
+    const char *end = text + *n;
+    *whole = *whole && strncmp(end, quote, strlen(quote)) == 0 && end[strlen(quote)] == '"';
     return text;
 }
 
@@ -3602,10 +3585,13 @@ static void index_walk_edge(void *ud, const char *path, const char *props) {
         w->failed = true;
         return;
     }
-    if (!whole || (cbm_doclink_ts_imported_name(w->scope, local, local_len, &imported, &len) &&
-                   index_walk_has(w, imported, len))) {
+    bool found = whole && cbm_doclink_ts_imported_name(w->scope, local, local_len, &imported, &len);
+    bool space = found && !imported; /* `import * as Ns`: `Ns.x` can be any of them */
+    if (!whole || space || (found && index_walk_has(w, imported, len))) {
         cbm_ht_set(w->importers, row->rel_path, (void *)row->rel_path);
-        (void)cbm_doclink_ts_public_names(w->scope, local, local_len, index_walk_pass_on, w);
+        if (!space) {
+            (void)cbm_doclink_ts_public_names(w->scope, local, local_len, index_walk_pass_on, w);
+        }
     }
 }
 
@@ -5046,7 +5032,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_arena_init_lazy(&decl_arena, CBM_SZ_4K);
     const char **decl_files = NULL;
     int decl_count = 0;
-    struct CBMTsBarrelStore *barrel_store = NULL; /* the barrel walk's stored edges */
+    cbm_delta_standin_src_t standin_src = {0};
 
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     if (cbm_delta_stage_clone(db_path, &stage) != 0) {
@@ -5256,16 +5242,9 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     }
     include_universe = cbm_include_universe_new(files, file_count);
     python_packages = cbm_python_packages_new(files, file_count);
-    /* The proxies carry no edges: a barrel walk from a re-parsed importer
-     * reads those of the unchanged files from the store. */
-    barrel_store = cbm_delta_barrel_store_new(staging, project, gbuf, snapshot, snapshot_count);
-    if (!barrel_store) {
+    if (!cbm_delta_standin_src_init(&standin_src, staging, project, snapshot, snapshot_count)) {
         goto out;
     }
-    incr_standin_src_t standin_src = {.store = staging,
-                                      .project = project,
-                                      .snapshot = snapshot,
-                                      .snapshot_count = snapshot_count};
     cbm_pipeline_ctx_t ctx = {
         .include_universe = include_universe,
         .python_packages = python_packages,
@@ -5296,8 +5275,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         .build_decl_count = decl_count,
         .stem_marks = &stem_marks,
         .envjoin_base = &envjoin_base,
-        .ts_barrel_store = barrel_store,
-        .load_standin_edges = incr_load_standin_edges,
+        .load_standin_edges = cbm_delta_load_standin_edges,
         .standin_ud = &standin_src,
         .standin_max_id = max_db_id,
     };
@@ -5317,10 +5295,6 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
 
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     int phase_rc = run_extract_resolve(&ctx, changed_files, ci, &cr);
-    /* Its only reader, the barrel walk, ran inside the resolve. */
-    cbm_delta_barrel_store_free(barrel_store);
-    barrel_store = NULL;
-    ctx.ts_barrel_store = NULL;
     if (phase_rc == 0) {
         phase_rc = cbm_pipeline_pass_k8s(&ctx, changed_files, ci);
     }
@@ -5643,7 +5617,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_log_info("incremental.done_delta", "elapsed_ms", itoa_buf((int)elapsed_ms(t0)));
 
 out:
-    cbm_delta_barrel_store_free(barrel_store); /* before the store it reads closes */
+    cbm_delta_standin_src_free(&standin_src);
     if (staging) {
         cbm_store_close(staging);
     }
@@ -6230,14 +6204,17 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     ctx.build_decl_count = decl_count;
     /* The purge took the re-exports of unchanged barrels into re-parsed files
      * out of this graph, and they are re-linked only after the resolve: the
-     * barrel walk reads them from the snapshot. */
-    struct CBMTsBarrelStore *barrel_store =
-        cbm_delta_barrel_store_new(NULL, project, existing, edge_cap.items, edge_cap.count);
-    ctx.ts_barrel_store = barrel_store;
-    int phase_rc =
-        barrel_store ? run_extract_resolve(&ctx, changed_files, ci, NULL) : CBM_NOT_FOUND;
-    cbm_delta_barrel_store_free(barrel_store);
-    ctx.ts_barrel_store = NULL;
+     * barrel walk reads them from the snapshot. No node stands in for another
+     * here (standin_max_id 0). */
+    cbm_delta_standin_src_t standin_src;
+    int phase_rc = CBM_NOT_FOUND;
+    if (cbm_delta_standin_src_init(&standin_src, NULL, project, edge_cap.items, edge_cap.count)) {
+        ctx.load_standin_edges = cbm_delta_load_standin_edges;
+        ctx.standin_ud = &standin_src;
+        phase_rc = run_extract_resolve(&ctx, changed_files, ci, NULL);
+        ctx.load_standin_edges = NULL;
+    }
+    cbm_delta_standin_src_free(&standin_src);
     if (phase_rc == 0) {
         phase_rc = cbm_pipeline_pass_k8s(&ctx, changed_files, ci);
     }
