@@ -2445,6 +2445,8 @@ static TSNode js_bare_value(TSNode value) {
     return value;
 }
 
+static bool js_next_node(TSTreeCursor *cursor, bool descend);
+
 static bool js_same_text(const CBMExtractCtx *ctx, TSNode a, TSNode b) {
     uint32_t length = ts_node_end_byte(a) - ts_node_start_byte(a);
     return ts_node_end_byte(b) - ts_node_start_byte(b) == length &&
@@ -2453,39 +2455,38 @@ static bool js_same_text(const CBMExtractCtx *ctx, TSNode a, TSNode b) {
 }
 
 /* Whether the constant `name` is a component of its own: its value is a function or a class, or
- * wraps one of that same name, which the graph holds under it
- * (`const Row = memo(forwardRef(function Row() {..}))`). */
+ * wraps or chooses one of that same name, which the graph holds under it
+ * (`const Row = memo(forwardRef(function Row() {..}))`). One pass over the calls of the value
+ * and their arguments, at any depth, into no body. */
 static bool js_value_is_component(CBMExtractCtx *ctx, TSNode value, TSNode name) {
     static const char *const components[] = {"arrow_function", "function_expression",
                                              "generator_function", "class", NULL};
-    enum { JS_WRAPPER_DEPTH = 4, JS_WRAPPER_ARGUMENTS = 4 };
+    static const char *const calls[] = {"call_expression",
+                                        "arguments",
+                                        "parenthesized_expression",
+                                        "as_expression",
+                                        "satisfies_expression",
+                                        "non_null_expression",
+                                        "ternary_expression",
+                                        "binary_expression",
+                                        NULL};
     value = js_bare_value(value);
-    if (!ts_node_is_null(value) && kind_in_exact_set(ts_node_type(value), components)) {
-        return true;
+    if (ts_node_is_null(value) || kind_in_exact_set(ts_node_type(value), components)) {
+        return !ts_node_is_null(value);
     }
-    for (int depth = 0; depth < JS_WRAPPER_DEPTH && !ts_node_is_null(value); depth++) {
-        TSNode inner = {0};
-        TSNode args = strcmp(ts_node_type(value), "call_expression") == 0
-                          ? ts_node_child_by_field_name(value, TS_FIELD("arguments"))
-                          : inner;
-        for (uint32_t i = 0; !ts_node_is_null(args) && i < JS_WRAPPER_ARGUMENTS; i++) {
-            TSNode arg = js_bare_value(ts_node_named_child(args, i));
-            if (ts_node_is_null(arg)) {
-                break;
-            }
-            TSNode own = kind_in_exact_set(ts_node_type(arg), components)
-                             ? ts_node_child_by_field_name(arg, TS_FIELD("name"))
-                             : (TSNode){0};
-            if (!ts_node_is_null(own) && js_same_text(ctx, own, name)) {
-                return true;
-            }
-            if (ts_node_is_null(inner) && strcmp(ts_node_type(arg), "call_expression") == 0) {
-                inner = arg;
-            }
+    TSTreeCursor cursor = ts_tree_cursor_new(value);
+    bool found = false;
+    for (bool more = true; more && !found;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        const char *kind = ts_node_type(node);
+        if (kind_in_exact_set(kind, components)) {
+            TSNode own = ts_node_child_by_field_name(node, TS_FIELD("name"));
+            found = !ts_node_is_null(own) && js_same_text(ctx, own, name);
         }
-        value = inner;
+        more = js_next_node(&cursor, kind_in_exact_set(kind, calls));
     }
-    return false;
+    ts_tree_cursor_delete(&cursor);
+    return found;
 }
 
 static const char *const js_patterns[] = {"object_pattern",
@@ -2508,18 +2509,21 @@ static void js_note_component(CBMExtractCtx *ctx, WalkState *state, TSNode node,
                               CBMLexicalBinding *binding) {
     static const char *const names[] = {"identifier", "shorthand_property_identifier_pattern",
                                         NULL};
+    static const char *const classes[] = {"class_declaration", "abstract_class_declaration", NULL};
     static const char *const parameters[] = {"formal_parameters", "required_parameter",
                                              "optional_parameter", "arrow_function", NULL};
     if (!js_has_elements(ctx)) {
         return;
     }
-    /* `type Row = ..`, `(p: Row)` and `{ Row: r }` bind no value named Row */
-    binding->js_no_value = !kind_in_exact_set(ts_node_type(node), names);
+    TSTreeCursor *cursor = binding_climb_cursor(ctx, state, node);
+    TSNode parent = climb_parent(cursor, node);
+    /* `type Row = ..`, `(p: Row)` and `{ Row: r }` bind no value named Row, a class does */
+    binding->js_no_value =
+        !kind_in_exact_set(ts_node_type(node), names) &&
+        (ts_node_is_null(parent) || !kind_in_exact_set(ts_node_type(parent), classes));
     if (binding->js_no_value) {
         return;
     }
-    TSTreeCursor *cursor = binding_climb_cursor(ctx, state, node);
-    TSNode parent = climb_parent(cursor, node);
     bool pattern = false;
     while (!ts_node_is_null(parent) && kind_in_exact_set(ts_node_type(parent), js_patterns)) {
         pattern = true;
@@ -3872,16 +3876,14 @@ static void js_note_local_targets(CBMExtractCtx *ctx, const WalkState *state,
 
 /* `<Row />`, `<Row.Cell />`: whether the nearest scope that binds Row binds it to nothing an
  * element of the project could mean (js_note_component). */
-static void flag_js_element(const WalkState *state, CBMCall *call) {
-    char head[CBM_SZ_256];
+static void flag_js_element(CBMExtractCtx *ctx, const WalkState *state, CBMCall *call) {
     const char *name = call->callee_name;
     size_t length = name ? strcspn(name, ".") : 0;
     bool dotted = length > 0 && name[length] == '.';
-    if (length == 0 || length >= sizeof(head)) {
+    const char *head = dotted ? cbm_arena_strndup(ctx->arena, name, length) : name;
+    if (length == 0 || !head) {
         return;
     }
-    memcpy(head, name, length);
-    head[length] = '\0';
     uint32_t scope_id = lexical_scope_at(state, call->site_start_byte);
     for (int remaining = state->lexical_scope_count; scope_id != 0 && remaining > 0; remaining--) {
         bool bound = false;
@@ -3929,7 +3931,7 @@ static void flag_js_locally_bound_callees(CBMExtractCtx *ctx, const WalkState *s
         CBMCall *call = &ctx->result->calls.items[i];
         const char *name = call->callee_name;
         if (call->requires_lsp_resolution) {
-            flag_js_element(state, call);
+            flag_js_element(ctx, state, call);
             continue;
         }
         if (!name || !name[0] || strchr(name, '.') || call->site_end_byte == 0) {

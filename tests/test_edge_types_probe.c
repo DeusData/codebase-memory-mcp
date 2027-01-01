@@ -916,6 +916,8 @@ TEST(calls_jsx_not_of_a_hidden_component) {
                                "export function key({ Plus: x }: any) { return <Plus />; }\n"
                                "export function late(l: any) {\n"
                                "  for (const { i: I = Plus } of l) mount(<Plus i={I} />);\n}\n"},
+        {"inner.tsx", "export function inner(l: any) {\n  return l.map(Cell => {\n"
+                      "    { class Cell extends Base {} return <Cell />; }\n  });\n}\n"},
         {"kit.tsx", "export class Kit { Only() { return 1; } }\n"},
         {"plain.tsx", "for (const Only of list) Only();\n"},
         {"seen.tsx", ET_ICONS "for (const x of list) mount(<Icon x={x} />);\n"
@@ -927,6 +929,7 @@ TEST(calls_jsx_not_of_a_hidden_component) {
                                    {"named.tsx", "named.tsx", "ui.tsx", "Plus"},
                                    {"named.tsx", "key", "ui.tsx", "Plus"},
                                    {"named.tsx", "late", "ui.tsx", "Plus"},
+                                   {"inner.tsx", "inner", "inner.tsx", "Cell"},
                                    {"seen.tsx", "seen.tsx", "ui.tsx", "Icon"},
                                    {"seen.tsx", "seen.tsx", "ui.tsx", "Plus"}};
     int ok = 1;
@@ -955,11 +958,17 @@ TEST(calls_jsx_of_a_constant_only_by_its_value) {
         {"arrow.tsx", "const Box = memo(Inner);\n"
                       "export function outer() { const Box = () => <i />; return use(Box); }\n" ET_USED},
         {"wraps.tsx", "const Box = memo(forwardRef(function Box(p, r) { return <i />; }));\n" ET_USED},
+        {"deep.tsx", "const Box = a(b(c(d(e(1, 2, 3, 4, 5, function Box() { return <i />; })))));\n" ET_USED},
+        {"both.tsx", "const Box = compose(withA(1), memo(class Box extends Base {}));\n" ET_USED},
         {"plain.tsx", "interface Box { a: string }\nconst Box = (p: any) => <i />;\n" ET_USED},
         {"required.tsx", "const { Box } = require('./plain');\n" ET_USED},
     };
 #undef ET_USED
-    static const EtLink calls[] = {{"wraps.tsx", "wraps.tsx", "wraps.tsx", "Box"},
+    static const EtLink calls[] = {{"deep.tsx", "deep.tsx", "deep.tsx", "Box"},
+                                   {"deep.tsx", "inside", "deep.tsx", "Box"},
+                                   {"both.tsx", "both.tsx", "both.tsx", "Box"},
+                                   {"both.tsx", "inside", "both.tsx", "Box"},
+                                   {"wraps.tsx", "wraps.tsx", "wraps.tsx", "Box"},
                                    {"wraps.tsx", "inside", "wraps.tsx", "Box"},
                                    {"plain.tsx", "plain.tsx", "plain.tsx", "Box"},
                                    {"plain.tsx", "inside", "plain.tsx", "Box"},
