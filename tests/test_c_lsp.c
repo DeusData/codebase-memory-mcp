@@ -17820,6 +17820,63 @@ TEST(clsp_bare_member_names_walk_each_base_once) {
     PASS();
 }
 
+/* A base far up: the answer does not depend on which class of the chain asked first. */
+TEST(clsp_bare_member_names_in_a_long_chain_of_bases) {
+    enum { LEVELS = 120, NEAR = 30, CAP = 40000 };
+    char *src = malloc(CAP);
+    ASSERT_NOT_NULL(src);
+    int pos = snprintf(src, CAP, "struct L0 { int root; };\n");
+    for (int i = 1; i < LEVELS; i++) {
+        pos += snprintf(src + pos, (size_t)(CAP - pos), "struct L%d : L%d { int f%d; };\n", i,
+                        i - 1, i);
+    }
+    (void)snprintf(src + pos, (size_t)(CAP - pos),
+                   "struct Far : L%d { int far() { return root; } };\n"
+                   "struct Near : L%d { int near() { return root; } };\n",
+                   LEVELS - 1, NEAR);
+    CBMFileResult *r = extract_cpp(src);
+    free(src);
+    ASSERT_NOT_NULL(r);
+    int near = count_field_rows(r, "Near.near", "L0.root");
+    cbm_free_result(r);
+    ASSERT_EQ(near, 1);
+    PASS();
+}
+
+/* Every form of a parameter hides the member of its name. */
+TEST(clsp_parameters_hide_the_member) {
+    CBMFileResult *r = extract_cpp(
+        "struct Par {\n  int width;\n  int plain() { return width; }\n"
+        "  int hid1(int width = 0) { return width; }\n"
+        "  int hid2(int width[]) { return width[0]; }\n"
+        "  int hid3(int (&width)[3]) { return width[1]; }\n"
+        "  int hid4(int*& width) { return *width; }\n"
+        "  int hid5(int (*width)(int)) { return use(width); }\n"
+        "  template <class... A> int hid6(A&&... width) { return use(width...); }\n};\n");
+    ASSERT_NOT_NULL(r);
+    int plain = count_field_rows(r, "Par.plain", "Par.width");
+    int hidden = count_field_rows(r, "Par.hid", "Par.width");
+    cbm_free_result(r);
+    ASSERT_EQ(plain, 1);
+    ASSERT_EQ(hidden, 0);
+    PASS();
+}
+
+/* A member named without an object may belong to a type of another file: the file says
+ * which types those are. A name of a type is no member. */
+TEST(clsp_notes_the_types_of_other_files) {
+    CBMFileResult *r = extract_cpp("#include \"deck.h\"\nstruct Own { int own; };\n"
+                                   "int Deck::sum() const { return total; }\n"
+                                   "struct Hand : Base<int> { int get() { return total; } };\n"
+                                   "int lid() { lib::Text t; return Limits::most + Own::own; }\n");
+    ASSERT_NOT_NULL(r);
+    char names[256];
+    snprintf(names, sizeof(names), "%s", r->open_type_names ? r->open_type_names : "");
+    cbm_free_result(r);
+    ASSERT_STR_EQ(names, "Deck|Base|Limits");
+    PASS();
+}
+
 /* A capture with an initializer is a local of the lambda, whatever its type. */
 TEST(clsp_init_capture_hides_the_member) {
     CBMFileResult *r = extract_cpp("struct Pane {\n  int grid;\n"
@@ -17841,6 +17898,9 @@ TEST(clsp_init_capture_hides_the_member) {
 SUITE(c_lsp) {
     RUN_TEST(clsp_bare_member_names_are_looked_up_once);
     RUN_TEST(clsp_bare_member_names_walk_each_base_once);
+    RUN_TEST(clsp_bare_member_names_in_a_long_chain_of_bases);
+    RUN_TEST(clsp_parameters_hide_the_member);
+    RUN_TEST(clsp_notes_the_types_of_other_files);
     RUN_TEST(clsp_init_capture_hides_the_member);
     RUN_TEST(clsp_qualified_type_annotations_skip_dead_registry_lookup);
     RUN_TEST(clsp_issue1527_depth_failure_reports_all_entry_points);

@@ -1166,16 +1166,26 @@ static inline int cbm_pipeline_lsp_field_key_cmp(const CBMResolvedCall *row, con
     return by_caller != 0 ? by_caller : strcmp(cbm_lsp_bare_segment(row->callee_qn), member);
 }
 
-/* Whether an object stands in front of the member (`a.x`, not a bare `x`); a row
- * without a position has one. */
+/* Whether an object stands in front of the member (`a.x`, neither a bare `x` nor
+ * `A::x`); a row without a position has one. */
 static inline bool cbm_pipeline_lsp_field_of_object(const CBMResolvedCall *row) {
     return row->site_end_byte - row->site_start_byte !=
-           strlen(cbm_lsp_bare_segment(row->callee_qn));
+               strlen(cbm_lsp_bare_segment(row->callee_qn)) &&
+           (!row->strategy || strcmp(row->strategy, CBM_LSP_STRATEGY_SCOPED_FIELD) != 0);
 }
 
-/* Where a row stands in an order: < 0 before the access [start, end). */
-static inline int cbm_pipeline_lsp_field_site_cmp(const CBMResolvedCall *row, int order,
+/* The text that the position of a row counts in. A row without one holds in both. */
+static inline int cbm_pipeline_lsp_field_origin(const CBMResolvedCall *row) {
+    return row->site_end_byte > 0 ? row->source_origin : CBM_SOURCE_ORIGIN_RAW;
+}
+
+/* Where a row stands in an order: < 0 before the access [start, end) of the text
+ * `origin`. */
+static inline int cbm_pipeline_lsp_field_site_cmp(const CBMResolvedCall *row, int order, int origin,
                                                   uint32_t start, uint32_t end) {
+    if (cbm_pipeline_lsp_field_origin(row) != origin) {
+        return cbm_pipeline_lsp_field_origin(row) - origin;
+    }
     if (order == CBM_FIELD_BY_START && row->site_start_byte != start) {
         return row->site_start_byte < start ? -1 : 1;
     }
@@ -1191,9 +1201,11 @@ static inline int cbm_pipeline_lsp_field_row_cmp(const void *left_ptr, const voi
     const CBMResolvedCall *right = *(const CBMResolvedCall *const *)right_ptr;
     int by_key = cbm_pipeline_lsp_field_key_cmp(left, right->caller_qn,
                                                 cbm_lsp_bare_segment(right->callee_qn));
-    int by_site = by_key != 0 ? 0
-                              : cbm_pipeline_lsp_field_site_cmp(left, order, right->site_start_byte,
-                                                                right->site_end_byte);
+    int by_site =
+        by_key != 0
+            ? 0
+            : cbm_pipeline_lsp_field_site_cmp(left, order, cbm_pipeline_lsp_field_origin(right),
+                                              right->site_start_byte, right->site_end_byte);
     return by_key != 0    ? by_key
            : by_site != 0 ? by_site
                           : strcmp(left->callee_qn, right->callee_qn);
@@ -1272,6 +1284,7 @@ typedef struct {
     const char *caller_qn;
     const char *member;
     int order;
+    int origin;
     uint32_t start; /* CBM_FIELD_BY_START only */
     uint32_t end;
     int next;
@@ -1283,7 +1296,8 @@ static inline int cbm_pipeline_lsp_field_cursor_cmp(const cbm_pipeline_lsp_field
                                                     const CBMResolvedCall *row, const char *after) {
     int by_key = cbm_pipeline_lsp_field_key_cmp(row, cursor->caller_qn, cursor->member);
     if (by_key == 0) {
-        by_key = cbm_pipeline_lsp_field_site_cmp(row, cursor->order, cursor->start, cursor->end);
+        by_key = cbm_pipeline_lsp_field_site_cmp(row, cursor->order, cursor->origin, cursor->start,
+                                                 cursor->end);
     }
     return by_key == 0 && after && strcmp(row->callee_qn, after) <= 0 ? -1 : by_key;
 }
@@ -1323,13 +1337,15 @@ static inline bool cbm_pipeline_lsp_field_find(cbm_pipeline_lsp_field_cursor_t *
         if (cbm_pipeline_lsp_field_row_usable(row) &&
             cbm_pipeline_lsp_field_cursor_cmp(cursor, row, NULL) >= 0 &&
             cbm_pipeline_lsp_field_key_cmp(row, cursor->caller_qn, cursor->member) == 0 &&
-            (!found || cbm_pipeline_lsp_field_site_cmp(row, cursor->order, found->site_start_byte,
-                                                       found->site_end_byte) < 0)) {
+            (!found || cbm_pipeline_lsp_field_site_cmp(
+                           row, cursor->order, cbm_pipeline_lsp_field_origin(found),
+                           found->site_start_byte, found->site_end_byte) < 0)) {
             found = row;
         }
     }
-    if (!found || (cursor->order == CBM_FIELD_BY_START ? found->site_start_byte != cursor->start
-                                                       : found->site_end_byte != cursor->end)) {
+    if (!found || cbm_pipeline_lsp_field_origin(found) != cursor->origin ||
+        (cursor->order == CBM_FIELD_BY_START ? found->site_start_byte != cursor->start
+                                             : found->site_end_byte != cursor->end)) {
         return false;
     }
     cursor->end = found->site_end_byte;
@@ -1342,9 +1358,12 @@ static inline bool cbm_pipeline_lsp_field_find(cbm_pipeline_lsp_field_cursor_t *
  * cursor walks those. */
 static inline cbm_pipeline_lsp_field_cursor_t cbm_pipeline_lsp_field_cursor(
     const CBMResolvedCallArray *arr, const cbm_pipeline_lsp_field_index_t *index,
-    const char *caller_qn, const char *member, int order, uint32_t start, uint32_t end) {
-    cbm_pipeline_lsp_field_cursor_t cursor = {index, arr, caller_qn, member, order, start, end, 0};
+    const char *caller_qn, const char *member, int order, int origin, uint32_t start,
+    uint32_t end) {
+    cbm_pipeline_lsp_field_cursor_t cursor = {index,  arr,   caller_qn, member, order,
+                                              origin, start, end,       0};
     if (caller_qn && member && !cbm_pipeline_lsp_field_find(&cursor)) {
+        cursor.origin = CBM_SOURCE_ORIGIN_RAW;
         cursor.start = 0;
         cursor.end = 0;
         (void)cbm_pipeline_lsp_field_find(&cursor);
@@ -1390,8 +1409,11 @@ static inline const CBMResolvedCall *cbm_pipeline_lsp_only_owner(
         return NULL;
     }
     if (index) {
-        cbm_pipeline_lsp_field_cursor_t cursor = {index, arr, caller_qn, member, CBM_FIELD_BY_END,
-                                                  0,     0,   0};
+        cbm_pipeline_lsp_field_cursor_t cursor = {.index = index,
+                                                  .arr = arr,
+                                                  .caller_qn = caller_qn,
+                                                  .member = member,
+                                                  .order = CBM_FIELD_BY_END};
         const CBMResolvedCall *row = cbm_pipeline_lsp_field_seek(&cursor, NULL);
         return row && cbm_pipeline_lsp_field_key_cmp(row, caller_qn, member) == 0
                    ? index->only[cursor.next]
@@ -1418,7 +1440,8 @@ static inline cbm_pipeline_lsp_field_cursor_t cbm_pipeline_lsp_usage_owners(
     const CBMResolvedCallArray *arr, const cbm_pipeline_lsp_field_index_t *index,
     const CBMUsage *usage) {
     return cbm_pipeline_lsp_field_cursor(arr, index, usage->enclosing_func_qn, usage->ref_name,
-                                         CBM_FIELD_BY_END, 0, usage->site_end_byte);
+                                         CBM_FIELD_BY_END, usage->source_origin, 0,
+                                         usage->site_end_byte);
 }
 
 /* The owners of a write: of the accesses that start where the target starts the
@@ -1427,7 +1450,8 @@ static inline cbm_pipeline_lsp_field_cursor_t cbm_pipeline_lsp_rw_owners(
     const CBMResolvedCallArray *arr, const cbm_pipeline_lsp_field_index_t *index,
     const CBMReadWrite *rw) {
     return cbm_pipeline_lsp_field_cursor(arr, index, rw->enclosing_func_qn, rw->var_name,
-                                         CBM_FIELD_BY_START, rw->site_start_byte, UINT32_MAX);
+                                         CBM_FIELD_BY_START, rw->source_origin, rw->site_start_byte,
+                                         UINT32_MAX);
 }
 
 /* The owners of the member a call goes through: `o.cb(1).cb(2)` is two calls with
@@ -1437,7 +1461,7 @@ static inline cbm_pipeline_lsp_field_cursor_t cbm_pipeline_lsp_call_owners(
     const CBMCall *call) {
     return cbm_pipeline_lsp_field_cursor(
         arr, index, call->enclosing_func_qn, cbm_lsp_bare_segment(call->callee_name),
-        CBM_FIELD_BY_START, call->site_start_byte,
+        CBM_FIELD_BY_START, call->source_origin, call->site_start_byte,
         call->site_end_byte > 0 ? call->site_end_byte : UINT32_MAX);
 }
 

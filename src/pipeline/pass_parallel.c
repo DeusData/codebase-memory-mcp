@@ -5393,20 +5393,45 @@ static void resolve_capture_coverage(const resolve_ctx_t *rc, const char *rel,
                                          evidence);
 }
 
+/* Whether the project has a type of one of these short names, joined by '|'. */
+static bool pp_type_of_name_exists(const cbm_registry_t *registry, const char *names) {
+    while (names && *names) {
+        char name[CBM_SZ_256];
+        size_t len = strcspn(names, "|");
+        if (len >= sizeof(name)) {
+            return true;
+        }
+        memcpy(name, names, len);
+        name[len] = '\0';
+        const char **qns = NULL;
+        int count = 0;
+        if (cbm_registry_find_by_name(registry, name, &qns, &count) == 0) {
+            for (int i = 0; i < count; i++) {
+                if (cbm_label_is_type_like(cbm_registry_label_of(registry, qns[i]))) {
+                    return true;
+                }
+            }
+        }
+        names += len + (names[len] == '|');
+    }
+    return false;
+}
+
 /* A C member access binds only through a field-owner row. The per-file walk
  * publishes owners for the structs its own file declares; a struct from a
  * header is known only to the cross-file pass. A member access that still has
  * no owner is therefore a request for that pass, exactly like an unqualified
  * call site -- without it a file with no pending call would keep none of its
  * edges onto header-declared fields. A name without an object leaves no such
- * mark in the records, so the walk says it itself (open_member_names). */
-static bool pp_has_unowned_c_member(const CBMFileResult *result, CBMLanguage lang,
-                                    const char *rel) {
+ * mark in the records, so the walk says it itself (open_member_names,
+ * open_type_names). */
+static bool pp_has_unowned_c_member(const CBMFileResult *result, const cbm_registry_t *registry,
+                                    CBMLanguage lang, const char *rel) {
     bool by_owner = cbm_c_member_rule_file(lang, rel);
     if (!by_owner && lang != CBM_LANG_CPP && lang != CBM_LANG_RUST) {
         return false;
     }
-    if (result->open_member_names) {
+    if (result->open_member_names || pp_type_of_name_exists(registry, result->open_type_names)) {
         return true;
     }
     int call_count = by_owner ? result->calls.count : 0;
@@ -5564,7 +5589,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         int semantic_sites = result->calls.count + call_reference_sites;
         int qualified_lsp_sites = pp_qualified_lsp_site_count(result, lang);
         bool pending_lsp_site = pp_has_pending_lsp_site(result);
-        bool unowned_c_member = pp_has_unowned_c_member(result, lang, rel);
+        bool unowned_c_member = pp_has_unowned_c_member(result, rc->registry, lang, rel);
         bool cross_lsp_eligible =
             (rc->all_defs && rc->def_count > 0 && cbm_pxc_has_cross_lsp(lang) &&
              (((semantic_sites > 0 || pending_lsp_site) &&

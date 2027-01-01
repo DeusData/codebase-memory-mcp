@@ -81,7 +81,11 @@ typedef struct {
     // The end of the qualified name being walked: `width` in `Defaults::width` is no
     // member of the enclosing class.
     uint32_t qualified_end;
-    bool open_member_names; // see CBMFileResult.open_member_names
+    bool member_owner_cut; // a search for an owner stopped at its depth limit
+    // See CBMFileResult.open_type_names: the names, joined, in `open_types_cap` bytes.
+    char *open_types;
+    size_t open_types_len;
+    size_t open_types_cap;
 
     // The type an initializer_list is about to initialize, handed from the
     // declarator / compound literal / enclosing list that knows it to the walk

@@ -5902,6 +5902,9 @@ static CBMFileResult *extract_file_ex_body(
                     for (int i = usages_before; i < result->usages.count; i++) {
                         result->usages.items[i].source_origin = CBM_SOURCE_ORIGIN_PREPROCESSED;
                     }
+                    for (int i = rw_before; i < result->rw.count; i++) {
+                        result->rw.items[i].source_origin = CBM_SOURCE_ORIGIN_PREPROCESSED;
+                    }
 
                     // Also run LSP on expanded source for additional type-resolved
                     // calls (language is already C/C++/CUDA — checked in enclosing

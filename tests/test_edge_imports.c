@@ -2609,7 +2609,9 @@ static const EILangFile ei_cpp_access_files[] = {
                    "struct Card {\n  int suit;\n  Card(Card&& other) : suit(other.suit) {"
                    " other.suit = 0; }\n};\nstruct Suit { int suit; };\n"
                    "struct Rank {\n  int suit;\n"
-                   "  void take(Unseen& u) { u.suit = suit; }\n};\n"},
+                   "  void take(Unseen& u) { u.suit = suit; }\n};\n"
+                   "struct Limits { static int most; };\nstruct Most { int most; };\n"
+                   "inline void raise() { unseen()->most = Limits::most; }\n"},
     {"cpp/zone.cpp",
      "template <class T> struct Arr { T& operator()(int i); };\n"
      "struct Zone { Arr<double> grid; void (*fire)(int); };\n"
@@ -2618,6 +2620,18 @@ static const EILangFile ei_cpp_access_files[] = {
      "  void call(Zone& o) { if (fire) o.fire(1); }\n};\n"
      "struct Inner { int x; };\nstruct Outer { Inner x; };\n"
      "void put(Outer& a) { a.x.x = 1; }\n"},
+    {"cpp/params.cpp",
+     "struct Par {\n  int width;\n  char buf[4];\n"
+     "  int plain() { return width; }\n"
+     "  int dflt(int width = 0) { return width; }\n"
+     "  int list(int width[]) { return width[0]; }\n"
+     "  char sized(char buf[16]) { return buf[0]; }\n"
+     "  int fixed(int (&width)[3]) { return width[1]; }\n"
+     "  int handle(int*& width) { return *width; }\n"
+     "  template <class... A> int pack(A&&... width) { return sum(width...); }\n"
+     "  void set(int width = 0) { this->width = width; }\n};\n"
+     "struct Lamp { void lit() {} };\nstruct Wick { void lit() {} };\n"
+     "void burn(Lamp* lamp = nullptr) { lamp->lit(); }\n"},
     {"cpp/names.cpp",
      "struct Defaults { static int width; };\nstruct Bar { int height; };\n"
      "struct Frame { int height; };\n"
@@ -2647,6 +2661,19 @@ static const EIEdgeRow ei_cpp_access_rows[] = {
     {"CALLS", "cpp.zone.Pane.call", "cpp.zone.Pane.fire", true},
     {"WRITES", "cpp.zone.put", "cpp.zone.Inner.x", false},
     {"WRITES", "cpp.zone.put", "cpp.zone.Outer.x", true},
+    {"WRITES", "cpp.deck.raise", "cpp.deck.Limits.most", true},
+    {"USAGE", "cpp.deck.raise", "cpp.deck.Limits.most", false},
+    {"USAGE", "cpp.params.Par.plain", "cpp.params.Par.width", false},
+    {"USAGE", "cpp.params.Par.dflt", "cpp.params.Par.width", true},
+    {"USAGE", "cpp.params.Par.list", "cpp.params.Par.width", true},
+    {"USAGE", "cpp.params.Par.sized", "cpp.params.Par.buf", true},
+    {"USAGE", "cpp.params.Par.fixed", "cpp.params.Par.width", true},
+    {"USAGE", "cpp.params.Par.handle", "cpp.params.Par.width", true},
+    {"USAGE", "cpp.params.Par.pack", "cpp.params.Par.width", true},
+    {"USAGE", "cpp.params.Par.set", "cpp.params.Par.width", true},
+    {"WRITES", "cpp.params.Par.set", "cpp.params.Par.width", false},
+    {"CALLS", "cpp.params.burn", "cpp.params.Lamp.lit", false},
+    {"CALLS", "cpp.params.burn", "cpp.params.Wick.lit", true},
     {"USAGE", "cpp.names.View.reset", "cpp.names.Defaults.width", false},
     {"USAGE", "cpp.names.View.reset", "cpp.names.View.width", true},
     {"WRITES", "cpp.names.View.reset", "cpp.names.View.width", false},

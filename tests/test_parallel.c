@@ -2029,6 +2029,8 @@ TEST(parallel_lsp_field_rows_by_position) {
                 .enclosing_func_qn = "p.f", .ref_name = "x", .site_end_byte = at + OUTER};
             const CBMReadWrite write = {
                 .enclosing_func_qn = "p.f", .var_name = "x", .site_start_byte = at};
+            CBMUsage expanded = inner;
+            expanded.source_origin = CBM_SOURCE_ORIGIN_PREPROCESSED;
             const CBMCall call = {.enclosing_func_qn = "p.f",
                                   .callee_name = "a.x",
                                   .site_start_byte = at,
@@ -2043,6 +2045,9 @@ TEST(parallel_lsp_field_rows_by_position) {
             wrong += strcmp(field_owners(cbm_pipeline_lsp_rw_owners(&arr, ix, &write), got,
                                          sizeof(got)),
                             "B") != 0;
+            /* the same place of the expanded text is another access */
+            wrong += field_owners(cbm_pipeline_lsp_usage_owners(&arr, ix, &expanded), got,
+                                  sizeof(got))[0] != '\0';
             wrong += strcmp(field_owners(cbm_pipeline_lsp_call_owners(&arr, ix, &call), got,
                                          sizeof(got)),
                             "A") != 0;
