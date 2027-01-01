@@ -832,6 +832,19 @@ int cbm_registry_find_by_name(const cbm_registry_t *r, const char *name, const c
 
 bool cbm_registry_has_type_named(const cbm_registry_t *r, const char *name);
 
+/* Whether a method that no PHP class named `class_name` declares can only come
+ * from outside the project: every such class extends a class the project does
+ * not have (an Eloquent model), or there is none. A class with a project
+ * parent, or with no parent at all, answers false, and so does a name in lower
+ * case that no class has. The answer is one for all methods. */
+bool cbm_registry_php_class_outside(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                    const char *class_name);
+
+/* Whether a PHP type named `class_name` declares the method. Looked up by the
+ * method's name, so many classes of one name cost nothing. */
+bool cbm_registry_php_class_declares(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                     const char *class_name, const char *method);
+
 /* Return total number of entries. */
 int cbm_registry_size(const cbm_registry_t *r);
 

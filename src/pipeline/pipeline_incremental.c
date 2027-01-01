@@ -5059,6 +5059,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_log_info("delta.purge.start", "files", itoa_buf(ci), "deleted", itoa_buf(deleted_count));
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     if (cbm_delta_unlink_handlers(staging, project, purge_paths, purge_count, &handlers) != 0 ||
+        cbm_delta_release_routes(staging, project, purge_paths, purge_count) != 0 ||
         cbm_delta_snapshot_inbound(staging, project, purge_paths, purge_count, &snapshot,
                                    &snapshot_count) != 0) {
         goto out;
@@ -5355,6 +5356,9 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
                                         CBM_ENVJOIN_EDGE_SOURCE) < 0) {
         goto out;
     }
+    /* The files of the Routes this run made, before the patch writes them and
+     * their full-text rows; the patched graph has the last word below. */
+    cbm_pipeline_attribute_routes(gbuf);
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     if (cbm_delta_patch(staging, project, gbuf, max_db_id, snapshot, snapshot_count) != 0) {
         goto out;
@@ -5374,7 +5378,8 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         cbm_delta_drop_unreferenced(staging, project, "Image", DK_IMAGE_EDGES) < 0 ||
         cbm_delta_unlink_grpc_short_routes(staging, project) < 0 ||
         cbm_delta_drop_edgeless(staging, project, "Route") < 0 ||
-        cbm_delta_link_grpc_short_routes(staging, project) < 0) {
+        cbm_delta_link_grpc_short_routes(staging, project) < 0 ||
+        cbm_delta_attribute_routes(staging, project) < 0) {
         goto out;
     }
 
@@ -6104,6 +6109,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
             for (int i = 0; i < deleted_count; i++) {
                 purge_paths[ci + i] = deleted[i];
             }
+            cbm_pipeline_release_routes(existing, purge_paths, purge_total);
             purged = cbm_gbuf_delete_by_files(existing, purge_paths, purge_total) >= 0;
             cbm_free(CBM_MEM_CLASS_OTHER, purge_paths);
             if (purged) {
@@ -6370,6 +6376,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     cbm_log_info("incremental.edge_relink", "relinked", itoa_buf(relinked), "captured",
                  itoa_buf(edge_cap.count), "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
     incr_free_edge_capture(&edge_cap);
+    cbm_pipeline_attribute_routes(existing);
 
     /* DATA_FLOWS with an end in a re-parsed file, which the purge dropped
      * (cbm_delta_data_flows on the closure route); this buffer holds the

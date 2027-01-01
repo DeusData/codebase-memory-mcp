@@ -395,6 +395,10 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
     for (int i = 0; i < r->vb_call_receivers.count && r->vb_call_receivers.items; i++) {
         cr_str(c, &r->vb_call_receivers.items[i].receiver_type);
     }
+    cr_array(c, (void **)&r->call_url_refs.items, r->call_url_refs.count, sizeof(CBMCallUrlRef));
+    for (int i = 0; i < r->call_url_refs.count && r->call_url_refs.items; i++) {
+        cr_str(c, &r->call_url_refs.items[i].url);
+    }
     cr_array(c, (void **)&r->vb_usage_members.items, r->vb_usage_members.count,
              sizeof(CBMVbUsageMember));
     for (int i = 0; i < r->vb_usage_members.count && r->vb_usage_members.items; i++) {

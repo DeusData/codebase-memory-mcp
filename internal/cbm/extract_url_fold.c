@@ -5,6 +5,7 @@
 #include "foundation/arena.h" // cbm_arena_strdup, cbm_arena_strndup, cbm_arena_sprintf
 #include "helpers.h"
 #include "foundation/constants.h"
+#include "lsp/lsp_name_rows.h" // CBMNameRows: the file's import names, found by name
 #include <ctype.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -16,7 +17,12 @@
  * maps are followed at most FOLD_MAX_OBJ_DEPTH levels deep. */
 enum { FOLD_BUF = 512, FOLD_MAX_DEPTH = 16, FOLD_MAX_OBJ_DEPTH = 4, FOLD_NAME_BUF = 256 };
 
+/* The room for all URLs of one constant on its node; what comes later in the
+ * source is left out. Far above any endpoint map written by hand. */
+enum { URL_LIST_MAX = 64 * 1024 };
+
 static const char k_unknown[] = "{}";
+static const char k_ref_open[] = "{@"; /* "{@NAME.KEY}": CBMCallUrlRef */
 
 bool cbm_url_fold_lang(CBMLanguage lang) {
     return lang == CBM_LANG_PYTHON || lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT ||
@@ -184,7 +190,7 @@ static const char *fold_string_like(CBMExtractCtx *ctx, TSNode node, int depth, 
     fold_buf_t b = {.len = 0, .url = url};
     b.text[0] = '\0';
     uint32_t nc = ts_node_named_child_count(node);
-    for (uint32_t i = 0; i < nc; i++) {
+    for (uint32_t i = 0; i < nc && !b.overflow; i++) { /* finish() has no use for the rest */
         TSNode c = ts_node_named_child(node, i);
         const char *k = ts_node_type(c);
         if (strcmp(k, "template_substitution") == 0 || strcmp(k, "interpolation") == 0) {
@@ -231,7 +237,7 @@ static const char *fold_implicit_concat(CBMExtractCtx *ctx, TSNode node, int dep
     fold_buf_t b = {.len = 0, .url = url};
     b.text[0] = '\0';
     uint32_t nc = ts_node_named_child_count(node);
-    for (uint32_t i = 0; i < nc; i++) {
+    for (uint32_t i = 0; i < nc && !b.overflow; i++) {
         fold_part(ctx, &b, ts_node_named_child(node, i), depth);
     }
     return finish(ctx, &b);
@@ -259,12 +265,53 @@ static bool dotted_name(CBMExtractCtx *ctx, TSNode node, char *out, size_t cap, 
     return p && snprintf(out + used, cap - used, ".%s", p) < (int)(cap - used);
 }
 
+/* The first segment of a dotted name is bound by an import of the file. */
+static bool is_imported_name(CBMExtractCtx *ctx, const char *name) {
+    typedef struct {
+        CBMNameRows rows;
+        const char **names; /* the local name of each import, NULL for none */
+        int count;
+    } import_names_t;
+    CBMArena *a = ctx->scratch ? ctx->scratch : ctx->arena;
+    const CBMImportArray *imports = &ctx->result->imports;
+    import_names_t *known = ctx->fold_import_names;
+    if (!known || known->count != imports->count) {
+        known = cbm_arena_calloc(a, sizeof(*known));
+        const char **names =
+            known ? cbm_arena_calloc(a, ((size_t)imports->count + SKIP_ONE) * sizeof(*names))
+                  : NULL;
+        if (!names) {
+            return false;
+        }
+        for (int i = 0; i < imports->count; i++) {
+            const CBMImport *imp = &imports->items[i];
+            names[i] = cbm_import_binds_local(imp) ? imp->local_name : NULL;
+        }
+        known->names = names;
+        known->count = imports->count;
+        ctx->fold_import_names = known;
+    }
+    char root[FOLD_NAME_BUF];
+    size_t len = strcspn(name, ".");
+    if (len >= sizeof(root)) {
+        return false;
+    }
+    memcpy(root, name, len);
+    root[len] = '\0';
+    return cbm_name_rows_first(&known->rows, a, known->names, known->count, root) >= 0;
+}
+
 static const char *fold_reference(CBMExtractCtx *ctx, TSNode node, bool url) {
     char name[FOLD_NAME_BUF];
     if (!dotted_name(ctx, node, name, sizeof(name), 0)) {
         return NULL;
     }
-    return lookup_constant(ctx, name, url);
+    const char *v = lookup_constant(ctx, name, url);
+    if (!v && ctx->fold_import_refs && is_imported_name(ctx, name)) {
+        ctx->fold_import_ref_seen = true;
+        return cbm_arena_sprintf(ctx->arena, "%s%s}", k_ref_open, name);
+    }
+    return v;
 }
 
 /* Type-only wrappers and grouping: `x as const`, `x satisfies T`, `x!`, `(x)`. */
@@ -339,24 +386,31 @@ static const char *pair_key(CBMExtractCtx *ctx, TSNode pair) {
     return NULL;
 }
 
+/* "prefix.key", or NULL when it is longer than any reference that is read
+ * (fold_reference): nothing could name it. */
+static const char *member_name(CBMExtractCtx *ctx, const char *prefix, const char *key) {
+    return key && key[0] && strlen(prefix) + strlen(key) + SKIP_ONE < FOLD_NAME_BUF
+               ? cbm_arena_sprintf(ctx->arena, "%s.%s", prefix, key)
+               : NULL;
+}
+
 static void record_object(CBMExtractCtx *ctx, const char *prefix, TSNode obj, int depth) {
     uint32_t nc = ts_node_named_child_count(obj);
     for (uint32_t i = 0; i < nc; i++) {
         TSNode member = ts_node_named_child(obj, i);
         const char *k = ts_node_type(member);
         if (strcmp(k, "pair") == 0) {
-            const char *key = pair_key(ctx, member);
+            const char *name = member_name(ctx, prefix, pair_key(ctx, member));
             TSNode value = ts_node_child_by_field_name(member, TS_FIELD("value"));
-            if (key && key[0] && !ts_node_is_null(value)) {
-                record_value(ctx, cbm_arena_sprintf(ctx->arena, "%s.%s", prefix, key), value,
-                             depth + SKIP_ONE);
+            if (name && !ts_node_is_null(value)) {
+                record_value(ctx, name, value, depth + SKIP_ONE);
             }
         } else if (strcmp(k, "shorthand_property_identifier") == 0) {
             /* `{ BASE }` carries the constant of the same name. */
             const char *key = cbm_node_text(ctx->arena, member, ctx->source);
             const char *v = key ? lookup_constant(ctx, key, false) : NULL;
             if (v) {
-                push_constant(ctx, cbm_arena_sprintf(ctx->arena, "%s.%s", prefix, key), v,
+                push_constant(ctx, member_name(ctx, prefix, key), v,
                               lookup_constant(ctx, key, true));
             }
         }
@@ -598,4 +652,168 @@ const char *cbm_url_fold_call_raw(CBMExtractCtx *ctx, TSNode arg) {
     }
     const char *s = fold_node(ctx, arg, 0, false);
     return s && has_literal_text(s) ? s : NULL;
+}
+
+/* --- constants of another module (JS/TS, #1147) ----------------------- */
+
+static bool js_ts_lang(CBMLanguage lang) {
+    return lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX;
+}
+
+const char *cbm_url_fold_import_ref(CBMExtractCtx *ctx, TSNode arg) {
+    if (!js_ts_lang(ctx->language) || ts_node_is_null(arg) || !is_foldable_arg(arg)) {
+        return NULL;
+    }
+    ctx->fold_import_refs = true;
+    ctx->fold_import_ref_seen = false;
+    const char *s = fold_node(ctx, arg, 0, true);
+    ctx->fold_import_refs = false;
+    return ctx->fold_import_ref_seen ? s : NULL;
+}
+
+/* A value worth keeping for the importers: a path, a relative path of two
+ * segments or more, or a web address without a user part. Any other string
+ * (a label, a key, a connection string) stays out of the graph, and so does an
+ * address that lets its holder in (cbm_is_secret_url). A space or a quote
+ * would also break the property's plain list. */
+static bool is_url_constant(const char *v) {
+    for (const char *p = v; *p; p++) {
+        if (iscntrl((unsigned char)*p) || strchr(" \"\\", *p)) {
+            return false;
+        }
+    }
+    if (cbm_is_secret_url(v)) {
+        return false;
+    }
+    if (strstr(v, "://")) {
+        return strncmp(v, "http", strlen("http")) == 0 && !strchr(v, '@');
+    }
+    const char *path = at_placeholder(v) ? v + PAIR_LEN : v;
+    return path[0] == '/' ? cbm_url_has_literal_path(path) : relative_path_shaped(path);
+}
+
+/* The part of a URL that a Route can use. The query and the fragment often hold
+ * a key; of them only the mark stays, so that what an importer appends to
+ * `/search?q=` is not taken for a path (cbm_url_fold_resolve_refs). */
+static const char *url_without_query(CBMExtractCtx *ctx, const char *url) {
+    size_t len = strcspn(url, "?#");
+    return url[len] && url[len + SKIP_ONE] ? cbm_arena_strndup(ctx->arena, url, len + SKIP_ONE)
+                                           : url;
+}
+
+/* Entry `i` of the map as a member of the constant `name`: "" for the constant
+ * itself, "KEY" for name.KEY; NULL when it is none or holds no URL. */
+static const char *url_constant_member(CBMExtractCtx *ctx, int i, const char *name,
+                                       const char **value) {
+    const CBMStringConstantMap *map = &ctx->string_constants;
+    size_t len = strlen(name);
+    if (map->is_url_builder[i] || strncmp(map->names[i], name, len) != 0) {
+        return NULL;
+    }
+    const char *member = map->names[i] + len;
+    *value = map->url_values[i] ? map->url_values[i] : map->values[i];
+    *value = *value ? url_without_query(ctx, *value) : NULL;
+    if ((*member != '\0' && *member != '.') || strpbrk(member, " =\"\\\t\r\n") || !*value ||
+        !is_url_constant(*value)) {
+        return NULL;
+    }
+    return *member == '.' ? member + SKIP_ONE : member;
+}
+
+/* Append `text` at `at` and return the end; the caller has made room for it. */
+static char *append_text(char *at, const char *text) {
+    size_t len = strlen(text);
+    memcpy(at, text, len);
+    return at + len;
+}
+
+static const char *url_constants_of(CBMExtractCtx *ctx, const char *name) {
+    const CBMStringConstantMap *map = &ctx->string_constants;
+    const char *value = NULL;
+    size_t size = 0;
+    int end = 0;
+    for (; end < map->count; end++) {
+        const char *member = url_constant_member(ctx, end, name, &value);
+        /* '=' and the space or the end behind it */
+        size_t more = member ? strlen(member) + strlen(value) + PAIR_LEN : 0;
+        if (size + more > URL_LIST_MAX) {
+            break;
+        }
+        size += more;
+    }
+    char *list = size ? cbm_arena_alloc(ctx->arena, size) : NULL;
+    char *at = list;
+    for (int i = 0; list && i < end; i++) {
+        const char *member = url_constant_member(ctx, i, name, &value);
+        if (member) {
+            at = at == list ? at : append_text(at, " ");
+            at = append_text(append_text(append_text(at, member), "="), value);
+        }
+    }
+    if (list) {
+        *at = '\0';
+    }
+    return list;
+}
+
+void cbm_url_fold_export_constants(CBMExtractCtx *ctx) {
+    if (!js_ts_lang(ctx->language) || ctx->string_constants.count == 0) {
+        return;
+    }
+    for (int i = 0; i < ctx->result->defs.count; i++) {
+        CBMDefinition *d = &ctx->result->defs.items[i];
+        if (!d->label || strcmp(d->label, "Variable") != 0 || !d->name || d->parent_class) {
+            continue;
+        }
+        const char *list = url_constants_of(ctx, d->name);
+        if (list) {
+            d->extra_props =
+                cbm_props_with_pair(ctx->arena, d->extra_props, CBM_PROP_URL_CONSTANTS, list);
+        }
+    }
+}
+
+bool cbm_url_fold_resolve_refs(const char *url, cbm_url_constant_fn constant, const void *ud,
+                               char *out, size_t out_sz) {
+    fold_buf_t b = {.len = 0, .url = true};
+    b.text[0] = '\0';
+    bool known = false;
+    for (const char *p = url; *p && !b.overflow;) {
+        const char *close = strncmp(p, k_ref_open, PAIR_LEN) == 0 ? strchr(p, '}') : NULL;
+        const char *text = close ? p + PAIR_LEN : p;
+        const char *end = close ? close : strstr(p + SKIP_ONE, k_ref_open);
+        size_t len = end ? (size_t)(end - text) : strlen(text);
+        char piece[FOLD_BUF];
+        if (len >= sizeof(piece)) {
+            return false;
+        }
+        memcpy(piece, text, len);
+        piece[len] = '\0';
+        const char *next = text + len + (close ? SKIP_ONE : 0);
+        char value[FOLD_BUF];
+        bool found = close && constant(ud, piece, value, sizeof(value));
+        known = known || found;
+        /* As in finish(): a base is a constant with something after it. */
+        b.base_ref = b.base_ref || (found && p == url && *next);
+        size_t path = found ? strcspn(value, "?#") : 0;
+        bool query = found && value[path]; /* what follows belongs to the query */
+        if (query) {
+            value[path] = '\0';
+        }
+        buf_append(&b, !close ? piece : found ? value : k_unknown);
+        p = query ? "" : next;
+    }
+    if (!known || b.overflow) {
+        return false;
+    }
+    /* The path after an unresolvable base, never the base. */
+    bool open = at_placeholder(b.text);
+    const char *s = open ? b.text + PAIR_LEN : b.text;
+    bool web = strstr(s, "://") != NULL;
+    bool absolute = s[0] == '/' ? cbm_url_has_literal_path(s) : web && !open;
+    if (!absolute && (web || !(open || b.base_ref) || !relative_path_shaped(s))) {
+        return false;
+    }
+    int n = snprintf(out, out_sz, "%s%s", absolute ? "" : "/", s);
+    return n > 0 && (size_t)n < out_sz;
 }

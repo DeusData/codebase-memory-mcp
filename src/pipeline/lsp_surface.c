@@ -1594,6 +1594,23 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         yyjson_mut_obj_add_val(doc, root, "http", http);
     }
 
+    /* #1147: likewise the URLs of a JS/TS constant (CBM_PROP_URL_CONSTANTS),
+     * which the client calls of its importers are made of. */
+    yyjson_mut_val *urls = NULL;
+    for (int i = 0; result && i < result->defs.count; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        for (const char **kv = d->extra_props; kv && kv[0] && kv[SKIP_ONE]; kv += PAIR_LEN) {
+            if (strcmp(kv[0], CBM_PROP_URL_CONSTANTS) == 0 && d->qualified_name) {
+                urls = urls ? urls : yyjson_mut_arr(doc);
+                yyjson_mut_arr_add_str(doc, urls, d->qualified_name);
+                yyjson_mut_arr_add_str(doc, urls, kv[SKIP_ONE]);
+            }
+        }
+    }
+    if (urls) {
+        yyjson_mut_obj_add_val(doc, root, "urls", urls);
+    }
+
     /* A generated Go or Python client's proto service keys the Route of every
      * call made through it (emit_grpc_edge, cbm_pipeline_emit_grpc_stub), so a
      * changed proto package changes edges of other files

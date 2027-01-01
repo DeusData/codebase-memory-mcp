@@ -6,6 +6,8 @@
  * verifying definitions, calls, and imports are correctly extracted.
  */
 #include "test_framework.h"
+#include "extract_url_fold.h"
+#include "lsp/lsp_work.h"
 #include "cbm.h"
 #include "foundation/platform.h"
 #include "foundation/constants.h"     /* CBM_SZ_* */
@@ -12214,6 +12216,99 @@ TEST(extract_python_mock_patch_is_not_route) {
     PASS();
 }
 
+/* #678, #523: FastAPI serves a route at the router's own prefix plus the path of
+ * the decorator. Only a prefix the code states counts, read from the assignment
+ * that is in effect where the route is registered. */
+TEST(extract_python_apirouter_prefix_issue678) {
+    CBMFileResult *r = extract("import fastapi\n"
+                               "from fastapi import APIRouter, FastAPI\n\n"
+                               "app = FastAPI()\n"
+                               "plain = APIRouter()\n"
+                               "computed = APIRouter(prefix=f\"/{app.title}\")\n"
+                               "router = APIRouter(tags=[\"u\"], prefix=\"/users\")\n"
+                               "typed: APIRouter = fastapi.APIRouter(prefix='/typed')\n\n"
+                               "@router.get(\"/{user_id}\")\n"
+                               "def get_user(user_id: int):\n"
+                               "    pass\n\n"
+                               "@router.post(\"\")\n"
+                               "def create_user():\n"
+                               "    pass\n\n"
+                               "@router.get(\"/\")\n"
+                               "def list_users():\n"
+                               "    pass\n\n"
+                               "@typed.put(\"/a\", status_code=204)\n"
+                               "async def put_typed():\n"
+                               "    pass\n\n"
+                               "@app.get(\"/health\")\n"
+                               "def health():\n"
+                               "    pass\n\n"
+                               "@plain.get(\"/plain\")\n"
+                               "def get_plain():\n"
+                               "    pass\n\n"
+                               "@computed.get(\"/computed\")\n"
+                               "def get_computed():\n"
+                               "    pass\n\n"
+                               "def build(router):\n"
+                               "    @router.get(\"/param\")\n"
+                               "    def on_param():\n"
+                               "        pass\n\n"
+                               "def make():\n"
+                               "    router = APIRouter(prefix=\"/local\")\n"
+                               "    @router.get(\"/x\")\n"
+                               "    def on_local():\n"
+                               "        pass\n"
+                               "    return router\n\n"
+                               "@router.patch(\"/kept\")\n"
+                               "def kept():\n"
+                               "    pass\n\n"
+                               "router = APIRouter(prefix=\"/teams\")\n\n"
+                               "@router.websocket(\"/ws\")\n"
+                               "async def team_socket(ws):\n"
+                               "    pass\n\n"
+                               "@router.delete(\"/{team_id}\")\n"
+                               "def delete_team(team_id: int):\n"
+                               "    pass\n\n"
+                               "router = make()\n\n"
+                               "@router.get(\"/unknown\")\n"
+                               "def unknown():\n"
+                               "    pass\n",
+                               CBM_LANG_PYTHON, "t", "users.py");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+
+    static const struct {
+        const char *name;
+        const char *path;
+    } want[] = {
+        {"get_user", "/users/{user_id}"},    {"create_user", "/users"}, {"list_users", "/users/"},
+        {"put_typed", "/typed/a"},           {"health", "/health"},     {"get_plain", "/plain"},
+        {"get_computed", "/computed"},       {"on_param", "/param"},    {"on_local", "/local/x"},
+        {"delete_team", "/teams/{team_id}"}, {"kept", "/users/kept"},   {"unknown", "/unknown"},
+    };
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        const CBMDefinition *d = find_def_by_name(r, want[i].name);
+        ASSERT_NOT_NULL(d);
+        ASSERT_NOT_NULL(d->route_path);
+        ASSERT_STR_EQ(d->route_path, want[i].path);
+    }
+
+    /* The decorator is also a call, which registers the same Route: every call
+     * names the same path, and the WebSocket route has only its call. */
+    bool socket = false;
+    for (int i = 0; i < r->calls.count; i++) {
+        const char *path = r->calls.items[i].first_string_arg;
+        if (path) {
+            ASSERT_STR_NEQ(path, "/{user_id}");
+            ASSERT_STR_NEQ(path, "/{team_id}");
+            socket = socket || strcmp(path, "/teams/ws") == 0;
+        }
+    }
+    ASSERT_TRUE(socket);
+
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Companion to the mock-patch case: the narrowing must not cost real routes.
  * A receiver-less framework decorator with a path-shaped argument (Litestar /
  * BlackSheep `@get("/x")`) stays a route, `@mock.patch("x")` (receiver, but
@@ -14258,6 +14353,208 @@ TEST(extract_ts_const_template_url_issue1147) {
  * unknown object, an env-only base, and an unresolvable base followed only by
  * an unresolvable tail carry no literal path, so none may be fabricated (the
  * last one used to come out as "/{}"). */
+/* The URLs kept for the importers of a constant. */
+static const char *url_constants_prop(CBMFileResult *r, const char *name) {
+    const CBMDefinition *d = find_def_by_name(r, name);
+    for (const char **kv = d ? d->extra_props : NULL; kv && kv[0]; kv += 2) {
+        if (strcmp(kv[0], CBM_PROP_URL_CONSTANTS) == 0) {
+            return kv[1];
+        }
+    }
+    return NULL;
+}
+
+/* What a constant keeps for its importers is bounded: a member with a name no
+ * reference can spell is left out, and the list ends at 64 KB. */
+TEST(extract_ts_url_constants_are_bounded_issue1147) {
+    enum { MEMBERS = 250, PATH_LEN = 400, KEY_LEN = 300, LIST_MAX = 64 * 1024 };
+    size_t size = (size_t)MEMBERS * (PATH_LEN + 32) + KEY_LEN + 256;
+    char *src = malloc(size);
+    ASSERT_NOT_NULL(src);
+    size_t at = (size_t)snprintf(src, size, "export const API = {\n  SHORT: '/api/short',\n  ");
+    memset(src + at, 'k', KEY_LEN);
+    at += KEY_LEN;
+    at += (size_t)snprintf(src + at, size - at, ": '/api/long',\n");
+    for (int i = 0; i < MEMBERS; i++) {
+        at += (size_t)snprintf(src + at, size - at, "  M%d: '/m%d/%0*d',\n", i, i, PATH_LEN, 0);
+    }
+    snprintf(src + at, size - at, "};\n");
+    CBMFileResult *r = extract(src, CBM_LANG_TYPESCRIPT, "t", "ends.ts");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    const char *list = url_constants_prop(r, "API");
+    ASSERT_NOT_NULL(list);
+    ASSERT_NOT_NULL(strstr(list, "SHORT=/api/short M0=/m0/"));
+    ASSERT_NULL(strstr(list, "/api/long"));
+    ASSERT_NOT_NULL(strstr(list, " M100=/m100/"));
+    ASSERT_NULL(strstr(list, " M249="));
+    ASSERT_LTE((int)strlen(list), LIST_MAX + 64);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* An address that lets its holder in is no constant for the graph. A route of
+ * one's own that receives webhooks is, and so is a long name. Of a query only
+ * the mark stays. All secrets are made up. */
+TEST(extract_ts_url_constants_hold_no_secret_issue1147) {
+    static const struct {
+        const char *url;
+        const char *kept; /* NULL: left out */
+    } cases[] = {
+        /* webhooks */
+        {"https://hooks.slack.com/services/T01ABCDEF/B02ABCDEF/x1", NULL},
+        {"https://hooks.zapier.com/hooks/catch/1234567/bj2k9x/", NULL},
+        {"/hooks/catch/1234567/bj2k9x", NULL},
+        {"https://hook.eu1.make.com/k3v9x2m7q1w8z5r4t6y0p2n8b7c1d3f5", NULL},
+        {"https://chat.example.com/hooks/k3v9x2m7q1w8z5r4t6y0p2n8b7", NULL},
+        {"https://chat.example.com/api/webhooks/123456789012/abc", NULL},
+        {"https://office.example.com/webhook/0a1b2c3d-1111/IncomingWebhook", NULL},
+        {"https://example.com/webhook/qwertzuiopasdfghjklyxcvb", NULL},
+        {"https://example.com/webhook/a1b2c3", NULL},
+        {"https://webhook.site/1b2c3d4e-0000-1111-2222-333344445555", NULL},
+        /* a token in the path */
+        {"https://api.example.com/token/a1b2c3d4", NULL},
+        {"https://api.example.com/key/9f8e7d/list", NULL},
+        {"https://api.example.com/u/aB3dE5fG7hI9jK1lM3nO5pQ7", NULL},
+        {"https://api.example.com/u/Zk4mQ8rT1vXw9LpN2sHbYc7D", NULL},
+        {"https://api.example.com/u/k3v9x2m7q1w8z5r4t6y0", NULL},
+        {"https://api.example.com/u/K3V9X2M7Q1W8Z5R4T6Y0", NULL},
+        {"https://hc-ping.com/5ac8d4c6-1b2c-4d3e-8f9a-0b1c2d3e4f5a", NULL},
+        {"/u/0123456789abcdef0123456789abcdef/list", NULL},
+        {"https://api.telegram.org/bot123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw", NULL},
+        {"https://user:word@example.com/x", NULL},
+        /* a token in the query or the fragment */
+        {"https://api.example.com/v1/list?access_token=abc", "https://api.example.com/v1/list?"},
+        {"https://blob.example.com/c/f.txt?sig=abcDEFghi", "https://blob.example.com/c/f.txt?"},
+        {"https://s3.example.com/b/f.txt?X=1&Signature=abc", "https://s3.example.com/b/f.txt?"},
+        {"https://maps.example.com/api/js?key=AIzaShort", "https://maps.example.com/api/js?"},
+        {"https://fn.example.com/api/run?code=abc", "https://fn.example.com/api/run?"},
+        {"https://api.example.com/x?auth=abc", "https://api.example.com/x?"},
+        {"/login/now?user=a&pwd=abc", "/login/now?"},
+        {"https://app.example.com/cb#access_token=abc", "https://app.example.com/cb#"},
+        {"/api/search?q=", "/api/search?"},
+        /* endpoints */
+        {"https://host.example.com/api/webhooks", "https://host.example.com/api/webhooks"},
+        {"http://localhost:3000/webhook/orders", "http://localhost:3000/webhook/orders"},
+        {"/api/v2/webhooks/stripe/v1", "/api/v2/webhooks/stripe/v1"},
+        {"https://hooks.example.com:8080/orders/created",
+         "https://hooks.example.com:8080/orders/created"},
+        {"/api/token/refresh", "/api/token/refresh"},
+        {"/api/getOAuth2AuthorizedClientById", "/api/getOAuth2AuthorizedClientById"},
+        {"/api/v1/subscription-groups-by-customer-2/list",
+         "/api/v1/subscription-groups-by-customer-2/list"},
+        {"/api/get-all-of-my-5-items-by-id", "/api/get-all-of-my-5-items-by-id"},
+        {"/api/listS3ObjectsOfBucketVersion2", "/api/listS3ObjectsOfBucketVersion2"},
+        {"/api/00000000000000000000000000000000000001/x",
+         "/api/00000000000000000000000000000000000001/x"},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char src[256];
+        snprintf(src, sizeof(src), "export const URL = '%s';\n", cases[i].url);
+        CBMFileResult *r = extract(src, CBM_LANG_TYPESCRIPT, "t", "ends.ts");
+        ASSERT_NOT_NULL(r);
+        ASSERT_NOT_NULL(find_def_by_name(r, "URL"));
+        const char *list = url_constants_prop(r, "URL");
+        const char *kept = list && list[0] == '=' ? list + 1 : list;
+        if (!kept != !cases[i].kept || (kept && strcmp(kept, cases[i].kept) != 0)) {
+            printf("  %s: %s\n", cases[i].url, kept ? kept : "left out");
+            wrong++;
+        }
+        cbm_free_result(r);
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* The constants of the test below, as the nodes keep them. */
+static bool kept_url_constant(const void *ud, const char *name, char *out, size_t out_sz) {
+    (void)ud;
+    static const char *const known[][2] = {
+        {"SEARCH", "/api/search?"}, {"BASE", "/api"}, {"CB", "https://h.example.com/cb#"}};
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+        if (strcmp(known[i][0], name) == 0) {
+            snprintf(out, out_sz, "%s", known[i][1]);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* What follows a constant that ends in a query belongs to the query, not to the
+ * path. */
+TEST(extract_url_constant_with_query_ends_the_path_issue1147) {
+    static const char *const cases[][2] = {
+        {"{@SEARCH}", "/api/search"},
+        {"{@SEARCH}{}", "/api/search"},
+        {"{@SEARCH}term/x", "/api/search"},
+        {"{@CB}x", "https://h.example.com/cb"},
+        {"{@BASE}/users", "/api/users"},
+        {"{@BASE}{@SEARCH}x", "/api/api/search"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char out[128] = {0};
+        ASSERT_TRUE(
+            cbm_url_fold_resolve_refs(cases[i][0], kept_url_constant, NULL, out, sizeof(out)));
+        ASSERT_STR_EQ(out, cases[i][1]);
+    }
+    PASS();
+}
+
+/* Steps of one extraction, the engine's included. */
+static uint64_t extract_work(const char *src, CBMLanguage lang, const char *path,
+                             CBMFileResult **out) {
+    (void)cbm_lsp_work_take();
+    *out = extract(src, lang, "t", path);
+    return cbm_lsp_work_take();
+}
+
+/* `n` routes of one router, then `n` calls that build a URL from one of `n`
+ * imports: twice of either costs about twice. */
+TEST(extract_router_prefix_and_import_names_work_is_linear) {
+    enum { LINE = 160 };
+    uint64_t work[2][2];
+    for (int k = 0; k < 2; k++) {
+        int n = 400 << k;
+        size_t size = (size_t)n * 2 * LINE + 256;
+        char *src = malloc(size);
+        ASSERT_NOT_NULL(src);
+        size_t at = (size_t)snprintf(src, size,
+                                     "from fastapi import APIRouter\n"
+                                     "router = APIRouter(prefix=\"/v1\")\n");
+        for (int i = 0; i < n; i++) {
+            at += (size_t)snprintf(src + at, size - at,
+                                   "\n@router.get(\"/a%d\")\ndef f%d():\n    pass\n", i, i);
+        }
+        CBMFileResult *r = NULL;
+        work[0][k] = extract_work(src, CBM_LANG_PYTHON, "app.py", &r);
+        ASSERT_NOT_NULL(r);
+        const CBMDefinition *last = find_def_by_name(r, k ? "f799" : "f399");
+        ASSERT_NOT_NULL(last);
+        ASSERT_STR_EQ(last->route_path, k ? "/v1/a799" : "/v1/a399");
+        cbm_free_result(r);
+        at = 0;
+        for (int i = 0; i < n; i++) {
+            at += (size_t)snprintf(src + at, size - at, "import { U%d } from './e%d';\n", i, i);
+        }
+        for (int i = 0; i < n; i++) {
+            at += (size_t)snprintf(src + at, size - at, "fetch(`${U%d}/x`);\n", i);
+        }
+        work[1][k] = extract_work(src, CBM_LANG_TYPESCRIPT, "c.ts", &r);
+        free(src);
+        ASSERT_NOT_NULL(r);
+        ASSERT_EQ(r->call_url_refs.count, n);
+        cbm_free_result(r);
+    }
+    for (int what = 0; what < 2; what++) {
+        printf("    %s 400 -> 800: work %llu -> %llu\n", what ? "imports" : "routes",
+               (unsigned long long)work[what][0], (unsigned long long)work[what][1]);
+        ASSERT_GT(work[what][0], 0);
+        ASSERT(work[what][1] * 10 <= work[what][0] * 25); /* ratio <= 2.5 */
+    }
+    PASS();
+}
+
 TEST(extract_ts_url_fold_no_fabrication_issue1147) {
     CBMFileResult *r =
         extract("const HEALTH_BASE = process.env.HEALTH_BASE\n"
@@ -26533,6 +26830,7 @@ SUITE(extraction) {
     RUN_TEST(extract_java_method_annotations_issue382);
     RUN_TEST(extract_python_mock_patch_is_not_route);
     RUN_TEST(extract_python_bare_decorator_route_rules);
+    RUN_TEST(extract_python_apirouter_prefix_issue678);
     RUN_TEST(extract_proto_http_route_issue3118);
     RUN_TEST(extract_proto_http_route_no_fabrication_issue3118);
     RUN_TEST(solidity_modifier_decorator);
@@ -26571,6 +26869,10 @@ SUITE(extraction) {
     RUN_TEST(extract_py_prefixed_string_url_controls_issue523);
     RUN_TEST(extract_ts_const_template_url_issue1147);
     RUN_TEST(extract_ts_url_fold_no_fabrication_issue1147);
+    RUN_TEST(extract_ts_url_constants_are_bounded_issue1147);
+    RUN_TEST(extract_ts_url_constants_hold_no_secret_issue1147);
+    RUN_TEST(extract_url_constant_with_query_ends_the_path_issue1147);
+    RUN_TEST(extract_router_prefix_and_import_names_work_is_linear);
     RUN_TEST(extract_rust_url_helper_fold_issue3115);
     RUN_TEST(extract_rust_url_helper_no_fabrication_issue3115);
     RUN_TEST(extract_ts_folded_topics_keep_raw_identity);

@@ -910,6 +910,132 @@ bool cbm_service_pattern_is_client_navigation(bool js_family, const char *callee
            span_ends_with_ci(callee_name, recv_len, "location");
 }
 
+/* Length of `word` (lower case) when `text` opens with it as a whole word:
+ * "log" opens LogRequests, log_request and LOG, not login, LOGIN or logout.
+ * 0 when it does not. */
+static size_t leading_word_ci(const char *text, const char *word) {
+    size_t n = strlen(word);
+    if (strlen(text) < n || !span_ends_with_ci(text, n, word)) {
+        return 0;
+    }
+    bool next_lower = text[n] >= 'a' && text[n] <= 'z';
+    bool next_upper = text[n] >= 'A' && text[n] <= 'Z';
+    bool all_caps = text[n - 1] >= 'A' && text[n - 1] <= 'Z';
+    return next_lower || (next_upper && all_caps) ? 0 : n;
+}
+
+static bool opens_with_any(const char *text, const char *const *words) {
+    for (int i = 0; words[i]; i++) {
+        if (leading_word_ci(text, words[i]) > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The receiver [recv, recv + len) ends in one of `words` as a whole name:
+ * this.logger, app_log, not blog or catalog. */
+static bool receiver_is_any(const char *recv, size_t len, const char *const *words) {
+    for (int i = 0; words[i]; i++) {
+        if (span_ends_with_ci(recv, len, words[i])) {
+            size_t n = strlen(words[i]);
+            char before = len > n ? recv[len - n - 1] : '.';
+            if (!((before >= 'a' && before <= 'z') || (before >= 'A' && before <= 'Z'))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool cbm_service_pattern_is_reporting(const char *callee_name) {
+    static const char *const log_receivers[] = {"log",  "logger", "logging", "console",
+                                                "slog", "klog",   "glog",    NULL};
+    static const char *const log_methods[] = {
+        "log",      "trace", "tracef", "debug",  "debugf",   "debugw",    "info",
+        "infof",    "infow", "notice", "warn",   "warnf",    "warnw",     "warning",
+        "warningf", "error", "errorf", "errorw", "critical", "exception", "fatal",
+        "fatalf",   "panic", "panicf", "print",  "printf",   "println",   NULL};
+    /* What follows "log" in a name that writes one. Any other word is the
+     * program's own verb: logIn, log_out, logWorkout. */
+    static const char *const log_objects[] = {
+        "request",  "requests",   "response", "responses", "event",   "events",  "error",
+        "errors",   "err",        "warn",     "warning",   "info",    "debug",   "trace",
+        "notice",   "fatal",      "critical", "exception", "message", "msg",     "metric",
+        "metrics",  "action",     "access",   "line",      "entry",   "usage",   "page",
+        "pageview", "view",       "click",    "to",        "with",    "url",     "route",
+        "path",     "navigation", "http",     "visit",     "hit",     "api",     "call",
+        "query",    "sql",        "status",   "result",    "start",   "success", "failure",
+        "audit",    "handler",    NULL};
+    static const char *const metric_receivers[] = {"metrics",   "statsd", "analytics",
+                                                   "telemetry", "gtag",   NULL};
+    static const char *const metric_methods[] = {
+        "increment", "incr", "decrement", "count",   "gauge", "histogram", "timing",
+        "observe",   "page", "record",    "capture", "event", NULL};
+    static const char *const track_objects[] = {"event", "page",      "pageview", "view", "click",
+                                                "error", "exception", "metric",   NULL};
+    if (!callee_name || cbm_service_pattern_http_method(callee_name)) {
+        return false;
+    }
+    /* The called name is what follows the last `.`, `::` or `->`. */
+    const char *method = callee_name;
+    for (const char *p = callee_name; *p; p++) {
+        if (*p == '.' || *p == ':' || *p == '>') {
+            method = p + 1;
+        }
+    }
+    size_t recv_len = (size_t)(method - callee_name);
+    while (recv_len > 0 && strchr(".:->?", callee_name[recv_len - 1])) {
+        recv_len--;
+    }
+    if (strcmp(method, "gtag") == 0) {
+        return true;
+    }
+    size_t log = leading_word_ci(method, "log");
+    if (log > 0) {
+        const char *object = method + log + (method[log] == '_' ? 1 : 0);
+        if (!object[0] || opens_with_any(object, log_objects)) {
+            return true;
+        }
+    }
+    size_t track = leading_word_ci(method, "track");
+    if (track > 0) {
+        const char *object = method + track + (method[track] == '_' ? 1 : 0);
+        if (!object[0] || opens_with_any(object, track_objects)) {
+            return true;
+        }
+    }
+    return (receiver_is_any(callee_name, recv_len, log_receivers) &&
+            opens_with_any(method, log_methods)) ||
+           (receiver_is_any(callee_name, recv_len, metric_receivers) &&
+            opens_with_any(method, metric_methods));
+}
+
+bool cbm_service_pattern_is_http_client_type(const char *name, size_t len) {
+    static const char suffix[] = "Client";
+    size_t suffix_len = sizeof(suffix) - 1;
+    for (int i = 0; name && http_libraries[i].library_id; i++) {
+        const char *id = http_libraries[i].library_id;
+        size_t id_len = strlen(id);
+        if (!(id[0] >= 'A' && id[0] <= 'Z')) {
+            continue; /* a package or a variable */
+        }
+        bool ends = len >= id_len && strncmp(name + len - id_len, id, id_len) == 0;
+        bool ends_as_client = len >= id_len + suffix_len &&
+                              strncmp(name + len - suffix_len, suffix, suffix_len) == 0 &&
+                              strncmp(name + len - suffix_len - id_len, id, id_len) == 0;
+        if (ends || ends_as_client) {
+            return true;
+        }
+    }
+    return false;
+}
+
+cbm_svc_kind_t cbm_service_pattern_request_kind(cbm_svc_kind_t kind, const char *callee_name) {
+    return kind == CBM_SVC_HTTP && cbm_service_pattern_is_reporting(callee_name) ? CBM_SVC_NONE
+                                                                                 : kind;
+}
+
 static const char *strip_string_delimiters(const char *literal, char *buf, size_t buf_sz) {
     if (!literal || !literal[0]) {
         return NULL;
