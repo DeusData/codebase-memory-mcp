@@ -2965,8 +2965,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      unchanged files, and an older build would read a compact row's sites
  *      as that candidate, so the index rebuilds once on upgrade and on
  *      downgrade.
+ *  98: C# calls: the members of a type in another file have their types (#3598),
+ *      a nested type keeps the outer one in its name (#3681), a base class is
+ *      found with the usings of the file that names it (#3682), and a method
+ *      that cannot take the arguments of a call is not its target (cs_lsp.c,
+ *      extract_defs.c, pass_lsp_cross.c). An index built before holds the old
+ *      names and calls for its unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 97 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 98 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

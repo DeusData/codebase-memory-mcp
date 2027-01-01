@@ -2682,6 +2682,12 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
         cbm_ht_free(rust_paths);
         /* The file's fields onto their owner types, as the engine row says. */
         pxc_fold_fields(arena, fr, defs, file_start, idx, files[fi].language, &bs, def_modules[fi]);
+        const char *cs_usings = fr->cs_usings ? cbm_arena_strdup(arena, fr->cs_usings) : NULL;
+        for (int k = file_start; cs_usings && k < idx; k++) {
+            if (defs[k].embedded_types || defs[k].field_defs) {
+                defs[k].usings = cs_usings;
+            }
+        }
         cbm_py_base_index_free(py_ix.ix);
         if (files[fi].language == CBM_LANG_PYTHON) {
             /* Package namespace records (re-exports), reserved in the bound
@@ -5740,7 +5746,10 @@ static const pxc_engine_t pxc_engines[] = {
      .langs = {CBM_LANG_CSHARP},
      .lang_count = 1,
      .build_registry = cbm_cs_build_cross_registry,
-     .run_with_registry = pxc_cs_run_registry},
+     .run_with_registry = pxc_cs_run_registry,
+     .field_source = PXC_FIELDS_DEFS,
+     .field_owner_label = "Class",
+     .field_owner_label_alt = "Interface"},
     {.name = "ts",
      .langs = {CBM_LANG_JAVASCRIPT, CBM_LANG_TYPESCRIPT, CBM_LANG_TSX},
      .lang_count = 3,
@@ -6277,6 +6286,9 @@ static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_e
                 continue;
             }
             const char *type = fd->return_type;
+            if (bs && bs->lang == CBM_LANG_CSHARP && strchr(type, '|')) {
+                continue;
+            }
             if (bs && bs->lang == CBM_LANG_RUST) {
                 if (strchr(type, '|')) {
                     continue;

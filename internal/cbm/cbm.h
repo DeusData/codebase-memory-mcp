@@ -241,9 +241,10 @@ typedef struct {
     const char **param_types;           // NULL-terminated array (NULL if none)
     const char **signature_param_types; // ordered internal signature types; "?" means unknown
     int signature_param_count;          // number of entries in signature_param_types
-    /* Kotlin: one mark per signature_param_types entry, 'p' a plain parameter,
-     * 'd' one with a default value, 'v' a vararg; NULL when every entry is
-     * plain (and for every other language). */
+    /* Kotlin and C#: one mark per signature_param_types entry, 'p' a plain
+     * parameter, 'd' one with a default value, 'v' a vararg (C# `params`), '?'
+     * in front when how many C# parameters there are is not known; NULL when every entry is plain
+     * (and for every other language). */
     const char *signature_param_marks;
     const char **return_types; // NULL-terminated array (NULL if none)
     const char *route_path;    // HTTP route path from decorator (e.g., "/api/users") or NULL
@@ -1513,6 +1514,9 @@ typedef struct CBMFileResult {
      * paths of the files it includes to tell such a function from a method
      * (#3474). */
     const char *cpp_namespaces;
+    /* C#: the namespaces and aliases the file's using directives give, '|'-joined, each as
+     * CBMLSPDef.usings holds it; NULL if none. */
+    const char *cs_usings;
 
     bool has_error;
     const char *error_msg;

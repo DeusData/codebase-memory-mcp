@@ -3568,6 +3568,55 @@ static bool closure_vb_types_decline(const char *rel_path, const char *stored_js
     return cbm_lsp_surface_key_changed(stored_json, fresh_json, "vb") != 0;
 }
 
+/* The next definition from `at` on with fields or properties, or with a
+ * parameter a call may leave out. */
+static const CBMLSPDef *closure_next_csharp_type(const CBMLSPDef *defs, int count, int *at) {
+    while (*at < count && !defs[*at].field_defs && !defs[*at].signature_param_marks) {
+        (*at)++;
+    }
+    return *at < count ? &defs[(*at)++] : NULL;
+}
+
+static bool closure_same_text(const char *a, const char *b) {
+    return strcmp(a ? a : "", b ? b : "") == 0;
+}
+
+/* The same for C#: a call can go through a member without an edge into the file
+ * that writes its type: `Maker.Make().Prop.Go()` names neither the class of
+ * Prop nor its type, and which class that type is depends on the usings of
+ * that file. And `Maker.Make().Go(1)` goes to the base's Go until the
+ * class's own one can take a single argument. */
+static bool closure_csharp_types_decline(const char *rel_path, const char *stored_json,
+                                         const char *fresh_json) {
+    size_t n = strlen(rel_path);
+    if (n < 3 || strcasecmp(rel_path + n - 3, ".cs") != 0) {
+        return false;
+    }
+    CBMArena a;
+    cbm_arena_init_lazy(&a, CBM_SZ_4K);
+    CBMLSPDef *stored = NULL;
+    CBMLSPDef *fresh = NULL;
+    int stored_count = cbm_lsp_surface_defs_from_json(&a, stored_json, &stored);
+    int fresh_count = cbm_lsp_surface_defs_from_json(&a, fresh_json, &fresh);
+    bool same = stored_count >= 0 && fresh_count >= 0;
+    int i = 0;
+    int j = 0;
+    while (same) {
+        const CBMLSPDef *was = closure_next_csharp_type(stored, stored_count, &i);
+        const CBMLSPDef *is = closure_next_csharp_type(fresh, fresh_count, &j);
+        if (!was || !is) {
+            same = !was && !is;
+            break;
+        }
+        same = closure_same_text(was->qualified_name, is->qualified_name) &&
+               closure_same_text(was->field_defs, is->field_defs) &&
+               (!is->field_defs || closure_same_text(was->usings, is->usings)) &&
+               closure_same_text(was->signature_param_marks, is->signature_param_marks);
+    }
+    cbm_arena_destroy(&a);
+    return !same;
+}
+
 static bool closure_is_swift_manifest(const char *path) {
     const char *slash = strrchr(path, '/');
     return strcmp(slash ? slash + SKIP_ONE : path, "Package.swift") == 0;
@@ -4412,6 +4461,9 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         } else if (closure_vb_types_decline(changed_paths[i], stored_row->defs_json,
                                             fresh_row->defs_json)) {
             why = "vb_declared_type_changed";
+        } else if (closure_csharp_types_decline(changed_paths[i], stored_row->defs_json,
+                                                fresh_row->defs_json)) {
+            why = "csharp_types_changed";
         } else if (cbm_lsp_surface_key_changed(stored_row->defs_json, fresh_row->defs_json,
                                                "grpc") != 0) {
             /* A gRPC call's edge ends at a Route, not in the client's file, so
