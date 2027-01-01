@@ -2478,6 +2478,194 @@ TEST(complexity_python_pass_import_join_is_linear) {
     ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
     PASS();
 }
+/* Every elif sees what the conditions before it bound; each bound them all again. */
+static const char *cx_line_py_elif(char *out, size_t cap, int i) {
+    snprintf(out, cap, "    elif (y%d := x):\n        y%d.go()\n", i, i);
+    return out;
+}
+TEST(complexity_python_pass_elif_chain_is_linear) {
+    uint64_t base = 0;
+    double ratio = cx_pass_ratio(CBM_LANG_PYTHON, "elif.py", "def f(x):\n    if x:\n        pass\n",
+                                 cx_line_py_elif, "", &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+/* `import pkg.part_0`, `import pkg.part_1`, .. all bind pkg: each statement asked
+ * every row of the name, at the top of the module and in functions. */
+static const char *cx_line_py_one_package(char *out, size_t cap, int i) {
+    snprintf(out, cap, "import pkg.part_%d\npkg.part_%d.run()\n", i, i);
+    return out;
+}
+static const char *cx_line_py_one_package_def(char *out, size_t cap, int i) {
+    snprintf(out, cap, "def use_%d(x):\n    import pkg.part_%d\n    pkg.part_%d.run()\n", i, i, i);
+    return out;
+}
+TEST(complexity_python_pass_imports_of_one_package_are_linear) {
+    uint64_t top_base = 0;
+    uint64_t def_base = 0;
+    double top =
+        cx_pass_ratio(CBM_LANG_PYTHON, "package.py", "", cx_line_py_one_package, "", &top_base);
+    double def = cx_pass_ratio(CBM_LANG_PYTHON, "package_defs.py", "", cx_line_py_one_package_def,
+                               "", &def_base);
+    ASSERT_GTE(top_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_GTE(def_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(top >= CX_RATIO_LO && top <= CX_RATIO_HI);
+    ASSERT_TRUE(def >= CX_RATIO_LO && def <= CX_RATIO_HI);
+    PASS();
+}
+/* `x.a.run()` with x: Library[Cart] asks what else the function uses through x.a:
+ * one walk per function files that, whatever the attributes and their order. */
+static const char *cx_line_py_type_argument(char *out, size_t cap, int i) {
+    snprintf(out, cap, "    x.a.run()\n    y.b.run()\n    d%d = x.a\n    d%d.run()\n", i, i);
+    return out;
+}
+TEST(complexity_python_pass_type_argument_uses_are_linear) {
+    uint64_t base = 0;
+    double ratio = cx_pass_ratio(CBM_LANG_PYTHON, "argument.py",
+                                 "from lib import Library\n\n\nclass Cart:\n    def run(self):\n"
+                                 "        return 1\n\n\n"
+                                 "def f(x: Library[Cart], y: Library[Cart]):\n",
+                                 cx_line_py_type_argument, "", &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES * 8);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+/* A named lambda is resolved again at each call, with what the function that
+ * defines it uses; the calling function's own uses are asked in between. */
+static const char *cx_line_py_lambda_call(char *out, size_t cap, int i) {
+    (void)i;
+    snprintf(out, cap, "    h()\n    x.a.run()\n");
+    return out;
+}
+TEST(complexity_python_pass_lambda_of_another_function_is_linear) {
+    uint64_t base = 0;
+    double ratio = cx_pass_ratio(CBM_LANG_PYTHON, "replay.py",
+                                 "from lib import Library\n\n\nclass Cart:\n    def run(self):\n"
+                                 "        return 1\n\n\n"
+                                 "def g(x: Library[Cart]):\n    h = lambda: x.a.run()\n"
+                                 "    return h\n\n\ndef f(x: Library[Cart]):\n",
+                                 cx_line_py_lambda_call, "", &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES * 4);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+/* Work of a file with `layers` layers of four classes, each with every class of
+ * the layer before as a base. */
+static uint64_t cx_py_layers_steps(int layers) {
+    enum { WIDTH = 4 };
+    size_t room = (size_t)layers * WIDTH * CX_BINDING_LINE_ROOM + CX_BINDING_LINE_ROOM * 4;
+    char *source = malloc(room);
+    if (!source)
+        return 0;
+    size_t length = (size_t)snprintf(source, room, "from lib import Library\n");
+    for (int i = 0; i < layers; i++) {
+        for (int j = 0; j < WIDTH; j++) {
+            length += (size_t)snprintf(source + length, room - length, "class L%d_%d", i, j);
+            for (int b = 0; i > 0 && b < WIDTH; b++)
+                length += (size_t)snprintf(source + length, room - length, "%sL%d_%d",
+                                           b ? ", " : "(", i - 1, b);
+            length += (size_t)snprintf(source + length, room - length, "%s:\n    pass\n",
+                                       i > 0 ? ")" : "");
+        }
+    }
+    snprintf(source + length, room - length, "def f(x: Library[L%d_0]):\n    x.a.nope()\n",
+             layers - 1);
+    int resolved = 0;
+    uint64_t digest = 0;
+    uint64_t steps = cx_lsp_steps_of(CBM_LANG_PYTHON, "layers.py", source, &resolved, &digest);
+    free(source);
+    return steps;
+}
+TEST(complexity_python_pass_shared_bases_are_asked_once) {
+    enum { LAYERS = 5 };
+    uint64_t first = cx_py_layers_steps(LAYERS);
+    uint64_t second = cx_py_layers_steps(LAYERS * 2);
+    printf("    layers of bases: steps %llu -> %llu\n", (unsigned long long)first,
+           (unsigned long long)second);
+    ASSERT_GT(first, (uint64_t)0);
+    /* The class walk merges orders, so it grows faster than the layers do. */
+    ASSERT_LTE(second, first * 8);
+    PASS();
+}
+/* A class nested in n others: its module is found from one copy of its name. */
+static uint64_t cx_py_nested_base_steps(int depth) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    size_t room = (size_t)depth * 4 + 32;
+    char *qn = cbm_arena_alloc(&arena, room);
+    if (!qn) {
+        cbm_arena_destroy(&arena);
+        return 0;
+    }
+    size_t length = (size_t)snprintf(qn, room, "proj.mod");
+    for (int i = 0; i < depth; i++)
+        length += (size_t)snprintf(qn + length, room - length, ".Nst");
+    CBMLSPDef def = {0};
+    def.qualified_name = qn;
+    def.short_name = "Nst";
+    def.label = "Class";
+    def.def_module_qn = "proj.mod";
+    def.embedded_types = "Unknown";
+    def.lang = CBM_LANG_PYTHON;
+    (void)cbm_lsp_work_take();
+    CBMTypeRegistry *reg = cbm_py_build_cross_registry(&arena, &def, 1);
+    uint64_t steps = cbm_lsp_work_take();
+    cbm_arena_destroy(&arena);
+    return reg ? steps : 0;
+}
+TEST(complexity_python_nested_class_base_lookup_is_linear) {
+    uint64_t first = cx_py_nested_base_steps(CX_BINDING_LINES);
+    uint64_t second = cx_py_nested_base_steps(CX_BINDING_LINES * 2);
+    double ratio = cx_ratio((double)second, (double)first);
+    printf("    nested class: steps %llu -> %llu (ratio %.2f)\n", (unsigned long long)first,
+           (unsigned long long)second, ratio);
+    ASSERT_GTE(first, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+/* Many imports of one package that the project does not hold: the file's import
+ * map asks once what they bind. */
+static const char *cx_line_py_outside_package(char *out, size_t cap, int i) {
+    snprintf(out, cap, "import google.part_%d\n", i);
+    return out;
+}
+static uint64_t cx_py_import_map_steps(int lines, int *count) {
+    char *source = cx_lines_text("", cx_line_py_outside_package, "", lines);
+    CBMFileResult *result = source ? cbm_extract_file(source, (int)strlen(source), CBM_LANG_PYTHON,
+                                                      "proj", "use.py", 0, NULL, NULL)
+                                   : NULL;
+    cbm_gbuf_t *gbuf = cbm_gbuf_new("proj", "/unused");
+    const char **keys = NULL;
+    const char **vals = NULL;
+    uint64_t steps = 0;
+    *count = -1;
+    if (result && gbuf && result->imports.count == lines) {
+        (void)cbm_lsp_work_take();
+        cbm_pxc_build_import_map_ex(gbuf, NULL, "proj", "use.py", CBM_LANG_PYTHON, result, true,
+                                    &keys, &vals, count);
+        steps = cbm_lsp_work_take();
+        cbm_pxc_free_import_map(keys, vals, *count);
+    }
+    cbm_gbuf_free(gbuf);
+    if (result)
+        cbm_free_result(result);
+    free(source);
+    return steps;
+}
+TEST(complexity_python_import_map_of_one_outside_package_is_linear) {
+    int counts[2];
+    uint64_t first = cx_py_import_map_steps(CX_BINDING_LINES, &counts[0]);
+    uint64_t second = cx_py_import_map_steps(CX_BINDING_LINES * 2, &counts[1]);
+    double ratio = cx_ratio((double)second, (double)first);
+    printf("    import map: steps %llu -> %llu (ratio %.2f)\n", (unsigned long long)first,
+           (unsigned long long)second, ratio);
+    ASSERT_EQ(counts[0], 0);
+    ASSERT_EQ(counts[1], 0);
+    ASSERT_GTE(first, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
 /* One statement can hold them all: generated SDK packages re-export thousands of names. */
 TEST(complexity_python_pass_wide_from_import_is_linear) {
     uint64_t base = 0;
@@ -2524,6 +2712,36 @@ static double cx_import_shape_ratio(const CxImportShape *shape, int lines, uint6
            (unsigned long long)digest[0], resolved[1], (unsigned long long)digest[1]);
     *base = first;
     return ratio;
+}
+
+/* Two classes in turn for one name, and a member of theirs on every line; then a
+ * class of its own on every line, and one member. */
+TEST(complexity_python_pass_type_argument_answers_are_kept) {
+    static const CxImportShape shape = {
+        CBM_LANG_PYTHON,
+        "turns.py",
+        "from lib import Library\n\n\nclass Cart:\n",
+        "    def m%d(self):\n        return %d\n",
+        "\n\nclass Order(Cart):\n    pass\n\n\ndef f(z):\n",
+        "    x: Library[Cart] = z\n    x.a.m%d()\n    x: Library[Order] = z\n    x.a.m%d()\n",
+        ""};
+    static const CxImportShape classes = {
+        CBM_LANG_PYTHON,
+        "classes.py",
+        "from lib import Library\n\n\nclass Cart:\n    def run(self):\n        return 1\n\n\n",
+        "class C%d(Cart):\n    n = %d\n",
+        "\n\ndef f(z):\n",
+        "    x: Library[C%d] = z\n    x.a.run(%d)\n",
+        ""};
+    uint64_t base = 0;
+    uint64_t classes_base = 0;
+    double ratio = cx_import_shape_ratio(&shape, CX_BINDING_LINES, &base);
+    double classes_ratio = cx_import_shape_ratio(&classes, CX_BINDING_LINES, &classes_base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES * 4);
+    ASSERT_GTE(classes_base, (uint64_t)CX_BINDING_LINES * 2);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    ASSERT_TRUE(classes_ratio >= CX_RATIO_LO && classes_ratio <= CX_RATIO_HI);
+    PASS();
 }
 
 TEST(complexity_go_import_uses_are_linear) {
@@ -2924,6 +3142,14 @@ SUITE(complexity) {
 /* Second half of complexity, split so the 41-test scaling battery runs across
  * two parallel workers/shards instead of straggling on sanitizer legs. */
 SUITE(complexity_b) {
+    RUN_TEST(complexity_python_pass_elif_chain_is_linear);
+    RUN_TEST(complexity_python_pass_imports_of_one_package_are_linear);
+    RUN_TEST(complexity_python_pass_type_argument_uses_are_linear);
+    RUN_TEST(complexity_python_pass_type_argument_answers_are_kept);
+    RUN_TEST(complexity_python_pass_lambda_of_another_function_is_linear);
+    RUN_TEST(complexity_python_pass_shared_bases_are_asked_once);
+    RUN_TEST(complexity_python_nested_class_base_lookup_is_linear);
+    RUN_TEST(complexity_python_import_map_of_one_outside_package_is_linear);
     RUN_TEST(complexity_python_pass_wide_from_import_is_linear);
     RUN_TEST(complexity_go_import_uses_are_linear);
     RUN_TEST(complexity_go_pass_registration_is_linear);

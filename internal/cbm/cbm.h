@@ -241,9 +241,10 @@ typedef struct {
     const char **param_types;           // NULL-terminated array (NULL if none)
     const char **signature_param_types; // ordered internal signature types; "?" means unknown
     int signature_param_count;          // number of entries in signature_param_types
-    /* Kotlin: one mark per signature_param_types entry, 'p' a plain parameter,
-     * 'd' one with a default value, 'v' a vararg; NULL when every entry is
-     * plain (and for every other language). */
+    /* Kotlin and C#: one mark per signature_param_types entry, 'p' a plain
+     * parameter, 'd' one with a default value, 'v' a vararg (C# `params`), '?'
+     * in front when how many C# parameters there are is not known; NULL when every entry is plain
+     * (and for every other language). */
     const char *signature_param_marks;
     const char **return_types; // NULL-terminated array (NULL if none)
     const char *route_path;    // HTTP route path from decorator (e.g., "/api/users") or NULL
@@ -380,7 +381,10 @@ typedef struct CBMDefTypeFacts {
     /* Go: the type a package-level `var`/`const` declares, or the type its
      * single initializer spells (`T{}` is T, `&T{}` and `new(T)` are *T, a
      * const block's bare spec repeats the previous one's): the Variable's
-     * type in the cross-file LSP (go_lsp.c, package-level values). */
+     * type in the cross-file LSP (go_lsp.c, package-level values).
+     * Python: the annotation of a module's variable, or what the call that makes
+     * its value names, with "()" after it (`cart = Cart()` is "Cart()"), if no
+     * other statement binds the variable (py_lsp.c, py_register_value). */
     const char *value_type;
     /* Go: the types a struct or an interface embeds, '|'-joined as written
      * ("logging.LogHolder|*Base"): the cross-file LSP promotes their members
@@ -1510,6 +1514,9 @@ typedef struct CBMFileResult {
      * paths of the files it includes to tell such a function from a method
      * (#3474). */
     const char *cpp_namespaces;
+    /* C#: the namespaces and aliases the file's using directives give, '|'-joined, each as
+     * CBMLSPDef.usings holds it; NULL if none. */
+    const char *cs_usings;
 
     bool has_error;
     const char *error_msg;
@@ -2056,6 +2063,9 @@ void cbm_free_tree_ptr(TSTree *tree);
 // Test-only: source bytes this thread has read to locate lines for the #1071
 // macro-invocation check, cumulative (#1735).
 uint64_t cbm_test_macro_line_scan_bytes(void);
+// Test-only: definitions this thread has visited settling the TypeScript member
+// signatures that share a qualified name, cumulative.
+uint64_t cbm_test_ts_member_settle_work(void);
 #endif
 
 // Reset the thread-local parser's internal state, releasing slab-allocated

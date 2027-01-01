@@ -1611,7 +1611,8 @@ static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
     /* A generated member stays out of the short-name index here as in the
      * full index (pass_definitions.c); its node carries the mark. */
     if (cbm_node_props_typed_only(node->properties_json)) {
-        cbm_registry_add_typed_only(seed->registry, node->qualified_name, node->label);
+        cbm_registry_add_typed_only(seed->registry, node->qualified_name, node->label,
+                                    cbm_node_props_signature(node->properties_json));
         return;
     }
     if (cbm_node_props_generated(node->properties_json)) {
@@ -1894,8 +1895,58 @@ static bool surface_name_set_put(CBMHashTable *set, const char *name) {
     return true;
 }
 
-/* Short names a surface JSON defines ("lsp"[].sn plus "reg"[].n), as a
- * heap-keyed set. Returns NULL on parse failure — callers decline to FULL. */
+static bool surface_is_ts(yyjson_val *item) {
+    int lang = yyjson_get_int(yyjson_obj_get(item, "lg"));
+    return lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX;
+}
+
+/* What a surface entry adds to its file's name set: its short name, or, for a
+ * TypeScript member declared without a body, its qualified name. No lookup by
+ * name reaches such a member, so its short name is not defined by it; what it
+ * adds is a declaration that classes in files with no edge into this one may
+ * implement (`Impl extends Mid`, `Mid implements Port`). */
+static const char *surface_entry_name(yyjson_val *item, const char *short_key) {
+    bool signature = yyjson_get_bool(yyjson_obj_get(item, "ab")) && surface_is_ts(item);
+    return yyjson_get_str(yyjson_obj_get(item, signature ? "qn" : short_key));
+}
+
+/* Add an interface with the names of its bases as one entry (`<qn><Stopper|`), so
+ * that another base list is an added name: a class may implement a base's member
+ * through a class of a third file. A base counts by its last name, which the
+ * written and the resolved form share. False when out of memory. */
+static bool surface_put_interface_bases(CBMHashTable *set, yyjson_val *item) {
+    const char *qn = yyjson_get_str(yyjson_obj_get(item, "qn"));
+    const char *bases = yyjson_get_str(yyjson_obj_get(item, "emb"));
+    if (!qn || !yyjson_get_bool(yyjson_obj_get(item, "ii")) || !surface_is_ts(item)) {
+        return true;
+    }
+    size_t cap = strlen(qn) + (bases ? strlen(bases) : 0) + CBM_SZ_4;
+    char *entry = cbm_alloc(CBM_MEM_CLASS_OTHER, cap);
+    if (!entry) {
+        return false;
+    }
+    size_t k = strlen(qn);
+    memcpy(entry, qn, k);
+    entry[k++] = '<';
+    for (const char *b = bases; b && *b; b += strcspn(b, "|") + (b[strcspn(b, "|")] == '|')) {
+        size_t end = strcspn(b, "<|");
+        size_t from = end;
+        while (from > 0 && b[from - SKIP_ONE] != '.' && b[from - SKIP_ONE] != ' ') {
+            from--;
+        }
+        memcpy(entry + k, b + from, end - from);
+        k += end - from;
+        entry[k++] = '|';
+    }
+    entry[k] = '\0';
+    bool ok = surface_name_set_put(set, entry);
+    cbm_free(CBM_MEM_CLASS_OTHER, entry);
+    return ok;
+}
+
+/* The names a surface JSON defines ("lsp"[].sn plus "reg"[].n;
+ * surface_entry_name), as a heap-keyed set. Returns NULL on parse failure —
+ * callers decline to FULL. */
 static CBMHashTable *surface_name_set(const char *defs_json) {
     yyjson_doc *doc = yyjson_read(defs_json, strlen(defs_json), 0);
     if (!doc) {
@@ -1918,10 +1969,11 @@ static CBMHashTable *surface_name_set(const char *defs_json) {
         size_t idx, max;
         yyjson_val *item;
         yyjson_arr_foreach(arrs[a], idx, max, item) {
-            const char *name = yyjson_get_str(yyjson_obj_get(item, arr_keys[a]));
+            const char *name = surface_entry_name(item, arr_keys[a]);
             if (name) {
                 (void)surface_name_set_put(set, name);
             }
+            (void)surface_put_interface_bases(set, item);
         }
     }
     yyjson_doc_free(doc);
@@ -1955,7 +2007,9 @@ static void surface_added_visitor(const char *key, void *value, void *userdata) 
     }
 }
 
-/* Does `fresh_json` define any short name absent from `stored_json`? An
+/* Does `fresh_json` define any name (surface_entry_name: short names, the
+ * qualified ones of TypeScript signatures, interfaces with their bases) absent
+ * from `stored_json`? An
  * added name can re-route references in files that have NO edge into this
  * file yet (call-the-helper-you-just-wrote, shadowing), which the
  * edge-derived dependent set cannot see — those cases go to FULL. */
@@ -2035,7 +2089,7 @@ static void removed_name_visitor(const char *key, void *value, void *userdata) {
     }
 }
 
-/* Short names of `stored_json` absent from `fresh_json` (all of them when
+/* Names of `stored_json` absent from `fresh_json` (all of them when
  * fresh_json is NULL: a deleted file). */
 static int surface_removed_names(const char *stored_json, const char *fresh_json,
                                  CBMHashTable *removed) {
@@ -3728,6 +3782,55 @@ static bool closure_vb_types_decline(const char *rel_path, const char *stored_js
     return cbm_lsp_surface_key_changed(stored_json, fresh_json, "vb") != 0;
 }
 
+/* The next definition from `at` on with fields or properties, or with a
+ * parameter a call may leave out. */
+static const CBMLSPDef *closure_next_csharp_type(const CBMLSPDef *defs, int count, int *at) {
+    while (*at < count && !defs[*at].field_defs && !defs[*at].signature_param_marks) {
+        (*at)++;
+    }
+    return *at < count ? &defs[(*at)++] : NULL;
+}
+
+static bool closure_same_text(const char *a, const char *b) {
+    return strcmp(a ? a : "", b ? b : "") == 0;
+}
+
+/* The same for C#: a call can go through a member without an edge into the file
+ * that writes its type: `Maker.Make().Prop.Go()` names neither the class of
+ * Prop nor its type, and which class that type is depends on the usings of
+ * that file. And `Maker.Make().Go(1)` goes to the base's Go until the
+ * class's own one can take a single argument. */
+static bool closure_csharp_types_decline(const char *rel_path, const char *stored_json,
+                                         const char *fresh_json) {
+    size_t n = strlen(rel_path);
+    if (n < 3 || strcasecmp(rel_path + n - 3, ".cs") != 0) {
+        return false;
+    }
+    CBMArena a;
+    cbm_arena_init_lazy(&a, CBM_SZ_4K);
+    CBMLSPDef *stored = NULL;
+    CBMLSPDef *fresh = NULL;
+    int stored_count = cbm_lsp_surface_defs_from_json(&a, stored_json, &stored);
+    int fresh_count = cbm_lsp_surface_defs_from_json(&a, fresh_json, &fresh);
+    bool same = stored_count >= 0 && fresh_count >= 0;
+    int i = 0;
+    int j = 0;
+    while (same) {
+        const CBMLSPDef *was = closure_next_csharp_type(stored, stored_count, &i);
+        const CBMLSPDef *is = closure_next_csharp_type(fresh, fresh_count, &j);
+        if (!was || !is) {
+            same = !was && !is;
+            break;
+        }
+        same = closure_same_text(was->qualified_name, is->qualified_name) &&
+               closure_same_text(was->field_defs, is->field_defs) &&
+               (!is->field_defs || closure_same_text(was->usings, is->usings)) &&
+               closure_same_text(was->signature_param_marks, is->signature_param_marks);
+    }
+    cbm_arena_destroy(&a);
+    return !same;
+}
+
 static bool closure_is_swift_manifest(const char *path) {
     const char *slash = strrchr(path, '/');
     return strcmp(slash ? slash + SKIP_ONE : path, "Package.swift") == 0;
@@ -4572,6 +4675,9 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         } else if (closure_vb_types_decline(changed_paths[i], stored_row->defs_json,
                                             fresh_row->defs_json)) {
             why = "vb_declared_type_changed";
+        } else if (closure_csharp_types_decline(changed_paths[i], stored_row->defs_json,
+                                                fresh_row->defs_json)) {
+            why = "csharp_types_changed";
         } else if (cbm_lsp_surface_key_changed(stored_row->defs_json, fresh_row->defs_json,
                                                "grpc") != 0) {
             /* A gRPC call's edge ends at a Route, not in the client's file, so

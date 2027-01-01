@@ -13529,8 +13529,15 @@ static void trace_coverage_query_file(const char *key, void *value, void *userda
     cbm_store_free_coverage(rows, count);
 }
 
+/* A target's callers are inexact when an unresolved site may call it: one that
+ * names it as candidate, or one its row dropped that has its bare name. A
+ * dropped site may have no candidate at all, and the row does not show it. The
+ * bare name is compared as written: a call through an import alias, or in
+ * another case in a language that ignores case, is not found this way.
+ * `value` is not const because cbm_ht_foreach fixes the signature. */
+// cppcheck-suppress constParameterCallback
 static void trace_coverage_query_candidate(const char *key, void *value, void *userdata) {
-    (void)value;
+    const cbm_node_t *target = value;
     trace_coverage_query_t *query = userdata;
     if (!query->ok || query->match->unresolved_in) {
         return;
@@ -13538,6 +13545,11 @@ static void trace_coverage_query_candidate(const char *key, void *value, void *u
     query->ok =
         cbm_store_coverage_has_unresolved_candidate(query->match->store, query->match->project, key,
                                                     &query->match->unresolved_in) == CBM_STORE_OK;
+    if (query->ok && !query->match->unresolved_in && target->name && target->name[0]) {
+        query->ok = cbm_store_unresolved_leaf_incomplete(
+                        query->match->store, query->match->project, target->name,
+                        &query->match->unresolved_in) == CBM_STORE_OK;
+    }
 }
 
 static bool trace_coverage_query_evidence(trace_coverage_match_t *match,
@@ -13677,11 +13689,11 @@ static trace_unresolved_t trace_unresolved_load(cbm_store_t *store, const char *
     page.unavailable = cbm_store_unresolved_calls_by_leaf(
                            store, project, scope->roots[0].name, scope->include_tests, page.offset,
                            limit, &page.rows, &page.count, &page.total) != CBM_STORE_OK;
-    bool truncated = false;
+    bool cut = false;
     page.incomplete = !trace_coverage_meta_available(store, project) ||
-                      cbm_store_coverage_has_unresolved_candidate(store, project, "", &truncated) !=
-                          CBM_STORE_OK ||
-                      truncated;
+                      cbm_store_unresolved_leaf_incomplete(store, project, scope->roots[0].name,
+                                                           &cut) != CBM_STORE_OK ||
+                      cut;
     page.shown = page.count;
     return page;
 }
