@@ -3007,8 +3007,16 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      registry from the stored nodes of the files it does not re-extract,
  *      and an index of a lower version lacks these nodes for them, so it
  *      rebuilds once on upgrade.
+ *  100: an import binds the names that the file writes: every module of a Python
+ *      `import a, b` (#3717), a C# using alias and a using inside a namespace
+ *      (#3730), every name of a Julia list (#3731), a Go package behind `/v2`
+ *      (#3718), a Kotlin and a Haskell alias (#3735, #3736). Values of a Go
+ *      declaration with several names (#3708), a PHP union type with a vendor
+ *      class (#3716) and a Rust iterator over a slice (#3733) keep their types.
+ *      An index built before lacks these for its unchanged files, so it
+ *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 99 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 100 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
