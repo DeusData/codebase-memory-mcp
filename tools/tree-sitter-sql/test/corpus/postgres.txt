@@ -75,6 +75,30 @@ CREATE FUNCTION f() RETURNS int AS 'select 1' SET search_path FROM CURRENT SET w
       (function_setting (keyword_set) (identifier) (keyword_to) (keyword_default)))))
 
 ================================================================================
+PostgreSQL: function SET with numbers and with true and false
+================================================================================
+
+CREATE FUNCTION f() RETURNS int SET seq_page_cost = 1.5 SET cpu_tuple_cost TO 0.01 SET work_mem = 64 SET enable_seqscan = false SET jit TO true AS 'select 1';
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (create_function
+      (keyword_create)
+      (keyword_function)
+      (object_reference (identifier))
+      (function_arguments)
+      (keyword_returns)
+      (int (keyword_int))
+      (function_setting (keyword_set) (identifier) (literal))
+      (function_setting (keyword_set) (identifier) (keyword_to) (literal))
+      (function_setting (keyword_set) (identifier) (literal))
+      (function_setting (keyword_set) (identifier) (identifier))
+      (function_setting (keyword_set) (identifier) (keyword_to) (identifier))
+      (function_body (keyword_as) (literal)))))
+
+================================================================================
 A SET statement after a function in a block without terminators
 ================================================================================
 

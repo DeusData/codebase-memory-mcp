@@ -12714,6 +12714,15 @@
                                 "value": "literal"
                               },
                               {
+                                "type": "ALIAS",
+                                "content": {
+                                  "type": "SYMBOL",
+                                  "name": "_decimal_number"
+                                },
+                                "named": true,
+                                "value": "literal"
+                              },
+                              {
                                 "type": "SYMBOL",
                                 "name": "keyword_on"
                               },
@@ -12767,6 +12776,15 @@
                                       "content": {
                                         "type": "SYMBOL",
                                         "name": "_integer"
+                                      },
+                                      "named": true,
+                                      "value": "literal"
+                                    },
+                                    {
+                                      "type": "ALIAS",
+                                      "content": {
+                                        "type": "SYMBOL",
+                                        "name": "_decimal_number"
                                       },
                                       "named": true,
                                       "value": "literal"

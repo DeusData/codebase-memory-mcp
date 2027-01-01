@@ -38,7 +38,7 @@ index 283881a..ed982f0 100644
        ),
      ),
    ),
-@@ -243,4 +245,34 @@ export default {
+@@ -243,4 +245,35 @@ export default {
      alias($._literal_string, $.literal),
    ),
  
@@ -62,6 +62,7 @@ index 283881a..ed982f0 100644
 +              alias($._double_quote_string, $.identifier),
 +              alias($._single_quote_string, $.literal),
 +              alias($._integer, $.literal),
++              alias($._decimal_number, $.literal),
 +              $.keyword_on,
 +              $.keyword_off,
 +            ),

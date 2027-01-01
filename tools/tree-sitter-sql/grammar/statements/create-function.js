@@ -265,6 +265,7 @@ export default {
               alias($._double_quote_string, $.identifier),
               alias($._single_quote_string, $.literal),
               alias($._integer, $.literal),
+              alias($._decimal_number, $.literal),
               $.keyword_on,
               $.keyword_off,
             ),
