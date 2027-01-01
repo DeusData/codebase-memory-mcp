@@ -10762,7 +10762,7 @@ typedef struct {
     char roo_config_path[CLI_BUF_1K];
     char cody_config_path[CLI_BUF_1K];
     char omp_agent_dir[CLI_BUF_1K];
-    char agentty_mcp_config[CLI_BUF_1K];
+    char xibe_mcp_config[CLI_BUF_1K];
     char minimax_data_dir[CLI_BUF_1K];
 } cbm_agent_registry_context_t;
 
@@ -10818,9 +10818,8 @@ static void cbm_init_agent_registry_context(const char *home,
     if (cbm_omp_agent_dir(home, registry->omp_agent_dir, sizeof(registry->omp_agent_dir))) {
         registry->options.omp_agent_dir = registry->omp_agent_dir;
     }
-    registry->options.agentty_mcp_config =
-        cbm_agent_registry_env_path("AGENTTY_MCP_CONFIG", home, registry->agentty_mcp_config,
-                                    sizeof(registry->agentty_mcp_config));
+    registry->options.xibe_mcp_config = cbm_agent_registry_env_path(
+        "XIBE_MCP_CONFIG", home, registry->xibe_mcp_config, sizeof(registry->xibe_mcp_config));
     registry->options.minimax_data_dir = cbm_agent_registry_env_path(
         "MINIMAX_DATA_DIR", home, registry->minimax_data_dir, sizeof(registry->minimax_data_dir));
 #ifdef _WIN32
@@ -11376,9 +11375,9 @@ static void install_agent_client_registry(const char *home, const char *binary_p
             install_pi_durable_context(home, binary_path, force, dry_run);
         } else if (profile->id == CBM_AGENT_CLIENT_OMP) {
             install_omp_durable_context(&registry, force, dry_run);
-        } else if (profile->id == CBM_AGENT_CLIENT_AGENTTY) {
+        } else if (profile->id == CBM_AGENT_CLIENT_XIBE) {
             char skills_dir[CLI_BUF_1K];
-            snprintf(skills_dir, sizeof(skills_dir), "%s/.agentty/skills", home);
+            snprintf(skills_dir, sizeof(skills_dir), "%s/.xibe/skills", home);
             install_agent_skill(profile->display_name, skills_dir, force, dry_run);
         } else if (profile->id == CBM_AGENT_CLIENT_MINIMAX_CODE) {
             install_minimax_code_durable_context(&registry, force, dry_run);
@@ -14198,9 +14197,9 @@ static void uninstall_agent_client_registry(const char *home, const char *binary
             uninstall_pi_durable_context(home, dry_run);
         } else if (profile->id == CBM_AGENT_CLIENT_OMP) {
             uninstall_omp_durable_context(&registry, dry_run);
-        } else if (profile->id == CBM_AGENT_CLIENT_AGENTTY) {
+        } else if (profile->id == CBM_AGENT_CLIENT_XIBE) {
             char skills_dir[CLI_BUF_1K];
-            snprintf(skills_dir, sizeof(skills_dir), "%s/.agentty/skills", home);
+            snprintf(skills_dir, sizeof(skills_dir), "%s/.xibe/skills", home);
             uninstall_agent_skill(profile->display_name, skills_dir, dry_run);
         } else if (profile->id == CBM_AGENT_CLIENT_MINIMAX_CODE) {
             uninstall_minimax_code_durable_context(&registry, dry_run);
