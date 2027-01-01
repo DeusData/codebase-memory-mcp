@@ -2792,6 +2792,50 @@ TEST(complexity_go_generic_registration_is_linear) {
     PASS();
 }
 
+/* The text kept for the fields of one declaration of `n` names, under a comment of
+ * `n` lines, of a struct of `n` members. 0 on failure. */
+static uint64_t cx_go_field_text(int n) {
+    enum { LINE = 32 };
+    size_t room = (size_t)n * LINE * 3 + CX_BINDING_LINE_ROOM;
+    char *source = malloc(room);
+    if (!source)
+        return 0;
+    size_t length = (size_t)snprintf(source, room, "package p\n\ntype T struct {\n");
+    for (int i = 0; i < n; i++)
+        length += (size_t)snprintf(source + length, room - length, "\t// line %d\n", i);
+    for (int i = 0; i < n; i++)
+        length += (size_t)snprintf(source + length, room - length, "%sn%d", i ? ", " : "\t", i);
+    length += (size_t)snprintf(source + length, room - length, " struct {\n");
+    for (int i = 0; i < n; i++)
+        length += (size_t)snprintf(source + length, room - length, "\t\tm%d int\n", i);
+    (void)snprintf(source + length, room - length, "\t}\n}\n");
+    CBMFileResult *result = cbm_extract_file(source, (int)strlen(source), CBM_LANG_GO, "proj",
+                                             "names.go", 0, NULL, NULL);
+    uint64_t bytes = 0;
+    int fields = 0;
+    for (int i = 0; result && i < result->defs.count; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        bytes += (d->docstring ? strlen(d->docstring) : 0) +
+                 (d->return_type ? strlen(d->return_type) : 0);
+        fields += strcmp(d->label, "Field") == 0;
+    }
+    if (result)
+        cbm_free_result(result);
+    free(source);
+    return fields >= n ? bytes : 0;
+}
+TEST(complexity_go_field_text_is_linear) {
+    enum { NAMES = 300 };
+    uint64_t first = cx_go_field_text(NAMES);
+    uint64_t second = cx_go_field_text(NAMES * 2);
+    double ratio = cx_ratio((double)second, (double)first);
+    printf("    go field text: bytes %llu -> %llu (ratio %.2f)\n", (unsigned long long)first,
+           (unsigned long long)second, ratio);
+    ASSERT_GTE(first, (uint64_t)NAMES * 8);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
 TEST(complexity_java_import_uses_are_linear) {
     static const CxImportShape shape = {CBM_LANG_JAVA,
                                         "Uses.java",
@@ -3155,6 +3199,7 @@ SUITE(complexity_b) {
     RUN_TEST(complexity_go_import_uses_are_linear);
     RUN_TEST(complexity_go_pass_registration_is_linear);
     RUN_TEST(complexity_go_generic_registration_is_linear);
+    RUN_TEST(complexity_go_field_text_is_linear);
     RUN_TEST(complexity_java_import_uses_are_linear);
     RUN_TEST(complexity_java_static_import_uses_are_linear);
     RUN_TEST(complexity_java_class_registration_is_linear);
