@@ -823,7 +823,7 @@ static const char *rust_resolve_path_expr(RustLSPContext *ctx, const char *path)
             return cbm_arena_sprintf(ctx->arena, "%s.%s", head,
                                      convert_path_to_qn(ctx->arena, tail));
         }
-        if (cbm_cargo_is_known_dep(m, head)) {
+        if (cbm_cargo_is_known_dep_in(m, head, ctx->module_qn)) {
             /* Declared dependency: same canonical form. The actual
              * methods may have been pre-seeded by rust_crates_seed.c;
              * otherwise the call is correctly attributed to an
@@ -2017,7 +2017,8 @@ static const CBMRegisteredFunc *rust_unique_crate_func(RustLSPContext *ctx, cons
 static const CBMRegisteredFunc *rust_bare_call_by_name(RustLSPContext *ctx, const char *name,
                                                        const char *qn) {
     if (cbm_scope_contains(ctx->current_scope, name) || rust_is_refused_qn(qn) ||
-        cbm_cargo_qn_root_is_external((const CBMCargoManifest *)ctx->cargo_manifest, qn)) {
+        cbm_cargo_qn_root_is_external_in((const CBMCargoManifest *)ctx->cargo_manifest, qn,
+                                         ctx->module_qn)) {
         return NULL;
     }
     return rust_unique_crate_func(ctx, name);
@@ -5110,8 +5111,8 @@ static const CBMRegisteredFunc *rust_external_trait_ufcs_target(RustLSPContext *
 static bool rust_try_external_trait_ufcs(RustLSPContext *ctx, const CBMRegisteredType *head_t,
                                          const char *head, const char *short_name,
                                          TSNode args_node) {
-    if (head_t ||
-        !cbm_cargo_qn_root_is_external((const CBMCargoManifest *)ctx->cargo_manifest, head)) {
+    if (head_t || !cbm_cargo_qn_root_is_external_in((const CBMCargoManifest *)ctx->cargo_manifest,
+                                                    head, ctx->module_qn)) {
         return false;
     }
     const CBMRegisteredFunc *impl_m =

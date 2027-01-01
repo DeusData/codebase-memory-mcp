@@ -412,27 +412,38 @@ bool cbm_cargo_qn_root_is_external(const CBMCargoManifest* m, const char* qn) {
     return declared;
 }
 
-bool cbm_cargo_qn_root_is_external_in(const CBMCargoManifest *m, const char *qn,
-                                      const char *caller) {
-    if (cbm_cargo_qn_root_is_external(m, qn)) {
-        return true;
-    }
-    if (!m || !qn || !caller) {
-        return false;
-    }
-    const char *root = qn[0] == '.' ? qn + 1 : qn;
-    const char *dot = strchr(root, '.');
-    size_t len = dot ? (size_t)(dot - root) : 0;
-    for (int i = 0; len && i < m->member_dep_count; i++) {
+/* Is `len` bytes of `name` a registry dependency of the member whose
+ * directory holds the module `caller`? */
+static bool cargo_member_dep_in(const CBMCargoManifest *m, const char *name, size_t len,
+                                const char *caller) {
+    for (int i = 0; m && caller && len && i < m->member_dep_count; i++) {
         const char *n = m->member_deps[i].name;
         const char *dir = m->member_deps[i].path; /* the member's module */
         size_t dir_len = dir ? strlen(dir) : 0;
-        if (n && strlen(n) == len && cargo_name_equals(n, root, len) && dir_len &&
+        if (n && strlen(n) == len && cargo_name_equals(n, name, len) && dir_len &&
             strncmp(caller, dir, dir_len) == 0 && caller[dir_len] == '.') {
             return true;
         }
     }
     return false;
+}
+
+bool cbm_cargo_qn_root_is_external_in(const CBMCargoManifest *m, const char *qn,
+                                      const char *caller) {
+    if (cbm_cargo_qn_root_is_external(m, qn)) {
+        return true;
+    }
+    if (!m || !qn) {
+        return false;
+    }
+    const char *root = qn[0] == '.' ? qn + 1 : qn;
+    const char *dot = strchr(root, '.');
+    return dot && cargo_member_dep_in(m, root, (size_t)(dot - root), caller);
+}
+
+bool cbm_cargo_is_known_dep_in(const CBMCargoManifest *m, const char *head, const char *caller) {
+    return cbm_cargo_is_known_dep(m, head) ||
+           (head && cargo_member_dep_in(m, head, strlen(head), caller));
 }
 
 const CBMCargoMember* cbm_cargo_find_member(const CBMCargoManifest* m,

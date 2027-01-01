@@ -76,6 +76,9 @@ bool cbm_cargo_qn_root_is_external(const CBMCargoManifest* m, const char* qn);
 bool cbm_cargo_qn_root_is_external_in(const CBMCargoManifest *m, const char *qn,
                                       const char *caller);
 
+/* cbm_cargo_is_known_dep, and a registry dependency of the caller's member. */
+bool cbm_cargo_is_known_dep_in(const CBMCargoManifest *m, const char *head, const char *caller);
+
 /* Find a workspace member by crate name. Returns NULL if absent. */
 const CBMCargoMember* cbm_cargo_find_member(const CBMCargoManifest* m,
     const char* name);
