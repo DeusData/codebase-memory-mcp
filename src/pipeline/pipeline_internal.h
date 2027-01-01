@@ -3156,8 +3156,21 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      member is a USAGE and no call (#3638) (c_lsp.c, rust_lsp.c,
  *      lsp_resolve.h). An index built before holds other edges for its
  *      unchanged files, so it rebuilds once on upgrade.
+ *  112: with up to 50 files or one worker, a base class, an interface and a
+ *      decorator resolve through the import map of the parallel route, so a
+ *      relative or a renamed import finds its target (pass_semantic.c). Python,
+ *      on both routes: a base or a decorator is the class or function that the
+ *      module defines between the import and the use (py_lsp.c); its rows and
+ *      those of Rust hold a number that keeps an edit of a body to one file
+ *      (lsp_surface.c). Go: every name of `first, second T` is a field, a
+ *      parameter or a result of that type, not only the first, and a field is
+ *      no method of an interface (extract_defs.c, go_lsp.c). C#: a call to an
+ *      extension method that the project defines leads to the one whose `this`
+ *      parameter takes the receiver (cs_lsp.c, #3323). An index built before
+ *      holds the old edges for its unchanged files, so it rebuilds once on
+ *      upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 111 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 112 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
