@@ -815,6 +815,40 @@ TEST(calls_jsx_outside_of_functions) {
     PASS();
 }
 
+/* The element of a class makes an instance of it, as `new App()` does, bare or behind a
+ * namespace, in a function or outside. The element decides, not the base class. */
+TEST(calls_jsx_of_a_class) {
+    static const EtFile files[] = {
+        {"ui/parts.tsx", "export class App extends Component { render() { return <b />; } }\n"
+                         "export class Plain {}\nexport interface Shape { size: number }\n"},
+        {"ui/index.ts", "export { App, App as Shown, Plain } from './parts';\n"},
+        {"bare.tsx", "import { App, Shown, Plain } from './ui';\nmount(<App />);\n"
+                     "export function inside() { return <App />; }\n"
+                     "export function renamed() { return <Shown />; }\n"
+                     "export function plain() { return <Plain />; }\n"},
+        {"dotted.tsx", "import * as Ui from './ui';\nmount(<Ui.App />);\n"
+                       "export function part() { return <Ui.Shown />; }\n"},
+        {"own.tsx", "class Own extends Component {}\nexport function own() { return <Own />; }\n"},
+        {"site/index.tsx", "class Top extends Component {}\n"
+                           "export function site() { return <Top />; }\n"},
+        {"none.tsx", "import { Shape } from './ui/parts';\n"
+                     "export function none() { return <Shape />; }\n"},
+    };
+    static const EtLink calls[] = {
+        {"bare.tsx", "bare.tsx", "ui/parts.tsx", "App"},
+        {"bare.tsx", "inside", "ui/parts.tsx", "App"},
+        {"bare.tsx", "renamed", "ui/parts.tsx", "App"},
+        {"bare.tsx", "plain", "ui/parts.tsx", "Plain"},
+        {"dotted.tsx", "dotted.tsx", "ui/parts.tsx", "App"},
+        {"dotted.tsx", "part", "ui/parts.tsx", "App"},
+        {"own.tsx", "own", "own.tsx", "Own"},
+        {"site/index.tsx", "site", "site/index.tsx", "Top"},
+    };
+    static const EtLink uses[] = {{"none.tsx", "none", "ui/parts.tsx", "Shape"}};
+    ASSERT_TRUE(et_tsx_edges(files, ET_COUNT(files), calls, ET_COUNT(calls), uses, 1));
+    PASS();
+}
+
 /* A bare element names what it uses. Where that is an object, as wrappers give one, no
  * call can be drawn, and the use stays. */
 TEST(usage_jsx_bare_element_without_a_call) {
@@ -3589,6 +3623,7 @@ SUITE(edge_types_probe) {
     RUN_TEST(usage_jsx_part_of_a_namespace_parallel);
     RUN_TEST(usage_jsx_part_outside_of_functions_sequential);
     RUN_TEST(usage_jsx_part_outside_of_functions_parallel);
+    RUN_TEST(calls_jsx_of_a_class);
     RUN_TEST(calls_jsx_outside_of_functions);
     RUN_TEST(calls_jsx_of_the_files_own_constant);
     RUN_TEST(usage_jsx_bare_element_without_a_call);

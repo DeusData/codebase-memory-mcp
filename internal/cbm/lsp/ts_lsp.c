@@ -3658,6 +3658,26 @@ static void ts_emit_jsx_resolved(TSLSPContext *ctx, const CBMRegisteredFunc *f,
 // `<Foo prop={x}/>`, `<Foo>...</Foo>`, and `<Ns.Part />` (including lowercase
 // namespace receivers like `<low.Panel />`) all invoke the component as a function.
 // A bare lowercase tag (`<div />`) is a JSX intrinsic (HTML element) and ignored.
+/* The prefix of this file's own function QNs (callers); lookups use ctx->module_qn. */
+static const char *ts_caller_scope(const TSLSPContext *ctx) {
+    return ctx->caller_scope_qn ? ctx->caller_scope_qn : ctx->module_qn;
+}
+
+/* The element of a class makes an instance of it, as `new App()` does: whether `qn` names a
+ * class, and then the row for it. */
+static bool ts_emit_class_element(TSLSPContext *ctx, const char *qn, const char *tag_name,
+                                  const char *written_leaf, TSNode tag) {
+    const CBMRegisteredType *t = qn ? cbm_registry_lookup_type(ctx->registry, qn) : NULL;
+    if (!t || t->is_interface || !t->qualified_name)
+        return false;
+    const char *dot = strrchr(t->qualified_name, '.');
+    bool renamed = strcmp(dot ? dot + 1 : t->qualified_name, written_leaf) != 0;
+    ts_emit_resolved_call_reason_at(ctx, t->qualified_name,
+                                    renamed ? "lsp_import_alias" : "lsp_ts_jsx_class", 0.95f,
+                                    renamed ? tag_name : NULL, tag);
+    return true;
+}
+
 /* The call that the extractor recorded for an element, `<App />` or `<Ns.Part />`. */
 typedef struct TsElementCall {
     uint32_t start; /* of the opening or self-closing tag */
@@ -3784,14 +3804,16 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
                     return;
                 }
                 if (is_import || ts_is_namespace_import(ctx, on)) {
-                    ts_emit_unresolved_call_at(ctx, tag_name, "jsx_component_not_in_registry", tag);
-                    /* An object, as wrappers give one (`Root = forwardRef(...)`), cannot be
-                     * called: the element uses it. The graph knows whether it is there. */
                     const char *module = ts_import_module_for_local(ctx, on, NULL);
                     const char *part = dotted_target ? dotted_target
                                        : module && ts_is_namespace_import(ctx, on)
                                            ? cbm_arena_sprintf(ctx->arena, "%s.%s", module, mname)
                                            : NULL;
+                    if (ts_emit_class_element(ctx, part, tag_name, mname, tag))
+                        return;
+                    ts_emit_unresolved_call_at(ctx, tag_name, "jsx_component_not_in_registry", tag);
+                    /* An object, as wrappers give one (`Root = forwardRef(...)`), cannot be
+                     * called: the element uses it. The graph knows whether it is there. */
                     if (ctx->cross_file_mode) /* the per-file run knows no module's QN */
                         ts_emit_resolved_reference_reason(ctx, part, "lsp_ts_jsx_part", 0.95f,
                                                           mname, prop);
@@ -3847,7 +3869,12 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
     if (!f && !imported && ctx->caller_scope_qn)
         f = cbm_registry_lookup_symbol(ctx->registry, ctx->caller_scope_qn, tag_name);
     if (!f) {
-        ts_emit_unresolved_call_at(ctx, tag_name, "jsx_component_not_in_registry", tag);
+        const char *own = !imported ? ts_caller_scope(ctx) : module;
+        const char *qn = own && !ts_is_namespace_import(ctx, tag_name)
+                             ? ts_import_symbol_qn(ctx, own, member)
+                             : NULL;
+        if (!ts_emit_class_element(ctx, qn, tag_name, tag_name, tag))
+            ts_emit_unresolved_call_at(ctx, tag_name, "jsx_component_not_in_registry", tag);
     } else if (member != tag_name) {
         ts_emit_resolved_call_reason_at(ctx, f->qualified_name, "lsp_import_alias", 0.95f, tag_name,
                                         tag);
@@ -3855,11 +3882,6 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
         ts_emit_jsx_resolved(ctx, f, tag_name, tag_name,
                              imported ? "lsp_ts_jsx_import" : "lsp_ts_jsx", tag);
     }
-}
-
-/* The prefix of this file's own function QNs (callers); lookups use ctx->module_qn. */
-static const char *ts_caller_scope(const TSLSPContext *ctx) {
-    return ctx->caller_scope_qn ? ctx->caller_scope_qn : ctx->module_qn;
 }
 
 /* Namespace members need the same function boundary handling as top-level
