@@ -188,18 +188,20 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
             cbm_c_member_binds_by_owner(cbm_c_member_rule_file(lang, rel), usage->is_member_access);
         if (usage->kind == CBM_USAGE_VALUE &&
             (by_owner || lang == CBM_LANG_CPP || lang == CBM_LANG_RUST)) {
-            cbm_pipeline_lsp_field_cursor_t owners = cbm_pipeline_lsp_field_cursor_at(
-                &result->resolved_calls, field_index_ready ? &field_index : NULL,
-                usage->enclosing_func_qn, usage->ref_name,
-                by_owner ? CBM_FIELD_BY_TARGET : CBM_FIELD_BY_END,
-                by_owner ? 0 : usage->site_end_byte);
+            cbm_pipeline_lsp_field_cursor_t owners = cbm_pipeline_lsp_usage_owners(
+                &result->resolved_calls, field_index_ready ? &field_index : NULL, usage);
             char member_esc[CBM_SZ_256];
             cbm_json_escape(member_esc, sizeof(member_esc), usage->ref_name);
             char member_props[CBM_SZ_512];
             snprintf(member_props, sizeof(member_props), "{\"callee\":\"%s\"}", member_esc);
-            const CBMResolvedCall *owner;
+            const CBMResolvedCall *owner = cbm_pipeline_lsp_field_next(&owners);
+            if (!owner && by_owner) {
+                owner = cbm_pipeline_lsp_only_owner(&result->resolved_calls,
+                                                    field_index_ready ? &field_index : NULL,
+                                                    usage->enclosing_func_qn, usage->ref_name);
+            }
             bool typed = false;
-            while ((owner = cbm_pipeline_lsp_field_next(&owners)) != NULL) {
+            for (; owner; owner = cbm_pipeline_lsp_field_next(&owners)) {
                 const cbm_gbuf_node_t *field =
                     cbm_pipeline_lsp_field_node(ctx->gbuf, ctx->project_name, owner);
                 typed = typed || by_owner || field ||
@@ -374,7 +376,7 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
                 continue;
             }
         }
-        if (!tgt || src->id == tgt->id) {
+        if (!tgt || cbm_pipeline_is_own_target(src, tgt)) {
             continue;
         }
 
@@ -439,7 +441,7 @@ static int resolve_throw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
         if (res.qualified_name && res.qualified_name[0]) {
             tgt = cbm_gbuf_find_by_qn(ctx->gbuf, res.qualified_name);
         }
-        if (!tgt || src->id == tgt->id) {
+        if (!tgt || cbm_pipeline_is_own_target(src, tgt)) {
             continue;
         }
 
@@ -473,15 +475,17 @@ static int resolve_rw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result
         bool by_owner =
             cbm_c_member_binds_by_owner(cbm_c_member_rule_file(lang, rel), rw->is_member_access);
         if (by_owner || lang == CBM_LANG_CPP || (lang == CBM_LANG_RUST && rw->is_member_access)) {
-            cbm_pipeline_lsp_field_cursor_t owners = cbm_pipeline_lsp_field_cursor_at(
-                &result->resolved_calls, field_index_ready ? &field_index : NULL,
-                rw->enclosing_func_qn, rw->var_name,
-                by_owner ? CBM_FIELD_BY_TARGET : CBM_FIELD_BY_START,
-                by_owner ? 0 : rw->site_start_byte);
+            cbm_pipeline_lsp_field_cursor_t owners = cbm_pipeline_lsp_rw_owners(
+                &result->resolved_calls, field_index_ready ? &field_index : NULL, rw);
             const char *member_edge = rw->is_write ? "WRITES" : "READS";
-            const CBMResolvedCall *owner;
+            const CBMResolvedCall *owner = cbm_pipeline_lsp_field_next(&owners);
+            if (!owner && by_owner) {
+                owner = cbm_pipeline_lsp_only_owner(&result->resolved_calls,
+                                                    field_index_ready ? &field_index : NULL,
+                                                    rw->enclosing_func_qn, rw->var_name);
+            }
             bool typed = false;
-            while ((owner = cbm_pipeline_lsp_field_next(&owners)) != NULL) {
+            for (; owner; owner = cbm_pipeline_lsp_field_next(&owners)) {
                 const cbm_gbuf_node_t *field =
                     cbm_pipeline_lsp_field_node(ctx->gbuf, ctx->project_name, owner);
                 typed = typed || by_owner || field ||
@@ -517,7 +521,7 @@ static int resolve_rw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result
 
         const cbm_gbuf_node_t *tgt = cbm_gbuf_find_by_qn(
             ctx->gbuf, cbm_registry_value_target(ctx->registry, res.qualified_name));
-        if (!tgt || src->id == tgt->id) {
+        if (!tgt || cbm_pipeline_is_own_target(src, tgt)) {
             continue;
         }
         /* #1928: every resolution here is a bare-name registry guess — never

@@ -27,9 +27,12 @@
 #include "cbm.h"
 #include "../src/pipeline/lsp_resolve.h"
 #include "lsp/cs_lsp.h"
+#include "lsp/lsp_work.h"
 #include <string.h>
 
 /* ── Helpers ───────────────────────────────────────────────────── */
+
+extern const TSLanguage *tree_sitter_c_sharp(void);
 
 static CBMFileResult *extract_cs(const char *source) {
     return cbm_extract_file(source, (int)strlen(source), CBM_LANG_CSHARP, "test", "main.cs", 0,
@@ -308,6 +311,109 @@ TEST(cslsp_generic_method_return_types_var_issue3457) {
     ASSERT(require_resolved(r, "Use.Concrete", "Badge.Draw") >= 0);
     ASSERT(find_resolved(r, "Use.Member", "Gadget.Refresh") < 0);
     cbm_free_result(r);
+    PASS();
+}
+
+/* #3457: cross-file field and property types registered via field_defs allow
+ * static chains (`Registry.Instance.Get<Widget>(true)`), properties, nullable
+ * fields, inherited fields, and generic class fields (`Box<Widget>.Value`). */
+TEST(cslsp_cross_file_field_and_property_types_issue3457) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+
+    CBMLSPDef defs[] = {
+        {.qualified_name = "p.Lib.Widget",
+         .short_name = "Widget",
+         .label = "Class",
+         .lang = CBM_LANG_CSHARP,
+         .def_module_qn = "p.Lib",
+         .namespace_name = "Demo"},
+        {.qualified_name = "p.Lib.Widget.Refresh",
+         .short_name = "Refresh",
+         .label = "Method",
+         .lang = CBM_LANG_CSHARP,
+         .def_module_qn = "p.Lib",
+         .receiver_type = "p.Lib.Widget"},
+        {.qualified_name = "p.Lib.Gadget",
+         .short_name = "Gadget",
+         .label = "Class",
+         .lang = CBM_LANG_CSHARP,
+         .def_module_qn = "p.Lib",
+         .namespace_name = "Demo"},
+        {.qualified_name = "p.Lib.Gadget.Refresh",
+         .short_name = "Refresh",
+         .label = "Method",
+         .lang = CBM_LANG_CSHARP,
+         .def_module_qn = "p.Lib",
+         .receiver_type = "p.Lib.Gadget"},
+        {.qualified_name = "p.Lib.Registry",
+         .short_name = "Registry",
+         .label = "Class",
+         .lang = CBM_LANG_CSHARP,
+         .def_module_qn = "p.Lib",
+         .namespace_name = "Demo",
+         .field_defs = "Instance:Registry|Default:Registry|MaybeWidget:Widget?"},
+        {.qualified_name = "p.Lib.Registry.Get",
+         .short_name = "Get",
+         .label = "Method",
+         .lang = CBM_LANG_CSHARP,
+         .def_module_qn = "p.Lib",
+         .receiver_type = "p.Lib.Registry",
+         .type_params = "T",
+         .return_types = "T"},
+        {.qualified_name = "p.Lib.BaseHolder",
+         .short_name = "BaseHolder",
+         .label = "Class",
+         .lang = CBM_LANG_CSHARP,
+         .def_module_qn = "p.Lib",
+         .namespace_name = "Demo",
+         .field_defs = "Inherited:Widget"},
+        {.qualified_name = "p.Lib.SubHolder",
+         .short_name = "SubHolder",
+         .label = "Class",
+         .lang = CBM_LANG_CSHARP,
+         .def_module_qn = "p.Lib",
+         .namespace_name = "Demo",
+         .embedded_types = "BaseHolder"},
+        {.qualified_name = "p.Lib.Box`1",
+         .short_name = "Box",
+         .label = "Class",
+         .lang = CBM_LANG_CSHARP,
+         .def_module_qn = "p.Lib",
+         .namespace_name = "Demo",
+         .type_params = "T",
+         .field_defs = "Value:T"},
+    };
+    int def_count = (int)(sizeof(defs) / sizeof(defs[0]));
+
+    const char *src =
+        "using Demo;\n"
+        "public class Use {\n"
+        "    void StaticField() { var w = Registry.Instance.Get<Widget>(true); w.Refresh(); }\n"
+        "    void StaticProp() { var w = Registry.Default.Get<Widget>(true); w.Refresh(); }\n"
+        "    void NullableField() { Registry.Instance.MaybeWidget.Refresh(); }\n"
+        "    void InheritedField(SubHolder h) { h.Inherited.Refresh(); }\n"
+        "    void GenericField() { var b = new Box<Widget>(); b.Value.Refresh(); }\n"
+        "}\n";
+
+    const char *usings[] = {"Demo"};
+    CBMTypeRegistry *shared = cbm_cs_build_cross_registry(&arena, defs, def_count);
+    ASSERT_NOT_NULL(shared);
+
+    CBMResolvedCallArray out = {0};
+    cbm_run_cs_lsp_cross_with_registry(&arena, src, (int)strlen(src), "p.Use", shared, usings, 1,
+                                       NULL, &out);
+
+    CBMFileResult fake = {0};
+    fake.resolved_calls = out;
+    ASSERT(require_resolved(&fake, "Use.StaticField", "Widget.Refresh") >= 0);
+    ASSERT(find_resolved(&fake, "Use.StaticField", "Gadget.Refresh") < 0);
+    ASSERT(require_resolved(&fake, "Use.StaticProp", "Widget.Refresh") >= 0);
+    ASSERT(require_resolved(&fake, "Use.NullableField", "Widget.Refresh") >= 0);
+    ASSERT(require_resolved(&fake, "Use.InheritedField", "Widget.Refresh") >= 0);
+    ASSERT(require_resolved(&fake, "Use.GenericField", "Widget.Refresh") >= 0);
+
+    cbm_arena_destroy(&arena);
     PASS();
 }
 
@@ -1522,6 +1628,186 @@ TEST(cslsp_global_namespace_types_are_not_partial_twins) {
     PASS();
 }
 
+/* #2876: the walk named a nested type without the types around it, so the calls
+ * inside it had a caller that is no definition, `this` and its fields had no
+ * type, and a method of the type around it was not in reach. */
+TEST(cslsp_nested_type_keeps_its_outer_type_issue2876) {
+    CBMFileResult *r = extract_cs(
+        "namespace N {\n"
+        "public class Repo { public void Load() { } public Repo Next() { return this; } }\n"
+        "public class Tool { public void Run() { } }\n"
+        "public class Root { public void Rooted() { } }\n"
+        "public class Outer : Root {\n"
+        "    static void Shared() { }\n"
+        "    static void Help() { }\n"
+        "    public class Tool { public void Run() { } }\n"
+        "    public class Inner : Unknown {\n"
+        "        void Blind() { Shared(); }\n"
+        "    }\n"
+        "    public class Mid<T> {\n"
+        "        Repo _repo;\n"
+        "        void Help() { }\n"
+        "        void Do() { Help(); this.Help(); }\n"
+        "        void Out() { Shared(); }\n"
+        "        void OutBase() { Rooted(); }\n"
+        "        void Field() { _repo.Load(); }\n"
+        "        Mid<T> Self() { return this; }\n"
+        "        void Chain() { Self().Help(); }\n"
+        "        void Sibling() { var t = new Tool(); t.Run(); }\n"
+        "        class Leaf { void Go() { Shared(); Drop(); } void Drop() { } }\n"
+        "    }\n"
+        "}\n"
+        "}\n");
+    ASSERT_NOT_NULL(r);
+    static const struct {
+        const char *caller;
+        const char *callee;
+        bool bound;
+    } want[] = {
+        {"Outer.Mid`1.Do", "Outer.Mid`1.Help", true},
+        {"Outer.Mid`1.Do", "Outer.Help", false},
+        {"Outer.Mid`1.Out", "Outer.Shared", true},
+        {"Outer.Mid`1.OutBase", "Root.Rooted", true},
+        {"Outer.Mid`1.Field", "Repo.Load", true},
+        {"Outer.Mid`1.Chain", "Outer.Mid`1.Help", true},
+        {"Outer.Mid`1.Sibling", "Outer.Tool.Run", true},
+        {"Outer.Mid`1.Sibling", "Tool.Run", false},
+        {"Outer.Mid`1.Leaf.Go", "Outer.Shared", true},
+        {"Outer.Mid`1.Leaf.Go", "Outer.Mid`1.Leaf.Drop", true},
+        /* Unknown may have a Shared of its own. */
+        {"Outer.Inner.Blind", "Outer.Shared", false},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        char caller[128];
+        char callee[128];
+        snprintf(caller, sizeof(caller), "test.main.%s", want[i].caller);
+        snprintf(callee, sizeof(callee), "test.main.%s", want[i].callee);
+        if (has_resolved_row(&r->resolved_calls, caller, callee) != want[i].bound) {
+            printf("  %s -> %s expected %d\n", caller, callee, want[i].bound);
+            wrong++;
+        }
+    }
+    cbm_free_result(r);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* #2876: a def carries the bases of a C# type as written, and a type of another
+ * file is registered under a path-derived QN: a call through a typed receiver to
+ * a member of such a base bound to nothing. The registrar binds each base in the
+ * scope of its declaration (usings, namespaces, types around it, arity), not of
+ * the calling file, whose own usings name none of them here. */
+#define CS_TYPE(qn, name, module, ns, bases, uses) \
+    {.qualified_name = qn,                         \
+     .short_name = name,                           \
+     .label = "Class",                             \
+     .def_module_qn = module,                      \
+     .namespace_name = ns,                         \
+     .embedded_types = bases,                      \
+     .usings = uses,                               \
+     .lang = CBM_LANG_CSHARP}
+#define CS_METHOD(owner, name, module) \
+    {.qualified_name = owner "." name, \
+     .short_name = name,               \
+     .label = "Method",                \
+     .receiver_type = owner,           \
+     .def_module_qn = module,          \
+     .lang = CBM_LANG_CSHARP}
+
+TEST(cslsp_cross_file_bases_bind_in_their_own_scope_issue2876) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMLSPDef defs[] = {
+        /* A Base of a namespace that Child's file does not use comes first. */
+        CS_TYPE("p.Far.Base", "Base", "p.Far", "N.Far", NULL, NULL),
+        CS_METHOD("p.Far.Base", "Up", "p.Far"),
+        CS_TYPE("p.Base.Root", "Root", "p.Base", "N.One", NULL, NULL),
+        CS_METHOD("p.Base.Root", "Deep", "p.Base"),
+        CS_TYPE("p.Base.Base", "Base", "p.Base", "N.One", "Root", NULL),
+        CS_METHOD("p.Base.Base", "Up", "p.Base"),
+        CS_TYPE("p.Base.Box`1", "Box", "p.Base", "N.One", NULL, NULL),
+        CS_METHOD("p.Base.Box`1", "Open", "p.Base"),
+        CS_TYPE("p.IUp.IUp", "IUp", "p.IUp", "N.Two", NULL, NULL),
+        CS_METHOD("p.IUp.IUp", "Up", "p.IUp"),
+        CS_TYPE("p.Child.Child", "Child", "p.Child", "N.Two", "Base", "System|N.One"),
+        CS_TYPE("p.Child.Full", "Full", "p.Child", "N.Two", "One.Base", "System|N.One"),
+        CS_TYPE("p.Child.Both", "Both", "p.Child", "N.Two", "Base|IUp", "System|N.One"),
+        CS_TYPE("p.Child.Kid", "Kid", "p.Child", "N.Two", "Box`1", "System|N.One"),
+        CS_TYPE("p.Child.Plain", "Plain", "p.Child", "N.Two", "Box", "System|N.One"),
+        /* Core of Outer, not the top-level Core of the same namespace. */
+        CS_TYPE("p.Core.Core", "Core", "p.Core", "N.Two", NULL, NULL),
+        CS_METHOD("p.Core.Core", "Spin", "p.Core"),
+        CS_TYPE("p.Out.Outer", "Outer", "p.Out", "N.Two", NULL, NULL),
+        CS_TYPE("p.Out.Outer.Core", "Core", "p.Out", NULL, NULL, NULL),
+        CS_METHOD("p.Out.Outer.Core", "Spin", "p.Out"),
+        CS_TYPE("p.Out.Outer.Rim", "Rim", "p.Out", NULL, "Core", NULL),
+        /* Global names are one type per assembly: two of them name none. */
+        CS_TYPE("p.A.Helper", "Helper", "p.A", "", NULL, NULL),
+        CS_METHOD("p.A.Helper", "Ping", "p.A"),
+        CS_TYPE("p.B.Helper", "Helper", "p.B", "", NULL, NULL),
+        CS_METHOD("p.B.Helper", "Ping", "p.B"),
+        CS_TYPE("p.C.Pinger", "Pinger", "p.C", "N.Two", "Helper", NULL),
+        CS_TYPE("p.Lone.Lone", "Lone", "p.Lone", "", NULL, NULL),
+        CS_METHOD("p.Lone.Lone", "Hum", "p.Lone"),
+        CS_TYPE("p.C.Hummer", "Hummer", "p.C", "N.Two", "Lone", NULL),
+    };
+    int def_count = (int)(sizeof(defs) / sizeof(defs[0]));
+    const char *src = "namespace N.Two {\n"
+                      "public class Use {\n"
+                      "    void InChild(Child c) { c.Up(); }\n"
+                      "    void InRoot(Child c) { c.Deep(); }\n"
+                      "    void InFull(Full c) { c.Up(); }\n"
+                      "    void InBoth(Both c) { c.Up(); }\n"
+                      "    void InKid(Kid c) { c.Open(); }\n"
+                      "    void InPlain(Plain c) { c.Open(); }\n"
+                      "    void InRim(Outer.Rim c) { c.Spin(); }\n"
+                      "    void InPinger(Pinger c) { c.Ping(); }\n"
+                      "    void InHummer(Hummer c) { c.Hum(); }\n"
+                      "}\n"
+                      "}\n";
+    static const struct {
+        const char *caller;
+        const char *callee;
+        bool bound;
+    } want[] = {
+        {"p.Use.Use.InChild", "p.Base.Base.Up", true},
+        {"p.Use.Use.InChild", "p.Far.Base.Up", false},
+        {"p.Use.Use.InRoot", "p.Base.Root.Deep", true},
+        {"p.Use.Use.InFull", "p.Base.Base.Up", true},
+        {"p.Use.Use.InBoth", "p.Base.Base.Up", true},
+        {"p.Use.Use.InBoth", "p.IUp.IUp.Up", false},
+        {"p.Use.Use.InKid", "p.Base.Box`1.Open", true},
+        {"p.Use.Use.InPlain", "p.Base.Box`1.Open", false},
+        {"p.Use.Use.InRim", "p.Out.Outer.Core.Spin", true},
+        {"p.Use.Use.InRim", "p.Core.Core.Spin", false},
+        {"p.Use.Use.InPinger", "p.A.Helper.Ping", false},
+        {"p.Use.Use.InPinger", "p.B.Helper.Ping", false},
+        {"p.Use.Use.InHummer", "p.Lone.Lone.Hum", true},
+    };
+    CBMTypeRegistry *reg = cbm_cs_build_cross_registry(&arena, defs, def_count);
+    ASSERT_NOT_NULL(reg);
+    /* The shared registry, then the one built for a single file. */
+    CBMResolvedCallArray out[2] = {{0}, {0}};
+    cbm_run_cs_lsp_cross_with_registry(&arena, src, (int)strlen(src), "p.Use", reg, NULL, 0, NULL,
+                                       &out[0]);
+    cbm_run_cs_lsp_cross(&arena, src, (int)strlen(src), "p.Use", defs, def_count, NULL, 0, NULL,
+                         &out[1]);
+    int wrong = 0;
+    for (int r = 0; r < 2; r++) {
+        for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+            if (has_resolved_row(&out[r], want[i].caller, want[i].callee) != want[i].bound) {
+                printf("  registry %d: %s -> %s expected %d\n", r, want[i].caller, want[i].callee,
+                       want[i].bound);
+                wrong++;
+            }
+        }
+    }
+    cbm_arena_destroy(&arena);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* The using-directive walk kept its pending nodes in a fixed 256-entry stack
  * and skipped every child it had no room for. A file of 300 namespace blocks
  * left the last block, and the `using static` inside it, unwalked, so the
@@ -1642,7 +1928,226 @@ TEST(cslsp_wide_class_keeps_late_return_type_issue2388) {
 
 /* ── Suite ─────────────────────────────────────────────────── */
 
+/* Types nested `depth` deep, each with a call of the outermost one's method: the
+ * counted lookups. */
+static uint64_t cs_nested_work(int depth) {
+    size_t cap = (size_t)depth * 80 + 256;
+    char *src = malloc(cap);
+    if (!src)
+        return 0;
+    size_t at = (size_t)snprintf(src, cap, "class Outer {\nstatic void Shared() { }\n");
+    for (int i = 0; i < depth; i++) {
+        int n = snprintf(src + at, cap - at, "class I%d { void M() { Shared(); }\n", i);
+        at += (size_t)n;
+    }
+    memset(src + at, '}', (size_t)depth + 1);
+    src[at + (size_t)depth + 1] = '\0';
+    (void)cbm_lsp_work_take();
+    CBMFileResult *r = extract_cs(src);
+    uint64_t work = cbm_lsp_work_take();
+    free(src);
+    bool found = r && find_resolved(r, "M", "Outer.Shared") >= 0;
+    cbm_free_result(r);
+    return found ? work : 0;
+}
+
+/* A walk outward asks a few times per type around the call: about two lookups
+ * for each pair of nested types. With the single file's registry searched from
+ * its start each time it was 800 for each pair. */
+TEST(cslsp_deeply_nested_types_cost_no_cube) {
+    enum { DEPTH = 200 };
+    uint64_t work = cs_nested_work(DEPTH);
+    printf("    work %llu\n", (unsigned long long)work);
+    ASSERT(work > 0);
+    ASSERT(work < (uint64_t)DEPTH * DEPTH * 10);
+    PASS();
+}
+
+/* A file's types with their fields, all under the file's many usings: every
+ * definition holds its own copy of their text, as an update has it. */
+static uint64_t cs_usings_work(int types, int usings, size_t *bytes) {
+    CBMArena scratch;
+    CBMArena arena;
+    cbm_arena_init(&scratch);
+    cbm_arena_init(&arena);
+    size_t cap = (size_t)usings * 16 + 1;
+    char *text = cbm_arena_alloc(&scratch, cap);
+    size_t at = 0;
+    for (int u = 0; u < usings; u++) {
+        at += (size_t)snprintf(text + at, cap - at, "%sFar.N%d", u ? "|" : "", u);
+    }
+    CBMLSPDef *defs = cbm_arena_alloc(&scratch, (size_t)types * sizeof(*defs));
+    memset(defs, 0, (size_t)types * sizeof(*defs));
+    for (int i = 0; i < types; i++) {
+        defs[i].qualified_name = cbm_arena_sprintf(&scratch, "p.File.T%d", i);
+        defs[i].short_name = cbm_arena_sprintf(&scratch, "T%d", i);
+        defs[i].label = "Class";
+        defs[i].def_module_qn = cbm_arena_strdup(&scratch, "p.File");
+        defs[i].namespace_name = "N";
+        defs[i].field_defs = "Next:T0";
+        defs[i].embedded_types = i > 0 ? "T0" : NULL;
+        defs[i].usings = usings > 0 ? cbm_arena_strdup(&scratch, text) : NULL;
+        defs[i].lang = CBM_LANG_CSHARP;
+    }
+    (void)cbm_lsp_work_take();
+    CBMTypeRegistry *reg = cbm_cs_build_cross_registry(&arena, defs, types);
+    uint64_t work = cbm_lsp_work_take();
+    const CBMRegisteredType *last =
+        reg ? cbm_registry_lookup_type(reg, defs[types - 1].qualified_name) : NULL;
+    bool bound = last && last->field_types && last->field_types[0]->kind == CBM_TYPE_NAMED &&
+                 strcmp(last->field_types[0]->data.named.qualified_name, "p.File.T0") == 0 &&
+                 last->embedded_types && strcmp(last->embedded_types[0], "p.File.T0") == 0;
+    *bytes = cbm_arena_total(&arena);
+    cbm_arena_destroy(&arena);
+    cbm_arena_destroy(&scratch);
+    return bound ? work : 0;
+}
+
+TEST(cslsp_usings_are_read_once_per_file) {
+    enum { TYPES = 300, USINGS = 400 };
+    size_t bytes[2] = {0, 0};
+    uint64_t none = cs_usings_work(TYPES, 0, &bytes[0]);
+    uint64_t many = cs_usings_work(TYPES, USINGS, &bytes[1]);
+    printf("    work %llu without usings, %llu with %d; registry %zu and %zu bytes\n",
+           (unsigned long long)none, (unsigned long long)many, USINGS, bytes[0], bytes[1]);
+    ASSERT(none > 0);
+    ASSERT(many > 0);
+    /* The fields and the bases, each with a context of their own. */
+    ASSERT(many <= none + (uint64_t)4 * USINGS);
+    ASSERT_EQ(bytes[0], bytes[1]);
+    PASS();
+}
+
+/* A name no type has, asked in a file with many usings and a deep namespace: the
+ * names tried on the way are not kept. */
+TEST(cslsp_type_lookup_builds_names_in_place) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry reg;
+    cbm_registry_init(&reg, &arena);
+    cbm_registry_finalize(&reg);
+    CBMResolvedCallArray out = {0};
+    CSLSPContext ctx;
+    cs_lsp_init(&ctx, &arena, "", 0, &reg, "p.File", &out);
+    for (int i = 0; i < 400; i++) {
+        cs_lsp_add_using(&ctx, CBM_CS_USING_NAMESPACE, "", cbm_arena_sprintf(&arena, "Far.N%d", i),
+                         false);
+    }
+    const char *stack[] = {"One.Two.Three.Four.Five.Six.Seven.Eight.Nine.Ten"};
+    ctx.namespace_stack = stack;
+    ctx.namespace_count = 1;
+    ASSERT_STR_EQ(cs_resolve_type_name(&ctx, "Nowhere"), "Nowhere");
+    size_t before = cbm_arena_total(&arena);
+    ASSERT_STR_EQ(cs_resolve_type_name(&ctx, "Nowhere"), "Nowhere");
+    size_t bytes = cbm_arena_total(&arena) - before;
+    cbm_arena_destroy(&arena);
+    printf("    %zu bytes\n", bytes);
+    ASSERT(bytes < 2048);
+    PASS();
+}
+
+/* A class whose last brace is missing: the parse has its members, but no class
+ * around them. That none is there is asked once, not again for every member. */
+TEST(cslsp_unfinished_class_is_walked_once) {
+    enum { MEMBERS = 1000 };
+    size_t cap = (size_t)MEMBERS * 48 + 64;
+    char *src = malloc(cap);
+    ASSERT_NOT_NULL(src);
+    size_t at = (size_t)snprintf(src, cap, "class A {\n");
+    for (int i = 0; i < MEMBERS; i++) {
+        at += (size_t)snprintf(src + at, cap - at, "void M%d() { }\nint P%d { get; }\n", i, i);
+    }
+    /* What the parse gives: an error with the members in it, and nothing else. */
+    TSParser *parser = ts_parser_new();
+    ASSERT(ts_parser_set_language(parser, tree_sitter_c_sharp()));
+    TSTree *tree = ts_parser_parse_string(parser, NULL, src, (uint32_t)at);
+    TSNode root = ts_tree_root_node(tree);
+    bool classless = ts_node_named_child_count(root) == 1 &&
+                     strcmp(ts_node_type(ts_node_named_child(root, 0)), "ERROR") == 0 &&
+                     ts_node_named_child_count(ts_node_named_child(root, 0)) > 2 * MEMBERS;
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    ASSERT_TRUE(classless);
+    (void)cbm_lsp_work_take();
+    CBMFileResult *r = extract_cs(src);
+    uint64_t work = cbm_lsp_work_take();
+    free(src);
+    bool walked = r != NULL;
+    cbm_free_result(r);
+    printf("    work %llu\n", (unsigned long long)work);
+    ASSERT_TRUE(walked);
+    ASSERT(work > MEMBERS);
+    ASSERT(work < (uint64_t)MEMBERS * 100);
+    PASS();
+}
+
+/* `types` classes X in as many namespaces, a class with `overloads` methods Go
+ * that take three arguments, and `calls` calls x.Up() and o.Go(). */
+static uint64_t cs_chain_work(int types, int overloads, int calls) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    int count = types + overloads + 3;
+    CBMLSPDef *defs = cbm_arena_alloc(&arena, (size_t)count * sizeof(*defs));
+    memset(defs, 0, (size_t)count * sizeof(*defs));
+    static const char *three[] = {"int", "int", "int", NULL};
+    for (int i = 0; i < count; i++) {
+        CBMLSPDef *d = &defs[i];
+        bool method = i >= types + 1;
+        bool up = i == types + 1;
+        d->lang = CBM_LANG_CSHARP;
+        d->label = method ? "Method" : "Class";
+        d->def_module_qn = i < types ? cbm_arena_sprintf(&arena, "p.F%d", i) : "p.O";
+        d->short_name = i < types ? "X" : !method ? "Own" : up ? "Up" : "Go";
+        d->namespace_name = i < types ? cbm_arena_sprintf(&arena, "N.A%d", i) : "N.U";
+        d->receiver_type = up ? "p.Top.Top" : method ? "p.O.Own" : NULL;
+        d->embedded_types = i < types ? "N.Far" : NULL;
+        d->qualified_name =
+            method ? cbm_arena_sprintf(&arena, "%s.%s", d->receiver_type, d->short_name)
+                   : cbm_arena_sprintf(&arena, "%s.%s", d->def_module_qn, d->short_name);
+        if (method && !up) {
+            d->signature_param_types = three;
+            d->signature_param_count = 3;
+        }
+    }
+    CBMTypeRegistry *reg = cbm_cs_build_cross_registry(&arena, defs, count);
+    size_t cap = (size_t)calls * 24 + 128;
+    char *src = cbm_arena_alloc(&arena, cap);
+    size_t at =
+        (size_t)snprintf(src, cap, "namespace N.U;\nclass Use { void M(N.A0.X x, Own o) {\n");
+    for (int i = 0; i < calls; i++) {
+        at += (size_t)snprintf(src + at, cap - at, "x.Up(); o.Go();\n");
+    }
+    snprintf(src + at, cap - at, "} }\n");
+    CBMResolvedCallArray out = {0};
+    (void)cbm_lsp_work_take();
+    cbm_run_cs_lsp_cross_with_registry(&arena, src, (int)strlen(src), "p.Use", reg, NULL, 0, NULL,
+                                       &out);
+    uint64_t work = cbm_lsp_work_take();
+    cbm_arena_destroy(&arena);
+    return work;
+}
+
+/* How many types share a name, or how many overloads a method has, is not paid
+ * for again by every call. */
+TEST(cslsp_overloads_and_parts_are_not_counted_out) {
+    enum { CALLS = 200, MANY = 2000 };
+    uint64_t few = cs_chain_work(1, 40, CALLS);
+    uint64_t types = cs_chain_work(MANY, 40, CALLS);
+    uint64_t overloads = cs_chain_work(1, MANY, CALLS);
+    printf("    work %llu, %llu with %d types, %llu with %d overloads\n", (unsigned long long)few,
+           (unsigned long long)types, MANY, (unsigned long long)overloads, MANY);
+    ASSERT(few > 0);
+    ASSERT(types < few + (uint64_t)10 * MANY);
+    ASSERT(overloads < few + (uint64_t)10 * MANY);
+    PASS();
+}
+
 SUITE(cs_lsp) {
+    RUN_TEST(cslsp_deeply_nested_types_cost_no_cube);
+    RUN_TEST(cslsp_overloads_and_parts_are_not_counted_out);
+    RUN_TEST(cslsp_unfinished_class_is_walked_once);
+    RUN_TEST(cslsp_type_lookup_builds_names_in_place);
+    RUN_TEST(cslsp_usings_are_read_once_per_file);
     RUN_TEST(cslsp_local_method_via_new);
     RUN_TEST(cslsp_method_via_typed_param);
     RUN_TEST(cslsp_static_method);
@@ -1670,6 +2175,7 @@ SUITE(cs_lsp) {
     RUN_TEST(cslsp_generic_method);
     RUN_TEST(cslsp_generic_method_return_types_var_issue3457);
     RUN_TEST(cslsp_generic_method_own_type_params_issue3457);
+    RUN_TEST(cslsp_cross_file_field_and_property_types_issue3457);
     RUN_TEST(cslsp_inherited_method_via_field);
     RUN_TEST(cslsp_nameof);
     RUN_TEST(cslsp_typeof);
@@ -1711,6 +2217,8 @@ SUITE(cs_lsp) {
     RUN_TEST(cslsp_ordinary_same_leaf_calls_join_by_exact_site);
     RUN_TEST(cslsp_cyclic_alias_qualifier_terminates);
     RUN_TEST(cslsp_global_namespace_types_are_not_partial_twins);
+    RUN_TEST(cslsp_nested_type_keeps_its_outer_type_issue2876);
+    RUN_TEST(cslsp_cross_file_bases_bind_in_their_own_scope_issue2876);
     RUN_TEST(cslsp_decl_namespace_global_needs_clean_parse);
     RUN_TEST(cslsp_using_after_many_namespace_blocks);
     RUN_TEST(cslsp_wide_class_keeps_late_field_issue2388);

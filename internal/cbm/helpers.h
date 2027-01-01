@@ -56,6 +56,10 @@ bool cbm_is_exported(const char *name, CBMLanguage lang);
 // Check if a file is a test file based on path and language.
 bool cbm_is_test_file(const char *rel_path, CBMLanguage lang);
 
+// `test_` in front of a file name marks a test, except below a source folder:
+// lib/test_bitmap.c is one, src/mcp/test_impact.c is code about tests.
+bool cbm_test_prefix_marks_test(const char *rel_path);
+
 // Find the rightmost occurrence of a path-bounded JVM source-set segment
 // (e.g. "src/main/", "src/test/", "src/integrationTest/") inside path[0..dir_end).
 const char *cbm_find_jvm_source_set(const char *path, size_t dir_end, const char *seg,

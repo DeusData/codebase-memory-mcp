@@ -1975,57 +1975,109 @@ static void inject_legacy_after_exact_render_ambiguity(CBMFileResult **result_ca
     }
 }
 
-TEST(parallel_lsp_field_rows_by_position_and_owner) {
-    enum { ACCESSES = 300, WIDTH = 10 };
-    static CBMResolvedCall rows[ACCESSES + 2];
-    for (int i = 0; i < ACCESSES; i++) {
-        /* `a.x.x`: two accesses that start together and end apart */
-        rows[i] = (CBMResolvedCall){.caller_qn = "p.f",
-                                    .callee_qn = i % 2 ? "p.A.x" : "p.B.x",
-                                    .confidence = 0.95F,
-                                    .kind = CBM_RESOLVED_FIELD_REFERENCE,
-                                    .site_start_byte = (uint32_t)(((i / 2) + 1) * WIDTH),
-                                    .site_end_byte = (uint32_t)(((i / 2) + 1) * WIDTH + 3 + i % 2)};
+/* The targets a cursor yields, one letter each: 'A' for p.A.x. */
+static const char *field_owners(cbm_pipeline_lsp_field_cursor_t cursor, char *out, size_t cap) {
+    size_t n = 0;
+    const CBMResolvedCall *row;
+    while ((row = cbm_pipeline_lsp_field_next(&cursor)) != NULL && n + 1 < cap) {
+        out[n++] = row->callee_qn[2];
     }
-    rows[ACCESSES] = rows[0];
-    rows[ACCESSES].callee_qn = "p.A.y";
-    rows[ACCESSES + 1] = rows[0];
-    rows[ACCESSES + 1].caller_qn = "p.g";
-    CBMResolvedCallArray arr = {.items = rows, .count = ACCESSES + 2};
+    out[n] = '\0';
+    return out;
+}
+
+TEST(parallel_lsp_field_rows_by_position) {
+    enum { CHAINS = 150, WIDTH = 10, INNER = 3, OUTER = 5 };
+    static CBMResolvedCall rows[(2 * CHAINS) + 7];
+    int count = 0;
+    const CBMResolvedCall row = {.caller_qn = "p.f",
+                                 .callee_qn = "p.A.x",
+                                 .confidence = 0.95F,
+                                 .kind = CBM_RESOLVED_FIELD_REFERENCE};
+    for (uint32_t i = 1; i <= CHAINS; i++) {
+        /* `a.x.x`: two accesses that start together and end apart */
+        rows[count] = row;
+        rows[count].site_start_byte = i * WIDTH;
+        rows[count++].site_end_byte = (i * WIDTH) + INNER;
+        rows[count] = rows[count - 1];
+        rows[count].callee_qn = "p.B.x";
+        rows[count++].site_end_byte = (i * WIDTH) + OUTER;
+    }
+    rows[count] = rows[0];
+    rows[count++].callee_qn = "p.C.y";
+    rows[count] = rows[0];
+    rows[count].caller_qn = "p.g";
+    rows[count++].callee_qn = "p.C.x";
+    /* rows without a position, as C has them: each owner once, however often */
+    for (int i = 0; i < 4; i++) {
+        rows[count] = row;
+        rows[count].caller_qn = "p.c";
+        rows[count++].callee_qn = i % 2 ? "p.D.x" : "p.E.x";
+    }
+    /* an access of the expanded text */
+    rows[count] = rows[0];
+    rows[count].caller_qn = "p.e";
+    rows[count++].source_origin = CBM_SOURCE_ORIGIN_PREPROCESSED;
+    CBMResolvedCallArray arr = {.items = rows, .count = count};
     cbm_pipeline_lsp_field_index_t index = {0};
     ASSERT_TRUE(cbm_pipeline_lsp_field_index_build(&arr, &index));
     int wrong = 0;
-    for (int i = 0; i < ACCESSES; i++) {
-        for (int linear = 0; linear < 2; linear++) {
-            cbm_pipeline_lsp_field_cursor_t at_end = cbm_pipeline_lsp_field_cursor_at(
-                &arr, linear ? NULL : &index, "p.f", "x", CBM_FIELD_BY_END, rows[i].site_end_byte);
-            const CBMResolvedCall *row = cbm_pipeline_lsp_field_next(&at_end);
-            wrong += !row || strcmp(row->callee_qn, rows[i].callee_qn) != 0 ||
-                     cbm_pipeline_lsp_field_next(&at_end) != NULL;
-            cbm_pipeline_lsp_field_cursor_t at_start =
-                cbm_pipeline_lsp_field_cursor_at(&arr, linear ? NULL : &index, "p.f", "x",
-                                                 CBM_FIELD_BY_START, rows[i].site_start_byte);
-            int found = 0;
-            while (cbm_pipeline_lsp_field_next(&at_start)) {
-                found++;
-            }
-            wrong += found != 2;
+    char got[16];
+    for (int linear = 0; linear < 2; linear++) {
+        const cbm_pipeline_lsp_field_index_t *ix = linear ? NULL : &index;
+        for (uint32_t i = 1; i <= CHAINS; i++) {
+            const uint32_t at = i * WIDTH;
+            const CBMUsage inner = {
+                .enclosing_func_qn = "p.f", .ref_name = "x", .site_end_byte = at + INNER};
+            const CBMUsage outer = {
+                .enclosing_func_qn = "p.f", .ref_name = "x", .site_end_byte = at + OUTER};
+            const CBMReadWrite write = {
+                .enclosing_func_qn = "p.f", .var_name = "x", .site_start_byte = at};
+            CBMUsage expanded = inner;
+            expanded.source_origin = CBM_SOURCE_ORIGIN_PREPROCESSED;
+            const CBMCall call = {.enclosing_func_qn = "p.f",
+                                  .callee_name = "a.x",
+                                  .site_start_byte = at,
+                                  .site_end_byte = at + INNER + 1};
+            wrong += strcmp(field_owners(cbm_pipeline_lsp_usage_owners(&arr, ix, &inner), got,
+                                         sizeof(got)),
+                            "A") != 0;
+            wrong += strcmp(field_owners(cbm_pipeline_lsp_usage_owners(&arr, ix, &outer), got,
+                                         sizeof(got)),
+                            "B") != 0;
+            /* `a.x.x = 1` writes the outer x, `a.x(1).x(2)` calls the inner one first */
+            wrong += strcmp(field_owners(cbm_pipeline_lsp_rw_owners(&arr, ix, &write), got,
+                                         sizeof(got)),
+                            "B") != 0;
+            /* the same place of the expanded text is another access */
+            wrong += field_owners(cbm_pipeline_lsp_usage_owners(&arr, ix, &expanded), got,
+                                  sizeof(got))[0] != '\0';
+            wrong += strcmp(field_owners(cbm_pipeline_lsp_call_owners(&arr, ix, &call), got,
+                                         sizeof(got)),
+                            "A") != 0;
         }
+        CBMUsage of_text = {
+            .enclosing_func_qn = "p.e", .ref_name = "x", .site_end_byte = WIDTH + INNER};
+        wrong += field_owners(cbm_pipeline_lsp_usage_owners(&arr, ix, &of_text), got,
+                              sizeof(got))[0] != '\0';
+        of_text.source_origin = CBM_SOURCE_ORIGIN_PREPROCESSED;
+        wrong += strcmp(field_owners(cbm_pipeline_lsp_usage_owners(&arr, ix, &of_text), got,
+                                     sizeof(got)),
+                        "A") != 0;
+        const CBMUsage elsewhere = {
+            .enclosing_func_qn = "p.f", .ref_name = "x", .site_end_byte = 5};
+        wrong += field_owners(cbm_pipeline_lsp_usage_owners(&arr, ix, &elsewhere), got,
+                              sizeof(got))[0] != '\0';
     }
-    cbm_pipeline_lsp_field_cursor_t owners =
-        cbm_pipeline_lsp_field_cursor(&arr, &index, "p.f", "x");
-    const CBMResolvedCall *first = cbm_pipeline_lsp_field_next(&owners);
-    const CBMResolvedCall *second = cbm_pipeline_lsp_field_next(&owners);
-    const CBMResolvedCall *third = cbm_pipeline_lsp_field_next(&owners);
-    cbm_pipeline_lsp_field_cursor_t none =
-        cbm_pipeline_lsp_field_cursor_at(&arr, &index, "p.f", "x", CBM_FIELD_BY_END, 5);
-    const CBMResolvedCall *nothing = cbm_pipeline_lsp_field_next(&none);
+    const CBMResolvedCall *two = cbm_pipeline_lsp_only_owner(&arr, &index, "p.f", "x");
+    const CBMResolvedCall *one = cbm_pipeline_lsp_only_owner(&arr, &index, "p.g", "x");
+    const CBMUsage in_c = {.enclosing_func_qn = "p.c", .ref_name = "x", .site_end_byte = 77};
+    field_owners(cbm_pipeline_lsp_usage_owners(&arr, &index, &in_c), got, sizeof(got));
     cbm_pipeline_lsp_field_index_free(&index);
     ASSERT_EQ(wrong, 0);
-    ASSERT_TRUE(first && strcmp(first->callee_qn, "p.A.x") == 0);
-    ASSERT_TRUE(second && strcmp(second->callee_qn, "p.B.x") == 0);
-    ASSERT_NULL(third);
-    ASSERT_NULL(nothing);
+    ASSERT_STR_EQ(got, "DE");
+    ASSERT_NULL(two);
+    ASSERT_TRUE(one && strcmp(one->callee_qn, "p.C.x") == 0);
     PASS();
 }
 
@@ -5266,6 +5318,56 @@ TEST(parallel_rust_ambiguous_project_trait_keeps_no_leaf) {
     PASS();
 }
 
+/* #600: orm_call_in_loop reaches the graph on both routes, and tells a query
+ * repeated by a loop from one that ran before it. */
+TEST(parallel_orm_call_in_loop_property_both_routes) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_orm_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/orm.py", tmpdir);
+    if (th_write_file(path, "def outside(pks):\n"
+                            "    rows = list(Model.objects.filter(active=True))\n"
+                            "    for r in rows:\n"
+                            "        do(r)\n\n\n"
+                            "def inside(pks):\n"
+                            "    for pk in pks:\n"
+                            "        do(Model.objects.get(pk=pk))\n") != 0) {
+        th_rmtree(tmpdir);
+        FAIL("fixture write failed");
+    }
+    cbm_file_info_t file = {0};
+    file.path = path;
+    file.rel_path = "orm.py";
+    file.language = CBM_LANG_PYTHON;
+    const char *project = "cbm_orm";
+    cbm_gbuf_t *graphs[2] = {run_sequential(project, tmpdir, &file, 1),
+                             run_parallel(project, tmpdir, &file, 1, 2)};
+    bool outside[2] = {false, false};
+    bool inside[2] = {false, false};
+    for (int route = 0; route < 2; route++) {
+        if (!graphs[route]) {
+            continue;
+        }
+        const cbm_gbuf_node_t *out =
+            find_unique_callable_node_by_tail(graphs[route], "orm.outside");
+        const cbm_gbuf_node_t *in = find_unique_callable_node_by_tail(graphs[route], "orm.inside");
+        outside[route] = out && out->properties_json &&
+                         strstr(out->properties_json, "\"orm_call_in_loop\":0,") != NULL;
+        inside[route] = in && in->properties_json &&
+                        strstr(in->properties_json, "\"orm_call_in_loop\":1,") != NULL;
+        cbm_gbuf_free(graphs[route]);
+    }
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(outside[0]);
+    ASSERT_TRUE(outside[1]);
+    ASSERT_TRUE(inside[0]);
+    ASSERT_TRUE(inside[1]);
+    PASS();
+}
+
 /* Contract for cbm_pipeline_java_external_target: only a Java row the
  * resolver marked lsp_external, naming a qualified member, is external. The
  * end-to-end probes live in test_java_typed_calls.c. */
@@ -7778,7 +7880,7 @@ SUITE(parallel) {
     RUN_TEST(parallel_python_lsp_override_emits_lsp_strategy_edges);
     RUN_TEST(parallel_lsp_index_exact_site_beats_legacy_record_in_graph);
     RUN_TEST(parallel_lsp_index_distinct_exact_targets_fail_closed_in_graph);
-    RUN_TEST(parallel_lsp_field_rows_by_position_and_owner);
+    RUN_TEST(parallel_lsp_field_rows_by_position);
     RUN_TEST(parallel_lsp_index_exact_ambiguity_does_not_fall_through_to_legacy);
     RUN_TEST(parallel_lsp_long_exact_key_never_yields_legacy_target);
     RUN_TEST(parallel_lsp_exact_index_handles_repeated_synthetic_occurrences_without_linear_scan);
@@ -7838,6 +7940,7 @@ SUITE(parallel) {
     RUN_TEST(parallel_empty_files);
     RUN_TEST(parallel_args_json_no_overflow);
     RUN_TEST(parallel_wide_definition_keeps_fp_sp_bt_f14);
+    RUN_TEST(parallel_orm_call_in_loop_property_both_routes);
 
     /* Cleanup shared state */
     parity_teardown();

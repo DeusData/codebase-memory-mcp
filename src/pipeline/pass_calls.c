@@ -388,7 +388,14 @@ static bool pc_receiver_client_base(const cbm_gbuf_t *gbuf, const char *project,
             return false;
         }
         if (imp->is_default) {
-            return pc_node_is_http_client(t, base, base_sz);
+            /* Behind an index, `export { client as default }` is no default export of the
+             * module. When its own is another client, nothing here says which one is meant. */
+            char named[CBM_SZ_256];
+            return pc_node_is_http_client(t, base, base_sz) &&
+                   (!pc_node_is_http_client(pc_module_var(gbuf, project, t->file_path, recv), named,
+                                            sizeof(named)) ||
+                    strcmp(named, base) == 0 ||
+                    cbm_js_imports_straight_from(project, imp->local_name, t->file_path));
         }
         return pc_node_is_http_client(pc_module_var(gbuf, project, t->file_path, recv), base,
                                       base_sz);
@@ -1091,8 +1098,8 @@ static const cbm_gbuf_node_t *calls_field_target(
         /* An arrow call was already bound this way by registry resolution. */
         if (!arrow_bound) {
             target_node = cbm_pipeline_c_member_call_resolve(
-                lsp_calls, field_index, ctx->gbuf, ctx->registry, ctx->project_name,
-                call->enclosing_func_qn, call->callee_name, cbm_c_member_rule_file(lang, rel), res);
+                lsp_calls, field_index, ctx->gbuf, ctx->registry, ctx->project_name, call,
+                cbm_c_member_rule_file(lang, rel), res);
         }
         if (!target_node || source_node->id == target_node->id) {
             return NULL;
@@ -1136,7 +1143,7 @@ static bool calls_emit_lsp_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
                                                                       lsp->callee_qn, allow_tail)
                                 : cbm_pipeline_lsp_target_node(ctx->gbuf, ctx->project_name,
                                                                lsp->callee_qn, allow_tail);
-    if (target_node && source_node->id == target_node->id) {
+    if (target_node && cbm_pipeline_is_own_target(source_node, target_node)) {
         *self_target = true;
         return false;
     }
@@ -1618,8 +1625,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
     if ((!res.qualified_name || res.qualified_name[0] == '\0') &&
         cbm_c_arrow_member_call(lang, call->callee_name)) {
         arrow_bound = cbm_pipeline_c_member_call_resolve(
-                          lsp_calls, field_index, ctx->gbuf, ctx->registry, ctx->project_name,
-                          call->enclosing_func_qn, call->callee_name,
+                          lsp_calls, field_index, ctx->gbuf, ctx->registry, ctx->project_name, call,
                           cbm_c_member_rule_file(lang, rel), &res) != NULL;
     }
     /* The LSP answer named the caller itself and was set aside for the name
@@ -1791,6 +1797,10 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                             imp_count, cbm_pipeline_get_pkgmap(),
                                             cbm_pipeline_get_nsmap()) ||
         /* MUST match pass_parallel.c exactly. */
+        (call->call_form != CBM_CALL_FORM_OTHER &&
+         cbm_call_names_other_kind(call->call_form,
+                                   cbm_registry_label_of(ctx->registry, res.qualified_name))) ||
+        /* MUST match pass_parallel.c exactly. */
         (lang == CBM_LANG_PHP && cbm_suppress_weak_member_match(true, true, res.strategy) &&
          cbm_pipeline_lsp_index_php_receiver_unindexed(lsp_index, lsp_calls, call,
                                                        ctx->registry)) ||
@@ -1818,7 +1828,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
         return SKIP_ONE;
     }
 
-    if (!target_node || source_node->id == target_node->id) {
+    if (!target_node || cbm_pipeline_is_own_target(source_node, target_node)) {
         return 0;
     }
     /* A call that resolved onto a struct Field: refused across languages and

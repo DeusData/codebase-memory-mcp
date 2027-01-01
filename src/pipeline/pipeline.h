@@ -402,8 +402,13 @@ bool cbm_node_props_generated(const char *properties_json);
  * strategies' answers are then exactly those of a graph without the node. The
  * two stay apart because the stronger rule would take correct edges to
  * generated members away (a record accessor named in a document loses its
- * MENTIONS edge). */
-void cbm_registry_add_typed_only(cbm_registry_t *r, const char *qualified_name, const char *label);
+ * MENTIONS edge).
+ *
+ * `signature`: a TypeScript member declared without a body
+ * (cbm_def_props_signature). It yields to any other registration of its
+ * qualified name, before or after it. */
+void cbm_registry_add_typed_only(cbm_registry_t *r, const char *qualified_name, const char *label,
+                                 bool signature);
 
 /* Record that the file `rel_path` of `project`, in `lang`, made the registered
  * definition `qualified_name`, when that file's stem is `index`
@@ -425,6 +430,10 @@ bool cbm_def_props_typed_only(const char *const *extra_props);
 
 /* The stored-node twin, for the incremental registry seeds. Pure. */
 bool cbm_node_props_typed_only(const char *properties_json);
+
+/* The same two for a member signature (`generated: signature`). Pure. */
+bool cbm_def_props_signature(const char *const *extra_props);
+bool cbm_node_props_signature(const char *properties_json);
 
 /* True when code in `caller` can call a symbol defined in `target` by bare
  * name: same language, same interop family (JS/TS + script hosts, C/C++/CUDA/
@@ -550,6 +559,13 @@ bool cbm_perl_suppress_generic_match(bool is_perl, bool is_method, const char *c
  * Pure; unit-tested in test_registry.c. */
 bool cbm_suppress_weak_member_match(bool enabled, bool is_method, const char *strategy);
 bool cbm_fsharp_suppress_dotnet_member(bool enabled, const char *callee_name, const char *strategy);
+
+/* The answer's label proves another kind than the call's syntax can name (a
+ * CBMCallForm): a Method or Field for `f()`, a Function for `$x->m()` and `X::m()` in
+ * PHP. False for every other label and for a call without a form. Asked of the name
+ * chain's answers only, never of an engine's. Both resolvers MUST apply it the same
+ * way, and look the label up only for a call that has a form. */
+bool cbm_call_names_other_kind(uint8_t call_form, const char *target_label);
 
 /* After an LSP answer that named the caller itself: true when the name
  * chain's answer (its strategy) is explained by an import, a qualified path,
@@ -703,7 +719,7 @@ bool cbm_suppress_bare_field_ref(CBMLanguage lang, bool is_member_access, const 
  * `Array1D<double>`. `grid(i)` on such a member reads an element through
  * operator(), as VB indexing does; it does not call the member. True for a
  * function pointer, for `std::function<...>` and its kin, and for a plain type
- * name, which may be a typedef of either. Pure; unit-tested in
+ * name, `Traits<T>::Callback` among them, which may be a typedef of either. Pure; unit-tested in
  * test_registry.c. */
 bool cbm_cpp_field_type_callable(const char *type_text);
 

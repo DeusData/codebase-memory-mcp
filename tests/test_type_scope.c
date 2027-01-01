@@ -1539,6 +1539,31 @@ TEST(type_scope_python_library_type_argument) {
     return ts_twins("pylibgen", py_libgen_files, CBM_LANG_PYTHON, py_libgen_check);
 }
 
+/* Python: `FromDishka[Cart]` is a Cart when the wrapper is imported for types
+ * only, too: `cart.owner` is what Cart declares, not a value of Cart. */
+static const ts_file_t py_wrapper_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/model.py", "class Owner:\n    def pay(self):\n        return 1\n\n\n"
+                     "class Cart:\n    owner: Owner\n\n    def pay(self):\n        return 2\n"},
+    {"pkg/app.py", "from typing import TYPE_CHECKING\n\nfrom pkg.model import Cart\n\n"
+                   "if TYPE_CHECKING:\n    from dishka import FromDishka\n\n\n"
+                   "def by_owner(cart: \"FromDishka[Cart]\"):\n    return cart.owner.pay()\n\n\n"
+                   "def by_cart(cart: \"FromDishka[Cart]\"):\n    return cart.pay()\n"},
+    {NULL, NULL}};
+
+static int py_wrapper_check(cbm_store_t *s, const char *project, const char *label) {
+    int owner = ts_calls_to(s, project, "by_owner", "pkg.model.Owner.pay", TS_LSP);
+    int wrong = ts_calls_to(s, project, "by_owner", "pkg.model.Cart.pay", TS_LSP);
+    int cart = ts_calls_to(s, project, "by_cart", "pkg.model.Cart.pay", TS_LSP);
+    printf("  python wrapper for types only (%s): owner=%d wrong=%d cart=%d\n", label, owner, wrong,
+           cart);
+    return !(owner == 1 && wrong == 0 && cart == 1);
+}
+
+TEST(type_scope_python_wrapper_imported_for_types_only) {
+    return ts_twins("pywrap", py_wrapper_files, CBM_LANG_PYTHON, py_wrapper_check);
+}
+
 /* Finding 3: `def cfg(self) -> Config` in a class with a nested `Config`
  * names Model.Config, never the module-level Config. */
 static const ts_file_t py_nested_files[] = {
@@ -3464,6 +3489,7 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_python_module_variables);
     RUN_TEST(type_scope_python_rebound_module_variables);
     RUN_TEST(type_scope_python_library_type_argument);
+    RUN_TEST(type_scope_python_wrapper_imported_for_types_only);
     RUN_TEST(type_scope_python_nested_class_is_not_the_module_class);
     RUN_TEST(type_scope_python_class_body_bindings_shadow_the_module);
     RUN_TEST(type_scope_python_class_and_module_of_one_qn);

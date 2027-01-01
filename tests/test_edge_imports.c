@@ -1955,6 +1955,40 @@ static int ei_py_external_base_case(int pad) {
     return ok;
 }
 
+/* Import aliases and lists outside Python, on both routes: a Kotlin alias leads
+ * to the class or function it renames; a Julia name imported from a package
+ * outside the project is no function that adds to that package; a Haskell
+ * module alias is no constructor of the same letter, though the module holds a
+ * type of its own name. */
+TEST(ei_import_aliases_and_lists_lead_where_they_say) {
+    static const EILangFile files[] = {
+        {"D.kt", "package a.b\n\nclass D { fun run() {} }\nfun help() {}\n"},
+        {"E.kt", "package c.d\n\nclass D { fun run() {} }\nfun help() {}\n"},
+        {"U.kt", "package u\n\nimport c.d.D as E\nimport c.d.help as h2\n\n"
+                 "fun kt_class(e: E) { e.run() }\nfun kt_constructor() { E() }\n"
+                 "fun kt_function() { h2() }\n"},
+        {"adds.jl", "function MLUtils.getobs(x)\n    x\nend\n"},
+        {"tools.jl", "module Tools\nfunction polish(x)\n    x\nend\nend\n"},
+        {"use.jl", "using MLUtils: mapobs\nusing Tools: polish, other\n\n"
+                   "function jl_outside(x)\n    mapobs(x)\nend\n\n"
+                   "function jl_inside(x)\n    polish(x)\nend\n"},
+        {"lib/src/Data/Tool.hs", "module Data.Tool where\n\nnewtype Tool = Tool Int\n"},
+        {"Main.hs", "module Main where\n\nimport qualified Data.Tool as S\n\n"
+                    "hs_constructor x = S x\n"}};
+    static const EIPkgCall want[] = {{"kt_class", ".E.D.run"},
+                                     {"kt_constructor", ".E.D"},
+                                     {"kt_function", ".E.help"},
+                                     {"jl_outside", NULL},
+                                     {"jl_inside", ".polish"},
+                                     {"hs_constructor", NULL}};
+    enum { FILES = sizeof(files) / sizeof(files[0]), WANTS = sizeof(want) / sizeof(want[0]) };
+    bool seq = ei_pkgcall_case("import aliases", files, FILES, want, WANTS, 0);
+    bool par = ei_pkgcall_case("import aliases", files, FILES, want, WANTS, EI_PKGCALL_PAD);
+    ASSERT_TRUE(seq);
+    ASSERT_TRUE(par);
+    PASS();
+}
+
 /* A guess by name alone from production code never means a test: `sessions()` is
  * a local variable, `self.clock` some object with the fake's method name. A test
  * may still be bound that way, an import of test code is no guess, and a guess
@@ -2634,6 +2668,166 @@ TEST(ei_cpp_fields_bind_by_object_type) {
 TEST(ei_cpp_fields_bind_by_object_type_parallel) {
     ASSERT_TRUE(ei_edge_table("cpp-field", ei_cpp_field_files, EI_COUNT(ei_cpp_field_files),
                               ei_cpp_field_rows, EI_COUNT(ei_cpp_field_rows), 60));
+    PASS();
+}
+
+/* Several objects with the same member in one function, and names that look like a
+ * member of the class: each access goes to its own field. */
+static const EILangFile ei_cpp_access_files[] = {
+    {"cpp/deck.h", "#pragma once\nstruct Area { int revision; };\n"
+                   "struct Deck {\n  int revision;\n"
+                   "  void push(Area& a) { a.revision = revision; }\n};\n"
+                   "struct Card {\n  int suit;\n  Card(Card&& other) : suit(other.suit) {"
+                   " other.suit = 0; }\n};\nstruct Suit { int suit; };\n"
+                   "struct Rank {\n  int suit;\n"
+                   "  void take(Unseen& u) { u.suit = suit; }\n};\n"
+                   "struct Limits { static int most; };\nstruct Most { int most; };\n"
+                   "inline void raise() { unseen()->most = Limits::most; }\n"},
+    {"cpp/zone.cpp",
+     "template <class T> struct Arr { T& operator()(int i); };\n"
+     "struct Zone { Arr<double> grid; void (*fire)(int); };\n"
+     "class Pane {\n  Arr<double> grid;\n  void (*fire)(int);\n"
+     "  void step(Zone& o) { grid(0); o.grid(1); }\n"
+     "  void call(Zone& o) { if (fire) o.fire(1); }\n};\n"
+     "struct Inner { int x; };\nstruct Outer { Inner x; };\n"
+     "void put(Outer& a) { a.x.x = 1; }\n"},
+    {"cpp/params.cpp",
+     "struct Par {\n  int width;\n  char buf[4];\n"
+     "  int plain() { return width; }\n"
+     "  int dflt(int width = 0) { return width; }\n"
+     "  int list(int width[]) { return width[0]; }\n"
+     "  char sized(char buf[16]) { return buf[0]; }\n"
+     "  int fixed(int (&width)[3]) { return width[1]; }\n"
+     "  int handle(int*& width) { return *width; }\n"
+     "  template <class... A> int pack(A&&... width) { return sum(width...); }\n"
+     "  void set(int width = 0) { this->width = width; }\n};\n"
+     "struct Lamp { void lit() {} };\nstruct Wick { void lit() {} };\n"
+     "void burn(Lamp* lamp = nullptr) { lamp->lit(); }\n"},
+    {"cpp/names.cpp",
+     "struct Defaults { static int width; };\nstruct Bar { int height; };\n"
+     "struct Frame { int height; };\n"
+     "template <class T> struct Traits { typedef void (*Callback)(int); };\n"
+     "class View : public Frame {\n  int width;\n  int height;\n  Traits<int>::Callback done;\n"
+     "  void reset() { width = Defaults::width; }\n"
+     "  int inherited() { return Frame::height; }\n"
+     "  void finish() { done(1); }\n};\n"},
+    {"cpp/base.h", "#pragma once\nstruct Base { int total; };\n"},
+    {"cpp/a/other.h", "#pragma once\nstruct Other { int total; };\n"},
+    {"cpp/sum.h", "#pragma once\n#include \"base.h\"\n"
+                  "struct Sum : Base { int get() const; void put(); };\n"},
+    /* nothing but names without an object */
+    {"cpp/sum.cpp", "#include \"sum.h\"\nint Sum::get() const { return total; }\n"
+                    "void Sum::put() { total = 1; }\n"},
+};
+static const EIEdgeRow ei_cpp_access_rows[] = {
+    {"WRITES", "cpp.deck.Deck.push", "cpp.deck.Area.revision", false},
+    {"WRITES", "cpp.deck.Deck.push", "cpp.deck.Deck.revision", true},
+    {"USAGE", "cpp.deck.Deck.push", "cpp.deck.Deck.revision", false},
+    {"USAGE", "cpp.deck.Card.Card", "cpp.deck.Card.suit", false},
+    {"USAGE", "cpp.deck.Rank.take", "cpp.deck.Rank.suit", false},
+    {"WRITES", "cpp.deck.Rank.take", "cpp.deck.Rank.suit", true},
+    {"USAGE", "cpp.zone.Pane.step", "cpp.zone.Pane.grid", false},
+    {"USAGE", "cpp.zone.Pane.step", "cpp.zone.Zone.grid", false},
+    {"CALLS", "cpp.zone.Pane.call", "cpp.zone.Zone.fire", false},
+    {"CALLS", "cpp.zone.Pane.call", "cpp.zone.Pane.fire", true},
+    {"WRITES", "cpp.zone.put", "cpp.zone.Inner.x", false},
+    {"WRITES", "cpp.zone.put", "cpp.zone.Outer.x", true},
+    {"WRITES", "cpp.deck.raise", "cpp.deck.Limits.most", true},
+    {"USAGE", "cpp.deck.raise", "cpp.deck.Limits.most", false},
+    {"USAGE", "cpp.params.Par.plain", "cpp.params.Par.width", false},
+    {"USAGE", "cpp.params.Par.dflt", "cpp.params.Par.width", true},
+    {"USAGE", "cpp.params.Par.list", "cpp.params.Par.width", true},
+    {"USAGE", "cpp.params.Par.sized", "cpp.params.Par.buf", true},
+    {"USAGE", "cpp.params.Par.fixed", "cpp.params.Par.width", true},
+    {"USAGE", "cpp.params.Par.handle", "cpp.params.Par.width", true},
+    {"USAGE", "cpp.params.Par.pack", "cpp.params.Par.width", true},
+    {"USAGE", "cpp.params.Par.set", "cpp.params.Par.width", true},
+    {"WRITES", "cpp.params.Par.set", "cpp.params.Par.width", false},
+    {"CALLS", "cpp.params.burn", "cpp.params.Lamp.lit", false},
+    {"CALLS", "cpp.params.burn", "cpp.params.Wick.lit", true},
+    {"USAGE", "cpp.names.View.reset", "cpp.names.Defaults.width", false},
+    {"USAGE", "cpp.names.View.reset", "cpp.names.View.width", true},
+    {"WRITES", "cpp.names.View.reset", "cpp.names.View.width", false},
+    {"USAGE", "cpp.names.View.inherited", "cpp.names.Frame.height", false},
+    {"USAGE", "cpp.names.View.inherited", "cpp.names.View.height", true},
+    {"USAGE", "cpp.names.View.inherited", "cpp.names.Bar.height", true},
+    {"CALLS", "cpp.names.View.finish", "cpp.names.View.done", false},
+    {"USAGE", "cpp.sum.Sum.get", "cpp.base.Base.total", false},
+    {"USAGE", "cpp.sum.Sum.get", "cpp.a.other.Other.total", true},
+    {"WRITES", "cpp.sum.Sum.put", "cpp.base.Base.total", false},
+    {"WRITES", "cpp.sum.Sum.put", "cpp.a.other.Other.total", true},
+};
+
+TEST(ei_cpp_each_access_has_its_own_field) {
+    ASSERT_TRUE(ei_edge_table("cpp-access", ei_cpp_access_files, EI_COUNT(ei_cpp_access_files),
+                              ei_cpp_access_rows, EI_COUNT(ei_cpp_access_rows), 0));
+    PASS();
+}
+
+TEST(ei_cpp_each_access_has_its_own_field_parallel) {
+    ASSERT_TRUE(ei_edge_table("cpp-access", ei_cpp_access_files, EI_COUNT(ei_cpp_access_files),
+                              ei_cpp_access_rows, EI_COUNT(ei_cpp_access_rows), 60));
+    PASS();
+}
+
+/* Calls and accesses through a data member named without `this->`, whose class and whose
+ * type stand in other files. */
+static const EILangFile ei_cpp_member_files[] = {
+    {"cpp/node.h", "#pragma once\nstruct Node {\n  int left;\n  void run() {}\n};\n"},
+    {"cpp/a/decoy.h", "#pragma once\nstruct Decoy {\n  int left;\n  void run() {}\n};\n"},
+    {"cpp/list.h", "#pragma once\n#include \"node.h\"\nstruct Root { Node deep; };\n"
+                   "class List : public Root {\n  Node head;\n  Node* tail;\n public:\n"
+                   "  void go();\n  int count();\n  void far();\n"
+                   "  void here() { head.run(); }\n};\n"},
+    {"cpp/list.cpp", "#include \"list.h\"\nvoid List::go() { head.run(); }\n"
+                     "int List::count() { return tail->left; }\n"
+                     "void List::far() { deep.run(); }\n"},
+};
+static const EIEdgeRow ei_cpp_member_rows[] = {
+    {"CALLS", "cpp.list.List.go", "cpp.node.Node.run", false},
+    {"CALLS", "cpp.list.List.go", "cpp.a.decoy.Decoy.run", true},
+    {"CALLS", "cpp.list.List.far", "cpp.node.Node.run", false},
+    {"CALLS", "cpp.list.List.far", "cpp.a.decoy.Decoy.run", true},
+    {"CALLS", "cpp.list.List.here", "cpp.node.Node.run", false},
+    {"CALLS", "cpp.list.List.here", "cpp.a.decoy.Decoy.run", true},
+    {"USAGE", "cpp.list.List.count", "cpp.node.Node.left", false},
+    {"USAGE", "cpp.list.List.count", "cpp.a.decoy.Decoy.left", true},
+};
+
+TEST(ei_cpp_member_without_this_has_its_type) {
+    ASSERT_TRUE(ei_edge_table("cpp-member", ei_cpp_member_files, EI_COUNT(ei_cpp_member_files),
+                              ei_cpp_member_rows, EI_COUNT(ei_cpp_member_rows), 0));
+    PASS();
+}
+
+TEST(ei_cpp_member_without_this_has_its_type_parallel) {
+    ASSERT_TRUE(ei_edge_table("cpp-member", ei_cpp_member_files, EI_COUNT(ei_cpp_member_files),
+                              ei_cpp_member_rows, EI_COUNT(ei_cpp_member_rows), 60));
+    PASS();
+}
+
+/* A field that only a literal names, of a type of another file. */
+static const EILangFile ei_rust_named_files[] = {
+    {"Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+    {"src/lib.rs", "pub mod area;\npub mod deck;\npub mod make;\n"},
+    {"src/area.rs", "pub struct Area {\n    pub total: i32,\n}\n"},
+    {"src/deck.rs", "pub struct Deck {\n    pub total: i32,\n}\n"},
+    {"src/make.rs", "use crate::deck::Deck;\n\npub fn make(total: i32) -> Deck {\n    Deck { total }\n}\n"},
+};
+static const EIEdgeRow ei_rust_named_rows[] = {
+    {"USAGE", "src.make.make", "src.deck.Deck.total", false},
+    {"USAGE", "src.make.make", "src.area.Area.total", true},
+};
+
+TEST(ei_rust_named_fields_of_other_files) {
+    ASSERT_TRUE(ei_edge_table("rust-named", ei_rust_named_files, EI_COUNT(ei_rust_named_files),
+                              ei_rust_named_rows, EI_COUNT(ei_rust_named_rows), 0));
+    PASS();
+}
+
+TEST(ei_rust_named_fields_of_other_files_parallel) {
+    ASSERT_TRUE(ei_edge_table("rust-named", ei_rust_named_files, EI_COUNT(ei_rust_named_files),
+                              ei_rust_named_rows, EI_COUNT(ei_rust_named_rows), 60));
     PASS();
 }
 
@@ -3525,13 +3719,15 @@ TEST(ei_typescript_long_reexport_names_keep_whole_properties) {
  * repair resolves a re-parsed importer against proxies of the unchanged
  * files' nodes, which carry no edges, so its barrel walk found no re-export of
  * an unchanged barrel, and the import fell to the name fallback: onto a decoy
- * of the same public name here. It reads those edges from the store now
- * (cbm_delta_barrel_store_new): a named re-export; a named one into a star
+ * of the same public name here. It loads those edges as stand-ins now
+ * (cbm_delta_load_standin_edges): a named re-export; a named one into a star
  * barrel over a plain module, whose definitions are stored too; and a named
  * one into a file the same update re-parses, whose edge the purge removed and
- * the inbound snapshot keeps. Every call must reach the same definition with
- * the same strategy as in the full index, on the closure route and on the
- * legacy route, each proven by the route probe. Every re-export renames, so
+ * the inbound snapshot keeps. Every call must reach the same definition as in
+ * the full index, on the closure route and on the legacy route, each proven by
+ * the route probe, and on the closure route with the same strategy. The legacy
+ * route, which only a test takes, runs no engine across files: the import map
+ * answers there, for the direct import of `useDirect` too. Every re-export renames, so
  * the TypeScript resolver's own `export *` chase cannot bind a call, and no
  * barrel sits in a folder above its definitions. */
 TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
@@ -3547,6 +3743,8 @@ TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
                                "export function apiStar(): number { return 8; }\n"
                                "export function apiLate(): number { return 9; }\n"},
         {"src/app/main.ts", "import { apiHelper, apiStar, apiLate } from '../api';\n"
+                            "import { helper } from '../lib/impl';\n"
+                            "export function useDirect(): number { return helper(); }\n"
                             "export function useHelper(): number { return apiHelper(); }\n"
                             "export function useStar(): number { return apiStar(); }\n"
                             "export function useLate(): number { return apiLate(); }\n"},
@@ -3555,6 +3753,8 @@ TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
      * re-export (a new definition name would decline the closure route). */
     static const EILangFile edit1[] = {
         {"src/app/main.ts", "import { apiHelper, apiStar, apiLate } from '../api';\n"
+                            "import { helper } from '../lib/impl';\n"
+                            "export function useDirect(): number { return helper(); }\n"
                             "export function useHelper(): number { return apiHelper() * 1; }\n"
                             "export function useStar(): number { return apiStar() * 1; }\n"
                             "export function useLate(): number { return apiLate() * 1; }\n"},
@@ -3562,6 +3762,8 @@ TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
     };
     static const EILangFile edit2[] = {
         {"src/app/main.ts", "import { apiHelper, apiStar, apiLate } from '../api';\n"
+                            "import { helper } from '../lib/impl';\n"
+                            "export function useDirect(): number { return helper(); }\n"
                             "export function useHelper(): number { return apiHelper() * 2; }\n"
                             "export function useStar(): number { return apiStar() * 2; }\n"
                             "export function useLate(): number { return apiLate() * 2; }\n"},
@@ -3571,6 +3773,7 @@ TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
         {"useHelper", "lib.impl.helper", "other.decoy.apiHelper"},
         {"useStar", "lib.stars.viaStar", "other.decoy.apiStar"},
         {"useLate", "lib.late.lateFn", "other.decoy.apiLate"},
+        {"useDirect", "lib.impl.helper", "other.decoy.apiHelper"},
     };
     enum { EI_BARREL_CALLS = (int)(sizeof(calls) / sizeof(calls[0])) };
     char full[EI_BARREL_CALLS][64];
@@ -3589,7 +3792,7 @@ TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
                decoy, full[i]);
         ASSERT_EQ(right, 1);
         ASSERT_EQ(decoy, 0);
-        ASSERT_TRUE(full[i][0] != '\0');
+        ASSERT_TRUE(strncmp(full[i], "lsp_", 4) == 0);
     }
 
     for (int round = 0; round < 2; round++) {
@@ -3612,7 +3815,7 @@ TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
                    legacy ? "legacy" : "closure", calls[i].caller, right, decoy, strategy);
             ASSERT_EQ(right, 1);
             ASSERT_EQ(decoy, 0);
-            ASSERT_STR_EQ(strategy, full[i]);
+            ASSERT_STR_EQ(strategy, legacy ? "import_map" : full[i]);
         }
     }
 
@@ -3732,6 +3935,50 @@ TEST(ei_ts_export_under_another_name_full_equals_update) {
     PASS();
 }
 
+enum { EI_RUNS = 7 };
+/* An edit of a project, and what holds after it: how many files the update reads again,
+ * and the definition that each run<i> calls (NULL: none that is known). */
+typedef struct {
+    EILangFile file;
+    int read;
+    const char *def[EI_RUNS];
+} ei_follow_t;
+
+/* Whether each edit, one after the other, is repaired with these results. */
+static bool ei_updates_follow(const char *what, const EILangFile *files, int nfiles,
+                              const ei_follow_t *edits, int count) {
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, nfiles);
+    bool ok = store != NULL;
+    for (int i = 0; ok && i < count; i++) {
+        store = ei_rewrite_and_reindex(&lp, store, &edits[i].file);
+        ok = store != NULL;
+        int route = (int)cbm_pipeline_incremental_test_last_route();
+        int read = cbm_pipeline_incremental_test_last_closure_plan().files;
+        printf("  [%s] edit %d of %s: route %d, %d files read\n", what, i, edits[i].file.name,
+               route, read);
+        for (int c = 0; ok && c < EI_RUNS; c++) {
+            char caller[8];
+            char strategy[64];
+            int right = 0;
+            int decoy = 0;
+            const char *def = edits[i].def[c];
+            snprintf(caller, sizeof(caller), "run%d", c + 1);
+            ei_barrel_call_t call = {caller, def ? def : "none", "none"};
+            ok = ei_barrel_call_read(store, lp.project, &call, &right, &decoy, strategy,
+                                     sizeof(strategy)) &&
+                 right == (def ? 1 : 0) && !(def && strcmp(strategy, "suffix_match") == 0);
+            if (!ok) {
+                printf("  %s: %d calls to %s, strategy %s\n", caller, right, def ? def : "none",
+                       strategy);
+            }
+        }
+        ok = ok && route == (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR && read == edits[i].read;
+    }
+    ei_cleanup(&lp, store);
+    return ok;
+}
+
 /* A file that imports through an index has its edge into the index, not into the
  * file that defines the name. When that file's declarations change, an update
  * reads it again all the same, as if it had imported the file directly: a class
@@ -3778,12 +4025,7 @@ TEST(ei_ts_importers_through_an_index_follow_an_update) {
         {"src/app7.ts", "import { ring } from './lib';\n"
                         "export function run7(): number { return ring(); }\n"},
     };
-    enum { EI_RUNS = 7 };
-    static const struct {
-        EILangFile file;
-        int read; /* files read again */
-        const char *def[EI_RUNS];
-    } edits[] = {
+    static const ei_follow_t edits[] = {
         {{"src/one.ts", "export function dup(): number { return 7; }\n"
                         "export function bare(): number { return 1; }\n"},
          1,
@@ -3813,35 +4055,80 @@ TEST(ei_ts_importers_through_an_index_follow_an_update) {
           "src.two.rest", "src.one.dup"}},
     };
 #undef EI_BASE
-    EILangProj lp;
-    cbm_store_t *store = ei_index_files(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
-    for (int i = 0; i < (int)(sizeof(edits) / sizeof(edits[0])); i++) {
-        store = ei_rewrite_and_reindex(&lp, store, &edits[i].file);
-        ASSERT_NOT_NULL(store);
-        cbm_incremental_closure_plan_t plan = cbm_pipeline_incremental_test_last_closure_plan();
-        printf("  [ts/index-importers] edit %d of %s: route %d, %d files read\n", i,
-               edits[i].file.name, (int)cbm_pipeline_incremental_test_last_route(), plan.files);
-        for (int c = 0; c < EI_RUNS; c++) {
-            char caller[8];
-            char strategy[64];
-            int right = 0;
-            int decoy = 0;
-            snprintf(caller, sizeof(caller), "run%d", c + 1);
-            const char *def = edits[i].def[c];
-            ei_barrel_call_t call = {caller, def ? def : "none", "none"};
-            ASSERT_TRUE(ei_barrel_call_read(store, lp.project, &call, &right, &decoy, strategy,
-                                            sizeof(strategy)));
-            if (def && (right != 1 || strcmp(strategy, "suffix_match") == 0)) {
-                printf("  %s: %d calls to %s, strategy %s\n", caller, right, def, strategy);
-                right = 0;
-            }
-            ASSERT_EQ(right, def ? 1 : 0);
-        }
-        ASSERT_EQ((int)cbm_pipeline_incremental_test_last_route(),
-                  (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
-        ASSERT_EQ(plan.files, edits[i].read);
-    }
-    ei_cleanup(&lp, store);
+    ASSERT_TRUE(ei_updates_follow("ts/index-importers", f, (int)(sizeof(f) / sizeof(f[0])), edits,
+                                  (int)(sizeof(edits) / sizeof(edits[0]))));
+    PASS();
+}
+
+/* The same through a default export, under whatever name it is imported: as a type (`run1`
+ * through an index, `run3` directly), called (`run2`, through two files), and under a
+ * string name, which has its quotes in the source and none in what it is compared with
+ * (`run4`, `run5`). An edit of a default function reads what imports it, not what imports
+ * the index's other names. `run6` has the whole index as `U`, whose names can be any of
+ * them: it is read with each. `run7` has a type by the default import of a second index. */
+TEST(ei_ts_default_exports_follow_an_update) {
+#define EI_BASE "import { Base, Other } from './base';\n"
+    static const EILangFile f[] = {
+        {"src/base.ts", "export class Base { go(): number { return 1; } }\n"
+                        "export class Other { go(): number { return 2; } }\n"},
+        {"src/Pill.ts", EI_BASE "export default class Pill extends Base {}\n"},
+        {"src/fab.ts", "function make(): number { return 1; }\nexport default make;\n"},
+        {"src/ui/index.ts", "export { default as Pill } from '../Pill';\n"
+                            "export { default as build } from '../fab';\n"
+                            "export { default as \"a b\" } from '../Pill';\n"},
+        {"src/top/index.ts", "export { build as default } from '../ui';\n"},
+        {"src/app1.ts", "import { Pill } from './ui';\n"
+                        "export function run1(p: Pill): number { return p.go(); }\n"},
+        {"src/app2.ts", "import make from './top';\n"
+                        "export function run2(): number { return make(); }\n"},
+        {"src/app3.ts", "import Any from './Pill';\n"
+                        "export function run3(p: Any): number { return p.go(); }\n"},
+        {"src/app4.ts", "import { \"a b\" as P } from './ui';\n"
+                        "export function run4(p: P): number { return p.go(); }\n"},
+        {"src/app5.ts", "import { \"Pill\" as Q } from './ui';\n"
+                        "export function run5(p: Q): number { return p.go(); }\n"},
+        {"src/app6.tsx", "import * as U from './ui';\n"
+                         "export function run6() { return <U.build />; }\n"},
+        {"src/kit/index.ts", "export { Pill as default } from '../ui';\n"},
+        {"src/app7.ts", "import Kit from './kit';\n"
+                        "export function run7(p: Kit): number { return p.go(); }\n"},
+    };
+    static const ei_follow_t edits[] = {
+        /* Pill.ts, its index, app1.ts, app3.ts, app4.ts, app5.ts, app6.tsx, app7.ts */
+        {{"src/Pill.ts", EI_BASE "export default class Pill extends Other {}\n"},
+         8,
+         {"src.base.Other.go", "src.fab.make", "src.base.Other.go", "src.base.Other.go",
+          "src.base.Other.go", "src.fab.make", "src.base.Other.go"}},
+        /* fab.ts, the index, app2.ts, app6.tsx */
+        {{"src/fab.ts", "function make(n: string): number { return 1; }\nexport default make;\n"},
+         4,
+         {"src.base.Other.go", "src.fab.make", "src.base.Other.go", "src.base.Other.go",
+          "src.base.Other.go", "src.fab.make", "src.base.Other.go"}},
+    };
+#undef EI_BASE
+    ASSERT_TRUE(ei_updates_follow("ts/default-importers", f, (int)(sizeof(f) / sizeof(f[0])), edits,
+                                  (int)(sizeof(edits) / sizeof(edits[0]))));
+    PASS();
+}
+
+/* `lib.foo()` after `const lib = require('./lib')`, where two files behind the index have a
+ * foo: when the first loses it, an update calls the second, as a full index does. */
+TEST(ei_js_require_of_an_index_follows_an_update) {
+    static const EILangFile f[] = {
+        {"src/lib/index.ts", "export * from './a';\nexport * from './b';\n"},
+        {"src/lib/a.ts", "export function foo() { return 1; }\n"
+                         "export function rest() { return 1; }\n"},
+        {"src/lib/b.ts", "export function foo() { return 2; }\n"},
+        {"src/app.js", "const lib = require('./lib');\n"
+                       "function run1() { return lib.foo(); }\n"
+                       "module.exports = run1;\n"},
+    };
+    static const ei_follow_t edits[] = {
+        /* a.ts, the index, app.js */
+        {{"src/lib/a.ts", "export function rest() { return 1; }\n"}, 3, {"src.lib.b.foo"}},
+    };
+    ASSERT_TRUE(
+        ei_updates_follow("js/require-index", f, (int)(sizeof(f) / sizeof(f[0])), edits, 1));
     PASS();
 }
 
@@ -5960,6 +6247,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_py_type_named_through_a_declared_package);
     RUN_TEST(ei_py_renamed_module_leaves_the_search_by_name_alone);
     RUN_TEST(ei_py_external_base_never_inherits_project_class);
+    RUN_TEST(ei_import_aliases_and_lists_lead_where_they_say);
     RUN_TEST(ei_py_name_guess_does_not_lead_into_tests);
     RUN_TEST(ei_py_name_guess_into_tests_keeps_the_route);
     RUN_TEST(ei_cpp_header_include_targets_header_file);
@@ -5978,6 +6266,12 @@ SUITE(edge_imports) {
     RUN_TEST(ei_own_members_go_before_imported_ones_parallel);
     RUN_TEST(ei_cpp_fields_bind_by_object_type);
     RUN_TEST(ei_cpp_fields_bind_by_object_type_parallel);
+    RUN_TEST(ei_cpp_each_access_has_its_own_field);
+    RUN_TEST(ei_cpp_each_access_has_its_own_field_parallel);
+    RUN_TEST(ei_cpp_member_without_this_has_its_type);
+    RUN_TEST(ei_cpp_member_without_this_has_its_type_parallel);
+    RUN_TEST(ei_rust_named_fields_of_other_files);
+    RUN_TEST(ei_rust_named_fields_of_other_files_parallel);
     RUN_TEST(ei_rust_fields_bind_by_object_type);
     RUN_TEST(ei_rust_fields_bind_by_object_type_parallel);
     RUN_TEST(ei_import_reaches_whole_names);
@@ -5993,6 +6287,8 @@ SUITE(edge_imports) {
     RUN_TEST(ei_ts_explicit_export_update_keeps_targets);
     RUN_TEST(ei_ts_export_under_another_name_full_equals_update);
     RUN_TEST(ei_ts_importers_through_an_index_follow_an_update);
+    RUN_TEST(ei_ts_default_exports_follow_an_update);
+    RUN_TEST(ei_js_require_of_an_index_follows_an_update);
     RUN_TEST(ei_ts_every_value_of_a_row_counts);
     RUN_TEST(ei_ts_field_types_follow_an_update_however_they_are_found);
     RUN_TEST(ei_ts_every_change_that_importers_see_counts);

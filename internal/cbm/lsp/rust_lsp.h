@@ -87,6 +87,20 @@ typedef struct CBMRustBlock {
     bool names_ready;
 } CBMRustBlock;
 
+/* The types of the operands that stand in front of a `.`, `?`, `[` or `(`, by node,
+ * while the walk is inside their expression: each is evaluated once. Arena-backed;
+ * an entry of an older `epoch` is an empty slot. */
+typedef struct {
+    struct CBMRustNodeType {
+        const void *node;
+        const CBMType *type;
+        uint32_t epoch;
+    } *slots;
+    int cap; /* power-of-two; 0 until the first entry */
+    int count;
+    uint32_t epoch;
+} CBMRustNodeTypes;
+
 /* Rust-flavoured LSP context: one per file, lifetime tied to a single
  * `cbm_extract_file()` invocation (or the cross-file caller's arena). */
 typedef struct {
@@ -267,7 +281,15 @@ typedef struct {
      * re-invocations have no distinct source site to attribute. Reset at each
      * top-level invocation so distinct source sites keep their attribution. */
     CBMNegMemo macro_memo;
+    /* The access whose field is being looked up: rust_lookup_field publishes the
+     * owner it finds there. Null: the lookup only asks for a type. */
     TSNode field_site;
+    CBMRustNodeTypes node_types;
+    /* > 0 while an expression is evaluated: its patterns bind names but publish
+     * nothing, the walk comes to them itself. */
+    int evaluating;
+    int eval_inside;        // how many blocks, arms, elements deep the evaluation is
+    bool open_member_names; /* see CBMFileResult.open_member_names */
 } RustLSPContext;
 
 /* Initialise an empty context for processing one file. */

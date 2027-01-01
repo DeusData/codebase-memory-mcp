@@ -77,6 +77,24 @@ static int count_resolved(const CBMFileResult *r, const char *callerSub,
     return n;
 }
 
+/* Match either a successful edge (reason == NULL) or an exact diagnostic.
+ * This deliberately does not use find_resolved: unresolved rows share the
+ * same array and must not satisfy the iterator-chain assertions. */
+static int count_call_with_reason(const CBMFileResult *r, const char *callerSub,
+                                  const char *calleeQn, const char *reason) {
+    int n = 0;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        bool reason_matches =
+            reason ? (rc->reason && strcmp(rc->reason, reason) == 0) : (rc->reason == NULL);
+        if (reason_matches && rc->caller_qn && strstr(rc->caller_qn, callerSub) && rc->callee_qn &&
+            (!calleeQn || strcmp(rc->callee_qn, calleeQn) == 0)) {
+            n++;
+        }
+    }
+    return n;
+}
+
 static bool rustlsp_definition_has_decorator(const CBMFileResult *result,
                                              const char *definition_name,
                                              const char *decorator_text) {
@@ -5543,6 +5561,61 @@ TEST(rustlsp_gap_bound_supertrait_method) {
     cbm_free_result(r); PASS();
 }
 
+TEST(rustlsp_slice_array_iterator_chain) {
+    CBMFileResult *r = extract_rust("pub fn with_slice(codes: &[u32], code: u32) -> usize {\n"
+                                    "    codes.iter().filter(|o| **o == code).count()\n"
+                                    "}\n"
+                                    "pub fn with_vec(codes: Vec<u32>, code: u32) -> usize {\n"
+                                    "    codes.iter().filter(|o| **o == code).count()\n"
+                                    "}\n"
+                                    "pub fn with_array(code: u32) -> usize {\n"
+                                    "    let codes = [1u32, 2u32];\n"
+                                    "    codes.iter().filter(|o| **o == code).count()\n"
+                                    "}\n");
+    ASSERT_NOT_NULL(r);
+    const char *callers[] = {"with_slice", "with_vec", "with_array"};
+    for (int i = 0; i < 3; i++) {
+        ASSERT_GTE(count_call_with_reason(r, callers[i], "core.iter.Iterator.filter", NULL), 1);
+        ASSERT_GTE(count_call_with_reason(r, callers[i], "core.iter.Iterator.count", NULL), 1);
+        ASSERT_EQ(count_call_with_reason(r, callers[i], NULL, "unknown_receiver_type"), 0);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(rustlsp_slice_iterator_item_and_unknown_guard) {
+    CBMFileResult *r = extract_rust("struct Item;\n"
+                                    "fn collect_slice<'a>(items: &'a [Item]) -> Vec<&'a Item> {\n"
+                                    "    items.iter().map(|item: &Item| item).collect()\n"
+                                    "}\n"
+                                    "fn unknown_receiver() { let f = |x| x.custom_method(); }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(count_call_with_reason(r, "collect_slice", "core.iter.Iterator.map", NULL), 1);
+    ASSERT_GTE(count_call_with_reason(r, "collect_slice", "core.iter.Iterator.collect", NULL), 1);
+    ASSERT_EQ(count_call_with_reason(r, "collect_slice", NULL, "unknown_receiver_type"), 0);
+    ASSERT_GTE(count_call_with_reason(r, "unknown_receiver", NULL, "unknown_receiver_type"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* map() makes another item: a method of the item after it is not one of the item
+ * before it, and the chain itself goes on. */
+TEST(rustlsp_map_changes_the_item) {
+    CBMFileResult *r =
+        extract_rust("struct Item;\nstruct Label;\n"
+                     "impl Item { fn name(&self) -> Label { Label } fn show(&self) {} }\n"
+                     "impl Label { fn show(&self) {} }\n"
+                     "fn mapped(v: &[Item]) { v.iter().map(|i| i.name()).next().unwrap().show(); }\n"
+                     "fn plain(v: &[Item]) { v.iter().next().unwrap().show(); }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(count_call_with_reason(r, "mapped", "core.iter.Iterator.map", NULL), 1);
+    ASSERT_GTE(count_call_with_reason(r, "mapped", "core.iter.Iterator.next", NULL), 1);
+    ASSERT_EQ(count_resolved(r, "mapped", "Item.show"), 0);
+    ASSERT_GTE(count_resolved(r, "plain", "Item.show"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(rustlsp_gap_bound_iterator_chain_ok) {
     CBMFileResult *r = extract_rust(
         "fn run<T: Clone, I: Iterator<Item = T>>(it: I) -> Vec<T> {\n"
@@ -7664,7 +7737,132 @@ TEST(rustlsp_followup_b_pathological_no_hang) {
     cbm_free_result(r); PASS();
 }
 
+#include "lsp/lsp_work.h"
+
+static int rust_field_rows(const CBMFileResult *r, const char *target) {
+    int n = 0;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *row = &r->resolved_calls.items[i];
+        n += row->kind == CBM_RESOLVED_FIELD_REFERENCE && strstr(row->callee_qn, target);
+    }
+    return n;
+}
+
+/* Each link of a chain reads its type from the one before it: every link is read once,
+ * whatever stands between the fields. */
+TEST(rustlsp_chain_is_read_once) {
+    enum { SHORT = 50, TIMES = 4, CAP = 8192 };
+    static const struct {
+        const char *open;
+        const char *link;
+        int typed; /* the chain keeps its type to the end */
+    } shapes[] = {{"", ".p", 1},    {"", ".r?", 1},  {"(", ".p)", 1},
+                  {"", ".v[0]", 1}, {"", ".m()", 1}, {"", ".w().await", 0}};
+    int failed = 0;
+    for (size_t shape = 0; shape < sizeof(shapes) / sizeof(shapes[0]); shape++) {
+        uint64_t work[2];
+        int rows = 0;
+        for (int i = 0; i < 2; i++) {
+            char src[CAP];
+            const int links = i ? SHORT * TIMES : SHORT;
+            int pos = snprintf(src, sizeof(src),
+                               "struct S { p: Box<S>, r: Option<Box<S>>, v: Vec<S>, x: i32 }\n"
+                               "impl S { fn m(&self) -> &S { self } async fn w(&self) -> &S { self } }\n"
+                               "fn f(s: &S) -> i32 {\n    ");
+            for (int k = 0; k < links; k++) {
+                pos += snprintf(src + pos, sizeof(src) - (size_t)pos, "%s", shapes[shape].open);
+            }
+            pos += snprintf(src + pos, sizeof(src) - (size_t)pos, "s");
+            for (int k = 0; k < links; k++) {
+                pos += snprintf(src + pos, sizeof(src) - (size_t)pos, "%s", shapes[shape].link);
+            }
+            (void)snprintf(src + pos, sizeof(src) - (size_t)pos, ".x\n}\n");
+            (void)cbm_lsp_work_take();
+            CBMFileResult *r = extract_rust(src);
+            work[i] = cbm_lsp_work_take();
+            ASSERT_NOT_NULL(r);
+            rows = rust_field_rows(r, "S.x");
+            cbm_free_result(r);
+        }
+        printf("    chain of `%s%s`: %d links work=%llu, %d links work=%llu\n", shapes[shape].open,
+               shapes[shape].link, SHORT, (unsigned long long)work[0], SHORT * TIMES,
+               (unsigned long long)work[1]);
+        failed += rows < shapes[shape].typed || work[1] >= work[0] * (TIMES + 2);
+    }
+    ASSERT_EQ(failed, 0);
+    PASS();
+}
+
+/* A value that stands inside another one (the end of a block, an arm, an element, an
+ * argument) is read from every level around it, so only so many levels deep. */
+TEST(rustlsp_value_inside_a_value_stays_in_bounds) {
+    enum { SHORT = 40, TIMES = 3, CAP = 8192 };
+    static const struct {
+        const char *open;
+        const char *close;
+    } shapes[] = {{"{", "}.p"},
+                  {"{ let q = 1; ", "}.p"},
+                  {"(match s { _ => ", "}).p"},
+                  {"(if c { ", "} else { s }).p"},
+                  {"(", ", 1).0.p"},
+                  {"[", "][0].p"},
+                  {"Box::new(", ").p"}};
+    int failed = 0;
+    for (size_t shape = 0; shape < sizeof(shapes) / sizeof(shapes[0]); shape++) {
+        uint64_t work[2];
+        int near = 0;
+        for (int i = 0; i < 2; i++) {
+            char src[CAP];
+            const int levels = i ? SHORT * TIMES : SHORT;
+            int pos = snprintf(src, sizeof(src),
+                               "struct S { p: Box<S>, x: i32 }\n"
+                               "fn g(s: &S, c: bool) -> i32 { %ss%s.x }\n"
+                               "fn f(s: &S, c: bool) -> i32 {\n    ",
+                               shapes[shape].open, shapes[shape].close);
+            for (int k = 0; k < levels; k++) {
+                pos += snprintf(src + pos, sizeof(src) - (size_t)pos, "%s", shapes[shape].open);
+            }
+            pos += snprintf(src + pos, sizeof(src) - (size_t)pos, "s");
+            for (int k = 0; k < levels; k++) {
+                pos += snprintf(src + pos, sizeof(src) - (size_t)pos, "%s", shapes[shape].close);
+            }
+            (void)snprintf(src + pos, sizeof(src) - (size_t)pos, ".x\n}\n");
+            (void)cbm_lsp_work_take();
+            CBMFileResult *r = extract_rust(src);
+            work[i] = cbm_lsp_work_take();
+            ASSERT_NOT_NULL(r);
+            near = rust_field_rows(r, "S.x");
+            cbm_free_result(r);
+        }
+        printf("    `%ss%s`: %d levels work=%llu, %d levels work=%llu, rows=%d\n",
+               shapes[shape].open, shapes[shape].close, SHORT, (unsigned long long)work[0],
+               SHORT * TIMES, (unsigned long long)work[1], near);
+        failed += near < 1 || work[1] >= work[0] * (TIMES + 3);
+    }
+    ASSERT_EQ(failed, 0);
+    PASS();
+}
+
+/* A pattern names its fields once, however often the match around it is evaluated. */
+TEST(rustlsp_pattern_fields_are_published_once) {
+    CBMFileResult *r = extract_rust("struct P { a: Q }\nstruct Q { b: R }\nstruct R { c: i32 }\n"
+                                    "fn f(v: P) -> i32 {\n"
+                                    "    (match v {\n        P { a } => a,\n    }).b.c\n}\n");
+    ASSERT_NOT_NULL(r);
+    int a = rust_field_rows(r, "P.a");
+    int b = rust_field_rows(r, "Q.b");
+    int c = rust_field_rows(r, "R.c");
+    cbm_free_result(r);
+    ASSERT_EQ(a, 1);
+    ASSERT_EQ(b, 1);
+    ASSERT_EQ(c, 1);
+    PASS();
+}
+
 void suite_rust_lsp(void) {
+    RUN_TEST(rustlsp_chain_is_read_once);
+    RUN_TEST(rustlsp_value_inside_a_value_stays_in_bounds);
+    RUN_TEST(rustlsp_pattern_fields_are_published_once);
     /* Free function dispatch */
     RUN_TEST(rustlsp_free_function_call);
     RUN_TEST(rustlsp_two_free_functions);
@@ -8150,6 +8348,9 @@ void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_gap_bound_impl_trait_param);
     RUN_TEST(rustlsp_gap_bound_two_impls_disambig);
     RUN_TEST(rustlsp_gap_bound_supertrait_method);
+    RUN_TEST(rustlsp_slice_array_iterator_chain);
+    RUN_TEST(rustlsp_slice_iterator_item_and_unknown_guard);
+    RUN_TEST(rustlsp_map_changes_the_item);
     RUN_TEST(rustlsp_gap_bound_iterator_chain_ok);
     RUN_TEST(rustlsp_gap_bound_assoc_type_call);
     RUN_TEST(rustlsp_gap_bound_generic_struct_method);

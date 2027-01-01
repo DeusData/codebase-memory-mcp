@@ -486,8 +486,7 @@ static int semantic_manifest_control_entry(semantic_manifest_builder_t *builder,
     if (info.is_symlink)
         return 0;
     if (info.is_directory) {
-        if (cbm_should_skip_dir(name, CBM_MODE_FULL) ||
-            cbm_pipeline_relpath_is_excluded(rel_path, excluded_dirs, excluded_count))
+        if (cbm_pipeline_walk_skips_dir(name, rel_path, excluded_dirs, excluded_count))
             return 0;
         return semantic_manifest_walk_controls(builder, project, abs_path, rel_path, depth + 1,
                                                excluded_dirs, excluded_count);
@@ -745,6 +744,166 @@ bool cbm_pipeline_semantic_manifests_equal(const cbm_file_hash_t *left, int left
     }
     cbm_ht_free(by_path);
     return equal;
+}
+
+static bool manifest_is_git_context_row(const cbm_file_hash_t *row) {
+    return row->rel_path && strcmp(row->rel_path, CBM_SEMANTIC_INPUT_GIT_CONTEXT) == 0;
+}
+
+static const char *manifest_git_context_sha(const cbm_file_hash_t *manifest, int count) {
+    for (int i = 0; manifest && i < count; i++) {
+        if (manifest_is_git_context_row(&manifest[i])) {
+            return manifest[i].sha256;
+        }
+    }
+    return NULL;
+}
+
+bool cbm_pipeline_manifests_equal_ignoring_git_context(const cbm_file_hash_t *left, int left_count,
+                                                       const cbm_file_hash_t *right,
+                                                       int right_count) {
+    if (left_count < 0 || right_count < 0 || (left_count > 0 && !left) ||
+        (right_count > 0 && !right)) {
+        return false;
+    }
+    cbm_file_hash_t *lf =
+        left_count ? cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)left_count * sizeof(*lf)) : NULL;
+    cbm_file_hash_t *rf =
+        right_count ? cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)right_count * sizeof(*rf)) : NULL;
+    if ((left_count && !lf) || (right_count && !rf)) {
+        cbm_free(CBM_MEM_CLASS_OTHER, lf);
+        cbm_free(CBM_MEM_CLASS_OTHER, rf);
+        return false;
+    }
+    int ln = 0;
+    int rn = 0;
+    bool valid = true;
+    for (int i = 0; i < left_count && valid; i++) {
+        valid = left[i].rel_path && left[i].sha256;
+        if (valid && !manifest_is_git_context_row(&left[i])) {
+            lf[ln++] = left[i];
+        }
+    }
+    for (int i = 0; i < right_count && valid; i++) {
+        valid = right[i].rel_path && right[i].sha256;
+        if (valid && !manifest_is_git_context_row(&right[i])) {
+            rf[rn++] = right[i];
+        }
+    }
+    bool equal = valid && cbm_pipeline_semantic_manifests_equal(lf, ln, rf, rn);
+    cbm_free(CBM_MEM_CLASS_OTHER, lf);
+    cbm_free(CBM_MEM_CLASS_OTHER, rf);
+    return equal;
+}
+
+int cbm_pipeline_align_manifest_git_context(cbm_file_hash_t *manifest, int manifest_count,
+                                            const cbm_file_hash_t *baseline, int baseline_count) {
+    if (!manifest || !baseline) {
+        return -1;
+    }
+    const char *baseline_sha = manifest_git_context_sha(baseline, baseline_count);
+    if (!baseline_sha) {
+        return 0;
+    }
+    for (int i = 0; i < manifest_count; i++) {
+        if (manifest_is_git_context_row(&manifest[i])) {
+            char *copy = cbm_strdup(baseline_sha);
+            if (!copy) {
+                return -1;
+            }
+            safe_str_free(&manifest[i].sha256);
+            manifest[i].sha256 = copy;
+            manifest[i].mtime_ns = 0;
+            manifest[i].size = 0;
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static void manifest_diff_note(const char *rel, CBMHashTable *seen, char *sample, size_t sample_cap,
+                               int *count, bool *git_changed) {
+    if (cbm_ht_has(seen, rel)) {
+        return;
+    }
+    cbm_ht_set(seen, rel, (void *)rel);
+    (*count)++;
+    if (strcmp(rel, CBM_SEMANTIC_INPUT_GIT_CONTEXT) == 0) {
+        *git_changed = true;
+    }
+    size_t cur = strlen(sample);
+    if (*count <= 8 && cur + 1 < sample_cap) {
+        (void)snprintf(sample + cur, sample_cap - cur, "%s%s", cur ? "," : "", rel);
+    }
+}
+
+int cbm_pipeline_log_manifest_diff(const char *reason, const cbm_file_hash_t *left, int left_count,
+                                   const cbm_file_hash_t *right, int right_count) {
+    int lc = left_count > 0 ? left_count : 0;
+    int rc = right_count > 0 ? right_count : 0;
+    uint64_t lcap = (uint64_t)lc * 2U + CBM_SZ_64;
+    uint64_t rcap = (uint64_t)rc * 2U + CBM_SZ_64;
+    uint64_t scap = (uint64_t)(lc + rc) * 2U + CBM_SZ_64;
+    if (lcap > UINT32_MAX || rcap > UINT32_MAX || scap > UINT32_MAX) {
+        return -1;
+    }
+    CBMHashTable *left_map = cbm_ht_create((uint32_t)lcap);
+    CBMHashTable *right_map = cbm_ht_create((uint32_t)rcap);
+    CBMHashTable *seen = cbm_ht_create((uint32_t)scap);
+    if (!left_map || !right_map || !seen) {
+        if (left_map) {
+            cbm_ht_free(left_map);
+        }
+        if (right_map) {
+            cbm_ht_free(right_map);
+        }
+        if (seen) {
+            cbm_ht_free(seen);
+        }
+        return -1;
+    }
+    for (int i = 0; left && i < left_count; i++) {
+        if (left[i].rel_path && left[i].sha256) {
+            cbm_ht_set(left_map, left[i].rel_path, (void *)left[i].sha256);
+        }
+    }
+    for (int i = 0; right && i < right_count; i++) {
+        if (right[i].rel_path && right[i].sha256) {
+            cbm_ht_set(right_map, right[i].rel_path, (void *)right[i].sha256);
+        }
+    }
+
+    char sample[1024];
+    sample[0] = '\0';
+    int diff_count = 0;
+    bool git_changed = false;
+    for (int i = 0; right && i < right_count; i++) {
+        if (!right[i].rel_path || !right[i].sha256) {
+            continue;
+        }
+        const char *lsha = cbm_ht_get(left_map, right[i].rel_path);
+        if (!lsha || strcmp(lsha, right[i].sha256) != 0) {
+            manifest_diff_note(right[i].rel_path, seen, sample, sizeof(sample), &diff_count,
+                               &git_changed);
+        }
+    }
+    for (int i = 0; left && i < left_count; i++) {
+        if (!left[i].rel_path || !left[i].sha256) {
+            continue;
+        }
+        if (!cbm_ht_has(right_map, left[i].rel_path)) {
+            manifest_diff_note(left[i].rel_path, seen, sample, sizeof(sample), &diff_count,
+                               &git_changed);
+        }
+    }
+
+    cbm_log_warn("pipeline.manifest_diff", "reason", reason ? reason : "unknown", "diff_count",
+                 itoa_buf(diff_count), "git_context_changed", git_changed ? "true" : "false",
+                 "sample_paths", sample);
+    cbm_ht_free(left_map);
+    cbm_ht_free(right_map);
+    cbm_ht_free(seen);
+    return diff_count;
 }
 
 /* Frozen manifests use the same rows and source controls, but never ambient
@@ -1452,7 +1611,8 @@ static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
     /* A generated member stays out of the short-name index here as in the
      * full index (pass_definitions.c); its node carries the mark. */
     if (cbm_node_props_typed_only(node->properties_json)) {
-        cbm_registry_add_typed_only(seed->registry, node->qualified_name, node->label);
+        cbm_registry_add_typed_only(seed->registry, node->qualified_name, node->label,
+                                    cbm_node_props_signature(node->properties_json));
         return;
     }
     if (cbm_node_props_generated(node->properties_json)) {
@@ -1499,27 +1659,6 @@ static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
             }
         }
     }
-}
-
-/* The staging store a repair reads stand-in edges from (ctx.load_standin_edges). */
-typedef struct {
-    cbm_store_t *store;
-    const char *project;
-    const cbm_delta_saved_edge_t *snapshot; /* edges the purge took into the closure */
-    int snapshot_count;
-} incr_standin_src_t;
-
-static int incr_load_standin_edges(const void *ud, cbm_gbuf_t *gb, const int64_t *node_ids,
-                                   int count) {
-    const incr_standin_src_t *src = (const incr_standin_src_t *)ud;
-    if (!src) {
-        return -1;
-    }
-    int stored = cbm_delta_load_standin_edges(src->store, src->project, gb, node_ids, count);
-    int inbound = stored < 0 ? -1
-                             : cbm_delta_load_standin_snapshot_edges(
-                                   src->snapshot, src->snapshot_count, gb, node_ids, count);
-    return inbound < 0 ? -1 : stored + inbound;
 }
 
 static void seed_order_visitor(const cbm_gbuf_node_t *node, void *userdata) {
@@ -1735,8 +1874,58 @@ static bool surface_name_set_put(CBMHashTable *set, const char *name) {
     return true;
 }
 
-/* Short names a surface JSON defines ("lsp"[].sn plus "reg"[].n), as a
- * heap-keyed set. Returns NULL on parse failure — callers decline to FULL. */
+static bool surface_is_ts(yyjson_val *item) {
+    int lang = yyjson_get_int(yyjson_obj_get(item, "lg"));
+    return lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX;
+}
+
+/* What a surface entry adds to its file's name set: its short name, or, for a
+ * TypeScript member declared without a body, its qualified name. No lookup by
+ * name reaches such a member, so its short name is not defined by it; what it
+ * adds is a declaration that classes in files with no edge into this one may
+ * implement (`Impl extends Mid`, `Mid implements Port`). */
+static const char *surface_entry_name(yyjson_val *item, const char *short_key) {
+    bool signature = yyjson_get_bool(yyjson_obj_get(item, "ab")) && surface_is_ts(item);
+    return yyjson_get_str(yyjson_obj_get(item, signature ? "qn" : short_key));
+}
+
+/* Add an interface with the names of its bases as one entry (`<qn><Stopper|`), so
+ * that another base list is an added name: a class may implement a base's member
+ * through a class of a third file. A base counts by its last name, which the
+ * written and the resolved form share. False when out of memory. */
+static bool surface_put_interface_bases(CBMHashTable *set, yyjson_val *item) {
+    const char *qn = yyjson_get_str(yyjson_obj_get(item, "qn"));
+    const char *bases = yyjson_get_str(yyjson_obj_get(item, "emb"));
+    if (!qn || !yyjson_get_bool(yyjson_obj_get(item, "ii")) || !surface_is_ts(item)) {
+        return true;
+    }
+    size_t cap = strlen(qn) + (bases ? strlen(bases) : 0) + CBM_SZ_4;
+    char *entry = cbm_alloc(CBM_MEM_CLASS_OTHER, cap);
+    if (!entry) {
+        return false;
+    }
+    size_t k = strlen(qn);
+    memcpy(entry, qn, k);
+    entry[k++] = '<';
+    for (const char *b = bases; b && *b; b += strcspn(b, "|") + (b[strcspn(b, "|")] == '|')) {
+        size_t end = strcspn(b, "<|");
+        size_t from = end;
+        while (from > 0 && b[from - SKIP_ONE] != '.' && b[from - SKIP_ONE] != ' ') {
+            from--;
+        }
+        memcpy(entry + k, b + from, end - from);
+        k += end - from;
+        entry[k++] = '|';
+    }
+    entry[k] = '\0';
+    bool ok = surface_name_set_put(set, entry);
+    cbm_free(CBM_MEM_CLASS_OTHER, entry);
+    return ok;
+}
+
+/* The names a surface JSON defines ("lsp"[].sn plus "reg"[].n;
+ * surface_entry_name), as a heap-keyed set. Returns NULL on parse failure —
+ * callers decline to FULL. */
 static CBMHashTable *surface_name_set(const char *defs_json) {
     yyjson_doc *doc = yyjson_read(defs_json, strlen(defs_json), 0);
     if (!doc) {
@@ -1759,10 +1948,11 @@ static CBMHashTable *surface_name_set(const char *defs_json) {
         size_t idx, max;
         yyjson_val *item;
         yyjson_arr_foreach(arrs[a], idx, max, item) {
-            const char *name = yyjson_get_str(yyjson_obj_get(item, arr_keys[a]));
+            const char *name = surface_entry_name(item, arr_keys[a]);
             if (name) {
                 (void)surface_name_set_put(set, name);
             }
+            (void)surface_put_interface_bases(set, item);
         }
     }
     yyjson_doc_free(doc);
@@ -1796,7 +1986,9 @@ static void surface_added_visitor(const char *key, void *value, void *userdata) 
     }
 }
 
-/* Does `fresh_json` define any short name absent from `stored_json`? An
+/* Does `fresh_json` define any name (surface_entry_name: short names, the
+ * qualified ones of TypeScript signatures, interfaces with their bases) absent
+ * from `stored_json`? An
  * added name can re-route references in files that have NO edge into this
  * file yet (call-the-helper-you-just-wrote, shadowing), which the
  * edge-derived dependent set cannot see — those cases go to FULL. */
@@ -1876,7 +2068,7 @@ static void removed_name_visitor(const char *key, void *value, void *userdata) {
     }
 }
 
-/* Short names of `stored_json` absent from `fresh_json` (all of them when
+/* Names of `stored_json` absent from `fresh_json` (all of them when
  * fresh_json is NULL: a deleted file). */
 static int surface_removed_names(const char *stored_json, const char *fresh_json,
                                  CBMHashTable *removed) {
@@ -3344,16 +3536,20 @@ static bool index_walk_pass_on(void *ud, const char *name, size_t n) {
     return !w->failed;
 }
 
-/* The string property `key` ("\"x\":\"") of an edge. *whole is false when it has
- * an escape, which is not decoded here. */
+/* The string property `key` ("\"x\":\"") of an edge, a string name (`x as "y"`)
+ * without its quotes. *whole is false when it has an escape, which is not
+ * decoded here. */
 static const char *index_walk_prop(const char *props, const char *key, size_t *n, bool *whole) {
     const char *text = strstr(props, key);
     if (!text) {
         return NULL;
     }
     text += strlen(key);
-    *n = strcspn(text, "\"\\");
-    *whole = *whole && text[*n] == '"';
+    const char *quote = strncmp(text, "\\\"", PAIR_LEN) == 0 ? "\\\"" : text[0] == '\'' ? "'" : "";
+    text += strlen(quote);
+    *n = strcspn(text, "'\"\\");
+    const char *end = text + *n;
+    *whole = *whole && strncmp(end, quote, strlen(quote)) == 0 && end[strlen(quote)] == '"';
     return text;
 }
 
@@ -3393,10 +3589,13 @@ static void index_walk_edge(void *ud, const char *path, const char *props) {
         w->failed = true;
         return;
     }
-    if (!whole || (cbm_doclink_ts_imported_name(w->scope, local, local_len, &imported, &len) &&
-                   index_walk_has(w, imported, len))) {
+    bool found = whole && cbm_doclink_ts_imported_name(w->scope, local, local_len, &imported, &len);
+    bool space = found && !imported; /* `import * as Ns`: `Ns.x` can be any of them */
+    if (!whole || space || (found && index_walk_has(w, imported, len))) {
         cbm_ht_set(w->importers, row->rel_path, (void *)row->rel_path);
-        (void)cbm_doclink_ts_public_names(w->scope, local, local_len, index_walk_pass_on, w);
+        if (!space) {
+            (void)cbm_doclink_ts_public_names(w->scope, local, local_len, index_walk_pass_on, w);
+        }
     }
 }
 
@@ -3571,6 +3770,55 @@ static bool closure_vb_types_decline(const char *rel_path, const char *stored_js
         return false;
     }
     return cbm_lsp_surface_key_changed(stored_json, fresh_json, "vb") != 0;
+}
+
+/* The next definition from `at` on with fields or properties, or with a
+ * parameter a call may leave out. */
+static const CBMLSPDef *closure_next_csharp_type(const CBMLSPDef *defs, int count, int *at) {
+    while (*at < count && !defs[*at].field_defs && !defs[*at].signature_param_marks) {
+        (*at)++;
+    }
+    return *at < count ? &defs[(*at)++] : NULL;
+}
+
+static bool closure_same_text(const char *a, const char *b) {
+    return strcmp(a ? a : "", b ? b : "") == 0;
+}
+
+/* The same for C#: a call can go through a member without an edge into the file
+ * that writes its type: `Maker.Make().Prop.Go()` names neither the class of
+ * Prop nor its type, and which class that type is depends on the usings of
+ * that file. And `Maker.Make().Go(1)` goes to the base's Go until the
+ * class's own one can take a single argument. */
+static bool closure_csharp_types_decline(const char *rel_path, const char *stored_json,
+                                         const char *fresh_json) {
+    size_t n = strlen(rel_path);
+    if (n < 3 || strcasecmp(rel_path + n - 3, ".cs") != 0) {
+        return false;
+    }
+    CBMArena a;
+    cbm_arena_init_lazy(&a, CBM_SZ_4K);
+    CBMLSPDef *stored = NULL;
+    CBMLSPDef *fresh = NULL;
+    int stored_count = cbm_lsp_surface_defs_from_json(&a, stored_json, &stored);
+    int fresh_count = cbm_lsp_surface_defs_from_json(&a, fresh_json, &fresh);
+    bool same = stored_count >= 0 && fresh_count >= 0;
+    int i = 0;
+    int j = 0;
+    while (same) {
+        const CBMLSPDef *was = closure_next_csharp_type(stored, stored_count, &i);
+        const CBMLSPDef *is = closure_next_csharp_type(fresh, fresh_count, &j);
+        if (!was || !is) {
+            same = !was && !is;
+            break;
+        }
+        same = closure_same_text(was->qualified_name, is->qualified_name) &&
+               closure_same_text(was->field_defs, is->field_defs) &&
+               (!is->field_defs || closure_same_text(was->usings, is->usings)) &&
+               closure_same_text(was->signature_param_marks, is->signature_param_marks);
+    }
+    cbm_arena_destroy(&a);
+    return !same;
 }
 
 static bool closure_is_swift_manifest(const char *path) {
@@ -4160,7 +4408,11 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         decline = "alloc";
         goto done;
     }
-    plan_aliases = cbm_load_path_aliases_excluded(cbm_pipeline_repo_path(p), NULL, 0);
+    char **excluded_dirs = NULL;
+    int excluded_count = 0;
+    cbm_pipeline_get_excluded(p, &excluded_dirs, &excluded_count);
+    plan_aliases =
+        cbm_load_path_aliases_excluded(cbm_pipeline_repo_path(p), excluded_dirs, excluded_count);
     bool governed_seeded = false;
     for (int i = 0; i < fresh_count; i++) {
         const cbm_file_hash_t *old_row = cbm_ht_get(stored_by_path, fresh[i].rel_path);
@@ -4413,6 +4665,9 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         } else if (closure_vb_types_decline(changed_paths[i], stored_row->defs_json,
                                             fresh_row->defs_json)) {
             why = "vb_declared_type_changed";
+        } else if (closure_csharp_types_decline(changed_paths[i], stored_row->defs_json,
+                                                fresh_row->defs_json)) {
+            why = "csharp_types_changed";
         } else if (cbm_lsp_surface_key_changed(stored_row->defs_json, fresh_row->defs_json,
                                                "grpc") != 0) {
             /* A gRPC call's edge ends at a Route, not in the client's file, so
@@ -4771,7 +5026,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_arena_init_lazy(&decl_arena, CBM_SZ_4K);
     const char **decl_files = NULL;
     int decl_count = 0;
-    struct CBMTsBarrelStore *barrel_store = NULL; /* the barrel walk's stored edges */
+    cbm_delta_standin_src_t standin_src = {0};
 
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     if (cbm_delta_stage_clone(db_path, &stage) != 0) {
@@ -4981,16 +5236,9 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     }
     include_universe = cbm_include_universe_new(files, file_count);
     python_packages = cbm_python_packages_new(files, file_count);
-    /* The proxies carry no edges: a barrel walk from a re-parsed importer
-     * reads those of the unchanged files from the store. */
-    barrel_store = cbm_delta_barrel_store_new(staging, project, gbuf, snapshot, snapshot_count);
-    if (!barrel_store) {
+    if (!cbm_delta_standin_src_init(&standin_src, staging, project, snapshot, snapshot_count)) {
         goto out;
     }
-    incr_standin_src_t standin_src = {.store = staging,
-                                      .project = project,
-                                      .snapshot = snapshot,
-                                      .snapshot_count = snapshot_count};
     cbm_pipeline_ctx_t ctx = {
         .include_universe = include_universe,
         .python_packages = python_packages,
@@ -5021,8 +5269,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         .build_decl_count = decl_count,
         .stem_marks = &stem_marks,
         .envjoin_base = &envjoin_base,
-        .ts_barrel_store = barrel_store,
-        .load_standin_edges = incr_load_standin_edges,
+        .load_standin_edges = cbm_delta_load_standin_edges,
         .standin_ud = &standin_src,
         .standin_max_id = max_db_id,
     };
@@ -5042,10 +5289,6 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
 
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     int phase_rc = run_extract_resolve(&ctx, changed_files, ci, &cr);
-    /* Its only reader, the barrel walk, ran inside the resolve. */
-    cbm_delta_barrel_store_free(barrel_store);
-    barrel_store = NULL;
-    ctx.ts_barrel_store = NULL;
     if (phase_rc == 0) {
         phase_rc = cbm_pipeline_pass_k8s(&ctx, changed_files, ci);
     }
@@ -5239,10 +5482,25 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
     cbm_pipeline_persist_test_run_before_final_manifest();
 #endif
+    bool git_drift_refreshed = false;
     int manifest_rc =
         cbm_pipeline_build_fresh_semantic_manifest(p, project, &manifest, &manifest_count);
-    if (manifest_rc != 0 || !cbm_pipeline_semantic_manifests_equal(
-                                baseline_manifest, baseline_count, manifest, manifest_count)) {
+    bool delta_manifest_equal =
+        manifest_rc == 0 && cbm_pipeline_semantic_manifests_equal(baseline_manifest, baseline_count,
+                                                                  manifest, manifest_count);
+    if (!delta_manifest_equal && manifest_rc == 0 &&
+        cbm_pipeline_manifests_equal_ignoring_git_context(baseline_manifest, baseline_count,
+                                                          manifest, manifest_count) &&
+        cbm_pipeline_align_manifest_git_context(manifest, manifest_count, baseline_manifest,
+                                                baseline_count) == 0) {
+        delta_manifest_equal = true;
+        git_drift_refreshed = true;
+    }
+    if (manifest_rc != 0 || !delta_manifest_equal) {
+        if (manifest_rc == 0) {
+            cbm_pipeline_log_manifest_diff("delta_semantic_inputs_changed", baseline_manifest,
+                                           baseline_count, manifest, manifest_count);
+        }
         cbm_log_warn("delta.abort", "reason", "semantic_inputs_changed");
         result = manifest_rc == CBM_DISCOVER_LIMIT_EXCEEDED ? CBM_PIPELINE_RESOURCE_LIMIT
                                                             : CBM_PIPELINE_ABORT_PRESERVE_DB;
@@ -5330,6 +5588,19 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
              * are replaced by none, so turning it off leaves no stale rows. */
             .doc_candidates_in_place = cbm_pipeline_doc_candidates_enabled(p),
         };
+        if (git_drift_refreshed) {
+            const char *git_sha = manifest_git_context_sha(manifest, manifest_count);
+            const char *branch_qn = cbm_pipeline_branch_git_qn(p);
+            char branch_props[CBM_SZ_2K];
+            if (!git_sha || !branch_qn ||
+                cbm_pipeline_branch_git_props_json(p, branch_props, sizeof(branch_props)) <= 0 ||
+                cbm_store_update_git_context_metadata(
+                    staging, project, branch_qn, cbm_pipeline_branch_git_name(p), branch_props,
+                    cbm_pipeline_indexed_checkout_sha(p), CBM_SEMANTIC_INPUT_GIT_CONTEXT,
+                    git_sha) != CBM_STORE_OK) {
+                goto out;
+            }
+        }
         cbm_store_close(staging);
         staging = NULL;
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
@@ -5340,7 +5611,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_log_info("incremental.done_delta", "elapsed_ms", itoa_buf((int)elapsed_ms(t0)));
 
 out:
-    cbm_delta_barrel_store_free(barrel_store); /* before the store it reads closes */
+    cbm_delta_standin_src_free(&standin_src);
     if (staging) {
         cbm_store_close(staging);
     }
@@ -5542,6 +5813,61 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
             incr_test_set_last_route(CBM_INCREMENTAL_ROUTE_FORCED_FULL);
 #endif
             cbm_log_info("incremental.force_full", "reason", "mode_downgrade_changed");
+            return CBM_PIPELINE_FORCE_FULL_REINDEX;
+        }
+        if (metadata_current && doc_links_current &&
+            cbm_pipeline_manifests_equal_ignoring_git_context(stored, stored_count,
+                                                              baseline_manifest, baseline_count)) {
+            /* Only git-context moved (empty commit, or commit of an already-
+             * indexed dirty file): refresh Branch/checkout/manifest git
+             * metadata on the private stage copy and let the outer run publish
+             * it atomically, instead of forcing a full graph rebuild. */
+            const char *git_sha = manifest_git_context_sha(baseline_manifest, baseline_count);
+            const char *branch_qn = cbm_pipeline_branch_git_qn(p);
+            char branch_props[CBM_SZ_2K];
+            bool props_ok =
+                branch_qn && git_sha &&
+                cbm_pipeline_branch_git_props_json(p, branch_props, sizeof(branch_props)) > 0;
+            cbm_store_free_file_hashes(stored, stored_count);
+            stored = NULL;
+            cbm_store_close(store);
+            store = NULL;
+
+            int meta_rc = CBM_STORE_ERR;
+            if (props_ok) {
+                cbm_store_t *wstore = cbm_store_open_path(db_path);
+                if (wstore && cbm_store_begin(wstore) == CBM_STORE_OK) {
+                    /* fast mode takes nothing from the commit history */
+                    meta_rc = cbm_pipeline_get_mode(p) == CBM_MODE_FAST
+                                  ? CBM_STORE_OK
+                                  : cbm_pipeline_githistory_refresh(wstore, project,
+                                                                    cbm_pipeline_repo_path(p));
+                    if (meta_rc == CBM_STORE_OK) {
+                        meta_rc = cbm_store_update_git_context_metadata(
+                            wstore, project, branch_qn, cbm_pipeline_branch_git_name(p),
+                            branch_props, cbm_pipeline_indexed_checkout_sha(p),
+                            CBM_SEMANTIC_INPUT_GIT_CONTEXT, git_sha);
+                    }
+                    if (meta_rc != CBM_STORE_OK) {
+                        (void)cbm_store_rollback(wstore);
+                    } else if (cbm_store_commit(wstore) != CBM_STORE_OK) {
+                        meta_rc = CBM_STORE_ERR;
+                    }
+                }
+                if (wstore) {
+                    cbm_store_close(wstore);
+                }
+            }
+            if (meta_rc == CBM_STORE_OK) {
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+                incr_test_set_last_route(CBM_INCREMENTAL_ROUTE_NOOP);
+#endif
+                cbm_log_info("incremental.noop", "reason", "git_context_only_refreshed");
+                cbm_log_info("incremental.done", "elapsed_ms", itoa_buf((int)elapsed_ms(t0)));
+                return 0;
+            }
+            cbm_log_warn("incremental.git_context_refresh_declined", "reason",
+                         meta_rc == CBM_STORE_NOT_FOUND ? "branch_moved" : "store_update_failed");
             return CBM_PIPELINE_FORCE_FULL_REINDEX;
         }
         /* Manifest delta. Closure repair recomputes exactly the changed
@@ -5872,14 +6198,17 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     ctx.build_decl_count = decl_count;
     /* The purge took the re-exports of unchanged barrels into re-parsed files
      * out of this graph, and they are re-linked only after the resolve: the
-     * barrel walk reads them from the snapshot. */
-    struct CBMTsBarrelStore *barrel_store =
-        cbm_delta_barrel_store_new(NULL, project, existing, edge_cap.items, edge_cap.count);
-    ctx.ts_barrel_store = barrel_store;
-    int phase_rc =
-        barrel_store ? run_extract_resolve(&ctx, changed_files, ci, NULL) : CBM_NOT_FOUND;
-    cbm_delta_barrel_store_free(barrel_store);
-    ctx.ts_barrel_store = NULL;
+     * barrel walk reads them from the snapshot. No node stands in for another
+     * here (standin_max_id 0). */
+    cbm_delta_standin_src_t standin_src;
+    int phase_rc = CBM_NOT_FOUND;
+    if (cbm_delta_standin_src_init(&standin_src, NULL, project, edge_cap.items, edge_cap.count)) {
+        ctx.load_standin_edges = cbm_delta_load_standin_edges;
+        ctx.standin_ud = &standin_src;
+        phase_rc = run_extract_resolve(&ctx, changed_files, ci, NULL);
+        ctx.load_standin_edges = NULL;
+    }
+    cbm_delta_standin_src_free(&standin_src);
     if (phase_rc == 0) {
         phase_rc = cbm_pipeline_pass_k8s(&ctx, changed_files, ci);
     }
@@ -6073,9 +6402,23 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     int manifest_rc = flows_ok ? cbm_pipeline_build_fresh_semantic_manifest(p, project, &manifest,
                                                                             &manifest_count)
                                : 0;
-    if (!flows_ok || manifest_rc != 0 ||
-        !cbm_pipeline_semantic_manifests_equal(baseline_manifest, baseline_count, manifest,
-                                               manifest_count)) {
+    bool incr_manifest_equal = flows_ok && manifest_rc == 0 &&
+                               cbm_pipeline_semantic_manifests_equal(
+                                   baseline_manifest, baseline_count, manifest, manifest_count);
+    if (!incr_manifest_equal && flows_ok && manifest_rc == 0 &&
+        cbm_pipeline_manifests_equal_ignoring_git_context(baseline_manifest, baseline_count,
+                                                          manifest, manifest_count) &&
+        cbm_pipeline_align_manifest_git_context(manifest, manifest_count, baseline_manifest,
+                                                baseline_count) == 0) {
+        if (cbm_pipeline_upsert_branch_git_node(p, existing) > 0) {
+            incr_manifest_equal = true;
+        }
+    }
+    if (!flows_ok || !incr_manifest_equal) {
+        if (flows_ok && manifest_rc == 0) {
+            cbm_pipeline_log_manifest_diff("incremental_semantic_inputs_changed", baseline_manifest,
+                                           baseline_count, manifest, manifest_count);
+        }
         cbm_log_warn("incremental.abort", "reason",
                      flows_ok ? "semantic_inputs_changed" : "data_flows");
         cbm_pipeline_free_semantic_manifest(manifest, manifest_count);
