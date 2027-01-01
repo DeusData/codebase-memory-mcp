@@ -622,22 +622,93 @@ TEST(phplsp_constructor_new_yields_to_other_assignments_issue953) {
         "    public function runMany(): void { $this->many->log(); }\n}\n"
         "class FromTrait {\n    use SomeTrait;\n"
         "    public function __construct() { $this->l = new NullL(); }\n"
-        "    public function run(): void { $this->l->log(); }\n}\n";
+        "    public function run(): void { $this->l->log(); }\n}\n"
+        "trait SetL { public function setL($l) { $this->l = $l; } }\n"
+        "class WithTrait {\n    use SetL;\n    private $l;\n"
+        "    public function __construct() { $this->l = new NullL(); }\n"
+        "    public function run(): void { $this->l->log(); }\n}\n"
+        "class Shared {\n    protected $l; public $p;\n"
+        "    public function __construct() { $this->l = new NullL(); $this->p = new NullL(); }\n"
+        "    public function run(): void { $this->l->log(); }\n"
+        "    public function runP(): void { $this->p->log(); }\n}\n"
+        "class Each {\n    private $l; private $m; private $values;\n"
+        "    public function __construct() { $this->l = new NullL(); $this->m = new NullL();\n"
+        "        $this->values = new NullL(); }\n"
+        "    public function all() { foreach ($this->values as $this->l) { $x = 1; }\n"
+        "        foreach ($this->values as $k => $this->m) { $x = 1; } }\n"
+        "    public function run(): void { $this->l->log(); }\n"
+        "    public function runM(): void { $this->m->log(); }\n"
+        "    public function ofValues(): void { $this->values->log(); }\n}\n";
     CBMFileResult *r = extract_php(src);
     ASSERT(r);
     static const char *const untyped[] = {"Setter.run",   "Other.run",   "Listed.run",
                                           "Listed.runM",  "Doc.runMany", "Doc.runEmpty",
-                                          "FromTrait.run"};
+                                          "FromTrait.run", "WithTrait.run", "Shared.run",
+                                          "Shared.runP",  "Each.run",     "Each.runM"};
     for (size_t i = 0; i < sizeof(untyped) / sizeof(untyped[0]); i++) {
         ASSERT(find_resolved(r, untyped[i], "NullL.log") < 0);
         ASSERT(find_resolved(r, untyped[i], "FileL.log") < 0);
     }
     ASSERT(find_resolved(r, "Doc.runMany", "log") < 0); /* a list is no class */
     ASSERT(require_resolved(r, "Keeps.run", "NullL.log") >= 0);
+    ASSERT(require_resolved(r, "Each.ofValues", "NullL.log") >= 0);
     ASSERT(find_resolved(r, "Doc.run", "NullL.log") < 0);
     ASSERT(require_resolved(r, "Doc.run", "L.log") >= 0);
     ASSERT(require_resolved(r, "Doc.runParam", "FileL.log") >= 0);
     cbm_free_result(r);
+    PASS();
+}
+
+/* A `@var` is believed only when it names one class that the project has or the
+ * file imports. Anything else leaves the call without an engine row, so that the
+ * lookup by name stays. */
+TEST(phplsp_property_var_comment_names_one_known_class_issue953) {
+    static const struct {
+        const char *comment;
+        const char *want; /* NULL: no row for the call */
+    } cases[] = {
+        {"/** @var Repo */", "Repo.find"},
+        {"/** @var ?Repo the store */", "Repo.find"},
+        {"/** @var null|Repo */", "Repo.find"},
+        {"/**\n     * The store.\n     * @var\tRepo\n     */", "Repo.find"},
+        {"/** See @variant Other, @var Repo */", "Repo.find"},
+        {"/** @var Imported */", "Vendor.Imported.find"},
+        {"/** @var MockObject|Repo */", NULL},
+        {"/** @var Repo|Other */", NULL},
+        {"/** @var Repo[] */", NULL},
+        {"/** @var Imported\\Row[] */", NULL},
+        {"/** @var T */", NULL},
+        {"/** @var $r Repo */", NULL},
+        {"/** See @variant Repo */", NULL},
+        {"/** @var Unknown */", NULL},
+        {"/** @var The store */", NULL},
+        {"/* @var Repo */", NULL},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char src[1024];
+        snprintf(src, sizeof(src),
+                 "<?php\nnamespace App;\nuse Vendor\\Imported;\n"
+                 "class Repo { public function find($id) { return $id; } }\n"
+                 "class Other { public function find($id) { return $id; } }\n"
+                 "/** @template T of Repo */\n"
+                 "class C {\n    %s\n    private $r;\n"
+                 "    public function run() { return $this->r->find(1); }\n}\n",
+                 cases[i].comment);
+        CBMFileResult *r = extract_php(src);
+        ASSERT(r);
+        int row = find_resolved(r, "C.run", "find");
+        bool right = cases[i].want ? row >= 0 && strstr(r->resolved_calls.items[row].callee_qn,
+                                                        cases[i].want) != NULL
+                                   : row < 0;
+        if (!right) {
+            printf("  %s: %s\n", cases[i].comment,
+                   row >= 0 ? r->resolved_calls.items[row].callee_qn : "no row");
+            wrong++;
+        }
+        cbm_free_result(r);
+    }
+    ASSERT_EQ(wrong, 0);
     PASS();
 }
 
@@ -933,6 +1004,39 @@ static char *phplsp_trait_users_source(int n) {
  * per-trait method index: 3.22 at 150 -> 300). Both sizes stay below the 256
  * top-level declarations the class-field walk visits (#2388), so every class
  * is flattened. */
+/* One class with many properties, each named by a comment and set in the
+ * constructor: twice as many cost about twice the steps. */
+TEST(phplsp_many_properties_work_is_linear) {
+    uint64_t work[2] = {0, 0};
+    for (int k = 0; k < 2; k++) {
+        int n = 500 << k;
+        size_t size = (size_t)n * 160 + 256;
+        char *src = malloc(size);
+        ASSERT_NOT_NULL(src);
+        size_t at = (size_t)snprintf(src, size, "<?php\nclass N { function m() {} }\nclass C {\n");
+        for (int i = 0; i < n; i++) {
+            at += (size_t)snprintf(src + at, size - at,
+                                   "    /** @var N */\n    private $p%d;\n    private N $t%d;\n"
+                                   "    private $c%d;\n",
+                                   i, i, i);
+        }
+        at += (size_t)snprintf(src + at, size - at, "    function __construct() {\n");
+        for (int i = 0; i < n; i++) {
+            at += (size_t)snprintf(src + at, size - at, "        $this->c%d = new N();\n", i);
+        }
+        snprintf(src + at, size - at, "    }\n}\n");
+        int hit = 0;
+        work[k] = phplsp_counted_work(src, &hit, NULL);
+        free(src);
+        ASSERT_FALSE(hit);
+    }
+    printf("    properties 1500 -> 3000: work %llu -> %llu\n", (unsigned long long)work[0],
+           (unsigned long long)work[1]);
+    ASSERT(work[0] > 0);
+    ASSERT(work[1] * 10 <= work[0] * 25); /* ratio <= 2.5 */
+    PASS();
+}
+
 TEST(phplsp_trait_flatten_work_is_linear_issue1265) {
     enum { N1 = 100, N2 = 200 };
     char *s1 = phplsp_trait_users_source(N1);
@@ -6243,6 +6347,8 @@ SUITE(php_lsp) {
     RUN_TEST(phplsp_constructor_new_types_property_issue953);
     RUN_TEST(phplsp_constructor_new_needs_one_class_issue953);
     RUN_TEST(phplsp_constructor_new_yields_to_other_assignments_issue953);
+    RUN_TEST(phplsp_property_var_comment_names_one_known_class_issue953);
+    RUN_TEST(phplsp_many_properties_work_is_linear);
     RUN_TEST(phplsp_narrow_instanceof);
     RUN_TEST(phplsp_narrow_assert_instanceof);
     RUN_TEST(phplsp_phpdoc_property_class_tag);

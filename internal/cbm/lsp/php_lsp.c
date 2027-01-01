@@ -3668,6 +3668,7 @@ typedef struct {
     const CBMType **field_types;
     int count;
     int cap;
+    CBMNameRows rows; /* field_names -> row, for a class with many fields */
     /* The member lookup's view of a class this file declares, read from its
      * syntax tree with the file's `use` map: its supertypes as resolved
      * spellings (settled later, php_settle_type), the `@extends` of its
@@ -3843,17 +3844,16 @@ static void push_field(php_class_fields_t *f, CBMArena *arena, const char *name,
     f->field_types[f->count] = NULL;
 }
 
+static int field_row(php_class_fields_t *f, CBMArena *arena, const char *name) {
+    return cbm_name_rows_first(&f->rows, arena, f->field_names, f->count, name);
+}
+
 static void add_field(php_class_fields_t *f, CBMArena *arena, const char *name,
                       const CBMType *type) {
-    if (!f || !name || !type)
-        return;
     /* dedup: keep first declaration; constructor inference doesn't override
      * an explicit declaration. */
-    for (int i = 0; i < f->count; i++) {
-        if (strcmp(f->field_names[i], name) == 0)
-            return;
-    }
-    push_field(f, arena, name, type);
+    if (f && name && type && field_row(f, arena, name) < 0)
+        push_field(f, arena, name, type);
 }
 
 /* Compute the dotted class QN for a given class_declaration node, matching
@@ -3871,22 +3871,46 @@ static const char *class_qn_for_node(PHPLSPContext *ctx, TSNode class_node) {
     return cbm_arena_strdup(ctx->arena, cname);
 }
 
-/* The class a `@var` comment gives a property without a type of its own, written
- * on the line of the tag; NULL for none and for anything that is no single class
- * (`Foo[]`, `array<Foo>`). */
-static const CBMType *property_doc_type(PHPLSPContext *ctx, TSNode doc) {
-    char *text = ts_node_is_null(doc) ? NULL : php_node_text(ctx, doc);
+/* The type of the first `@var` of a comment, as written on the line of the tag;
+ * NULL for none. `@variant` is another tag. */
+static const char *phpdoc_var_text(PHPLSPContext *ctx, TSNode doc) {
+    const char *text = ts_node_is_null(doc) ? NULL : php_node_text(ctx, doc);
     const char *p = text && strncmp(text, "/**", 3) == 0 ? strstr(text, "@var") : NULL;
+    while (p && p[strlen("@var")] != ' ' && p[strlen("@var")] != '\t')
+        p = strstr(p + 1, "@var");
     if (!p)
         return NULL;
     p += strlen("@var");
     p += strspn(p, " \t");
-    size_t len = strcspn(p, " \t\r\n");
-    const char *written = cbm_arena_strndup(ctx->arena, p, len);
-    if (!written || !written[0] || strpbrk(written, "[]<{&*/"))
+    return cbm_arena_strndup(ctx->arena, p, strcspn(p, " \t\r\n"));
+}
+
+/* The class a `@var` comment gives a property without a type of its own; NULL
+ * for none and for anything that is no single class: a list (`Foo[]`,
+ * `array<Foo>`), a choice (`MockObject|Repo`; `Foo|null` is one class), a
+ * variable. A comment is only believed when it names a class of the project or
+ * one the file imports with `use`: `T` may be a template, and words are words. */
+static const CBMType *property_doc_type(PHPLSPContext *ctx, TSNode doc) {
+    const char *written = phpdoc_var_text(ctx, doc);
+    if (!written || strpbrk(written, "[]<{&*/$("))
         return NULL;
-    const CBMType *type = resolve_phpdoc_type(ctx, written);
-    return type && type->kind == CBM_TYPE_NAMED ? type : NULL;
+    char *one_class = NULL;
+    for (const char *part = written + (written[0] == '?'); *part;) {
+        size_t len = strcspn(part, "|");
+        char *name = cbm_arena_strndup(ctx->arena, part, len);
+        if (name && name[0] && strcmp(name, "null") != 0) {
+            if (one_class)
+                return NULL;
+            one_class = name;
+        }
+        part += len + (part[len] == '|');
+    }
+    const CBMType *type = one_class ? resolve_phpdoc_type(ctx, one_class) : NULL;
+    if (!type || type->kind != CBM_TYPE_NAMED)
+        return NULL;
+    const char *first = cbm_arena_strndup(ctx->arena, one_class, strcspn(one_class, "\\"));
+    bool imported = first && first[0] && find_use(ctx, first, CBM_PHP_USE_CLASS);
+    return imported || lookup_type_with_project(ctx, type->data.named.qualified_name) ? type : NULL;
 }
 
 /* The fields of one declaration into `out`, or into `documented` when only the
@@ -3995,42 +4019,31 @@ static void extract_promoted_param(PHPLSPContext *ctx, TSNode param, php_class_f
     add_field(out, ctx->arena, n, ptype);
 }
 
-/* The properties a constructor sets, each with the class it creates for them or
- * without a type. */
-typedef struct {
-    php_class_fields_t fields;
-    CBMNameRows rows; /* name -> field */
-} php_created_t;
-
-static int created_field(PHPLSPContext *ctx, php_created_t *created, const char *name) {
-    return cbm_name_rows_first(&created->rows, ctx->arena, created->fields.field_names,
-                               created->fields.count, name);
-}
-
-/* One more value for the field at `i`: anything but its own class takes the type. */
-static void created_field_gets(php_created_t *created, int i, const CBMType *type) {
-    const CBMType *had = created->fields.field_types[i];
+/* One more value for the field at `i` of the properties a constructor sets:
+ * anything but the class it creates for them takes the type. */
+static void created_field_gets(php_class_fields_t *created, int i, const CBMType *type) {
+    const CBMType *had = created->field_types[i];
     if (had->kind != CBM_TYPE_NAMED || type->kind != CBM_TYPE_NAMED ||
         strcmp(had->data.named.qualified_name, type->data.named.qualified_name) != 0)
-        created->fields.field_types[i] = cbm_type_unknown();
+        created->field_types[i] = cbm_type_unknown();
 }
 
 /* An assignment to `$this->name` in a constructor, `type` the class it creates
  * or unknown. A name that gets anything but one class stays without a type. */
-static void add_created_field(PHPLSPContext *ctx, php_created_t *created, const char *name,
+static void add_created_field(PHPLSPContext *ctx, php_class_fields_t *created, const char *name,
                               const CBMType *type) {
-    int i = created_field(ctx, created, name);
+    int i = field_row(created, ctx->arena, name);
     if (i >= 0) {
         created_field_gets(created, i, type);
         return;
     }
-    push_field(&created->fields, ctx->arena, name, type);
+    push_field(created, ctx->arena, name, type);
 }
 
-/* `$this->name`, written as `left`, gets `right` outside the constructor; a null
+/* `$this->name`, written as `left`, gets `right`; a null
  * node for a value that is not known. `null` empties a property and says nothing
  * about its class. */
-static void created_field_assigned(PHPLSPContext *ctx, php_created_t *created, TSNode left,
+static void created_field_assigned(PHPLSPContext *ctx, php_class_fields_t *created, TSNode left,
                                    TSNode right) {
     if (!node_is(left, "member_access_expression") || node_is(right, "null"))
         return;
@@ -4038,7 +4051,7 @@ static void created_field_assigned(PHPLSPContext *ctx, php_created_t *created, T
     TSNode name = ts_node_child_by_field_name(left, "name", 4);
     char *on = ts_node_is_null(object) ? NULL : php_node_text(ctx, object);
     char *field = ts_node_is_null(name) ? NULL : php_node_text(ctx, name);
-    int i = on && field && strcmp(on, "$this") == 0 ? created_field(ctx, created, field) : -1;
+    int i = on && field && strcmp(on, "$this") == 0 ? field_row(created, ctx->arena, field) : -1;
     if (i >= 0) {
         created_field_gets(created, i,
                            node_is(right, "object_creation_expression")
@@ -4048,14 +4061,16 @@ static void created_field_assigned(PHPLSPContext *ctx, php_created_t *created, T
 }
 
 /* Every assignment to a created property in `method`, also through a list
- * (`[$this->a, $b] = ...`), without the anonymous classes in it: their `$this`
- * is another object. */
-static void created_fields_in_method(PHPLSPContext *ctx, php_created_t *created, TSNode method) {
+ * (`[$this->a, $b] = ...`) and as the target of a foreach, without the
+ * anonymous classes in it: their `$this` is another object. */
+static void created_fields_in_method(PHPLSPContext *ctx, php_class_fields_t *created,
+                                     TSNode method) {
     TSNode body = ts_node_child_by_field_name(method, "body", 4);
     if (ts_node_is_null(body))
         return;
     TSNode unknown = {0};
-    uint32_t list_end = 0; /* of the list that is being assigned */
+    uint32_t list_start = 0; /* the list or the foreach target that is being assigned */
+    uint32_t list_end = 0;
     TSTreeCursor cur = ts_tree_cursor_new(body);
     for (bool more = true; more;) {
         TSNode n = ts_tree_cursor_current_node(&cur);
@@ -4063,9 +4078,17 @@ static void created_fields_in_method(PHPLSPContext *ctx, php_created_t *created,
             node_is(n, "reference_assignment_expression")) {
             TSNode left = ts_node_child_by_field_name(n, "left", 4);
             created_field_assigned(ctx, created, left, ts_node_child_by_field_name(n, "right", 5));
-            if (node_is(left, "list_literal") || node_is(left, "array_creation_expression"))
+            if (node_is(left, "list_literal") || node_is(left, "array_creation_expression")) {
+                list_start = ts_node_start_byte(left);
                 list_end = ts_node_end_byte(left);
-        } else if (ts_node_start_byte(n) < list_end) {
+            }
+        } else if (node_is(n, "foreach_statement")) {
+            TSNode target = ts_node_named_child(n, 1); /* foreach (<values> as <target>) */
+            if (!ts_node_is_null(target) && !node_is(target, "compound_statement")) {
+                list_start = ts_node_start_byte(target);
+                list_end = ts_node_end_byte(target);
+            }
+        } else if (ts_node_start_byte(n) >= list_start && ts_node_start_byte(n) < list_end) {
             created_field_assigned(ctx, created, n, unknown);
         }
         if (!node_is(n, "declaration_list") && ts_tree_cursor_goto_first_child(&cur))
@@ -4080,43 +4103,47 @@ static void created_fields_in_method(PHPLSPContext *ctx, php_created_t *created,
     ts_tree_cursor_delete(&cur);
 }
 
-/* The class the constructor creates is a property's type only when the class
- * declares the property itself and none of its other methods puts something
- * else there (`setLogger($l)`). One that a trait or a parent declares may be
- * set there. */
-static void settle_created_fields(PHPLSPContext *ctx, TSNode body, php_created_t *created,
+static bool php_is_private(PHPLSPContext *ctx, TSNode property) {
+    TSNode visibility = child_named(property, "visibility_modifier");
+    char *text = ts_node_is_null(visibility) ? NULL : php_node_text(ctx, visibility);
+    return text && strcmp(text, "private") == 0;
+}
+
+/* The class the constructor creates is a property's type only when nobody else
+ * can put something else there: the class declares the property itself as
+ * private, uses no trait, and assigns it nowhere else (`setLogger($l)`). A
+ * class below it may set a protected one, and a trait any. */
+static void settle_created_fields(PHPLSPContext *ctx, TSNode body, php_class_fields_t *created,
                                   php_class_fields_t *out) {
-    if (created->fields.count == 0)
+    if (created->count == 0)
         return;
     bool *declared =
-        (bool *)cbm_arena_calloc(ctx->arena, (size_t)created->fields.count * sizeof(*declared));
+        (bool *)cbm_arena_calloc(ctx->arena, (size_t)created->count * sizeof(*declared));
     if (!declared)
         return;
+    bool trait_used = false;
     TSTreeCursor cur = ts_tree_cursor_new(body);
     for (bool more = ts_tree_cursor_goto_first_child(&cur); more;
          more = ts_tree_cursor_goto_next_sibling(&cur)) {
         TSNode member = ts_tree_cursor_current_node(&cur);
+        trait_used = trait_used || node_is(member, "use_declaration");
         if (node_is(member, "method_declaration")) {
-            TSNode name = ts_node_child_by_field_name(member, "name", 4);
-            char *text = ts_node_is_null(name) ? NULL : php_node_text(ctx, name);
-            if (!text || strcmp(text, "__construct") != 0)
-                created_fields_in_method(ctx, created, member);
-        } else if (node_is(member, "property_declaration")) {
+            created_fields_in_method(ctx, created, member);
+        } else if (node_is(member, "property_declaration") && php_is_private(ctx, member)) {
             uint32_t count = ts_node_named_child_count(member);
             for (uint32_t i = 0; i < count; i++) {
                 TSNode name = child_named(ts_node_named_child(member, i), "variable_name");
                 char *text = ts_node_is_null(name) ? NULL : php_node_text(ctx, name);
-                int at = text && text[0] == '$' ? created_field(ctx, created, text + 1) : -1;
+                int at = text && text[0] == '$' ? field_row(created, ctx->arena, text + 1) : -1;
                 if (at >= 0)
                     declared[at] = true;
             }
         }
     }
     ts_tree_cursor_delete(&cur);
-    for (int i = 0; i < created->fields.count; i++) {
-        if (declared[i] && created->fields.field_types[i]->kind != CBM_TYPE_UNKNOWN)
-            add_field(out, ctx->arena, created->fields.field_names[i],
-                      created->fields.field_types[i]);
+    for (int i = 0; i < created->count && !trait_used; i++) {
+        if (declared[i] && created->field_types[i]->kind != CBM_TYPE_UNKNOWN)
+            add_field(out, ctx->arena, created->field_names[i], created->field_types[i]);
     }
 }
 
@@ -4124,7 +4151,7 @@ static void settle_created_fields(PHPLSPContext *ctx, TSNode body, php_created_t
  * parameter contributes a field type for X. What `$this->X = new Y();` creates
  * goes to `created`, which the whole class settles (settle_created_fields). */
 static void extract_ctor_assignments(PHPLSPContext *ctx, TSNode ctor_method,
-                                     php_class_fields_t *out, php_created_t *created) {
+                                     php_class_fields_t *out, php_class_fields_t *created) {
     TSNode params = ts_node_child_by_field_name(ctor_method, "parameters", 10);
     /* Build a small param-name -> type map for this constructor. */
     const char *names[32];
@@ -4738,7 +4765,7 @@ static void process_class_for_fields(PHPLSPContext *ctx, CBMTypeRegistry *reg, T
     if (ts_node_is_null(body))
         return;
 
-    php_created_t created = {0};
+    php_class_fields_t created = {0};
     php_class_fields_t documented = {0};
     TSNode comment = {0}; /* right before the member */
     uint32_t nc = ts_node_child_count(body);
