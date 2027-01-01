@@ -4520,18 +4520,21 @@ static const char *js_config_object_url(CBMExtractCtx *ctx, TSNode obj, const ch
 
 /* The URL of a JS/TS client call when it names imported constants, whose
  * values only the resolve passes know (#1147): of an HTTP client, or of
- * `x.get(..)`, where x may be an axios instance. */
+ * `x.get(..)`, where x may be an axios instance. The callee is asked last: that
+ * goes through all library patterns, and few calls name an import there. */
 static const char *js_imported_url(CBMExtractCtx *ctx, TSNode args, const char *callee_name) {
-    url_context_t uc = {callee_name, -1};
     if (!callee_name || !cbm_url_fold_lang(ctx->language) || ts_node_is_null(args) ||
-        (!cbm_service_pattern_route_method(callee_name) && !url_context_get(&uc))) {
+        ctx->result->imports.count == 0) {
         return NULL;
     }
     TSNode arg = ts_node_named_child(args, 0);
     if (!ts_node_is_null(arg) && strcmp(ts_node_type(arg), "object") == 0) {
         arg = js_config_object_url_node(ctx, arg, callee_name);
     }
-    return cbm_url_fold_import_ref(ctx, arg);
+    const char *url = cbm_url_fold_import_ref(ctx, arg);
+    url_context_t uc = {callee_name, -1};
+    return url && (cbm_service_pattern_route_method(callee_name) || url_context_get(&uc)) ? url
+                                                                                          : NULL;
 }
 
 /* Match a literal string slice case-insensitively against the 7 standard HTTP

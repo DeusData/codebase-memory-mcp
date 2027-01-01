@@ -6,6 +6,7 @@
  * verifying definitions, calls, and imports are correctly extracted.
  */
 #include "test_framework.h"
+#include "extract_url_fold.h"
 #include "lsp/lsp_work.h"
 #include "cbm.h"
 #include "foundation/platform.h"
@@ -14361,27 +14362,59 @@ TEST(extract_ts_url_constants_are_bounded_issue1147) {
 }
 
 /* An address that lets its holder in is no constant for the graph. A route of
- * one's own that receives webhooks is, and so is a long name. */
+ * one's own that receives webhooks is, and so is a long name. Of a query only
+ * the mark stays. All secrets are made up. */
 TEST(extract_ts_url_constants_hold_no_secret_issue1147) {
     static const struct {
         const char *url;
-        bool kept;
+        const char *kept; /* NULL: left out */
     } cases[] = {
-        {"https://hooks.example.com/services/T01ABCDEF/B02ABCDEF/x1", false},
-        {"https://chat.example.com/api/webhooks/123456789012/abc", false},
-        {"https://office.example.com/webhook/0a1b2c3d-1111/IncomingWebhook", false},
-        {"https://api.example.com/v1/list?access_token=abc", false},
-        {"https://api.example.com/u/aB3dE5fG7hI9jK1lM3nO5pQ7", false},
-        {"https://api.example.com/u/Zk4mQ8rT1vXw9LpN2sHbYc7D", false},
-        {"/u/0123456789abcdef0123456789abcdef/list", false},
-        {"https://host.example.com/api/webhooks", true},
-        {"http://localhost:3000/webhook/orders", true},
-        {"https://hooks.example.com:8080/orders/created", true},
-        {"/api/getOAuth2AuthorizedClientById", true},
-        {"/api/v1/subscription-groups-by-customer-2/list", true},
-        {"/api/listS3ObjectsOfBucketVersion2", true},
-        {"/api/00000000000000000000000000000000000001/x", true},
-        {"/api/search?q=", true},
+        /* webhooks */
+        {"https://hooks.slack.com/services/T01ABCDEF/B02ABCDEF/x1", NULL},
+        {"https://hooks.zapier.com/hooks/catch/1234567/bj2k9x/", NULL},
+        {"/hooks/catch/1234567/bj2k9x", NULL},
+        {"https://hook.eu1.make.com/k3v9x2m7q1w8z5r4t6y0p2n8b7c1d3f5", NULL},
+        {"https://chat.example.com/hooks/k3v9x2m7q1w8z5r4t6y0p2n8b7", NULL},
+        {"https://chat.example.com/api/webhooks/123456789012/abc", NULL},
+        {"https://office.example.com/webhook/0a1b2c3d-1111/IncomingWebhook", NULL},
+        {"https://example.com/webhook/qwertzuiopasdfghjklyxcvb", NULL},
+        {"https://example.com/webhook/a1b2c3", NULL},
+        {"https://webhook.site/1b2c3d4e-0000-1111-2222-333344445555", NULL},
+        /* a token in the path */
+        {"https://api.example.com/token/a1b2c3d4", NULL},
+        {"https://api.example.com/key/9f8e7d/list", NULL},
+        {"https://api.example.com/u/aB3dE5fG7hI9jK1lM3nO5pQ7", NULL},
+        {"https://api.example.com/u/Zk4mQ8rT1vXw9LpN2sHbYc7D", NULL},
+        {"https://api.example.com/u/k3v9x2m7q1w8z5r4t6y0", NULL},
+        {"https://api.example.com/u/K3V9X2M7Q1W8Z5R4T6Y0", NULL},
+        {"https://hc-ping.com/5ac8d4c6-1b2c-4d3e-8f9a-0b1c2d3e4f5a", NULL},
+        {"/u/0123456789abcdef0123456789abcdef/list", NULL},
+        {"https://api.telegram.org/bot123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw", NULL},
+        {"https://user:word@example.com/x", NULL},
+        /* a token in the query or the fragment */
+        {"https://api.example.com/v1/list?access_token=abc", "https://api.example.com/v1/list?"},
+        {"https://blob.example.com/c/f.txt?sig=abcDEFghi", "https://blob.example.com/c/f.txt?"},
+        {"https://s3.example.com/b/f.txt?X=1&Signature=abc", "https://s3.example.com/b/f.txt?"},
+        {"https://maps.example.com/api/js?key=AIzaShort", "https://maps.example.com/api/js?"},
+        {"https://fn.example.com/api/run?code=abc", "https://fn.example.com/api/run?"},
+        {"https://api.example.com/x?auth=abc", "https://api.example.com/x?"},
+        {"/login/now?user=a&pwd=abc", "/login/now?"},
+        {"https://app.example.com/cb#access_token=abc", "https://app.example.com/cb#"},
+        {"/api/search?q=", "/api/search?"},
+        /* endpoints */
+        {"https://host.example.com/api/webhooks", "https://host.example.com/api/webhooks"},
+        {"http://localhost:3000/webhook/orders", "http://localhost:3000/webhook/orders"},
+        {"/api/v2/webhooks/stripe/v1", "/api/v2/webhooks/stripe/v1"},
+        {"https://hooks.example.com:8080/orders/created",
+         "https://hooks.example.com:8080/orders/created"},
+        {"/api/token/refresh", "/api/token/refresh"},
+        {"/api/getOAuth2AuthorizedClientById", "/api/getOAuth2AuthorizedClientById"},
+        {"/api/v1/subscription-groups-by-customer-2/list",
+         "/api/v1/subscription-groups-by-customer-2/list"},
+        {"/api/get-all-of-my-5-items-by-id", "/api/get-all-of-my-5-items-by-id"},
+        {"/api/listS3ObjectsOfBucketVersion2", "/api/listS3ObjectsOfBucketVersion2"},
+        {"/api/00000000000000000000000000000000000001/x",
+         "/api/00000000000000000000000000000000000001/x"},
     };
     int wrong = 0;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -14390,13 +14423,49 @@ TEST(extract_ts_url_constants_hold_no_secret_issue1147) {
         CBMFileResult *r = extract(src, CBM_LANG_TYPESCRIPT, "t", "ends.ts");
         ASSERT_NOT_NULL(r);
         ASSERT_NOT_NULL(find_def_by_name(r, "URL"));
-        if ((url_constants_prop(r, "URL") != NULL) != cases[i].kept) {
-            printf("  %s: want %s\n", cases[i].url, cases[i].kept ? "kept" : "left out");
+        const char *list = url_constants_prop(r, "URL");
+        const char *kept = list && list[0] == '=' ? list + 1 : list;
+        if (!kept != !cases[i].kept || (kept && strcmp(kept, cases[i].kept) != 0)) {
+            printf("  %s: %s\n", cases[i].url, kept ? kept : "left out");
             wrong++;
         }
         cbm_free_result(r);
     }
     ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* The constants of the test below, as the nodes keep them. */
+static bool kept_url_constant(const void *ud, const char *name, char *out, size_t out_sz) {
+    (void)ud;
+    static const char *const known[][2] = {
+        {"SEARCH", "/api/search?"}, {"BASE", "/api"}, {"CB", "https://h.example.com/cb#"}};
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+        if (strcmp(known[i][0], name) == 0) {
+            snprintf(out, out_sz, "%s", known[i][1]);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* What follows a constant that ends in a query belongs to the query, not to the
+ * path. */
+TEST(extract_url_constant_with_query_ends_the_path_issue1147) {
+    static const char *const cases[][2] = {
+        {"{@SEARCH}", "/api/search"},
+        {"{@SEARCH}{}", "/api/search"},
+        {"{@SEARCH}term/x", "/api/search"},
+        {"{@CB}x", "https://h.example.com/cb"},
+        {"{@BASE}/users", "/api/users"},
+        {"{@BASE}{@SEARCH}x", "/api/api/search"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char out[128] = {0};
+        ASSERT_TRUE(
+            cbm_url_fold_resolve_refs(cases[i][0], kept_url_constant, NULL, out, sizeof(out)));
+        ASSERT_STR_EQ(out, cases[i][1]);
+    }
     PASS();
 }
 
@@ -26398,6 +26467,7 @@ SUITE(extraction) {
     RUN_TEST(extract_ts_url_fold_no_fabrication_issue1147);
     RUN_TEST(extract_ts_url_constants_are_bounded_issue1147);
     RUN_TEST(extract_ts_url_constants_hold_no_secret_issue1147);
+    RUN_TEST(extract_url_constant_with_query_ends_the_path_issue1147);
     RUN_TEST(extract_router_prefix_and_import_names_work_is_linear);
     RUN_TEST(extract_rust_url_helper_fold_issue3115);
     RUN_TEST(extract_rust_url_helper_no_fabrication_issue3115);

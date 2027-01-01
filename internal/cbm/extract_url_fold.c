@@ -692,16 +692,27 @@ static bool is_url_constant(const char *v) {
     return path[0] == '/' ? cbm_url_has_literal_path(path) : relative_path_shaped(path);
 }
 
+/* The part of a URL that a Route can use. The query and the fragment often hold
+ * a key; of them only the mark stays, so that what an importer appends to
+ * `/search?q=` is not taken for a path (cbm_url_fold_resolve_refs). */
+static const char *url_without_query(CBMExtractCtx *ctx, const char *url) {
+    size_t len = strcspn(url, "?#");
+    return url[len] && url[len + SKIP_ONE] ? cbm_arena_strndup(ctx->arena, url, len + SKIP_ONE)
+                                           : url;
+}
+
 /* Entry `i` of the map as a member of the constant `name`: "" for the constant
  * itself, "KEY" for name.KEY; NULL when it is none or holds no URL. */
-static const char *url_constant_member(const CBMStringConstantMap *map, int i, const char *name,
+static const char *url_constant_member(CBMExtractCtx *ctx, int i, const char *name,
                                        const char **value) {
+    const CBMStringConstantMap *map = &ctx->string_constants;
     size_t len = strlen(name);
     if (map->is_url_builder[i] || strncmp(map->names[i], name, len) != 0) {
         return NULL;
     }
     const char *member = map->names[i] + len;
     *value = map->url_values[i] ? map->url_values[i] : map->values[i];
+    *value = *value ? url_without_query(ctx, *value) : NULL;
     if ((*member != '\0' && *member != '.') || strpbrk(member, " =\"\\\t\r\n") || !*value ||
         !is_url_constant(*value)) {
         return NULL;
@@ -722,7 +733,7 @@ static const char *url_constants_of(CBMExtractCtx *ctx, const char *name) {
     size_t size = 0;
     int end = 0;
     for (; end < map->count; end++) {
-        const char *member = url_constant_member(map, end, name, &value);
+        const char *member = url_constant_member(ctx, end, name, &value);
         /* '=' and the space or the end behind it */
         size_t more = member ? strlen(member) + strlen(value) + PAIR_LEN : 0;
         if (size + more > URL_LIST_MAX) {
@@ -733,7 +744,7 @@ static const char *url_constants_of(CBMExtractCtx *ctx, const char *name) {
     char *list = size ? cbm_arena_alloc(ctx->arena, size) : NULL;
     char *at = list;
     for (int i = 0; list && i < end; i++) {
-        const char *member = url_constant_member(map, i, name, &value);
+        const char *member = url_constant_member(ctx, i, name, &value);
         if (member) {
             at = at == list ? at : append_text(at, " ");
             at = append_text(append_text(append_text(at, member), "="), value);
@@ -784,8 +795,13 @@ bool cbm_url_fold_resolve_refs(const char *url, cbm_url_constant_fn constant, co
         known = known || found;
         /* As in finish(): a base is a constant with something after it. */
         b.base_ref = b.base_ref || (found && p == url && *next);
+        size_t path = found ? strcspn(value, "?#") : 0;
+        bool query = found && value[path]; /* what follows belongs to the query */
+        if (query) {
+            value[path] = '\0';
+        }
         buf_append(&b, !close ? piece : found ? value : k_unknown);
-        p = next;
+        p = query ? "" : next;
     }
     if (!known || b.overflow) {
         return false;

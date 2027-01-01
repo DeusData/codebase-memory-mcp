@@ -177,63 +177,99 @@ static size_t url_word_len(const char *text) {
     return len;
 }
 
+/* 8-4-4-4-12 hexadecimal digits. */
+static bool is_uuid(const char *text, size_t len) {
+    static const char shape[] = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx";
+    if (len != sizeof(shape) - SKIP_ONE) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        if (shape[i] == '-' ? text[i] != '-' : !isxdigit((unsigned char)text[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Whether `text[0..len)` is no name that someone wrote. Written words change
  * between small letters, capitals and digits about once in five characters
- * (getOAuth2AuthorizedClientById), a random string every second one. Or 32 and
- * more hexadecimal digits with letters among them. */
+ * (getOAuth2AuthorizedClientById), a random string every second one; `-` and
+ * `_` only separate. Or a UUID, or 32 and more hexadecimal digits with letters
+ * among them. */
 static bool is_random_word(const char *text, size_t len) {
-    enum { MIXED_MIN = 20, CHANGES_IN = 4, HEX_MIN = 32 };
-    enum { OTHER, LOWER, UPPER, DIGIT, KINDS };
+    enum { RANDOM_MIN = 20, CHANGES_IN = 4, HEX_MIN = 32 };
+    enum { NONE, LOWER, UPPER, DIGIT, KINDS };
     size_t seen[KINDS] = {0};
     size_t hex = 0;
     size_t changes = 0;
-    int last = OTHER;
+    int last = NONE;
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)text[i];
-        int kind = islower(c) ? LOWER : isupper(c) ? UPPER : isdigit(c) ? DIGIT : OTHER;
+        int kind = islower(c) ? LOWER : isupper(c) ? UPPER : isdigit(c) ? DIGIT : NONE;
+        if (kind == NONE) {
+            continue;
+        }
         /* a capital before small letters begins a word and is counted there */
-        changes += i > 0 && kind != last && !(last == UPPER && kind == LOWER) ? SKIP_ONE : 0;
+        changes += last != NONE && kind != last && !(last == UPPER && kind == LOWER) ? SKIP_ONE : 0;
         seen[kind]++;
         hex += isxdigit(c) ? SKIP_ONE : 0;
         last = kind;
     }
-    bool mixed = len >= MIXED_MIN && seen[LOWER] && seen[UPPER] && seen[DIGIT];
-    return (mixed && changes * CHANGES_IN >= len) ||
-           (len >= HEX_MIN && hex == len && seen[DIGIT] && seen[DIGIT] < len);
+    size_t letters = seen[LOWER] + seen[UPPER];
+    size_t used = letters + seen[DIGIT];
+    return is_uuid(text, len) ||
+           (used >= RANDOM_MIN && letters && seen[DIGIT] && changes * CHANGES_IN >= used) ||
+           (len >= HEX_MIN && hex == len && letters && seen[DIGIT]);
 }
 
-/* A part of 8 or more characters with a digit: behind `webhook` that is enough
- * for a token (`/services/T01ABCDEF/...`), `/webhook/orders` has none. */
+/* A part that may be a token where one is expected: 5 or more characters with a
+ * digit, unless it is a version (`v2024`), or 16 or more letters in one run. */
 static bool has_token_part(const char *text) {
-    enum { TOKEN_MIN = 8 };
+    enum { TOKEN_MIN = 5, LETTERS_MIN = 16 };
     while (*text) {
         size_t len = url_word_len(text);
-        for (size_t i = 0; len >= TOKEN_MIN && i < len; i++) {
-            if (isdigit((unsigned char)text[i])) {
-                return true;
-            }
+        size_t digits = 0;
+        size_t run = 0;
+        size_t longest = 0;
+        for (size_t i = 0; i < len; i++) {
+            digits += isdigit((unsigned char)text[i]) ? SKIP_ONE : 0;
+            run = isalpha((unsigned char)text[i]) ? run + SKIP_ONE : 0;
+            longest = run > longest ? run : longest;
+        }
+        bool version = len > 0 && text[0] == 'v' && digits == len - SKIP_ONE;
+        if ((len >= TOKEN_MIN && digits && !version) || longest >= LETTERS_MIN) {
+            return true;
         }
         text += len ? len : SKIP_ONE;
     }
     return false;
 }
 
+/* Where the address says that a token may follow: behind `webhook`, `/hooks/`,
+ * `/token/` or `/key/`, and behind a host `hook.` or `hooks.`. NULL for nowhere.
+ * Whoever knows the address of a webhook may post to it. A word alone is no
+ * token: `/api/token/refresh` is an endpoint of many login libraries. */
+static const char *url_token_place(const char *url) {
+    static const char *const before[] = {"webhook", "/hooks/", "/token/", "/key/", NULL};
+    const char *host = strstr(url, "://");
+    if (host && (ci_strstr(host, "://hook.") == host || ci_strstr(host, "://hooks.") == host)) {
+        return strchr(host + strlen("://"), '/');
+    }
+    for (int i = 0; before[i]; i++) {
+        const char *hit = ci_strstr(url, before[i]);
+        if (hit) {
+            return hit + strlen(before[i]);
+        }
+    }
+    return NULL;
+}
+
 bool cbm_is_secret_url(const char *url) {
     if (!url) {
         return false;
     }
-    const char *query = strchr(url, '?');
-    if (cbm_is_secret_value(url) || (query && key_is_secret(query))) {
-        return true;
-    }
-    /* Whoever knows the address of a webhook may post to it: what follows the
-     * word, or the host `hooks.`, decides. */
-    const char *host = strstr(url, "://");
-    const char *hook = host ? ci_strstr(host, "webhook") : NULL;
-    if (host && !hook && ci_strstr(host, "://hooks.")) {
-        hook = strchr(host + strlen("://"), '/');
-    }
-    if (hook && has_token_part(hook + (hook[0] == '/' ? 0 : strlen("webhook")))) {
+    const char *place = url_token_place(url);
+    if (cbm_is_secret_value(url) || (place && has_token_part(place))) {
         return true;
     }
     for (const char *word = url; *word;) {

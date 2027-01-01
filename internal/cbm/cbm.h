@@ -2221,7 +2221,8 @@ void cbm_call_url_ref_push(CBMCallUrlRefArray *arr, CBMArena *a, uint32_t call_i
                            const char *url);
 const char *cbm_call_url_ref(const CBMFileResult *result, int call_index);
 /* Whether a URL is a secret itself: a webhook address, or one that carries a
- * token or a key. Next to the other checks for secrets, in pass_infrascan.c. */
+ * token or a key in its path. The caller leaves the query out. Next to the
+ * other checks for secrets, in pass_infrascan.c. */
 bool cbm_is_secret_url(const char *url);
 /* VB.NET member-evidence side arrays (CBMVbUsageMember / CBMVbRwMember):
  * record the receiver pair for the usage/rw record about to occupy the given
