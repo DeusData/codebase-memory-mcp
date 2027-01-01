@@ -1604,6 +1604,10 @@ const char *cbm_semantic_base_edge_type(const cbm_gbuf_node_t *base_node);
  * redefinition). Go is excluded: implicit satisfaction already covers it.
  * Returns edge count created. */
 int cbm_pipeline_override_explicit(cbm_pipeline_ctx_t *ctx);
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Methods visited matching overrides by name on this thread, cumulative. */
+uint64_t cbm_test_override_match_work(void);
+#endif
 
 /* ── Git diff helpers (pass_gitdiff.c) ───────────────────────────── */
 
@@ -1969,11 +1973,20 @@ typedef struct {
      * NULL when the history pass had no commits to analyse. */
     cbm_file_temporal_t *file_temporal;
     int file_temporal_count;
+    /* The history could not be read, or not all of it. */
+    bool failed;
 } cbm_githistory_result_t;
 
 /* Compute change couplings without touching the graph buffer.
  * Can run on a separate thread while other passes use the gbuf. */
 int cbm_pipeline_githistory_compute(const char *repo_path, cbm_githistory_result_t *result);
+
+/* A commit that changed no file still changes the history: replace what a full
+ * index takes from it, the FILE_CHANGES_WITH edges and the change data of the
+ * File nodes, in a stored index. When git cannot read the history, the stored
+ * one stays and the log says so. CBM_STORE_OK, or CBM_STORE_ERR with a part
+ * written: call it in a transaction. */
+int cbm_pipeline_githistory_refresh(cbm_store_t *s, const char *project, const char *repo_path);
 
 /* Apply pre-computed couplings to the graph buffer (main thread only). */
 int cbm_pipeline_githistory_apply(cbm_pipeline_ctx_t *ctx, const cbm_githistory_result_t *result);
@@ -2327,6 +2340,19 @@ int cbm_pipeline_build_semantic_manifest(const cbm_pipeline_t *p, const char *pr
 void cbm_pipeline_free_semantic_manifest(cbm_file_hash_t *manifest, int count);
 bool cbm_pipeline_semantic_manifests_equal(const cbm_file_hash_t *left, int left_count,
                                            const cbm_file_hash_t *right, int right_count);
+/* Compare every manifest row except the git-context synthetic row on both
+ * sides. The git-context row is metadata-only once file/config digests match. */
+bool cbm_pipeline_manifests_equal_ignoring_git_context(const cbm_file_hash_t *left, int left_count,
+                                                       const cbm_file_hash_t *right,
+                                                       int right_count);
+/* Copy the git-context row's sha256 from baseline into manifest in place so a
+ * publish uses one consistent run-start git snapshot. Returns 0 on success,
+ * -1 on invalid arguments or OOM. */
+int cbm_pipeline_align_manifest_git_context(cbm_file_hash_t *manifest, int manifest_count,
+                                            const cbm_file_hash_t *baseline, int baseline_count);
+/* Log differing manifest rows (up to 8 sample paths) and return their count. */
+int cbm_pipeline_log_manifest_diff(const char *reason, const cbm_file_hash_t *left, int left_count,
+                                   const cbm_file_hash_t *right, int right_count);
 /* Re-run discovery and hash its exact semantic inputs. Used at the publication
  * boundary so late additions/deletions cannot escape a frozen file list. */
 int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *project,
@@ -3001,8 +3027,36 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      unchanged files, and an older build would read a compact row's sites
  *      as that candidate, so the index rebuilds once on upgrade and on
  *      downgrade.
+ *  98: C# calls: the members of a type in another file have their types (#3598),
+ *      a nested type keeps the outer one in its name (#3681), a base class is
+ *      found with the usings of the file that names it (#3682), and a method
+ *      that cannot take the arguments of a call is not its target (cs_lsp.c,
+ *      extract_defs.c, pass_lsp_cross.c). An index built before holds the old
+ *      names and calls for its unchanged files, so it rebuilds once on upgrade.
+ *  99: TypeScript: a member declared without a body (an interface's method
+ *      signature, an abstract method, a method signature of an ambient
+ *      class) is a Method node of its container, marked `generated:
+ *      signature` and typed only: a call through a receiver of the
+ *      container's type binds it, no name strategy and no lookup by name
+ *      answers with it, and the member that implements it OVERRIDEs it
+ *      (extract_defs.c, ts_lsp.c, pass_semantic.c). An update seeds its
+ *      registry from the stored nodes of the files it does not re-extract,
+ *      and an index of a lower version lacks these nodes for them, so it
+ *      rebuilds once on upgrade.
+ *  100: an import binds the names that the file writes: every module of a Python
+ *      `import a, b` (#3717), a C# using alias and a using inside a namespace
+ *      (#3730), every name of a Julia list (#3731), a Go package behind `/v2`
+ *      (#3718), a Kotlin and a Haskell alias (#3735, #3736). Values of a Go
+ *      declaration with several names (#3708), a PHP union type with a vendor
+ *      class (#3716) and a Rust iterator over a slice (#3733) keep their types.
+ *      An index built before lacks these for its unchanged files, so it
+ *      rebuilds once on upgrade.
+ *  101: PHP: `f()` has no edge to a method and `$x->m()` / `X::m()` none to a function of
+ *      the name, so a builtin such as count() does not reach a method count
+ *      (extract_calls.c, registry.c). An index built without this holds such
+ *      edges for its unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 97 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 101 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -3283,6 +3337,10 @@ const cbm_index_resource_policy_t *cbm_pipeline_resource_policy(const cbm_pipeli
 cbm_index_resource_violation_t *cbm_pipeline_resource_violation(cbm_pipeline_t *p);
 /* Borrowed checkout identity captured and validated for this pipeline run. */
 const char *cbm_pipeline_indexed_checkout_sha(const cbm_pipeline_t *p);
+const char *cbm_pipeline_branch_git_qn(const cbm_pipeline_t *p);
+const char *cbm_pipeline_branch_git_name(const cbm_pipeline_t *p);
+int cbm_pipeline_branch_git_props_json(const cbm_pipeline_t *p, char *buf, int buf_size);
+int cbm_pipeline_upsert_branch_git_node(cbm_pipeline_t *p, cbm_gbuf_t *gbuf);
 atomic_int *cbm_pipeline_cancelled_ptr(cbm_pipeline_t *p);
 /* Record committed graph size (#334 gate axis) from the incremental path,
  * which cannot see the opaque cbm_pipeline struct. Call before the dump. */

@@ -5004,6 +5004,75 @@ static int index_checkout_write(cbm_store_t *s, const char *project, const char 
     return CBM_STORE_OK;
 }
 
+int cbm_store_update_git_context_metadata(cbm_store_t *s, const char *project,
+                                          const char *branch_qn, const char *branch_name,
+                                          const char *branch_props_json,
+                                          const char *indexed_checkout_sha,
+                                          const char *manifest_rel_path,
+                                          const char *manifest_sha256) {
+    if (!s || !s->db || !project || !branch_qn || !branch_name || !branch_props_json ||
+        !manifest_rel_path || !manifest_sha256) {
+        return CBM_STORE_ERR;
+    }
+    sqlite3_stmt *probe = NULL;
+    if (sqlite3_prepare_v2(s->db,
+                           "SELECT 1 FROM nodes WHERE project=?1 AND label='Branch' "
+                           "AND qualified_name=?2;",
+                           CBM_NOT_FOUND, &probe, NULL) != SQLITE_OK) {
+        store_set_error_sqlite(s, "git context branch probe prepare");
+        sqlite3_finalize(probe);
+        return CBM_STORE_ERR;
+    }
+    bind_text(probe, SKIP_ONE, project);
+    bind_text(probe, ST_COL_2, branch_qn);
+    int probe_rc = sqlite3_step(probe);
+    sqlite3_finalize(probe);
+    if (probe_rc != SQLITE_ROW) {
+        return probe_rc == SQLITE_DONE ? CBM_STORE_NOT_FOUND : CBM_STORE_ERR;
+    }
+
+    static const char savepoint[] = "SAVEPOINT cbm_git_context_meta;";
+    static const char rollback[] = "ROLLBACK TO cbm_git_context_meta;";
+    static const char release[] = "RELEASE cbm_git_context_meta;";
+    if (exec_sql(s, savepoint) != CBM_STORE_OK) {
+        return CBM_STORE_ERR;
+    }
+
+    sqlite3_stmt *upd = NULL;
+    if (sqlite3_prepare_v2(s->db,
+                           "UPDATE nodes SET properties=?1, name=?4 WHERE project=?2 AND "
+                           "label='Branch' AND qualified_name=?3;",
+                           CBM_NOT_FOUND, &upd, NULL) != SQLITE_OK) {
+        store_set_error_sqlite(s, "git context branch update prepare");
+        goto done;
+    }
+    bind_text(upd, SKIP_ONE, branch_props_json);
+    bind_text(upd, ST_COL_2, project);
+    bind_text(upd, ST_COL_3, branch_qn);
+    bind_text(upd, ST_COL_4, branch_name);
+    if (sqlite3_step(upd) != SQLITE_DONE) {
+        store_set_error_sqlite(s, "git context branch update");
+        goto done;
+    }
+    sqlite3_finalize(upd);
+    upd = NULL;
+
+    if (index_checkout_write(s, project, indexed_checkout_sha) != CBM_STORE_OK ||
+        cbm_store_upsert_file_hash(s, project, manifest_rel_path, manifest_sha256, 0, 0) !=
+            CBM_STORE_OK ||
+        cbm_store_generation_advance(s) != CBM_STORE_OK) {
+        goto done;
+    }
+    if (exec_sql(s, release) != CBM_STORE_OK) {
+        goto done;
+    }
+    return CBM_STORE_OK;
+
+done:
+    sqlite3_finalize(upd);
+    return rollback_savepoint_preserving_error(s, rollback, release);
+}
+
 /* Materialize once at publication, after replacement and deleted-file pruning.
  * json_each sees a safe marker array for malformed/legacy non-array payloads.
  * Each site gives its candidate (when present) under its own key and its bare

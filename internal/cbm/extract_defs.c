@@ -7181,6 +7181,25 @@ static const char **extract_kotlin_signature_params(CBMArena *a, TSNode params, 
     return result;
 }
 
+/* C#'s mark of one child of a parameter list (CBMDefinition.signature_param_marks):
+ * 'v' for the type of a `params` parameter, which stands in the list itself,
+ * 'd' for a parameter with a default, '\0' for what is no parameter: the name
+ * behind that type, an attribute in front of it, a `#pragma`. */
+static char csharp_param_mark(TSNode params, uint32_t at) {
+    TSNode param = ts_node_child(params, at);
+    if (strcmp(ts_node_type(param), "parameter") != 0) {
+        const char *field = ts_node_field_name_for_child(params, at);
+        return field && strcmp(field, "type") == 0 ? 'v' : '\0';
+    }
+    uint32_t n = ts_node_child_count(param);
+    for (uint32_t i = 0; i < n; i++) {
+        if (strcmp(ts_node_type(ts_node_child(param, i)), "=") == 0) {
+            return 'd';
+        }
+    }
+    return 'p';
+}
+
 static const char **extract_signature_param_types(CBMArena *a, TSNode params, const char *source,
                                                   CBMLanguage lang, bool method, int *out_count,
                                                   const char **out_marks) {
@@ -7196,6 +7215,8 @@ static const char **extract_signature_param_types(CBMArena *a, TSNode params, co
     }
 
     const char *types[MAX_PARAMS];
+    char marks[MAX_PARAMS];
+    bool any_mark = false;
     uint32_t nc = ts_node_child_count(params);
     for (uint32_t i = 0; i < nc && *out_count < MAX_PARAMS_MINUS_1; i++) {
         TSNode param = ts_node_child(params, i);
@@ -7207,14 +7228,30 @@ static const char **extract_signature_param_types(CBMArena *a, TSNode params, co
             continue;
         }
 
-        char *type_text = resolve_signature_param_type_text(a, param, source, lang);
+        char mark = lang == CBM_LANG_CSHARP ? csharp_param_mark(params, i) : 'p';
+        if (mark == '\0') {
+            continue;
+        }
+        any_mark = any_mark || mark != 'p';
+        char *type_text = mark == 'v' ? cbm_node_text(a, param, source)
+                                      : resolve_signature_param_type_text(a, param, source, lang);
         const char *entry = type_text && type_text[0] ? type_text : signature_unknown_type;
         int multiplicity = signature_param_multiplicity(param, lang);
         for (int n = 0; n < multiplicity && *out_count < MAX_PARAMS_MINUS_1; n++) {
+            marks[*out_count] = mark;
             types[(*out_count)++] = entry;
         }
     }
 
+    /* An `#if` in the list, too, is an error to the parser: how many parameters
+     * the list has is not known. */
+    if (lang == CBM_LANG_CSHARP && ts_node_has_error(params)) {
+        if (*out_count == 0) {
+            types[(*out_count)++] = signature_unknown_type;
+        }
+        marks[0] = '?';
+        any_mark = true;
+    }
     if (*out_count == 0) {
         return NULL;
     }
@@ -7228,6 +7265,9 @@ static const char **extract_signature_param_types(CBMArena *a, TSNode params, co
         result[i] = types[i];
     }
     result[*out_count] = NULL;
+    if (any_mark && out_marks) {
+        *out_marks = cbm_arena_strndup(a, marks, (size_t)*out_count);
+    }
     return result;
 }
 
@@ -12848,6 +12888,26 @@ static bool cs_params_are_extension(CBMArena *a, TSNode params, const char *sour
 static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class_node,
                                   const char *class_qn, const CBMLangSpec *spec, char *name);
 
+/* A TypeScript member declared without a body: a method signature (of an
+ * interface, or an overload or ambient member of a class) or an abstract
+ * method. It is a Method of its container, as a Go interface `method_elem` and
+ * a Rust trait `function_signature_item` are, so a call through a receiver of
+ * the container's type has the declared member to bind to. */
+static bool ts_is_member_signature(const CBMExtractCtx *ctx, TSNode member) {
+    if (ctx->language != CBM_LANG_TYPESCRIPT && ctx->language != CBM_LANG_TSX) {
+        return false;
+    }
+    const char *kind = ts_node_type(member);
+    return strcmp(kind, "method_signature") == 0 || strcmp(kind, "abstract_method_signature") == 0;
+}
+
+/* Such a definition: no call reaches it by its name alone, only through a
+ * receiver of its owner's type, so it is marked and carries the name-strategy
+ * exclusion (cbm.h CBM_PROP_TYPED_ONLY). ts_settle_member_defs drops the mark
+ * where a method with a body has the same qualified name. */
+static const char *ts_signature_props[] = {CBM_PROP_GENERATED, "signature", CBM_PROP_TYPED_ONLY,
+                                           CBM_TYPED_ONLY_TRUE, NULL};
+
 // Push a single method definition
 static void push_method_def(CBMExtractCtx *ctx, TSNode child, TSNode class_node,
                             const char *class_qn, const CBMLangSpec *spec, TSNode name_node) {
@@ -12914,6 +12974,10 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
         ctx->language == CBM_LANG_TSX) {
         def.is_getter = ts_method_is_getter(child);
         def.is_setter = ts_method_is_setter(child);
+    }
+    if (ts_is_member_signature(ctx, child)) {
+        def.is_abstract = true;
+        def.extra_props = ts_signature_props;
     }
 
     TSNode params = find_function_params(child, ctx->language);
@@ -13326,6 +13390,17 @@ static void extract_class_methods(CBMExtractCtx *ctx, TSNode class_node, const c
                 continue;
             }
             push_method_def(ctx, value, class_node, class_qn, spec, fname);
+            continue;
+        }
+
+        /* TS members without a body (interface signatures, abstract methods, a
+         * class's overload signatures): a Method of the container, named by the
+         * member. */
+        if (ts_is_member_signature(ctx, child)) {
+            TSNode mname = ts_node_child_by_field_name(child, TS_FIELD("name"));
+            if (!ts_node_is_null(mname)) {
+                push_method_def(ctx, child, class_node, class_qn, spec, mname);
+            }
             continue;
         }
 
@@ -18210,6 +18285,107 @@ static void py_drop_rebound_value_types(CBMExtractCtx *ctx, int first) {
     cbm_ht_free(count);
 }
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+static _Thread_local uint64_t g_ts_member_settle_work;
+#define TS_MEMBER_SETTLE_WORK() (g_ts_member_settle_work++)
+uint64_t cbm_test_ts_member_settle_work(void) {
+    return g_ts_member_settle_work;
+}
+#else
+#define TS_MEMBER_SETTLE_WORK() ((void)0)
+#endif
+
+/* What else the file defines under a member signature's QN. */
+typedef struct {
+    uint32_t body_line; /* first line of the earliest method with a body (UINT32_MAX: none) */
+    bool other;         /* a definition that is no method: a namespace's function */
+} ts_qn_info_t;
+
+/* Index the definitions defs[first..) other than member signatures by QN into
+ * `infos` (one slot per distinct QN; the table maps a QN to its slot + 1).
+ * False only when the table cannot be filled. */
+static bool ts_qn_infos_build(const CBMDefArray *defs, int first, CBMHashTable *table,
+                              ts_qn_info_t *infos) {
+    int used = 0;
+    for (int i = first; i < defs->count; i++) {
+        const CBMDefinition *d = &defs->items[i];
+        TS_MEMBER_SETTLE_WORK();
+        if (!d->qualified_name || d->extra_props == ts_signature_props) {
+            continue;
+        }
+        intptr_t slot = (intptr_t)cbm_ht_get(table, d->qualified_name);
+        if (!slot) {
+            infos[used] = (ts_qn_info_t){.body_line = UINT32_MAX, .other = false};
+            slot = ++used;
+            cbm_ht_set(table, d->qualified_name, (void *)slot);
+            if ((intptr_t)cbm_ht_get(table, d->qualified_name) != slot) {
+                return false;
+            }
+        }
+        ts_qn_info_t *info = &infos[slot - SKIP_ONE];
+        if (!d->label || strcmp(d->label, "Method") != 0) {
+            info->other = true;
+        } else if (d->start_line < info->body_line) {
+            info->body_line = d->start_line;
+        }
+    }
+    return true;
+}
+
+/* TS, after the definitions walk: a member signature beside another definition
+ * of its QN in the file. The graph keeps one node per QN, the definition with
+ * the largest start line.
+ *  - A method with a body earlier in the file (an interface merged into a class
+ *    of the same name): the signature goes, or the method's node would end up on
+ *    its one line.
+ *  - A method with a body later (a class's overload signatures, the interface
+ *    written first): the signature stays without its mark, so every definition
+ *    of the QN agrees that it is found by name, as the node does that an update
+ *    seeds its registry from.
+ *  - Anything else (`namespace Shape { export function area() {} }` beside
+ *    `interface Shape { area(): number }`) implements no member: the signature
+ *    goes, or a call through a Shape would lead to the function.
+ * Every definition is indexed once, so a file costs O(definitions). */
+static void ts_settle_member_defs(CBMExtractCtx *ctx, int first) {
+    if (ctx->language != CBM_LANG_TYPESCRIPT && ctx->language != CBM_LANG_TSX) {
+        return;
+    }
+    CBMDefArray *defs = &ctx->result->defs;
+    bool signatures = false;
+    for (int i = first; i < defs->count && !signatures; i++) {
+        TS_MEMBER_SETTLE_WORK();
+        signatures = defs->items[i].extra_props == ts_signature_props;
+    }
+    if (!signatures) {
+        return;
+    }
+    int n = defs->count - first;
+    CBMHashTable *table = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, (uint32_t)n + SKIP_ONE);
+    ts_qn_info_t *infos =
+        (ts_qn_info_t *)cbm_alloc(CBM_MEM_CLASS_EXTRACT, (size_t)n * sizeof(ts_qn_info_t));
+    if (table && infos && ts_qn_infos_build(defs, first, table, infos)) {
+        int w = first;
+        for (int i = first; i < defs->count; i++) {
+            CBMDefinition *d = &defs->items[i];
+            TS_MEMBER_SETTLE_WORK();
+            intptr_t slot = d->extra_props == ts_signature_props && d->qualified_name
+                                ? (intptr_t)cbm_ht_get(table, d->qualified_name)
+                                : 0;
+            const ts_qn_info_t *info = slot ? &infos[slot - SKIP_ONE] : NULL;
+            if (info && (info->other || info->body_line < d->start_line)) {
+                continue;
+            }
+            if (info) {
+                d->extra_props = NULL;
+            }
+            defs->items[w++] = *d;
+        }
+        defs->count = w;
+    }
+    cbm_ht_free(table);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, infos);
+}
+
 void cbm_extract_definitions_without_module(CBMExtractCtx *ctx) {
     const CBMLangSpec *spec = cbm_lang_spec(ctx->language);
     if (!spec) {
@@ -18217,19 +18393,17 @@ void cbm_extract_definitions_without_module(CBMExtractCtx *ctx) {
     }
 
     // Walk AST for function/class definitions
+    int first = ctx->result->defs.count;
+    walk_defs(ctx, ctx->root, spec, 0);
     if (is_c_declarator_lang(ctx->language)) {
-        int first = ctx->result->defs.count;
-        walk_defs(ctx, ctx->root, spec, 0);
         drop_c_typedefs_shadowed_by_tags(ctx, first);
-    } else {
-        walk_defs(ctx, ctx->root, spec, 0);
     }
 
     // Extract module-level variables
     if (ctx->language == CBM_LANG_PYTHON) {
-        int first = ctx->result->defs.count;
+        int first_variable = ctx->result->defs.count;
         extract_variables(ctx, ctx->root, spec);
-        py_drop_rebound_value_types(ctx, first);
+        py_drop_rebound_value_types(ctx, first_variable);
     } else {
         extract_variables(ctx, ctx->root, spec);
     }
@@ -18240,6 +18414,7 @@ void cbm_extract_definitions_without_module(CBMExtractCtx *ctx) {
     if (ctx->language == CBM_LANG_RUST) {
         fence_fields_named_like_methods_anywhere(ctx);
     }
+    ts_settle_member_defs(ctx, first);
 }
 
 /* True when rel_path names a Blazor component file. */

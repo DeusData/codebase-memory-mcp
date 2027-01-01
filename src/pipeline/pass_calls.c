@@ -2064,6 +2064,10 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                             imp_count, cbm_pipeline_get_pkgmap(),
                                             cbm_pipeline_get_nsmap()) ||
         /* MUST match pass_parallel.c exactly. */
+        (call->call_form != CBM_CALL_FORM_OTHER &&
+         cbm_call_names_other_kind(call->call_form,
+                                   cbm_registry_label_of(ctx->registry, res.qualified_name))) ||
+        /* MUST match pass_parallel.c exactly. */
         (lang == CBM_LANG_PHP && cbm_suppress_weak_member_match(true, true, res.strategy) &&
          cbm_pipeline_lsp_index_php_receiver_unindexed(lsp_index, lsp_calls, call, ctx->registry,
                                                        ctx->gbuf)) ||

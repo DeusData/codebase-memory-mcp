@@ -1399,18 +1399,10 @@ static int pxc_scope_imports_from_rows(const cbm_pipeline_ctx_t *ctx, const cbm_
         if (imp->local_name && imp->local_name[0] && imp->module_path && imp->module_path[0]) {
             const char *local = imp->local_name;
             const char *path = imp->module_path;
-            /* A Kotlin import row keeps its source text: `import a.b.*` is
-             * the path "a.b.*" under "*", `import a.B as C` the path
-             * "a.B as C" under "B as C". The map reads the package or type
-             * and the bound name (a Java row has neither form). */
-            const char *as = strstr(path, " as ");
-            size_t len = as ? (size_t)(as - path) : strlen(path);
-            if (as) {
-                local = as + 4;
-                while (*local == ' ') {
-                    local++;
-                }
-            } else if (len > 2 && strcmp(path + len - 2, ".*") == 0) {
+            /* `import a.b.*` is the path "a.b.*" under "*" in a Kotlin row: the
+             * map reads the package. `import a.B as C` is a.B under C. */
+            size_t len = strlen(path);
+            if (len > 2 && strcmp(path + len - 2, ".*") == 0) {
                 len -= 2;
             }
             if (len < strlen(path)) {
@@ -1880,6 +1872,9 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
     if (lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX) {
         dst->is_getter = src->is_getter;
         dst->is_setter = src->is_setter;
+        /* A member declared without a body: the TS resolver reaches it through
+         * a receiver of its owner's type only (CBM_FUNC_FLAG_SIGNATURE). */
+        dst->is_abstract = src->is_abstract;
     }
     return 0;
 }
@@ -2682,6 +2677,12 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
         cbm_ht_free(rust_paths);
         /* The file's fields onto their owner types, as the engine row says. */
         pxc_fold_fields(arena, fr, defs, file_start, idx, files[fi].language, &bs, def_modules[fi]);
+        const char *cs_usings = fr->cs_usings ? cbm_arena_strdup(arena, fr->cs_usings) : NULL;
+        for (int k = file_start; cs_usings && k < idx; k++) {
+            if (defs[k].embedded_types || defs[k].field_defs) {
+                defs[k].usings = cs_usings;
+            }
+        }
         cbm_py_base_index_free(py_ix.ix);
         if (files[fi].language == CBM_LANG_PYTHON) {
             /* Package namespace records (re-exports), reserved in the bound
@@ -2885,16 +2886,21 @@ static const char *pxc_jvm_import_declaration(const cbm_gbuf_t *gbuf, const CBMF
  * map, cbm_pxc_build_calls_import_map). Python: the target's own QN, no member
  * reattached, as the sequential route's CALLS map holds it. Kotlin: the QN of
  * the declaration, where the other map keeps the source path its cross
- * registry is keyed by. lsp_map (the Python engine's map,
- * cbm_pxc_build_import_map_ex): all of the path of `import a.b.c as m`. The
- * search by name does without: its reach is the edge's target. */
+ * registry is keyed by. lsp_map: the engine's map (cbm_pxc_build_import_map_ex);
+ * in Python it has all of the path of `import a.b.c as m`, and the search by name
+ * does without: its reach is the edge's target. */
 static char *pxc_import_value_qn(const cbm_gbuf_t *gbuf, CBMLanguage lang,
                                  const CBMFileResult *result, const char *local_name,
                                  const cbm_gbuf_node_t *target, bool calls_reach, bool lsp_map) {
     if (!target || !target->qualified_name)
         return NULL;
-    if (lang == CBM_LANG_KOTLIN && !calls_reach)
-        return pxc_kotlin_import_from_metadata(result, local_name);
+    if (lang == CBM_LANG_KOTLIN && !calls_reach) {
+        /* The search by name knows `E` of `import a.b.D as E` by the declaration
+         * alone: no node ends in E. */
+        const char *leaf = pxc_import_leaf(pxc_unique_import_path(result, local_name, NULL));
+        if (lsp_map || !leaf || strcmp(leaf, local_name) == 0)
+            return pxc_kotlin_import_from_metadata(result, local_name);
+    }
     const char *declaration = NULL;
     if (lang == CBM_LANG_JAVA || lang == CBM_LANG_KOTLIN)
         declaration = pxc_jvm_import_declaration(gbuf, result, local_name, target);
@@ -5755,7 +5761,10 @@ static const pxc_engine_t pxc_engines[] = {
      .langs = {CBM_LANG_CSHARP},
      .lang_count = 1,
      .build_registry = cbm_cs_build_cross_registry,
-     .run_with_registry = pxc_cs_run_registry},
+     .run_with_registry = pxc_cs_run_registry,
+     .field_source = PXC_FIELDS_DEFS,
+     .field_owner_label = "Class",
+     .field_owner_label_alt = "Interface"},
     {.name = "ts",
      .langs = {CBM_LANG_JAVASCRIPT, CBM_LANG_TYPESCRIPT, CBM_LANG_TSX},
      .lang_count = 3,
@@ -6292,6 +6301,9 @@ static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_e
                 continue;
             }
             const char *type = fd->return_type;
+            if (bs && bs->lang == CBM_LANG_CSHARP && strchr(type, '|')) {
+                continue;
+            }
             if (bs && bs->lang == CBM_LANG_RUST) {
                 if (strchr(type, '|')) {
                     continue;

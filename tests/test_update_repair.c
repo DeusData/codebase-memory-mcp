@@ -830,6 +830,142 @@ TEST(update_repair_java_generated_class_parallel) {
     PASS();
 }
 
+/* ── C#: the type of a member changes in one file, and a call elsewhere goes
+ *    through that member. `Via` names neither the class of Prop nor its type,
+ *    and a class nearer to it has a member of that name. ────────── */
+#define UR_CS_TOOL(ns) "namespace N." ns ";\n\npublic class Tool\n{\n    public void Go() { }\n}\n"
+#define UR_CS_MAKER                               \
+    "namespace N.Mid;\n\npublic class Maker\n{\n" \
+    "    public static Shown Make() { return null; }\n}\n"
+#define UR_CS_NEAR \
+    "namespace N.Use;\n\npublic class Near\n{\n    public int Prop { get; set; }\n}\n"
+#define UR_CS_VIA                                               \
+    "using N.Mid;\n\nnamespace N.Use;\n\npublic class Via\n{\n" \
+    "    public void Call() { Maker.Make().Prop.Go(); }\n}\n"
+#define UR_CS_SHOWN(ns) \
+    "namespace N.Mid;\n\npublic class Shown\n{\n    public N." ns ".Tool Prop { get; set; }\n}\n"
+#define UR_CS_CASE(files, name, edited, wanted)                                              \
+    {files,  UR_COUNT(files), name,                                                          \
+     edited, "pad/Pad%d.cs",  "namespace P%d;\n\npublic class Pad\n{\n    int v = %d;\n}\n", \
+     true,   wanted,          20}
+static const ur_file_t cs_via_files[] = {
+    {"a/Alpha.cs", UR_CS_TOOL("Alpha")}, {"a/Zeta.cs", UR_CS_TOOL("Zeta")},
+    {"m/Maker.cs", UR_CS_MAKER},         {"m/Shown.cs", UR_CS_SHOWN("Zeta")},
+    {"u/Near.cs", UR_CS_NEAR},           {"u/Via.cs", UR_CS_VIA}};
+static const char *const cs_via_wanted[] = {"CALLS urinc.u.Via.Via.Call>urinc.a.Alpha.Tool.Go\n",
+                                            NULL};
+static const ur_case_t cs_via_case =
+    UR_CS_CASE(cs_via_files, "m/Shown.cs", UR_CS_SHOWN("Alpha"), cs_via_wanted);
+
+/* The same when only a using or an alias of the member's file changes. */
+#define UR_CS_NAMED(head) \
+    head "\nnamespace N.Mid;\n\npublic class Shown\n{\n    public Tool Prop { get; set; }\n}\n"
+#define UR_CS_NAMED_FILES(head)                                                 \
+    {                                                                           \
+        {"a/Alpha.cs", UR_CS_TOOL("Alpha")}, {"a/Zeta.cs", UR_CS_TOOL("Zeta")}, \
+            {"m/Maker.cs", UR_CS_MAKER}, {"m/Shown.cs", UR_CS_NAMED(head)},     \
+            {"u/Near.cs", UR_CS_NEAR}, {                                        \
+            "u/Via.cs", UR_CS_VIA                                               \
+        }                                                                       \
+    }
+static const ur_file_t cs_using_files[] = UR_CS_NAMED_FILES("using N.Zeta;\n");
+static const ur_file_t cs_alias_files[] = UR_CS_NAMED_FILES("using Tool = N.Zeta.Tool;\n");
+static const ur_case_t cs_using_case =
+    UR_CS_CASE(cs_using_files, "m/Shown.cs", UR_CS_NAMED("using N.Alpha;\n"), cs_via_wanted);
+static const ur_case_t cs_alias_case = UR_CS_CASE(
+    cs_alias_files, "m/Shown.cs", UR_CS_NAMED("using Tool = N.Alpha.Tool;\n"), cs_via_wanted);
+
+static bool ur_csharp_member_cases(bool parallel) {
+    bool type = ur_case_run(&cs_via_case, parallel);
+    bool named = ur_case_run(&cs_using_case, parallel);
+    return ur_case_run(&cs_alias_case, parallel) && type && named;
+}
+
+TEST(update_repair_csharp_member_type) {
+    ASSERT_TRUE(ur_csharp_member_cases(false));
+    PASS();
+}
+
+TEST(update_repair_csharp_member_type_parallel) {
+    ASSERT_TRUE(ur_csharp_member_cases(true));
+    PASS();
+}
+
+/* ── C#: a parameter gets a default, or becomes `params`: a call that names
+ *    neither class goes to the derived one's method from now on. Maker is the
+ *    first file of the namespace, which `using N.L` links to ──── */
+#define UR_CS_LOW(two, many)                                                          \
+    "namespace N.L;\n\npublic class Low : N.T.Top\n{\n    public void Go(int a, " two \
+    ") { }\n    public void Many(int a, " many ") { }\n}\n"
+static const ur_file_t cs_param_files[] = {
+    {"a/Maker.cs", "namespace N.L;\n\npublic class Maker\n{\n"
+                   "    public static Low Make() { return null; }\n}\n"},
+    {"l/Low.cs", UR_CS_LOW("int b, int c = 3", "int[] b")},
+    {"t/Top.cs", "namespace N.T;\n\npublic class Top\n{\n    public void Go(int a) { }\n"
+                 "    public void Many(int a) { }\n}\n"},
+    {"u/Via.cs", "using N.L;\n\nnamespace N.Use;\n\npublic class Via\n{\n"
+                 "    public void Call() { Maker.Make().Go(1); Maker.Make().Many(1); }\n}\n"}};
+#define UR_CS_PARAM_CALL(target) "CALLS urinc.u.Via.Via.Call>urinc." target "\n"
+static const char *const cs_default_wanted[] = {UR_CS_PARAM_CALL("l.Low.Low.Go"),
+                                                UR_CS_PARAM_CALL("t.Top.Top.Many"), NULL};
+static const char *const cs_params_wanted[] = {UR_CS_PARAM_CALL("l.Low.Low.Many"),
+                                               UR_CS_PARAM_CALL("t.Top.Top.Go"), NULL};
+#define UR_CS_PARAM_CASE(edited, wanted)                            \
+    {cs_param_files,                                                \
+     UR_COUNT(cs_param_files),                                      \
+     "l/Low.cs",                                                    \
+     edited,                                                        \
+     "pad/Pad%d.cs",                                                \
+     "namespace P%d;\n\npublic class Pad\n{\n    int v = %d;\n}\n", \
+     true,                                                          \
+     wanted,                                                        \
+     20}
+static const ur_case_t cs_default_case =
+    UR_CS_PARAM_CASE(UR_CS_LOW("int b = 2, int c = 3", "int[] b"), cs_default_wanted);
+static const ur_case_t cs_params_case =
+    UR_CS_PARAM_CASE(UR_CS_LOW("int b, int c = 3", "params int[] b"), cs_params_wanted);
+
+TEST(update_repair_csharp_parameters) {
+    ASSERT_TRUE(ur_case_run(&cs_default_case, false) && ur_case_run(&cs_params_case, false));
+    PASS();
+}
+
+TEST(update_repair_csharp_parameters_parallel) {
+    ASSERT_TRUE(ur_case_run(&cs_default_case, true) && ur_case_run(&cs_params_case, true));
+    PASS();
+}
+
+/* ── PHP: a function and a global variable of its name in one file share a QN, and the
+ *    update reads one of the two labels back where a full index keeps the first. An
+ *    edit of the calling file alone keeps the call ──────────────────── */
+
+static const ur_file_t php_menu_files[] = {
+    {"src/menu.php", "<?php\nfunction menu() {\n    return [1];\n}\n$menu = menu();\n"},
+    {"src/show.php", "<?php\nfunction show() {\n    return menu();\n}\n"},
+};
+static const char *const php_menu_wanted[] = {"CALLS urinc.src.show.show>urinc.src.menu.menu\n",
+                                              NULL};
+static const ur_case_t php_menu_case = {
+    php_menu_files,
+    UR_COUNT(php_menu_files),
+    "src/show.php",
+    "<?php\nfunction show() {\n    $x = menu();\n    return $x;\n}\n",
+    "src/Pad%d.php",
+    "<?php\nnamespace Demo;\nclass Pad%d { function p() { return %d; } }\n",
+    false,
+    php_menu_wanted,
+    0};
+
+TEST(update_repair_php_function_beside_variable) {
+    ASSERT_TRUE(ur_case_run(&php_menu_case, false));
+    PASS();
+}
+
+TEST(update_repair_php_function_beside_variable_parallel) {
+    ASSERT_TRUE(ur_case_run(&php_menu_case, true));
+    PASS();
+}
+
 /* ── Python: no edit found that takes the repair route (removals,
  *    re-typed definitions and body edits rebuild in full), so the graph is
  *    compared whatever the route ─────────────────────────────────── */
@@ -982,6 +1118,8 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_typescript_parallel);
     RUN_TEST(update_repair_php);
     RUN_TEST(update_repair_php_parallel);
+    RUN_TEST(update_repair_php_function_beside_variable);
+    RUN_TEST(update_repair_php_function_beside_variable_parallel);
     RUN_TEST(update_repair_go);
     RUN_TEST(update_repair_go_parallel);
     RUN_TEST(update_repair_go_sibling_import);
@@ -1004,6 +1142,10 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_package_of_another_language_parallel);
     RUN_TEST(update_repair_java_generated_class);
     RUN_TEST(update_repair_java_generated_class_parallel);
+    RUN_TEST(update_repair_csharp_member_type);
+    RUN_TEST(update_repair_csharp_member_type_parallel);
+    RUN_TEST(update_repair_csharp_parameters);
+    RUN_TEST(update_repair_csharp_parameters_parallel);
     RUN_TEST(update_repair_python);
     RUN_TEST(update_repair_python_parallel);
 }
