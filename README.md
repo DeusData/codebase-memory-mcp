@@ -337,6 +337,7 @@ The install script placed beside the binary is **reported, not deleted**: uninst
 - **Runtime observations**: `ingest_traces` adds observed call relationships from separately collected traces alongside static analysis; static call paths alone do not show what ran
 - **Call graph**: Resolves function calls across files and packages (import-aware, type-inferred)
 - **Dead code candidates**: use `query_graph` with `MATCH (f:Function) WHERE NOT EXISTS { (f)<-[:CALLS]-() } RETURN f.name, f.file_path` to find functions with no indexed `CALLS` callers (repeat for `Method` as needed). Check entry points, callbacks, dynamic dispatch, coverage gaps, and framework conventions before removing code. `search_graph(max_degree=0, exclude_entry_points=true)` finds isolated symbols instead: its degree includes both incoming and outgoing calls, references, and type relationships, so it omits uncalled functions that call other code.
+- **Costly loops**: functions and methods carry `orm_call_in_loop` (calls in the body of a loop that look like a database query), `linear_scan_in_loop` and `alloc_in_loop`. For N+1 query candidates, use `query_graph` with `MATCH (f) WHERE f.orm_call_in_loop > 0 AND f.is_test = false RETURN f.qualified_name, f.file_path, f.orm_call_in_loop ORDER BY f.orm_call_in_loop DESC LIMIT 20`. Calls are matched by name, so read the loop before changing it.
 - **Cypher-like queries**: `MATCH (f:Function)-[:CALLS]->(g) WHERE f.name = 'main' RETURN g.name`
 
 ### Search
