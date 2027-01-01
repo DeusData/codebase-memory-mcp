@@ -3818,8 +3818,10 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
     /* Parameters and locals own the JSX identifier before module/import
      * symbols.  They may still be callable at runtime, but without a graph
      * node for that lexical value we must fail closed instead of redirecting
-     * the tag to a same-named component definition. */
-    if (ts_scope_has_binding(ctx->current_scope, tag_name))
+     * the tag to a same-named component definition. A top-level constant of the
+     * file (`const App = () => ..`) is that definition. */
+    const CBMScope *owner = ts_scope_binding_owner(ctx->current_scope, tag_name);
+    if (owner && owner->parent)
         return;
 
     /* A sibling's nested arrow can be registered under this module's QN.
@@ -3843,6 +3845,9 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
         f = leaf && strcmp(leaf + 1, member) == 0 ? cbm_registry_lookup_func(ctx->registry, module)
                                                   : NULL;
     }
+    /* The definitions of an index file are named after its folder (ts_caller_scope). */
+    if (!f && !imported && ctx->caller_scope_qn)
+        f = cbm_registry_lookup_symbol(ctx->registry, ctx->caller_scope_qn, tag_name);
     if (!f) {
         ts_emit_unresolved_call_at(ctx, tag_name, "jsx_component_not_in_registry", tag);
     } else if (member != tag_name) {

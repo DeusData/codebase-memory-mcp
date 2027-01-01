@@ -728,6 +728,48 @@ TEST(usage_jsx_part_outside_of_functions_parallel) {
     PASS();
 }
 
+/* The CALLS and USAGE edges of a few files are exactly these, and no element gives a
+ * CALL_REFERENCE. Indexed on the sequential and on the parallel route. */
+static int et_tsx_edges(const EtFile *files, int n, const EtLink *calls, int ncalls,
+                        const EtLink *uses, int nuses) {
+    int ok = 1;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        EtProj lp;
+        cbm_store_t *store =
+            parallel ? et_index_parallel(&lp, files, n) : et_index_files(&lp, files, n);
+        ok = et_links_exact(store, lp.project, "CALLS", NULL, calls, ncalls) && ok;
+        ok = et_links_exact(store, lp.project, "USAGE", NULL, uses, nuses) && ok;
+        ok = et_links_exact(store, lp.project, "CALL_REFERENCE", NULL, NULL, 0) && ok;
+        et_cleanup(&lp, store);
+    }
+    return ok;
+}
+
+#define ET_COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+/* `const App = () => ..` at the top of a file is the definition that its elements name.
+ * A parameter or an inner constant of the name hides it, and an object is used. The
+ * definitions of an index file are named after its folder. */
+TEST(calls_jsx_of_the_files_own_constant) {
+    static const EtFile files[] = {
+        {"own.tsx", "const App = () => <i />;\nconst Obj = wrap(() => <i />);\n"
+                    "export function page() { return <App />; }\n"
+                    "export function object() { return <Obj />; }\n"
+                    "export function given(App: any) { return <App />; }\n"
+                    "export function inner() { const App = pick(); return <App />; }\n"},
+        {"site/index.tsx", "function Top() { return <i />; }\nconst Low = () => <i />;\n"
+                           "export function site() { return <Top />; }\n"
+                           "export function foot() { return <Low />; }\n"},
+        {"other.tsx", "export function App() { return <u />; }\n"},
+    };
+    static const EtLink calls[] = {{"own.tsx", "page", "own.tsx", "App"},
+                                   {"site/index.tsx", "site", "site/index.tsx", "Top"},
+                                   {"site/index.tsx", "foot", "site/index.tsx", "Low"}};
+    static const EtLink uses[] = {{"own.tsx", "object", "own.tsx", "Obj"}};
+    ASSERT_TRUE(et_tsx_edges(files, ET_COUNT(files), calls, 3, uses, 1));
+    PASS();
+}
+
 /* A bare element names what it uses. Where that is an object, as wrappers give one, no
  * call can be drawn, and the use stays. */
 TEST(usage_jsx_bare_element_without_a_call) {
@@ -3502,6 +3544,7 @@ SUITE(edge_types_probe) {
     RUN_TEST(usage_jsx_part_of_a_namespace_parallel);
     RUN_TEST(usage_jsx_part_outside_of_functions_sequential);
     RUN_TEST(usage_jsx_part_outside_of_functions_parallel);
+    RUN_TEST(calls_jsx_of_the_files_own_constant);
     RUN_TEST(usage_jsx_bare_element_without_a_call);
     RUN_TEST(graphql_route_keyed_by_operation_name_issue598);
     RUN_TEST(graphql_operation_identity_parser_issue598);
