@@ -459,7 +459,8 @@ cbm_svc_kind_t cbm_pipeline_java_http_kind(CBMLanguage lang, const CBMCall *call
         while (type && type > qn && type[-SKIP_ONE] != '.') {
             type--;
         }
-        return type && cbm_service_pattern_match(type) == CBM_SVC_HTTP ? fallback : CBM_SVC_NONE;
+        return type && cbm_service_pattern_match(type) == CBM_SVC_HTTP ? CBM_SVC_HTTP
+                                                                       : CBM_SVC_NONE;
     }
 
     /* A jar gives us no return signature for builder.build(). Match the

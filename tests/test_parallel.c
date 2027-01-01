@@ -4616,6 +4616,9 @@ TEST(parallel_java_http_calls_issue2668) {
         "  void ofSpringTest() { testRestTemplate.getForObject(\"/v1/orders\", String.class); }\n"
         "  void ofSpringSecurity() { oauthRestTemplate.getForObject(\"/v1/orders\", "
         "String.class); }\n"
+        "  void ofOtherName(TestRestTemplate rest, AcmeHttpClient api) {\n"
+        "    rest.getForObject(\"/v1/rest\", String.class);\n"
+        "    api.postForObject(\"/v1/api\", null, String.class); }\n"
         "  void ofVendor(AcmeHttpClient httpClient) {\n"
         "    httpClient.getForObject(\"/v1/orders\", String.class); }\n"
         "  void literal() { new RestTemplate().getForObject(\"/v1/orders\", String.class); }\n"
@@ -4677,6 +4680,8 @@ TEST(parallel_java_http_calls_issue2668) {
         {"Client.ofSpringTest", "__route__GET__/v1/orders"},
         {"Client.ofSpringSecurity", "__route__GET__/v1/orders"},
         {"Client.ofVendor", "__route__GET__/v1/orders"},
+        {"Client.ofOtherName", "__route__GET__/v1/rest"},
+        {"Client.ofOtherName", "__route__POST__/v1/api"},
         {"Client.param", "__route__GET__/v1/orders"},
         {"Client.local", "__route__GET__/v1/orders/{}"},
         {"Client.wrapper", "__route__GET__/v1/orders"},
