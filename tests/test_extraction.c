@@ -10523,6 +10523,40 @@ TEST(extract_go_struct_fields_have_nodes) {
     PASS();
 }
 
+/* `X, Y T` declares two fields, and `(p, q T, r U)` three results. */
+TEST(extract_go_names_of_one_type) {
+    CBMFileResult *r = extract("package fxf\n\n"
+                               "type Point struct {\n"
+                               "\tX, Y int // place\n"
+                               "\t_, Tag string\n"
+                               "}\n\n"
+                               "func Ends() (p, q Point, r error) { return }\n",
+                               CBM_LANG_GO, "t", "point.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(count_defs_with_label(r, "Field"), 3);
+    int checked = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->name, "X") == 0 || strcmp(d->name, "Y") == 0) {
+            ASSERT_STR_EQ(d->label, "Field");
+            ASSERT_STR_EQ(d->return_type, "int");
+            ASSERT_EQ(d->start_line, 4);
+            checked++;
+        } else if (strcmp(d->name, "Ends") == 0) {
+            ASSERT_NOT_NULL(d->return_types);
+            ASSERT_STR_EQ(d->return_types[0], "Point");
+            ASSERT_STR_EQ(d->return_types[1], "Point");
+            ASSERT_STR_EQ(d->return_types[2], "error");
+            ASSERT_NULL(d->return_types[3]);
+            checked++;
+        }
+    }
+    ASSERT_EQ(checked, 3);
+    ASSERT_TRUE(has_def(r, "Field", "Tag"));
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(java_imports) {
     CBMFileResult *r = extract(
         "import java.util.List;\nimport java.util.ArrayList;\nimport static java.lang.Math.PI;\n"
@@ -26059,6 +26093,7 @@ SUITE(extraction) {
     RUN_TEST(go_cgo_pseudo_import_dropped);
     RUN_TEST(bash_imports_are_sourced_files_only);
     RUN_TEST(extract_go_struct_fields_have_nodes);
+    RUN_TEST(extract_go_names_of_one_type);
     RUN_TEST(java_imports);
     RUN_TEST(rust_imports);
     RUN_TEST(c_imports);

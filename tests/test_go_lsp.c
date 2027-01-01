@@ -768,6 +768,32 @@ TEST(golsp_multi_value_comment_shifts_nothing) {
     PASS();
 }
 
+/* `first, second T` declares two fields, parameters or results of one type. */
+TEST(golsp_names_of_one_type) {
+    CBMFileResult *r =
+        extract_go("package main\n\n"
+                   "type Cart struct{}\n\nfunc (Cart) Pay() {}\n\n"
+                   "type Order struct{}\n\nfunc (*Order) Pay() {}\n\n"
+                   "type Shop struct {\n\tone Cart\n\tleft, right *Order\n\ta, b, c Cart\n}\n\n"
+                   "type Box[T any] struct {\n\tx, y Cart\n\tz T\n}\n\n"
+                   "func pair() (p, q Cart, o *Order) { return }\n\n"
+                   "func second(s Shop) { s.right.Pay() }\n\n"
+                   "func third(s *Shop) { s.c.Pay() }\n\n"
+                   "func generic(b Box[int]) { b.y.Pay() }\n\n"
+                   "func literal() {\n\tf := func() (p, q *Order) { return nil, nil }\n"
+                   "\t_, q := f()\n\tq.Pay()\n}\n\n"
+                   "func results() {\n\t_, q, o := pair()\n\tq.Pay()\n\to.Pay()\n}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(count_resolved(r, "second", "Order.Pay"), 1);
+    ASSERT_EQ(count_resolved(r, "third", "Cart.Pay"), 1);
+    ASSERT_EQ(count_resolved(r, "generic", "Cart.Pay"), 1);
+    ASSERT_EQ(count_resolved(r, "literal", "Order.Pay"), 1);
+    ASSERT_EQ(count_resolved(r, "results", "Cart.Pay"), 1);
+    ASSERT_EQ(count_resolved(r, "results", "Order.Pay"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* A function value in a multi-value declaration binds to its own name. */
 TEST(golsp_multi_value_declaration_callable) {
     CBMFileResult *r = extract_go("package main\n\n"
@@ -2141,6 +2167,7 @@ SUITE(go_lsp) {
     RUN_TEST(golsp_multi_value_declaration);
     RUN_TEST(golsp_multi_value_comment_shifts_nothing);
     RUN_TEST(golsp_multi_value_declaration_callable);
+    RUN_TEST(golsp_names_of_one_type);
     RUN_TEST(golsp_switch_init);
 
     /* Interface method dispatch variants */
