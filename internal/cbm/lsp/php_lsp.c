@@ -57,6 +57,8 @@ static void process_class_decl(PHPLSPContext *ctx, TSNode node);
 static const CBMType *php_substitute_template(CBMArena *arena, const CBMType *t,
                                               const char *const *param_names,
                                               const CBMType *const *args);
+static const CBMType *php_property_type(PHPLSPContext *ctx, const char *class_qn, const char *name);
+static bool php_exact(const CBMType *type);
 static const CBMType *eval_function_call_type(PHPLSPContext *ctx, TSNode call_node);
 static const CBMType *eval_member_call_type(PHPLSPContext *ctx, TSNode call_node);
 static const CBMType *eval_object_creation_type(PHPLSPContext *ctx, TSNode node);
@@ -418,9 +420,19 @@ static const CBMRegisteredType *lookup_type_with_project(PHPLSPContext *ctx, con
 enum { PHP_COPY_KEY_MAX = 512 };
 
 struct php_members {
-    CBMArena arena; /* orders and settled supertypes; dies with the file */
+    CBMArena arena;    /* orders and settled supertypes; dies with the file */
+    CBMArena *settled; /* where settled supertypes go: arena, or the shared registry's */
     CBMMemberOrders orders;
     CBMMemberWalker walker;
+    /* Property lookups: what a type declares for its readers (CBMPHPCrossRegistry
+     * field_keys), over the shared registry's settled types, so a parent in this file
+     * and one in another file answer alike. */
+    CBMMemberOrders field_orders;
+    CBMMemberWalker fields;
+    /* Method lookups over the steps the file sees without the shared registry
+     * (php_lin_in_view). */
+    CBMMemberOrders view_orders;
+    CBMMemberWalker view;
     CBMHashTable *copies; /* "<class>.<name>" -> a trait member reported on <class> */
 };
 
@@ -449,8 +461,8 @@ static const char *php_settle_spelling(PHPLSPContext *ctx, const char *self, con
  * leading `\`), found by the namespace and short name of the registered
  * types. Never by short name in another file's registry, never with the
  * caller's own prefixes: a trait that does not resolve that way is not KNOWN,
- * so a SOFT place (fx/vtrait). Parents keep the receiver path
- * (php_settle_spelling), as main resolves them. */
+ * so a SOFT place (fx/vtrait). A parent its declaring file qualified follows
+ * the same rule (php_settle_base). */
 
 /* "App\\Traits\\Greets" / "App.Traits.Greets" (a leading `\` ignored), lower
  * case and '.'-separated; with `ns`, ns + "." + name. */
@@ -640,6 +652,23 @@ static const char *php_settle_trait(PHPLSPContext *ctx, const char *self, const 
     return spelled;
 }
 
+/* A parent or interface. One its declaring file qualified (a leading `\`) names
+ * the type of that full name: no namesake of another namespace takes its place.
+ * A name of the global namespace has no row in the FQN table; it and a name
+ * that is not qualified are looked up as the file at hand spells them, and by
+ * exact name only where there is no such file (the shared registry). */
+static const char *php_settle_base(PHPLSPContext *ctx, const char *self, const char *spelled,
+                                   uint8_t *state) {
+    const char *name = spelled[0] == '\\' ? php_ns_to_dot(ctx->arena, spelled + 1) : spelled;
+    if (!name) {
+        *state = CBM_SUPER_UNRESOLVED;
+        return spelled;
+    }
+    bool full = name != spelled && strchr(name, '.');
+    return full || !ctx->module_qn ? php_settle_trait(ctx, self, name, state)
+                                   : php_settle_spelling(ctx, self, name, state);
+}
+
 /* PHP class names compare without case. */
 static bool php_same_name(const char *a, const char *b) {
     for (; *a && *b; a++, b++) {
@@ -707,15 +736,14 @@ static int php_settle_seeded(PHPLSPContext *ctx, CBMRegisteredType *t, CBMSupert
     while (t->embedded_types[n]) {
         n++;
     }
-    CBMSupertype *s =
-        (CBMSupertype *)cbm_arena_alloc(&ctx->members->arena, (size_t)(n > 0 ? n : 1) * sizeof(*s));
+    CBMSupertype *s = (CBMSupertype *)cbm_arena_alloc(ctx->members->settled,
+                                                      (size_t)(n > 0 ? n : 1) * sizeof(*s));
     if (!s) {
         return -1;
     }
     for (int i = 0; i < n; i++) {
         memset(&s[i], 0, sizeof(s[i]));
-        s[i].type_qn =
-            php_settle_spelling(ctx, t->qualified_name, t->embedded_types[i], &s[i].state);
+        s[i].type_qn = php_settle_base(ctx, t->qualified_name, t->embedded_types[i], &s[i].state);
         const CBMRegisteredType *pt = s[i].state == CBM_SUPER_KNOWN
                                           ? cbm_registry_lookup_type(ctx->registry, s[i].type_qn)
                                           : NULL;
@@ -733,7 +761,7 @@ static void php_settle_type(void *vctx, CBMRegisteredType *t) {
     if (!ctx || !ctx->members || !t || !t->qualified_name) {
         return;
     }
-    CBMArena *a = &ctx->members->arena;
+    CBMArena *a = ctx->members->settled;
     /* __call / __callStatic answer every name nobody declares. */
     if (cbm_registry_lookup_method(ctx->registry, t->qualified_name, "__call") ||
         cbm_registry_lookup_method(ctx->registry, t->qualified_name, "__callStatic")) {
@@ -761,7 +789,7 @@ static void php_settle_type(void *vctx, CBMRegisteredType *t) {
             if (s.type_qn && s.state == CBM_SUPER_UNRESOLVED) {
                 s.type_qn = s.kind == CBM_SUPER_TRAIT
                                 ? php_settle_trait(ctx, t->qualified_name, s.type_qn, &s.state)
-                                : php_settle_spelling(ctx, t->qualified_name, s.type_qn, &s.state);
+                                : php_settle_base(ctx, t->qualified_name, s.type_qn, &s.state);
             }
             /* One parent spelled twice (the class body and a PHPDoc tag) is one
              * parent. Only superclasses are compared: a repeated trait or
@@ -807,6 +835,60 @@ static void php_settle_type(void *vctx, CBMRegisteredType *t) {
     }
 }
 
+/* "<type QN>\n<property>", the key of CBMPHPCrossRegistry.field_keys. */
+static const char *php_field_key(CBMArena *a, const char *type_qn, const char *name, size_t len) {
+    return cbm_arena_sprintf(a, "%s\n%.*s", type_qn, (int)len, name);
+}
+
+/* CBMMemberField: the declared type as php_fields spells it. */
+static const CBMType *php_declared_field(void *vctx, const char *type_qn, const char *name) {
+    PHPLSPContext *ctx = (PHPLSPContext *)vctx;
+    const CBMPHPCrossRegistry *sh = ctx->shared_cross;
+    const char *key = php_field_key(ctx->arena, type_qn, name, strlen(name));
+    const char *type =
+        key ? php_fqn_table_get(sh->field_keys, sh->field_types, sh->field_mask, key) : NULL;
+    return type && type[0] ? cbm_type_named(ctx->arena, type) : NULL;
+}
+
+/* Whether the file's own registry holds the type: the file declares or imports it. */
+static bool php_in_view(const PHPLSPContext *ctx, const char *qn) {
+    const CBMTypeRegistry *reg = ctx->registry;
+    const CBMRegisteredType *t = qn ? cbm_registry_lookup_type(reg, qn) : NULL;
+    return t && t >= reg->types && t < reg->types + reg->type_count;
+}
+
+/* CBMLineariser: the order of `t` as far as the file sees it without the shared registry.
+ * Of a type in view it knows the traits, each with the members it declares itself, and the
+ * bases that are in view too; of a class it declares, every base. The rest are places
+ * nobody can see. */
+static bool php_lin_in_view(CBMMemberOrders *o, const CBMRegisteredType *t, int side,
+                            CBMMemberSteps *out) {
+    const PHPLSPContext *ctx = (const PHPLSPContext *)o->prepare_ctx;
+    const CBMMemberStep *steps = NULL;
+    int count = 0;
+    /* Settles a type of this file's registry, once. */
+    (void)cbm_member_orders_get(&ctx->members->orders, t->qualified_name, side, &steps, &count);
+    CBMRegisteredType seen = *t;
+    if (t->supertype_count > 0) {
+        CBMSupertype *bases =
+            (CBMSupertype *)cbm_arena_alloc(o->arena, (size_t)t->supertype_count * sizeof(*bases));
+        if (!bases) {
+            return false;
+        }
+        bool view = php_in_view(ctx, t->qualified_name);
+        bool here = php_declared_here(ctx, t->qualified_name);
+        for (int i = 0; i < t->supertype_count; i++) {
+            bases[i] = t->supertypes[i];
+            if (!view || (!here && bases[i].kind != CBM_SUPER_TRAIT &&
+                          !php_in_view(ctx, bases[i].type_qn))) {
+                bases[i].state = CBM_SUPER_UNRESOLVED;
+            }
+        }
+        seen.supertypes = bases;
+    }
+    return cbm_lin_own_traits_parent(o, &seen, side, out);
+}
+
 void php_members_begin(PHPLSPContext *ctx, CBMTypeRegistry *reg) {
     if (!ctx || !reg || ctx->members) {
         return;
@@ -817,10 +899,23 @@ void php_members_begin(PHPLSPContext *ctx, CBMTypeRegistry *reg) {
         return;
     }
     cbm_arena_init(&m->arena);
+    m->settled = &m->arena;
     cbm_member_orders_init(&m->orders, reg, cbm_lin_own_traits_parent, &m->arena);
     m->orders.prepare = php_settle_type;
     m->orders.prepare_ctx = ctx;
     cbm_member_walker_init(&m->walker, &m->orders);
+    if (ctx->shared_cross) {
+        cbm_member_orders_init(&m->field_orders, &ctx->shared_cross->reg, cbm_lin_own_traits_parent,
+                               &m->arena);
+        cbm_member_walker_init(&m->fields, &m->field_orders);
+        m->fields.field = php_declared_field;
+        m->fields.field_ctx = ctx;
+        cbm_member_orders_init(&m->view_orders, reg, php_lin_in_view, &m->arena);
+        m->view_orders.prepare_ctx = ctx;
+        cbm_member_walker_init(&m->view, &m->view_orders);
+        m->view.local = php_local_type;
+        m->view.local_ctx = ctx;
+    }
     /* path_local: a type on a trait's `use` path counts as this file's. The
      * walker lives for this file only, so the predicate is fixed for it. */
     m->walker.local = php_local_type;
@@ -828,15 +923,41 @@ void php_members_begin(PHPLSPContext *ctx, CBMTypeRegistry *reg) {
     ctx->members = m;
 }
 
+/* Settles the supertypes of every type of the project once, before the shared registry
+ * is sealed. The member lookup of a file settles only the types of the file's
+ * own registry; a chain that goes on through a shared type (a grandparent in a
+ * third file) reads what is settled here. The library's types, the first `library` ones,
+ * stay as they are: what such a type lacks itself is not looked for further up, and the
+ * row that says so rules out a method of the project. Limit: a class without a namespace has no
+ * row in the FQN table, so a chain ends at such a parent, and a property whose type
+ * is such a class has no type for other files. */
+static void php_settle_shared(CBMArena *arena, CBMPHPCrossRegistry *sh, int library) {
+    PHPLSPContext ctx;
+    php_lsp_init(&ctx, arena, NULL, 0, &sh->reg, NULL, NULL);
+    ctx.shared_cross = sh;
+    struct php_members m;
+    memset(&m, 0, sizeof(m));
+    m.settled = arena;
+    ctx.members = &m;
+    for (int i = library; i < sh->reg.type_count; i++) {
+        CBM_LSP_WORK(1 + sh->reg.types[i].supertype_count);
+        php_settle_type(&ctx, &sh->reg.types[i]);
+    }
+}
+
 void php_members_end(PHPLSPContext *ctx) {
     struct php_members *m = ctx ? ctx->members : NULL;
     if (!m) {
         return;
     }
-    if (m->copies) {
-        cbm_ht_free(m->copies);
-    }
+    cbm_ht_free(m->copies);
     cbm_member_walker_free(&m->walker);
+    if (m->field_orders.reg) {
+        cbm_member_walker_free(&m->fields);
+        cbm_member_orders_free(&m->field_orders);
+        cbm_member_walker_free(&m->view);
+        cbm_member_orders_free(&m->view_orders);
+    }
     cbm_member_orders_free(&m->orders);
     cbm_arena_destroy(&m->arena);
     cbm_free(CBM_MEM_CLASS_RESOLVE, m);
@@ -896,11 +1017,58 @@ static const CBMRegisteredFunc *php_mixin_member(PHPLSPContext *ctx, const CBMMe
     return rf;
 }
 
+/* With the whole project at hand: whether a QN is a library's. One of the project starts
+ * with the project's name, as the file's own module QN does. */
+static bool php_library_qn(const PHPLSPContext *ctx, const char *qn) {
+    if (!ctx->shared_cross || !ctx->module_qn || !qn) {
+        return false;
+    }
+    size_t project = strcspn(ctx->module_qn, ".");
+    return strncmp(qn, ctx->module_qn, project) != 0 || qn[project] != '.';
+}
+
+/* `type`, marked as learned through another file when `learned`. A declared type is an upper
+ * bound, and a project class below a library's type may have the method it lacks. The file
+ * at hand alone would not have typed such a receiver, so a call on a marked library type
+ * says nothing (resolve_member_call) and keeps its name lookup. The mark goes on to what
+ * is read or returned through the value. */
+static const CBMType *php_learned(PHPLSPContext *ctx, bool learned, const CBMType *type) {
+    if (!learned || !type || type->learned || type->kind == CBM_TYPE_UNKNOWN) {
+        return type;
+    }
+    CBMType *marked = (CBMType *)cbm_arena_alloc(ctx->arena, sizeof(*marked));
+    if (!marked) {
+        return cbm_type_unknown();
+    }
+    *marked = *type;
+    marked->learned = true;
+    return marked;
+}
+
+/* A hit this engine draws (the rules are at its use in php_find_method). */
+static bool php_drawn_hit(const CBMMemberHit *hit) {
+    return hit->place != CBM_MW_PLACE_MIXIN || !hit->via_qn || hit->prefix_complete ||
+           (!hit->renamed && hit->path_local);
+}
+
+/* Whether the shared registry was needed to find `hit` from `t`: the same lookup over the
+ * steps in the file's view does not draw the same member. */
+static bool php_hit_elsewhere(PHPLSPContext *ctx, const CBMRegisteredType *t,
+                              const CBMMemberQuery *q, const CBMMemberHit *hit) {
+    if (!ctx->shared_cross || php_library_qn(ctx, t->qualified_name)) {
+        return false;
+    }
+    CBMMemberHit seen;
+    return cbm_member_lookup(&ctx->members->view, q, &seen) != CBM_MW_FOUND ||
+           seen.func != hit->func || !php_drawn_hit(&seen);
+}
+
 const CBMRegisteredFunc *php_find_method(PHPLSPContext *ctx, const char *class_qn,
                                          const char *method_name) {
     if (!ctx || !class_qn || !method_name) {
         return NULL;
     }
+    ctx->found_elsewhere = false;
     /* The receiver's own member under the spelling it was named by. */
     const CBMRegisteredFunc *f = cbm_registry_lookup_method(ctx->registry, class_qn, method_name);
     if (f) {
@@ -929,6 +1097,7 @@ const CBMRegisteredFunc *php_find_method(PHPLSPContext *ctx, const char *class_q
     if (cbm_member_lookup(&ctx->members->walker, &q, &hit) != CBM_MW_FOUND || !hit.func) {
         return NULL;
     }
+    ctx->found_elsewhere = php_hit_elsewhere(ctx, t, &q, &hit);
     /* What the PHP engine draws from a FOUND (the walk never decides; this is
      * the one place this engine does):
      *  - a proven hit (prefix_complete) is drawn: the member's own function,
@@ -950,13 +1119,68 @@ const CBMRegisteredFunc *php_find_method(PHPLSPContext *ctx, const char *class_q
      *  - what the walk adds beyond the deleted lookup (an alias, a `use` path
      *    through a type of another file) gives nothing when only possible:
      *    the call keeps the pipeline's other rules. */
-    if (hit.place == CBM_MW_PLACE_MIXIN && hit.via_qn) {
-        if (!hit.prefix_complete && (hit.renamed || !hit.path_local)) {
+    if (!php_drawn_hit(&hit)) {
+        return NULL;
+    }
+    return hit.place == CBM_MW_PLACE_MIXIN && hit.via_qn ? php_mixin_member(ctx, &hit, method_name)
+                                                         : hit.func;
+}
+
+/* The QN a class is registered under: the name at hand may still be the one of its
+ * namespace (`App.Models.User`). That name itself when nothing is registered. */
+static const char *php_registered_qn(PHPLSPContext *ctx, const char *class_qn) {
+    const CBMRegisteredType *t = cbm_registry_lookup_type(ctx->registry, class_qn);
+    t = t ? t : lookup_type_with_project(ctx, class_qn);
+    return t && t->qualified_name ? t->qualified_name : class_qn;
+}
+
+/* The type of property `name` on a value of class `class_qn`: what the class declares
+ * as its own file reads it, else what it or a trait or parent declares for other types,
+ * wherever that stands. PHP keeps a redeclared property's type, so a place the walk
+ * could not see changes nothing. What another place declares is marked (php_learned), and
+ * a library's type from there is left out: it names no target in the project. */
+static const CBMType *php_property_type(PHPLSPContext *ctx, const char *class_qn,
+                                        const char *name) {
+    const CBMRegisteredType *t = cbm_registry_lookup_type(ctx->registry, class_qn);
+    if (!t) {
+        t = lookup_type_with_project(ctx, class_qn);
+    }
+    if (!t) {
+        return NULL;
+    }
+    for (int i = 0; t->field_types && t->field_names && t->field_names[i]; i++) {
+        if (strcmp(t->field_names[i], name) == 0) {
+            return t->field_types[i];
+        }
+    }
+    if (!ctx->members || !ctx->shared_cross || !t->qualified_name) {
+        return NULL;
+    }
+    CBMMemberQuery q;
+    memset(&q, 0, sizeof(q));
+    q.reg = &ctx->shared_cross->reg;
+    q.lang = CBM_LANG_PHP;
+    q.type_qn = t->qualified_name;
+    q.name = name;
+    q.member_kind = CBM_MW_MEMBER_FIELD;
+    q.overloads = CBM_MW_HIDE_BY_NAME;
+    CBMMemberHit hit;
+    if (cbm_member_lookup(&ctx->members->fields, &q, &hit) != CBM_MW_FOUND || !hit.field_type) {
+        return NULL;
+    }
+    const char *spelled = hit.field_type->data.named.qualified_name;
+    if (spelled[0] == '-') {
+        /* A trait's private property: of the class that uses the trait, not of its
+         * children. */
+        if (!hit.via_qn || strcmp(hit.via_qn, t->qualified_name) != 0) {
             return NULL;
         }
-        return php_mixin_member(ctx, &hit, method_name);
+        spelled++;
     }
-    return hit.func;
+    const CBMRegisteredType *named = php_fqn_type(ctx, spelled); /* the project's only */
+    return named && named->qualified_name
+               ? php_learned(ctx, true, cbm_type_named(ctx->arena, named->qualified_name))
+               : NULL;
 }
 
 /* Detect a __call / __callStatic on a class chain. */
@@ -1441,7 +1665,7 @@ const CBMType *php_eval_expr_type(PHPLSPContext *ctx, TSNode node) {
             /* Strip leading $. */
             const char *name = (t[0] == '$') ? t + 1 : t;
             if (strcmp(name, "this") == 0) {
-                if (ctx->enclosing_class_qn) {
+                if (ctx->enclosing_class_qn && !ctx->this_untyped) {
                     result = cbm_type_named(ctx->arena, ctx->enclosing_class_qn);
                 }
             } else {
@@ -1567,6 +1791,7 @@ const CBMType *php_eval_expr_type(PHPLSPContext *ctx, TSNode node) {
                         result = args[1];
                     else if (n >= 1 && args[0])
                         result = args[0];
+                    result = php_learned(ctx, recv->learned, result);
                 }
             } else if (recv && recv->kind == CBM_TYPE_NAMED) {
                 /* offsetGet on a registered ArrayAccess-like class. */
@@ -1575,14 +1800,16 @@ const CBMType *php_eval_expr_type(PHPLSPContext *ctx, TSNode node) {
                 if (og && og->signature && og->signature->kind == CBM_TYPE_FUNC &&
                     og->signature->data.func.return_types &&
                     og->signature->data.func.return_types[0]) {
-                    result = og->signature->data.func.return_types[0];
+                    result = php_learned(ctx, recv->learned || ctx->found_elsewhere,
+                                         og->signature->data.func.return_types[0]);
                 }
             }
         }
     } else if (strcmp(kind, "match_expression") == 0) {
         /* match($v) { ... => arm1, default => arm2 } — result is the
          * union of arm result expressions. We take the first arm result
-         * with a known type, falling back to UNKNOWN. */
+         * with a known type, one the file knows itself before a marked one
+         * (php_learned), falling back to UNKNOWN. */
         uint32_t nc = ts_node_child_count(node);
         for (uint32_t i = 0; i < nc; i++) {
             TSNode c = ts_node_child(node, i);
@@ -1617,16 +1844,19 @@ const CBMType *php_eval_expr_type(PHPLSPContext *ctx, TSNode node) {
                     if (ts_node_is_null(val))
                         continue;
                     const CBMType *t = php_eval_expr_type(ctx, val);
-                    if (t && t->kind != CBM_TYPE_UNKNOWN) {
+                    bool first = result->kind == CBM_TYPE_UNKNOWN;
+                    if (t && t->kind != CBM_TYPE_UNKNOWN && (first || php_exact(t))) {
                         result = t;
-                        goto match_done;
+                        if (!t->learned)
+                            goto match_done;
                     }
                 }
             }
         }
     match_done:;
     } else if (strcmp(kind, "conditional_expression") == 0) {
-        /* $a ? $b : $c — result is type of $b (preferred) or $c. */
+        /* $a ? $b : $c — result is type of $b (preferred) or $c, and of $c where only
+         * that one is known to the file itself (php_learned). */
         TSNode then_n = ts_node_child_by_field_name(node, "body", 4);
         TSNode else_n = ts_node_child_by_field_name(node, "alternative", 11);
         if (ts_node_is_null(then_n) || ts_node_is_null(else_n)) {
@@ -1639,9 +1869,10 @@ const CBMType *php_eval_expr_type(PHPLSPContext *ctx, TSNode node) {
                 result = t;
             }
         }
-        if ((!result || result->kind == CBM_TYPE_UNKNOWN) && !ts_node_is_null(else_n)) {
+        bool first = !result || result->kind == CBM_TYPE_UNKNOWN;
+        if ((first || result->learned) && !ts_node_is_null(else_n)) {
             const CBMType *t = php_eval_expr_type(ctx, else_n);
-            if (t && t->kind != CBM_TYPE_UNKNOWN)
+            if (t && t->kind != CBM_TYPE_UNKNOWN && (first || php_exact(t)))
                 result = t;
         }
     } else if (strcmp(kind, "encapsed_string") == 0 || strcmp(kind, "string") == 0 ||
@@ -1663,22 +1894,11 @@ const CBMType *php_eval_expr_type(PHPLSPContext *ctx, TSNode node) {
         TSNode field = ts_node_child_by_field_name(node, "name", 4);
         if (!ts_node_is_null(obj) && !ts_node_is_null(field)) {
             const CBMType *recv = php_eval_expr_type(ctx, obj);
-            if (recv && recv->kind == CBM_TYPE_NAMED) {
-                char *fname = php_node_text(ctx, field);
-                const CBMRegisteredType *t =
-                    cbm_registry_lookup_type(ctx->registry, recv->data.named.qualified_name);
-                if (!t)
-                    t = lookup_type_with_project(ctx, recv->data.named.qualified_name);
-                if (t && t->field_names && fname) {
-                    for (int i = 0; t->field_names[i]; i++) {
-                        if (strcmp(t->field_names[i], fname) == 0) {
-                            if (t->field_types && t->field_types[i]) {
-                                result = t->field_types[i];
-                            }
-                            break;
-                        }
-                    }
-                }
+            char *fname = php_node_text(ctx, field);
+            if (recv && recv->kind == CBM_TYPE_NAMED && fname) {
+                result =
+                    php_learned(ctx, recv->learned,
+                                php_property_type(ctx, recv->data.named.qualified_name, fname));
             }
         }
     }
@@ -1792,6 +2012,7 @@ static const CBMType *eval_member_call_type(PHPLSPContext *ctx, TSNode call_node
         return cbm_type_unknown();
 
     const char *class_qn = NULL;
+    bool learned = false;
     if (is_static) {
         if (!ts_node_is_null(recv_node)) {
             char *cls = php_node_text(ctx, recv_node);
@@ -1812,11 +2033,13 @@ static const CBMType *eval_member_call_type(PHPLSPContext *ctx, TSNode call_node
         } else if (recv_type && recv_type->kind == CBM_TYPE_TEMPLATE) {
             class_qn = recv_type->data.template_type.template_name;
         }
+        learned = recv_type && recv_type->learned;
         if (recv_type && recv_type->kind == CBM_TYPE_TEMPLATE) {
             /* Apply generic substitution to method return type. */
             const CBMRegisteredFunc *f = php_find_method(ctx, class_qn, method_name);
             if (!f || !f->signature)
                 return cbm_type_unknown();
+            learned = learned || ctx->found_elsewhere;
             const CBMType *sig = f->signature;
             if (sig->kind == CBM_TYPE_FUNC && sig->data.func.return_types &&
                 sig->data.func.return_types[0]) {
@@ -1824,11 +2047,13 @@ static const CBMType *eval_member_call_type(PHPLSPContext *ctx, TSNode call_node
                 if (!rt)
                     rt = lookup_type_with_project(ctx, class_qn);
                 if (rt && rt->type_param_names && recv_type->data.template_type.template_args) {
-                    return php_substitute_template(ctx->arena, sig->data.func.return_types[0],
-                                                   rt->type_param_names,
-                                                   recv_type->data.template_type.template_args);
+                    return php_learned(
+                        ctx, learned,
+                        php_substitute_template(ctx->arena, sig->data.func.return_types[0],
+                                                rt->type_param_names,
+                                                recv_type->data.template_type.template_args));
                 }
-                return sig->data.func.return_types[0];
+                return php_learned(ctx, learned, sig->data.func.return_types[0]);
             }
             return cbm_type_unknown();
         }
@@ -1842,7 +2067,7 @@ static const CBMType *eval_member_call_type(PHPLSPContext *ctx, TSNode call_node
     const CBMType *sig = f->signature;
     if (sig->kind == CBM_TYPE_FUNC && sig->data.func.return_types &&
         sig->data.func.return_types[0]) {
-        return sig->data.func.return_types[0];
+        return php_learned(ctx, learned || ctx->found_elsewhere, sig->data.func.return_types[0]);
     }
     return cbm_type_unknown();
 }
@@ -2023,6 +2248,12 @@ static void emit_unresolved(PHPLSPContext *ctx, const char *expr_text, const cha
 
 /* ── statement-level scope binding ──────────────────────────────── */
 
+/* Whether a class the file itself knows: no marked type (php_learned) takes its place. */
+static bool php_exact(const CBMType *type) {
+    return type && !type->learned &&
+           (type->kind == CBM_TYPE_NAMED || type->kind == CBM_TYPE_TEMPLATE);
+}
+
 /* Recognise `$x = new Foo(...)` / `$x = Foo::create()` etc. and bind the LHS. */
 static void process_assignment(PHPLSPContext *ctx, TSNode node) {
     TSNode lhs = ts_node_child_by_field_name(node, "left", 4);
@@ -2048,6 +2279,10 @@ static void process_assignment(PHPLSPContext *ctx, TSNode node) {
                 (existing->kind == CBM_TYPE_NAMED || existing->kind == CBM_TYPE_TEMPLATE)) {
                 return;
             }
+        }
+        /* A marked type is an upper bound: it adds nothing to a class the file knows. */
+        if (rhs_type->learned && php_exact(cbm_scope_lookup(ctx->current_scope, name))) {
+            return;
         }
         cbm_scope_bind(ctx->current_scope, name, rhs_type);
     }
@@ -2125,6 +2360,7 @@ static void process_foreach(PHPLSPContext *ctx, TSNode node) {
                     elem_type = args[1];
                 else if (n >= 1 && args[0])
                     elem_type = args[0];
+                elem_type = php_learned(ctx, it_type->learned, elem_type);
             }
         } else if (it_type && it_type->kind == CBM_TYPE_NAMED) {
             const CBMRegisteredFunc *cur =
@@ -2133,7 +2369,8 @@ static void process_foreach(PHPLSPContext *ctx, TSNode node) {
                 cur->signature->data.func.return_types &&
                 cur->signature->data.func.return_types[0] &&
                 cur->signature->data.func.return_types[0]->kind != CBM_TYPE_UNKNOWN) {
-                elem_type = cur->signature->data.func.return_types[0];
+                elem_type = php_learned(ctx, it_type->learned || ctx->found_elsewhere,
+                                        cur->signature->data.func.return_types[0]);
             }
         }
     }
@@ -2147,6 +2384,10 @@ static void process_foreach(PHPLSPContext *ctx, TSNode node) {
             continue;
         const char *name = (t[0] == '$') ? t + 1 : t;
         const CBMType *bind_type = (i == loop_var_count - 1) ? elem_type : cbm_type_unknown();
+        /* No marked type over a class the file knows. The loop puts another object in the
+         * variable, so that class does not stay either. */
+        if (bind_type->learned && php_exact(cbm_scope_lookup(ctx->current_scope, name)))
+            bind_type = cbm_type_unknown();
         cbm_scope_bind(ctx->current_scope, name, bind_type);
     }
 }
@@ -2316,6 +2557,12 @@ static void resolve_member_call(PHPLSPContext *ctx, TSNode call, CBMResolvedKind
     }
     if (!class_qn)
         return; /* unknown receiver; defer */
+    if (recv->learned) {
+        const CBMRegisteredType *t =
+            cbm_registry_lookup_type(ctx->registry, php_registered_qn(ctx, class_qn));
+        if (!t || php_library_qn(ctx, t->qualified_name))
+            return; /* only a bound (php_learned); defer */
+    }
     const CBMRegisteredFunc *f = php_find_method(ctx, class_qn, method_name);
     if (f) {
         const char *strategy = (f->receiver_type && strcmp(f->receiver_type, class_qn) == 0)
@@ -2377,7 +2624,15 @@ static void resolve_static_call(PHPLSPContext *ctx, TSNode call, CBMResolvedKind
         return;
 
     const CBMRegisteredFunc *f = php_find_method(ctx, class_qn, method_name);
-    if (f) {
+    /* A library's method has no node. Found through a project class of another file, the
+     * row names that class (php_static_unindexed), which is the proof against a namesake.
+     * A class of this file, `static::` above all, may have a class below that declares the
+     * method: its call keeps the name lookup. */
+    const char *registered = php_registered_qn(ctx, class_qn);
+    bool own = php_declared_here(ctx, registered);
+    bool inherited_from_library =
+        f && !own && php_library_qn(ctx, f->qualified_name) && !php_library_qn(ctx, registered);
+    if (f && !inherited_from_library) {
         emit_resolved_kind(ctx, f->qualified_name, strategy, 0.95f, kind);
         return;
     }
@@ -2391,8 +2646,9 @@ static void resolve_static_call(PHPLSPContext *ctx, TSNode call, CBMResolvedKind
                                   0.95f, method_name, kind);
         return;
     }
-    /* Facade detection: class has __callStatic in its chain. */
-    if (magic_static) {
+    /* Facade detection: class has __callStatic in its chain. A library's leads out
+     * of the project (emit_external_or_unindexed). */
+    if (magic_static && (own || !php_library_qn(ctx, magic_static->qualified_name))) {
         emit_resolved_kind(ctx, cbm_arena_sprintf(ctx->arena, "%s.%s", class_qn, method_name),
                            "php_dynamic_unresolved", 0.10f, kind);
         return;
@@ -2405,7 +2661,8 @@ static void resolve_static_call(PHPLSPContext *ctx, TSNode call, CBMResolvedKind
     }
     /* Class resolved (e.g., from a `use` clause), method unknown — emit
      * synthetic resolved call so the pipeline bridge can suppress the
-     * unified extractor's name-fallback misroute. */
+     * unified extractor's name-fallback misroute. `X::m()` runs X's m, whatever
+     * a class below X declares, so here the named class is no upper bound. */
     emit_external_or_unindexed(ctx, class_qn, method_name, "php_static_unindexed", kind);
 }
 
@@ -2936,7 +3193,11 @@ static void php_resolve_calls_in_node_inner(PHPLSPContext *ctx, TSNode node) {
         strcmp(kind, "function_static_declaration") == 0 ||
         strcmp(kind, "method_declaration") == 0 || strcmp(kind, "anonymous_function") == 0 ||
         strcmp(kind, "arrow_function") == 0) {
+        /* A method met here is an anonymous class's, and so is its `$this`. */
+        bool saved_untyped = ctx->this_untyped;
+        ctx->this_untyped = saved_untyped || strcmp(kind, "method_declaration") == 0;
         process_function_like(ctx, node);
+        ctx->this_untyped = saved_untyped;
         return;
     }
 
@@ -5108,10 +5369,9 @@ static void php_settle_declared(PHPLSPContext *ctx, CBMRegisteredType *rt,
                     continue;
                 }
                 uint8_t state = 0;
-                const char *qn =
-                    r->kind == CBM_SUPER_TRAIT
-                        ? php_settle_trait(ctx, rt->qualified_name, r->type_qn, &state)
-                        : php_settle_spelling(ctx, rt->qualified_name, r->type_qn, &state);
+                const char *qn = r->kind == CBM_SUPER_TRAIT
+                                     ? php_settle_trait(ctx, rt->qualified_name, r->type_qn, &state)
+                                     : php_settle_base(ctx, rt->qualified_name, r->type_qn, &state);
                 if (state != CBM_SUPER_UNRESOLVED) {
                     s.type_qn = qn;
                     s.state = state;
@@ -5522,6 +5782,48 @@ static const char **php_split_pipe(CBMArena *arena, const char *text) {
     return out;
 }
 
+/* The next "name:type" of a CBMDefTypeFacts.php_fields list from *at on: where it
+ * starts, the length of its name and of the whole. NULL at the end. */
+static const char *php_next_field(const char **at, size_t *name, size_t *len) {
+    while (*at && **at) {
+        const char *p = *at;
+        *len = strcspn(p, "|");
+        *at = p + *len + (p[*len] == '|' ? 1 : 0);
+        const char *colon = memchr(p, ':', *len);
+        if (colon && colon > p) {
+            CBM_LSP_WORK(1);
+            *name = (size_t)(colon - p);
+            return p;
+        }
+    }
+    return NULL;
+}
+
+/* The names in such a list, NULL-terminated; NULL for none. */
+static const char **php_field_names(CBMArena *arena, const char *fields) {
+    int cap = 0;
+    for (const char *p = fields; p && *p; p++) {
+        cap += *p == ':';
+    }
+    const char **names =
+        cap ? (const char **)cbm_arena_alloc(arena, (size_t)(cap + 1) * sizeof(*names)) : NULL;
+    if (!names) {
+        return NULL;
+    }
+    int count = 0;
+    size_t name = 0;
+    size_t len = 0;
+    for (const char *p = php_next_field(&fields, &name, &len); p;
+         p = php_next_field(&fields, &name, &len)) {
+        const char *copy = cbm_arena_strndup(arena, p, name);
+        if (copy) {
+            names[count++] = copy;
+        }
+    }
+    names[count] = NULL;
+    return names;
+}
+
 /* Build a registry from caller-supplied CBMLSPDef[] — covers both the source
  * file's own defs and cross-file referenced defs. PHP labels recognised:
  * Class / Interface / Trait / Enum / Type for types; Function / Method for
@@ -5557,9 +5859,9 @@ void cbm_php_register_lsp_defs(CBMArena *arena, CBMArena *idx_arena, CBMTypeRegi
             size_t nk = kinds ? strlen(kinds) : 0;
             int count = 0;
             while (entries && entries[count]) {
-                /* A trait stays as its declaring file qualified it (a leading
-                 * `\`, php_settle_trait); a base is read as main reads it. */
-                if (!((size_t)count < nk && kinds[count] == 't')) {
+                /* A trait or base stays as its declaring file qualified it (a
+                 * leading `\`, php_settle_trait and php_settle_base). */
+                if (!((size_t)count < nk && kinds[count] == 't') && entries[count][0] != '\\') {
                     entries[count] = php_ns_to_dot(arena, entries[count]);
                 }
                 count++;
@@ -5572,6 +5874,8 @@ void cbm_php_register_lsp_defs(CBMArena *arena, CBMArena *idx_arena, CBMTypeRegi
             if (d->method_names_str && d->method_names_str[0]) {
                 rt.method_names = php_split_pipe(arena, d->method_names_str);
             }
+            /* Names only: their types are in the shared registry's field table. */
+            rt.field_names = php_field_names(arena, d->field_defs);
             cbm_registry_add_type(reg, rt);
         }
     }
@@ -5654,6 +5958,14 @@ void cbm_php_register_lsp_defs(CBMArena *arena, CBMArena *idx_arena, CBMTypeRegi
             cbm_registry_add_func(reg, rf);
         }
     }
+}
+
+/* An import edge ends at a File node. That QN names no type: a use bound to it
+ * hides the declaration's own spelling, which the FQN table resolves. */
+static bool php_names_file(const char *qn) {
+    static const char suffix[] = ".__file__";
+    size_t len = strlen(qn);
+    return len >= sizeof(suffix) - 1 && strcmp(qn + len - (sizeof(suffix) - 1), suffix) == 0;
 }
 
 static int php_pipeline_use_kind(CBMImportKind kind) {
@@ -5744,11 +6056,31 @@ static bool php_def_is_type_label(const char *label) {
                      strcmp(label, "Trait") == 0 || strcmp(label, "Enum") == 0);
 }
 
+/* The properties a type declares for its readers: their number, and with `sh` each one
+ * into the field table under its type. */
+static int php_each_field(CBMArena *arena, CBMPHPCrossRegistry *sh, const CBMLSPDef *d) {
+    int count = 0;
+    size_t name = 0;
+    size_t len = 0;
+    const char *at = d->field_defs;
+    for (const char *p = php_next_field(&at, &name, &len); p;
+         p = php_next_field(&at, &name, &len)) {
+        count++;
+        if (sh) {
+            php_fqn_table_add(sh->field_keys, sh->field_types, sh->field_mask,
+                              php_field_key(arena, d->qualified_name, p, name),
+                              cbm_arena_strndup(arena, p + name + 1, len - name - 1));
+        }
+    }
+    return count;
+}
+
 CBMPHPCrossRegistry *cbm_php_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, int def_count) {
     if (!arena) {
         return NULL;
     }
     int php_count = 0;
+    int field_count = 0;
     int ns_type_count = 0;
     int ns_func_count = 0;
     for (int i = 0; defs && i < def_count; i++) {
@@ -5757,6 +6089,9 @@ CBMPHPCrossRegistry *cbm_php_build_cross_registry(CBMArena *arena, CBMLSPDef *de
             continue;
         }
         php_count++;
+        if (d->qualified_name && php_def_is_type_label(d->label)) {
+            field_count += php_each_field(arena, NULL, d);
+        }
         if (d->namespace_name && d->namespace_name[0] && d->short_name && d->short_name[0] &&
             d->qualified_name) {
             if (php_def_is_type_label(d->label)) {
@@ -5773,6 +6108,7 @@ CBMPHPCrossRegistry *cbm_php_build_cross_registry(CBMArena *arena, CBMLSPDef *de
     memset(sh, 0, sizeof(*sh));
     cbm_registry_init(&sh->reg, arena);
     cbm_php_stdlib_register(&sh->reg, arena);
+    int library = sh->reg.type_count;
 
     CBMLSPDef *php_defs = NULL;
     int n = 0;
@@ -5792,12 +6128,17 @@ CBMPHPCrossRegistry *cbm_php_build_cross_registry(CBMArena *arena, CBMLSPDef *de
 
     if (!php_fqn_table_init(arena, ns_type_count, &sh->type_fqn_keys, &sh->type_fqn_qns,
                             &sh->type_fqn_mask) ||
+        !php_fqn_table_init(arena, field_count, &sh->field_keys, &sh->field_types,
+                            &sh->field_mask) ||
         !php_fqn_table_init(arena, ns_func_count, &sh->func_fqn_keys, &sh->func_fqn_qns,
                             &sh->func_fqn_mask)) {
         return NULL;
     }
     for (int i = 0; i < n; i++) {
         const CBMLSPDef *d = &php_defs[i];
+        if (d->qualified_name && php_def_is_type_label(d->label)) {
+            (void)php_each_field(arena, sh, d);
+        }
         if (!d->namespace_name || !d->namespace_name[0] || !d->short_name || !d->short_name[0] ||
             !d->qualified_name) {
             continue;
@@ -5812,6 +6153,7 @@ CBMPHPCrossRegistry *cbm_php_build_cross_registry(CBMArena *arena, CBMLSPDef *de
                               d->qualified_name);
         }
     }
+    php_settle_shared(arena, sh, library);
     sh->reg.read_only = true;
     return sh;
 }
@@ -5887,7 +6229,8 @@ static void php_run_cross_impl(CBMArena *arena, const char *source, int source_l
         }
     } else {
         for (int i = 0; i < import_count; i++) {
-            if (import_names && import_qns && import_names[i] && import_qns[i]) {
+            if (import_names && import_qns && import_names[i] && import_qns[i] &&
+                !php_names_file(import_qns[i])) {
                 php_lsp_add_use(&ctx, import_names[i], import_qns[i], CBM_PHP_USE_CLASS);
             }
         }

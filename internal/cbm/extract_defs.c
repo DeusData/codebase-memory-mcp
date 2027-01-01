@@ -5758,6 +5758,165 @@ static void php_use_list_rules(CBMArena *a, TSNode list, const char *source, cha
 
 static CBMDefTypeFacts *def_type_facts(CBMArena *a, CBMDefinition *def);
 
+/* The one class a declared type names, by its full name: `X`, `?X`, `X|null`, `X|false`.
+ * NULL for every other type. */
+static const char *php_single_class_type(CBMArena *a, TSNode type, const char *source,
+                                         const php_names_t *names) {
+    if (ts_node_is_null(type)) {
+        return NULL;
+    }
+    const char *k = ts_node_type(type);
+    if (strcmp(k, "named_type") == 0) {
+        char *t = cbm_node_text(a, type, source);
+        if (!t || !t[0] || strcasecmp(t, "self") == 0 || strcasecmp(t, "static") == 0 ||
+            strcasecmp(t, "parent") == 0) {
+            return NULL;
+        }
+        return php_fq_class(a, names, t);
+    }
+    if (strcmp(k, "optional_type") != 0 && strcmp(k, "union_type") != 0) {
+        return NULL;
+    }
+    const char *found = NULL;
+    uint32_t n = ts_node_named_child_count(type);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode c = ts_node_named_child(type, i);
+        char *t = cbm_node_text(a, c, source);
+        if (t && (strcasecmp(t, "null") == 0 || strcasecmp(t, "false") == 0)) {
+            continue; /* no class has these names, however the parser labels them */
+        }
+        const char *one = php_single_class_type(a, c, source, names);
+        if (!one || found) {
+            return NULL;
+        }
+        found = one;
+    }
+    return found;
+}
+
+/* "name:type|name:type", grown by doubling. */
+typedef struct {
+    char *text;
+    size_t len;
+    size_t cap;
+} php_fields_t;
+
+static void php_field_append(CBMArena *a, php_fields_t *f, const char *name, const char *type) {
+    size_t nl = strlen(name);
+    size_t tl = strlen(type);
+    size_t need = f->len + nl + tl + 3; /* a separator, the colon and the NUL */
+    if (need > f->cap) {
+        size_t cap = need * 2;
+        char *text = (char *)cbm_arena_alloc(a, cap);
+        if (!text) {
+            return;
+        }
+        if (f->len > 0) {
+            memcpy(text, f->text, f->len);
+        }
+        f->text = text;
+        f->cap = cap;
+    }
+    if (f->len > 0) {
+        f->text[f->len++] = '|';
+    }
+    memcpy(f->text + f->len, name, nl);
+    f->len += nl;
+    f->text[f->len++] = ':';
+    memcpy(f->text + f->len, type, tl + 1);
+    f->len += tl;
+}
+
+/* Appends "name:type" for each property `decl` declares (a property_declaration or a
+ * property_promotion_parameter), as CBMDefTypeFacts.php_fields describes it. */
+static void php_add_fields(CBMArena *a, TSNode decl, const char *source, const php_names_t *names,
+                           bool in_trait, php_fields_t *fields) {
+    const char *type = php_single_class_type(a, ts_node_child_by_field_name(decl, TS_FIELD("type")),
+                                             source, names);
+    if (!type) {
+        return;
+    }
+    uint32_t n = ts_node_named_child_count(decl);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode c = ts_node_named_child(decl, i);
+        char *t = strcmp(ts_node_type(c), "visibility_modifier") == 0 ? cbm_node_text(a, c, source)
+                                                                      : NULL;
+        if (t && strcasecmp(t, "private") == 0) {
+            if (!in_trait) {
+                return;
+            }
+            type = cbm_arena_sprintf(a, "-%s", type);
+            break;
+        }
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode c = ts_node_named_child(decl, i);
+        if (strcmp(ts_node_type(c), "property_element") == 0) {
+            c = ts_node_named_child(c, 0);
+        }
+        if (ts_node_is_null(c) || strcmp(ts_node_type(c), "variable_name") != 0) {
+            continue;
+        }
+        char *name = cbm_node_text(a, c, source);
+        if (name && name[0] == '$' && name[1]) {
+            php_field_append(a, fields, name + 1, type);
+        }
+    }
+}
+
+/* The properties a method's promoted constructor parameters declare. */
+static void php_add_promoted_fields(CBMArena *a, TSNode method, const char *source,
+                                    const php_names_t *names, bool in_trait, php_fields_t *fields) {
+    TSNode params = ts_node_child_by_field_name(method, TS_FIELD("parameters"));
+    uint32_t n = ts_node_is_null(params) ? 0 : ts_node_named_child_count(params);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode p = ts_node_named_child(params, i);
+        if (strcmp(ts_node_type(p), "property_promotion_parameter") == 0) {
+            php_add_fields(a, p, source, names, in_trait, fields);
+        }
+    }
+}
+
+/* The traits a class body uses, as full names, grown by doubling. */
+typedef struct {
+    const char **names;
+    int count;
+    int cap;
+} php_mixins_t;
+
+/* One `use T, U { ... }` of a class body: its traits, named as the class's file names
+ * them, and the rules of its braces. False when out of memory. */
+static bool php_add_trait_use(CBMArena *a, TSNode use, const char *source, const php_names_t *names,
+                              php_mixins_t *mixins, char **rules) {
+    uint32_t n = ts_node_named_child_count(use);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode c = ts_node_named_child(use, i);
+        const char *k = ts_node_type(c);
+        if (strcmp(k, "use_list") == 0) {
+            php_use_list_rules(a, c, source, rules, names);
+            continue;
+        }
+        char *t = php_class_name_node(k) ? cbm_node_text(a, c, source) : NULL;
+        if (!t || !t[0]) {
+            continue;
+        }
+        if (mixins->count + 1 >= mixins->cap) {
+            int cap = mixins->cap ? mixins->cap * 2 : 4;
+            const char **grown = (const char **)cbm_arena_alloc(a, (size_t)cap * sizeof(*grown));
+            if (!grown) {
+                return false;
+            }
+            if (mixins->count > 0) {
+                memcpy(grown, mixins->names, (size_t)mixins->count * sizeof(*grown));
+            }
+            mixins->names = grown;
+            mixins->cap = cap;
+        }
+        mixins->names[mixins->count++] = php_fq_class(a, names, t);
+    }
+    return true;
+}
+
 static void extract_php_member_bases(CBMExtractCtx *ctx, CBMArena *a, TSNode node,
                                      CBMDefinition *def) {
     const char *source = ctx->source;
@@ -5836,61 +5995,41 @@ static void extract_php_member_bases(CBMExtractCtx *ctx, CBMArena *a, TSNode nod
     if (ts_node_is_null(body)) {
         return;
     }
-    int count = 0;
-    int cap = 0;
-    const char **mixins = NULL;
+    /* One walk over the body: its properties and its trait uses. */
+    bool in_trait = strcmp(ts_node_type(node), "trait_declaration") == 0;
+    php_fields_t fields = {0};
+    php_mixins_t mixins = {0};
     char *rules = NULL;
-    uint32_t bc = ts_node_named_child_count(body);
-    for (uint32_t i = 0; i < bc; i++) {
-        TSNode use = ts_node_named_child(body, i);
-        if (strcmp(ts_node_type(use), "use_declaration") != 0) {
-            continue;
-        }
-        /* A trait is named as the class's file names it (`names`). */
-        uint32_t uc = ts_node_named_child_count(use);
-        for (uint32_t j = 0; j < uc; j++) {
-            TSNode c = ts_node_named_child(use, j);
-            const char *k = ts_node_type(c);
-            if (strcmp(k, "use_list") == 0) {
-                php_use_list_rules(a, c, source, &rules, &names);
-                continue;
-            }
-            if (!php_class_name_node(k)) {
-                continue;
-            }
-            char *t = cbm_node_text(a, c, source);
-            if (!t || !t[0]) {
-                continue;
-            }
-            if (count + 1 >= cap) {
-                int ncap = cap ? cap * 2 : 4;
-                const char **grown =
-                    (const char **)cbm_arena_alloc(a, (size_t)ncap * sizeof(*grown));
-                if (!grown) {
-                    return;
-                }
-                if (count > 0) {
-                    memcpy(grown, mixins, (size_t)count * sizeof(*grown));
-                }
-                mixins = grown;
-                cap = ncap;
-            }
-            mixins[count++] = php_fq_class(a, &names, t);
+    bool ok = true;
+    TSTreeCursor cursor = ts_tree_cursor_new(body);
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more && ok;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode m = ts_tree_cursor_current_node(&cursor);
+        const char *k = ts_node_type(m);
+        if (strcmp(k, "property_declaration") == 0) {
+            php_add_fields(a, m, source, &names, in_trait, &fields);
+        } else if (strcmp(k, "method_declaration") == 0) {
+            php_add_promoted_fields(a, m, source, &names, in_trait, &fields);
+        } else if (strcmp(k, "use_declaration") == 0) {
+            ok = php_add_trait_use(a, m, source, &names, &mixins, &rules);
         }
     }
-    CBMDefTypeFacts *f = count > 0 || rules ? def_type_facts(a, def) : NULL;
+    ts_tree_cursor_delete(&cursor);
+    CBMDefTypeFacts *f =
+        ok && (fields.text || mixins.count > 0 || rules) ? def_type_facts(a, def) : NULL;
     if (!f) {
         return;
     }
-    if (count > 0) {
-        mixins[count] = NULL;
-        char *mk = (char *)cbm_arena_alloc(a, (size_t)count + 1);
+    f->php_fields = fields.text;
+    if (mixins.count > 0) {
+        mixins.names[mixins.count] = NULL;
+        char *mk = (char *)cbm_arena_alloc(a, (size_t)mixins.count + 1);
         if (!mk) {
             return;
         }
-        memset(mk, 't', (size_t)count);
-        mk[count] = '\0';
-        f->mixins = mixins;
+        memset(mk, 't', (size_t)mixins.count);
+        mk[mixins.count] = '\0';
+        f->mixins = mixins.names;
         f->mixin_kinds = mk;
     }
     f->member_rules = rules;

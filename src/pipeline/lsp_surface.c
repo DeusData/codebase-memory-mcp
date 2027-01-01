@@ -151,8 +151,13 @@
  * 22: a JS/TS row names in "shared" the object members of CBM_PROP_SHARED_MEMBER
  * (cbm.h), and their definitions carry "sm". A version-21 row has neither: a call
  * in an edited file would find such a member of an unchanged file by its name; it
- * must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 22 };
+ * must be re-extracted.
+ * 23: "emb" of a PHP type holds the full names of its bases (`\App\Base`), and "fd"
+ * the types of the properties other types can read. A version-22 row holds the
+ * bases as their file spells them and no properties: a call in an edited file on
+ * an inherited property, or through a parent that an import of that file names,
+ * would miss the target a full index gives; it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 23 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
@@ -741,6 +746,47 @@ const char *cbm_lsp_surface_go_interface_decline(const char *old_json, const cha
     cbm_ht_free(after);
     yyjson_doc_free(old_doc);
     yyjson_doc_free(new_doc);
+    return why;
+}
+
+/* Whether a PHP type of the old row has property types ("fd") that the new row (`after`;
+ * NULL: the file is gone) has otherwise or not at all. */
+static bool surface_php_properties_changed(yyjson_doc *old_doc, const CBMHashTable *after) {
+    yyjson_arr_iter it = yyjson_arr_iter_with(yyjson_obj_get(yyjson_doc_get_root(old_doc), "lsp"));
+    for (yyjson_val *d = yyjson_arr_iter_next(&it); d; d = yyjson_arr_iter_next(&it)) {
+        const char *qn = yyjson_get_str(yyjson_obj_get(d, "qn"));
+        yyjson_val *was = yyjson_obj_get(d, "fd");
+        yyjson_val *now = after && qn ? (yyjson_val *)cbm_ht_get(after, qn) : NULL;
+        if (now ? !yyjson_equals(was, yyjson_obj_get(now, "fd")) : yyjson_is_str(was)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *cbm_lsp_surface_php_property_decline(const char *const *old_json,
+                                                 const char *const *new_json, int count) {
+    char lang[CBM_SZ_32];
+    int written = snprintf(lang, sizeof(lang), "\"lang\":%d,", (int)CBM_LANG_PHP);
+    const char *why = written > 0 && (size_t)written < sizeof(lang) ? NULL : "php_language_key";
+    for (int i = 0; i < count && !why; i++) {
+        if (!old_json[i] || !strstr(old_json[i], lang)) {
+            continue;
+        }
+        yyjson_doc *was = yyjson_read(old_json[i], strlen(old_json[i]), 0);
+        yyjson_doc *now = new_json[i] ? yyjson_read(new_json[i], strlen(new_json[i]), 0) : NULL;
+        CBMHashTable *after = now ? surface_defs_by_qn(now) : NULL;
+        if (!was || (new_json[i] && !now)) {
+            why = "surface_row_unreadable";
+        } else if (now && !after) {
+            why = "alloc";
+        } else if (surface_php_properties_changed(was, after)) {
+            why = "php_property_type_changed";
+        }
+        cbm_ht_free(after);
+        yyjson_doc_free(was);
+        yyjson_doc_free(now);
+    }
     return why;
 }
 

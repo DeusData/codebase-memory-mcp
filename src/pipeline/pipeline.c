@@ -2895,7 +2895,8 @@ static void log_result_census(const char *tag, CBMFileResult **cache, int file_c
                     census_len(def->type_facts->base_kinds) +
                     census_list(def->type_facts->base_fqns) + census_list(def->type_facts->mixins) +
                     census_len(def->type_facts->mixin_kinds) +
-                    census_len(def->type_facts->member_rules);
+                    census_len(def->type_facts->member_rules) +
+                    census_len(def->type_facts->php_fields);
             }
         }
         for (int c = 0; c < r->calls.count; c++) {

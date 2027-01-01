@@ -4717,6 +4717,9 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         why = cbm_lsp_surface_identity_decline(identity_old, identity_new, identity_count,
                                                plan->stored_rows, plan->stored_count, NULL);
     }
+    if (!why && identity_count > 0) {
+        why = cbm_lsp_surface_php_property_decline(identity_old, identity_new, identity_count);
+    }
 
     /* A body edit keeps a file's names but moves its lines: a document that
      * bound a reference by lines (`file#L3-L9`, :lines:) would keep a stale

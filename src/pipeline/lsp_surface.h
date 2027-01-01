@@ -124,6 +124,16 @@ const char *cbm_lsp_surface_go_interface_decline(const char *old_json, const cha
                                                  const cbm_lsp_surface_row_t *stored,
                                                  int stored_count);
 
+/* Why a repair cannot follow a change of a PHP type's properties, or NULL when it can. A
+ * call follows property types from type to type (`$b->solo->conn->ask()`), and its file
+ * need not have an edge to a file in the middle of that way. So a repair would miss such
+ * a call when a type other types can read a property of gets another property type, or
+ * goes, whether or not something inherits from it. (A changed base or trait rebuilds as
+ * it is: the file's doc-link scope lists them.) `old_json[i]` and `new_json[i]` are the
+ * rows of one changed file, `new_json[i]` NULL when it is deleted. */
+const char *cbm_lsp_surface_php_property_decline(const char *const *old_json,
+                                                 const char *const *new_json, int count);
+
 /* Why a repair cannot follow a change of a Go struct's fields that hold an HTTP
  * handler, or NULL when it can. A gorilla/mux route in any file is given the one
  * handler field of its name (go_handler_field), and its file need not have an

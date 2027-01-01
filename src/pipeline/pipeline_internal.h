@@ -3118,8 +3118,16 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      go by the types of their receivers (rust_lsp.c). An index built without this
  *      holds name guesses for the trait bodies of its unchanged files, so it rebuilds
  *      once on upgrade.
+ *  110: PHP: a class import names its class although another `use` of the file
+ *      cannot be placed; a parent is the class its own file names, also behind
+ *      a parent of a third file; and a property another type declares for its
+ *      readers has its declared type (php_lsp.c, extract_defs.c,
+ *      pass_lsp_cross.c). The stored surface of a PHP type holds the full names
+ *      of its bases and those property types. An index built without this lacks
+ *      the calls and these facts for its unchanged files, so it rebuilds once
+ *      on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 109 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 110 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

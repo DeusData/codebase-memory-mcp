@@ -418,6 +418,13 @@ typedef struct CBMDefTypeFacts {
     const char **mixins;
     const char *mixin_kinds;
     const char *member_rules;
+    /* PHP: the properties other types can read, of those the body and the constructor's
+     * parameters declare with one class type, as "name:\A\B|name:\C" (the type's full name
+     * as for base_fqns; `?X`, `X|null` and `X|false` count as X). Left out, so that no
+     * reader gets a type from them: a union or intersection of classes, a builtin type,
+     * `self`, an untyped property and a class's private one. A trait's private property is
+     * "name:-\A\B": only the class that uses the trait has it. */
+    const char *php_fields;
 } CBMDefTypeFacts;
 
 /* extra_props key of a generated member, one the compiler writes and the
