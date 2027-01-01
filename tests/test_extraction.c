@@ -14421,7 +14421,7 @@ TEST(extract_ts_url_constants_hold_no_secret_issue1147) {
         {"https://api.example.com/u/K3V9X2M7Q1W8Z5R4T6Y0", NULL},
         {"https://hc-ping.com/5ac8d4c6-1b2c-4d3e-8f9a-0b1c2d3e4f5a", NULL},
         {"/u/0123456789abcdef0123456789abcdef/list", NULL},
-        {"https://api.telegram.org/bot123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw", NULL},
+        {"https://chat.example.com/bot12345:Qk7vR2mX9tLw4ZpN8sHd/send", NULL},
         {"https://user:word@example.com/x", NULL},
         /* a token in the query or the fragment */
         {"https://api.example.com/v1/list?access_token=abc", "https://api.example.com/v1/list?"},
