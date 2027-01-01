@@ -17,6 +17,8 @@
 #include "pipeline/pipeline.h"
 #include <stdint.h>
 #include "pipeline/pipeline_internal.h"
+#include "pipeline/pass_lsp_cross.h" /* the import map of both routes */
+#include "lsp/py_lsp.h"              /* the order of a Python module's bindings */
 #include "graph_buffer/graph_buffer.h"
 #include "foundation/log.h"
 #include "foundation/compat.h"
@@ -78,120 +80,6 @@ static const char *itoa_log(int val) {
     idx = (idx + SKIP_ONE) & RING_BUF_MASK;
     snprintf(bufs[i], sizeof(bufs[i]), "%d", val);
     return bufs[i];
-}
-
-/* Build per-file import map from cached extraction result or graph buffer edges. */
-static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
-                            const CBMFileResult *result, const char ***out_keys,
-                            const char ***out_vals, int *out_count) {
-    *out_keys = NULL;
-    *out_vals = NULL;
-    *out_count = 0;
-
-    /* Fast path: build from cached extraction result (no JSON parsing) */
-    if (result && result->imports.count > 0) {
-        const char **keys =
-            cbm_calloc(CBM_MEM_CLASS_SEMANTIC,
-                       (size_t)((size_t)result->imports.count) * (sizeof(const char *)));
-        const char **vals =
-            cbm_calloc(CBM_MEM_CLASS_SEMANTIC,
-                       (size_t)((size_t)result->imports.count) * (sizeof(const char *)));
-        int count = 0;
-
-        for (int i = 0; i < result->imports.count; i++) {
-            const CBMImport *imp = &result->imports.items[i];
-            /* A def's own import (#2285) binds no file-wide name: the parallel
-             * driver's map (cbm_import_binds_runtime_name) skips it as well.
-             * Nor does a re-export (`export { x } from './m'`). */
-            if (!imp->local_name || !imp->local_name[0] || !imp->module_path ||
-                imp->function_scope || !cbm_import_binds_local(imp)) {
-                continue;
-            }
-            char *target_qn = cbm_pipeline_fqn_module(ctx->project_name, imp->module_path);
-            /* An import names its target: never a node only typed rules
-             * reach (cbm.h CBM_PROP_TYPED_ONLY), as in pass_pkgmap.c. */
-            const cbm_gbuf_node_t *target = cbm_gbuf_find_named_by_qn(ctx->gbuf, target_qn);
-            free(target_qn);
-            if (!target) {
-                continue;
-            }
-            keys[count] = cbm_mem_strdup(CBM_MEM_CLASS_SEMANTIC, imp->local_name);
-            vals[count] = target->qualified_name;
-            count++;
-        }
-
-        *out_keys = keys;
-        *out_vals = vals;
-        *out_count = count;
-        return 0;
-    }
-
-    /* Slow path: scan graph buffer IMPORTS edges + parse JSON properties. Only a
-     * file with no extracted import reaches it, so no def's own import does. */
-    char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel_path, "__file__");
-    const cbm_gbuf_node_t *file_node = cbm_gbuf_find_by_qn(ctx->gbuf, file_qn);
-    free(file_qn);
-    if (!file_node) {
-        return 0;
-    }
-
-    const cbm_gbuf_edge_t **edges = NULL;
-    int edge_count = 0;
-    int rc = cbm_gbuf_find_edges_by_source_type(ctx->gbuf, file_node->id, "IMPORTS", &edges,
-                                                &edge_count);
-    if (rc != 0 || edge_count == 0) {
-        return 0;
-    }
-
-    const char **keys =
-        cbm_calloc(CBM_MEM_CLASS_SEMANTIC, (size_t)(edge_count) * (sizeof(const char *)));
-    const char **vals =
-        cbm_calloc(CBM_MEM_CLASS_SEMANTIC, (size_t)(edge_count) * (sizeof(const char *)));
-    int count = 0;
-
-    for (int i = 0; i < edge_count; i++) {
-        const cbm_gbuf_edge_t *e = edges[i];
-        const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(ctx->gbuf, e->target_id);
-        if (!target || !e->properties_json || strstr(e->properties_json, "\"reexport\":\"")) {
-            continue;
-        }
-
-        const char *start = strstr(e->properties_json, "\"local_name\":\"");
-        if (start) {
-            start += strlen("\"local_name\":\"");
-            const char *end = strchr(start, '"');
-            if (end && end > start) {
-                /* free_import_map releases every key through the memory core,
-                 * so this key comes from it too, like the fast path's. */
-                size_t len = (size_t)(end - start);
-                char *key = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, len + SKIP_ONE);
-                if (key) {
-                    memcpy(key, start, len);
-                    key[len] = '\0';
-                    keys[count] = key;
-                    vals[count] = target->qualified_name;
-                    count++;
-                }
-            }
-        }
-    }
-
-    *out_keys = keys;
-    *out_vals = vals;
-    *out_count = count;
-    return 0;
-}
-
-static void free_import_map(const char **keys, const char **vals, int count) {
-    if (keys) {
-        for (int i = 0; i < count; i++) {
-            cbm_free(CBM_MEM_CLASS_SEMANTIC, (void *)keys[i]);
-        }
-        cbm_free(CBM_MEM_CLASS_SEMANTIC, (void *)keys);
-    }
-    if (vals) {
-        cbm_free(CBM_MEM_CLASS_SEMANTIC, (void *)vals);
-    }
 }
 
 /* Resolve a class/type name through the registry. Returns borrowed QN or NULL. */
@@ -625,15 +513,16 @@ static void synth_decorator_qn(const char *func_name, char *out, size_t outsz) {
 /* Process INHERITS + DECORATES edges for one definition. */
 /* Resolve one decorator and create DECORATES edge. */
 static void resolve_decorator(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *node,
-                              const char *decorator, const char *module_qn, const char **imp_keys,
-                              const char **imp_vals, int imp_count, int *count, CBMLanguage lang) {
+                              const CBMDefinition *def, const char *decorator,
+                              const cbm_base_scope_t *scope, int *count) {
     char func_name[CBM_SZ_256];
     extract_decorator_func(decorator, func_name, sizeof(func_name));
     if (func_name[0] == '\0') {
         return;
     }
-    cbm_resolution_t res = cbm_registry_resolve_lang(ctx->registry, func_name, module_qn, imp_keys,
-                                                     imp_vals, imp_count, lang);
+    cbm_resolution_t res =
+        cbm_registry_resolve_lang(ctx->registry, func_name, scope->module_qn, scope->imp_keys,
+                                  scope->imp_vals, scope->imp_count, scope->lang);
     if ((!res.qualified_name || res.qualified_name[0] == '\0') && !strchr(func_name, '.')) {
         /* C# attributes are referenced by their short name (`[Log]`) but declared
          * with the conventional `Attribute` suffix (`class LogAttribute`).  Retry
@@ -641,12 +530,13 @@ static void resolve_decorator(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *no
         char with_suffix[CBM_SZ_256];
         int wn = snprintf(with_suffix, sizeof(with_suffix), "%sAttribute", func_name);
         if (wn > 0 && (size_t)wn < sizeof(with_suffix)) {
-            res = cbm_registry_resolve_lang(ctx->registry, with_suffix, module_qn, imp_keys,
-                                            imp_vals, imp_count, lang);
+            res = cbm_registry_resolve_lang(ctx->registry, with_suffix, scope->module_qn,
+                                            scope->imp_keys, scope->imp_vals, scope->imp_count,
+                                            scope->lang);
         }
     }
-    const cbm_gbuf_node_t *dec = NULL;
-    if (res.qualified_name && res.qualified_name[0] != '\0') {
+    const cbm_gbuf_node_t *dec = cbm_semantic_own_decorator(ctx->gbuf, scope, def, func_name, &res);
+    if (!dec && res.qualified_name && res.qualified_name[0] != '\0') {
         dec = cbm_gbuf_find_by_qn(ctx->gbuf, res.qualified_name);
     }
     /* A qualified Rust proc-macro path can collide with the decorated
@@ -690,6 +580,20 @@ static void resolve_decorator(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *no
     }
 }
 
+const cbm_gbuf_node_t *cbm_semantic_own_decorator(const cbm_gbuf_t *gbuf,
+                                                  const cbm_base_scope_t *scope,
+                                                  const CBMDefinition *def, const char *name,
+                                                  const cbm_resolution_t *res) {
+    if (!scope->py_names || !res->strategy ||
+        strncmp(res->strategy, "import_map", strlen("import_map")) != 0 ||
+        !cbm_py_reads_own_def_ix(scope->py_names, def, name)) {
+        return NULL;
+    }
+    const CBMDefinition *const *own = NULL;
+    int count = cbm_py_base_index_module_defs(scope->py_names, name, &own);
+    return count > 0 ? cbm_gbuf_find_by_qn(gbuf, own[0]->qualified_name) : NULL;
+}
+
 static const cbm_gbuf_node_t *sem_resolve_base(const cbm_pipeline_ctx_t *ctx,
                                                const CBMDefinition *def, int b,
                                                const cbm_base_scope_t *scope) {
@@ -717,6 +621,12 @@ static const cbm_gbuf_node_t *sem_resolve_base(const cbm_pipeline_ctx_t *ctx,
     /* An earlier sibling in a Python class body shadows imported names. */
     const char *qn = cbm_registry_resolve_python_class_body_base(
         ctx->registry, ctx->gbuf, def->qualified_name, name, scope->lang);
+    /* So does a class of the module that stands between the import and `def`. */
+    const CBMPyNamespaceFact *import = NULL;
+    if (!qn &&
+        cbm_py_base_binding_ix(scope->py_names, def, name, &import) == CBM_PY_BASE_OWN_CLASS) {
+        qn = cbm_pxc_python_own_class(scope->py_names, ctx->registry, name);
+    }
     if (!qn) {
         qn = resolve_as_class(ctx->registry, name, scope->module_qn, scope->imp_keys,
                               scope->imp_vals, scope->imp_count, scope->lang);
@@ -756,8 +666,7 @@ static void sem_process_def_edges(cbm_pipeline_ctx_t *ctx, const CBMDefinition *
     *inherits_count += cbm_semantic_base_edges(ctx, ctx->gbuf, def, node, scope);
     if (def->decorators) {
         for (int dc = 0; def->decorators[dc]; dc++) {
-            resolve_decorator(ctx, node, def->decorators[dc], scope->module_qn, scope->imp_keys,
-                              scope->imp_vals, scope->imp_count, decorates_count, scope->lang);
+            resolve_decorator(ctx, node, def, def->decorators[dc], scope, decorates_count);
         }
     }
 }
@@ -879,11 +788,13 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
             return CBM_PIPELINE_ABORT_PRESERVE_DB;
         }
 
-        /* Build import map for resolution */
+        /* The map the parallel route and a repair read, so that all of them draw
+         * the same edges. */
         const char **imp_keys = NULL;
         const char **imp_vals = NULL;
         int imp_count = 0;
-        build_import_map(ctx, rel, result, &imp_keys, &imp_vals, &imp_count);
+        cbm_pxc_build_import_map(ctx->gbuf, ctx->python_packages, ctx->project_name, rel,
+                                 files[i].language, result, &imp_keys, &imp_vals, &imp_count);
         cbm_php_vendor_names_t php_vendor;
         cbm_pipeline_php_vendor_names_build(ctx->gbuf, ctx->project_name, rel, result, &php_vendor);
 
@@ -892,9 +803,12 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
 
         /* ── INHERITS + DECORATES from definitions ──────────────── */
         cbm_registry_caller_file_begin(ctx->gbuf, rel);
+        CBMPyBaseIndex *py_names = files[i].language == CBM_LANG_PYTHON
+                                       ? cbm_py_base_index_new(result, module_qn, rel)
+                                       : NULL;
         const cbm_base_scope_t scope = {
-            &result->imports, rel,      files[i].language, module_qn,
-            imp_keys,         imp_vals, imp_count,         &php_vendor,
+            &result->imports, rel,       files[i].language, module_qn, imp_keys,
+            imp_vals,         imp_count, &php_vendor,       py_names,
         };
         for (int d = 0; d < result->defs.count; d++) {
             sem_process_def_edges(ctx, &result->defs.items[d], &scope, &inherits_count,
@@ -906,9 +820,10 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
             resolve_impl_traits(ctx, result, rel, module_qn, imp_keys, imp_vals, imp_count);
         cbm_registry_caller_file_end();
 
+        cbm_py_base_index_free(py_names);
         free(module_qn);
         cbm_pipeline_php_vendor_names_free(&php_vendor);
-        free_import_map(imp_keys, imp_vals, imp_count);
+        cbm_pxc_free_import_map(imp_keys, imp_vals, imp_count);
         if (result_owned) {
             cbm_free_result(result);
         }

@@ -505,6 +505,25 @@ static const char *pxc_python_dotted_base_qn(const pxc_base_scope_t *bs, const c
     return NULL;
 }
 
+const char *cbm_pxc_python_own_class(const CBMPyBaseIndex *ix, const cbm_registry_t *reg,
+                                     const char *name) {
+    /* The base is spelled by its name: never a class only typed rules reach
+     * (cbm.h CBM_PROP_TYPED_ONLY), as in registry.c's sibling class-body base. */
+    const CBMDefinition *const *mods = NULL;
+    int n = cbm_py_base_index_module_defs(ix, name, &mods);
+    const CBMDefinition *pick = NULL;
+    for (int i = 0; i < n; i++) {
+        CBM_PY_BASE_VISIT(1);
+        const CBMDefinition *c = mods[i];
+        if ((!pick || c < pick) && c->label && strcmp(c->label, "Class") == 0 &&
+            !cbm_def_props_typed_only(c->extra_props) &&
+            cbm_label_is_type_like(cbm_registry_label_of(reg, c->qualified_name))) {
+            pick = c;
+        }
+    }
+    return pick ? pick->qualified_name : NULL;
+}
+
 /* Python: the binding a bare base `raw` of the class `d` reads, by
  * the one base-binding rule the per-file registration reads too
  * (cbm_py_base_binding, py_lsp.h). It decides only names the module also
@@ -528,23 +547,7 @@ static CBMPyBaseBinding pxc_python_base_binding(const pxc_base_scope_t *bs, cons
     const CBMPyNamespaceFact *import = NULL;
     CBMPyBaseBinding b = cbm_py_base_binding_ix(ix, d, raw, &import);
     if (b == CBM_PY_BASE_OWN_CLASS) {
-        /* The module's class of that name: the first in file order that the
-         * registry holds as a type. The base is spelled by its name: never a
-         * class only typed rules reach (cbm.h CBM_PROP_TYPED_ONLY), as in
-         * registry.c's sibling class-body base. */
-        const CBMDefinition *const *mods = NULL;
-        int n = cbm_py_base_index_module_defs(ix, raw, &mods);
-        const CBMDefinition *pick = NULL;
-        for (int i = 0; i < n; i++) {
-            CBM_PY_BASE_VISIT(1);
-            const CBMDefinition *c = mods[i];
-            if ((!pick || c < pick) && c->label && strcmp(c->label, "Class") == 0 &&
-                !cbm_def_props_typed_only(c->extra_props) &&
-                cbm_label_is_type_like(cbm_registry_label_of(bs->reg, c->qualified_name))) {
-                pick = c;
-            }
-        }
-        *own = pick ? pick->qualified_name : NULL;
+        *own = cbm_pxc_python_own_class(ix, bs->reg, raw);
     }
     return b;
 }

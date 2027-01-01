@@ -210,6 +210,11 @@ bool cbm_pxc_needs_lsp_map(CBMLanguage lang, const CBMFileResult *result);
 
 void cbm_pxc_free_import_map(const char **keys, const char **vals, int count);
 
+/* The module's own class `name`: the first in file order that the registry holds
+ * as a type, or NULL. */
+const char *cbm_pxc_python_own_class(const struct CBMPyBaseIndex *ix, const cbm_registry_t *reg,
+                                     const char *name);
+
 /* ── JS/TS barrel registry ──
  *
  * A JS/TS named import whose IMPORTS edge lands on a barrel (a Folder through
