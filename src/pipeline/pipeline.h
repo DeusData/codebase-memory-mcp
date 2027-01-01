@@ -402,8 +402,13 @@ bool cbm_node_props_generated(const char *properties_json);
  * strategies' answers are then exactly those of a graph without the node. The
  * two stay apart because the stronger rule would take correct edges to
  * generated members away (a record accessor named in a document loses its
- * MENTIONS edge). */
-void cbm_registry_add_typed_only(cbm_registry_t *r, const char *qualified_name, const char *label);
+ * MENTIONS edge).
+ *
+ * `signature`: a TypeScript member declared without a body
+ * (cbm_def_props_signature). It yields to any other registration of its
+ * qualified name, before or after it. */
+void cbm_registry_add_typed_only(cbm_registry_t *r, const char *qualified_name, const char *label,
+                                 bool signature);
 
 /* Record that the file `rel_path` of `project`, in `lang`, made the registered
  * definition `qualified_name`, when that file's stem is `index`
@@ -425,6 +430,10 @@ bool cbm_def_props_typed_only(const char *const *extra_props);
 
 /* The stored-node twin, for the incremental registry seeds. Pure. */
 bool cbm_node_props_typed_only(const char *properties_json);
+
+/* The same two for a member signature (`generated: signature`). Pure. */
+bool cbm_def_props_signature(const char *const *extra_props);
+bool cbm_node_props_signature(const char *properties_json);
 
 /* True when code in `caller` can call a symbol defined in `target` by bare
  * name: same language, same interop family (JS/TS + script hosts, C/C++/CUDA/

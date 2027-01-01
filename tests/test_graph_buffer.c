@@ -277,6 +277,79 @@ static int gbuf_named(const cbm_gbuf_t *gb, const char *name) {
     return cbm_gbuf_find_by_name(gb, name, &nodes, &count) == 0 ? count : -1;
 }
 
+/* Two files define one qualified name, one of them as a member signature: the other
+ * keeps the node, whichever comes first, on an upsert and on a merge. */
+TEST(gbuf_named_definition_keeps_the_node_from_a_typed_only_one) {
+    static const char *const marked = "{\"generated\":\"signature\",\"typed_only\":\"true\"}";
+    static const char *const paths[] = {"Port.ts", "Port.tsx"};
+    static const int lines[] = {9, 2};
+    for (int run = 0; run < 4; run++) {
+        int first = run % 2;
+        bool merge = run >= 2;
+        cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+        cbm_gbuf_t *worker = cbm_gbuf_new("test", "/tmp");
+        ASSERT_NOT_NULL(gb);
+        ASSERT_NOT_NULL(worker);
+        for (int k = 0; k < 2; k++) {
+            int i = k ? !first : first;
+            ASSERT_GT(cbm_gbuf_upsert_node(k && merge ? worker : gb, "Method", "stop",
+                                           "m.Port.stop", paths[i], lines[i], lines[i] + i,
+                                           i ? "{}" : marked),
+                      0);
+        }
+        if (merge) {
+            ASSERT_EQ(cbm_gbuf_merge(gb, worker), 0);
+        }
+        const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gb, "m.Port.stop");
+        ASSERT_NOT_NULL(node);
+        ASSERT_STR_EQ(node->file_path, "Port.tsx");
+        ASSERT_EQ(node->start_line, 2);
+        ASSERT_EQ(gbuf_named(gb, "stop"), 1);
+        cbm_gbuf_free(worker);
+        cbm_gbuf_free(gb);
+    }
+    PASS();
+}
+
+/* Three definitions of one qualified name, two of them in one file, and one of these
+ * reached by typed rules only (a constructor's option callback): the same one keeps
+ * the node in all six orders of arrival. */
+TEST(gbuf_node_of_a_shared_name_does_not_depend_on_the_order) {
+    static const struct {
+        const char *path;
+        int line;
+        const char *props;
+    } defs[] = {{"foo.js", 3, "{}"},
+                {"foo.js", 9, "{\"typed_only\":\"true\"}"},
+                {"foo.ts", 1, "{}"}};
+    static const int orders[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2},
+                                     {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
+    for (int run = 0; run < 12; run++) {
+        const int *order = orders[run % 6];
+        bool merge = run >= 6;
+        cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+        ASSERT_NOT_NULL(gb);
+        for (int k = 0; k < 3; k++) {
+            int i = order[k];
+            cbm_gbuf_t *worker = merge ? cbm_gbuf_new("test", "/tmp") : gb;
+            ASSERT_NOT_NULL(worker);
+            ASSERT_GT(cbm_gbuf_upsert_node(worker, "Function", "stop", "m.foo.stop", defs[i].path,
+                                           defs[i].line, defs[i].line, defs[i].props),
+                      0);
+            if (merge) {
+                ASSERT_EQ(cbm_gbuf_merge(gb, worker), 0);
+                cbm_gbuf_free(worker);
+            }
+        }
+        const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gb, "m.foo.stop");
+        ASSERT_NOT_NULL(node);
+        ASSERT_STR_EQ(node->file_path, "foo.js");
+        ASSERT_EQ(node->start_line, 9);
+        cbm_gbuf_free(gb);
+    }
+    PASS();
+}
+
 TEST(gbuf_typed_only_node_not_found_by_name) {
     /* Name-strategy exclusion (cbm.h CBM_PROP_TYPED_ONLY): a node only typed
      * rules reach is found by qualified name and by label, never by name, so a
@@ -2463,6 +2536,8 @@ SUITE(graph_buffer) {
     RUN_TEST(gbuf_find_by_label);
     RUN_TEST(gbuf_find_by_name);
     RUN_TEST(gbuf_typed_only_node_not_found_by_name);
+    RUN_TEST(gbuf_named_definition_keeps_the_node_from_a_typed_only_one);
+    RUN_TEST(gbuf_node_of_a_shared_name_does_not_depend_on_the_order);
     RUN_TEST(gbuf_swift_merge_keeps_the_name_index_on_the_mark);
     RUN_TEST(gbuf_property_setter_keeps_the_name_index_on_the_mark);
     RUN_TEST(gbuf_delete_by_label);

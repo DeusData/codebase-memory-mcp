@@ -2922,8 +2922,8 @@ TEST(typed_only_definition_answers_no_name_strategy) {
      * strategy: not same module, not the import map, and no second candidate
      * that makes a unique name ambiguous. */
     cbm_registry_t *r = cbm_registry_new();
-    cbm_registry_add_typed_only(r, "proj.mod.helper", "Function");
-    cbm_registry_add_typed_only(r, "proj.mod.Box.each", "Method");
+    cbm_registry_add_typed_only(r, "proj.mod.helper", "Function", false);
+    cbm_registry_add_typed_only(r, "proj.mod.Box.each", "Method", false);
     ASSERT_TRUE(cbm_registry_exists(r, "proj.mod.helper"));
     ASSERT_STR_EQ(cbm_registry_label_of(r, "proj.mod.helper"), "Function");
     cbm_resolution_t res = cbm_registry_resolve(r, "helper", "proj.mod", NULL, NULL, 0);
@@ -2939,11 +2939,37 @@ TEST(typed_only_definition_answers_no_name_strategy) {
     ASSERT_STR_EQ(res.qualified_name, "proj.lib.List.each");
     ASSERT_STR_EQ(res.strategy, "unique_name");
     /* Degenerate input registers nothing. */
-    cbm_registry_add_typed_only(r, NULL, "Method");
-    cbm_registry_add_typed_only(r, "proj.mod.z", NULL);
-    cbm_registry_add_typed_only(NULL, "proj.mod.z", "Method");
+    cbm_registry_add_typed_only(r, NULL, "Method", false);
+    cbm_registry_add_typed_only(r, "proj.mod.z", NULL, false);
+    cbm_registry_add_typed_only(NULL, "proj.mod.z", "Method", false);
     ASSERT_EQ(cbm_registry_size(r), 3);
     cbm_registry_free(r);
+    PASS();
+}
+
+/* A member signature's qualified name that another definition has too is found by
+ * name, whichever of the two is registered first. */
+TEST(typed_only_mark_yields_to_an_unmarked_definition) {
+    for (int run = 0; run < 4; run++) {
+        bool marked_first = run % 2;
+        bool signature = run >= 2;
+        cbm_registry_t *r = cbm_registry_new();
+        ASSERT_NOT_NULL(r);
+        if (marked_first) {
+            cbm_registry_add_typed_only(r, "proj.Port.Port.stop", "Method", signature);
+        }
+        cbm_registry_add(r, "stop", "proj.Port.Port.stop", "Method", false);
+        cbm_registry_add_typed_only(r, "proj.Port.Port.stop", "Method", signature);
+        cbm_resolution_t res = cbm_registry_resolve(r, "p.stop", "proj.use", NULL, NULL, 0);
+        /* Another definition only typed rules reach keeps its mark when it is first. */
+        if (marked_first && !signature) {
+            ASSERT_TRUE(!res.qualified_name || !res.qualified_name[0]);
+        } else {
+            ASSERT_STR_EQ(res.qualified_name, "proj.Port.Port.stop");
+        }
+        ASSERT_EQ(cbm_registry_size(r), 1);
+        cbm_registry_free(r);
+    }
     PASS();
 }
 
@@ -2977,7 +3003,7 @@ static cbm_registry_t *typed_only_main_defs(int extra) {
     cbm_registry_add(r, "g", "proj.app.g", "Function", false);
     for (int i = 0; extra != 0 && i < 3; i++) {
         if (extra == 1) {
-            cbm_registry_add_typed_only(r, qns[i], labels[i]);
+            cbm_registry_add_typed_only(r, qns[i], labels[i], false);
         } else {
             cbm_registry_add_qn_only(r, qns[i], labels[i]);
         }
@@ -3036,7 +3062,7 @@ TEST(typed_only_companion_member_is_a_miss_in_scala_probes) {
     cbm_registry_t *r = cbm_registry_new();
     cbm_registry_add_lang(r, "Owner", "proj.m.Owner.Owner", "Class", CBM_LANG_SCALA, false);
     cbm_registry_add_lang(r, "make", "proj.m.Owner.Owner.make", "Method", CBM_LANG_SCALA, false);
-    cbm_registry_add_typed_only(r, "proj.m.Owner.Owner#object.make", "Method");
+    cbm_registry_add_typed_only(r, "proj.m.Owner.Owner#object.make", "Method", false);
     cbm_registry_add_lang(r, "Pal", "proj.m.Pal.Pal", "Class", CBM_LANG_SCALA, false);
     cbm_registry_add_lang(r, "Pal", "proj.m.Pal.Pal#object", "Class", CBM_LANG_SCALA, false);
     cbm_registry_add_lang(r, "make", "proj.m.Pal.Pal.make", "Method", CBM_LANG_SCALA, false);
@@ -4756,7 +4782,7 @@ static cbm_registry_t *typed_only_lexical_defs(bool marked) {
                                         strlen("proj.m"), false);
     }
     if (marked) {
-        cbm_registry_add_typed_only(r, "proj.m.factory.inner.helper", "Function");
+        cbm_registry_add_typed_only(r, "proj.m.factory.inner.helper", "Function", false);
     } else {
         cbm_registry_add_lang_in_module(r, "helper", "proj.m.factory.inner.helper", "Function",
                                         CBM_LANG_PYTHON, strlen("proj.m"), false);
@@ -5888,6 +5914,7 @@ SUITE(registry) {
     RUN_TEST(generated_member_mark_on_defs_and_nodes);
     RUN_TEST(typed_only_definition_answers_no_name_strategy);
     RUN_TEST(typed_only_mark_on_defs_and_nodes);
+    RUN_TEST(typed_only_mark_yields_to_an_unmarked_definition);
     RUN_TEST(typed_only_definition_leaves_fallbacks);
     RUN_TEST(typed_only_companion_member_is_a_miss_in_scala_probes);
     RUN_TEST(typed_only_mark_holds_on_full_routes);
