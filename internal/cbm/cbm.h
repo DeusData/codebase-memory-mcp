@@ -596,8 +596,8 @@ typedef struct {
     /* JS family: 1 + the file's call index of make() in `const { f } = make(); f()`.
      * Zero for ordinary calls. Indices survive growth, compaction and spill. */
     int js_producer_call;
-    int16_t arg_count;                   // captured arguments (<= CBM_MAX_CALL_ARGS)
-    uint8_t source_origin : 7;           // CBMSourceOrigin; avoid a 4-byte Windows enum bitfield
+    int16_t arg_count;         // captured arguments (<= CBM_MAX_CALL_ARGS)
+    uint8_t source_origin : 7; // CBMSourceOrigin; avoid a 4-byte Windows enum bitfield
     /* Objective-C and Dart: the callee is `Type.method`, written with the
      * declared type of its receiver (typed_callee, extract_calls.c). The
      * resolver takes it only where Type owns the method. It shares the byte
