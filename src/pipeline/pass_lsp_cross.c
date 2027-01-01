@@ -6711,12 +6711,6 @@ void cbm_pxc_dispatch_file_with_php_bindings(
     }
 }
 
-/* Parse the project's root Cargo.toml (if present) into `out_m`, using
- * `marena` for the manifest's owned strings. Returns true when a manifest
- * was parsed (a workspace root or any [package]/[dependencies]); false when
- * there is no readable Cargo.toml, leaving *out_m untouched. The resulting
- * manifest feeds cross-CRATE Rust resolution (#56): its [workspace].members
- * map lets `crate_a::foo` route to the member crate's def. */
 /* Parse the Cargo.toml at `path` into `out` (strings in `arena`); false when
  * it cannot be read, leaving `out` untouched. */
 static bool pxc_parse_cargo_file(const char *path, CBMArena *arena, CBMCargoManifest *out) {
@@ -6779,17 +6773,38 @@ static void pxc_merge_member_deps(const char *key, void *value, void *userdata) 
         path[w + (int)i] = c == '.' ? '/' : c;
     }
     memcpy(path + w + dir_len, "Cargo.toml", sizeof("Cargo.toml"));
-    if (pxc_parse_cargo_file(path, m->arena, &m->member)) {
-        for (int i = 0; i < m->member.dep_count && m->out->dep_count < CBM_CARGO_MAX_DEPS; i++) {
+    const char *member_module = cbm_arena_strndup(m->arena, qn, n - tail - SKIP_ONE);
+    if (member_module && pxc_parse_cargo_file(path, m->arena, &m->member)) {
+        for (int i = 0; i < m->member.dep_count; i++) {
             const CBMCargoDep *d = &m->member.deps[i];
-            if (d->name && !d->path && !pxc_project_crate(m->pkgmap, d->name) &&
-                !cbm_cargo_is_known_dep(m->out, d->name)) {
-                m->out->deps[m->out->dep_count++] = (CBMCargoDep){d->name, NULL};
+            if (!d->name || d->path || pxc_project_crate(m->pkgmap, d->name)) {
+                continue;
             }
+            CBMCargoManifest *o = m->out;
+            if (o->member_dep_count == o->member_dep_cap) {
+                int want = o->member_dep_cap ? o->member_dep_cap * 2 : CBM_SZ_64;
+                CBMCargoDep *grown = cbm_arena_alloc(m->arena, (size_t)want * sizeof(*grown));
+                if (!grown) {
+                    return;
+                }
+                if (o->member_dep_count) {
+                    memcpy(grown, o->member_deps, (size_t)o->member_dep_count * sizeof(*grown));
+                }
+                o->member_deps = grown;
+                o->member_dep_cap = want;
+            }
+            /* `path` holds the member's module here (cbm_cargo_qn_root_is_external_in) */
+            o->member_deps[o->member_dep_count++] = (CBMCargoDep){d->name, member_module};
         }
     }
 }
 
+/* Parse the project's root Cargo.toml (if present) into `out_m`, using
+ * `marena` for the manifest's owned strings. Returns true when a manifest
+ * was parsed (a workspace root or any [package]/[dependencies]); false when
+ * there is no readable Cargo.toml, leaving *out_m untouched. The resulting
+ * manifest feeds cross-CRATE Rust resolution (#56): its [workspace].members
+ * map lets `crate_a::foo` route to the member crate's def. */
 bool cbm_pxc_build_rust_manifest(const cbm_pipeline_ctx_t *ctx, CBMArena *marena,
                                  CBMCargoManifest *out_m) {
     if (!ctx || !ctx->repo_path || !marena || !out_m)
@@ -6817,7 +6832,7 @@ bool cbm_pxc_build_rust_manifest(const cbm_pipeline_ctx_t *ctx, CBMArena *marena
         members->pkgmap = pkgmap;
         cbm_ht_foreach(pkgmap, pxc_merge_member_deps, members);
     }
-    if (!have && root->dep_count == 0) {
+    if (!have && root->member_dep_count == 0) {
         return false;
     }
     *out_m = *root;

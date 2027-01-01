@@ -5503,7 +5503,7 @@ static void rust_resolve_call_expression_inner(RustLSPContext *ctx, TSNode node)
          * neither a std root nor a declared dependency, so they keep this
          * fallback. */
         const CBMCargoManifest *manifest = (const CBMCargoManifest *)ctx->cargo_manifest;
-        bool external_root = cbm_cargo_qn_root_is_external(manifest, qn);
+        bool external_root = cbm_cargo_qn_root_is_external_in(manifest, qn, ctx->module_qn);
         bool block_declared = false;
         if (strcmp(ts_node_type(actual_func), "identifier") == 0) {
             const char *declared_path = NULL;
@@ -5517,7 +5517,8 @@ static void rust_resolve_call_expression_inner(RustLSPContext *ctx, TSNode node)
                     *c = '.';
                 }
                 block_declared = false;
-                external_root = external_root || cbm_cargo_qn_root_is_external(manifest, dotted);
+                external_root = external_root ||
+                                cbm_cargo_qn_root_is_external_in(manifest, dotted, ctx->module_qn);
             }
         }
         if (!assoc_call && tail && *tail && ctx->module_qn) {

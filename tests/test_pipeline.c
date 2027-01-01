@@ -25832,6 +25832,58 @@ static int rust_fallback_hyphen_crate_case(int pad_files) {
     PASS();
 }
 
+/* Whose dependency is it: crate `a` depends on a registry crate `utils`, crate
+ * `b` has its own `mod utils;`, and b's calls of it keep their target. */
+static int rust_fallback_own_module_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_fallback_own_mod_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "crates/Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n");
+    write_temp_file(
+        tmp, "crates/a/Cargo.toml",
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[dependencies]\nutils = \"1\"\n");
+    write_temp_file(tmp, "crates/a/src/lib.rs", "pub fn run() {\n    utils::f();\n}\n");
+    write_temp_file(tmp, "crates/b/Cargo.toml", "[package]\nname = \"b\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "crates/b/src/lib.rs",
+                    "pub mod utils;\npub mod work;\n\npub fn from_root() {\n    utils::f();\n}\n");
+    write_temp_file(tmp, "crates/b/src/utils.rs", "pub fn f() {}\n");
+    write_temp_file(tmp, "crates/b/src/work.rs",
+                    "use crate::utils::f;\n\npub fn by_use() {\n    f();\n}\n\n"
+                    "pub fn by_path() {\n    crate::utils::f();\n}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_fallback_own_mod.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    int by_use = rust_nested_edge_count(s, project, "by_use", "f", ".crates.b.src.utils.f", false);
+    int by_path =
+        rust_nested_edge_count(s, project, "by_path", "f", ".crates.b.src.utils.f", false);
+    int from_root =
+        rust_nested_edge_count(s, project, "from_root", "f", ".crates.b.src.utils.f", false);
+    int from_a = rust_nested_edge_count(s, project, "run", "f", ".crates.b.src.utils.f", false);
+    if (by_use != 1 || by_path != 1 || from_root != 1 || from_a != 0) {
+        printf("  rust fallback own module (pad %d): by_use=%d by_path=%d root=%d from_a=%d\n",
+               pad_files, by_use, by_path, from_root, from_a);
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(by_use, 1);
+    ASSERT_EQ(by_path, 1);
+    ASSERT_EQ(from_root, 1);
+    ASSERT_EQ(from_a, 0);
+    PASS();
+}
+
+TEST(pipeline_rust_fallback_own_module) {
+    return rust_fallback_own_module_case(0);
+}
+
+TEST(pipeline_rust_fallback_own_module_parallel) {
+    return rust_fallback_own_module_case(60);
+}
+
 TEST(pipeline_rust_fallback_hyphen_crate) {
     return rust_fallback_hyphen_crate_case(0);
 }
@@ -63723,6 +63775,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_bare_call_other_crate);
     RUN_TEST(pipeline_rust_bare_call_other_crate_parallel);
     RUN_TEST(pipeline_rust_fallback_guard);
+    RUN_TEST(pipeline_rust_fallback_own_module);
+    RUN_TEST(pipeline_rust_fallback_own_module_parallel);
     RUN_TEST(pipeline_rust_fallback_hyphen_crate);
     RUN_TEST(pipeline_rust_fallback_hyphen_crate_parallel);
     RUN_TEST(pipeline_rust_fallback_guard_parallel);

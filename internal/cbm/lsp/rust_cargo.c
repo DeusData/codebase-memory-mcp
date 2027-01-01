@@ -412,6 +412,29 @@ bool cbm_cargo_qn_root_is_external(const CBMCargoManifest* m, const char* qn) {
     return declared;
 }
 
+bool cbm_cargo_qn_root_is_external_in(const CBMCargoManifest *m, const char *qn,
+                                      const char *caller) {
+    if (cbm_cargo_qn_root_is_external(m, qn)) {
+        return true;
+    }
+    if (!m || !qn || !caller) {
+        return false;
+    }
+    const char *root = qn[0] == '.' ? qn + 1 : qn;
+    const char *dot = strchr(root, '.');
+    size_t len = dot ? (size_t)(dot - root) : 0;
+    for (int i = 0; len && i < m->member_dep_count; i++) {
+        const char *n = m->member_deps[i].name;
+        const char *dir = m->member_deps[i].path; /* the member's module */
+        size_t dir_len = dir ? strlen(dir) : 0;
+        if (n && strlen(n) == len && cargo_name_equals(n, root, len) && dir_len &&
+            strncmp(caller, dir, dir_len) == 0 && caller[dir_len] == '.') {
+            return true;
+        }
+    }
+    return false;
+}
+
 const CBMCargoMember* cbm_cargo_find_member(const CBMCargoManifest* m,
     const char* name) {
     if (!m || !name) return NULL;
