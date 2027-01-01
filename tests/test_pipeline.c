@@ -60757,10 +60757,13 @@ static int check_cpp_receiver_scopes(bool parallel) {
                           "void UseApi(api::Client& c) { c.send(); }\n"},
         /* The alias of a class around the one that is meant, beside a header whose own
          * class of that name the qualified name cannot mean. */
-        {"aa/iter.h", ONCE "class Iter { public: void seek() {} };\n"},
-        {"mm/skip.h", ONCE "class Skip { public: class Iter { public: void seek() {} }; };\n"},
-        {"skip_use.cpp", "#include \"mm/skip.h\"\n#include \"aa/iter.h\"\nclass Mem {\n"
-                         "typedef Skip Tab;\nvoid UseTab(Tab::Iter& i) { i.seek(); } };\n"},
+        {"aa/iter.h", ONCE "namespace db { class Iter { public: void seek() {} }; }\n"},
+        {"mm/skip.h", ONCE "namespace db { class Skip { public: class Iter { public:\n"
+                           "void seek() {} }; }; }\n"},
+        {"skips.h", ONCE "#include \"mm/skip.h\"\n"},
+        {"skip_use.cpp", "#include \"skips.h\"\n#include \"aa/iter.h\"\n"
+                         "namespace db { class Mem { typedef Skip Tab;\n"
+                         "void UseTab(Tab::Iter& i) { i.seek(); } }; }\n"},
         /* A name inherited from a base goes before an unrelated class. */
         {"zz/item.h", ONCE "class Item { public: void go() {} };\n"},
         {"aa/item.h", ONCE "class Item { public: void go() {} };\n"},
@@ -60964,7 +60967,7 @@ static int check_cpp_receiver_scopes(bool parallel) {
         {".UseDerived", ".turn", "base.Base.Slot.turn"},
         {".UseAlias", ".turn", "base.Base.Slot.turn"},
         {".UseApi", ".send", "client.impl.Client.send"},
-        {".UseTab", ".seek", "mm.skip.Skip.Iter.seek"},
+        {".UseTab", ".seek", "mm.skip.db.Skip.Iter.seek"},
         {".UseInherited", ".go", "base.Base.Item.go"},
         {".UseBox", ".peek", "box.dap.optional.peek"},
         {".UseWritten", ".value", "box.dap.optional.value"},
