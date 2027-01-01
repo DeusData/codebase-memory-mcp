@@ -3278,7 +3278,8 @@ static bool c_class_is_nested(const CLSPContext *ctx, const char *qn) {
  * include after the class. */
 static bool c_class_private(CLSPContext *ctx, const CBMRegisteredType *type) {
     const char *module = type->origin_module;
-    if (!type->in_source_file || !module || c_includes_module(ctx, module, true) ||
+    if (!type->in_source_file || !module || c_qn_in_module(type->qualified_name, ctx->module_qn) ||
+        c_includes_module(ctx, module, true) ||
         c_u64_set_contains(ctx->include_set, ctx->include_set_cap,
                            c_neg_memo_hash(type->short_name, C_NAMED_CLASS))) {
         return false;
@@ -3347,16 +3348,14 @@ static bool c_written_name_fits(const CLSPContext *ctx, const char *type_qn, con
 /* What the qualifiers written for a type name say of a class: 1 one of them stands
  * in the class's own scope (`lib::Doc` for lib::v2::Doc of an inline namespace), -1
  * none does, which may be an alias or a macro, 0 there are none. A `using lib::Doc;`
- * of the file counts for a bare `Doc`. `std.Doc` is also this resolver's own guess
- * for a bare one. */
+ * of the file counts for a bare `Doc`. */
 static int c_written_scope_says(const CLSPContext *ctx, const char *type_qn,
                                 const CBMRegisteredType *type) {
     const char *scope = type->qualified_name;
     scope += type->origin_module ? strlen(type->origin_module) + 1 : 0;
     const char *dot = strchr(type_qn, '.');
     if (dot && !c_qn_in_project(ctx, type_qn)) {
-        const bool guess = strncmp(type_qn, "std.", 4) == 0 && !strchr(dot + 1, '.');
-        return c_written_name_fits(ctx, type_qn, scope) ? 1 : guess ? 0 : -1;
+        return c_written_name_fits(ctx, type_qn, scope) ? 1 : -1;
     }
     const char *bare = ctx->using_decl_count > 0 ? c_module_bare_name(ctx, type_qn) : NULL;
     int says = 0;
@@ -3391,23 +3390,17 @@ static bool c_class_in_reach(CLSPContext *ctx, const CBMRegisteredType *type, co
     return !ctx->cpp_mode || !end || c_scope_open(ctx, scope, (size_t)(end - scope), elsewhere);
 }
 
-/* What the includes of the file say for this class. C_INCLUDED: a header it
- * includes itself declares it where the name can reach it. C_INCLUDED_TWIN: such a
- * header has one of the name at its top level, be it this class or a twin of it: a
- * class in a namespace that a macro opens is there twice, as the plain text has it
- * and as the preprocessor does, and one of the two is empty. */
-enum { C_NOT_INCLUDED = 0, C_INCLUDED_TWIN, C_INCLUDED };
-
-static int c_class_included(CLSPContext *ctx, const CBMRegisteredType *type, bool in_reach) {
+/* Whether a header the file includes itself declares this class where the name can
+ * reach it, or has one of the name at its top level, a twin of it: a class in a
+ * namespace that a macro opens is there twice, as the plain text has it and as the
+ * preprocessor does, and one of the two is empty. */
+static bool c_class_included(CLSPContext *ctx, const CBMRegisteredType *type, bool in_reach) {
     const char *module = type->origin_module;
     if (!module || type->is_typedef || !c_includes_module(ctx, module, type->in_source_file)) {
-        return C_NOT_INCLUDED;
-    }
-    if (in_reach) {
-        return C_INCLUDED;
+        return false;
     }
     const char *name = strrchr(type->qualified_name, '.');
-    return c_type_of_parts(ctx, module, strlen(module), name) ? C_INCLUDED_TWIN : C_NOT_INCLUDED;
+    return in_reach || c_type_of_parts(ctx, module, strlen(module), name) != NULL;
 }
 
 /* Whether the source wrote the name of a class in a class of the standard
@@ -3433,7 +3426,7 @@ static bool c_class_stands_for_std(const CLSPContext *ctx, const char *cand) {
 typedef struct {
     const CBMRegisteredType *type;
     size_t shared;  /* trailing part shared with the name known at the use */
-    size_t open;    /* how deep the scope around the use is that it stands in, 0 for none */
+    size_t open;    /* c_class_opened */
     bool origin;    /* in the module the type's name was completed with */
     bool in_module; /* in the calling file's module */
     bool in_reach;  /* c_class_in_reach, known when `included` is */
@@ -3441,22 +3434,43 @@ typedef struct {
     int has_member; /* a class of the project that has the member, or C_NOT_ASKED */
 } c_class_t;
 
-enum { C_NOT_ASKED = -1 };
+enum { C_NOT_ASKED = -1, C_OPENED = 1 };
 
-/* For a type written without a qualifier: how long the scope of the class is when it
- * is a namespace around the use, else 0. */
-static size_t c_class_scope_around(const CLSPContext *ctx, const CBMRegisteredType *type,
-                                   const char *type_qn) {
-    const char *ns = ctx->current_namespace;
+/* How far a scope that is open at the use opens the class to a type written without a
+ * qualifier: 0 not at all, C_OPENED by a `using namespace`, more by a `using lib::Doc;`
+ * or a namespace around the use, and the more the longer that is. */
+static size_t c_class_opened(const CLSPContext *ctx, const CBMRegisteredType *type,
+                             const char *type_qn) {
+    const char *bare = c_module_bare_name(ctx, type_qn);
     const char *scope = type->qualified_name;
     scope += type->origin_module ? strlen(type->origin_module) + 1 : 0;
     const char *end = strrchr(scope, '.');
-    if (!ns || !end || !c_qn_in_module(ns, ctx->module_qn) || !c_module_bare_name(ctx, type_qn)) {
+    if (!bare || !end) {
         return 0;
     }
-    ns += ctx->module_qn_len + 1;
     const size_t len = (size_t)(end - scope);
-    return strncmp(ns, scope, len) == 0 && (ns[len] == '.' || ns[len] == '\0') ? len : 0;
+    const char *ns = ctx->current_namespace;
+    if (ns && c_qn_in_module(ns, ctx->module_qn)) {
+        ns += ctx->module_qn_len + 1;
+        if (strncmp(ns, scope, len) == 0 && (ns[len] == '.' || ns[len] == '\0')) {
+            return C_OPENED + len;
+        }
+    }
+    for (int i = 0; i < ctx->using_decl_count; i++) {
+        const char *named = ctx->using_decl_qns[i];
+        const char *last = strrchr(named, '.');
+        if (last && strcmp(ctx->using_decl_names[i], bare) == 0 &&
+            c_ends_with_scope(scope, len, named, (size_t)(last - named))) {
+            return C_OPENED + (size_t)(last - named);
+        }
+    }
+    for (int i = 0; i < ctx->using_ns_count; i++) {
+        const char *opened = ctx->using_namespaces[i];
+        if (c_ends_with_scope(scope, len, opened, strlen(opened))) {
+            return C_OPENED;
+        }
+    }
+    return 0;
 }
 
 /* > 0: a stands above b; 0: nothing in their names tells them apart. */
@@ -3464,10 +3478,12 @@ static int c_class_order(const c_class_t *a, const c_class_t *b) {
     if (a->origin != b->origin) {
         return a->origin ? 1 : -1;
     }
-    /* A scope around the use goes before the shared tail, which for a bare name is the
-     * file's. */
-    if ((a->open > 0) != (b->open > 0)) {
-        return a->open > 0 ? 1 : -1;
+    /* A scope around the use goes before one it opens, and both before the shared
+     * tail, which for a bare name is the file's. */
+    const size_t a_open = a->open > C_OPENED ? C_OPENED + 1 : a->open;
+    const size_t b_open = b->open > C_OPENED ? C_OPENED + 1 : b->open;
+    if (a_open != b_open) {
+        return a_open > b_open ? 1 : -1;
     }
     if (a->shared != b->shared) {
         return a->shared > b->shared ? 1 : -1;
@@ -3535,7 +3551,7 @@ static bool c_class_wins_tie(CLSPContext *ctx, c_class_t *best, c_class_t *cls, 
                              const char *type_qn, const char *member_name, bool call_target) {
     c_class_ask_includes(ctx, best, scoped, type_qn);
     c_class_ask_includes(ctx, cls, scoped, type_qn);
-    if (!cls->included != !best->included) {
+    if (cls->included != best->included) {
         return cls->included;
     }
     if (cls->origin || cls->in_module || cls->included || scoped) {
@@ -3544,9 +3560,6 @@ static bool c_class_wins_tie(CLSPContext *ctx, c_class_t *best, c_class_t *cls, 
         if (cls_has != best_has) {
             return cls_has;
         }
-    }
-    if (cls->included != best->included) {
-        return cls->included > best->included;
     }
     if (cls->open != best->open) {
         return cls->open > best->open;
@@ -3600,13 +3613,13 @@ static const CBMRegisteredType *c_class_by_short_name(CLSPContext *ctx, const ch
         }
         c_class_t cls = {.type = type,
                          .shared = cbm_qn_shared_tail(q, type_qn),
-                         .open = c_class_scope_around(ctx, type, type_qn),
+                         .open = c_class_opened(ctx, type, type_qn),
                          .in_module = c_qn_in_module(q, ctx->module_qn),
                          .included = C_NOT_ASKED,
                          .has_member = C_NOT_ASKED};
         cls.origin = origin_len > 0 && strncmp(q, type_qn, origin_len) == 0 && q[origin_len] == '.';
         if ((with_member && !c_class_has_member(ctx, &cls, member_name, call_target)) ||
-            (call_target && c_class_private(ctx, type)) ||
+            c_class_private(ctx, type) ||
             (call_target && !c_qn_in_project(ctx, q) && !c_written_name_fits(ctx, type_qn, q))) {
             continue;
         }
@@ -3739,7 +3752,7 @@ static const CBMRegisteredFunc *c_lookup_member_depth(CLSPContext *ctx, const ch
             c_class_by_short_name(ctx, type_qn, member_name, call_target, false);
         f = type ? c_lookup_member_depth(ctx, type->qualified_name, member_name, 1, call_target)
                  : NULL;
-        if (!f && type && !rt && !call_target) {
+        if (!f && type && !call_target) {
             type = c_class_by_short_name(ctx, type_qn, member_name, false, true);
             f = type ? c_lookup_member_depth(ctx, type->qualified_name, member_name, 1, false)
                      : NULL;

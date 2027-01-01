@@ -60755,6 +60755,12 @@ static int check_cpp_receiver_scopes(bool parallel) {
                           "void UseDerived(Derived::Slot& s) { s.turn(); }\n"
                           "void UseAlias(Short::Slot& s) { s.turn(); }\n"
                           "void UseApi(api::Client& c) { c.send(); }\n"},
+        /* The alias of a class around the one that is meant, beside a header whose own
+         * class of that name the qualified name cannot mean. */
+        {"aa/iter.h", ONCE "class Iter { public: void seek() {} };\n"},
+        {"mm/skip.h", ONCE "class Skip { public: class Iter { public: void seek() {} }; };\n"},
+        {"skip_use.cpp", "#include \"mm/skip.h\"\n#include \"aa/iter.h\"\nclass Mem {\n"
+                         "typedef Skip Tab;\nvoid UseTab(Tab::Iter& i) { i.seek(); } };\n"},
         /* A name inherited from a base goes before an unrelated class. */
         {"zz/item.h", ONCE "class Item { public: void go() {} };\n"},
         {"aa/item.h", ONCE "class Item { public: void go() {} };\n"},
@@ -60775,7 +60781,8 @@ static int check_cpp_receiver_scopes(bool parallel) {
          * class, private to the source of its stem, in a folder of its stem, in a
          * namespace that is not open, a typedef. */
         {"aa/node.h", ONCE "class Node { public: void visit() {} };\n"},
-        {"aa/entry.h", ONCE "class Entry { public: void store() {} };\n"},
+        {"aa/entry.h", ONCE "#include \"node.h\"\nclass Entry { public: void store() {}\n"
+                            "Node& node() { return n; } Node n; };\n"},
         {"aa/engine.h", ONCE "struct Engine { void start() {} };\n"},
         {"bb/peer.h", ONCE "class Peer { public: void dial() {} };\n"},
         {"aa/logger.h", ONCE "namespace app { class Logger { public: void log() {} }; }\n"},
@@ -60784,7 +60791,9 @@ static int check_cpp_receiver_scopes(bool parallel) {
                        "#include \"aa/logger.h\"\n"},
         {"links.h", ONCE "class Links { public: struct Node { void visit() {} }; };\n"},
         {"cache.h", ONCE "class Cache { public: void put(int k); };\n"},
-        {"cache.cpp", "#include \"cache.h\"\nnamespace { struct Entry { void store() {} }; }\n"
+        {"cache.cpp", "#include \"cache.h\"\n#include \"links.h\"\n"
+                      "namespace { struct Entry { void store() {}\n"
+                      "Links::Node& node() { return n; } Links::Node n; }; }\n"
                       "void Cache::put(int k) { Entry e; e.store(); }\n"},
         {"aa/net.h", ONCE "void net_init();\n"},
         {"aa/net/peer.h", ONCE "class Peer { public: void dial() {} };\n"},
@@ -60794,16 +60803,20 @@ static int check_cpp_receiver_scopes(bool parallel) {
                         "#include \"aa/net.h\"\n#include \"legacy.h\"\n#include \"handle.h\"\n"
                         "void UseNode(Node& n) { n.visit(); }\n"
                         "void UseEntry(Entry& e) { e.store(); }\n"
+                        "void UseWithin(Entry& e) { e.node().visit(); }\n"
                         "void UsePeer(Peer& p) { p.dial(); }\n"
                         "void UseEngine(Engine* e) { e->start(); }\n"
                         "void UseLinks(Links::Node& n) { n.visit(); }\n"
                         "using namespace app;\n"
                         "void UseLogger(Logger& l) { l.log(); }\n"},
-        /* What `using` opens tells the class, also without an include of it. */
+        /* What `using` opens tells the class, also without an include of it, and not a
+         * header that happens to be called like the calling file. */
         {"mm/conn.h", ONCE "namespace duck { class Conn { public: void query() {} }; }\n"},
         {"aa/conn.h", ONCE "namespace cxx { class Conn { public: void query() {} }; }\n"},
         {"zz/conn.h", ONCE "namespace old { class Conn { public: void query() {} }; }\n"},
         {"conns.h", ONCE "#include \"mm/conn.h\"\n#include \"aa/conn.h\"\n#include \"zz/conn.h\"\n"},
+        {"zz/opened.h", ONCE "class Conn { public: void query() {} };\n"},
+        {"zz/declared.h", ONCE "class Conn { public: void query() {} };\n"},
         {"opened.cpp", "#include \"conns.h\"\nusing namespace duck;\n"
                        "void UseOpened(Conn& c) { c.query(); }\n"},
         {"declared.cpp", "#include \"conns.h\"\nusing duck::Conn;\n"
@@ -60901,6 +60914,9 @@ static int check_cpp_receiver_scopes(bool parallel) {
          * module exports it does not. */
         {"probe.cpp", "struct Probe { void read() {} };\nvoid own(Probe& p) { p.read(); }\n"},
         {"probe_use.cpp", "void UseProbe(Probe& p) { p.read(); }\n"},
+        {"sluice.cpp", "namespace dam { class Gate { public: void lift() {} };\n"
+                       "class Dam { Gate* gate_; void UseGate() { gate_->lift(); } }; }\n"},
+        {"aa/gate.h", ONCE "class Gate { public: void lift() {} };\n"},
         {"probe_named.cpp", "struct Probe;\nvoid UseNamed(Probe& p) { p.read(); }\n"},
         {"valve.cppm", "export module valve;\nexport class Valve { public: void turn() {} };\n"},
         {"valve_use.cpp", "import valve;\nvoid UseValve(Valve& v) { v.turn(); }\n"},
@@ -60947,6 +60963,7 @@ static int check_cpp_receiver_scopes(bool parallel) {
         {".UseDerived", ".turn", "base.Base.Slot.turn"},
         {".UseAlias", ".turn", "base.Base.Slot.turn"},
         {".UseApi", ".send", "client.impl.Client.send"},
+        {".UseTab", ".seek", "mm.skip.Skip.Iter.seek"},
         {".UseInherited", ".go", "base.Base.Item.go"},
         {".UseBox", ".peek", "box.dap.optional.peek"},
         {".UseWritten", ".value", "box.dap.optional.value"},
@@ -60954,6 +60971,7 @@ static int check_cpp_receiver_scopes(bool parallel) {
         {".UseNode", ".visit", "aa.node.Node.visit"},
         {".UseLinks", ".visit", "links.Links.Node.visit"},
         {".UseEntry", ".store", "aa.entry.Entry.store"},
+        {".UseWithin", ".visit", "aa.node.Node.visit"},
         {".UsePeer", ".dial", "bb.peer.Peer.dial"},
         {".UseEngine", ".start", "aa.engine.Engine.start"},
         {".UseLogger", ".log", "aa.logger.app.Logger.log"},
@@ -60980,6 +60998,7 @@ static int check_cpp_receiver_scopes(bool parallel) {
         {".UseLate", ".spin", "parts.right.Part.spin"},
         {".own", ".read", "probe.Probe.read"},
         {".UseProbe", ".read", NULL},
+        {".UseGate", ".lift", "sluice.dam.Gate.lift"},
         {".UseNamed", ".read", "probe.Probe.read"},
         {".UseValve", ".turn", "valve.Valve.turn"},
         {".UseInit", ".make", "txt.init.inc.Init.make"},
