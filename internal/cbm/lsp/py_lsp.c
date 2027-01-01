@@ -1654,7 +1654,7 @@ static const PyClassLine *py_class_line(PyLSPContext *ctx, const char *type_qn) 
         return NULL;
     tables->lines = lines;
     const char *key = cbm_arena_strdup(ctx->arena, type_qn);
-    if (!key || !py_class_line_add(ctx, &line, type_qn, 0) ||
+    if (!key || !py_class_line_add(ctx, &line, key, 0) ||
         !cbm_name_rows_add(ctx->arena, &tables->by_class, NULL, key, tables->line_count))
         return NULL;
     lines[tables->line_count] = line;
