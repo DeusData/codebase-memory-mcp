@@ -9928,6 +9928,156 @@ static void ocaml_mark_rec(CBMArena *a, CBMDefinition *def, TSNode node) {
     }
 }
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+static _Atomic uint64_t g_js_callback_work = 0;
+void cbm_js_callback_test_reset(void) {
+    atomic_store_explicit(&g_js_callback_work, 0, memory_order_relaxed);
+}
+uint64_t cbm_js_callback_test_work(void) {
+    return atomic_load_explicit(&g_js_callback_work, memory_order_relaxed);
+}
+#define JS_CALLBACK_WORK() \
+    ((void)atomic_fetch_add_explicit(&g_js_callback_work, 1, memory_order_relaxed))
+#else
+#define JS_CALLBACK_WORK() ((void)0)
+#endif
+
+/* A function that is a member of an object literal (cbm.h
+ * CBM_JS_CALLBACK_QN_SUFFIX): its bytes, its definition and its name. */
+struct CBMJsCallback {
+    uint32_t start_byte;
+    uint32_t end_byte;
+    int def; /* read before anything moves the definitions (js_callbacks_settle) */
+    const char *qn;
+};
+
+/* Note the definition pushed last for `node` when it is such a member. Without
+ * memory it keeps the shared name. */
+static void js_callback_record(CBMExtractCtx *ctx, TSNode node) {
+    if (ctx->language != CBM_LANG_JAVASCRIPT && ctx->language != CBM_LANG_TYPESCRIPT &&
+        ctx->language != CBM_LANG_TSX && ctx->language != CBM_LANG_ARKTS) {
+        return;
+    }
+    TSNode parent = ts_node_parent(node);
+    bool method = doc_kind_is(node, "method_definition");
+    if (ts_node_is_null(parent) || !doc_kind_is(parent, method ? "object" : "pair")) {
+        return;
+    }
+    if (ctx->js_callback_count == ctx->js_callback_cap) {
+        int cap = ctx->js_callback_cap ? ctx->js_callback_cap * PAIR_LEN : CBM_SZ_16;
+        CBMArena *scratch = ctx->scratch ? ctx->scratch : ctx->arena;
+        struct CBMJsCallback *grown = cbm_arena_alloc(scratch, (size_t)cap * sizeof(*grown));
+        if (!grown) {
+            return;
+        }
+        if (ctx->js_callback_count) {
+            memcpy(grown, ctx->js_callbacks, (size_t)ctx->js_callback_count * sizeof(*grown));
+        }
+        ctx->js_callbacks = grown;
+        ctx->js_callback_cap = cap;
+    }
+    int def = ctx->result->defs.count - SKIP_ONE;
+    ctx->js_callbacks[ctx->js_callback_count++] =
+        (struct CBMJsCallback){ts_node_start_byte(node), ts_node_end_byte(node), def,
+                               ctx->result->defs.items[def].qualified_name};
+}
+
+/* The last member met so far of one name. */
+typedef struct {
+    int members;       /* how many members have the name, this one included */
+    char *qn;          /* its name, with room for the suffix; NULL: none to number */
+    size_t shared_len; /* the length of the name without it */
+    const char **mark; /* where its CBM_PROP_TYPED_ONLY key goes */
+    const char *marked;
+} js_member_name_t;
+
+enum { JS_CALLBACK_ORDINAL_CAP = 32 };
+
+/* The place of the typed-only key in the properties of `def`: the list ends
+ * there until the key is written. `*marked` when the definition has the key
+ * already, NULL without memory. */
+static const char **js_member_mark(CBMExtractCtx *ctx, CBMDefinition *def, const char **marked) {
+    int n = 0;
+    for (; def->extra_props && def->extra_props[n]; n += PAIR_LEN) {
+        if (strcmp(def->extra_props[n], CBM_PROP_TYPED_ONLY) == 0) {
+            return marked;
+        }
+    }
+    const char **props =
+        cbm_props_with_pair(ctx->arena, def->extra_props, CBM_PROP_TYPED_ONLY, CBM_TYPED_ONLY_TRUE);
+    if (!props || props == def->extra_props) {
+        return NULL;
+    }
+    props[n] = NULL;
+    def->extra_props = props;
+    return &props[n];
+}
+
+/* Name the members the walk recorded, in file order. Each takes the plain name;
+ * the one that had it gets its ordinal, written into its string, so everything
+ * that points at the name follows, the calls of an earlier script block
+ * included. One pass; the rows stay sorted by start byte. Without memory a
+ * member keeps the shared name. */
+static void js_callbacks_settle(CBMExtractCtx *ctx) {
+    CBMHashTable *own =
+        ctx->js_callback_names || ctx->js_callback_count == 0
+            ? NULL
+            : cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, (uint32_t)ctx->js_callback_count);
+    CBMHashTable *names = own ? own : ctx->js_callback_names;
+    for (int i = 0; names && i < ctx->js_callback_count; i++) {
+        struct CBMJsCallback *row = &ctx->js_callbacks[i];
+        CBMDefinition *def = &ctx->result->defs.items[row->def];
+        JS_CALLBACK_WORK();
+        js_member_name_t *n = row->qn ? cbm_ht_get(names, row->qn) : NULL;
+        if (!n && row->qn) {
+            n = cbm_arena_calloc(ctx->arena, sizeof(*n));
+            if (n) {
+                cbm_ht_set(names, row->qn, n);
+            }
+        }
+        if (!n) {
+            continue;
+        }
+        if (n->qn) {
+            snprintf(n->qn + n->shared_len, JS_CALLBACK_ORDINAL_CAP, CBM_JS_CALLBACK_QN_SUFFIX "%d",
+                     n->members);
+            *n->mark = CBM_PROP_TYPED_ONLY;
+        }
+        n->members++;
+        n->shared_len = strlen(row->qn);
+        n->qn = cbm_arena_alloc(ctx->arena, n->shared_len + JS_CALLBACK_ORDINAL_CAP);
+        n->mark = n->qn ? js_member_mark(ctx, def, &n->marked) : NULL;
+        if (!n->mark) {
+            n->qn = NULL;
+            continue;
+        }
+        memcpy(n->qn, row->qn, n->shared_len + SKIP_ONE);
+        def->qualified_name = n->qn;
+        row->qn = n->qn;
+    }
+    cbm_ht_free(own);
+}
+
+const char *cbm_js_callback_qn(const CBMExtractCtx *ctx, TSNode node) {
+    uint32_t start = ts_node_start_byte(node);
+    int lo = 0;
+    int hi = ctx->js_callback_count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / PAIR_LEN;
+        JS_CALLBACK_WORK();
+        if (ctx->js_callbacks[mid].start_byte < start) {
+            lo = mid + SKIP_ONE;
+        } else {
+            hi = mid;
+        }
+    }
+    const struct CBMJsCallback *row = &ctx->js_callbacks[lo];
+    return lo < ctx->js_callback_count && row->start_byte == start &&
+                   row->end_byte == ts_node_end_byte(node)
+               ? row->qn
+               : NULL;
+}
+
 static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec) {
     CBMArena *a = ctx->arena;
 
@@ -10349,7 +10499,11 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
         if (!tdx_observe(ctx, name_node, node, def.qualified_name, &configured_rule))
             return;
     }
+    int defs_before = ctx->result->defs.count;
     cbm_defs_push(&ctx->result->defs, a, def);
+    if (ctx->result->defs.count > defs_before) {
+        js_callback_record(ctx, node);
+    }
     if (is_gtest && ctx->test_declarations_raw_source && def.qualified_name) {
         record_test_span(ctx, &def);
     }
@@ -18747,6 +18901,9 @@ void cbm_extract_definitions_without_module(CBMExtractCtx *ctx) {
     // Walk AST for function/class definitions
     int first = ctx->result->defs.count;
     walk_defs(ctx, ctx->root, spec, 0);
+    /* Directly after the walk: its rows hold indexes of definitions, which any
+     * step that drops or moves definitions makes wrong. */
+    js_callbacks_settle(ctx);
     if (is_c_declarator_lang(ctx->language)) {
         drop_c_typedefs_shadowed_by_tags(ctx, first);
     }

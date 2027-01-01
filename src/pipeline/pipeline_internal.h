@@ -3045,8 +3045,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      database query by receiver and method (#600, #3690) (cbm.c,
  *      extract_unified.c). An index built before lacks both for its
  *      unchanged files, so it rebuilds once on upgrade.
+ *  105: JS and TS: an object member that shares its name with a later one of its
+ *      file is a node of its own (`<QN>#callback<n>`, extract_defs.c) and the
+ *      caller of the calls in its body; a call in a named function inside a class
+ *      member belongs to that member (extract_unified.c). An index built before
+ *      names the last member of that name, or the file, as the caller, so it
+ *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 104 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 105 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
