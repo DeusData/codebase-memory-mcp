@@ -453,14 +453,15 @@ cbm_svc_kind_t cbm_pipeline_java_http_kind(CBMLanguage lang, const CBMCall *call
             return CBM_SVC_HTTP;
         }
         /* A variable named httpClient may be a Lookup. Its type wins, and the
-         * type's own name may say that it is a client: TestRestTemplate,
-         * AcmeHttpClient. */
-        const char *type = strrchr(qn, '.');
-        while (type && type > qn && type[-SKIP_ONE] != '.') {
+         * end of the type's own name may say that it is a client. */
+        const char *method = strrchr(qn, '.');
+        const char *type = method ? method : qn;
+        while (type > qn && type[-SKIP_ONE] != '.') {
             type--;
         }
-        return type && cbm_service_pattern_match(type) == CBM_SVC_HTTP ? CBM_SVC_HTTP
-                                                                       : CBM_SVC_NONE;
+        return method && cbm_service_pattern_is_http_client_type(type, (size_t)(method - type))
+                   ? CBM_SVC_HTTP
+                   : CBM_SVC_NONE;
     }
 
     /* A jar gives us no return signature for builder.build(). Match the

@@ -1011,6 +1011,26 @@ bool cbm_service_pattern_is_reporting(const char *callee_name) {
             opens_with_any(method, metric_methods));
 }
 
+bool cbm_service_pattern_is_http_client_type(const char *name, size_t len) {
+    static const char suffix[] = "Client";
+    size_t suffix_len = sizeof(suffix) - 1;
+    for (int i = 0; name && http_libraries[i].library_id; i++) {
+        const char *id = http_libraries[i].library_id;
+        size_t id_len = strlen(id);
+        if (!(id[0] >= 'A' && id[0] <= 'Z')) {
+            continue; /* a package or a variable */
+        }
+        bool ends = len >= id_len && strncmp(name + len - id_len, id, id_len) == 0;
+        bool ends_as_client = len >= id_len + suffix_len &&
+                              strncmp(name + len - suffix_len, suffix, suffix_len) == 0 &&
+                              strncmp(name + len - suffix_len - id_len, id, id_len) == 0;
+        if (ends || ends_as_client) {
+            return true;
+        }
+    }
+    return false;
+}
+
 cbm_svc_kind_t cbm_service_pattern_request_kind(cbm_svc_kind_t kind, const char *callee_name) {
     return kind == CBM_SVC_HTTP && cbm_service_pattern_is_reporting(callee_name) ? CBM_SVC_NONE
                                                                                  : kind;

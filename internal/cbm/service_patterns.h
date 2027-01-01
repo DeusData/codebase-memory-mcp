@@ -69,6 +69,10 @@ bool cbm_service_pattern_is_client_navigation(bool js_family, const char *callee
  * (log.get) is never one. */
 bool cbm_service_pattern_is_reporting(const char *callee_name);
 
+/* Whether a type is an HTTP client by the end of its own name, `len` bytes of
+ * `name`: TestRestTemplate, AcmeHttpClient, FeignClient; not HttpClientCache. */
+bool cbm_service_pattern_is_http_client_type(const char *name, size_t len);
+
 /* `kind` as it holds for a call spelled `callee_name`: a reporting call is no
  * HTTP request, also when its package is named like an HTTP client library
  * (httpx.LogRequests, #1248). Every other kind is returned unchanged. */
