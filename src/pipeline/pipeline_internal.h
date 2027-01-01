@@ -690,6 +690,8 @@ typedef struct {
                                * don't record; cbm_pipeline_add_file_error is
                                * NULL-safe. */
     int mode;                 /* cbm_index_mode_t (0=full, 1=moderate, 2=fast, 3=advanced) */
+    bool keep_related_edges;  /* the SEMANTICALLY_RELATED edges are kept from the stored
+                               * graph; the semantic pass makes none */
 
     /* Extraction result cache (sequential pipeline optimization).
      * When non-NULL, pass_definitions stores results here instead of freeing,
@@ -2237,6 +2239,10 @@ int cbm_pipeline_pass_doclinks(cbm_pipeline_ctx_t *ctx);
 
 /* Pre-dump pass: SIMILAR_TO edges via MinHash fingerprinting. */
 int cbm_pipeline_pass_similarity(cbm_pipeline_ctx_t *ctx);
+/* The SIMILAR_TO edges of a stored project, all made again from the stored
+ * fingerprints, as a full index has them; only what differs is written. The
+ * number of rows changed, or CBM_NOT_FOUND. */
+int cbm_pipeline_similarity_recompute_store(cbm_store_t *store, const char *project);
 
 /* Pre-dump pass: SEMANTICALLY_RELATED edges via algorithmic embeddings.
  * Opt-in: only runs when CBM_SEMANTIC_ENABLED=1. */
@@ -3302,6 +3308,22 @@ void cbm_delta_free_handlers(cbm_delta_handlers_t *handlers);
  * deleted. Returns how many were written, or -1 on failure. */
 int cbm_delta_data_flows(cbm_store_t *store, const char *project, const char *repo_path,
                          const cbm_file_info_t *files, int file_count);
+/* A SEMANTICALLY_RELATED edge with an end in a file about to be re-parsed, and
+ * that end's properties (NULL: its file stays). Taken before the purge (the
+ * number, or CBM_NOT_FOUND; rows and texts in `a`), written again after the patch
+ * where both functions still read the same (the number written, or
+ * CBM_NOT_FOUND). */
+typedef struct {
+    const char *source_qn;
+    const char *target_qn;
+    const char *props;
+    const char *source_was;
+    const char *target_was;
+} cbm_delta_related_t;
+int cbm_delta_related_snapshot(cbm_store_t *store, const char *project, const char *const *paths,
+                               int path_count, CBMArena *a, cbm_delta_related_t **out);
+int cbm_delta_related_relink(cbm_store_t *store, const char *project,
+                             const cbm_delta_related_t *rows, int count);
 /* An Image's build edges (Image -DEPENDS_ON {via:build}-> Dockerfile,
  * pass_docker.c) belong to the build configuration declaring them, not to
  * either end: every run recomputes them whole from all build files, the

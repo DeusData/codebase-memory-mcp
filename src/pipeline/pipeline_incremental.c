@@ -1376,9 +1376,8 @@ static void free_mode_skipped(cbm_file_hash_t *ms, int count) {
  *   - Only edges whose target is in a changed file and whose source is NOT
  *     are snapshotted; edges out of a changed file are regenerated when that
  *     file is re-resolved.
- *   - Edge types recomputed wholesale by post-passes (SIMILAR_TO,
- *     SEMANTICALLY_RELATED) are skipped — re-linking a stale snapshot could
- *     add edges a full reindex would not produce.
+ *   - SIMILAR_TO and SEMANTICALLY_RELATED are skipped — re-linking a stale
+ *     snapshot could add edges a full reindex would not produce.
  *   - cbm_gbuf_insert_edge dedups, so re-linking an edge the resolver already
  *     recreated is a harmless no-op.
  *   - A target whose qualified_name no longer exists (symbol deleted or
@@ -1398,8 +1397,10 @@ typedef struct {
  * full reindex (re)computes them via a pass whose result can differ from the
  * snapshot — restoring a stale copy could leave wrong properties or even an
  * edge a full reindex would not produce:
- *   - SIMILAR_TO / SEMANTICALLY_RELATED: rebuilt wholesale by the incremental
- *     post-passes (similarity / semantic_edges) over a drifting corpus.
+ *   - SIMILAR_TO: made again for the whole project, here by the post-pass, after
+ *     a closure repair from the stored fingerprints.
+ *   - SEMANTICALLY_RELATED: made again by the post-pass; a closure repair keeps
+ *     those of unchanged functions (cbm_delta_related_relink).
  *   - FILE_CHANGES_WITH (git-history coupling): produced only by the
  *     full-pipeline githistory pass, which does NOT run during incremental;
  *     it remains a known incremental limitation rather than something to
@@ -2633,7 +2634,11 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
  * PROXY buffer — cbm_delta_preseed fills it with id/label/name/qn/file_path
  * and no project-wide edges, so an in-memory score there would read a
  * near-zero in-degree and cbm_delta_patch would persist it. That route scores
- * in SQL instead, after the patch; see cbm_pipeline_importance_recompute_store. */
+ * in SQL instead, after the patch; see cbm_pipeline_importance_recompute_store.
+ * The same buffer knows neither the fingerprints nor the words of the unchanged
+ * functions, so it makes no SIMILAR_TO and no SEMANTICALLY_RELATED edge either:
+ * the first are made again from the stored fingerprints, the others kept
+ * (cbm_pipeline_similarity_recompute_store, cbm_delta_related_relink). */
 static int run_postpasses(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_files, int ci,
                           const char *project, bool score_importance) {
     struct timespec t;
@@ -2698,7 +2703,8 @@ static int run_postpasses(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_file
     /* SIMILAR_TO + SEMANTICALLY_RELATED edges only in moderate/full modes.
      * Fast mode runs the semantic pass only for doc -> code candidates
      * (doc_candidates explicitly on), doc-only: no edges. */
-    if (ctx->mode <= CBM_MODE_MODERATE) {
+    bool whole_graph = score_importance;
+    if (ctx->mode <= CBM_MODE_MODERATE && whole_graph) {
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
         rc = cbm_pipeline_pass_similarity(ctx);
         cbm_log_info("pass.timing", "pass", "incr_similarity", "elapsed_ms",
@@ -2709,6 +2715,7 @@ static int run_postpasses(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_file
     }
     if (ctx->mode <= CBM_MODE_MODERATE || cbm_pipeline_doc_candidates_enabled(ctx->pipeline)) {
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+        ctx->keep_related_edges = !whole_graph;
         rc = cbm_pipeline_pass_semantic_edges(ctx);
         cbm_log_info("pass.timing", "pass", "incr_semantic_edges", "elapsed_ms",
                      itoa_buf((int)elapsed_ms(t)));
@@ -5013,6 +5020,8 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_store_t *staging = NULL;
     cbm_delta_saved_edge_t *snapshot = NULL;
     int snapshot_count = 0;
+    cbm_delta_related_t *related = NULL;
+    int related_count = 0;
     cbm_delta_handlers_t handlers = {0};
     cbm_gbuf_t *gbuf = NULL;
     cbm_registry_t *registry = NULL;
@@ -5086,6 +5095,11 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         cbm_delta_release_routes(staging, project, purge_paths, purge_count) != 0 ||
         cbm_delta_snapshot_inbound(staging, project, purge_paths, purge_count, &snapshot,
                                    &snapshot_count) != 0) {
+        goto out;
+    }
+    related_count = cbm_delta_related_snapshot(staging, project, purge_paths, purge_count,
+                                               &decl_arena, &related);
+    if (related_count < 0) {
         goto out;
     }
     if (cbm_delta_purge(staging, project, purge_paths, purge_count) != 0) {
@@ -5422,6 +5436,19 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     }
     cbm_log_info("pass.timing", "pass", "delta_data_flows", "elapsed_ms",
                  itoa_buf((int)elapsed_ms(t)));
+
+    /* The edges between similar functions: only the patched graph holds the
+     * fingerprints of all of them. A fast index has none. */
+    if (ctx.mode <= CBM_MODE_MODERATE) {
+        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+        if (cbm_pipeline_similarity_recompute_store(staging, project) < 0 ||
+            cbm_delta_related_relink(staging, project, related, related_count) < 0) {
+            cbm_log_error("delta.err", "phase", "similarity");
+            goto out;
+        }
+        cbm_log_info("pass.timing", "pass", "delta_similarity", "elapsed_ms",
+                     itoa_buf((int)elapsed_ms(t)));
+    }
 
     /* Importance, in SQL, over the now-complete staging graph. This is the
      * FIRST point on this route where the whole project is queryable: the

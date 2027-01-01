@@ -3211,7 +3211,9 @@ int cbm_pipeline_pass_semantic_edges(cbm_pipeline_ctx_t *ctx) {
      * phase. Fast mode has no SEMANTICALLY_RELATED edges: it runs the pass
      * only for doc -> code candidates, doc-only -- phases 1-4 (the corpus and
      * vectors phase 6c scores against) and 6c, never the LSH + scoring of
-     * 5-6 -- and not at all with doc candidates off. */
+     * 5-6 -- and not at all with doc candidates off. Nor does the repair of some
+     * files score: its graph lacks the words of the others, and it keeps the
+     * stored edges (keep_related_edges). */
     bool doc_only = ctx->mode == CBM_MODE_FAST;
     if (doc_only && !cbm_pipeline_doc_candidates_enabled(ctx->pipeline)) {
         return 0;
@@ -3288,7 +3290,7 @@ int cbm_pipeline_pass_semantic_edges(cbm_pipeline_ctx_t *ctx) {
     uint64_t *signatures = NULL;
     sem_bucket_t **band_buckets = NULL;
     int total_edges = 0;
-    if (!doc_only) {
+    if (!doc_only && !ctx->keep_related_edges) {
         /* Phase 5: LSH hyperplanes → signatures → buckets. */
         CBM_PROF_START(t_phase5);
         phase5_lsh_build(funcs, func_count, worker_count, &signatures, &band_buckets);
