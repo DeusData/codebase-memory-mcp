@@ -6919,8 +6919,7 @@ static const char *fortran_bound_procedure(CBMExtractCtx *ctx, TSNode node, cons
     return NULL;
 }
 
-static const char *typed_callee(CBMExtractCtx *ctx, TSNode node, const char *callee,
-                                bool *typed) {
+static const char *typed_callee(CBMExtractCtx *ctx, TSNode node, const char *callee, bool *typed) {
     const char *kind = ts_node_type(node);
     if (ctx->language == CBM_LANG_OBJC && callee && strcmp(kind, "message_expression") == 0) {
         TSNode receiver = ts_node_child_by_field_name(node, TS_FIELD("receiver"));
