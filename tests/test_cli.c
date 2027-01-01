@@ -6076,6 +6076,10 @@ TEST(cli_skill_files_content) {
     ASSERT(strstr(sk[0].content, "15 MCP Tools") == NULL);
     ASSERT(strstr(sk[0].content, "WHERE NOT EXISTS { (f)<-[:CALLS]-() } AND NOT EXISTS { "
                                  "(f)<-[:CALL_REFERENCE]-() }") != NULL);
+    /* The numbers of a loop, and the query for N+1 candidates. */
+    ASSERT(strstr(sk[0].content, "`linear_scan_in_loop`") != NULL);
+    ASSERT(strstr(sk[0].content, "`alloc_in_loop`") != NULL);
+    ASSERT(strstr(sk[0].content, "MATCH (f) WHERE f.orm_call_in_loop > 0 RETURN ") != NULL);
     ASSERT(strstr(sk[0].content, "not natural-language sentences") != NULL);
     /* Every tool the server registers is named in the installed skill, so the
      * list cannot drift from the server again (it missed get_file_outline and
