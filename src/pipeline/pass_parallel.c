@@ -4711,6 +4711,12 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             }
             continue;
         }
+        /* Same guard as pass_calls.c: Python production code is not bound to a
+         * test by name alone, and an HTTP call keeps its Route. */
+        drop_plain_call =
+            drop_plain_call || cbm_python_suppress_guess_into_tests(
+                                   lang, cbm_pipeline_caller_is_test(source_node, rel, lang),
+                                   target_node->file_path, res.strategy);
         site_evidence->candidate_qn = target_node->qualified_name;
         _rc_t0 = extract_now_ns();
         site_evidence->calls_emitted |=
@@ -5649,14 +5655,15 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
                  * this file, not to a stale extraction marker. */
                 cbm_index_mark_start(rel);
                 bool had_error = result->has_error;
-                /* The LSP map also binds annotation-only imports (#1277);
-                 * only a file that records one needs its own map, every
-                 * other file passes the CALLS map unchanged. MUST match the
-                 * sequential dispatch in pass_lsp_cross.c. */
+                /* The LSP map also binds annotation-only imports (#1277) and
+                 * the whole module of a Python name; only a file with one of
+                 * these needs its own map, every other file passes the CALLS
+                 * map unchanged. MUST match the sequential dispatch in
+                 * pass_lsp_cross.c. */
                 const char **lsp_keys = NULL;
                 const char **lsp_vals = NULL;
                 int lsp_count = 0;
-                bool own_lsp_map = cbm_pxc_result_has_type_only_import(result);
+                bool own_lsp_map = cbm_pxc_needs_lsp_map(lang, result);
                 if (own_lsp_map) {
                     cbm_pxc_build_import_map_ex(rc->main_gbuf, rc->pctx->python_packages,
                                                 rc->project_name, rel, lang, result, true,

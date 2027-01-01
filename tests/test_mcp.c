@@ -30718,19 +30718,20 @@ TEST(index_worker_resource_limit_is_trusted_structured_and_not_retried) {
 
 /* A worker limit must never be reported after the same attempt published.
  * The real worker replaces the serving database and only then exports the
- * persistence artifact. A FIFO planted at the artifact's temp path holds it
- * inside that export, after the rename, for as long as nobody reads the FIFO,
- * and the duration clock crosses its limit only once the serving database has
- * been replaced. The limit is therefore observed in the post-publication
- * window by construction, never by timing:
+ * persistence artifact. The artifact path is a directory, so the export fails
+ * and logs that, and the runner's worker entry (tf_export_hold_sink) holds the
+ * worker on that log line for as long as nobody reads a FIFO. The duration
+ * clock crosses its limit only once the serving database has been replaced.
+ * The limit is therefore observed in the post-publication window by
+ * construction, never by timing:
  *   - uncoordinated, the supervisor stops the worker there and answers
  *     resource_limit_exceeded with serving_index_preserved=true although the
  *     previous generation is already gone;
  *   - with the publication fence the worker claimed publication before the
  *     rename, so the supervisor leaves the limit unenforced and logs that.
  *     Only that log line releases the FIFO; the worker then finishes and
- *     reports the published index. The artifact path is a directory, so the
- *     export itself fails afterwards, which the #1665 response names. */
+ *     reports the published index together with the failed export, which the
+ *     #1665 response names. */
 typedef struct {
     char live_db[CBM_SZ_1K];
     ino_t previous_inode;
@@ -30826,11 +30827,13 @@ static int index_publication_race_check(const char *repo, const char *cache) {
     char art_path[CBM_SZ_1K];
     (void)snprintf(art_dir, sizeof(art_dir), "%s/.codebase-memory", repo);
     (void)snprintf(art_path, sizeof(art_path), "%s/graph.db.zst", art_dir);
-    (void)snprintf(g_publication_race_fifo, sizeof(g_publication_race_fifo), "%s.tmp", art_path);
+    (void)snprintf(g_publication_race_fifo, sizeof(g_publication_race_fifo), "%s/export-hold.fifo",
+                   cache);
     if (result == IDXPUB_OK &&
         (th_write_file(TH_PATH(repo, "extra.c"), "int extra(void) { return 1; }\n") != 0 ||
          mkdir(art_dir, 0700) != 0 || mkdir(art_path, 0700) != 0 ||
          mkfifo(g_publication_race_fifo, 0600) != 0 ||
+         cbm_setenv("CBM_TEST_EXPORT_HOLD_FIFO", g_publication_race_fifo, 1) != 0 ||
          cbm_config_set(config, CBM_INDEX_CONFIG_MAX_DURATION_SECONDS, "1") != 0)) {
         result = IDXPUB_HOLD_SETUP;
     }
