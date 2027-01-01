@@ -34934,6 +34934,92 @@ TEST(testdetect_is_test_file) {
     PASS();
 }
 
+TEST(testdetect_non_python_test_prefix_not_test) {
+    /* Below a source folder only Python uses the bare test_ filename prefix for
+     * tests; elsewhere (the kernel's lib/test_bitmap.c) every language does. Both cbm_is_test_path() and cbm_is_test_file() agree on all
+     * explicit-extension path rules below; cbm_is_test_file() additionally
+     * preserves language-aware rules when a resolved CBMLanguage is known
+     * (MATLAB test_*.m without misclassifying Objective-C .m, and extensionless
+     * shebang Python scripts). */
+    static const struct {
+        const char *path;
+        CBMLanguage lang;
+        bool expected;
+    } cases[] = {
+        /* Production files with a test_ prefix outside test directories */
+        {"src/mcp/test_impact_engine_artifact.c", CBM_LANG_C, false},
+        {"src/discover/test_conventions.c", CBM_LANG_C, false},
+        {"src/foundation/test_selection.h", CBM_LANG_C, false},
+        {"src/mcp/test_impact_engine.h", CBM_LANG_C, false},
+        {"src/discover/test_conventions.h", CBM_LANG_C, false},
+        {"src/test_foo.h", CBM_LANG_C, false},
+        {"src/test_foo.hpp", CBM_LANG_CPP, false},
+        {"src/test_engine.cpp", CBM_LANG_CPP, false},
+        {"src/test_runner.rs", CBM_LANG_RUST, false},
+        {"src/test_utils.ts", CBM_LANG_TYPESCRIPT, false},
+        {"src/test_view.tsx", CBM_LANG_TSX, false},
+        {"src/test_page.ets", CBM_LANG_ARKTS, false},
+        {"src/test_helper.js", CBM_LANG_JAVASCRIPT, false},
+        {"app/src/test_helper.rb", CBM_LANG_RUBY, false},
+
+        /* The same prefix outside a source folder is a test */
+        {"test_config.c", CBM_LANG_C, true},
+        {"lib/test_bitmap.c", CBM_LANG_C, true},
+        {"drivers/rtc/test_rtc_lib.c", CBM_LANG_C, true},
+        {"lib/test_fpu.h", CBM_LANG_C, true},
+        {"libsrc/test_engine.cpp", CBM_LANG_CPP, true},
+        {"examples/test_runner.rs", CBM_LANG_RUST, true},
+        {"lib/test_helper.rb", CBM_LANG_RUBY, true},
+        {"web/test_view.tsx", CBM_LANG_TSX, true},
+        /* and a test folder counts before the source folder, in either order */
+        {"src/tests/test_x.c", CBM_LANG_C, true},
+        {"tests/src/test_x.c", CBM_LANG_C, true},
+
+        /* Edge lengths and empty string */
+        {"", CBM_LANG_C, false},
+        {".py", CBM_LANG_PYTHON, false},
+
+        /* Genuine test files: test directories, explicit suffixes, combined
+         * test_ prefix + valid suffix, and Python test_*.py */
+        {"tests/test_mcp.c", CBM_LANG_C, true},
+        {"tests/test_helpers.h", CBM_LANG_C, true},
+        {"test/test_foo.rb", CBM_LANG_RUBY, true},
+        {"__tests__/test_bar.ts", CBM_LANG_TYPESCRIPT, true},
+        {"spec/test_baz.rb", CBM_LANG_RUBY, true},
+        {"src/foo_test.c", CBM_LANG_C, true},
+        {"src/foo_test.cc", CBM_LANG_CPP, true},
+        {"src/foo_test.cpp", CBM_LANG_CPP, true},
+        {"src/foo_test.rs", CBM_LANG_RUST, true},
+        {"src/foo_test.rb", CBM_LANG_RUBY, true},
+        {"src/foo.test.ts", CBM_LANG_TYPESCRIPT, true},
+        {"src/foo.test.tsx", CBM_LANG_TSX, true},
+        {"src/test_foo.spec.ts", CBM_LANG_TYPESCRIPT, true},
+        {"src/test_foo_test.c", CBM_LANG_C, true},
+        {"src/test_handler.py", CBM_LANG_PYTHON, true},
+        {"test_handler.py", CBM_LANG_PYTHON, true},
+        {"test_.py", CBM_LANG_PYTHON, true},
+        {"tests/test_handler.py", CBM_LANG_PYTHON, true},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        ASSERT_EQ(cbm_is_test_path(cases[i].path), cases[i].expected);
+        ASSERT_EQ(cbm_is_test_file(cases[i].path, cases[i].lang), cases[i].expected);
+    }
+
+    /* Language-aware boundaries: cbm_is_test_file() uses resolved CBMLanguage
+     * for MATLAB test_*.m (avoiding Objective-C .m false hits) and extensionless
+     * or uppercase-extension Python files, while language-agnostic
+     * cbm_is_test_path() matches lowercase .py only. */
+    ASSERT_TRUE(cbm_is_test_file("src/test_fft.m", CBM_LANG_MATLAB));
+    ASSERT_FALSE(cbm_is_test_path("src/test_fft.m"));
+    ASSERT_FALSE(cbm_is_test_file("src/test_fft.m", CBM_LANG_OBJC));
+    ASSERT_TRUE(cbm_is_test_file("src/test_script", CBM_LANG_PYTHON));
+    ASSERT_FALSE(cbm_is_test_path("src/test_script"));
+    ASSERT_FALSE(cbm_is_test_path("src/test_foo.PY"));
+
+    PASS();
+}
+
 TEST(testdetect_is_test_function) {
     /* Test function patterns */
     ASSERT_TRUE(cbm_is_test_func_name("TestCreate"));  /* Go */
@@ -64882,6 +64968,7 @@ SUITE(pipeline_b) {
     RUN_TEST(githistory_apply_keeps_file_props);
     /* Test detection */
     RUN_TEST(testdetect_is_test_file);
+    RUN_TEST(testdetect_non_python_test_prefix_not_test);
     RUN_TEST(testdetect_is_test_function);
     RUN_TEST(testdetect_jvm_is_test_path_issue1556);
     RUN_TEST(pipeline_jvm_tests_file_edges_sequential_issue1556);

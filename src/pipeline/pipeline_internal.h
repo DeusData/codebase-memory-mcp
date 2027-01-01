@@ -3072,8 +3072,17 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      client has its base URL from static expressions (#3597). An index built
  *      before holds other edges for its unchanged files, so it rebuilds once on
  *      upgrade.
+ *  104: a file test_* below a source folder is no test because of its name
+ *      (#3602): src/mcp/test_impact.c is code about tests. Its definitions
+ *      lose is_test and get their TESTS edges; Python keeps the prefix
+ *      everywhere, and other languages keep it outside src/ (helpers.c,
+ *      pass_tests.c). And a Function or Method node holds orm_call_in_loop,
+ *      the number of its calls in the body of a loop that look like a
+ *      database query by receiver and method (#600, #3690) (cbm.c,
+ *      extract_unified.c). An index built before lacks both for its
+ *      unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 103 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 104 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

@@ -7465,6 +7465,8 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
             call.start_line = (int)ts_node_start_point(node).row + TS_LINE_OFFSET;
             call.site_start_byte = ts_node_start_byte(node);
             call.site_end_byte = ts_node_end_byte(node);
+            call.in_loop_body = call.site_start_byte >= state->loop_body_start &&
+                                call.site_start_byte < state->loop_body_end;
             if (ctx->language == CBM_LANG_VB6) {
                 vb6_callee_facts(ctx->arena, node, ctx->source, state, &call);
             }
