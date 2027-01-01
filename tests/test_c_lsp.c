@@ -17822,7 +17822,7 @@ TEST(clsp_bare_member_names_walk_each_base_once) {
 
 /* A base far up: the answer does not depend on which class of the chain asked first. */
 TEST(clsp_bare_member_names_in_a_long_chain_of_bases) {
-    enum { LEVELS = 120, LOWER = 30, CAP = 40000 };
+    enum { LEVELS = 120, LOWER = 60, CAP = 40000 };
     char *src = malloc(CAP);
     ASSERT_NOT_NULL(src);
     int pos = snprintf(src, CAP, "struct L0 { int root; };\n");
@@ -17868,7 +17868,7 @@ TEST(clsp_notes_the_types_of_other_files) {
     CBMFileResult *r = extract_cpp("#include \"deck.h\"\nstruct Own { int own; };\n"
                                    "int Deck::sum() const { return total; }\n"
                                    "struct Hand : Base<int> { int get() { return total; } };\n"
-                                   "int lid() { lib::Text t; return Limits::most + Own::own; }\n");
+                                   "int lid() { return use<lib::Text>(Limits::most + Own::own); }\n");
     ASSERT_NOT_NULL(r);
     char names[256];
     snprintf(names, sizeof(names), "%s", r->open_type_names ? r->open_type_names : "");

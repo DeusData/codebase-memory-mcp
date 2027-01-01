@@ -1988,7 +1988,7 @@ static const char *field_owners(cbm_pipeline_lsp_field_cursor_t cursor, char *ou
 
 TEST(parallel_lsp_field_rows_by_position) {
     enum { CHAINS = 150, WIDTH = 10, INNER = 3, OUTER = 5 };
-    static CBMResolvedCall rows[(2 * CHAINS) + 6];
+    static CBMResolvedCall rows[(2 * CHAINS) + 7];
     int count = 0;
     const CBMResolvedCall row = {.caller_qn = "p.f",
                                  .callee_qn = "p.A.x",
@@ -2014,6 +2014,10 @@ TEST(parallel_lsp_field_rows_by_position) {
         rows[count].caller_qn = "p.c";
         rows[count++].callee_qn = i % 2 ? "p.D.x" : "p.E.x";
     }
+    /* an access of the expanded text */
+    rows[count] = rows[0];
+    rows[count].caller_qn = "p.e";
+    rows[count++].source_origin = CBM_SOURCE_ORIGIN_PREPROCESSED;
     CBMResolvedCallArray arr = {.items = rows, .count = count};
     cbm_pipeline_lsp_field_index_t index = {0};
     ASSERT_TRUE(cbm_pipeline_lsp_field_index_build(&arr, &index));
@@ -2052,6 +2056,14 @@ TEST(parallel_lsp_field_rows_by_position) {
                                          sizeof(got)),
                             "A") != 0;
         }
+        CBMUsage of_text = {
+            .enclosing_func_qn = "p.e", .ref_name = "x", .site_end_byte = WIDTH + INNER};
+        wrong += field_owners(cbm_pipeline_lsp_usage_owners(&arr, ix, &of_text), got,
+                              sizeof(got))[0] != '\0';
+        of_text.source_origin = CBM_SOURCE_ORIGIN_PREPROCESSED;
+        wrong += strcmp(field_owners(cbm_pipeline_lsp_usage_owners(&arr, ix, &of_text), got,
+                                     sizeof(got)),
+                        "A") != 0;
         const CBMUsage elsewhere = {
             .enclosing_func_qn = "p.f", .ref_name = "x", .site_end_byte = 5};
         wrong += field_owners(cbm_pipeline_lsp_usage_owners(&arr, ix, &elsewhere), got,
