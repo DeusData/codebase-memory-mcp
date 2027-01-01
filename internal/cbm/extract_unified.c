@@ -499,6 +499,8 @@ static bool push_scope(WalkState *state, uint8_t kind, uint32_t depth, const cha
     f->prev_dart_in_member_body = state->dart_in_member_body;
     f->prev_loop_depth = state->loop_depth;
     f->prev_branch_depth = state->branch_depth;
+    f->prev_loop_body_start = state->loop_body_start;
+    f->prev_loop_body_end = state->loop_body_end;
     f->prev_vb6_with_other = state->vb6_with_other;
     f->prev_vb6_with_outer = state->vb6_with_outer;
     f->prev_vb6_with_value_end = state->vb6_with_value_end;
@@ -607,6 +609,24 @@ static bool push_function_scope(WalkState *state, uint32_t depth, const char *fu
                                             CBM_LEXICAL_SCOPE_FUNCTION);
 }
 
+/* A loop inside another loop's body keeps the outer span, which covers it. */
+static void push_loop_scope(WalkState *state, uint32_t depth, TSNode node) {
+    if (!push_scope(state, SCOPE_LOOP, depth, NULL)) {
+        return;
+    }
+    uint32_t start = ts_node_start_byte(node);
+    if (start >= state->loop_body_start && start < state->loop_body_end) {
+        return;
+    }
+    TSNode body = ts_node_child_by_field_name(node, TS_FIELD("body"));
+    uint32_t count = ts_node_named_child_count(node);
+    if (ts_node_is_null(body) && count > 0) {
+        body = ts_node_named_child(node, count - SKIP_ONE); /* no such field (Kotlin) */
+    }
+    state->loop_body_start = ts_node_is_null(body) ? 0 : ts_node_start_byte(body);
+    state->loop_body_end = ts_node_is_null(body) ? 0 : ts_node_end_byte(body);
+}
+
 static void push_call_scope(WalkState *state, uint32_t depth,
                             const CBMInvocationDescriptor *invocation) {
     if (!invocation ||
@@ -643,6 +663,8 @@ static void pop_expired_scopes(WalkState *state, uint32_t cur_depth) {
         state->dart_in_member_body = f->prev_dart_in_member_body;
         state->loop_depth = f->prev_loop_depth;
         state->branch_depth = f->prev_branch_depth;
+        state->loop_body_start = f->prev_loop_body_start;
+        state->loop_body_end = f->prev_loop_body_end;
         state->vb6_with_other = f->prev_vb6_with_other;
         state->vb6_with_outer = f->prev_vb6_with_outer;
         state->vb6_with_value_end = f->prev_vb6_with_value_end;
@@ -3456,7 +3478,7 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
      * also counted as a branch (many specs list loops in branching_node_types,
      * but a loop is not a base-case guard for the unguarded-recursion signal). */
     if (ts_node_is_named(node) && cbm_is_loop_node_type(ts_node_type(node))) {
-        push_scope(state, SCOPE_LOOP, depth, NULL);
+        push_loop_scope(state, depth, node);
     } else if (spec->branching_node_types && cbm_kind_in_set(node, spec->branching_node_types)) {
         push_scope(state, SCOPE_BRANCH, depth, NULL);
     }
@@ -3541,6 +3563,8 @@ void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope) {
     state.inside_import = false;
     state.loop_depth = 0;
     state.branch_depth = 0;
+    state.loop_body_start = 0;
+    state.loop_body_end = 0;
 
     uint32_t depth = 0;
     uint32_t visited = 0;

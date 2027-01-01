@@ -1232,6 +1232,136 @@ static bool is_alloc_name(const char *n) {
     return name_in_set(n, set);
 }
 
+static bool name_is_span(const char *name, const char *s, size_t len) {
+    return strlen(name) == len && strncmp(s, name, len) == 0;
+}
+
+static bool span_in_set(const char *s, size_t len, const char *const *set) {
+    for (; *set; set++) {
+        if (name_is_span(*set, s, len)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool span_ends_with(const char *s, size_t len, const char *suffix) {
+    size_t n = strlen(suffix);
+    return len >= n && strncmp(s + len - n, suffix, n) == 0;
+}
+
+// The identifier that ends just before `end` in `text` ("objects" for the '.'
+// before "get" in "Model.objects.get"). Its length is 0 when a call result or a
+// subscript stands there, so only the first call of a method chain has one.
+static size_t segment_before(const char *text, const char *end, const char **out) {
+    const char *p = end;
+    while (p > text && (isalnum((unsigned char)p[-1]) || p[-1] == '_')) {
+        p--;
+    }
+    *out = p;
+    return (size_t)(end - p);
+}
+
+// Whether a call starts an ORM query, judged by its receiver together with the
+// method: `get`, `filter` and `execute` alone name far too much. Known are
+// Django managers and querysets, SQLAlchemy sessions, Prisma clients, and the
+// finders of model classes and repositories (Sequelize, Mongoose, TypeORM,
+// Spring Data). Case-sensitive, as these names are.
+static bool is_orm_call(const CBMCall *c) {
+    static const char *const queryset[] = {"aggregate",
+                                           "all",
+                                           "annotate",
+                                           "bulk_create",
+                                           "bulk_update",
+                                           "count",
+                                           "create",
+                                           "distinct",
+                                           "exclude",
+                                           "exists",
+                                           "filter",
+                                           "first",
+                                           "get",
+                                           "get_or_create",
+                                           "in_bulk",
+                                           "last",
+                                           "only",
+                                           "order_by",
+                                           "prefetch_related",
+                                           "raw",
+                                           "select_related",
+                                           "update_or_create",
+                                           "values",
+                                           "values_list",
+                                           NULL};
+    static const char *const querysets[] = {"qs", "queryset", NULL};
+    static const char *const model_vars[] = {"cls", "model", NULL};
+    static const char *const session[] = {"execute", "query",          "scalar", "scalars",
+                                          "stream",  "stream_scalars", NULL};
+    static const char *const prisma[] = {"aggregate",
+                                         "count",
+                                         "create",
+                                         "createMany",
+                                         "delete",
+                                         "deleteMany",
+                                         "findFirst",
+                                         "findFirstOrThrow",
+                                         "findMany",
+                                         "findUnique",
+                                         "findUniqueOrThrow",
+                                         "groupBy",
+                                         "update",
+                                         "updateMany",
+                                         "upsert",
+                                         NULL};
+    static const char *const finders[] = {
+        "findAll",   "findAllById",   "findAndCount",      "findAndCountAll",
+        "findBy",    "findById",      "findByIdAndDelete", "findByIdAndUpdate",
+        "findByPk",  "findOne",       "findOneAndDelete",  "findOneAndUpdate",
+        "findOneBy", "findOneOrFail", "findOrCreate",      NULL};
+
+    const char *text = c->callee_name;
+    const char *dot = strrchr(text, '.');
+    if (!dot) {
+        return false;
+    }
+    const char *method = dot + 1;
+    const char *recv = NULL;
+    size_t len = segment_before(text, dot, &recv);
+    if (len == 0) {
+        return false;
+    }
+    const char *owner = NULL; // the segment before the receiver: Model in Model.objects
+    size_t owner_len = recv > text && recv[-1] == '.' ? segment_before(text, recv - 1, &owner) : 0;
+
+    if (name_is_span("objects", recv, len)) {
+        // `self.objects` is as likely a plain container as a manager.
+        return owner_len > 0 &&
+               (isupper((unsigned char)owner[0]) || span_in_set(owner, owner_len, model_vars)) &&
+               span_in_set(method, strlen(method), queryset);
+    }
+    if (span_in_set(recv, len, querysets) || span_ends_with(recv, len, "_qs") ||
+        span_ends_with(recv, len, "_queryset")) {
+        return span_in_set(method, strlen(method), queryset);
+    }
+    if (span_ends_with(recv, len, "session") || name_is_span("Session", recv, len)) {
+        // session.get(User, pk) loads a row; an HTTP session's get takes a URL.
+        if (strcmp(method, "get") == 0) {
+            bool two = c->arg_count > 1 && !c->args[0].keyword && !c->args[1].keyword;
+            const char *arg = two ? c->args[0].expr : NULL;
+            const char *leaf = arg ? strrchr(arg, '.') : NULL;
+            leaf = leaf ? leaf + 1 : arg;
+            return leaf && isupper((unsigned char)leaf[0]);
+        }
+        return span_in_set(method, strlen(method), session);
+    }
+    if (owner_len > 0 && name_is_span("prisma", owner, owner_len)) {
+        return span_in_set(method, strlen(method), prisma);
+    }
+    return (isupper((unsigned char)recv[0]) || span_ends_with(recv, len, "Repository") ||
+            span_ends_with(recv, len, "repository")) &&
+           span_in_set(method, strlen(method), finders);
+}
+
 // Extract the receiver identifier from a def's receiver text — Go's
 // "(s *Store)" / "(s Store)" → "s". Stores the identifier start in *out and
 // returns its length; returns 0 for unnamed receivers ("(*Store)", "(Store)"),
@@ -6416,6 +6546,9 @@ static CBMFileResult *extract_file_ex_body(
         }
         if (in_loop && is_alloc_name(callee_short)) {
             d->alloc_in_loop++; // repeated allocation/append inside a loop
+        }
+        if (c->in_loop_body && is_orm_call(c)) {
+            d->orm_call_in_loop++; // N+1: one query per iteration
         }
     }
 
