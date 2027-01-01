@@ -14808,6 +14808,41 @@ TEST(complexity_orm_call_receiver_issue600) {
     PASS();
 }
 
+/* #600: the condition of `do { } while` stands behind the body, and the grammars
+ * of Kotlin and Swift name neither of the two a body. */
+TEST(complexity_orm_call_loop_that_ends_with_its_condition_issue600) {
+    const char *kt = "fun body(id: Long) {\n"
+                     "    do { userRepository.findById(id) } while (more())\n"
+                     "}\n"
+                     "fun noted(id: Long) {\n"
+                     "    do /* each */ { userRepository.findById(id) } while (more())\n"
+                     "}\n"
+                     "fun condition(id: Long) {\n"
+                     "    do { go() } while (userRepository.findById(id) != null)\n"
+                     "}\n";
+    ASSERT_EQ(orm_calls_in_loop(kt, CBM_LANG_KOTLIN, "d.kt", "body"), 1);
+    ASSERT_EQ(orm_calls_in_loop(kt, CBM_LANG_KOTLIN, "d.kt", "noted"), 1);
+    ASSERT_EQ(orm_calls_in_loop(kt, CBM_LANG_KOTLIN, "d.kt", "condition"), 0);
+
+    const char *swift = "func body(id: Int) {\n"
+                        "    repeat { User.findById(id) } while more()\n"
+                        "}\n"
+                        "func condition(id: Int) {\n"
+                        "    repeat { go() } while User.findById(id)\n"
+                        "}\n"
+                        "func bare(id: Int) {\n"
+                        "    repeat { } while User.findById(id)\n"
+                        "}\n"
+                        "func plain(ids: [Int]) {\n"
+                        "    for id in ids { User.findById(id) }\n"
+                        "}\n";
+    ASSERT_EQ(orm_calls_in_loop(swift, CBM_LANG_SWIFT, "d.swift", "body"), 1);
+    ASSERT_EQ(orm_calls_in_loop(swift, CBM_LANG_SWIFT, "d.swift", "condition"), 0);
+    ASSERT_EQ(orm_calls_in_loop(swift, CBM_LANG_SWIFT, "d.swift", "bare"), 0);
+    ASSERT_EQ(orm_calls_in_loop(swift, CBM_LANG_SWIFT, "d.swift", "plain"), 1);
+    PASS();
+}
+
 /* Self-call inside a loop, not guarded by any conditional → recursion_in_loop
  * and unguarded_recursion both set. */
 TEST(complexity_recursion_in_loop_unguarded) {
@@ -26316,6 +26351,7 @@ SUITE(extraction) {
     RUN_TEST(complexity_linear_scan_in_loop);
     RUN_TEST(complexity_orm_call_in_loop_python_issue600);
     RUN_TEST(complexity_orm_call_receiver_issue600);
+    RUN_TEST(complexity_orm_call_loop_that_ends_with_its_condition_issue600);
     RUN_TEST(complexity_recursion_in_loop_unguarded);
     RUN_TEST(complexity_guarded_recursion);
     RUN_TEST(complexity_super_only_not_recursive);

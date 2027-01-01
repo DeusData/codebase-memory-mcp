@@ -609,6 +609,24 @@ static bool push_function_scope(WalkState *state, uint32_t depth, const char *fu
                                             CBM_LEXICAL_SCOPE_FUNCTION);
 }
 
+/* The body of a loop whose grammar has no field for it (Kotlin, Swift): the last
+ * child, or the first where the condition stands behind the body (`do { } while
+ * (x)`, `repeat { } while x`). Null when only the condition is there. */
+static TSNode unnamed_loop_body(TSNode loop) {
+    const char *kind = ts_node_type(loop);
+    bool first =
+        strcmp(kind, "do_while_statement") == 0 || strcmp(kind, "repeat_while_statement") == 0;
+    TSNode condition = ts_node_child_by_field_name(loop, TS_FIELD("condition"));
+    uint32_t count = ts_node_named_child_count(loop);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode child = ts_node_named_child(loop, first ? i : count - SKIP_ONE - i);
+        if (!ts_node_is_extra(child)) {
+            return first && ts_node_eq(child, condition) ? (TSNode){0} : child;
+        }
+    }
+    return (TSNode){0};
+}
+
 /* A loop inside another loop's body keeps the outer span, which covers it. */
 static void push_loop_scope(WalkState *state, uint32_t depth, TSNode node) {
     if (!push_scope(state, SCOPE_LOOP, depth, NULL)) {
@@ -619,9 +637,8 @@ static void push_loop_scope(WalkState *state, uint32_t depth, TSNode node) {
         return;
     }
     TSNode body = ts_node_child_by_field_name(node, TS_FIELD("body"));
-    uint32_t count = ts_node_named_child_count(node);
-    if (ts_node_is_null(body) && count > 0) {
-        body = ts_node_named_child(node, count - SKIP_ONE); /* no such field (Kotlin) */
+    if (ts_node_is_null(body)) {
+        body = unnamed_loop_body(node);
     }
     state->loop_body_start = ts_node_is_null(body) ? 0 : ts_node_start_byte(body);
     state->loop_body_end = ts_node_is_null(body) ? 0 : ts_node_end_byte(body);
