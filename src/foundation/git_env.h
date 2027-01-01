@@ -9,6 +9,9 @@
  * the wrong repo). Every git spawn therefore gets a child environment with
  * the variables `git rev-parse --local-env-vars` prints removed. GIT_DIFF_OPTS
  * is also removed so it cannot override explicit unified-context flags.
+ * It also carries a few fixed git settings (git_env_settings in git_env.c), so
+ * that the output cbm reads does not depend on how a repository is configured;
+ * inherited GIT_CONFIG_KEY_<n> / GIT_CONFIG_VALUE_<n> entries give way to them.
  * The scrub is per spawn: cbm's own environment is never modified (unsetenv in the
  * parent would race every other thread reading the environment).
  */
@@ -30,21 +33,21 @@ extern const char *const cbm_git_repo_env_vars[CBM_GIT_REPO_ENV_VAR_COUNT];
  * The name compare is case-insensitive on Windows (its environment is). */
 bool cbm_git_env_entry_is_repo_local(const char *entry);
 
-/* True when an entry must be omitted from a git child: repository-local variables
- * and GIT_DIFF_OPTS. The name compare is case-insensitive on Windows. */
+/* True when an entry must be omitted from a git child: repository-local
+ * variables, GIT_DIFF_OPTS, GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n>. The
+ * name compare is case-insensitive on Windows. */
 bool cbm_git_env_entry_should_strip(const char *entry);
 
 #ifdef _WIN32
-/* A CREATE_UNICODE_ENVIRONMENT block: the current environment minus the
- * repository-local git variables and GIT_DIFF_OPTS. One allocation; release with
+/* A CREATE_UNICODE_ENVIRONMENT block: the current environment minus the entries
+ * above, plus the fixed settings. One allocation; release with
  * cbm_git_child_env_free().
  * NULL on allocation/snapshot failure. */
 wchar_t *cbm_git_child_env_block(void);
 #else
-/* A NULL-terminated envp: the current environment minus the repository-local
- * git variables and GIT_DIFF_OPTS. Pointers and strings live in ONE allocation;
- * release with
- * cbm_git_child_env_free(). NULL on allocation failure. */
+/* A NULL-terminated envp: the current environment minus the entries above, plus
+ * the fixed settings. Pointers and copied strings live in ONE allocation;
+ * release with cbm_git_child_env_free(). NULL on allocation failure. */
 char **cbm_git_child_envp(void);
 #endif
 
