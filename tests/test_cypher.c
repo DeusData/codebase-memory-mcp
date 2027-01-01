@@ -4326,7 +4326,7 @@ TEST(cypher_wide_edge_pattern_refused) {
     PASS();
 }
 
-TEST(cypher_unnamed_head_takes_a_slot) {
+TEST(cypher_unnamed_node_takes_a_slot) {
     /* The head of the first pattern is bound whether the query names it or not:
      * execute_single falls back to the synthetic name "_n0". So an unnamed head
      * plus CYP_MAX_VARS (16) named nodes needs 17 slots and only 16 exist. Before
@@ -4345,6 +4345,22 @@ TEST(cypher_unnamed_head_takes_a_slot) {
     ASSERT_NOT_NULL(wide.error);
     ASSERT_TRUE(strstr(wide.error, "node") != NULL);
     cbm_cypher_result_free(&wide);
+
+    /* The same for an unnamed node in the middle, and for one that starts a later
+     * pattern: 16 named nodes and one more. */
+    static const char *const unnamed[] = {"MATCH (a0:NoSuchLabelXYZ)-[:CALLS]->()",
+                                          "MATCH (a0:NoSuchLabelXYZ) MATCH ()"};
+    for (size_t u = 0; u < sizeof(unnamed) / sizeof(unnamed[0]); u++) {
+        off = snprintf(query, sizeof(query), "%s", unnamed[u]);
+        for (int i = 1; i < 16; i++) {
+            off += snprintf(query + off, sizeof(query) - (size_t)off, "-[:CALLS]->(a%d)", i);
+        }
+        snprintf(query + off, sizeof(query) - (size_t)off, " RETURN a0.name");
+        memset(&wide, 0, sizeof(wide));
+        ASSERT_TRUE(cbm_cypher_execute(s, query, "test", 0, &wide) != 0);
+        ASSERT_NOT_NULL(wide.error);
+        cbm_cypher_result_free(&wide);
+    }
 
     /* One name fewer fits exactly, so the guard still refuses only what a
      * binding genuinely cannot hold. */
@@ -6361,15 +6377,15 @@ TEST(cypher_exec_optional_where_null_is_not_negated_to_true) {
     PASS();
 }
 
-/* Runs `query` and checks its rows: the columns joined with '|', the rows in strcmp
- * order joined with ';'. */
-static int assert_rows(cbm_store_t *s, const char *query, const char *expected) {
-    enum { ROWS_MAX = 64, ROW_LEN = 128, ALL_LEN = 2048 };
+/* The rows of `query` in `got`: the columns joined with '|', the rows in strcmp order
+ * joined with ';'. False when the query fails or gives more rows than fit. */
+enum { ROWS_MAX = 64, ROW_LEN = 128, ALL_LEN = 2048 };
+static bool rows_text(cbm_store_t *s, const char *query, char got[ALL_LEN]) {
     cbm_cypher_result_t r = {0};
     int rc = cbm_cypher_execute(s, query, "test", 0, &r);
     char rows[ROWS_MAX][ROW_LEN];
     const char *sorted[ROWS_MAX];
-    char got[ALL_LEN] = "";
+    got[0] = '\0';
     bool fits = rc == 0 && r.row_count <= ROWS_MAX;
     for (int i = 0; fits && i < r.row_count; i++) {
         rows[i][0] = '\0';
@@ -6384,14 +6400,26 @@ static int assert_rows(cbm_store_t *s, const char *query, const char *expected) 
     }
     for (int i = 0; fits && i < r.row_count; i++) {
         size_t at = strlen(got);
-        snprintf(got + at, sizeof(got) - at, "%s%s", i ? ";" : "", sorted[i]);
+        snprintf(got + at, ALL_LEN - at, "%s%s", i ? ";" : "", sorted[i]);
     }
-    if (!fits || strcmp(got, expected) != 0) {
-        printf("  %s\n  rc %d, %d rows: %s\n", query, rc, r.row_count, r.error ? r.error : got);
-        fits = false;
+    if (!fits) {
+        printf("  %s\n  rc %d, %d rows: %s\n", query, rc, r.row_count, r.error ? r.error : "");
     }
     cbm_cypher_result_free(&r);
-    return fits ? 0 : -1;
+    return fits;
+}
+
+/* Checks the rows of `query` (rows_text). */
+static int assert_rows(cbm_store_t *s, const char *query, const char *expected) {
+    char got[ALL_LEN];
+    if (!rows_text(s, query, got)) {
+        return -1;
+    }
+    if (strcmp(got, expected) != 0) {
+        printf("  %s\n  rows: %s\n", query, got);
+        return -1;
+    }
+    return 0;
 }
 
 typedef struct {
@@ -6522,6 +6550,67 @@ TEST(cypher_match_from_a_missing_node) {
          "LogError||"}};
 #undef FROM
     ASSERT_EQ(assert_all_rows(cases, sizeof(cases) / sizeof(cases[0])), 0);
+    PASS();
+}
+
+/* `()` is any node, each time another one: a query gives the rows that it gives with a
+ * name of its own for every node. */
+TEST(cypher_nodes_without_a_name_are_their_own) {
+    static const struct {
+        const char *unnamed;
+        const char *named;
+    } pairs[] = {
+        {"MATCH (f)-[:CALLS]->()-[:CALLS]->() RETURN f.name",
+         "MATCH (f)-[:CALLS]->(a)-[:CALLS]->(b) RETURN f.name"},
+        {"MATCH (f)<-[:CALLS]-()<-[:CALLS]-() RETURN f.name",
+         "MATCH (f)<-[:CALLS]-(a)<-[:CALLS]-(b) RETURN f.name"},
+        {"MATCH (f)-[:CALLS]->()-[:CALLS]->(h) RETURN f.name, h.name",
+         "MATCH (f)-[:CALLS]->(a)-[:CALLS]->(h) RETURN f.name, h.name"},
+        {"MATCH ()-[:CALLS]->()-[:CALLS]->() RETURN count(*)",
+         "MATCH (a)-[:CALLS]->(b)-[:CALLS]->(c) RETURN count(*)"},
+        {"MATCH (f)-[:CALLS*1..2]->()-[:CALLS]->() RETURN f.name",
+         "MATCH (f)-[:CALLS*1..2]->(a)-[:CALLS]->(b) RETURN f.name"},
+        {"MATCH (f)-[:CALLS]->()-[:CALLS*1..2]->() RETURN f.name",
+         "MATCH (f)-[:CALLS]->(a)-[:CALLS*1..2]->(b) RETURN f.name"},
+        {"MATCH (f)-[:CALLS]->(:Function)-[:CALLS]->(:Function) RETURN f.name",
+         "MATCH (f)-[:CALLS]->(a:Function)-[:CALLS]->(b:Function) RETURN f.name"},
+        /* in two patterns */
+        {"MATCH (f)-[:CALLS]->() MATCH (k)-[:CALLS]->() RETURN f.name, k.name",
+         "MATCH (f)-[:CALLS]->(a) MATCH (k)-[:CALLS]->(b) RETURN f.name, k.name"},
+        {"MATCH (f)-[:CALLS]->() MATCH (f)-[:CALLS]->() RETURN f.name",
+         "MATCH (f)-[:CALLS]->(a) MATCH (f)-[:CALLS]->(b) RETURN f.name"},
+        {"MATCH (f:Function) MATCH ()-[:CALLS]->(f) MATCH ()-[:CALLS]->(g) RETURN f.name, g.name",
+         "MATCH (f:Function) MATCH (a)-[:CALLS]->(f) MATCH (b)-[:CALLS]->(g) "
+         "RETURN f.name, g.name"},
+        {"MATCH (f:Function) MATCH ()-[:CALLS]->(f) OPTIONAL MATCH ()-[:DEFINES]->(f) "
+         "RETURN f.name",
+         "MATCH (f:Function) MATCH (a)-[:CALLS]->(f) OPTIONAL MATCH (b)-[:DEFINES]->(f) "
+         "RETURN f.name"},
+        /* the unnamed node of the first pattern is not the one the second starts from */
+        {"MATCH (m)-[:DEFINES]->() OPTIONAL MATCH (m)-[:CALLS]->()-[:CALLS]->(h) "
+         "RETURN m.name, h.name",
+         "MATCH (m)-[:DEFINES]->(a) OPTIONAL MATCH (m)-[:CALLS]->(b)-[:CALLS]->(h) "
+         "RETURN m.name, h.name"},
+        {"MATCH (m)-[:DEFINES]->() OPTIONAL MATCH (m)-[:CALLS]->()-[:CALLS]->() RETURN m.name",
+         "MATCH (m)-[:DEFINES]->(a) OPTIONAL MATCH (m)-[:CALLS]->(b)-[:CALLS]->(c) "
+         "RETURN m.name"},
+        {"MATCH (f) OPTIONAL MATCH (f)-[:CALLS]->() OPTIONAL MATCH (f)-[:DEFINES]->() "
+         "RETURN f.name",
+         "MATCH (f) OPTIONAL MATCH (f)-[:CALLS]->(a) OPTIONAL MATCH (f)-[:DEFINES]->(b) "
+         "RETURN f.name"}};
+    cbm_store_t *s = setup_cypher_store();
+    /* so that the two cannot be wrong alike */
+    int failed = assert_rows(s, pairs[0].unnamed, "HandleOrder") != 0;
+    failed +=
+        assert_rows(s, "MATCH (f)-[:CALLS]->() MATCH (k)-[:CALLS]->() RETURN count(*)", "9") != 0;
+    for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
+        char expected[ALL_LEN];
+        ASSERT_TRUE(rows_text(s, pairs[i].named, expected));
+        ASSERT_TRUE(expected[0] != '\0');
+        failed += assert_rows(s, pairs[i].unnamed, expected) != 0;
+    }
+    cbm_store_close(s);
+    ASSERT_EQ(failed, 0);
     PASS();
 }
 
@@ -7501,6 +7590,7 @@ SUITE(cypher) {
     RUN_TEST(cypher_exec_optional_where_null_is_not_negated_to_true);
     RUN_TEST(cypher_with_keeps_a_missing_target_missing);
     RUN_TEST(cypher_match_from_a_missing_node);
+    RUN_TEST(cypher_nodes_without_a_name_are_their_own);
     RUN_TEST(cypher_exec_rejects_reading_the_relationship_of_a_path);
     RUN_TEST(cypher_exec_return_star);
     RUN_TEST(cypher_return_star_dedups_repeated_pattern_var);
@@ -7508,7 +7598,7 @@ SUITE(cypher) {
     RUN_TEST(cypher_wide_with_refused_not_truncated);
     RUN_TEST(cypher_wide_pattern_refused);
     RUN_TEST(cypher_wide_edge_pattern_refused);
-    RUN_TEST(cypher_unnamed_head_takes_a_slot);
+    RUN_TEST(cypher_unnamed_node_takes_a_slot);
     RUN_TEST(cypher_scope_check_survives_wide_pattern);
     RUN_TEST(cypher_parse_neq);
     RUN_TEST(cypher_parse_in);
