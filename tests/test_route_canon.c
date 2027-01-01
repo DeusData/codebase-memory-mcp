@@ -71,7 +71,17 @@ TEST(route_canon_multiple_params) {
     PASS();
 }
 
-/* A ':' that is not at a segment start is literal, not a route parameter. */
+TEST(route_canon_compound_colon_and_brace_converge) {
+    char express[128];
+    char openapi[128];
+    cbm_route_canon_path("/files/prefix-:name.:ext", express, sizeof(express));
+    cbm_route_canon_path("/files/prefix-{name}.{ext}", openapi, sizeof(openapi));
+    ASSERT_STR_EQ(express, "/files/prefix-{}.{}");
+    ASSERT_STR_EQ(express, openapi);
+    PASS();
+}
+
+/* A colon immediately following a word character remains literal. */
 TEST(route_canon_colon_mid_segment_is_literal) {
     char b[128];
     ASSERT_STR_EQ(cbm_route_canon_path("/a/b:c", b, sizeof(b)), "/a/b:c");
@@ -102,6 +112,7 @@ SUITE(route_canon) {
     RUN_TEST(route_canon_angle_param);
     RUN_TEST(route_canon_template_interpolation);
     RUN_TEST(route_canon_multiple_params);
+    RUN_TEST(route_canon_compound_colon_and_brace_converge);
     RUN_TEST(route_canon_colon_mid_segment_is_literal);
     RUN_TEST(route_canon_null_and_empty);
     RUN_TEST(route_canon_truncation_safe);
