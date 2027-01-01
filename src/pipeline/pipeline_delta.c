@@ -43,6 +43,7 @@
 #include "foundation/platform.h" /* cbm_now_ms */
 #include "sqlite3.h"
 #include "store/store.h"
+#include "yyjson/yyjson.h"
 
 enum { DELTA_IN_CHUNK = 200 };
 
@@ -503,6 +504,138 @@ int cbm_delta_drop_unreferenced(cbm_store_t *store, const char *project, const c
         return CBM_NOT_FOUND;
     }
     return delta_delete_nodes(db, sql, project, label, edge_types, t);
+}
+
+static bool delta_room(CBMArena *a, void **items, int n, int *cap, size_t size);
+static const char *delta_col(CBMArena *a, sqlite3_stmt *st, int i);
+
+/* -- SEMANTICALLY_RELATED edges of the re-parsed files ------------------------
+ *
+ * The score weighs words by how often the project has them and reads the calls
+ * of both functions, so only a full index can make these edges. An edge whose two
+ * functions are still there and read the same rests on the same things as before:
+ * it is written again after the patch. One of a changed function goes. */
+
+/* What the pass reads of a function's own properties (pass_semantic_edges.c). */
+static const char *const delta_related_keys[] = {"signature",   "return_type", "docstring",
+                                                 "param_names", "param_types", "decorators",
+                                                 "bt",          "sp",          "fp"};
+
+static bool delta_reads_the_same(const char *was, const char *now) {
+    yyjson_doc *a = was ? yyjson_read(was, strlen(was), 0) : NULL;
+    yyjson_doc *b = now ? yyjson_read(now, strlen(now), 0) : NULL;
+    bool same = a && b;
+    for (size_t k = 0; same && k < sizeof(delta_related_keys) / sizeof(delta_related_keys[0]);
+         k++) {
+        yyjson_val *x = yyjson_obj_get(yyjson_doc_get_root(a), delta_related_keys[k]);
+        yyjson_val *y = yyjson_obj_get(yyjson_doc_get_root(b), delta_related_keys[k]);
+        same = x == y || (x && y && yyjson_equals(x, y));
+    }
+    yyjson_doc_free(a);
+    yyjson_doc_free(b);
+    return same;
+}
+
+int cbm_delta_related_snapshot(cbm_store_t *store, const char *project, const char *const *paths,
+                               int path_count, CBMArena *a, cbm_delta_related_t **out) {
+    sqlite3 *db = cbm_store_get_db(store);
+    CBMHashTable *repaired = delta_path_set(paths, path_count);
+    sqlite3_stmt *stmt = NULL;
+    int count = 0;
+    int cap = 0;
+    bool ok = db && repaired &&
+              sqlite3_prepare_v2(db,
+                                 "SELECT s.qualified_name, t.qualified_name, e.properties,"
+                                 " s.file_path, t.file_path, s.properties, t.properties"
+                                 " FROM edges e JOIN nodes s ON s.id = e.source_id"
+                                 " JOIN nodes t ON t.id = e.target_id"
+                                 " WHERE e.project = ?1 AND e.type = 'SEMANTICALLY_RELATED'",
+                                 CBM_NOT_FOUND, &stmt, NULL) == SQLITE_OK &&
+              sqlite3_bind_text(stmt, DELTA_BIND_1, project, CBM_NOT_FOUND,
+                                DELTA_SQLITE_TRANSIENT) == SQLITE_OK;
+    int rc = SQLITE_DONE;
+    while (ok && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const char *source_file = (const char *)sqlite3_column_text(stmt, 3);
+        const char *target_file = (const char *)sqlite3_column_text(stmt, 4);
+        bool source_read = source_file && cbm_ht_get(repaired, source_file);
+        bool target_read = target_file && cbm_ht_get(repaired, target_file);
+        if (!source_read && !target_read) {
+            continue; /* not purged */
+        }
+        ok = delta_room(a, (void **)out, count, &cap, sizeof(**out));
+        if (ok) {
+            cbm_delta_related_t *row = &(*out)[count++];
+            row->source_qn = delta_col(a, stmt, 0);
+            row->target_qn = delta_col(a, stmt, 1);
+            row->props = delta_col(a, stmt, 2);
+            row->source_was = source_read ? delta_col(a, stmt, 5) : NULL;
+            row->target_was = target_read ? delta_col(a, stmt, 6) : NULL;
+            ok = row->source_qn && row->target_qn && row->props &&
+                 (!source_read || row->source_was) && (!target_read || row->target_was);
+        }
+    }
+    sqlite3_finalize(stmt);
+    cbm_ht_free(repaired);
+    return ok && rc == SQLITE_DONE ? count : CBM_NOT_FOUND;
+}
+
+/* The id of the node `qn`, 0 when it is gone or no longer reads as `was` (NULL:
+ * its file was not re-parsed). */
+static int64_t delta_related_end(sqlite3_stmt *node, const char *project, const char *qn,
+                                 const char *was) {
+    sqlite3_reset(node);
+    sqlite3_bind_text(node, DELTA_BIND_1, project, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+    sqlite3_bind_text(node, DELTA_BIND_2, qn, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+    if (sqlite3_step(node) != SQLITE_ROW ||
+        (was && !delta_reads_the_same(was, (const char *)sqlite3_column_text(node, 1)))) {
+        return 0;
+    }
+    return sqlite3_column_int64(node, 0);
+}
+
+int cbm_delta_related_relink(cbm_store_t *store, const char *project,
+                             const cbm_delta_related_t *rows, int count) {
+    sqlite3 *db = cbm_store_get_db(store);
+    sqlite3_stmt *node = NULL;
+    sqlite3_stmt *add = NULL;
+    int kept = 0;
+    if (count <= 0) {
+        return 0;
+    }
+    if (!db || cbm_store_begin(store) != CBM_STORE_OK) {
+        return CBM_NOT_FOUND;
+    }
+    bool ok = sqlite3_prepare_v2(db,
+                                 "SELECT id, properties FROM nodes WHERE project = ?1"
+                                 " AND qualified_name = ?2 AND label IN ('Function','Method')",
+                                 CBM_NOT_FOUND, &node, NULL) == SQLITE_OK &&
+              sqlite3_prepare_v2(db,
+                                 "INSERT OR IGNORE INTO edges (project, source_id, target_id,"
+                                 " type, properties) VALUES (?1, ?2, ?3, 'SEMANTICALLY_RELATED',"
+                                 " ?4)",
+                                 CBM_NOT_FOUND, &add, NULL) == SQLITE_OK;
+    for (int i = 0; ok && i < count; i++) {
+        int64_t source = delta_related_end(node, project, rows[i].source_qn, rows[i].source_was);
+        int64_t target =
+            source ? delta_related_end(node, project, rows[i].target_qn, rows[i].target_was) : 0;
+        if (!source || !target) {
+            continue;
+        }
+        sqlite3_reset(add);
+        sqlite3_bind_text(add, DELTA_BIND_1, project, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+        sqlite3_bind_int64(add, DELTA_BIND_2, source);
+        sqlite3_bind_int64(add, DELTA_BIND_3, target);
+        sqlite3_bind_text(add, DELTA_BIND_4, rows[i].props, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+        ok = sqlite3_step(add) == SQLITE_DONE;
+        kept += ok;
+    }
+    sqlite3_finalize(node);
+    sqlite3_finalize(add);
+    if (!ok) {
+        cbm_store_rollback(store);
+        return CBM_NOT_FOUND;
+    }
+    return cbm_store_commit(store) == CBM_STORE_OK ? kept : CBM_NOT_FOUND;
 }
 
 /* -- DATA_FLOWS of the Routes an update touched ---------------------------
