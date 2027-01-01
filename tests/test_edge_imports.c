@@ -2585,7 +2585,8 @@ static const EILangFile ei_cpp_access_files[] = {
      "struct Inner { int x; };\nstruct Outer { Inner x; };\n"
      "void put(Outer& a) { a.x.x = 1; }\n"},
     {"cpp/names.cpp",
-     "struct Defaults { static int width; };\nstruct Frame { int height; };\n"
+     "struct Defaults { static int width; };\nstruct Bar { int height; };\n"
+     "struct Frame { int height; };\n"
      "template <class T> struct Traits { typedef void (*Callback)(int); };\n"
      "class View : public Frame {\n  int width;\n  int height;\n  Traits<int>::Callback done;\n"
      "  void reset() { width = Defaults::width; }\n"
@@ -2617,6 +2618,7 @@ static const EIEdgeRow ei_cpp_access_rows[] = {
     {"WRITES", "cpp.names.View.reset", "cpp.names.View.width", false},
     {"USAGE", "cpp.names.View.inherited", "cpp.names.Frame.height", false},
     {"USAGE", "cpp.names.View.inherited", "cpp.names.View.height", true},
+    {"USAGE", "cpp.names.View.inherited", "cpp.names.Bar.height", true},
     {"CALLS", "cpp.names.View.finish", "cpp.names.View.done", false},
     {"USAGE", "cpp.sum.Sum.get", "cpp.base.Base.total", false},
     {"USAGE", "cpp.sum.Sum.get", "cpp.a.other.Other.total", true},

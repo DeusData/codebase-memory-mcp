@@ -17823,7 +17823,7 @@ TEST(clsp_bare_member_names_walk_each_base_once) {
 /* A capture with an initializer is a local of the lambda, whatever its type. */
 TEST(clsp_init_capture_hides_the_member) {
     CBMFileResult *r = extract_cpp("struct Pane {\n  int grid;\n"
-                                   "  void go() { auto f = [grid = unseen()] { use(grid); }; f(); }\n"
+                                   "  void go(Unseen& u) { auto f = [grid = u.copy()] { use(grid); }; f(); }\n"
                                    "  void plain() { auto f = [this] { use(grid); }; f(); }\n};\n"
                                    "struct Timer { int left; };\n"
                                    "void start(Timer t) { auto f = [t = t.copy()] { use(t.left); }; f(); }\n");
