@@ -6769,9 +6769,19 @@ static void extract_go_multi_return(CBMArena *a, TSNode rt_node, const char *sou
             continue;
         }
         if (strcmp(ts_node_type(child), "parameter_declaration") == 0) {
+            /* `(first, second T)` is two results */
             TSNode tn = ts_node_child_by_field_name(child, TS_FIELD("type"));
-            if (!ts_node_is_null(tn)) {
-                add_cleaned_type(a, types, count, cbm_node_text(a, tn, source));
+            char *text = ts_node_is_null(tn) ? NULL : cbm_node_text(a, tn, source);
+            int names = 0;
+            TSTreeCursor cursor = ts_tree_cursor_new(child);
+            for (bool more = ts_tree_cursor_goto_first_child(&cursor); more;
+                 more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+                const char *role = ts_tree_cursor_current_field_name(&cursor);
+                names += role && strcmp(role, "name") == 0;
+            }
+            ts_tree_cursor_delete(&cursor);
+            for (int n = names ? names : 1; n > 0 && *count < MAX_RETURN_TYPES_MINUS_1; n--) {
+                add_cleaned_type(a, types, count, text);
             }
         } else {
             add_cleaned_type(a, types, count, cbm_node_text(a, child, source));
@@ -17198,6 +17208,99 @@ static void extract_vb_member_fields(CBMExtractCtx *ctx, TSNode child, const cha
     }
 }
 
+/* The text of a Go type without the members of the structs and interfaces
+ * written out in it: `[]struct{...}`. `struct{}` stays. */
+static const char *go_type_text_without_bodies(CBMArena *a, TSNode type_node, const char *source) {
+    uint32_t start = ts_node_start_byte(type_node);
+    uint32_t end = ts_node_end_byte(type_node);
+    char *out = end > start ? cbm_arena_alloc(a, (size_t)(end - start) + 1) : NULL;
+    if (!out) {
+        return NULL;
+    }
+    size_t length = 0;
+    uint32_t from = start; /* written up to here */
+    TSTreeCursor cursor = ts_tree_cursor_new(type_node);
+    bool more = true;
+    while (more) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        const char *kind = ts_node_type(node);
+        TSNode body = {0};
+        if (strcmp(kind, "struct_type") == 0) {
+            body = cbm_find_child_by_kind(node, "field_declaration_list");
+        } else if (strcmp(kind, "interface_type") == 0) {
+            body = node;
+        }
+        bool written_out = !ts_node_is_null(body) && ts_node_named_child_count(body) > 0;
+        const char *brace = written_out ? memchr(source + ts_node_start_byte(body), '{',
+                                                 ts_node_end_byte(body) - ts_node_start_byte(body))
+                                        : NULL;
+        if (brace) {
+            /* Never longer than the source: a body shorter than the dots stays. */
+            uint32_t open = (uint32_t)(brace - source) + 1;
+            uint32_t close = ts_node_end_byte(body) - 1;
+            if (close >= open + strlen("...")) {
+                memcpy(out + length, source + from, open - from);
+                length += open - from;
+                memcpy(out + length, "...", strlen("..."));
+                length += strlen("...");
+                from = close;
+            }
+        }
+        more = !brace && ts_tree_cursor_goto_first_child(&cursor);
+        while (!more) {
+            more = ts_tree_cursor_goto_next_sibling(&cursor);
+            if (!more && !ts_tree_cursor_goto_parent(&cursor)) {
+                break;
+            }
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    memcpy(out + length, source + from, end - from);
+    out[length + (end - from)] = '\0';
+    return out;
+}
+
+/* One Field of a member declaration `decl`: `name_node` with the type `type_text`.
+ * `first`: the declaration's first field, which alone carries its comment. False
+ * when the name makes no field. */
+static bool push_typed_field(CBMExtractCtx *ctx, TSNode decl, TSNode name_node, bool first,
+                             const char *class_qn, const char *type_text, const CBMLangSpec *spec) {
+    CBMArena *a = ctx->arena;
+    char *name = cbm_node_text(a, name_node, ctx->source);
+    if (!name || !name[0]) {
+        return false;
+    }
+
+    /* Go: `_` is the blank identifier, used for explicit struct padding in
+     * generated code. It is not a referenceable field, and emitting it gives
+     * every `_` in the repository a same-named node to collide with. */
+    if (ctx->language == CBM_LANG_GO && strcmp(name, "_") == 0) {
+        return false;
+    }
+
+    const char *field_qn = cbm_arena_sprintf(a, "%s.%s", class_qn, name);
+
+    CBMDefinition def;
+    memset(&def, 0, sizeof(def));
+    def.name = name;
+    def.qualified_name = field_qn;
+    def.label = "Field";
+    def.file_path = ctx->rel_path;
+    def.parent_class = class_qn;
+    def.return_type = type_text;
+    def.start_line = ts_node_start_point(decl).row + TS_LINE_OFFSET;
+    def.end_line = ts_node_end_point(decl).row + TS_LINE_OFFSET;
+    def.is_exported = def_is_exported(ctx, decl, name);
+    /* Field decorators/annotations (ArkTS @State/@Prop/@Link state members,
+     * TS @Input()-style fields, JVM field annotations via the modifiers
+     * child) — same extraction the class and method paths already run. */
+    def.decorators = extract_decorators(a, decl, ctx->source, ctx->language, spec);
+    def.docstring = first ? extract_member_docstring(ctx, decl) : NULL;
+
+    cbm_defs_push(&ctx->result->defs, a, def);
+    return true;
+}
+
 static void extract_class_fields(CBMExtractCtx *ctx, TSNode class_node, const char *class_qn,
                                  const CBMLangSpec *spec) {
     if (!spec->field_node_types || !spec->field_node_types[0]) {
@@ -17525,38 +17628,30 @@ static void extract_class_fields(CBMExtractCtx *ctx, TSNode class_node, const ch
             continue;
         }
 
-        char *name = cbm_node_text(a, name_node, ctx->source);
-        if (!name || !name[0]) {
+        if (ctx->language != CBM_LANG_GO) {
+            push_typed_field(ctx, child, name_node, true, class_qn, type_text, spec);
             continue;
         }
-
-        /* Go: `_` is the blank identifier, used for explicit struct padding in
-         * generated code. It is not a referenceable field, and emitting it gives
-         * every `_` in the repository a same-named node to collide with. */
-        if (ctx->language == CBM_LANG_GO && strcmp(name, "_") == 0) {
-            continue;
+        /* Go: `first, second T` declares a field per name. What the declaration
+         * says once, its comment and the members of a type written out in it, is
+         * kept once, with the first field. */
+        const char *written = type_text;
+        bool first = true;
+        TSTreeCursor names = ts_tree_cursor_new(child);
+        for (bool more = ts_tree_cursor_goto_first_child(&names); more;
+             more = ts_tree_cursor_goto_next_sibling(&names)) {
+            const char *role = ts_tree_cursor_current_field_name(&names);
+            if (role && strcmp(role, "name") == 0) {
+                if (!first && written == type_text) {
+                    written = go_type_text_without_bodies(a, type_node, ctx->source);
+                }
+                if (push_typed_field(ctx, child, ts_tree_cursor_current_node(&names), first,
+                                     class_qn, written, spec)) {
+                    first = false;
+                }
+            }
         }
-
-        const char *field_qn = cbm_arena_sprintf(a, "%s.%s", class_qn, name);
-
-        CBMDefinition def;
-        memset(&def, 0, sizeof(def));
-        def.name = name;
-        def.qualified_name = field_qn;
-        def.label = "Field";
-        def.file_path = ctx->rel_path;
-        def.parent_class = class_qn;
-        def.return_type = type_text;
-        def.start_line = ts_node_start_point(child).row + TS_LINE_OFFSET;
-        def.end_line = ts_node_end_point(child).row + TS_LINE_OFFSET;
-        def.is_exported = def_is_exported(ctx, child, name);
-        /* Field decorators/annotations (ArkTS @State/@Prop/@Link state members,
-         * TS @Input()-style fields, JVM field annotations via the modifiers
-         * child) — same extraction the class and method paths already run. */
-        def.decorators = extract_decorators(a, child, ctx->source, ctx->language, spec);
-        def.docstring = extract_member_docstring(ctx, child);
-
-        cbm_defs_push(&ctx->result->defs, a, def);
+        ts_tree_cursor_delete(&names);
     }
     member_iter_done(&it);
 }

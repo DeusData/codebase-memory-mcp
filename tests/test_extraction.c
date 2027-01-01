@@ -10590,6 +10590,93 @@ TEST(extract_go_struct_fields_have_nodes) {
     PASS();
 }
 
+/* `X, Y T` declares two fields, and `(p, q T, r U)` three results. */
+TEST(extract_go_names_of_one_type) {
+    CBMFileResult *r = extract("package fxf\n\n"
+                               "type Point struct {\n"
+                               "\tX, Y int // place\n"
+                               "\t_, Tag string\n"
+                               "}\n\n"
+                               "func Ends() (p, q Point, r error) { return }\n",
+                               CBM_LANG_GO, "t", "point.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(count_defs_with_label(r, "Field"), 3);
+    int checked = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->name, "X") == 0 || strcmp(d->name, "Y") == 0) {
+            ASSERT_STR_EQ(d->label, "Field");
+            ASSERT_STR_EQ(d->return_type, "int");
+            ASSERT_EQ(d->start_line, 4);
+            checked++;
+        } else if (strcmp(d->name, "Ends") == 0) {
+            ASSERT_NOT_NULL(d->return_types);
+            ASSERT_STR_EQ(d->return_types[0], "Point");
+            ASSERT_STR_EQ(d->return_types[1], "Point");
+            ASSERT_STR_EQ(d->return_types[2], "error");
+            ASSERT_NULL(d->return_types[3]);
+            checked++;
+        }
+    }
+    ASSERT_EQ(checked, 3);
+    ASSERT_TRUE(has_def(r, "Field", "Tag"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The field called `name`, or NULL. */
+static const CBMDefinition *go_field_named(const CBMFileResult *r, const char *name) {
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->label, "Field") == 0 && strcmp(d->name, name) == 0) {
+            return d;
+        }
+    }
+    return NULL;
+}
+
+/* What the declaration says once, its comment and the members of a type written
+ * out in it, is kept with the first field; the others keep the type's shape. */
+TEST(extract_go_names_keep_the_declaration_once) {
+    static const struct {
+        const char *name;
+        const char *type;
+        bool comment;
+    } want[] = {
+        {"lo", "int", true},
+        {"hi", "int", false},
+        {"rows", "[]struct{ A, B int }", true},
+        {"more", "[]struct{...}", false},
+        {"fn", "func(r interface{ Close() error }, n int) struct{ N int }", true},
+        {"gn", "func(r interface{...}, n int) struct{...}", false},
+        {"done", "chan struct{}", true},
+        {"gone", "chan struct{}", false},
+        {"any", "map[string]interface{}", true},
+        {"all", "map[string]interface{}", false},
+        {"tag", "string", true},
+    };
+    CBMFileResult *r = extract(
+        "package fxf\n\n"
+        "type Span struct {\n"
+        "\t// lo is the first\n\tlo, hi int\n"
+        "\t// rows of it\n\trows, more []struct{ A, B int }\n"
+        "\t// fn and gn\n\tfn, gn func(r interface{ Close() error }, n int) struct{ N int }\n"
+        "\t// done, gone\n\tdone, gone chan struct{}\n"
+        "\t// any, all\n\tany, all map[string]interface{}\n"
+        "\t// the blank name makes no field\n\t_, tag string\n"
+        "}\n",
+        CBM_LANG_GO, "t", "span.go");
+    ASSERT_NOT_NULL(r);
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        const CBMDefinition *d = go_field_named(r, want[i].name);
+        ASSERT_NOT_NULL(d);
+        ASSERT_STR_EQ(d->return_type, want[i].type);
+        ASSERT_EQ(d->docstring != NULL, want[i].comment);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(java_imports) {
     CBMFileResult *r = extract(
         "import java.util.List;\nimport java.util.ArrayList;\nimport static java.lang.Math.PI;\n"
@@ -26846,6 +26933,8 @@ SUITE(extraction) {
     RUN_TEST(go_cgo_pseudo_import_dropped);
     RUN_TEST(bash_imports_are_sourced_files_only);
     RUN_TEST(extract_go_struct_fields_have_nodes);
+    RUN_TEST(extract_go_names_of_one_type);
+    RUN_TEST(extract_go_names_keep_the_declaration_once);
     RUN_TEST(java_imports);
     RUN_TEST(rust_imports);
     RUN_TEST(c_imports);

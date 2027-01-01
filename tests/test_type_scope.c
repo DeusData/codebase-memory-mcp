@@ -1596,6 +1596,58 @@ TEST(type_scope_python_bases_and_decorators_by_place) {
     return ts_twins("pynames", py_names_files, CBM_LANG_PYTHON, py_names_check);
 }
 
+/* Go: every name of `left, right T` is a field, in this file, in another one and
+ * in another package, and a result of its own. */
+static const ts_file_t go_names_files[] = {
+    {"go.mod", "module shop\n\ngo 1.22\n"},
+    {"cart/cart.go", "package cart\n\ntype Cart struct{}\n\nfunc (Cart) Pay() {}\n\n"
+                     "type Order struct{}\n\nfunc (Order) Pay() {}\n\n"
+                     "type Shop struct {\n\tLeft, Right Order\n\t_, _ int\n}\n\n"
+                     "func Pair() (p, q Cart, o Order) { return }\n"},
+    {"cart/use.go", "package cart\n\nfunc inPackage(s Shop) { s.Right.Pay() }\n"},
+    {"app/app.go", "package app\n\nimport \"shop/cart\"\n\n"
+                   "func outside(s cart.Shop) { s.Right.Pay() }\n\n"
+                   "func third() {\n\t_, _, o := cart.Pair()\n\to.Pay()\n}\n"},
+    {NULL, NULL}};
+
+static int go_names_check(cbm_store_t *s, const char *project, const char *label) {
+    int package = ts_calls_to(s, project, "inPackage", "cart.Order.Pay", TS_LSP);
+    int outside = ts_calls_to(s, project, "outside", "cart.Order.Pay", TS_LSP);
+    int third = ts_calls_to(s, project, "third", "cart.Order.Pay", TS_LSP);
+    printf("  go names of one type (%s): package=%d outside=%d third=%d\n", label, package, outside,
+           third);
+    return !(package == 1 && outside == 1 && third == 1);
+}
+
+TEST(type_scope_go_names_of_one_type) {
+    return ts_twins("gonames", go_names_files, CBM_LANG_GO, go_names_check);
+}
+
+/* Go: a field is called through its object only. A bare `stop()` is a local or a
+ * parameter, whatever field of that name the project has, first or second. */
+static const ts_file_t go_bare_files[] = {
+    {"go.mod", "module shop\n\ngo 1.22\n"},
+    {"span/span.go", "package span\n\ntype byteRange struct{ start, stop int }\n\n"
+                     "type hooks struct{ flush func() }\n"},
+    {"app/app.go", "package app\n\nimport (\n\t\"context\"\n\t\"os/signal\"\n)\n\n"
+                   "func Run() {\n\t_, stop := signal.NotifyContext(context.Background())\n"
+                   "\tdefer stop()\n}\n\n"
+                   "func Loop(stop func()) { stop() }\n\n"
+                   "func First(flush func()) { flush() }\n"},
+    {NULL, NULL}};
+
+static int go_bare_check(cbm_store_t *s, const char *project, const char *label) {
+    int run = ts_calls_to(s, project, "Run", "span.byteRange.stop", NULL);
+    int loop = ts_calls_to(s, project, "Loop", "span.byteRange.stop", NULL);
+    int first = ts_calls_to(s, project, "First", "span.hooks.flush", NULL);
+    printf("  go bare call (%s): run=%d loop=%d first=%d\n", label, run, loop, first);
+    return !(run == 0 && loop == 0 && first == 0);
+}
+
+TEST(type_scope_go_bare_call_is_no_field) {
+    return ts_twins("gobare", go_bare_files, CBM_LANG_GO, go_bare_check);
+}
+
 /* Python: `FromDishka[Cart]` is a Cart when the wrapper is imported for types
  * only, too: `cart.owner` is what Cart declares, not a value of Cart. */
 static const ts_file_t py_wrapper_files[] = {
@@ -3548,6 +3600,8 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_python_library_type_argument);
     RUN_TEST(type_scope_python_wrapper_imported_for_types_only);
     RUN_TEST(type_scope_python_bases_and_decorators_by_place);
+    RUN_TEST(type_scope_go_names_of_one_type);
+    RUN_TEST(type_scope_go_bare_call_is_no_field);
     RUN_TEST(type_scope_python_nested_class_is_not_the_module_class);
     RUN_TEST(type_scope_python_class_body_bindings_shadow_the_module);
     RUN_TEST(type_scope_python_class_and_module_of_one_qn);

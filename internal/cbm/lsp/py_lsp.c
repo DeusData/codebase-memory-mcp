@@ -1544,10 +1544,13 @@ static bool py_names_library_class(PyLSPContext *ctx, const char *name) {
            !cbm_registry_is_module(ctx->registry, module);
 }
 
-/* A class and its bases, each once, the nearest first. */
+/* A class and the classes it inherits from, each once, in the order a lookup
+ * asks them: depth first, what an alias stands for before the bases. */
 typedef struct {
     const char **qns;
-    int count, cap;
+    int *depths; /* the least depth each was reached at */
+    int count, qns_cap, depths_cap;
+    CBMNameRows rows; /* of qns */
 } PyClassLine;
 
 /* One `<object>.<member>` of a function, or `<name> = <object>` (assigned). */
@@ -1586,7 +1589,7 @@ struct PyMemberTables {
 static void *py_with_room(CBMArena *arena, void *items, int count, int *cap, size_t size) {
     if (count < *cap)
         return items;
-    int grown_cap = *cap ? *cap * 2 : 16;
+    int grown_cap = *cap ? *cap * 2 : 4;
     void *grown = cbm_arena_alloc(arena, (size_t)grown_cap * size);
     if (!grown)
         return NULL;
@@ -1606,48 +1609,53 @@ static struct PyMemberTables *py_member_tables(PyLSPContext *ctx) {
     return ctx->member_tables;
 }
 
-/* The bases come level by level, each class once, so a base that many classes
- * share costs one step. */
+/* Adds `qn` and what it inherits. A class reached again is followed again only
+ * from a lesser depth, where the depth limit leaves room for more. */
+static bool py_class_line_add(PyLSPContext *ctx, PyClassLine *line, const char *qn, int depth) {
+    const CBMRegisteredType *rt =
+        depth > CBM_LSP_MAX_LOOKUP_DEPTH ? NULL : cbm_registry_lookup_type(ctx->registry, qn);
+    if (!rt)
+        return true;
+    CBM_LSP_WORK(1);
+    int row = cbm_name_rows_first(&line->rows, ctx->arena, line->qns, line->count, qn);
+    if (row >= 0 && line->depths[row] <= depth)
+        return true;
+    if (row < 0) {
+        const char **qns = (const char **)py_with_room(ctx->arena, line->qns, line->count,
+                                                       &line->qns_cap, sizeof(char *));
+        int *depths = (int *)py_with_room(ctx->arena, line->depths, line->count, &line->depths_cap,
+                                          sizeof(int));
+        if (!qns || !depths)
+            return false;
+        line->qns = qns;
+        line->depths = depths;
+        row = line->count++;
+        qns[row] = qn;
+    }
+    line->depths[row] = depth;
+    bool filed = !rt->alias_of || py_class_line_add(ctx, line, rt->alias_of, depth + 1);
+    for (int i = 0; filed && rt->embedded_types && rt->embedded_types[i]; i++)
+        filed = py_class_line_add(ctx, line, rt->embedded_types[i], depth + 1);
+    return filed;
+}
+
+/* The line of a registered class, made once per file. */
 static const PyClassLine *py_class_line(PyLSPContext *ctx, const char *type_qn) {
     struct PyMemberTables *tables = py_member_tables(ctx);
     if (!tables)
         return NULL;
-    int row = cbm_name_rows_lookup(&tables->by_class, NULL, type_qn);
-    if (row >= 0)
-        return &tables->lines[row];
+    int known = cbm_name_rows_lookup(&tables->by_class, NULL, type_qn);
+    if (known >= 0)
+        return &tables->lines[known];
     PyClassLine line = {0};
-    CBMNameRows seen = {0};
-    line.qns = (const char **)py_with_room(ctx->arena, NULL, 0, &line.cap, sizeof(char *));
-    if (!line.qns || !cbm_name_rows_add(ctx->arena, &seen, NULL, type_qn, 0))
-        return NULL;
-    line.qns[line.count++] = type_qn;
-    int level_end = 1;
-    for (int at = 0, depth = 0; at < line.count; at++) {
-        if (at == level_end) {
-            level_end = line.count;
-            depth++;
-        }
-        if (depth == CBM_LSP_MAX_LOOKUP_DEPTH)
-            break;
-        const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, line.qns[at]);
-        for (int i = 0; rt && rt->embedded_types && rt->embedded_types[i]; i++) {
-            CBM_LSP_WORK(1);
-            const char *base = rt->embedded_types[i];
-            if (cbm_name_rows_lookup(&seen, NULL, base) >= 0)
-                continue;
-            line.qns = (const char **)py_with_room(ctx->arena, line.qns, line.count, &line.cap,
-                                                   sizeof(char *));
-            if (!line.qns || !cbm_name_rows_add(ctx->arena, &seen, NULL, base, line.count))
-                return NULL;
-            line.qns[line.count++] = base;
-        }
-    }
     PyClassLine *lines = (PyClassLine *)py_with_room(ctx->arena, tables->lines, tables->line_count,
                                                      &tables->line_cap, sizeof(PyClassLine));
     if (!lines)
         return NULL;
     tables->lines = lines;
-    if (!cbm_name_rows_add(ctx->arena, &tables->by_class, NULL, type_qn, tables->line_count))
+    const char *key = cbm_arena_strdup(ctx->arena, type_qn);
+    if (!key || !py_class_line_add(ctx, &line, key, 0) ||
+        !cbm_name_rows_add(ctx->arena, &tables->by_class, NULL, key, tables->line_count))
         return NULL;
     lines[tables->line_count] = line;
     return &lines[tables->line_count++];
@@ -2557,19 +2565,9 @@ static void py_overlay_register_field(PyLSPContext *ctx, const char *class_qn,
     ctx->field_overlay_count++;
 }
 
-/* Look up a field on a registered type. Walks alias / embedded chain
- * with the same depth cap as method lookup. Returns the field's type
- * or NULL if no match. */
-static const CBMType *py_lookup_field_depth(PyLSPContext *ctx, const char *type_qn,
-                                            const char *field_name, int depth) {
-    if (!ctx || !ctx->registry || !type_qn || !field_name)
-        return NULL;
-    if (depth > CBM_LSP_MAX_LOOKUP_DEPTH)
-        return NULL;
-
-    const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, type_qn);
-    if (!rt)
-        return NULL;
+/* The type of a field that the class itself has. */
+static const CBMType *py_own_field(PyLSPContext *ctx, const CBMRegisteredType *rt,
+                                   const char *type_qn, const char *field_name) {
     if (rt->field_names && rt->field_types) {
         for (int i = 0; rt->field_names[i]; i++) {
             if (strcmp(rt->field_names[i], field_name) == 0 &&
@@ -2581,31 +2579,27 @@ static const CBMType *py_lookup_field_depth(PyLSPContext *ctx, const char *type_
     /* Per-file overlay: `self.x = ...` fields discovered during resolve against the
      * sealed shared registry live here (not on rt). Checked at the same point the
      * direct field scan would have found them in the mutable path — preserving the
-     * derived-shadows-base precedence before recursing into alias/base classes. */
-    {
-        const CBMType *ov = py_overlay_lookup_field(ctx, type_qn, field_name);
-        if (ov)
-            return ov;
-    }
-    if (rt->alias_of) {
-        const CBMType *a = py_lookup_field_depth(ctx, rt->alias_of, field_name, depth + 1);
-        if (a)
-            return a;
-    }
-    if (rt->embedded_types) {
-        for (int i = 0; rt->embedded_types[i]; i++) {
-            const CBMType *e =
-                py_lookup_field_depth(ctx, rt->embedded_types[i], field_name, depth + 1);
-            if (e)
-                return e;
-        }
-    }
-    return NULL;
+     * derived-shadows-base precedence before the alias and the base classes. */
+    return py_overlay_lookup_field(ctx, type_qn, field_name);
 }
 
+/* Look up a field on a registered type: the class itself, then the classes of
+ * its line (PyClassLine). Returns the field's type or NULL if no match. */
 static const CBMType *py_lookup_field(PyLSPContext *ctx, const char *type_qn,
                                       const char *field_name) {
-    return py_lookup_field_depth(ctx, type_qn, field_name, 0);
+    if (!ctx || !ctx->registry || !type_qn || !field_name)
+        return NULL;
+    const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, type_qn);
+    const CBMType *field = rt ? py_own_field(ctx, rt, type_qn, field_name) : NULL;
+    if (!rt || field || (!rt->alias_of && (!rt->embedded_types || !rt->embedded_types[0])))
+        return field;
+    const PyClassLine *line = py_class_line(ctx, type_qn);
+    for (int at = 1; line && at < line->count && !field; at++) {
+        CBM_LSP_WORK(1);
+        rt = cbm_registry_lookup_type(ctx->registry, line->qns[at]);
+        field = rt ? py_own_field(ctx, rt, line->qns[at], field_name) : NULL;
+    }
+    return field;
 }
 
 /* Append a (name, type) entry to a registered class's field arrays.
