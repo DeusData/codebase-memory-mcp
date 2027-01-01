@@ -952,10 +952,18 @@ bool cbm_service_pattern_is_reporting(const char *callee_name) {
     static const char *const log_receivers[] = {"log",  "logger", "logging", "console",
                                                 "slog", "klog",   "glog",    NULL};
     static const char *const log_methods[] = {
-        "trace", "tracef", "debug",  "debugf",   "debugw",    "info",    "infof",
-        "infow", "notice", "warn",   "warnf",    "warnw",     "warning", "warningf",
-        "error", "errorf", "errorw", "critical", "exception", "fatal",   "fatalf",
-        "panic", "panicf", "print",  "printf",   "println",   NULL};
+        "log",      "trace", "tracef", "debug",  "debugf",   "debugw",    "info",
+        "infof",    "infow", "notice", "warn",   "warnf",    "warnw",     "warning",
+        "warningf", "error", "errorf", "errorw", "critical", "exception", "fatal",
+        "fatalf",   "panic", "panicf", "print",  "printf",   "println",   NULL};
+    /* What follows "log" in a name that writes one. Any other word is the
+     * program's own verb: logIn, log_out, logWorkout. */
+    static const char *const log_objects[] = {
+        "request",  "requests", "response", "responses", "event",   "events", "error",
+        "errors",   "err",      "warn",     "warning",   "info",    "debug",  "trace",
+        "notice",   "fatal",    "critical", "exception", "message", "msg",    "metric",
+        "metrics",  "action",   "access",   "line",      "entry",   "usage",  "page",
+        "pageview", "view",     "click",    "to",        "with",    NULL};
     static const char *const metric_receivers[] = {"metrics",   "statsd", "analytics",
                                                    "telemetry", "gtag",   NULL};
     static const char *const metric_methods[] = {
@@ -977,8 +985,15 @@ bool cbm_service_pattern_is_reporting(const char *callee_name) {
     while (recv_len > 0 && strchr(".:->?", callee_name[recv_len - 1])) {
         recv_len--;
     }
-    if (leading_word_ci(method, "log") > 0 || strcmp(method, "gtag") == 0) {
+    if (strcmp(method, "gtag") == 0) {
         return true;
+    }
+    size_t log = leading_word_ci(method, "log");
+    if (log > 0) {
+        const char *object = method + log + (method[log] == '_' ? 1 : 0);
+        if (!object[0] || opens_with_any(object, log_objects)) {
+            return true;
+        }
     }
     size_t track = leading_word_ci(method, "track");
     if (track > 0) {

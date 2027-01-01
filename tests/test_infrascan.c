@@ -113,6 +113,10 @@ TEST(infrascan_reporting_callees) {
                                "log_request",
                                "log",
                                "logEvent",
+                               "log_message",
+                               "logError",
+                               "LogRequest",
+                               "logger.logRow",
                                "console.log",
                                "this.logger.info",
                                "logger.Infof",
@@ -139,7 +143,9 @@ TEST(infrascan_reporting_callees) {
         "logger.post",   "blog.info",      "catalog.print",   "dialog.error",
         "trackShipment", "tracking.fetch", "analytics.fetch", "metrics.load",
         "create_target", "callApi",        "axios",           "requests.request",
-        "fetch",         "client.record"};
+        "fetch",         "client.record",  "logIn",           "auth.logIn",
+        "log_in",        "LogIn",          "logOut",          "session.logOut",
+        "log_out",       "logOff",         "logWorkout",      "api.logMeal"};
     for (size_t i = 0; i < sizeof(requests) / sizeof(requests[0]); i++) {
         ASSERT_FALSE(cbm_service_pattern_is_reporting(requests[i]));
         ASSERT_EQ(cbm_service_pattern_request_kind(CBM_SVC_HTTP, requests[i]), CBM_SVC_HTTP);
