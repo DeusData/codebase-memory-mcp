@@ -1205,6 +1205,26 @@ bool cbm_kind_in_set(TSNode node, const char **types) {
     return kind_in_set_strcmp(node, (const char *const *)types);
 }
 
+size_t cbm_js_callback_base_len(const char *qn) {
+    size_t len = strlen(qn);
+    size_t end = len;
+    while (end > 0 && qn[end - SKIP_ONE] >= '0' && qn[end - SKIP_ONE] <= '9') {
+        end--;
+    }
+    size_t suffix = strlen(CBM_JS_CALLBACK_QN_SUFFIX);
+    if (end == len || end <= suffix ||
+        memcmp(qn + end - suffix, CBM_JS_CALLBACK_QN_SUFFIX, suffix) != 0 ||
+        qn[end - suffix - SKIP_ONE] == '.') {
+        return 0;
+    }
+    return end - suffix;
+}
+
+bool cbm_js_callback_shares_qn(const char *caller_qn, const char *shared_qn) {
+    size_t shared = cbm_js_callback_base_len(caller_qn);
+    return shared > 0 && strncmp(caller_qn, shared_qn, shared) == 0 && shared_qn[shared] == '\0';
+}
+
 bool cbm_is_namespace_scope_kind(CBMLanguage lang, const char *kind) {
     if (!kind) {
         return false;
