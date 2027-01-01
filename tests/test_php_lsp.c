@@ -581,6 +581,66 @@ TEST(phplsp_constructor_new_needs_one_class_issue953) {
 
 /* ── 19. Type narrowing — instanceof ───────────────────────────── */
 
+/* The constructor is not the only place that sets a property. Any other method
+ * that puts something else there takes the type away; `null` and the same class
+ * do not. The `@var` of the property names its type better than the constructor
+ * does, and a property the class does not declare itself has none from there. */
+TEST(phplsp_constructor_new_yields_to_other_assignments_issue953) {
+    const char *src =
+        "<?php\n"
+        "interface L { public function log(): void; }\n"
+        "class NullL implements L { public function log(): void {} }\n"
+        "class FileL implements L { public function log(): void {} }\n"
+        "class Setter {\n    private $l;\n"
+        "    public function __construct() { $this->l = new NullL(); }\n"
+        "    public function setLogger($l) { $this->l = $l; }\n"
+        "    public function run(): void { $this->l->log(); }\n}\n"
+        "class Other {\n    private $l;\n"
+        "    public function __construct() { $this->l = new NullL(); }\n"
+        "    public function toFile() { if (1) { $this->l = new FileL(); } }\n"
+        "    public function run(): void { $this->l->log(); }\n}\n"
+        "class Listed {\n    private $l; private $m;\n"
+        "    public function __construct() { $this->l = new NullL(); $this->m = new NullL(); }\n"
+        "    public function both($p) { [$this->l, 'm' => $this->m] = $p; }\n"
+        "    public function run(): void { $this->l->log(); }\n"
+        "    public function runM(): void { $this->m->log(); }\n}\n"
+        "class Keeps {\n    private $l;\n"
+        "    public function __construct() { $this->l = new NullL(); }\n"
+        "    public function reset() { $this->l = null; $this->l ?\?= new NullL(); }\n"
+        "    public function nested() { return new class { private $l;\n"
+        "        public function set($l) { $this->l = $l; } }; }\n"
+        "    public function run(): void { $this->l->log(); }\n}\n"
+        "class Doc {\n    /** @var L|null the target */\n    private $l;\n"
+        "    /** @var FileL[] */\n    private $many;\n"
+        "    /**\n     * @var\n     * NullL\n     */\n    private $empty;\n"
+        "    /** @var L */\n    private $param;\n"
+        "    public function __construct(FileL $f) { $this->l = new NullL(); $this->many = [];\n"
+        "        $this->param = $f; }\n"
+        "    public function runEmpty(): void { $this->empty->log(); }\n"
+        "    public function runParam(): void { $this->param->log(); }\n"
+        "    public function run(): void { $this->l->log(); }\n"
+        "    public function runMany(): void { $this->many->log(); }\n}\n"
+        "class FromTrait {\n    use SomeTrait;\n"
+        "    public function __construct() { $this->l = new NullL(); }\n"
+        "    public function run(): void { $this->l->log(); }\n}\n";
+    CBMFileResult *r = extract_php(src);
+    ASSERT(r);
+    static const char *const untyped[] = {"Setter.run",   "Other.run",   "Listed.run",
+                                          "Listed.runM",  "Doc.runMany", "Doc.runEmpty",
+                                          "FromTrait.run"};
+    for (size_t i = 0; i < sizeof(untyped) / sizeof(untyped[0]); i++) {
+        ASSERT(find_resolved(r, untyped[i], "NullL.log") < 0);
+        ASSERT(find_resolved(r, untyped[i], "FileL.log") < 0);
+    }
+    ASSERT(find_resolved(r, "Doc.runMany", "log") < 0); /* a list is no class */
+    ASSERT(require_resolved(r, "Keeps.run", "NullL.log") >= 0);
+    ASSERT(find_resolved(r, "Doc.run", "NullL.log") < 0);
+    ASSERT(require_resolved(r, "Doc.run", "L.log") >= 0);
+    ASSERT(require_resolved(r, "Doc.runParam", "FileL.log") >= 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(phplsp_narrow_instanceof) {
     const char *src =
         "<?php\n"
@@ -6148,6 +6208,7 @@ SUITE(php_lsp) {
     RUN_TEST(phplsp_constructor_body_inference);
     RUN_TEST(phplsp_constructor_new_types_property_issue953);
     RUN_TEST(phplsp_constructor_new_needs_one_class_issue953);
+    RUN_TEST(phplsp_constructor_new_yields_to_other_assignments_issue953);
     RUN_TEST(phplsp_narrow_instanceof);
     RUN_TEST(phplsp_narrow_assert_instanceof);
     RUN_TEST(phplsp_phpdoc_property_class_tag);

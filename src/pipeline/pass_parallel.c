@@ -3563,6 +3563,7 @@ static void lsp_idx_insert_php(cbm_pipeline_lsp_index_t *idx, CBMResolvedCall *r
     idx->php_rows++;
     if (!idx->php_static_answers && strcmp(row->strategy, "php_static_unindexed") == 0) {
         idx->php_static_answers = cbm_ht_create(0);
+        idx->php_class_answers = cbm_ht_create(0);
     }
     CBMHashTable **table = exact_site ? &idx->php_exact : &idx->php_legacy;
     if (!*table) {
@@ -3610,6 +3611,7 @@ void cbm_pipeline_lsp_index_build(cbm_pipeline_lsp_index_t *idx, const CBMResolv
     idx->php_rows = 0;
     idx->php_complete = true;
     idx->php_static_answers = NULL;
+    idx->php_class_answers = NULL;
     if (!arr || arr->count <= 0) {
         return;
     }
@@ -3703,22 +3705,57 @@ void cbm_pipeline_lsp_index_free(cbm_pipeline_lsp_index_t *idx) {
     }
     cbm_ht_free(idx->php_static_answers); /* its keys are the rows' callees */
     idx->php_static_answers = NULL;
+    if (idx->php_class_answers) {
+        cbm_ht_foreach(idx->php_class_answers, lsp_idx_free_key, NULL);
+        cbm_ht_free(idx->php_class_answers);
+        idx->php_class_answers = NULL;
+    }
 }
 
-/* The row's verdict, for a static call computed once per callee. */
+static const char lsp_idx_yes[] = "yes";
+static const char lsp_idx_no[] = "no";
+
+/* cbm_registry_php_class_outside, asked once per class name of the file. */
+static bool lsp_idx_php_class_outside(const cbm_pipeline_lsp_index_t *idx, const char *class_name,
+                                      const cbm_registry_t *registry, const cbm_gbuf_t *gbuf) {
+    const char *known =
+        idx->php_class_answers ? cbm_ht_get(idx->php_class_answers, class_name) : NULL;
+    if (known) {
+        return known == lsp_idx_yes;
+    }
+    bool outside = cbm_registry_php_class_outside(registry, gbuf, class_name);
+    size_t size = strlen(class_name) + SKIP_ONE;
+    char *key = idx->php_class_answers ? cbm_alloc(CBM_MEM_CLASS_RESOLVE, size) : NULL;
+    if (key) {
+        memcpy(key, class_name, size);
+        cbm_ht_set(idx->php_class_answers, key, (void *)(outside ? lsp_idx_yes : lsp_idx_no));
+        if (cbm_ht_get_key(idx->php_class_answers, key) != key) {
+            cbm_free(CBM_MEM_CLASS_RESOLVE, key); /* the insert failed */
+        }
+    }
+    return outside;
+}
+
+/* The row's verdict (cbm_pipeline_php_unindexed_row_verdict), for a static call
+ * computed once per callee. */
 static bool lsp_idx_php_verdict(const cbm_pipeline_lsp_index_t *idx, const CBMResolvedCall *row,
                                 const cbm_registry_t *registry, const cbm_gbuf_t *gbuf) {
-    static const char yes[] = "yes";
-    static const char no[] = "no";
-    CBMHashTable *answers =
-        strcmp(row->strategy, "php_static_unindexed") == 0 ? idx->php_static_answers : NULL;
-    const char *known = answers ? cbm_ht_get(answers, row->callee_qn) : NULL;
-    if (known) {
-        return known == yes;
+    if (strcmp(row->strategy, "php_static_unindexed") != 0) {
+        return cbm_pipeline_php_unindexed_row_verdict(row, registry, gbuf);
     }
-    bool verdict = cbm_pipeline_php_unindexed_row_verdict(row, registry, gbuf);
-    if (answers) {
-        cbm_ht_set(answers, row->callee_qn, (void *)(verdict ? yes : no));
+    const char *known =
+        idx->php_static_answers ? cbm_ht_get(idx->php_static_answers, row->callee_qn) : NULL;
+    if (known) {
+        return known == lsp_idx_yes;
+    }
+    char buf[CBM_SZ_512];
+    const char *class_name = cbm_pipeline_php_row_class(row, buf);
+    bool verdict = lsp_idx_php_class_outside(idx, class_name, registry, gbuf) &&
+                   !cbm_registry_php_class_declares(registry, gbuf, class_name,
+                                                    strrchr(row->callee_qn, '.') + SKIP_ONE);
+    if (idx->php_static_answers) {
+        cbm_ht_set(idx->php_static_answers, row->callee_qn,
+                   (void *)(verdict ? lsp_idx_yes : lsp_idx_no));
     }
     return verdict;
 }

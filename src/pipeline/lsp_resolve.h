@@ -435,7 +435,7 @@ static inline bool cbm_pipeline_invocation_leaf_matches(const CBMResolvedCall *r
  * LSP does not follow every cross-file type. A `php_static_unindexed` row is
  * the same proof for `X::m()`, whose class the source names: there a project
  * class keeps the fallback only while the method may be the project's
- * (cbm_registry_php_static_outside, #1186).
+ * (cbm_registry_php_class_outside, #1186).
  *
  * The check is three questions, asked by the scan below and by the per-file
  * index (cbm_pipeline_lsp_index_php_receiver_unindexed) in the same words. */
@@ -469,30 +469,33 @@ static inline bool cbm_pipeline_php_unindexed_row_is_for(const CBMResolvedCall *
     return site_rank != 0 && cbm_pipeline_invocation_leaf_matches(rc, call, site_rank);
 }
 
+/* The class such a row names: its last name, in `buf` (CBM_SZ_512). */
+static inline const char *cbm_pipeline_php_row_class(const CBMResolvedCall *rc, char *buf) {
+    size_t len = (size_t)(strrchr(rc->callee_qn, '.') - rc->callee_qn);
+    memcpy(buf, rc->callee_qn, len);
+    buf[len] = '\0';
+    /* An imported class may stand for its file, `<dirs>.Cache.php.__file__`:
+     * the file has the name of the class. */
+    static const char file_tail[] = ".php.__file__";
+    size_t tail = sizeof(file_tail) - SKIP_ONE;
+    if (strcmp(rc->strategy, "php_static_unindexed") == 0 && len > tail &&
+        strcmp(buf + len - tail, file_tail) == 0) {
+        buf[len - tail] = '\0';
+    }
+    return cbm_lsp_bare_segment(buf);
+}
+
 /* The row's verdict: its receiver class is no type of the project, or its
  * static method comes from outside it. */
 static inline bool cbm_pipeline_php_unindexed_row_verdict(const CBMResolvedCall *rc,
                                                           const cbm_registry_t *registry,
                                                           const cbm_gbuf_t *gbuf) {
-    char class_qn[CBM_SZ_512];
-    const char *method_dot = strrchr(rc->callee_qn, '.');
-    size_t class_len = (size_t)(method_dot - rc->callee_qn);
-    memcpy(class_qn, rc->callee_qn, class_len);
-    class_qn[class_len] = '\0';
-    const char *class_name = cbm_lsp_bare_segment(class_qn);
+    char buf[CBM_SZ_512];
+    const char *class_name = cbm_pipeline_php_row_class(rc, buf);
     if (strcmp(rc->strategy, "php_static_unindexed") == 0) {
-        if (strchr(class_qn, '$')) {
-            return false; /* `$class::m()`: the source names no class */
-        }
-        /* An imported class may stand for its file, `<dirs>.Cache.php.__file__`:
-         * the file has the name of the class. */
-        static const char file_tail[] = ".php.__file__";
-        size_t tail = sizeof(file_tail) - SKIP_ONE;
-        if (class_len > tail && strcmp(class_qn + class_len - tail, file_tail) == 0) {
-            class_qn[class_len - tail] = '\0';
-            class_name = cbm_lsp_bare_segment(class_qn);
-        }
-        return cbm_registry_php_static_outside(registry, gbuf, class_name, method_dot + SKIP_ONE);
+        return cbm_registry_php_class_outside(registry, gbuf, class_name) &&
+               !cbm_registry_php_class_declares(registry, gbuf, class_name,
+                                                strrchr(rc->callee_qn, '.') + SKIP_ONE);
     }
     return !cbm_registry_has_type_named(registry, class_name);
 }

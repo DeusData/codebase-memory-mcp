@@ -15,6 +15,7 @@
 #include "pipeline/lsp_surface.h"
 #include "pipeline/worker_pool.h"
 #include "pipeline/pass_lsp_cross.h"
+#include "lsp/lsp_work.h"
 #include "pipeline/pipeline_internal.h"
 #include "helpers.h"
 #include "pipeline/lsp_resolve.h"
@@ -59857,6 +59858,9 @@ static const char *const PHP_STATIC_FILES[][2] = {
                           "    public function mapped() { return Cache::isUsable('/x'); }\n"
                           "    public function inNamespace() { return Disk\\Store::isFull(); }\n"
                           "    public function variable($c) { return $c::isFull(); }\n"
+                          "    public function result() { return pick()::isFull(); }\n"
+                          "    public function created() { return (new Disk\\Store)::isFull(); }\n"
+                          "    public function lower() { return cache::isUsable('/x'); }\n"
                           "    public function typed(Disk\\Store $s) { return $s->used(); }\n"
                           "}\n"},
 };
@@ -59896,7 +59900,9 @@ static int php_static_guess_case(bool parallel) {
                          {"absent", "create", 0},       {"projectParent", "create", 1},
                          {"declared", "create", 1},     {"fromTrait", "findBySlug", 1},
                          {"mapped", "isUsable", 1},     {"typed", "used", 1},
-                         {"inNamespace", "isFull", 1},  {"variable", "isFull", 1}};
+                         {"inNamespace", "isFull", 1},  {"variable", "isFull", 1},
+                         {"result", "isFull", 1},       {"created", "isFull", 1},
+                         {"lower", "isUsable", 1}};
             wrong = 0;
             for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
                 int got = named_edge_count(s, cbm_pipeline_project_name(pipeline), "CALLS",
@@ -59921,6 +59927,142 @@ TEST(pipeline_php_static_call_on_vendor_method_binds_no_namesake_issue1186) {
     int par = php_static_guess_case(true);
     ASSERT_EQ(seq, 0);
     ASSERT_EQ(par, 0);
+    PASS();
+}
+
+/* `n` classes of one name that extend a class outside the project, and `n`
+ * static calls on that name, each of a method that only another class has:
+ * steps of the check, and how many calls it refused. */
+static uint64_t php_static_namesakes_work(int n, int *refused) {
+    cbm_registry_t *registry = cbm_registry_new();
+    cbm_gbuf_t *gbuf = cbm_gbuf_new("p", "/tmp/p");
+    CBMResolvedCall *rows = calloc((size_t)n, sizeof(*rows));
+    char(*names)[2][64] = calloc((size_t)n, sizeof(*names));
+    *refused = 0;
+    if (!registry || !gbuf || !rows || !names) {
+        cbm_registry_free(registry);
+        cbm_gbuf_free(gbuf);
+        free(rows);
+        free(names);
+        return 0;
+    }
+    cbm_registry_add(registry, "Other", "p.Other", "Class", false);
+    for (int i = 0; i < n; i++) {
+        char qn[64];
+        char file[64];
+        snprintf(qn, sizeof(qn), "p.m%d.User", i);
+        snprintf(file, sizeof(file), "m%d/User.php", i);
+        cbm_registry_add(registry, "User", qn, "Class", false);
+        cbm_gbuf_upsert_node(gbuf, "Class", "User", qn, file, 1, 2,
+                             "{\"base_classes\":[\"\\\\Vendor\\\\Model\"]}");
+        snprintf(names[i][0], sizeof(names[i][0]), "p.q.User.c%d", i);
+        snprintf(names[i][1], sizeof(names[i][1]), "c%d", i);
+        snprintf(qn, sizeof(qn), "p.Other.c%d", i);
+        cbm_registry_add(registry, names[i][1], qn, "Method", false);
+        rows[i] = (CBMResolvedCall){.caller_qn = "p.q.go",
+                                    .callee_qn = names[i][0],
+                                    .strategy = "php_static_unindexed",
+                                    .confidence = 0.55f,
+                                    .kind = CBM_RESOLVED_INVOCATION,
+                                    .site_start_byte = (uint32_t)(i * 20 + 1),
+                                    .site_end_byte = (uint32_t)(i * 20 + 10)};
+    }
+    CBMResolvedCallArray arr = {rows, n, n};
+    cbm_pipeline_lsp_index_t idx;
+    cbm_pipeline_lsp_index_build(&idx, &arr, gbuf, "p", false);
+    (void)cbm_lsp_work_take();
+    for (int i = 0; i < n; i++) {
+        CBMCall call = {.callee_name = names[i][1],
+                        .enclosing_func_qn = "p.q.go",
+                        .site_start_byte = rows[i].site_start_byte,
+                        .site_end_byte = rows[i].site_end_byte};
+        *refused +=
+            cbm_pipeline_lsp_index_php_receiver_unindexed(&idx, &arr, &call, registry, gbuf);
+    }
+    uint64_t work = cbm_lsp_work_take();
+    cbm_pipeline_lsp_index_free(&idx);
+    cbm_registry_free(registry);
+    cbm_gbuf_free(gbuf);
+    free(rows);
+    free(names);
+    return work;
+}
+
+/* What a class name stands for is asked once per file, not once per method. */
+TEST(pipeline_php_static_namesakes_work_is_linear) {
+    int refused[2] = {0, 0};
+    uint64_t w1 = php_static_namesakes_work(200, &refused[0]);
+    uint64_t w2 = php_static_namesakes_work(400, &refused[1]);
+    printf("    namesakes 200 -> 400: work %llu -> %llu\n", (unsigned long long)w1,
+           (unsigned long long)w2);
+    ASSERT_EQ(refused[0], 200);
+    ASSERT_EQ(refused[1], 400);
+    ASSERT_GT(w1, 0);
+    ASSERT(w2 * 10 <= w1 * 25); /* ratio <= 2.5 */
+    PASS();
+}
+
+/* `n` fetch calls of one file, each with another member of one imported
+ * constant that has `n` members: steps, and how many URLs came out right. */
+static uint64_t imported_constant_work(int n, int *right) {
+    cbm_gbuf_t *gbuf = cbm_gbuf_new("p", "/tmp/p");
+    CBMCall *calls = calloc((size_t)n, sizeof(*calls));
+    CBMCallUrlRef *refs = calloc((size_t)n, sizeof(*refs));
+    char(*urls)[32] = calloc((size_t)n, sizeof(*urls));
+    size_t size = (size_t)n * 40 + 64;
+    char *props = malloc(size);
+    *right = 0;
+    uint64_t work = 0;
+    if (gbuf && calls && refs && urls && props) {
+        size_t at = (size_t)snprintf(props, size, "{\"" CBM_PROP_URL_CONSTANTS "\":\"");
+        for (int i = 0; i < n; i++) {
+            at += (size_t)snprintf(props + at, size - at, "%sK%d=/api/k%d", i ? " " : "", i, i);
+            snprintf(urls[i], sizeof(urls[i]), "{@API.K%d}", i);
+            calls[i].callee_name = "fetch";
+            refs[i] = (CBMCallUrlRef){(uint32_t)i, urls[i]};
+        }
+        snprintf(props + at, size - at, "\"}");
+        cbm_gbuf_upsert_node(gbuf, "Variable", "API", "p.e.API", "e.ts", 1, 1, props);
+        CBMFileResult result;
+        memset(&result, 0, sizeof(result));
+        result.calls.items = calls;
+        result.calls.count = n;
+        result.call_url_refs.items = refs;
+        result.call_url_refs.count = n;
+        const char *keys[] = {"API"};
+        const char *vals[] = {"p.e.API"};
+        cbm_external_import_index_t known = {0};
+        (void)cbm_lsp_work_take();
+        for (int i = 0; i < n; i++) {
+            char out[CBM_SZ_256] = {0};
+            char want[64];
+            snprintf(want, sizeof(want), "/api/k%d", i);
+            *right += cbm_pipeline_imported_call_url(gbuf, "p", "c.ts", &result, i, keys, vals, 1,
+                                                     &known, out, sizeof(out)) &&
+                      strcmp(out, want) == 0;
+        }
+        work = cbm_lsp_work_take();
+        cbm_pipeline_external_import_index_free(&known);
+    }
+    cbm_gbuf_free(gbuf);
+    free(calls);
+    free(refs);
+    free(urls);
+    free(props);
+    return work;
+}
+
+/* The list of a constant's URLs is read once per file, not once per call. */
+TEST(pipeline_imported_constant_work_is_linear) {
+    int right[2] = {0, 0};
+    uint64_t w1 = imported_constant_work(200, &right[0]);
+    uint64_t w2 = imported_constant_work(400, &right[1]);
+    printf("    members and calls 200 -> 400: work %llu -> %llu\n", (unsigned long long)w1,
+           (unsigned long long)w2);
+    ASSERT_EQ(right[0], 200);
+    ASSERT_EQ(right[1], 400);
+    ASSERT_GT(w1, 0);
+    ASSERT(w2 * 10 <= w1 * 25); /* ratio <= 2.5 */
     PASS();
 }
 
@@ -61809,6 +61951,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_lsp_index_empty_leaf_row_keeps_the_index_complete);
     RUN_TEST(pipeline_php_receiver_check_work_grows_linearly);
     RUN_TEST(pipeline_php_static_call_on_vendor_method_binds_no_namesake_issue1186);
+    RUN_TEST(pipeline_php_static_namesakes_work_is_linear);
+    RUN_TEST(pipeline_imported_constant_work_is_linear);
     RUN_TEST(pipeline_lsp_index_php_receiver_check_agrees_with_the_scan);
     RUN_TEST(pipeline_cross_file_method_defines_method_sequential);
     RUN_TEST(pipeline_cross_file_method_defines_method_venue_parity);

@@ -3375,10 +3375,12 @@ typedef struct {
     CBMHashTable *php_legacy; /* caller|leaf|origin, rows without a span */
     int php_rows;             /* such rows in the file */
     bool php_complete;
-    /* The answers given for `X::m()` rows, by their callee: one class may have
-     * many namesakes, and a file may call it many times. The index serves one
-     * file on one thread against one registry. */
+    /* The answers given for `X::m()` rows, by their callee, and for the classes
+     * they name, by the class: one class may have many namesakes, and a file
+     * may call many of its methods many times. The index serves one file on one
+     * thread against one registry. */
     CBMHashTable *php_static_answers;
+    CBMHashTable *php_class_answers;
 } cbm_pipeline_lsp_index_t;
 
 void cbm_pipeline_lsp_index_build(cbm_pipeline_lsp_index_t *idx, const CBMResolvedCallArray *arr,
