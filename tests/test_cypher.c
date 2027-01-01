@@ -6336,6 +6336,15 @@ TEST(cypher_exec_optional_where_null_is_not_negated_to_true) {
             printf("  where: %s\n", cases[i].where);
         }
         ASSERT_EQ(rc, 0);
+        /* and a WITH carries the null on */
+        snprintf(query, sizeof(query),
+                 "OPTIONAL MATCH (f)-[r:CALLS]->(g) WITH f, r, g WHERE %s RETURN f.name",
+                 cases[i].where);
+        rc = assert_name_set(s, query, cases[i].expected, cases[i].count);
+        if (rc != 0) {
+            printf("  after WITH, where: %s\n", cases[i].where);
+        }
+        ASSERT_EQ(rc, 0);
     }
 
     cbm_cypher_result_t cr = {0};
@@ -6349,6 +6358,170 @@ TEST(cypher_exec_optional_where_null_is_not_negated_to_true) {
     ASSERT_STR_EQ(cr.rows[0][0], "none");
     cbm_cypher_result_free(&cr);
     cbm_store_close(s);
+    PASS();
+}
+
+/* Runs `query` and checks its rows: the columns joined with '|', the rows in strcmp
+ * order joined with ';'. */
+static int assert_rows(cbm_store_t *s, const char *query, const char *expected) {
+    enum { ROWS_MAX = 64, ROW_LEN = 128, ALL_LEN = 2048 };
+    cbm_cypher_result_t r = {0};
+    int rc = cbm_cypher_execute(s, query, "test", 0, &r);
+    char rows[ROWS_MAX][ROW_LEN];
+    const char *sorted[ROWS_MAX];
+    char got[ALL_LEN] = "";
+    bool fits = rc == 0 && r.row_count <= ROWS_MAX;
+    for (int i = 0; fits && i < r.row_count; i++) {
+        rows[i][0] = '\0';
+        for (int c = 0; c < r.col_count; c++) {
+            size_t at = strlen(rows[i]);
+            snprintf(rows[i] + at, ROW_LEN - at, "%s%s", c ? "|" : "", r.rows[i][c]);
+        }
+        sorted[i] = rows[i];
+    }
+    if (fits && r.row_count > 0) {
+        qsort(sorted, (size_t)r.row_count, sizeof(sorted[0]), cmp_cstr);
+    }
+    for (int i = 0; fits && i < r.row_count; i++) {
+        size_t at = strlen(got);
+        snprintf(got + at, sizeof(got) - at, "%s%s", i ? ";" : "", sorted[i]);
+    }
+    if (!fits || strcmp(got, expected) != 0) {
+        printf("  %s\n  rc %d, %d rows: %s\n", query, rc, r.row_count, r.error ? r.error : got);
+        fits = false;
+    }
+    cbm_cypher_result_free(&r);
+    return fits ? 0 : -1;
+}
+
+typedef struct {
+    const char *query;
+    const char *rows;
+} cypher_rows_case_t;
+
+static int assert_all_rows(const cypher_rows_case_t *cases, size_t count) {
+    cbm_store_t *s = setup_cypher_store();
+    int failed = 0;
+    for (size_t i = 0; i < count; i++) {
+        failed += assert_rows(s, cases[i].query, cases[i].rows) != 0;
+    }
+    cbm_store_close(s);
+    return failed;
+}
+
+/* What a WITH makes of a missing node is missing as well: the node under a new name,
+ * its properties, a function of them, and the group of an aggregation. count() skips
+ * it, coalesce replaces it, and it may pass through several WITH. */
+TEST(cypher_with_keeps_a_missing_target_missing) {
+#define MISSING "MATCH (f) OPTIONAL MATCH (f)-[:CALLS]->(g) "
+    static const cypher_rows_case_t cases[] = {
+        {MISSING "WITH f, g AS callee WHERE callee.name <> 'ValidateOrder' RETURN f.name, "
+                 "callee.name",
+         "HandleOrder|LogError;ValidateOrder|SubmitOrder"},
+        {MISSING "WITH f, g.name AS n WHERE n <> 'ValidateOrder' RETURN f.name, n",
+         "HandleOrder|LogError;ValidateOrder|SubmitOrder"},
+        {MISSING "WITH f, toLower(g.name) AS n WHERE NOT (n = 'nobody') RETURN f.name, n",
+         "HandleOrder|logerror;HandleOrder|validateorder;ValidateOrder|submitorder"},
+        {MISSING "WITH f, coalesce(g.name, 'none') AS n WHERE n = 'none' RETURN f.name, n",
+         "LogError|none;SubmitOrder|none;main|none"},
+        {MISSING "WITH f, g WITH f, g.name AS n WITH f, n WHERE n <> 'ValidateOrder' "
+                 "RETURN f.name, n",
+         "HandleOrder|LogError;ValidateOrder|SubmitOrder"},
+        {MISSING "WITH f, g WHERE g IS NULL RETURN f.name, g.name", "LogError|;SubmitOrder|;main|"},
+        {MISSING "WITH f, g RETURN f.name, CASE WHEN NOT (g.name = 'X') THEN 'calls' ELSE 'none' "
+                 "END AS c",
+         "HandleOrder|calls;HandleOrder|calls;LogError|none;SubmitOrder|none;"
+         "ValidateOrder|calls;main|none"},
+        {MISSING "WITH f, g RETURN count(g)", "3"},
+        {MISSING "WITH f, g RETURN count(*)", "6"},
+        {MISSING "WITH f, g WITH f, count(g) AS n RETURN f.name, n",
+         "HandleOrder|2;LogError|0;SubmitOrder|0;ValidateOrder|1;main|0"},
+        {MISSING "WITH g, count(f) AS n RETURN g.name, n",
+         "LogError|1;SubmitOrder|1;ValidateOrder|1;|3"},
+        {MISSING "WITH g, count(f) AS n WHERE g.name <> 'X' RETURN g.name, n",
+         "LogError|1;SubmitOrder|1;ValidateOrder|1"},
+        {MISSING "WITH g.name AS callee, count(f) AS n WHERE NOT (callee = 'X') RETURN callee, n",
+         "LogError|1;SubmitOrder|1;ValidateOrder|1"},
+        {MISSING "WITH DISTINCT g WHERE g.name <> 'X' RETURN g.name",
+         "LogError;SubmitOrder;ValidateOrder"},
+        {MISSING "WITH f, g ORDER BY f.name LIMIT 3 WHERE g.name <> 'X' RETURN f.name",
+         "HandleOrder;HandleOrder"},
+        /* a property that the node does not have is no missing node */
+        {"MATCH (f) WITH f.file_path AS path, count(f) AS n WHERE path <> 'X' RETURN path, n",
+         "handler.go|1;log.go|1;submit.go|1;validate.go|1;|1"},
+        {MISSING "WITH g.file_path AS path, count(*) AS n RETURN path, n",
+         "log.go|1;submit.go|1;validate.go|1;|3"},
+        /* the callers of HandleOrder and main are missing, two callers lack the property:
+         * one group, and it is not null */
+        {"MATCH (f) OPTIONAL MATCH (f)<-[:CALLS]-(g) WITH g.loop_count AS loops, count(*) AS n "
+         "WHERE loops <> 'X' RETURN loops, n",
+         "0|1;|4"}};
+#undef MISSING
+    ASSERT_EQ(assert_all_rows(cases, sizeof(cases) / sizeof(cases[0])), 0);
+    PASS();
+}
+
+/* A missing node has no relationships. An OPTIONAL MATCH that starts or ends at it
+ * keeps the row and finds nothing, a MATCH drops the row, and neither looks for the
+ * name in the whole graph, whether or not the first row has the node. */
+TEST(cypher_match_from_a_missing_node) {
+#define FROM(name) "MATCH (f) WHERE f.name = '" name "' OPTIONAL MATCH (f)-[:CALLS]->(g) "
+    static const char all[] = "HandleOrder|LogError|;HandleOrder|ValidateOrder|SubmitOrder;"
+                              "LogError||;SubmitOrder||;ValidateOrder|SubmitOrder|;main||";
+    static const cypher_rows_case_t cases[] = {
+        {FROM("LogError") "OPTIONAL MATCH (g)-[:CALLS]->(h) RETURN f.name, g.name, h.name",
+         "LogError||"},
+        {FROM("LogError") "OPTIONAL MATCH (g)-[:CALLS*1..3]->(h) RETURN f.name, g.name, h.name",
+         "LogError||"},
+        {FROM("LogError") "OPTIONAL MATCH (h)-[:CALLS]->(g) RETURN f.name, g.name, h.name",
+         "LogError||"},
+        {FROM("LogError") "OPTIONAL MATCH (h)<-[:CALLS]-(g) RETURN f.name, g.name, h.name",
+         "LogError||"},
+        {FROM("LogError") "OPTIONAL MATCH (f)-[:CALLS]->(g) RETURN f.name, g.name", "LogError|"},
+        {FROM("LogError") "OPTIONAL MATCH (f)-[:CALLS*1..3]->(g) RETURN f.name, g.name",
+         "LogError|"},
+        /* main calls nothing and defines HandleOrder, which is not the missing g */
+        {FROM("main") "OPTIONAL MATCH (f)-[:DEFINES]->(g) RETURN f.name, g.name", "main|"},
+        {FROM("main") "OPTIONAL MATCH (f)-[:DEFINES*1..2]->(g) RETURN f.name, g.name", "main|"},
+        {FROM("main") "MATCH (f)-[:DEFINES]->(g) RETURN f.name, g.name", ""},
+        /* nobody calls main, and then from there */
+        {"MATCH (f) WHERE f.name = 'main' OPTIONAL MATCH (h)-[:CALLS]->(f) "
+         "OPTIONAL MATCH (h)-[:CALLS]->(i) RETURN f.name, h.name, i.name",
+         "main||"},
+        {FROM("LogError") "MATCH (g)-[:CALLS]->(h) RETURN f.name, g.name, h.name", ""},
+        {FROM("LogError") "MATCH (h)-[:CALLS]->(g) RETURN f.name, g.name, h.name", ""},
+        {FROM("LogError") "OPTIONAL MATCH (g)-[:CALLS]->(h) OPTIONAL MATCH (h)-[:CALLS]->(i) "
+                          "RETURN f.name, g.name, h.name, i.name",
+         "LogError|||"},
+        {"MATCH (f) WHERE f.name = 'LogError' OPTIONAL MATCH (f)-[:CALLS]->(g)-[:CALLS]->(h) "
+         "RETURN f.name, g.name, h.name",
+         "LogError||"},
+        {"MATCH (f) OPTIONAL MATCH (f)-[:CALLS]->(g) OPTIONAL MATCH (g)-[:CALLS]->(h) "
+         "RETURN f.name, g.name, h.name",
+         all},
+        {"MATCH (f) OPTIONAL MATCH (g)<-[:CALLS]-(f) OPTIONAL MATCH (h)<-[:CALLS]-(g) "
+         "RETURN f.name, g.name, h.name",
+         all},
+        /* callers of the callee; the first row has a callee */
+        {"MATCH (f:Function) OPTIONAL MATCH (f)-[:CALLS]->(g) OPTIONAL MATCH (h)-[:CALLS]->(g) "
+         "RETURN f.name, g.name, h.name",
+         "HandleOrder|LogError|HandleOrder;HandleOrder|ValidateOrder|HandleOrder;LogError||;"
+         "SubmitOrder||;ValidateOrder|SubmitOrder|ValidateOrder"},
+        {"MATCH (f) OPTIONAL MATCH (f)-[:CALLS]->(g) MATCH (g)-[:CALLS]->(h) "
+         "RETURN f.name, g.name, h.name",
+         "HandleOrder|ValidateOrder|SubmitOrder"},
+        /* the far end is known and there is no such call: the row stays as it is */
+        {FROM("HandleOrder") "OPTIONAL MATCH (g)-[:CALLS]->(f) RETURN f.name, g.name",
+         "HandleOrder|LogError;HandleOrder|ValidateOrder"},
+        /* no node of the label, and then from there */
+        {"MATCH (f) WHERE f.name = 'LogError' OPTIONAL MATCH (x:Nothing)-[:CALLS]->(y) "
+         "OPTIONAL MATCH (y)-[:CALLS]->(z) RETURN f.name, x.name, y.name, z.name",
+         "LogError|||"},
+        {"MATCH (f) WHERE f.name = 'LogError' OPTIONAL MATCH (x:Nothing) "
+         "OPTIONAL MATCH (x)-[:CALLS]->(y) RETURN f.name, x.name, y.name",
+         "LogError||"}};
+#undef FROM
+    ASSERT_EQ(assert_all_rows(cases, sizeof(cases) / sizeof(cases[0])), 0);
     PASS();
 }
 
@@ -7326,6 +7499,8 @@ SUITE(cypher) {
     RUN_TEST(cypher_exec_where_is_not_null);
     RUN_TEST(cypher_exec_optional_where_unbound_target);
     RUN_TEST(cypher_exec_optional_where_null_is_not_negated_to_true);
+    RUN_TEST(cypher_with_keeps_a_missing_target_missing);
+    RUN_TEST(cypher_match_from_a_missing_node);
     RUN_TEST(cypher_exec_rejects_reading_the_relationship_of_a_path);
     RUN_TEST(cypher_exec_return_star);
     RUN_TEST(cypher_return_star_dedups_repeated_pattern_var);

@@ -126,6 +126,11 @@ typedef struct {
      * In is_singleton's padding: the record does not grow. */
     bool is_override;
     const char *mixin_refs;
+    /* C# only: an extension method, whether it stands below `#if`, and the bound
+     * of a type-parameter receiver (see CBMDefinition). */
+    bool is_extension;
+    bool is_conditional;
+    const char *extension_bound;
     /* Identities of the type names this def's declared types write, resolved
      * once in the scope of the file that wrote them (src/pipeline/type_scope.h):
      * "spelling=QN|spelling=QN". Read with cbm_type_scope_find (type_rep.h).
@@ -152,6 +157,7 @@ typedef struct {
     /* C family: the def stands in a source file (foo.cpp), not in a header
      * (foo.h), though both have the module QN proj.foo. No #include reaches it. */
     bool in_source_file;
+    bool shared_member; /* JS/TS/TSX: cbm.h CBM_PROP_SHARED_MEMBER */
     /* C/C++/CUDA: the parameter names of the template header around the def,
      * '|'-joined ("?" for a non-type or unnamed one). Rust: the same for a
      * generic free function's parameter list, a const parameter as "?" and

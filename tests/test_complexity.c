@@ -1536,6 +1536,82 @@ TEST(complexity_ts_calls_on_imported_classes_look_imports_up_once) {
     PASS();
 }
 
+/* One name with `n` definitions of its own and two object members, `n` names that
+ * only members of two objects have, and `n` calls of each from another file. */
+static int cx_build_tsmembers(const char *root, int n, int edit) {
+    enum { LINE = 160 };
+    size_t cap = (size_t)(n + 1) * 2 * LINE;
+    char *big = malloc(cap);
+    char *use = malloc(cap);
+    size_t b = 0;
+    size_t u = 0;
+    bool ok = big && use;
+    if (ok) {
+        b += (size_t)snprintf(big, cap,
+                              "export function next() {}\n"
+                              "export const p = {next() {}};\nexport const q = {next() {}};\n");
+        u += (size_t)snprintf(use, cap, "// %d\nimport {next, p} from './big';\n", edit);
+    }
+    for (int i = 0; ok && i < n; i++) {
+        b += (size_t)snprintf(
+            big + b, cap - b,
+            "export function scope%d() { const next = () => %d; }\n"
+            "export const a%d = {spin%d() {}}; export const b%d = {spin%d() {}};\n",
+            i, i, i, i, i, i);
+        u += (size_t)snprintf(use + u, cap - u, "next(%d);\nspin%d(%d);\n", i, i, i);
+    }
+    ok = ok && th_write_file(TH_PATH(root, "big.ts"), big) == 0 &&
+         th_write_file(TH_PATH(root, "use.ts"), use) == 0;
+    free(big);
+    free(use);
+    return ok ? 0 : -1;
+}
+
+/* The work that shared member names take in a full index and in the update of the
+ * calling file, for `n` definitions and `n` calls. */
+static int cx_tsmembers_work(int n, uint64_t *full, uint64_t *update) {
+    char root[512];
+    char db[600];
+    snprintf(root, sizeof(root), "%s/cbm_cxmembers_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(root)) {
+        return -1;
+    }
+    snprintf(db, sizeof(db), "%s/cx.db", root);
+    uint64_t *out[] = {full, update};
+    int rc = 0;
+    for (int edit = 0; rc == 0 && edit < 2; edit++) {
+        uint64_t w0 = cbm_registry_test_shared_member_work() + cbm_js_callback_test_work();
+        rc = cx_build_tsmembers(root, n, edit);
+        cbm_pipeline_t *p = rc == 0 ? cbm_pipeline_new(root, db, CBM_MODE_FULL) : NULL;
+        rc = p ? cbm_pipeline_run(p) : -1;
+        cbm_pipeline_free(p);
+        *out[edit] = cbm_registry_test_shared_member_work() + cbm_js_callback_test_work() - w0;
+    }
+    bool updated =
+        cbm_pipeline_incremental_test_last_route() == CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR;
+    (void)cx_remove_corpus(root);
+    return rc == 0 && updated ? 0 : -1;
+}
+
+TEST(complexity_ts_shared_member_names_stay_linear) {
+    enum { N = 100 };
+    uint64_t full[2];
+    uint64_t update[2];
+    ASSERT_EQ(cx_tsmembers_work(N, &full[0], &update[0]), 0);
+    ASSERT_EQ(cx_tsmembers_work(2 * N, &full[1], &update[1]), 0);
+    double full_r = cx_ratio((double)full[1], (double)full[0]);
+    double update_r = cx_ratio((double)update[1], (double)update[0]);
+    printf("    shared member names: full %llu -> %llu, update %llu -> %llu (ratios %.2f, %.2f)\n",
+           (unsigned long long)full[0], (unsigned long long)full[1], (unsigned long long)update[0],
+           (unsigned long long)update[1], full_r, update_r);
+    /* every refused call asks, in both runs */
+    ASSERT_GTE(full[0], (uint64_t)N);
+    ASSERT_GTE(update[0], (uint64_t)N);
+    ASSERT_TRUE(full_r >= CX_RATIO_LO && full_r <= CX_RATIO_HI);
+    ASSERT_TRUE(update_r >= CX_RATIO_LO && update_r <= CX_RATIO_HI);
+    PASS();
+}
+
 TEST(complexity_ts_calls_on_a_default_client_look_imports_up_once) {
     CxMetrics a = {0};
     CxMetrics b = {0};
@@ -2719,7 +2795,8 @@ static uint64_t cx_py_layers_steps(int layers) {
                                        i > 0 ? ")" : "");
         }
     }
-    snprintf(source + length, room - length, "def f(x: Library[L%d_0]):\n    x.a.nope()\n",
+    snprintf(source + length, room - length,
+             "def f(x: Library[L%d_0], y: L%d_0):\n    x.a.nope()\n    z = y.nope\n", layers - 1,
              layers - 1);
     int resolved = 0;
     uint64_t digest = 0;
@@ -2937,6 +3014,50 @@ TEST(complexity_go_generic_registration_is_linear) {
     double ratio =
         cx_pass_ratio(CBM_LANG_GO, "generic.go", "package p\n", cx_line_go_generic, "", &base);
     ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+/* The text kept for the fields of one declaration of `n` names, under a comment of
+ * `n` lines, of a struct of `n` members. 0 on failure. */
+static uint64_t cx_go_field_text(int n) {
+    enum { LINE = 32 };
+    size_t room = (size_t)n * LINE * 3 + CX_BINDING_LINE_ROOM;
+    char *source = malloc(room);
+    if (!source)
+        return 0;
+    size_t length = (size_t)snprintf(source, room, "package p\n\ntype T struct {\n");
+    for (int i = 0; i < n; i++)
+        length += (size_t)snprintf(source + length, room - length, "\t// line %d\n", i);
+    for (int i = 0; i < n; i++)
+        length += (size_t)snprintf(source + length, room - length, "%sn%d", i ? ", " : "\t", i);
+    length += (size_t)snprintf(source + length, room - length, " struct {\n");
+    for (int i = 0; i < n; i++)
+        length += (size_t)snprintf(source + length, room - length, "\t\tm%d int\n", i);
+    (void)snprintf(source + length, room - length, "\t}\n}\n");
+    CBMFileResult *result = cbm_extract_file(source, (int)strlen(source), CBM_LANG_GO, "proj",
+                                             "names.go", 0, NULL, NULL);
+    uint64_t bytes = 0;
+    int fields = 0;
+    for (int i = 0; result && i < result->defs.count; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        bytes += (d->docstring ? strlen(d->docstring) : 0) +
+                 (d->return_type ? strlen(d->return_type) : 0);
+        fields += strcmp(d->label, "Field") == 0;
+    }
+    if (result)
+        cbm_free_result(result);
+    free(source);
+    return fields >= n ? bytes : 0;
+}
+TEST(complexity_go_field_text_is_linear) {
+    enum { NAMES = 300 };
+    uint64_t first = cx_go_field_text(NAMES);
+    uint64_t second = cx_go_field_text(NAMES * 2);
+    double ratio = cx_ratio((double)second, (double)first);
+    printf("    go field text: bytes %llu -> %llu (ratio %.2f)\n", (unsigned long long)first,
+           (unsigned long long)second, ratio);
+    ASSERT_GTE(first, (uint64_t)NAMES * 8);
     ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
     PASS();
 }
@@ -3207,6 +3328,34 @@ TEST(complexity_csharp_pass_registration_is_linear) {
     PASS();
 }
 
+/* A mapper for every model, all of one name and in one namespace: a call asks those of
+ * its receiver's type, not all of them. */
+static const char *cx_line_csharp_mappers(char *out, size_t cap, int i) {
+    snprintf(out, cap,
+             "class M%d { } static class X%d { public static int To(this M%d m) => 1; } "
+             "class U%d { int Go(M%d m) { return m.To(); } }\n",
+             i, i, i, i, i);
+    return out;
+}
+TEST(complexity_csharp_extensions_of_one_name_are_linear) {
+    enum { MAPPERS = 400 };
+    int resolved[2];
+    uint64_t digest[2];
+    uint64_t first =
+        cx_extract_lsp_steps(CBM_LANG_CSHARP, "map.cs", "namespace App.Mapping {\n",
+                             cx_line_csharp_mappers, "}\n", MAPPERS, &resolved[0], &digest[0]);
+    uint64_t second =
+        cx_extract_lsp_steps(CBM_LANG_CSHARP, "map.cs", "namespace App.Mapping {\n",
+                             cx_line_csharp_mappers, "}\n", MAPPERS * 2, &resolved[1], &digest[1]);
+    double ratio = cx_ratio((double)second, (double)first);
+    printf("    map.cs lsp steps %llu -> %llu (ratio %.2f); resolved %d, %d\n",
+           (unsigned long long)first, (unsigned long long)second, ratio, resolved[0], resolved[1]);
+    ASSERT_GTE(resolved[0], MAPPERS);
+    ASSERT_GTE(resolved[1], MAPPERS * 2);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
 TEST(complexity_php_import_uses_are_linear) {
     static const CxImportShape shape = {CBM_LANG_PHP,
                                         "uses.php",
@@ -3227,6 +3376,140 @@ static const char *cx_line_php_unknown_call(char *out, size_t cap, int i) {
     snprintf(out, cap, "function f_%d() { return g_%d(); }\n", i, i);
     return out;
 }
+/* PHP: one shared registry and one file resolved against it, `n` of a thing each time.
+ * The work of both, or 0 when the file's calls are not all answered as `want` says. */
+typedef struct {
+    int parents; /* a chain of this many classes above Kid */
+    int fields;  /* typed properties of the topmost one */
+    int reads;   /* `$this->p<i>->ask()` in Kid */
+    int traits;  /* traits of Kid, each with one typed property, read as `$this->q<i>` */
+} CxPhpShape;
+
+static uint64_t cx_php_shared_work(const CxPhpShape *shape) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    int count = shape->parents + shape->traits + 3;
+    CBMLSPDef *defs = (CBMLSPDef *)cbm_arena_calloc(&arena, (size_t)count * sizeof(*defs));
+    size_t cap = ((size_t)shape->fields + (size_t)shape->reads + (size_t)shape->traits) * 48 + 512;
+    char *fields = (char *)cbm_arena_calloc(&arena, cap);
+    char *src = (char *)cbm_arena_calloc(&arena, cap);
+    char *bases = (char *)cbm_arena_calloc(&arena, cap);
+    char *kinds = (char *)cbm_arena_calloc(&arena, (size_t)shape->traits + 2);
+    if (!defs || !fields || !src || !bases || !kinds) {
+        cbm_arena_destroy(&arena);
+        return 0;
+    }
+    size_t at = 0;
+    for (int i = 0; i < shape->fields && at < cap; i++) {
+        int w = snprintf(fields + at, cap - at, "%sp%d:\\App\\Conn", i ? "|" : "", i);
+        at = w > 0 && (size_t)w < cap - at ? at + (size_t)w : cap;
+    }
+    int n = 0;
+    defs[n++] = (CBMLSPDef){.qualified_name = "t.Conn.Conn",
+                            .short_name = "Conn",
+                            .label = "Class",
+                            .def_module_qn = "t.Conn",
+                            .namespace_name = "App",
+                            .lang = CBM_LANG_PHP};
+    defs[n++] = (CBMLSPDef){.qualified_name = "t.Conn.Conn.ask",
+                            .short_name = "ask",
+                            .label = "Method",
+                            .receiver_type = "t.Conn.Conn",
+                            .def_module_qn = "t.Conn",
+                            .namespace_name = "App",
+                            .lang = CBM_LANG_PHP};
+    int top = snprintf(bases, cap, "\\App\\P%d", shape->parents - 1);
+    at = top > 0 && (size_t)top < cap ? (size_t)top : cap;
+    memset(kinds, 't', (size_t)shape->traits + 1);
+    kinds[0] = 'e';
+    for (int i = 0; i < shape->traits; i++) {
+        int w = at < cap ? snprintf(bases + at, cap - at, "|\\App\\T%d", i) : 0;
+        at = w > 0 && (size_t)w < cap - at ? at + (size_t)w : cap;
+        defs[n++] = (CBMLSPDef){.qualified_name = cbm_arena_sprintf(&arena, "t.T%d.T%d", i, i),
+                                .short_name = cbm_arena_sprintf(&arena, "T%d", i),
+                                .label = "Trait",
+                                .def_module_qn = cbm_arena_sprintf(&arena, "t.T%d", i),
+                                .namespace_name = "App",
+                                .field_defs = cbm_arena_sprintf(&arena, "q%d:\\App\\Conn", i),
+                                .lang = CBM_LANG_PHP};
+    }
+    for (int i = 0; i <= shape->parents; i++) { /* P0 is the topmost, Kid the last */
+        bool kid = i == shape->parents;
+        const char *name = kid ? "Kid" : cbm_arena_sprintf(&arena, "P%d", i);
+        defs[n++] =
+            (CBMLSPDef){.qualified_name = cbm_arena_sprintf(&arena, "t.%s.%s", name, name),
+                        .short_name = name,
+                        .label = "Class",
+                        .def_module_qn = cbm_arena_sprintf(&arena, "t.%s", name),
+                        .namespace_name = "App",
+                        .embedded_types = kid ? bases
+                                          : i ? cbm_arena_sprintf(&arena, "\\App\\P%d", i - 1)
+                                              : "\\Vendor\\Base",
+                        .supertype_kinds = kid ? kinds : "e",
+                        .field_defs = i ? NULL : fields,
+                        .lang = CBM_LANG_PHP};
+    }
+    int head =
+        snprintf(src, cap, "<?php\nnamespace App;\nclass Kid extends P%d {\nfunction f() {\n",
+                 shape->parents - 1);
+    at = head > 0 && (size_t)head < cap ? (size_t)head : cap;
+    for (int i = 0; i < shape->reads && at < cap; i++) {
+        int w = snprintf(src + at, cap - at, "$this->p%d->ask();\n", i);
+        at = w > 0 && (size_t)w < cap - at ? at + (size_t)w : cap;
+    }
+    for (int i = 0; i < shape->traits && at < cap; i++) {
+        int w = snprintf(src + at, cap - at, "$this->q%d->ask();\n", i);
+        at = w > 0 && (size_t)w < cap - at ? at + (size_t)w : cap;
+    }
+    if (at + 5 < cap) {
+        memcpy(src + at, "}\n}\n", 5);
+        at += 4;
+    }
+    (void)cbm_lsp_work_take();
+    CBMPHPCrossRegistry *shared = cbm_php_build_cross_registry(&arena, defs, n);
+    CBMTypeRegistry overlay;
+    cbm_registry_init(&overlay, &arena);
+    overlay.fallback = shared ? &shared->reg : NULL;
+    CBMResolvedCallArray out = {0};
+    if (shared) {
+        cbm_run_php_lsp_cross_with_registry(&arena, src, (int)at, "t.Kid", &overlay, shared,
+                                            &defs[n - 1], 1, NULL, NULL, 0, NULL, &out, NULL);
+    }
+    uint64_t work = cbm_lsp_work_take();
+    int asked = 0;
+    for (int i = 0; i < out.count; i++) {
+        asked += strcmp(out.items[i].callee_qn, "t.Conn.Conn.ask") == 0;
+    }
+    int reads = shape->reads + shape->traits;
+    bool answered = asked == reads;
+    if (!answered) {
+        fprintf(stderr, "  [php shared] answered %d of %d\n", asked, reads);
+    }
+    cbm_arena_destroy(&arena);
+    return answered ? work : 0;
+}
+
+static bool cx_php_shared_linear(CxPhpShape once, CxPhpShape twice, const char *what) {
+    uint64_t one = cx_php_shared_work(&once);
+    uint64_t two = cx_php_shared_work(&twice);
+    double ratio = one ? (double)two / (double)one : 0.0;
+    fprintf(stderr, "  [php shared] %s: %llu, doubled %llu (%.2f)\n", what, (unsigned long long)one,
+            (unsigned long long)two, ratio);
+    return one > 0 && two > 0 && ratio <= CX_RATIO_HI;
+}
+
+/* A parent's properties read in a child (each found by its name, not by a look through
+ * the parent's list), a property of each of many traits, and a long chain. */
+TEST(complexity_php_shared_members_are_linear) {
+    ASSERT_TRUE(cx_php_shared_linear((CxPhpShape){2, 1000, 1000, 0}, (CxPhpShape){2, 2000, 2000, 0},
+                                     "inherited properties"));
+    ASSERT_TRUE(cx_php_shared_linear((CxPhpShape){2, 1, 1, 1000}, (CxPhpShape){2, 1, 1, 2000},
+                                     "properties of traits"));
+    ASSERT_TRUE(
+        cx_php_shared_linear((CxPhpShape){1000, 1, 1, 0}, (CxPhpShape){2000, 1, 1, 0}, "parents"));
+    PASS();
+}
+
 TEST(complexity_php_short_name_fallback_is_linear) {
     uint64_t base = 0;
     double ratio =
@@ -3272,6 +3555,7 @@ SUITE(complexity) {
     RUN_TEST(complexity_ts_shared_barrel_stays_linear);
     RUN_TEST(complexity_ts_namespace_members_take_one_walk);
     RUN_TEST(complexity_ts_calls_on_imported_classes_look_imports_up_once);
+    RUN_TEST(complexity_ts_shared_member_names_stay_linear);
     RUN_TEST(complexity_ts_calls_on_a_default_client_look_imports_up_once);
     RUN_TEST(complexity_ts_barrel_chain_stays_linear);
     RUN_TEST(complexity_ts_barrels_share_a_star_target);
@@ -3307,6 +3591,7 @@ SUITE(complexity_b) {
     RUN_TEST(complexity_go_import_uses_are_linear);
     RUN_TEST(complexity_go_pass_registration_is_linear);
     RUN_TEST(complexity_go_generic_registration_is_linear);
+    RUN_TEST(complexity_go_field_text_is_linear);
     RUN_TEST(complexity_java_import_uses_are_linear);
     RUN_TEST(complexity_java_static_import_uses_are_linear);
     RUN_TEST(complexity_java_class_registration_is_linear);
@@ -3321,7 +3606,9 @@ SUITE(complexity_b) {
     RUN_TEST(complexity_rust_pass_registration_is_linear);
     RUN_TEST(complexity_rust_derive_registration_is_linear);
     RUN_TEST(complexity_csharp_pass_registration_is_linear);
+    RUN_TEST(complexity_csharp_extensions_of_one_name_are_linear);
     RUN_TEST(complexity_php_import_uses_are_linear);
     RUN_TEST(complexity_php_short_name_fallback_is_linear);
+    RUN_TEST(complexity_php_shared_members_are_linear);
     RUN_TEST(complexity_php_method_returns_are_linear);
 }

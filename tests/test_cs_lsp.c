@@ -549,6 +549,394 @@ TEST(cslsp_linq_extension) {
     PASS();
 }
 
+/* ── 14b. Extension method on a constrained type parameter ─────── */
+
+/* `AddX<TB>(this TB b) where TB : BuilderBase` is the .NET builder idiom
+ * (Polly's AddChaosBehavior, ASP.NET's Add* on IServiceCollection
+ * builders): the receiver is a type parameter, so the call binds through
+ * the parameter's constraint, not its name. */
+TEST(cslsp_generic_extension_receiver) {
+    const char *src =
+        "namespace N {\n"
+        "public class BuilderBase { }\n"
+        "public class Builder : BuilderBase { }\n"
+        "public static class Ext {\n"
+        "    public static TB AddX<TB>(this TB b, int n) where TB : BuilderBase { return b; }\n"
+        "    public static Builder AddY(this Builder b) { return b; }\n"
+        "    public static void Go(this object o) { }\n"
+        "}\n"
+        "class Use {\n"
+        "    void M() { var b = new Builder(); b.AddX(1); b.AddY(); }\n"
+        "    void Other() { var b = new Builder(); b.Go(); }\n"
+        "}\n"
+        "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    int extensions = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        if (r->defs.items[i].is_extension) {
+            extensions++;
+        }
+    }
+    ASSERT_EQ(extensions, 3); /* AddX, AddY, Go */
+    ASSERT(require_resolved(r, "Use.M", "Ext.AddY") >= 0);
+    ASSERT(require_resolved(r, "Use.M", "Ext.AddX") >= 0);
+    /* An extension on `object` is not drawn to a call the resolver could not
+     * bind: an instance method of that name may exist where it cannot see. */
+    ASSERT(find_resolved(r, "Use.Other", "Ext.Go") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* ── 14c. An extension binds only a receiver it admits ────────── */
+
+/* A type-parameter receiver is its `where` bound; an unconstrained `this T`
+ * applies to every receiver, like `object`, so it is never drawn to a call;
+ * an extension on a type the project does not define fits a receiver whose
+ * own type or declared base has that name, and no other. */
+TEST(cslsp_extension_receiver_admits) {
+    const char *src =
+        "namespace N {\n"
+        "public class BuilderBase { }\n"
+        "public class Builder : BuilderBase { }\n"
+        "public class Other { }\n"
+        "public class Ctx : ExternalContext { }\n"
+        "public class Repo : IExternalStore { }\n"
+        "public static class Ext {\n"
+        "    public static TB AddX<TB>(this TB b) where TB : BuilderBase { return b; }\n"
+        "    public static TB AddY<TB>(this TB b) where TB : BuilderBase { return b; }\n"
+        "    public static T Tap<T>(this T x) { return x; }\n"
+        "    public static void Save(this IExternalStore s) { }\n"
+        "}\n"
+        "class Use {\n"
+        "    void Bound() { var b = new Builder(); b.AddX(); }\n"
+        "    void Chain() { var b = new Builder(); b.AddX().AddY(); }\n"
+        "    void NotBound() { var o = new Other(); o.AddX(); }\n"
+        "    void Open() { var o = new Other(); o.Tap(); }\n"
+        "    void ByName() { var r = new Repo(); r.Save(); }\n"
+        "    void Unrelated() { var c = new Ctx(); c.Save(); }\n"
+        "}\n"
+        "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    ASSERT(require_resolved(r, "Use.Bound", "Ext.AddX") >= 0);
+    /* The fluent result has its receiver's type, so the chain goes on. */
+    ASSERT(require_resolved(r, "Use.Chain", "Ext.AddY") >= 0);
+    ASSERT(find_resolved(r, "Use.NotBound", "Ext.AddX") < 0);
+    ASSERT(find_resolved(r, "Use.Open", "Ext.Tap") < 0);
+    ASSERT(require_resolved(r, "Use.ByName", "Ext.Save") >= 0);
+    /* `Ctx : ExternalContext` says nothing of IExternalStore. */
+    ASSERT(find_resolved(r, "Use.Unrelated", "Ext.Save") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* ── 14d. Several extensions fit: the arguments choose ──────────── */
+
+/* Two classes each define `Raise` on the same receiver: the argument a
+ * project type fills tells them apart. When nothing does, the call has no
+ * answer. */
+TEST(cslsp_extension_overload_by_arguments) {
+    const char *src =
+        "namespace N {\n"
+        "public enum Outcome { Fault, Good }\n"
+        "public class Thing { }\n"
+        "public class Policy { }\n"
+        "public static class Plain {\n"
+        "    public static void Raise(this Policy p, params Outcome[] xs) { }\n"
+        "    public static void Do(this Policy p, Thing t) { }\n"
+        "}\n"
+        "public static class Contextual {\n"
+        "    public static void Raise(this Policy p, IDictionary<string, object> c, params Outcome[] xs) { }\n"
+        "    public static void Do(this Policy p, Policy q) { }\n"
+        "}\n"
+        "class Use {\n"
+        "    void One(Policy p) { Outcome o = Outcome.Fault; p.Raise(o); }\n"
+        "    void Typed(Policy p) { p.Do(new Thing()); }\n"
+        "    void Unknown(Policy p, object x) { p.Do(Make()); }\n"
+        "    static dynamic Make() { return null; }\n"
+        "}\n"
+        "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    int one = require_resolved(r, "Use.One", "Plain.Raise");
+    ASSERT(one >= 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[one].strategy, "cs_extension_method");
+    ASSERT(find_resolved(r, "Use.One", "Contextual.Raise") < 0);
+    int typed = require_resolved(r, "Use.Typed", "Plain.Do");
+    ASSERT(typed >= 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[typed].strategy, "cs_extension_method");
+    /* Both classes fit an argument of no known type: no answer. */
+    ASSERT(find_resolved(r, "Use.Unknown", "Plain.Do") < 0);
+    ASSERT(find_resolved(r, "Use.Unknown", "Contextual.Do") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A method's type parameter read from its signature text is an unqualified
+ * name ("T"): a project value passed for it fits, while a framework
+ * parameter type keeps its check. */
+TEST(cslsp_extension_type_param_argument) {
+    const char *src =
+        "using System.Collections.Generic;\n"
+        "namespace N {\n"
+        "public class Item { }\n"
+        "public class Box<T> { }\n"
+        "public static class Plain {\n"
+        "    public static T Raise<T>(this Box<T> b, params T[] xs) { return default; }\n"
+        "}\n"
+        "public static class Contextual {\n"
+        "    public static T Raise<T>(this Box<T> b, IDictionary<string, object> c, params T[] xs) { return default; }\n"
+        "}\n"
+        "class Use {\n"
+        "    void Go(Box<Item> b) { b.Raise(new Item(), new Item()); }\n"
+        "}\n"
+        "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    int go = require_resolved(r, "Use.Go", "Plain.Raise");
+    ASSERT(go >= 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[go].strategy, "cs_extension_method");
+    ASSERT(find_resolved(r, "Use.Go", "Contextual.Raise") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* No answer where nothing in the project says which method is called: two
+ * classes that fit alike, a bare call outside the declaring class, and a method
+ * on a library's type below `#if`, which stands in for one that other versions of
+ * the library have. On a type of the project `#if` changes nothing. */
+TEST(cslsp_extension_without_an_answer) {
+    const char *src = "using System;\n"
+                      "namespace N {\n"
+                      "public class Tool { }\n"
+                      "public static class A {\n"
+                      "    public static void Twice(this Tool t) { }\n"
+                      "    public static void Bare(this Tool t) { }\n"
+                      "    public static void Inside(Tool t) { Bare(t); }\n"
+                      "    public static void Word(this string s) { }\n"
+                      "#if OLD\n"
+                      "    public static void Newer(this string s) { }\n"
+                      "    public static void Mine(this Tool t) { }\n"
+                      "#endif\n"
+                      "}\n"
+                      "public static class B {\n"
+                      "    public static void Twice(this Tool t) { }\n"
+                      "}\n"
+                      "class Use {\n"
+                      "    void Two(Tool t) { t.Twice(); }\n"
+                      "    void Call(Tool t) { Bare(t); }\n"
+                      "    void Words(string s) { s.Word(); }\n"
+                      "    void Shim(string s) { s.Newer(); }\n"
+                      "    void Own(Tool t) { t.Mine(); }\n"
+                      "}\n"
+                      "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    ASSERT(find_resolved(r, "Use.Two", "A.Twice") < 0);
+    ASSERT(find_resolved(r, "Use.Two", "B.Twice") < 0);
+    ASSERT(find_resolved(r, "Use.Call", "A.Bare") < 0);
+    ASSERT(require_resolved(r, "A.Inside", "A.Bare") >= 0);
+    ASSERT(require_resolved(r, "Use.Words", "A.Word") >= 0);
+    ASSERT(find_resolved(r, "Use.Shim", "A.Newer") < 0);
+    ASSERT(require_resolved(r, "Use.Own", "A.Mine") >= 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The type of an operator's result or of a `switch` expression is a guess here (the
+ * type of its left side): it rules no extension out, and none is found by it. Sure is
+ * that `+` with a string gives a string. */
+TEST(cslsp_extension_by_guessed_type) {
+    const char *src =
+        "namespace N {\n"
+        "public enum Color { Red }\n"
+        "public class Box { }\n"
+        "public static class S {\n"
+        "    public static void Add(this Box b, string s) { }\n"
+        "    public static void Lab(this Box b, string s) { }\n"
+        "}\n"
+        "public static class I {\n"
+        "    public static void Add(this Box b, int n) { }\n"
+        "    public static void Lab(this Box b, Color c) { }\n"
+        "    public static void Num(this int n) { }\n"
+        "    public static void Word(this string s) { }\n"
+        "}\n"
+        "class Use {\n"
+        "    void Int(Box b, int n) { b.Add(n); n.Num(); }\n"
+        "    void Negative(Box b, int n) { b.Add(-n); }\n"
+        "    void Plus(Box b, int n, string t) { b.Add(n + t); }\n"
+        "    void Inner(Box b, int n, string t) { b.Add((n + t)); }\n"
+        "    void Switch(Box b, Color c) { b.Lab(c switch { Color.Red => \"a\", _ => \"b\" }); }\n"
+        "    void Receiver(int n, string t) { (n + t).Num(); (n + t).Word(); }\n"
+        "    void Minus(int n, int m) { (n - m).Num(); }\n"
+        "}\n"
+        "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    ASSERT(require_resolved(r, "Use.Int", "I.Add") >= 0);
+    ASSERT(require_resolved(r, "Use.Int", "I.Num") >= 0);
+    ASSERT(require_resolved(r, "Use.Negative", "I.Add") >= 0);
+    /* a string on either side of `+` makes a string */
+    ASSERT(require_resolved(r, "Use.Receiver", "I.Word") >= 0);
+    ASSERT(find_resolved(r, "Use.Plus", "I.Add") < 0);
+    ASSERT(find_resolved(r, "Use.Inner", "I.Add") < 0);
+    ASSERT(find_resolved(r, "Use.Minus", "I.Num") < 0);
+    ASSERT(find_resolved(r, "Use.Switch", "I.Lab") < 0);
+    ASSERT(find_resolved(r, "Use.Receiver", "I.Num") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* `int?` is another type than `int`, and an extension takes only its own of the two.
+ * On a reference type the mark says nothing. */
+TEST(cslsp_extension_of_a_nullable_value) {
+    const char *src =
+        "namespace N {\n"
+        "public static class E {\n"
+        "    public static void Plain(this int c) { }\n"
+        "    public static void Maybe(this int? c) { }\n"
+        "    public static void Word(this string? s) { }\n"
+        "}\n"
+        "class Use {\n"
+        "    public int? Prop { get; set; }\n"
+        "    void Right(int a, int? b, string s) { a.Plain(); b.Maybe(); s.Word(); }\n"
+        "    void Null(int? b) { b.Plain(); }\n"
+        "    void Default(int? b) { var d = b ?? 1; d.Plain(); }\n"
+        "    void OfProp() { Prop.Plain(); }\n"
+        "    void Value(int a) { a.Maybe(); }\n"
+        "}\n"
+        "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    ASSERT(require_resolved(r, "Use.Right", "E.Plain") >= 0);
+    ASSERT(require_resolved(r, "Use.Right", "E.Maybe") >= 0);
+    ASSERT(require_resolved(r, "Use.Right", "E.Word") >= 0);
+    ASSERT(require_resolved(r, "Use.Default", "E.Plain") >= 0);
+    ASSERT(find_resolved(r, "Use.Null", "E.Plain") < 0);
+    ASSERT(find_resolved(r, "Use.OfProp", "E.Plain") < 0);
+    ASSERT(find_resolved(r, "Use.Value", "E.Maybe") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* `#if` around the class or around the whole declaration counts like one around the
+ * method (cslsp_extension_without_an_answer). */
+TEST(cslsp_extension_below_an_outer_condition) {
+    const char *of_class = "namespace N {\n"
+                           "public class Tool { }\n"
+                           "#if OLD\n"
+                           "public static class Poly {\n"
+                           "    public static void Newer(this string s) { }\n"
+                           "    public static void Mine(this Tool t) { }\n"
+                           "}\n"
+                           "#endif\n"
+                           "class Use {\n"
+                           "    void Shim(string s) { s.Newer(); }\n"
+                           "    void Own(Tool t) { t.Mine(); }\n"
+                           "}\n"
+                           "}\n";
+    CBMFileResult *r = extract_cs(of_class);
+    ASSERT(r);
+    ASSERT(find_resolved(r, "Use.Shim", "Poly.Newer") < 0);
+    ASSERT(require_resolved(r, "Use.Own", "Poly.Mine") >= 0);
+    cbm_free_result(r);
+    const char *of_namespace = "#if OLD\n"
+                               "namespace N {\n"
+                               "public static class Poly {\n"
+                               "    public static void Newer(this string s) { }\n"
+                               "}\n"
+                               "}\n"
+                               "#endif\n"
+                               "namespace N {\n"
+                               "class Use {\n"
+                               "    void Shim(string s) { s.Newer(); }\n"
+                               "}\n"
+                               "}\n";
+    r = extract_cs(of_namespace);
+    ASSERT(r);
+    ASSERT(find_resolved(r, "Use.Shim", "Poly.Newer") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A namespace is asked before its usings, and the global namespace before those of the
+ * file, whoever has the nearer type. The usings of one namespace count in it and in
+ * those inside it, not in the next one. */
+TEST(cslsp_extension_namespace_before_its_usings) {
+    const char *src = "using Co.X3;\n"
+                      "public class Base { }\n"
+                      "public class Derived : Base { }\n"
+                      "public static class Loc {\n"
+                      "    public static void Far(this Base b) { }\n"
+                      "}\n"
+                      "class Global {\n"
+                      "    void M(Derived d) { d.Far(); }\n"
+                      "}\n"
+                      "namespace Co.X1 { public static class E1 { public static void Only(this "
+                      "Derived d) { } } }\n"
+                      "namespace Co.X2 { public static class E2 { public static void Near(this "
+                      "Derived d) { } } }\n"
+                      "namespace Co.X3 { public static class E3 { public static void Far(this "
+                      "Derived d) { } } }\n"
+                      "namespace Co.P1 {\n"
+                      "using Co.X1;\n"
+                      "using Co.X2;\n"
+                      "public static class Here { public static void Near(this Base b) { } }\n"
+                      "class Use {\n"
+                      "    void Own(Derived d) { d.Near(); }\n"
+                      "    void Used(Derived d) { d.Only(); }\n"
+                      "}\n"
+                      "namespace Inner { class Use2 { void Around(Derived d) { d.Only(); } } }\n"
+                      "}\n"
+                      "namespace Co.P2 {\n"
+                      "class Use3 { void Other(Derived d) { d.Only(); } }\n"
+                      "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    ASSERT(require_resolved(r, "Use.Own", "Here.Near") >= 0);
+    ASSERT(find_resolved(r, "Use.Own", "E2.Near") < 0);
+    ASSERT(require_resolved(r, "Global.M", "Loc.Far") >= 0);
+    ASSERT(find_resolved(r, "Global.M", "E3.Far") < 0);
+    ASSERT(require_resolved(r, "Use.Used", "E1.Only") >= 0);
+    ASSERT(require_resolved(r, "Use2.Around", "E1.Only") >= 0);
+    ASSERT(find_resolved(r, "Use3.Other", "E1.Only") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A stored row may lack the parameters of an extension whose `where` it has. It is no
+ * extension then. */
+TEST(cslsp_extension_row_without_parameters) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMLSPDef defs[2] = {{0}};
+    defs[0] = (CBMLSPDef){.qualified_name = "p.E.E",
+                          .short_name = "E",
+                          .label = "Class",
+                          .def_module_qn = "p.E",
+                          .namespace_name = "N",
+                          .lang = CBM_LANG_CSHARP};
+    defs[1] = (CBMLSPDef){.qualified_name = "p.E.E.Go",
+                          .short_name = "Go",
+                          .label = "Method",
+                          .receiver_type = "p.E.E",
+                          .def_module_qn = "p.E",
+                          .return_types = "T",
+                          .is_extension = true,
+                          .extension_bound = "Base",
+                          .lang = CBM_LANG_CSHARP};
+    CBMResolvedCallArray out = {0};
+    const char *source = "namespace N { class Base { void M() { this.Go(); } } }\n";
+    cbm_run_cs_lsp_cross(&arena, source, (int)strlen(source), "p.Use", defs, 2, NULL, 0, NULL,
+                         &out);
+    for (int i = 0; i < out.count; i++) {
+        ASSERT(strcmp(out.items[i].callee_qn, "p.E.E.Go") != 0);
+    }
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
 /* ── 15. Property access typing ────────────────────────────────── */
 
 TEST(cslsp_property_chain) {
@@ -2165,6 +2553,16 @@ SUITE(cs_lsp) {
     RUN_TEST(cslsp_generic_base_never_names_plain_project_type);
     RUN_TEST(cslsp_generic_alias_target_keeps_arity);
     RUN_TEST(cslsp_linq_extension);
+    RUN_TEST(cslsp_generic_extension_receiver);
+    RUN_TEST(cslsp_extension_receiver_admits);
+    RUN_TEST(cslsp_extension_overload_by_arguments);
+    RUN_TEST(cslsp_extension_type_param_argument);
+    RUN_TEST(cslsp_extension_without_an_answer);
+    RUN_TEST(cslsp_extension_by_guessed_type);
+    RUN_TEST(cslsp_extension_of_a_nullable_value);
+    RUN_TEST(cslsp_extension_below_an_outer_condition);
+    RUN_TEST(cslsp_extension_namespace_before_its_usings);
+    RUN_TEST(cslsp_extension_row_without_parameters);
     RUN_TEST(cslsp_property_chain);
     RUN_TEST(cslsp_auto_property_field);
     RUN_TEST(cslsp_async_await);

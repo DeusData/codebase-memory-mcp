@@ -40,6 +40,12 @@ typedef enum {
      * owner's name in value position never does (`Status.close()` where
      * `Status` is also a value names the value's member). */
     CBM_FUNC_FLAG_SIGNATURE = 1 << 14,
+    /* TS only: an object member whose name members of several objects of its module
+     * share (cbm.h CBM_PROP_SHARED_MEMBER). No lookup by that name finds it. */
+    CBM_FUNC_FLAG_SHARED_MEMBER = 1 << 15,
+    /* C# only: a fluent extension `TB M<TB>(this TB b, ...)`, whose call has its
+     * receiver's type (cs_eval_invocation_type). */
+    CBM_FUNC_FLAG_CS_FLUENT = 1 << 16,
 } CBMFuncFlags;
 
 // Registered function/method with full type signature.

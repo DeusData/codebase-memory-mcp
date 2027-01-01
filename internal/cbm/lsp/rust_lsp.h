@@ -136,6 +136,9 @@ typedef struct {
      * relative scoped type may be project-qualified only when its head is in
      * this set; coincidentally same-named indexed modules stay external. */
     CBMIdxMemo declared_modules;
+    /* Every top-level `mod name { ... }` / `mod name;` name; used only to
+     * accept a local module root in the short-name fallback. */
+    CBMIdxMemo local_modules;
 
     /* Module-qualified name for this file (e.g. "<project>.<crate>.foo"). */
     const char *module_qn;

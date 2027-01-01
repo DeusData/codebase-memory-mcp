@@ -222,6 +222,8 @@ static void go_shadow_declared_types(GoLSPContext *ctx, TSNode decl) {
     }
 }
 
+static int cbm_go_lsp_signature_param_multiplicity(TSNode param);
+
 const CBMType *go_parse_type_node(GoLSPContext *ctx, TSNode node) {
     if (ts_node_is_null(node))
         return cbm_type_unknown();
@@ -365,7 +367,11 @@ const CBMType *go_parse_type_node(GoLSPContext *ctx, TSNode node) {
             if (strcmp(ck, "parameter_declaration") == 0) {
                 TSNode tn = ts_node_child_by_field_name(child, "type", 4);
                 if (!ts_node_is_null(tn)) {
-                    elems[count++] = go_parse_type_node(ctx, tn);
+                    const CBMType *type = go_parse_type_node(ctx, tn);
+                    for (int n = cbm_go_lsp_signature_param_multiplicity(child);
+                         n > 0 && count < 16; n--) {
+                        elems[count++] = type;
+                    }
                 }
             } else {
                 elems[count++] = go_parse_type_node(ctx, child);
@@ -1068,8 +1074,13 @@ const CBMType *go_eval_expr_type(GoLSPContext *ctx, TSNode node) {
                 if (strcmp(ts_node_type(p), "parameter_declaration") != 0)
                     continue;
                 TSNode pt = ts_node_child_by_field_name(p, "type", 4);
-                if (!ts_node_is_null(pt))
-                    pt_arr[pt_count++] = go_parse_type_node(ctx, pt);
+                if (!ts_node_is_null(pt)) {
+                    const CBMType *type = go_parse_type_node(ctx, pt);
+                    for (int n = cbm_go_lsp_signature_param_multiplicity(p); n > 0 && pt_count < 15;
+                         n--) {
+                        pt_arr[pt_count++] = type;
+                    }
+                }
             }
         }
         pt_arr[pt_count] = NULL;
@@ -1087,7 +1098,11 @@ const CBMType *go_eval_expr_type(GoLSPContext *ctx, TSNode node) {
                     TSNode rt = ts_node_child_by_field_name(rc, "type", 4);
                     if (ts_node_is_null(rt))
                         rt = rc;
-                    rt_arr[rt_count++] = go_parse_type_node(ctx, rt);
+                    const CBMType *type = go_parse_type_node(ctx, rt);
+                    for (int n = cbm_go_lsp_signature_param_multiplicity(rc);
+                         n > 0 && rt_count < 15; n--) {
+                        rt_arr[rt_count++] = type;
+                    }
                 }
             } else {
                 rt_arr[rt_count++] = go_parse_type_node(ctx, result);
@@ -3064,7 +3079,14 @@ void cbm_run_go_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
                 // Scan field_declarations for embeds and named fields: all of
                 // them (no count decides what the registry holds). An embedded
                 // type is also a field named by its unqualified type name.
-                uint32_t fl_cap = ts_node_child_count(field_list) * 2 + 1;
+                uint32_t fl_cap = 1;
+                TSTreeCursor decls = ts_tree_cursor_new(field_list);
+                for (bool more = ts_tree_cursor_goto_first_child(&decls); more;
+                     more = ts_tree_cursor_goto_next_sibling(&decls)) {
+                    /* at most the names of `first, second T`, or one embedded type */
+                    fl_cap += ts_node_child_count(ts_tree_cursor_current_node(&decls)) + 1;
+                }
+                ts_tree_cursor_delete(&decls);
                 const char **embeds =
                     (const char **)cbm_arena_alloc(arena, fl_cap * sizeof(const char *));
                 int embed_count = 0;
@@ -3116,13 +3138,23 @@ void cbm_run_go_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
                             }
                         }
                     } else if (!ts_node_is_null(fname) && !ts_node_is_null(ftype)) {
-                        // Named field: name + type
-                        char *fn = cbm_node_text(arena, fname, source);
-                        if (fn && fn[0]) {
-                            fld_names[fld_count] = fn;
-                            fld_types[fld_count] = go_parse_type_node(&tmp_ctx, ftype);
-                            fld_count++;
+                        // Named fields: `first, second T` are two of one type
+                        const CBMType *type = go_parse_type_node(&tmp_ctx, ftype);
+                        TSTreeCursor names = ts_tree_cursor_new(field);
+                        for (bool more = ts_tree_cursor_goto_first_child(&names); more;
+                             more = ts_tree_cursor_goto_next_sibling(&names)) {
+                            const char *role = ts_tree_cursor_current_field_name(&names);
+                            if (!role || strcmp(role, "name") != 0)
+                                continue;
+                            char *fn =
+                                cbm_node_text(arena, ts_tree_cursor_current_node(&names), source);
+                            if (fn && fn[0]) {
+                                fld_names[fld_count] = fn;
+                                fld_types[fld_count] = type;
+                                fld_count++;
+                            }
                         }
+                        ts_tree_cursor_delete(&names);
                     }
                 }
 
@@ -3991,9 +4023,14 @@ static const CBMType *parse_type_node_with_params(CBMArena *arena, TSNode node, 
                     continue;
                 if (strcmp(ts_node_type(child), "parameter_declaration") == 0) {
                     TSNode pt = ts_node_child_by_field_name(child, "type", 4);
-                    if (!ts_node_is_null(pt))
-                        param_types_arr[pc++] = parse_type_node_with_params(
-                            arena, pt, source, module_qn, type_param_names);
+                    if (ts_node_is_null(pt))
+                        continue;
+                    const CBMType *type =
+                        parse_type_node_with_params(arena, pt, source, module_qn, type_param_names);
+                    for (int n = cbm_go_lsp_signature_param_multiplicity(child); n > 0 && pc < 15;
+                         n--) {
+                        param_types_arr[pc++] = type;
+                    }
                 }
             }
         }
@@ -4011,8 +4048,12 @@ static const CBMType *parse_type_node_with_params(CBMArena *arena, TSNode node, 
                     TSNode rt = ts_node_child_by_field_name(child, "type", 4);
                     if (ts_node_is_null(rt))
                         rt = child;
-                    ret_types_arr[rc++] =
+                    const CBMType *type =
                         parse_type_node_with_params(arena, rt, source, module_qn, type_param_names);
+                    for (int n = cbm_go_lsp_signature_param_multiplicity(child); n > 0 && rc < 15;
+                         n--) {
+                        ret_types_arr[rc++] = type;
+                    }
                 }
             } else {
                 ret_types_arr[rc++] = parse_type_node_with_params(arena, result_node, source,
@@ -4063,17 +4104,19 @@ static int cbm_go_lsp_signature_param_multiplicity(TSNode param) {
 
     int field_names = 0;
     int identifier_names = 0;
-    uint32_t child_count = ts_node_child_count(param);
-    for (uint32_t i = 0; i < child_count; i++) {
-        TSNode child = ts_node_child(param, i);
-        if (ts_node_is_null(child) || !ts_node_is_named(child))
+    TSTreeCursor cursor = ts_tree_cursor_new(param);
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode child = ts_tree_cursor_current_node(&cursor);
+        if (!ts_node_is_named(child))
             continue;
-        const char *field = ts_node_field_name_for_child(param, i);
+        const char *field = ts_tree_cursor_current_field_name(&cursor);
         if (field && strcmp(field, "name") == 0)
             field_names++;
         if (strcmp(ts_node_type(child), "identifier") == 0)
             identifier_names++;
     }
+    ts_tree_cursor_delete(&cursor);
 
     int names = field_names > 0 ? field_names : identifier_names;
     return names > 0 ? names : 1;
@@ -4233,6 +4276,7 @@ static void extract_type_params_from_ast(CBMArena *arena, CBMTypeRegistry *reg, 
                                 arena, (ret_count + 1) * sizeof(const CBMType *));
 
                             if (strcmp(ts_node_type(result_node), "parameter_list") == 0) {
+                                /* One entry per name: `(a, b T)` is two results. */
                                 int idx = 0;
                                 uint32_t rnc = ts_node_child_count(result_node);
                                 for (uint32_t ri = 0; ri < rnc && idx < ret_count; ri++) {
@@ -4244,9 +4288,12 @@ static void extract_type_params_from_ast(CBMArena *arena, CBMTypeRegistry *reg, 
                                         rtype = rchild;
                                     const CBMType *parsed = parse_type_node_with_params(
                                         arena, rtype, source, module_qn, tp_names);
-                                    new_rets[idx] =
-                                        cbm_go_lsp_keep_known_refinement(parsed, old_rets[idx]);
-                                    idx++;
+                                    for (int n = cbm_go_lsp_signature_param_multiplicity(rchild);
+                                         n > 0 && idx < ret_count; n--) {
+                                        new_rets[idx] =
+                                            cbm_go_lsp_keep_known_refinement(parsed, old_rets[idx]);
+                                        idx++;
+                                    }
                                 }
                                 while (idx < ret_count) {
                                     new_rets[idx] = old_rets[idx];
