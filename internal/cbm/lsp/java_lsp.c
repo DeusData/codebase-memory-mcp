@@ -2480,24 +2480,30 @@ static void java_bind_pattern(JavaLSPContext *ctx, TSNode pat) {
     ctx->walk_depth--;
 }
 
-/* '&' for `&&`, '|' for `||`, '!' for `!`, else 0. */
-static char java_logic_op(TSNode e) {
-    TSNode op = ts_node_child_by_field_name(e, "operator", 8);
-    const char *s = ts_node_is_null(op) ? "" : ts_node_type(op);
-    return strcmp(s, "&&") == 0 || strcmp(s, "||") == 0 || strcmp(s, "!") == 0 ? s[0] : 0;
+static void java_bind_pattern_list(JavaLSPContext *ctx, cbm_java_pattern_list_t list) {
+    for (int at = list.first; at >= 0; at = ctx->scope_rules.vars[at].next) {
+        java_bind_pattern_var(ctx, ctx->scope_rules.vars[at].type, ctx->scope_rules.vars[at].name);
+    }
+}
+
+/* Bind the variables that the condition introduces when it is `when` (java_scope.h). */
+static void java_bind_condition(JavaLSPContext *ctx, TSNode cond, bool when) {
+    cbm_java_pattern_list_t list[2];
+    ctx->scope_rules.arena = ctx->arena;
+    cbm_java_condition(&ctx->scope_rules, cond, NULL, NULL, &list[true], &list[false]);
+    java_bind_pattern_list(ctx, list[when]);
 }
 
 /* Walk a part of a condition: as java_walk_cond, its variables into the
  * condition's frame. */
-static void java_walk_cond_part(JavaLSPContext *ctx, TSNode e, bool when, bool calls) {
+static void java_walk_cond_part(JavaLSPContext *ctx, TSNode e, bool when) {
     if (ts_node_is_null(e) || ctx->walk_depth >= JAVA_LSP_MAX_WALK_DEPTH)
         return;
     const char *kind = ts_node_type(e);
-    char op = java_logic_op(e);
+    char op = cbm_java_logic_op(e);
     if (!op && strcmp(kind, "parenthesized_expression") != 0 && strcmp(kind, "guard") != 0 &&
         strcmp(kind, "switch_label") != 0) {
-        if (calls)
-            java_resolve_calls_in_node(ctx, e);
+        java_resolve_calls_in_node(ctx, e);
         if (when && strcmp(kind, "pattern") == 0) {
             java_bind_pattern(ctx, e);
         } else if (when && strcmp(kind, "instanceof_expression") == 0) {
@@ -2512,8 +2518,6 @@ static void java_walk_cond_part(JavaLSPContext *ctx, TSNode e, bool when, bool c
      * outcome of the whole introduces anything. */
     bool pair = op == '&' || op == '|';
     bool in = pair ? op == '&' : when != (op == '!');
-    if (pair && in != when && !calls)
-        return;
     CBMScope *saved = ctx->current_scope;
     CBMScope *saved_frame = ctx->pattern_frame;
     if (pair && in != when)
@@ -2521,7 +2525,7 @@ static void java_walk_cond_part(JavaLSPContext *ctx, TSNode e, bool when, bool c
     ctx->walk_depth++;
     uint32_t n = ts_node_named_child_count(e);
     for (uint32_t i = 0; i < n; i++)
-        java_walk_cond_part(ctx, ts_node_named_child(e, i), in, calls);
+        java_walk_cond_part(ctx, ts_node_named_child(e, i), in);
     ctx->walk_depth--;
     if (pair && in != when) {
         ctx->current_scope = saved;
@@ -2535,50 +2539,36 @@ static void java_walk_cond_part(JavaLSPContext *ctx, TSNode e, bool when, bool c
 static void java_walk_cond(JavaLSPContext *ctx, TSNode e, bool when, bool calls) {
     CBMScope *saved_frame = ctx->pattern_frame;
     ctx->pattern_frame = NULL;
-    java_walk_cond_part(ctx, e, when, calls);
+    if (calls)
+        java_walk_cond_part(ctx, e, when);
+    else
+        java_bind_condition(ctx, e, when);
     ctx->pattern_frame = saved_frame;
 }
 
-/* Can control run off the end of `s`? A loop, `switch` or `try` counts as yes. */
-static bool java_completes(TSNode s, int depth) {
-    while (!ts_node_is_null(s) && depth < JAVA_LSP_MAX_WALK_DEPTH) {
-        const char *kind = ts_node_type(s);
-        if (strcmp(kind, "block") == 0) {
-            uint32_t n = ts_node_named_child_count(s);
-            TSNode last = {0};
-            while (n > 0 && (ts_node_is_null(last) || ts_node_is_extra(last)))
-                last = ts_node_named_child(s, --n);
-            s = last;
-        } else if (strcmp(kind, "if_statement") == 0) {
-            TSNode alt = ts_node_child_by_field_name(s, "alternative", 11);
-            if (ts_node_is_null(alt) ||
-                java_completes(ts_node_child_by_field_name(s, "consequence", 11), depth + 1))
-                return true;
-            s = alt;
-        } else {
-            return strcmp(kind, "return_statement") != 0 && strcmp(kind, "throw_statement") != 0 &&
-                   strcmp(kind, "break_statement") != 0 &&
-                   strcmp(kind, "continue_statement") != 0 && strcmp(kind, "yield_statement") != 0;
-        }
-    }
-    return true;
-}
-
-/* Keep what an `if` hands to the statements behind it, like d in
+/* Keep what an `if` or a loop hands to the statements behind it, like d in
  * `if (!(o instanceof Dog d)) return;` (JLS 6.3.2.2): only when the branch
- * taken otherwise cannot complete. What the ifs of one block hand on shares
- * one frame (hand_frame), so a block of many guards keeps one frame. */
-static void java_bind_after_if(JavaLSPContext *ctx, TSNode node) {
-    if (strcmp(ts_node_type(node), "if_statement") != 0)
+ * taken otherwise cannot complete, and when no `break` leaves the loop. What
+ * the statements of one block hand on shares one frame (hand_frame), so a block
+ * of many guards keeps one frame. */
+static void java_bind_after(JavaLSPContext *ctx, TSNode node) {
+    ctx->scope_rules.arena = ctx->arena;
+    node = cbm_java_without_labels(&ctx->scope_rules, node);
+    bool branches = !ts_node_is_null(node) && strcmp(ts_node_type(node), "if_statement") == 0;
+    if (!branches && !cbm_java_is_loop(node))
         return;
     TSNode cond = ts_node_child_by_field_name(node, "condition", 9);
-    for (int when = 0; when < 2; when++) {
+    cbm_java_scope_t *rules = &ctx->scope_rules;
+    cbm_java_pattern_list_t list[2];
+    cbm_java_condition(rules, cond, NULL, NULL, &list[true], &list[false]);
+    for (int when = 0; when < (branches ? 2 : 1); when++) {
         TSNode other = ts_node_child_by_field_name(node, when ? "alternative" : "consequence", 11);
-        if (java_completes(other, 0))
+        if (list[when].first < 0 || (branches ? cbm_java_completes(rules, other)
+                                              : !cbm_java_ends_by_condition(rules, node)))
             continue;
         CBMScope *saved_frame = ctx->pattern_frame;
         ctx->pattern_frame = ctx->hand_frame == ctx->current_scope ? ctx->hand_frame : NULL;
-        java_walk_cond_part(ctx, cond, when, false);
+        java_bind_pattern_list(ctx, list[when]);
         if (ctx->pattern_frame && ctx->pattern_frame == ctx->current_scope)
             ctx->hand_frame = ctx->current_scope;
         ctx->pattern_frame = saved_frame;
@@ -2609,7 +2599,7 @@ static void java_walk_scoped(JavaLSPContext *ctx, TSNode node) {
         }
         java_resolve_calls_in_node(ctx, c);
         if (ts_node_is_null(cond)) /* a switch arm is a list of statements */
-            java_bind_after_if(ctx, c);
+            java_bind_after(ctx, c);
     }
     ctx->current_scope = saved;
     ctx->hand_frame = saved_hand;
@@ -2629,7 +2619,7 @@ static void process_block(JavaLSPContext *ctx, TSNode node) {
     for (uint32_t i = 0; i < n; i++) {
         TSNode c = ts_node_named_child(node, i);
         java_resolve_calls_in_node(ctx, c);
-        java_bind_after_if(ctx, c);
+        java_bind_after(ctx, c);
     }
     ctx->current_scope = saved;
     ctx->hand_frame = saved_hand;
@@ -4488,7 +4478,7 @@ static void java_resolve_calls_in_node_inner(JavaLSPContext *ctx, TSNode node) {
         java_walk_scoped(ctx, node);
         return;
     }
-    if (strcmp(kind, "binary_expression") == 0 && java_logic_op(node)) {
+    if (strcmp(kind, "binary_expression") == 0 && cbm_java_logic_op(node)) {
         CBMScope *saved = ctx->current_scope;
         java_walk_cond(ctx, node, true, true);
         ctx->current_scope = saved;

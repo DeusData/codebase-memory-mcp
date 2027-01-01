@@ -29,6 +29,7 @@
  *      enforced by lsp_resolve.h).
  */
 
+#include "../java_scope.h"
 #include "lsp_name_rows.h"
 #include "type_rep.h"
 #include "scope.h"
@@ -168,6 +169,7 @@ typedef struct {
      * the frame the ifs of the block being walked hand theirs on in, and the
      * frame the locals of a `case` group go into (the switch block's). */
     CBMScope *pattern_frame;
+    cbm_java_scope_t scope_rules; /* room for java_bind_condition */
     CBMScope *hand_frame;
     CBMScope *group_locals;
 

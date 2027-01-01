@@ -1072,6 +1072,17 @@ typedef struct {
     int cap;
 } CBMVbRwMemberArray;
 
+/* Java: the class whose field `this.x`, `super.x`, `T.this.x` or `T.x` names, as
+ * seen from the definition that makes the reference. No local hides such an x. */
+typedef enum {
+    CBM_JAVA_OWNER_NONE = 0, /* a bare name, or the member of an object */
+    CBM_JAVA_OWNER_THIS = 1, /* the class around; one more for each class further out */
+    CBM_JAVA_OWNER_FARTHEST = 5,
+    CBM_JAVA_OWNER_SUPER = 6,  /* what the class around inherits */
+    CBM_JAVA_OWNER_UNKNOWN = 7 /* an anonymous or a local class: no node of the graph, but
+                                * what it inherits may have one */
+} CBMJavaOwner;
+
 typedef struct {
     const char *ref_name;          // referenced identifier
     const char *enclosing_func_qn; // QN of enclosing function (or module QN)
@@ -1095,9 +1106,11 @@ typedef struct {
     unsigned is_member_access : 1; // token is the member half of a selector/attribute
                                    // (Go x.f — field_identifier). The extractor strips
                                    // the receiver, so this is the only surviving record
-                                   // of selector shape (#1962). Default false.
+                                   // of selector shape (#1962). Java: only the field half of
+                                   // `this.x` and its like (java_owner). Default false.
     unsigned of_other_type : 1;    // Java and Kotlin, `X.f`: f is a member of the type X, which
                                    // is none of the classes around the reference
+    unsigned java_owner : 3;       // Java: whose x `this.x` and its like name (CBMJavaOwner)
 } CBMUsage;
 
 typedef struct {
@@ -1117,10 +1130,11 @@ typedef struct {
     bool is_member_access : 1; // var_name is the field half of a selector/member LHS
                                // (`t.err = x` → "err"); the receiver is stripped here,
                                // so this is the only record of selector shape (#1962)
-    bool local_shadow : 1;     // VB6 only: a local or parameter of the enclosing
+    bool local_shadow : 1;     // VB6, Java: a local or parameter of the enclosing
                                // procedure binds var_name here (`Dim FontName`), so
                                // the write names no module member. Default false.
     bool of_other_type : 1;    // Java and Kotlin: as CBMUsage.of_other_type
+    uint8_t java_owner : 3;    // Java: as CBMUsage.java_owner
     uint8_t source_origin;     // CBMSourceOrigin: as CBMUsage.source_origin
     uint32_t site_start_byte;  // the written name's start byte; 0 when not recorded
 } CBMReadWrite;

@@ -47485,6 +47485,370 @@ TEST(pipeline_csharp_top_level_local_function_calls_keep_function_issue2964) {
     PASS();
 }
 
+/* A method body and what it does with the field `item` of its class. */
+static const struct {
+    const char *body;
+    bool reads;
+    bool writes;
+} java_local_bodies[] = {
+    /* a local of that name, in every form that declares one */
+    {"int item = 1; use(item);", false, false},
+    {"int item; item = 3; use(item);", false, false},
+    {"int k = 1, item = 2; item++; use(item);", false, false},
+    {"for (Tool item : xs) { item.go(); use(item); }", false, false},
+    {"for (int item = 0; item < 3; item++) { use(item); }", false, false},
+    {"try { go(); } catch (Exception item) { use(item); }", false, false},
+    {"try (Reader item = open()) { use(item); }", false, false},
+    {"if (o instanceof Tool item) { use(item); }", false, false},
+    {"if (o instanceof Tool item && ok(item)) { use(item); }", false, false},
+    {"if (!(o instanceof Tool item)) { return; } use(item);", false, false},
+    {"switch (o) { case Tool item -> use(item); default -> go(); }", false, false},
+    {"if (o instanceof P(int item, int k)) { use(item); }", false, false},
+    {"while (!(o instanceof Tool item)) { o = next(); } use(item);", false, false},
+    {"if (f(() -> { go(); }) && o instanceof Tool item) { use(item); }", false, false},
+    {"if (f(() -> { go(); }) || !(o instanceof Tool item)) { return; } use(item);", false, false},
+    {"xs.forEach(item -> use(item));", false, false},
+    {"f((Tool item, int k) -> use(item));", false, false},
+    /* the field: no local, one that has ended, or `this.` in front */
+    {"use(item);", true, false},
+    {"item = null;", false, true},
+    {"int item = 1; this.item = null;", false, true},
+    {"for (Object k : item) { go(); }", true, false},
+    {"if (item instanceof Tool k) { go(); }", true, false},
+    {"for (Tool item : xs) { go(); } use(item);", true, false},
+    {"for (Tool item : xs) { go(); } item = null;", false, true},
+    {"try { go(); } catch (Exception item) { go(); } use(item);", true, false},
+    {"try (Reader item = open()) { go(); } finally { use(item); }", true, false},
+    {"if (o instanceof Tool item) { go(); } use(item);", true, false},
+    {"if (o instanceof Tool item) { go(); } else { use(item); }", true, false},
+    {"switch (o) { case Tool item -> go(); default -> use(item); }", true, false},
+    {"switch (o) { case Tool item: go(); break; default: use(item); }", true, false},
+    {"if (o instanceof P(int item, int k)) { go(); } use(item);", true, false},
+    {"boolean b = o instanceof Tool item; use(item);", true, false},
+    {"boolean b = !(o instanceof Tool item); use(item);", true, false},
+    {"ok(o instanceof Tool item); use(item);", true, false},
+    {"f(q -> q instanceof Tool item, item);", true, false},
+    {"if (!(o instanceof Tool k)) { return; } if (o instanceof Tool item) { go(); } use(item);",
+     true, false},
+    /* the field half of a member access is no local */
+    {"for (Tool item : xs) { this.item.add(item); }", true, false},
+    {"if (o instanceof Tool item && this.item == item) { go(); }", true, false},
+    {"try { go(); } catch (Exception item) { use(this.item); }", true, false},
+    {"try (Tool item = mk()) { use(this.item); }", true, false},
+    {"for (Tool item : xs) { use(T.this.item); }", true, false},
+    {"run((Tool item) -> use(this.item));", true, false},
+    {"Tool item = mk(); use(this.item);", true, false},
+    {"Tool item = mk(); this.item.go(item);", true, false},
+    {"run(item -> use(this.item, item));", true, false},
+    {"Tool item = mk(); use(unknown().item, item);", false, false},
+    {"Tool item = mk(); use(zz.item, item);", false, false},
+    {"Tool item = mk(); use(item.item);", false, false},
+    {"Tool item = mk(); use((this).item);", true, false},
+    /* the header of a for-each is outside the scope of its variable */
+    {"for (Tool item : item.list()) { go(); }", true, false},
+    {"for (Tool item : item) { go(); }", true, false},
+    {"for (Object item : wrap(item)) { go(); }", true, false},
+    {"for (Tool item : xs) { use(item); }", false, false},
+    {"for (Tool item : xs) use(item);", false, false},
+    /* `!`, and what an `if` or a loop hands on */
+    {"if (!(o instanceof Tool item)) { throw new E(item); }", true, false},
+    {"if (!(o instanceof Tool item)) { item = null; return; }", false, true},
+    {"if (!(o instanceof Tool item)) { item = mk(); } else { use(item); }", false, true},
+    {"while (!(o instanceof Tool item)) { item = null; }", false, true},
+    {"if (k && !(o instanceof Tool item)) { return; } use(item);", true, false},
+    {"if (!(o instanceof Tool item) && !(o instanceof String s)) { return; } use(item);", true,
+     false},
+    {"if (!(k || o instanceof Tool item)) { return; } use(item);", true, false},
+    {"if (!!(o instanceof Tool item)) { go(); } use(item);", true, false},
+    {"if (k) { go(); } else if (!(o instanceof Tool item)) { return; } use(item);", true, false},
+    {"if (k) if (!(o instanceof Tool item)) return; use(item);", true, false},
+    {"if (ok(!(o instanceof Tool item))) { return; } use(item);", true, false},
+    {"if (-f(o instanceof Tool item) < 0) { go(); } use(item);", true, false},
+    {"while (!(o instanceof Tool item)) { if (k) break; } use(item);", true, false},
+    {"switch (n) { case 1: if (!(o instanceof Tool item)) return; go(); break; case 2: use(item); "
+     "}",
+     true, false},
+    {"if (!(o instanceof Tool item)) { log(o); } item = null;", false, true},
+    {"if (!(o instanceof Tool item)) return; item = null;", false, false},
+    {"if (k || !(o instanceof Tool item)) { return; } use(item);", false, false},
+    {"if (!(o instanceof Tool item) || ok(item)) { return; } use(item);", false, false},
+    {"if (!(o instanceof Tool item)) { return; } else { use(item); } use(item);", false, false},
+    {"if (!(o instanceof Tool item && k)) { return; } use(item);", false, false},
+    {"if (!!(o instanceof Tool item)) { use(item); }", false, false},
+    {"if (o instanceof Tool item) { use(item); } else { return; } use(item);", false, false},
+    {"if (o instanceof Tool item) { return; } use(item);", true, false},
+    {"if (o instanceof Tool item) { return; } else { use(item); }", true, false},
+    {"while (!(o instanceof Tool item)) { while (k) break; } use(item);", false, false},
+    {"do { go(); } while (!(o instanceof Tool item)); use(item);", false, false},
+    {"for (; !(o instanceof Tool item); ) { } use(item);", false, false},
+    {"for (; !(o instanceof Tool item); ) { break; } use(item);", true, false},
+    {"do { use(item); } while (!(o instanceof Tool item));", true, false},
+    {"if (!(o instanceof Tool item)) { if (k) return; else throw x; } use(item);", false, false},
+    {"if (!(o instanceof Tool item)) { if (k) return; } use(item);", true, false},
+    {"while (!(o instanceof Tool item)) { run(() -> { for (;;) break; }); } use(item);", false,
+     false},
+    {"{ if (!(o instanceof Tool item)) return; } use(item);", true, false},
+    {"switch (n) { case 1: if (!(o instanceof Tool item)) return; use(item); break; default: }",
+     false, false},
+    /* `&&`, `||` and `? :` */
+    {"return o instanceof Tool item ? null : item;", true, false},
+    {"boolean b = o instanceof Tool item || ok(item);", true, false},
+    {"if (o instanceof Tool item || k) { use(item); }", true, false},
+    {"boolean b = !(o instanceof Tool item) && ok(item);", true, false},
+    {"return o instanceof Tool item ? item : null;", false, false},
+    {"boolean b = o instanceof Tool item && ok(item);", false, false},
+    {"boolean b = !(o instanceof Tool item) || ok(item);", false, false},
+    {"return !(o instanceof Tool item) ? null : item;", false, false},
+    {"return !(o instanceof Tool item) ? item : null;", true, false},
+    {"boolean b = k && o instanceof Tool item && ok(item);", false, false},
+    {"boolean b = o instanceof Tool item && k && ok(item);", false, false},
+    {"boolean b = (o instanceof Tool item || k) && ok(item);", true, false},
+    {"boolean b = (o instanceof Tool item && k) || ok(item);", true, false},
+    {"boolean b = ok(item) && o instanceof Tool item;", true, false},
+    {"boolean b = (o instanceof Tool item) == ok(item);", true, false},
+    {"ok(o instanceof Tool item && ok(item));", false, false},
+    {"ok(o instanceof Tool item, item);", true, false},
+    {"for (; o instanceof Tool item; item.next()) { use(item); }", false, false},
+    {"for (; o instanceof Tool item; ) { } use(item);", true, false},
+    {"while (o instanceof Tool item) { use(item); }", false, false},
+    {"while (o instanceof Tool item) { } use(item);", true, false},
+    {"return (o instanceof Tool item ? item : null) == item;", true, false},
+    {"boolean b = o instanceof Tool item & ok(item);", true, false},
+    {"run(q -> o instanceof Tool item && ok(item));", false, false},
+    {"run(q -> o instanceof Tool item, item);", true, false},
+    /* the locals and the patterns of a switch */
+    {"switch (n) { case 1: Tool item = mk(); use(item); break; default: } item = null;", false,
+     true},
+    {"switch (n) { case 1: Tool item = mk(); use(item); break; default: } use(item);", true, false},
+    {"switch (n) { case 1: if (!(o instanceof Tool item)) break; go(); } item = null;", false,
+     true},
+    {"switch (n) { case 1: Tool item = mk(); break; case 2: item = null; }", false, false},
+    {"switch (n) { case 1 -> { Tool item = mk(); } default -> use(item); }", true, false},
+    {"switch (o) { case Tool item when item.ok() -> use(item); default -> go(); }", false, false},
+    {"switch (o) { case Tool item: use(item); break; default: go(); }", false, false},
+    {"switch (o) { case P(int item, int k) -> use(item); default -> go(); }", false, false},
+    {"int z = switch (o) { case Tool item -> use(item); default -> 0; };", false, false},
+    /* other forms */
+    {"if (o instanceof P(Q(int item), int k) && k > item) { use(item); }", false, false},
+    {"try (Reader a = open(item); Reader item = open(a)) { use(item); }", true, false},
+    /* a member of a class inside the method holds in that class */
+    {"run(new R() { void item() { } }); use(item);", true, false},
+    {"item = null; run(new R() { Tool item() { return null; } });", false, true},
+    {"use(item); class L { void item() { } }", true, false},
+    {"run(new R() { Tool item; public void go() { } }); use(item);", true, false},
+    {"item = null; class L { Tool item; }", false, true},
+    {"class L { Tool a, item = null; } use(item);", true, false},
+    {"interface I { Tool item = null; } use(item);", true, false},
+    {"record L(Tool item) { } use(item);", true, false},
+    {"record L(Tool item) { } item = null;", false, true},
+    {"class L { void go(Tool item) { } } use(item);", true, false},
+    {"class L { Tool a = item; Tool item; } go();", false, false},
+    {"class L { Tool item; } L t = new L(); use(t.item);", false, false},
+    {"class L { Tool item; } L t = new L(); use(t\n        . item);", false, false},
+    {"class L { Tool item; } use(this.item);", true, false},
+    {"class L { Tool item; class N { Tool item; } Tool a = this.item; } go();", false, false},
+    {"class L { Tool item; Tool a = this.item; } go();", false, false},
+    {"Tool item = mk(); class L { Tool item; } use(item);", false, false},
+    {"Tool item = mk(); class L { Tool item; } use(this.item);", true, false},
+    /* what an operand of another condition introduces, and the other ways out */
+    {"{ go(); } if (!(o instanceof Tool item)) { return; } use(item);", false, false},
+    {"if (k) { go(); } boolean b = o instanceof Tool item && ok(item);", false, false},
+    {"switch (o) { case String s when k && o instanceof Tool item -> use(item); default -> go(); }",
+     false, false},
+    {"switch (o) { case String s when !(o instanceof Tool item) || ok(item) -> go(); default -> "
+     "go(); }",
+     false, false},
+    {"boolean b = (o instanceof Tool item && ok(item)) || k;", false, false},
+    {"boolean b = (!(o instanceof Tool item) || ok(item)) && k;", false, false},
+    {"boolean b = k ? (o instanceof Tool item && ok(item)) : k;", false, false},
+    {"boolean b = k ? k : (!(o instanceof Tool item) || ok(item));", false, false},
+    {"int z = (!(o instanceof Tool item) || ok(item)) ? 1 : 2;", false, false},
+    {"if (!(o instanceof Tool item)) { return; /* done */ } use(item);", false, false},
+    {"if (/* not */ !(o instanceof Tool item)) { return; } use(item);", false, false},
+    {"if (o instanceof Tool item) { go(); } else { go(); } use(item);", true, false},
+    {"int z = switch (n) { case 1 -> { if (!(o instanceof Tool item)) { yield 0; } yield "
+     "use(item); } default -> 0; };",
+     false, false},
+    {"Tool item = mk(); use(Tool.item);", false, false},
+    /* whose x `this.x` is, what a label means, and what cannot complete (JLS 14.22) */
+    {"new S0() { { use(this.item); } };", false, false},
+    {"Tool item = mk(); new S0() { { use(this.item); } };", false, false},
+    {"Tool item = mk(); new S0() { { use(super.item); } };", false, false},
+    {"new S0() { { this.item = null; } };", false, false},
+    {"class L extends S0 { { use(this.item); } }", false, false},
+    {"class L { Tool item; { use(L.this.item); } }", false, false},
+    {"class L { Tool item; { use(T.this.item); } }", true, false},
+    {"class L { Tool item; { T.this.item = null; } }", false, true},
+    {"Tool item = mk(); new S0() { { use(T.this.item); } };", true, false},
+    {"run(() -> use(this.item));", true, false},
+    {"run(() -> { Tool item = mk(); this.item = item; });", false, true},
+    {"class L { void item() { } { item = null; } }", false, true},
+    {"class L { void item() { } { use(item); } }", true, false},
+    {"class L { void item() { } Object q = item; }", true, false},
+    {"a: for (;;) { while (!(o instanceof Tool item)) { if (k) break a; } use(item); }", false,
+     false},
+    {"while (!(o instanceof Tool item)) { b: { if (k) break b; } } use(item);", false, false},
+    {"a: for (;;) { while (!(o instanceof Tool item)) { if (k) continue a; } use(item); }", false,
+     false},
+    {"while (!(o instanceof Tool item)) { b: { if (k) break b; } break; } use(item);", true, false},
+    {"if (!(o instanceof Tool item)) { for (;;) { go(); } } use(item);", false, false},
+    {"if (!(o instanceof Tool item)) { for (;;) { break; } } use(item);", true, false},
+    {"if (!(o instanceof Tool item)) { for (; k; ) { go(); } } use(item);", true, false},
+    {"if (!(o instanceof Tool item)) { while (true) { go(); } } use(item);", false, false},
+    {"if (!(o instanceof Tool item)) { while ((true)) { if (k) break; } } use(item);", true, false},
+    {"if (!(o instanceof Tool item)) { while (true) { for (;;) { break; } } } use(item);", false,
+     false},
+    {"if (!(o instanceof Tool item)) { while (true) { switch (n) { case 1: break; } } } use(item);",
+     false, false},
+    {"if (!(o instanceof Tool item)) { while (k) { return; } } use(item);", true, false},
+    {"if (!(o instanceof Tool item)) { do { go(); } while (true); } use(item);", false, false},
+    {"if (!(o instanceof Tool item)) { do { return; } while (k); } use(item);", false, false},
+    {"if (!(o instanceof Tool item)) { do { if (k) continue; return; } while (k); } use(item);",
+     true, false},
+    {"if (!(o instanceof Tool item)) { do { if (k) break; } while (true); } use(item);", true,
+     false},
+    {"if (!(o instanceof Tool item)) { for (Tool t : xs) { return; } } use(item);", true, false},
+    {"if (!(o instanceof Tool item)) { synchronized (this) { return; } } use(item);", false, false},
+    {"if (!(o instanceof Tool item)) { synchronized (this) { go(); } } use(item);", true, false},
+    {"if (!(o instanceof Tool item)) { try { return; } finally { go(); } } use(item);", false,
+     false},
+    {"if (!(o instanceof Tool item)) { try { go(); } finally { return; } } use(item);", false,
+     false},
+    {"if (!(o instanceof Tool item)) { try { return; } catch (RuntimeException e) { throw e; } } "
+     "use(item);",
+     false, false},
+    {"if (!(o instanceof Tool item)) { try { return; } catch (RuntimeException e) { go(); } } "
+     "use(item);",
+     true, false},
+    {"if (!(o instanceof Tool item)) { try { go(); } catch (RuntimeException e) { return; } } "
+     "use(item);",
+     true, false},
+    {"if (!(o instanceof Tool item)) { try (Res r = open()) { return; } } use(item);", false,
+     false},
+    {"if (!(o instanceof Tool item)) { switch (n) { case 1: return; default: throw x; } } "
+     "use(item);",
+     false, false},
+    {"if (!(o instanceof Tool item)) { switch (n) { case 1: return; default: go(); } } use(item);",
+     true, false},
+    {"if (!(o instanceof Tool item)) { switch (n) { case 1: go(); default: return; } } use(item);",
+     false, false},
+    {"if (!(o instanceof Tool item)) { switch (n) { case 1: return; } } use(item);", true, false},
+    {"if (!(o instanceof Tool item)) { switch (n) { case 1: if (k) break; return; default: return; "
+     "} } use(item);",
+     true, false},
+    {"if (!(o instanceof Tool item)) { switch (n) { case 1 -> { return; } default -> throw x; } } "
+     "use(item);",
+     false, false},
+    {"if (!(o instanceof Tool item)) { switch (n) { case 1 -> go(); default -> { return; } } } "
+     "use(item);",
+     true, false},
+    {"if (!(o instanceof Tool item)) { switch (n) { case 1 -> { return; } } } use(item);", true,
+     false},
+    {"if (!(o instanceof Tool item)) { a: { return; } } use(item);", false, false},
+    {"if (!(o instanceof Tool item)) { a: { if (k) break a; return; } } use(item);", true, false},
+    {"if (o instanceof Tool item) { go(); } else { while (true) { go(); } } use(item);", false,
+     false},
+    {"if (o instanceof Tool item) { go(); } else if (k) { return; } else { for (;;) { } } "
+     "use(item);",
+     false, false},
+    {"if (!(o instanceof Tool item)) { if (k) { return; } else { throw x; } } use(item);", false,
+     false},
+    {"a: if (!(o instanceof Tool item)) return; use(item);", false, false},
+    {"a: while (!(o instanceof Tool item)) go(); use(item);", false, false},
+    {"a: b: if (!(o instanceof Tool item)) return; use(item);", false, false},
+    {"a: while (!(o instanceof Tool item)) { for (;;) { if (k) break a; } } use(item);", true,
+     false},
+    {"int item; item = 3;", false, false},
+};
+enum { JAVA_LOCAL_BODIES = sizeof(java_local_bodies) / sizeof(java_local_bodies[0]) };
+
+static void java_probe_local_bodies(cbm_store_t *s, const char *proj, bool *out) {
+    /* a getter's name is not a local of the getter */
+    out[0] = cs_arity_edge(s, proj, "p.T.kept", "p.T.kept#field", "USAGE");
+    /* a constructor, and the field of the class above */
+    out[0] = out[0] && cs_arity_edge(s, proj, "p.T.T", "p.T.kept#field", "USAGE") &&
+             !cs_arity_edge(s, proj, "p.T.T", "p.T.item", "USAGE") &&
+             cs_arity_edge(s, proj, "p.S.up", "p.T.item", "USAGE") &&
+             cs_arity_edge(s, proj, "p.S.outer", "p.T.item", "USAGE");
+    /* a class in the class: `this` is that one, `T.this` the outer one, and what
+     * `super.x` inherits is not its own x */
+    out[0] = out[0] && cs_arity_edge(s, proj, "p.T.N.far", "p.T.item", "USAGE") &&
+             !cs_arity_edge(s, proj, "p.T.N.far", "p.T.N.item", "USAGE") &&
+             cs_arity_edge(s, proj, "p.T.N.put", "p.T.item", "WRITES") &&
+             !cs_arity_edge(s, proj, "p.T.N.put", "p.T.N.item", "WRITES") &&
+             cs_arity_edge(s, proj, "p.T.N.near", "p.T.N.item", "USAGE") &&
+             !cs_arity_edge(s, proj, "p.T.N.near", "p.T.item", "USAGE") &&
+             !cs_arity_edge(s, proj, "p.T.E.none", "p.T.item", "USAGE") &&
+             !cs_arity_edge(s, proj, "p.T.C.none", "p.B.worth", "USAGE") &&
+             cs_arity_edge(s, proj, "p.S2.up", "p.T.item", "USAGE") &&
+             !cs_arity_edge(s, proj, "p.S2.up", "p.S2.item", "USAGE");
+    /* what an anonymous or a local class inherits from a class of the graph */
+    out[0] = out[0] && cs_arity_edge(s, proj, "p.S3.anonymous", "p.B.worth", "USAGE") &&
+             cs_arity_edge(s, proj, "p.S3.local", "p.B.worth", "WRITES") &&
+             !cs_arity_edge(s, proj, "p.S3.declared", "p.B.worth", "USAGE") &&
+             !cs_arity_edge(s, proj, "p.S3.declared", "p.B.worth", "WRITES");
+    for (int i = 0; i < JAVA_LOCAL_BODIES; i++) {
+        char method[64];
+        snprintf(method, sizeof(method), "p.T.m%d", i);
+        bool reads = cs_arity_edge(s, proj, method, "p.T.item", "USAGE");
+        bool writes = cs_arity_edge(s, proj, method, "p.T.item", "WRITES");
+        if (reads != java_local_bodies[i].reads || writes != java_local_bodies[i].writes) {
+            printf("  reads %d writes %d: %s\n", reads, writes, java_local_bodies[i].body);
+            out[0] = false;
+        }
+    }
+}
+
+/* A local goes before a field of its name as long as it lasts, for reads and
+ * for writes. */
+TEST(pipeline_java_local_name_is_not_the_field) {
+    static char src[49152];
+    size_t len =
+        (size_t)snprintf(src, sizeof(src),
+                         "package p;\n\npublic class T {\n    Tool item;\n"
+                         "    Tool kept;\n    Tool kept() { return kept; }\n"
+                         "    T(Object o) { if (!(o instanceof Tool item)) { return; } "
+                         "use(item, kept); }\n"
+                         "    class N {\n        Tool item;\n"
+                         "        void far() { Tool item = null; use(T.this.item); }\n"
+                         "        void put() { Tool item = null; T.this.item = item; }\n"
+                         "        void near() { Tool item = null; use(this.item); }\n    }\n"
+                         "    class E { void none() { use(this.item); } }\n"
+                         "    record C(Tool worth) { void none() { use(this.worth); } }\n");
+    for (int i = 0; i < JAVA_LOCAL_BODIES; i++) {
+        len += (size_t)snprintf(
+            src + len, sizeof(src) - len,
+            "    Object m%d(Object o, java.util.List<Tool> xs, boolean k, int n) { %s }\n", i,
+            java_local_bodies[i].body);
+    }
+    ASSERT(len < sizeof(src) - 8);
+    snprintf(src + len, sizeof(src) - len, "}\n");
+    const char *files[] = {"p/T.java",  "p/Tool.java", "p/S.java",
+                           "p/S2.java", "p/S3.java",   "p/B.java"};
+    const char *contents[] = {src,
+                              "package p;\n\npublic class Tool {\n    void go() { }\n}\n",
+                              "package p;\n\npublic class S extends T {\n"
+                              "    void up() { Tool item = null; use(super.item); }\n"
+                              "    void outer() { Tool item = null; use(S.super.item); }\n}\n",
+                              "package p;\n\npublic class S2 extends T {\n    Tool item;\n"
+                              "    void up() { use(super.item); }\n}\n",
+                              "package p;\n\npublic class S3 {\n"
+                              "    void anonymous() { new B() { { use(this.worth); } }; }\n"
+                              "    void local() { class L extends B { { this.worth = null; } } }\n"
+                              "    void declared() {\n"
+                              "        new B() { Tool worth; { use(this.worth); } };\n"
+                              "        class L extends B { Tool worth; { this.worth = null; } }\n"
+                              "    }\n}\n",
+                              "package p;\n\npublic class B {\n    Tool worth;\n}\n"};
+    bool seq = false;
+    bool par = false;
+    ASSERT_EQ(cs_index_on_route(files, contents, 6, false, java_probe_local_bodies, &seq), 0);
+    ASSERT_EQ(cs_index_on_route(files, contents, 6, true, java_probe_local_bodies, &par), 0);
+    ASSERT_TRUE(seq);
+    ASSERT_TRUE(par);
+    PASS();
+}
+
 /* C# 14 extension block members parse as local functions, but the def side
  * lifts them onto the type as methods (#2071): calls in them stay attributed
  * to those methods, under #if too, and a local function nested in a member
@@ -66344,6 +66708,7 @@ SUITE(pipeline_e) {
  * the default all-suite run still executes it. */
 SUITE(pipeline_semantic_manifest_repro) {
     RUN_TEST(pipeline_java_nested_interface_import);
+    RUN_TEST(pipeline_java_local_name_is_not_the_field);
     RUN_TEST(pipeline_java_on_demand_imports_semantic_upgrade);
     RUN_TEST(pipeline_kotlin_declared_types_semantic_upgrade);
     RUN_TEST(incremental_downgrade_preserves_scope_and_artifact_across_change_noop_delete);
