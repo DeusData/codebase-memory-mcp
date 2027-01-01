@@ -4937,6 +4937,7 @@ static void parse_one_embedded_block(CBMExtractCtx *ctx, TSNode content,
         .root = ts_tree_root_node(tree),
         .macro_table = ctx->macro_table,
         .return_type_table = ctx->return_type_table,
+        .js_callback_names = ctx->js_callback_names,
     };
     cbm_extract_definitions_without_module(&sub_ctx);
     walk_es_imports(&sub_ctx, sub_ctx.root);
@@ -5575,9 +5576,16 @@ static void parse_embedded_imports(CBMExtractCtx *ctx) {
     if (!spec || !spec->embedded_imports) {
         return;
     }
+    /* The programs of a page are one module, whichever entry finds them, so the
+     * names of object members count over all of them (cbm.h
+     * CBM_JS_CALLBACK_QN_SUFFIX). */
+    CBMHashTable *names = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, CBM_SZ_16);
+    ctx->js_callback_names = names;
     for (const CBMEmbeddedLangSpec *e = spec->embedded_imports; e->script_node_type != NULL; e++) {
         parse_embedded_blocks(ctx, e);
     }
+    ctx->js_callback_names = NULL;
+    cbm_ht_free(names);
     if (ctx->language == CBM_LANG_SVELTE) {
         parse_svelte_markup_expressions(ctx);
     }

@@ -8298,6 +8298,38 @@ TEST(cpp_gtest_same_name_collision_issue1266) {
 }
 
 /* #1266: TEST_F fixture macro also produces unique names. */
+/* Below src/ the name test_* marks no test file, but what a file says itself
+ * does: a GoogleTest macro and Rust's #[test]. The function beside it is none. */
+TEST(test_marked_by_content_below_src) {
+    static const struct {
+        const char *source;
+        CBMLanguage language;
+        const char *path;
+        const char *test;
+        const char *other;
+    } files[] = {{"#include <gtest/gtest.h>\nint twice(int x) { return 2 * x; }\n"
+                  "TEST(Engine, Runs) { twice(1); }\n",
+                  CBM_LANG_CPP, "src/test_engine.cpp", "TEST_Engine_Runs", "twice"},
+                 {"fn twice(x: i32) -> i32 { 2 * x }\n\n#[test]\nfn runs() { twice(1); }\n",
+                  CBM_LANG_RUST, "src/test_utils.rs", "runs", "twice"}};
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        CBMFileResult *r = extract(files[i].source, files[i].language, "t", files[i].path);
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->is_test_file);
+        int tests = 0;
+        int others = 0;
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            tests += strcmp(def->name, files[i].test) == 0 && def->is_test;
+            others += strcmp(def->name, files[i].other) == 0 && !def->is_test;
+        }
+        ASSERT_EQ(tests, 1);
+        ASSERT_EQ(others, 1);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
 TEST(cpp_gtest_f_unique_name_issue1266) {
     CBMFileResult *r = extract("TEST_F(MyFixture, FirstTest) { doStuff(); }\n"
                                "TEST_F(MyFixture, SecondTest) { doOtherStuff(); }\n",
@@ -14719,6 +14751,160 @@ TEST(complexity_linear_scan_in_loop) {
     ASSERT_NOT_NULL(d);
     ASSERT_GT(d->linear_scan_in_loop, 0); /* contains() called inside the for-loop */
     cbm_free_result(r);
+    PASS();
+}
+
+/* orm_call_in_loop of `func` in `src`; -1 when the function is not extracted. */
+static int orm_calls_in_loop(const char *src, CBMLanguage lang, const char *path,
+                             const char *func) {
+    CBMFileResult *r = extract(src, lang, "t", path);
+    const CBMDefinition *d = r ? find_def(r, func) : NULL;
+    int n = d ? d->orm_call_in_loop : -1;
+    if (r) {
+        cbm_free_result(r);
+    }
+    return n;
+}
+
+/* #600: only a query in a loop BODY is repeated by the loop. One that ran before
+ * the loop, or that the loop iterates over, runs once. */
+TEST(complexity_orm_call_in_loop_python_issue600) {
+    const char *src = "def inside(pks):\n"
+                      "    for pk in pks:\n"
+                      "        obj = Model.objects.get(pk=pk)\n"
+                      "\n"
+                      "def outside(qs):\n"
+                      "    rows = list(qs.filter(active=True))\n"
+                      "    for r in rows:\n"
+                      "        do(r)\n"
+                      "\n"
+                      "def header(qs):\n"
+                      "    for r in qs.filter(active=True):\n"
+                      "        do(r)\n"
+                      "\n"
+                      "def after(pks):\n"
+                      "    for pk in pks:\n"
+                      "        do(pk)\n"
+                      "    return Model.objects.get(pk=1)\n"
+                      "\n"
+                      "def inner_header(parents):\n"
+                      "    for p in parents:\n"
+                      "        for c in Child.objects.filter(parent=p):\n"
+                      "            do(c)\n"
+                      "\n"
+                      "def chain(pks, qs):\n"
+                      "    for pk in pks:\n"
+                      "        Model.objects.filter(pk=pk).order_by('x').first()\n"
+                      "        qs.filter(pk=pk)\n";
+    ASSERT_EQ(orm_calls_in_loop(src, CBM_LANG_PYTHON, "a.py", "inside"), 1);
+    ASSERT_EQ(orm_calls_in_loop(src, CBM_LANG_PYTHON, "a.py", "outside"), 0);
+    ASSERT_EQ(orm_calls_in_loop(src, CBM_LANG_PYTHON, "a.py", "header"), 0);
+    ASSERT_EQ(orm_calls_in_loop(src, CBM_LANG_PYTHON, "a.py", "after"), 0);
+    /* The inner loop's header is in the outer loop's body. */
+    ASSERT_EQ(orm_calls_in_loop(src, CBM_LANG_PYTHON, "a.py", "inner_header"), 1);
+    /* A method chain is one query. */
+    ASSERT_EQ(orm_calls_in_loop(src, CBM_LANG_PYTHON, "a.py", "chain"), 2);
+    PASS();
+}
+
+/* #600: the receiver decides, not the method name alone. */
+TEST(complexity_orm_call_receiver_issue600) {
+    const char *py = "def orm(ids, session):\n"
+                     "    for i in ids:\n"
+                     "        session.query(User).filter_by(id=i).first()\n"
+                     "        self.db_session.execute(stmt)\n"
+                     "        session.get(User, i)\n"
+                     "\n"
+                     "def other(urls, session, cache):\n"
+                     "    for u in urls:\n"
+                     "        session.get(u)\n"
+                     "        session.get('https://example.com', timeout=3)\n"
+                     "        session.get(BASE_URL, timeout=3)\n"
+                     "        cache.get(u)\n"
+                     "        self.objects.get(u)\n"
+                     "        items.filter(u)\n"
+                     "        get(u)\n";
+    ASSERT_EQ(orm_calls_in_loop(py, CBM_LANG_PYTHON, "b.py", "orm"), 3);
+    ASSERT_EQ(orm_calls_in_loop(py, CBM_LANG_PYTHON, "b.py", "other"), 0);
+
+    const char *js = "async function orm(ids) {\n"
+                     "  for (const id of ids) {\n"
+                     "    await User.findByPk(id);\n"
+                     "    await prisma.post.findMany({ where: { id } });\n"
+                     "    await this.userRepository.findOne(id);\n"
+                     "  }\n"
+                     "}\n"
+                     "async function header() {\n"
+                     "  for (const u of await User.findAll()) {\n"
+                     "    use(u);\n"
+                     "  }\n"
+                     "}\n"
+                     "function other(ids) {\n"
+                     "  for (const id of ids) {\n"
+                     "    soup.findAll(id);\n"
+                     "    ids.find((x) => x === id);\n"
+                     "    Object.create(id);\n"
+                     "  }\n"
+                     "}\n";
+    ASSERT_EQ(orm_calls_in_loop(js, CBM_LANG_JAVASCRIPT, "b.js", "orm"), 3);
+    ASSERT_EQ(orm_calls_in_loop(js, CBM_LANG_JAVASCRIPT, "b.js", "header"), 0);
+    ASSERT_EQ(orm_calls_in_loop(js, CBM_LANG_JAVASCRIPT, "b.js", "other"), 0);
+
+    const char *java = "class S {\n"
+                       "  void orm(List<Long> ids) {\n"
+                       "    for (Long id : ids) { userRepository.findById(id); }\n"
+                       "  }\n"
+                       "  void header() {\n"
+                       "    for (User u : userRepository.findAll()) { use(u); }\n"
+                       "  }\n"
+                       "}\n";
+    ASSERT_EQ(orm_calls_in_loop(java, CBM_LANG_JAVA, "S.java", "orm"), 1);
+    ASSERT_EQ(orm_calls_in_loop(java, CBM_LANG_JAVA, "S.java", "header"), 0);
+
+    /* The Kotlin grammar names no loop body: the last child is the body. */
+    const char *kt = "fun orm(ids: List<Long>) {\n"
+                     "    for (id in ids) { userRepository.findById(id) }\n"
+                     "}\n"
+                     "fun header() {\n"
+                     "    for (u in userRepository.findAll()) { use(u) }\n"
+                     "}\n";
+    ASSERT_EQ(orm_calls_in_loop(kt, CBM_LANG_KOTLIN, "s.kt", "orm"), 1);
+    ASSERT_EQ(orm_calls_in_loop(kt, CBM_LANG_KOTLIN, "s.kt", "header"), 0);
+    PASS();
+}
+
+/* #600: the condition of `do { } while` stands behind the body, and the grammars
+ * of Kotlin and Swift name neither of the two a body. */
+TEST(complexity_orm_call_loop_that_ends_with_its_condition_issue600) {
+    const char *kt = "fun body(id: Long) {\n"
+                     "    do { userRepository.findById(id) } while (more())\n"
+                     "}\n"
+                     "fun noted(id: Long) {\n"
+                     "    do /* each */ { userRepository.findById(id) } while (more())\n"
+                     "}\n"
+                     "fun condition(id: Long) {\n"
+                     "    do { go() } while (userRepository.findById(id) != null)\n"
+                     "}\n";
+    ASSERT_EQ(orm_calls_in_loop(kt, CBM_LANG_KOTLIN, "d.kt", "body"), 1);
+    ASSERT_EQ(orm_calls_in_loop(kt, CBM_LANG_KOTLIN, "d.kt", "noted"), 1);
+    ASSERT_EQ(orm_calls_in_loop(kt, CBM_LANG_KOTLIN, "d.kt", "condition"), 0);
+
+    const char *swift = "func body(id: Int) {\n"
+                        "    repeat { User.findById(id) } while more()\n"
+                        "}\n"
+                        "func condition(id: Int) {\n"
+                        "    repeat { go() } while User.findById(id)\n"
+                        "}\n"
+                        "func bare(id: Int) {\n"
+                        "    repeat { } while User.findById(id)\n"
+                        "}\n"
+                        "func plain(ids: [Int]) {\n"
+                        "    for id in ids { User.findById(id) }\n"
+                        "}\n";
+    ASSERT_EQ(orm_calls_in_loop(swift, CBM_LANG_SWIFT, "d.swift", "body"), 1);
+    ASSERT_EQ(orm_calls_in_loop(swift, CBM_LANG_SWIFT, "d.swift", "condition"), 0);
+    ASSERT_EQ(orm_calls_in_loop(swift, CBM_LANG_SWIFT, "d.swift", "bare"), 0);
+    ASSERT_EQ(orm_calls_in_loop(swift, CBM_LANG_SWIFT, "d.swift", "plain"), 1);
     PASS();
 }
 
@@ -26202,6 +26388,7 @@ SUITE(extraction) {
     RUN_TEST(cpp_function);
     RUN_TEST(cpp_gtest_same_name_collision_issue1266);
     RUN_TEST(cpp_gtest_f_unique_name_issue1266);
+    RUN_TEST(test_marked_by_content_below_src);
     RUN_TEST(cpp_gtest_body_caller_is_test_node);
     RUN_TEST(cpp_gtest_preprocessed_view_names_the_raw_test);
     RUN_TEST(cpp_gtest_preprocessed_view_one_line_pair);
@@ -26446,6 +26633,9 @@ SUITE(extraction) {
     RUN_TEST(complexity_loop_with_branch);
     RUN_TEST(complexity_flat_no_loops);
     RUN_TEST(complexity_linear_scan_in_loop);
+    RUN_TEST(complexity_orm_call_in_loop_python_issue600);
+    RUN_TEST(complexity_orm_call_receiver_issue600);
+    RUN_TEST(complexity_orm_call_loop_that_ends_with_its_condition_issue600);
     RUN_TEST(complexity_recursion_in_loop_unguarded);
     RUN_TEST(complexity_guarded_recursion);
     RUN_TEST(complexity_super_only_not_recursive);

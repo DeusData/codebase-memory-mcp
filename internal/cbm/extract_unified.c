@@ -499,6 +499,8 @@ static bool push_scope(WalkState *state, uint8_t kind, uint32_t depth, const cha
     f->prev_dart_in_member_body = state->dart_in_member_body;
     f->prev_loop_depth = state->loop_depth;
     f->prev_branch_depth = state->branch_depth;
+    f->prev_loop_body_start = state->loop_body_start;
+    f->prev_loop_body_end = state->loop_body_end;
     f->prev_vb6_with_other = state->vb6_with_other;
     f->prev_vb6_with_outer = state->vb6_with_outer;
     f->prev_vb6_with_value_end = state->vb6_with_value_end;
@@ -607,6 +609,45 @@ static bool push_function_scope(WalkState *state, uint32_t depth, const char *fu
                                             CBM_LEXICAL_SCOPE_FUNCTION);
 }
 
+/* The body of a loop whose grammar has no field for it (Kotlin, Swift): the last
+ * child, or the first where the condition stands behind the body (`do { } while
+ * (x)`, `repeat { } while x`). Null when only the condition is there. */
+static TSNode unnamed_loop_body(TSNode loop) {
+    const char *kind = ts_node_type(loop);
+    bool first =
+        strcmp(kind, "do_while_statement") == 0 || strcmp(kind, "repeat_while_statement") == 0;
+    TSNode body = {0};
+    TSTreeCursor cursor = ts_tree_cursor_new(loop);
+    bool more = ts_tree_cursor_goto_first_child(&cursor);
+    while (more && (!first || ts_node_is_null(body))) {
+        TSNode child = ts_tree_cursor_current_node(&cursor);
+        if (ts_node_is_named(child) && !ts_node_is_extra(child)) {
+            body = child;
+        }
+        more = ts_tree_cursor_goto_next_sibling(&cursor);
+    }
+    ts_tree_cursor_delete(&cursor);
+    TSNode condition = ts_node_child_by_field_name(loop, TS_FIELD("condition"));
+    return first && ts_node_eq(body, condition) ? (TSNode){0} : body;
+}
+
+/* A loop inside another loop's body keeps the outer span, which covers it. */
+static void push_loop_scope(WalkState *state, uint32_t depth, TSNode node) {
+    if (!push_scope(state, SCOPE_LOOP, depth, NULL)) {
+        return;
+    }
+    uint32_t start = ts_node_start_byte(node);
+    if (start >= state->loop_body_start && start < state->loop_body_end) {
+        return;
+    }
+    TSNode body = ts_node_child_by_field_name(node, TS_FIELD("body"));
+    if (ts_node_is_null(body)) {
+        body = unnamed_loop_body(node);
+    }
+    state->loop_body_start = ts_node_is_null(body) ? 0 : ts_node_start_byte(body);
+    state->loop_body_end = ts_node_is_null(body) ? 0 : ts_node_end_byte(body);
+}
+
 static void push_call_scope(WalkState *state, uint32_t depth,
                             const CBMInvocationDescriptor *invocation) {
     if (!invocation ||
@@ -643,6 +684,8 @@ static void pop_expired_scopes(WalkState *state, uint32_t cur_depth) {
         state->dart_in_member_body = f->prev_dart_in_member_body;
         state->loop_depth = f->prev_loop_depth;
         state->branch_depth = f->prev_branch_depth;
+        state->loop_body_start = f->prev_loop_body_start;
+        state->loop_body_end = f->prev_loop_body_end;
         state->vb6_with_other = f->prev_vb6_with_other;
         state->vb6_with_outer = f->prev_vb6_with_outer;
         state->vb6_with_value_end = f->prev_vb6_with_value_end;
@@ -1157,6 +1200,12 @@ static bool csharp_is_extension_member(const CBMExtractCtx *ctx, TSNode node,
 // Compute function QN for scope tracking (mirrors cbm_enclosing_func_qn logic).
 static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                                    WalkState *state) {
+    if (ctx->js_callback_count > 0) {
+        const char *callback_qn = cbm_js_callback_qn(ctx, node);
+        if (callback_qn) {
+            return callback_qn;
+        }
+    }
     /* Raw configured definitions already own the canonical QN, including
      * namespace scope. Never rederive it from the bare macro identifier. */
     const char *configured_qn = cbm_test_definition_qn(ctx, node);
@@ -1959,9 +2008,14 @@ static void handle_url_builders(CBMExtractCtx *ctx, TSNode node, const WalkState
     if (ts_node_is_null(func) || !builder_returns_only_urls(ctx, func)) {
         return;
     }
-    const char *name = strrchr(state->enclosing_func_qn, '.');
-    name = name ? name + 1 : state->enclosing_func_qn;
-    record_url_builder(ctx, name, url);
+    /* A call finds the builder by the name the source gives this function. The
+     * scope's QN may be another one: a function in a class member has no scope of
+     * its own, and the QN of an object member may end in an ordinal. */
+    TSNode name = cbm_resolve_func_name(func, ctx->language);
+    if (!ts_node_is_null(name)) {
+        record_url_builder(
+            ctx, cbm_func_name_node_text(ctx->arena, name, ctx->source, ctx->language), url);
+    }
 }
 
 // --- YAML nested field extraction (D2) ---
@@ -3215,6 +3269,25 @@ static void split_pending_consumed(WalkState *state) {
     state->split_function_qn = top->qn;
 }
 
+/* JS family: a function inside a class that is no direct member of it: in the
+ * body of a member (`const pluck = () => ..`, an object's method), in an object
+ * in a field, in an unnamed class in a member. The definitions walk makes nodes
+ * of a class's direct members only, so this one has none, and its name says
+ * nothing about a method of the class. */
+static bool js_local_of_class_member(const CBMExtractCtx *ctx, TSNode node,
+                                     const WalkState *state) {
+    if (!amd_js_walk(ctx->language) || ts_node_is_null(state->enclosing_class_node) ||
+        cbm_is_namespace_scope_kind(ctx->language, ts_node_type(state->enclosing_class_node))) {
+        return false;
+    }
+    TSNode body = ts_node_parent(node);
+    if (!ts_node_is_null(body) && (strcmp(ts_node_type(body), "public_field_definition") == 0 ||
+                                   strcmp(ts_node_type(body), "field_definition") == 0)) {
+        body = ts_node_parent(body);
+    }
+    return ts_node_is_null(body) || !ts_node_eq(ts_node_parent(body), state->enclosing_class_node);
+}
+
 // Push scope markers for function, class, call, and import boundary nodes.
 static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                                  WalkState *state, uint32_t depth,
@@ -3241,8 +3314,20 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
                 }
             }
         }
-        if (!skip_nested) {
+        bool js_local = js_local_of_class_member(ctx, node, state);
+        if (js_local && state->enclosing_func_qn && state->enclosing_func_qn != ctx->module_qn) {
+            /* In a member. No function scope: the source of its calls is kept. Its
+             * parameters and locals bind in its own body alone. */
+            (void)push_lexical_scope(state, SCOPE_LEXICAL, depth, NULL, node,
+                                     CBM_LEXICAL_SCOPE_FUNCTION);
+        } else if (!skip_nested) {
             const char *fqn = compute_func_qn(ctx, node, spec, state);
+            if (js_local && fqn) {
+                /* In a field. Its body is no code of the module's top level, so it
+                 * has a function scope, under a name that no node has: a call in it
+                 * starts at the file, as in every function without a node. */
+                fqn = cbm_arena_sprintf(ctx->arena, "%s#local", fqn);
+            }
             if (fqn && push_function_scope(state, depth, fqn, node)) {
                 const char *node_kind = ts_node_type(node);
                 bool split_signature = (ctx->language == CBM_LANG_DART &&
@@ -3460,7 +3545,7 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
      * also counted as a branch (many specs list loops in branching_node_types,
      * but a loop is not a base-case guard for the unguarded-recursion signal). */
     if (ts_node_is_named(node) && cbm_is_loop_node_type(ts_node_type(node))) {
-        push_scope(state, SCOPE_LOOP, depth, NULL);
+        push_loop_scope(state, depth, node);
     } else if (spec->branching_node_types && cbm_kind_in_set(node, spec->branching_node_types)) {
         push_scope(state, SCOPE_BRANCH, depth, NULL);
     }
@@ -3545,6 +3630,8 @@ void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope) {
     state.inside_import = false;
     state.loop_depth = 0;
     state.branch_depth = 0;
+    state.loop_body_start = 0;
+    state.loop_body_end = 0;
 
     uint32_t depth = 0;
     uint32_t visited = 0;
