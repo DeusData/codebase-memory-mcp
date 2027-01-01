@@ -3888,8 +3888,9 @@ static const char *phpdoc_var_text(PHPLSPContext *ctx, TSNode doc) {
 /* The class a `@var` comment gives a property without a type of its own; NULL
  * for none and for anything that is no single class: a list (`Foo[]`,
  * `array<Foo>`), a choice (`MockObject|Repo`; `Foo|null` is one class), a
- * variable. A comment is only believed when it names a class of the project or
- * one the file imports with `use`: `T` may be a template, and words are words. */
+ * variable. A comment is only believed when it names a class of the project, one
+ * the file imports with `use`, or one by its full name (`\Vendor\Thing`): `T`
+ * may be a template, and words are words. */
 static const CBMType *property_doc_type(PHPLSPContext *ctx, TSNode doc) {
     const char *written = phpdoc_var_text(ctx, doc);
     if (!written || strpbrk(written, "[]<{&*/$("))
@@ -3909,8 +3910,9 @@ static const CBMType *property_doc_type(PHPLSPContext *ctx, TSNode doc) {
     if (!type || type->kind != CBM_TYPE_NAMED)
         return NULL;
     const char *first = cbm_arena_strndup(ctx->arena, one_class, strcspn(one_class, "\\"));
-    bool imported = first && first[0] && find_use(ctx, first, CBM_PHP_USE_CLASS);
-    return imported || lookup_type_with_project(ctx, type->data.named.qualified_name) ? type : NULL;
+    bool named =
+        one_class[0] == '\\' || (first && first[0] && find_use(ctx, first, CBM_PHP_USE_CLASS));
+    return named || lookup_type_with_project(ctx, type->data.named.qualified_name) ? type : NULL;
 }
 
 /* The fields of one declaration into `out`, or into `documented` when only the
@@ -4040,18 +4042,17 @@ static void add_created_field(PHPLSPContext *ctx, php_class_fields_t *created, c
     push_field(created, ctx->arena, name, type);
 }
 
-/* `$this->name`, written as `left`, gets `right`; a null
- * node for a value that is not known. `null` empties a property and says nothing
- * about its class. */
+/* `<object>->name`, written as `left`, gets `right`; a null node for a value
+ * that is not known. Any object counts, not only `$this`: an immutable class
+ * sets the property of its copy (`$new = clone $this; $new->l = $l`). `null`
+ * empties a property and says nothing about its class. */
 static void created_field_assigned(PHPLSPContext *ctx, php_class_fields_t *created, TSNode left,
                                    TSNode right) {
     if (!node_is(left, "member_access_expression") || node_is(right, "null"))
         return;
-    TSNode object = ts_node_child_by_field_name(left, "object", 6);
     TSNode name = ts_node_child_by_field_name(left, "name", 4);
-    char *on = ts_node_is_null(object) ? NULL : php_node_text(ctx, object);
     char *field = ts_node_is_null(name) ? NULL : php_node_text(ctx, name);
-    int i = on && field && strcmp(on, "$this") == 0 ? field_row(created, ctx->arena, field) : -1;
+    int i = field ? field_row(created, ctx->arena, field) : -1;
     if (i >= 0) {
         created_field_gets(created, i,
                            node_is(right, "object_creation_expression")
@@ -4060,35 +4061,88 @@ static void created_field_assigned(PHPLSPContext *ctx, php_class_fields_t *creat
     }
 }
 
+/* Source ranges whose properties are being assigned: the list on the left of an
+ * assignment, the target of a foreach. A range may still lie ahead (the values
+ * of the foreach come first), and ranges lie apart or inside each other. */
+typedef struct {
+    uint32_t (*items)[2];
+    int count;
+    int cap;
+} php_target_ranges_t;
+
+static void push_target_range(PHPLSPContext *ctx, php_target_ranges_t *ranges, TSNode target) {
+    enum { FIRST_CAP = 8, GROWTH = 2 };
+    if (ts_node_is_null(target))
+        return;
+    if (ranges->count == ranges->cap) {
+        int cap = ranges->cap ? ranges->cap * GROWTH : FIRST_CAP;
+        uint32_t (*items)[2] = cbm_arena_alloc(ctx->arena, (size_t)cap * sizeof(*items));
+        if (!items)
+            return;
+        if (ranges->count > 0)
+            memcpy(items, ranges->items, (size_t)ranges->count * sizeof(*items));
+        ranges->items = items;
+        ranges->cap = cap;
+    }
+    ranges->items[ranges->count][0] = ts_node_start_byte(target);
+    ranges->items[ranges->count++][1] = ts_node_end_byte(target);
+}
+
+static bool in_target_range(php_target_ranges_t *ranges, TSNode n) {
+    uint32_t at = ts_node_start_byte(n);
+    while (ranges->count > 0 && ranges->items[ranges->count - 1][1] <= at)
+        ranges->count--;
+    for (int i = ranges->count - 1; i >= 0; i--) {
+        if (ranges->items[i][0] <= at && at < ranges->items[i][1])
+            return true;
+    }
+    return false;
+}
+
+/* What a foreach assigns: its second child, the first being the values. */
+static TSNode foreach_target(TSNode n) {
+    uint32_t count = ts_node_named_child_count(n);
+    bool values = false;
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode c = ts_node_named_child(n, i);
+        if (node_is(c, "comment"))
+            continue;
+        if (values)
+            return node_is(c, "compound_statement") ? (TSNode){0} : c;
+        values = true;
+    }
+    return (TSNode){0};
+}
+
 /* Every assignment to a created property in `method`, also through a list
- * (`[$this->a, $b] = ...`) and as the target of a foreach, without the
- * anonymous classes in it: their `$this` is another object. */
+ * (`[$this->a, $b] = ...`) and as the target of a foreach, and every reference
+ * to one (`$p = &$this->a`), through which anything may be put there. Without
+ * the anonymous classes in it: their objects are others. */
 static void created_fields_in_method(PHPLSPContext *ctx, php_class_fields_t *created,
                                      TSNode method) {
     TSNode body = ts_node_child_by_field_name(method, "body", 4);
-    if (ts_node_is_null(body))
+    if (ts_node_is_null(body) || created->count == 0)
         return;
     TSNode unknown = {0};
-    uint32_t list_start = 0; /* the list or the foreach target that is being assigned */
-    uint32_t list_end = 0;
+    php_target_ranges_t targets = {0};
     TSTreeCursor cur = ts_tree_cursor_new(body);
     for (bool more = true; more;) {
         TSNode n = ts_tree_cursor_current_node(&cur);
-        if (node_is(n, "assignment_expression") || node_is(n, "augmented_assignment_expression") ||
-            node_is(n, "reference_assignment_expression")) {
+        bool reference = node_is(n, "reference_assignment_expression");
+        if (reference || node_is(n, "assignment_expression") ||
+            node_is(n, "augmented_assignment_expression")) {
             TSNode left = ts_node_child_by_field_name(n, "left", 4);
-            created_field_assigned(ctx, created, left, ts_node_child_by_field_name(n, "right", 5));
-            if (node_is(left, "list_literal") || node_is(left, "array_creation_expression")) {
-                list_start = ts_node_start_byte(left);
-                list_end = ts_node_end_byte(left);
-            }
+            TSNode right = ts_node_child_by_field_name(n, "right", 5);
+            created_field_assigned(ctx, created, left, reference ? unknown : right);
+            if (reference)
+                created_field_assigned(ctx, created, right, unknown);
+            if (node_is(left, "list_literal") || node_is(left, "array_creation_expression"))
+                push_target_range(ctx, &targets, left);
         } else if (node_is(n, "foreach_statement")) {
-            TSNode target = ts_node_named_child(n, 1); /* foreach (<values> as <target>) */
-            if (!ts_node_is_null(target) && !node_is(target, "compound_statement")) {
-                list_start = ts_node_start_byte(target);
-                list_end = ts_node_end_byte(target);
-            }
-        } else if (ts_node_start_byte(n) >= list_start && ts_node_start_byte(n) < list_end) {
+            push_target_range(ctx, &targets, foreach_target(n));
+        } else if (node_is(n, "by_ref")) {
+            created_field_assigned(ctx, created, ts_node_named_child(n, 0), unknown);
+        } else if (node_is(n, "member_access_expression") && in_target_range(&targets, n)) {
             created_field_assigned(ctx, created, n, unknown);
         }
         if (!node_is(n, "declaration_list") && ts_tree_cursor_goto_first_child(&cur))

@@ -627,6 +627,28 @@ TEST(phplsp_constructor_new_yields_to_other_assignments_issue953) {
         "class WithTrait {\n    use SetL;\n    private $l;\n"
         "    public function __construct() { $this->l = new NullL(); }\n"
         "    public function run(): void { $this->l->log(); }\n}\n"
+        "class Immutable {\n    private $l;\n"
+        "    public function __construct() { $this->l = new NullL(); }\n"
+        "    public function withL($a) { $new = clone $this; $new->l = $a; return $new; }\n"
+        "    public function run(): void { $this->l->log(); }\n}\n"
+        "class Made {\n    private $l;\n"
+        "    public function __construct() { $this->l = new NullL(); }\n"
+        "    public static function make($a) { $self = new self(); $self->l = $a; return $self; }\n"
+        "    public function run(): void { $this->l->log(); }\n}\n"
+        "class Referred {\n    private $l;\n"
+        "    public function __construct() { $this->l = new NullL(); }\n"
+        "    public function set($a) { $p = &$this->l; $p = $a; }\n"
+        "    public function run(): void { $this->l->log(); }\n}\n"
+        "class Ranges {\n    private $a; private $b; private $c;\n"
+        "    public function __construct() { $this->a = new NullL(); $this->b = new NullL();\n"
+        "        $this->c = new NullL(); }\n"
+        "    public function one($v) { foreach (array_map(function ($p) { [$m, $n] = $p;\n"
+        "        return $m; }, $v) as $this->a) { $x = 1; } }\n"
+        "    public function two($v, $q) { [$q[([$z] = $v)[0]], $this->b] = $v; }\n"
+        "    public function three($v) { foreach (/* all */ $v as $this->c) { $x = 1; } }\n"
+        "    public function callA(): void { $this->a->log(); }\n"
+        "    public function callB(): void { $this->b->log(); }\n"
+        "    public function callC(): void { $this->c->log(); }\n}\n"
         "class Shared {\n    protected $l; public $p;\n"
         "    public function __construct() { $this->l = new NullL(); $this->p = new NullL(); }\n"
         "    public function run(): void { $this->l->log(); }\n"
@@ -644,7 +666,9 @@ TEST(phplsp_constructor_new_yields_to_other_assignments_issue953) {
     static const char *const untyped[] = {"Setter.run",   "Other.run",   "Listed.run",
                                           "Listed.runM",  "Doc.runMany", "Doc.runEmpty",
                                           "FromTrait.run", "WithTrait.run", "Shared.run",
-                                          "Shared.runP",  "Each.run",     "Each.runM"};
+                                          "Shared.runP",  "Each.run",     "Each.runM",
+                                          "Immutable.run", "Made.run",    "Referred.run",
+                                          "Ranges.callA", "Ranges.callB", "Ranges.callC"};
     for (size_t i = 0; i < sizeof(untyped) / sizeof(untyped[0]); i++) {
         ASSERT(find_resolved(r, untyped[i], "NullL.log") < 0);
         ASSERT(find_resolved(r, untyped[i], "FileL.log") < 0);
@@ -673,6 +697,7 @@ TEST(phplsp_property_var_comment_names_one_known_class_issue953) {
         {"/**\n     * The store.\n     * @var\tRepo\n     */", "Repo.find"},
         {"/** See @variant Other, @var Repo */", "Repo.find"},
         {"/** @var Imported */", "Vendor.Imported.find"},
+        {"/** @var \\Vendor\\Thing */", "Vendor.Thing.find"},
         {"/** @var MockObject|Repo */", NULL},
         {"/** @var Repo|Other */", NULL},
         {"/** @var Repo[] */", NULL},
