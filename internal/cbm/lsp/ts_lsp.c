@@ -2272,13 +2272,26 @@ static const CBMRegisteredFunc *ts_lookup_namespace_call(TSLSPContext *ctx, cons
          * is not taken for it, nor one that it keeps to itself: the member can be a
          * base's. A namespace import is the module, and an object's functions are
          * registered as the module's: both look there. So does a function, which has no
-         * members but those set on it (`query.live = live`). */
+         * members but those set on it (`query.live = live`), and the name of an
+         * interface, which is no value: a namespace of that name can be meant, whose
+         * functions are its members, or an object. */
         const char *own_qn =
             ts_is_namespace_import(ctx, object_name)
                 ? NULL
                 : ts_import_symbol_qn(ctx, import_module, ts_import_export_name(ctx, object_name));
-        if (own_qn && cbm_registry_lookup_type(ctx->registry, own_qn))
-            return ts_lookup_symbol_for_call(ctx, own_qn, method_name, args);
+        const CBMRegisteredType *own =
+            own_qn ? cbm_registry_lookup_type(ctx->registry, own_qn) : NULL;
+        const CBMRegisteredFunc *member =
+            own ? ts_lookup_symbol_for_call(ctx, own_qn, method_name, args) : NULL;
+        if (own && (member || !own->is_interface))
+            return member;
+        if (own && strcmp(own_qn, import_module) == 0) {
+            /* Under another name the import holds the interface, not its module. */
+            const char *dot = strrchr(import_module, '.');
+            import_module =
+                dot ? cbm_arena_strndup(ctx->arena, import_module, (size_t)(dot - import_module))
+                    : import_module;
+        }
         return ts_lookup_symbol_for_call(ctx, import_module, method_name, args);
     }
     /* TypeScript namespaces are module-like lexical scopes. Inside `namespace
@@ -3711,6 +3724,8 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
          * when unresolved so member names never bind across unrelated modules. */
         const CBMType *recv = ts_eval_expr_type(ctx, obj);
         const CBMRegisteredFunc *f = ts_lookup_method_for_call(ctx, recv, mname, empty_args);
+        if (f && (f->flags & CBM_FUNC_FLAG_SIGNATURE) && ts_names_no_typed_value(ctx, obj))
+            f = NULL; /* as for a call: the name of an interface is no value of it */
         if (f) {
             ts_emit_resolved_call_at(ctx, f->qualified_name, "lsp_ts_method", 0.95f, tag);
             return;

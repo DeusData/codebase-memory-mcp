@@ -2518,6 +2518,67 @@ TEST(lrp_ts_element_of_a_module_named_like_a_function) {
     PASS();
 }
 
+/* An interface beside an object of its name (`interface Logger`, `const Logger = {..}`):
+ * `Logger.create()` is the object's function, and a value of type Logger has the
+ * interface's member, whatever name either is imported under. The name of an interface
+ * alone has no part for an element; a value of it has. */
+TEST(lrp_ts_interface_beside_an_object_of_its_name) {
+#define LRP_IF "export interface Logger { create(): number }\n"
+#define LRP_OBJ "export const Logger = { create() { return 1; } };\n"
+    static const LRP_File f[] = {
+        {"src/one.ts", LRP_IF LRP_OBJ},
+        {"src/two.ts", LRP_OBJ LRP_IF},
+        {"src/dflt.ts", "export default interface Port { open(): number }\n"},
+        {"src/ui.ts", "export interface UI { Part(): any }\n"},
+        {"src/kit.tsx", "export interface Kit { Part(): any }\n"
+                        "export const Kit = { Part() { return <i />; } };\n"},
+        {"src/index.ts", "export { Logger as One } from './one';\n"
+                         "export { Logger as Two } from './two';\n"
+                         "export { default as Port } from './dflt';\n"
+                         "export { UI as Look, UI } from './ui';\n"},
+        {"src/direct.ts", "import { Logger } from './one';\n"
+                          "import { Logger as L } from './two';\n"
+                          "export function a() { return Logger.create(); }\n"
+                          "export function b() { return L.create(); }\n"
+                          "export function c(x: Logger) { return x.create(); }\n"
+                          "export function d(x: L) { return x.create(); }\n"},
+        {"src/through.ts", "import { One, Two as T, Port as P } from './index';\n"
+                           "export function a() { return One.create(); }\n"
+                           "export function b() { return T.create(); }\n"
+                           "export function c(x: One) { return x.create(); }\n"
+                           "export function d(x: T) { return x.create(); }\n"
+                           "export function e(x: P) { return x.open(); }\n"},
+        {"src/shown.tsx", "import { Look, UI } from './index';\n"
+                          "import { Kit } from './kit';\n"
+                          "interface Own { Part(): any }\n"
+                          "export function a(ui: Look) { return <ui.Part />; }\n"
+                          "export function b() { return <UI.Part />; }\n"
+                          "export function c() { return <Own.Part />; }\n"
+                          "export function d() { return <Kit.Part />; }\n"},
+    };
+#undef LRP_IF
+#undef LRP_OBJ
+    static const lrp_reach_t rows[] = {
+        {"direct.a", "src.one.create", "one.Logger.create", NULL},
+        {"direct.b", "src.two.create", "two.Logger.create", NULL},
+        {"direct.c", "one.Logger.create", "src.one.create", NULL},
+        {"direct.d", "two.Logger.create", "src.two.create", NULL},
+        {"through.a", "src.one.create", "one.Logger.create", NULL},
+        {"through.b", "src.two.create", "two.Logger.create", NULL},
+        {"through.c", "one.Logger.create", "src.one.create", NULL},
+        {"through.d", "two.Logger.create", "src.two.create", NULL},
+        {"through.e", "dflt.Port.open", NULL, NULL},
+        {"shown.a", "ui.UI.Part", NULL, NULL},
+        {"shown.b", NULL, "UI.Part", NULL},
+        {"shown.c", NULL, "Own.Part", NULL},
+        {"shown.d", "src.kit.Part", "kit.Kit.Part", NULL},
+    };
+    ASSERT_EQ(lrp_reach_misses("ts/interface-object", f, (int)(sizeof(f) / sizeof(f[0])), rows,
+                               (int)(sizeof(rows) / sizeof(rows[0]))),
+              0);
+    PASS();
+}
+
 /* `Logger.create()` with a class Logger asks for a member of Logger. A free `create` in
  * the same file is none, imported directly or through an index. An object, a namespace
  * and a function, whose members are set on it, do give the functions of the file. */
@@ -3867,6 +3928,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_ts_import_under_another_name_is_the_definition);
     RUN_TEST(lrp_ts_function_named_like_its_file);
     RUN_TEST(lrp_ts_element_of_a_module_named_like_a_function);
+    RUN_TEST(lrp_ts_interface_beside_an_object_of_its_name);
     RUN_TEST(lrp_ts_member_of_an_import_is_not_its_neighbour);
 
     /* ── Java (lsp_cross NOT WIRED) — S1 GREEN, S2–S8 RED reproductions ── */
