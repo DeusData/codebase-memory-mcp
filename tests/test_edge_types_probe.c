@@ -887,7 +887,8 @@ TEST(calls_jsx_whatever_the_path_reminds_of) {
 }
 
 /* What hides the component: an element of a parameter, of a name out of a pattern and of a
- * loop's variable is none of the component that has the name in the file or its imports. */
+ * loop's variable is none of the component that has the name in the file or its imports. The
+ * plain call of a loop's variable stays what it was, and no method of its name is meant. */
 TEST(calls_jsx_not_of_a_hidden_component) {
 #define ET_ICONS "import { Icon, Plus } from './ui';\nimport * as Ui from './ui';\n"
     static const EtFile files[] = {
@@ -912,7 +913,11 @@ TEST(calls_jsx_not_of_a_hidden_component) {
                                "try { go(); } catch (Icon) { mount(<Icon />); }\n"},
         {"named.tsx", ET_ICONS "export const a = list.map((p: Icon) => <Icon />);\n"
                                "export const b = list.map((p: typeof Plus) => <Plus />);\n"
-                               "export function key({ Plus: x }: any) { return <Plus />; }\n"},
+                               "export function key({ Plus: x }: any) { return <Plus />; }\n"
+                               "export function late(l: any) {\n"
+                               "  for (const { i: I = Plus } of l) mount(<Plus i={I} />);\n}\n"},
+        {"kit.tsx", "export class Kit { Only() { return 1; } }\n"},
+        {"plain.tsx", "for (const Only of list) Only();\n"},
         {"seen.tsx", ET_ICONS "for (const x of list) mount(<Icon x={x} />);\n"
                               "export const a = list.map(({ x = 1 }) => <Ui.Plus x={x} />);\n"
                               "switch (kind) { case 1: mount(<Plus />); }\n"},
@@ -921,6 +926,7 @@ TEST(calls_jsx_not_of_a_hidden_component) {
     static const EtLink calls[] = {{"named.tsx", "named.tsx", "ui.tsx", "Icon"},
                                    {"named.tsx", "named.tsx", "ui.tsx", "Plus"},
                                    {"named.tsx", "key", "ui.tsx", "Plus"},
+                                   {"named.tsx", "late", "ui.tsx", "Plus"},
                                    {"seen.tsx", "seen.tsx", "ui.tsx", "Icon"},
                                    {"seen.tsx", "seen.tsx", "ui.tsx", "Plus"}};
     int ok = 1;

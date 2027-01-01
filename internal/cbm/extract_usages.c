@@ -2488,10 +2488,13 @@ static bool js_value_is_component(CBMExtractCtx *ctx, TSNode value, TSNode name)
     return false;
 }
 
-static const char *const js_patterns[] = {
-    "object_pattern",     "array_pattern",             "pair_pattern",
-    "assignment_pattern", "object_assignment_pattern", "rest_pattern",
-    NULL};
+static const char *const js_patterns[] = {"object_pattern",
+                                          "array_pattern",
+                                          "pair_pattern",
+                                          "assignment_pattern",
+                                          "object_assignment_pattern",
+                                          "rest_pattern",
+                                          NULL};
 
 static bool js_has_elements(const CBMExtractCtx *ctx) {
     return ctx->language == CBM_LANG_TSX || ctx->language == CBM_LANG_JAVASCRIPT;
