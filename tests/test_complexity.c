@@ -479,6 +479,44 @@ static int cx_build_tsspaces(const char *root, int k) {
     return ok ? 0 : -1;
 }
 
+/* One file with many imported classes and a call through each, where the module of the
+ * classes has a free function of that name. Looking all imports through for each call is
+ * imports x calls (~4 per doubling). */
+enum { CX_TSCLASSES_PER_K = 60 };
+static int cx_build_tsclasses(const char *root, int k) {
+    int classes = k * CX_TSCLASSES_PER_K;
+    size_t cap = (size_t)classes * 96 + 256;
+    char *lib = malloc(cap);
+    char *app = malloc(cap);
+    bool ok = lib && app;
+    size_t l = 0;
+    size_t a = 0;
+    if (ok) {
+        l = (size_t)snprintf(lib, cap, "export function make(): number {\n  return 1;\n}\n");
+    }
+    for (int j = 0; ok && j < classes; j++) {
+        l += (size_t)snprintf(lib + l, cap - l, "export class C%d {\n  own(): void {}\n}\n", j);
+        a += (size_t)snprintf(app + a, cap - a, "import { C%d } from './lib';\n", j);
+    }
+    if (ok) {
+        a += (size_t)snprintf(app + a, cap - a, "export function useAll(): void {\n");
+    }
+    for (int j = 0; ok && j < classes; j++) {
+        a += (size_t)snprintf(app + a, cap - a, "  C%d.make();\n", j);
+    }
+    if (ok) {
+        (void)snprintf(app + a, cap - a, "}\n");
+    }
+    char path[1200];
+    snprintf(path, sizeof(path), "%s/tsclasses/lib.ts", root);
+    ok = ok && th_write_file(path, lib) == 0;
+    snprintf(path, sizeof(path), "%s/tsclasses/app.ts", root);
+    ok = ok && th_write_file(path, app) == 0;
+    free(lib);
+    free(app);
+    return ok ? 0 : -1;
+}
+
 /* Corpus shape #4: a chain of TypeScript barrels entered at every level.
  * tschain/l0/index.ts star-exports base.ts, each tschain/lI/index.ts
  * star-exports the level below, and one importer per level imports baseFn
@@ -1444,6 +1482,21 @@ TEST(complexity_ts_namespace_members_take_one_walk) {
     /* every call is looked at, and no more than a few times */
     ASSERT_GTE(a.barrel_steps, (uint64_t)(CX_K_BASE * CX_TSSPACES_PER_K));
     ASSERT_TRUE(ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+TEST(complexity_ts_calls_on_imported_classes_look_imports_up_once) {
+    CxMetrics a = {0};
+    CxMetrics b = {0};
+    uint64_t w0 = cbm_registry_test_js_module_name_work();
+    ASSERT_EQ(cx_measure(cx_build_tsclasses, "cbm_cxclasses_a", "cbm_cxclasses_b", &a, &b), 0);
+    uint64_t work = cbm_registry_test_js_module_name_work() - w0;
+    /* both legs: each import and each call once */
+    uint64_t each = (uint64_t)3 * CX_K_BASE * CX_TSCLASSES_PER_K;
+    printf("    imported classes: %llu looked at, %llu imports\n", (unsigned long long)work,
+           (unsigned long long)each);
+    ASSERT_GTE(work, each); /* the calls reach the rule */
+    ASSERT_TRUE(work <= 3 * each);
     PASS();
 }
 
@@ -3168,6 +3221,7 @@ SUITE(complexity) {
     RUN_TEST(complexity_shared_package_growth_stays_linear);
     RUN_TEST(complexity_ts_shared_barrel_stays_linear);
     RUN_TEST(complexity_ts_namespace_members_take_one_walk);
+    RUN_TEST(complexity_ts_calls_on_imported_classes_look_imports_up_once);
     RUN_TEST(complexity_ts_barrel_chain_stays_linear);
     RUN_TEST(complexity_ts_barrels_share_a_star_target);
     RUN_TEST(complexity_ts_nested_barrels_times_names_stay_linear);

@@ -411,6 +411,10 @@ bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const
                                 const CBMFileResult *file, const cbm_gbuf_t *graph, const char *rel,
                                 const cbm_resolution_t *res, const char **keys, const char **vals,
                                 int count);
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+/* Imports and questions looked at to tell which names bind a whole module. */
+uint64_t cbm_registry_test_js_module_name_work(void);
+#endif
 /* JS/TS #3406: a bare callee a flat `const { m: c } = require('./x')` binds (in
  * `imports`) is member `m` of `x` or nothing. True when it claims the call, with
  * the answer in `res` (empty when the member is absent or `c` is shadowed). */

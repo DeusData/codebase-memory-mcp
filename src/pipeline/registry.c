@@ -638,12 +638,25 @@ static CBM_TLS CBMHashTable *_resolve_cache = NULL;
 static CBM_TLS const cbm_gbuf_t *_caller_graph = NULL;
 static CBM_TLS const char *_caller_file = NULL;
 
+/* JS/TS: the names by which the calling file's imports bind a whole module, built on the
+ * first question (js_import_is_module) and borrowed from the file's result. */
+static CBM_TLS CBMHashTable *_js_module_names = NULL;
+static CBM_TLS const CBMFileResult *_js_module_names_of = NULL;
+
+static void js_module_names_drop(void) {
+    cbm_ht_free(_js_module_names);
+    _js_module_names = NULL;
+    _js_module_names_of = NULL;
+}
+
 void cbm_registry_caller_file_begin(const cbm_gbuf_t *gbuf, const char *rel_path) {
+    js_module_names_drop();
     _caller_graph = rel_path ? gbuf : NULL;
     _caller_file = gbuf ? rel_path : NULL;
 }
 
 void cbm_registry_caller_file_end(void) {
+    js_module_names_drop();
     _caller_graph = NULL;
     _caller_file = NULL;
 }
@@ -3563,6 +3576,54 @@ static bool js_unbound_call_names_member(const cbm_registry_t *r, const CBMCall 
     return label && (strcmp(label, "Method") == 0 || strcmp(label, "Field") == 0);
 }
 
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+static _Atomic uint64_t g_js_module_name_work;
+uint64_t cbm_registry_test_js_module_name_work(void) {
+    return atomic_load_explicit(&g_js_module_name_work, memory_order_relaxed);
+}
+#define JS_MODULE_NAME_WORK() \
+    atomic_fetch_add_explicit(&g_js_module_name_work, 1, memory_order_relaxed)
+#else
+#define JS_MODULE_NAME_WORK() ((void)0)
+#endif
+
+static bool js_binds_module(const CBMImport *imp) {
+    return imp->local_name && !imp->is_default && (!imp->member || !imp->member[0]);
+}
+
+/* Whether an import of the file binds `local` to a whole module. Every import is looked at
+ * once per file, not once per call; outside of a declared calling file, or without memory,
+ * once per question. */
+static bool js_import_is_module(const CBMFileResult *file, const char *local) {
+    const CBMImportArray *imports = &file->imports;
+    JS_MODULE_NAME_WORK();
+    if (_caller_file && _js_module_names_of != file) {
+        js_module_names_drop();
+        _js_module_names = cbm_ht_create(CBM_SZ_16);
+        bool ok = _js_module_names != NULL;
+        for (int i = 0; ok && i < imports->count; i++) {
+            const CBMImport *imp = &imports->items[i];
+            JS_MODULE_NAME_WORK();
+            if (js_binds_module(imp)) {
+                cbm_ht_set(_js_module_names, imp->local_name, (void *)imp->local_name);
+                ok = cbm_ht_has(_js_module_names, imp->local_name);
+            }
+        }
+        _js_module_names_of = ok ? file : NULL;
+    }
+    if (_js_module_names_of == file) {
+        return cbm_ht_has(_js_module_names, local);
+    }
+    for (int i = 0; i < imports->count; i++) {
+        JS_MODULE_NAME_WORK();
+        if (js_binds_module(&imports->items[i]) &&
+            strcmp(imports->items[i].local_name, local) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* `Logger.create()` with the class Logger of the imported module: what the import map
  * finds beside Logger in that module is no member of it. */
 static bool js_names_neighbour(const cbm_registry_t *r, const CBMCall *call,
@@ -3584,14 +3645,8 @@ static bool js_names_neighbour(const cbm_registry_t *r, const CBMCall *call,
         (strncmp(res->qualified_name, own, (size_t)len) == 0 && res->qualified_name[len] == '.')) {
         return false;
     }
-    for (int i = 0; i < file->imports.count; i++) {
-        const CBMImport *imp = &file->imports.items[i];
-        if (imp->local_name && strcmp(imp->local_name, local) == 0 && !imp->is_default &&
-            (!imp->member || !imp->member[0])) {
-            return false; /* the module itself, under the name of something in it */
-        }
-    }
-    return true;
+    /* not for the module itself, under the name of something in it */
+    return !js_import_is_module(file, local);
 }
 
 /* A file-level match cannot see a shadowing local. A destructured member
