@@ -4338,7 +4338,7 @@ TEST(ei_py_edits_that_only_the_declared_text_shows) {
     static const EIDeclEdit edits[] = {
         {"import in a function of a file with a base", EI_PYLOCAL("Base"),
          EI_PYLOCAL("Other as Base"), true},
-        {"name of a global", EI_PYPLAIN("def g():\n    global Other\n    Base = 1"),
+        {"name of a global", EI_PYPLAIN("def g():\n    global Other\n    Other = 1"),
          EI_PYPLAIN("def g():\n    global Base\n    Base = 1"), true},
         {"name of a type parameter", EI_PYPLAIN("def g[T](y):\n    return y"),
          EI_PYPLAIN("def g[Base](y):\n    return y"), true},
