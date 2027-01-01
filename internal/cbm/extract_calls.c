@@ -303,6 +303,19 @@ static char *extract_callee_from_fields(CBMArena *a, TSNode node, const char *so
         if (strcmp(fk, "selector_expression") == 0) {
             return resolve_chained_selector(a, func_node, source);
         }
+        /* C# n?.Run() wraps the member binding in conditional_access_expression.
+         * The final binding is the invoked method, including in n?.Next?.Run(). */
+        if (lang == CBM_LANG_CSHARP && strcmp(fk, "conditional_access_expression") == 0) {
+            uint32_t count = ts_node_named_child_count(func_node);
+            TSNode binding = count ? ts_node_named_child(func_node, count - 1) : (TSNode){0};
+            if (!ts_node_is_null(binding) &&
+                strcmp(ts_node_type(binding), "member_binding_expression") == 0) {
+                TSNode method = ts_node_child_by_field_name(binding, TS_FIELD("name"));
+                if (!ts_node_is_null(method)) {
+                    return cbm_node_text(a, method, source);
+                }
+            }
+        }
         TSNode member = strcmp(fk, "field_expression") == 0
                             ? ts_node_child_by_field_name(func_node, TS_FIELD("field"))
                             : (TSNode){0};
