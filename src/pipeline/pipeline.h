@@ -560,6 +560,13 @@ bool cbm_perl_suppress_generic_match(bool is_perl, bool is_method, const char *c
 bool cbm_suppress_weak_member_match(bool enabled, bool is_method, const char *strategy);
 bool cbm_fsharp_suppress_dotnet_member(bool enabled, const char *callee_name, const char *strategy);
 
+/* The answer's label proves another kind than the call's syntax can name (a
+ * CBMCallForm): a Method or Field for `f()`, a Function for `$x->m()` and `X::m()` in
+ * PHP. False for every other label and for a call without a form. Asked of the name
+ * chain's answers only, never of an engine's. Both resolvers MUST apply it the same
+ * way, and look the label up only for a call that has a form. */
+bool cbm_call_names_other_kind(uint8_t call_form, const char *target_label);
+
 /* After an LSP answer that named the caller itself: true when the name
  * chain's answer (its strategy) is explained by an import, a qualified path,
  * scope rules or the receiver's declared type, or when the callee is written
