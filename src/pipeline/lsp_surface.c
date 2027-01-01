@@ -871,10 +871,8 @@ static bool surface_other_files_decide(int lang, const char *key) {
     if (strcmp(key, "emb") == 0 || strcmp(key, "fd") == 0) {
         return true;
     }
-    if (lang == CBM_LANG_PYTHON || lang == CBM_LANG_RUST) {
-        if (strcmp(key, "ty") == 0) {
-            return true;
-        }
+    if (lang == CBM_LANG_PYTHON) {
+        return strcmp(key, "ty") == 0;
     }
     return lang == CBM_LANG_RUST && (strcmp(key, "spt") == 0 || strcmp(key, "ret") == 0);
 }
@@ -1391,13 +1389,31 @@ static uint64_t surface_declared_rust(uint64_t hash, const CBMDefinition *d) {
     return surface_declared_text(hash, NULL);
 }
 
+/* Whether the file writes a name that another file decides: a base, a field's, a
+ * parameter's, a result's or a variable's type. Without one, an import inside a
+ * function is part of that function's body. */
+static bool surface_names_types(const CBMFileResult *result) {
+    bool named = result->field_types.count > 0;
+    for (int i = 0; i < result->defs.count && !named; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        named = (d->base_classes && d->base_classes[0]) || (d->return_type && d->return_type[0]) ||
+                (d->param_types && d->param_types[0]) ||
+                (d->type_facts && d->type_facts->value_type);
+        for (int p = 0; !named && d->signature_param_types && p < d->signature_param_count; p++) {
+            named = d->signature_param_types[p] && strcmp(d->signature_param_types[p], "?") != 0;
+        }
+    }
+    return named;
+}
+
 /* Python and Rust: the other inputs of the values a row leaves to other files.
  * Identities ("ty") read the names a class body or a function binds and the
  * type parameters (CBMDefTypeFacts); bases, field types and Rust signature
  * types resolve through the imports, all of them, also the ones only an
- * annotation uses. Imports without their place in the file; no parameter
- * names, no default values. */
+ * annotation uses. Imports without their place in the file; one inside a function
+ * only where the file names a type; no parameter names, no default values. */
 static uint64_t surface_declared_inputs(uint64_t hash, const CBMFileResult *result) {
+    bool names_types = surface_names_types(result);
     for (int i = 0; i < result->defs.count; i++) {
         const CBMDefinition *d = &result->defs.items[i];
         const CBMDefTypeFacts *f = d->type_facts;
@@ -1410,6 +1426,9 @@ static uint64_t surface_declared_inputs(uint64_t hash, const CBMFileResult *resu
     }
     for (int i = 0; i < result->imports.count; i++) {
         const CBMImport *imp = &result->imports.items[i];
+        if (imp->function_scope && !names_types) {
+            continue;
+        }
         hash = surface_declared_text(hash, imp->local_name);
         hash = surface_declared_text(hash, imp->module_path);
         hash = surface_declared_text(hash, imp->member);

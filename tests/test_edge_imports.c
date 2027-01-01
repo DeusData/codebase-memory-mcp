@@ -4232,6 +4232,44 @@ TEST(ei_rust_every_change_that_importers_see_counts) {
     PASS();
 }
 
+/* Edits that no other value of the row shows: each changes what a call in app.py
+ * reaches. */
+TEST(ei_py_edits_that_only_the_declared_text_shows) {
+#define EI_PYLOCAL(imported)                                                        \
+    "class E(Base):\n    part: Base\n\n\ndef f():\n    from .base import " imported \
+    "\n    return Base()\n"
+#define EI_PYPLAIN(more) \
+    "from .base import Base, Other\n\n\ndef f(x: Base) -> Base:\n    return x\n\n\n" more "\n"
+#define EI_PYFIELD(type) \
+    "from typing import Optional\nfrom .base import Base, Other\n\n\nclass E:\n    part: " type "\n"
+    static const EIDeclEdit edits[] = {
+        {"import in a function of a file with a base", EI_PYLOCAL("Base"),
+         EI_PYLOCAL("Other as Base"), true},
+        {"name of a global", EI_PYPLAIN("def g():\n    global Other\n    Base = 1"),
+         EI_PYPLAIN("def g():\n    global Base\n    Base = 1"), true},
+        {"name of a type parameter", EI_PYPLAIN("def g[T](y):\n    return y"),
+         EI_PYPLAIN("def g[Base](y):\n    return y"), true},
+        {"class of an optional field", EI_PYFIELD("Optional[Base]"), EI_PYFIELD("Optional[Other]"),
+         true},
+        {"the same as a union", EI_PYFIELD("Base | None"), EI_PYFIELD("Other | None"), true},
+    };
+#undef EI_PYLOCAL
+#undef EI_PYPLAIN
+#undef EI_PYFIELD
+    static const EILangFile f[] = {
+        {"pkg/__init__.py", ""},
+        {"pkg/base.py", "class Base:\n    def go(self):\n        return 1\n\n\n"
+                        "class Other:\n    def go(self):\n        return 2\n"},
+        {"pkg/a.py", "VALUE = 1\n"},
+        {"pkg/app.py", "from .a import E, f\n\n\ndef run(e: E):\n    e.go()\n    e.part.go()\n"
+                       "    return f(1).go()\n"},
+    };
+    ASSERT_EQ(ei_declared_edits("py-declared", f, (int)(sizeof(f) / sizeof(f[0])), "pkg/a.py",
+                                edits, (int)(sizeof(edits) / sizeof(edits[0]))),
+              0);
+    PASS();
+}
+
 /* The same for types written through their module: a full index finds the class
  * by the imports, the update keeps `models.User` as spelled. A field whose type
  * names no class is in the row by its name. */
@@ -4295,6 +4333,7 @@ TEST(ei_py_edits_the_old_rule_passed_stay_body_edits) {
         {"parameter name", whole, "def f(z, y=1):\n    return z\n", false},
         {"default value", whole, "def f(x, y=2):\n    return x\n", false},
         {"comment", whole, "def f(x, y=1):  # a remark\n    return x\n", false},
+        {"import in a function", whole, "def f(x, y=1):\n    import os\n    return x\n", false},
         {"parameter annotation", whole, "def f(x: int, y=1):\n    return x\n", true},
     };
     static const EILangFile f[] = {
@@ -4387,7 +4426,7 @@ static int ei_every_value_counts(CBMLanguage lang, const char *path, const char 
 
 TEST(ei_py_rust_every_value_of_a_row_counts) {
     static const char *const py_hidden[] = {"emb", "fd", "ty", NULL};
-    static const char *const rs_hidden[] = {"emb", "fd", "ty", "spt", "ret", NULL};
+    static const char *const rs_hidden[] = {"emb", "fd", "spt", "ret", NULL};
     ASSERT_EQ(ei_every_value_counts(CBM_LANG_PYTHON, "a.py",
                                     "from .base import Base\n\n\nclass E(Base):\n"
                                     "    part: Base\n\n    def go(self, x: Base) -> Base:\n"
@@ -6217,6 +6256,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_py_every_change_that_importers_see_counts);
     RUN_TEST(ei_rust_every_change_that_importers_see_counts);
     RUN_TEST(ei_py_types_through_a_module_count_as_written);
+    RUN_TEST(ei_py_edits_that_only_the_declared_text_shows);
     RUN_TEST(ei_py_edits_the_old_rule_passed_stay_body_edits);
     RUN_TEST(ei_py_rust_every_value_of_a_row_counts);
     RUN_TEST(ei_typescript_long_reexport_names_keep_whole_properties);
