@@ -3036,8 +3036,7 @@ static cyp_partial_t eval_condition(const cbm_condition_t *c, binding_t *b) {
         return partial_of(eval_exists_condition(c, b));
     }
 
-    bool null_func =
-        c->func && func_value_is_null(c->func, c->args, c->arg_count, c->variable, b);
+    bool null_func = c->func && func_value_is_null(c->func, c->args, c->arg_count, c->variable, b);
     const char *actual = null_func ? NULL : resolve_condition_value(c, b);
     /* coalesce(var.prop, literal) (#874): a missing/empty property value
      * falls back to the literal default before the operator runs. */
@@ -5928,8 +5927,7 @@ int cbm_cypher_cross_join_alloc(int bind_count, int extra_count, bool opt, size_
  * caller propagates that as a query error rather than silently skipping the
  * MATCH, which would return a wrong (short) result. */
 static int cross_join_nodes(const cbm_pattern_t *patn, binding_t **bindings, int *bind_count,
-                            cbm_node_t *extra_nodes, int extra_count, const char *nvar,
-                            bool opt) {
+                            cbm_node_t *extra_nodes, int extra_count, const char *nvar, bool opt) {
     size_t alloc_n = 0;
     if (cbm_cypher_cross_join_alloc(*bind_count, extra_count, opt, &alloc_n) != 0) {
         return CBM_NOT_FOUND; /* product overflows int/size_t: fail the query */
