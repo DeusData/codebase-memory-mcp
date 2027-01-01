@@ -907,13 +907,44 @@ const char *cbm_lsp_surface_go_handler_field_decline(const char *old_json, const
     return why;
 }
 
-/* A JS/TS row's key for the type names its file writes (surface_declared). */
+/* A JS/TS, Python or Rust row's key for the type names its file writes
+ * (surface_declared). */
 #define SURFACE_DECLARED "see"
 
-/* Whether the definitions of two rows are equal in everything but the two values
- * that other files decide: the bases ("emb") and the types of the fields ("fd").
- * A file read alone has a base as written and a field's type not at all;
- * SURFACE_DECLARED stands for both. */
+/* Whether `key` of a definition in language `lang` is a value that other files
+ * decide: the bases ("emb") and the types of the fields ("fd"), and where the
+ * language has them the declared-type identities ("ty"); for Rust also the types
+ * of a signature ("spt", "ret"), whose paths resolve through the project
+ * (pxc_rust_resolve_signature). A file read alone has them as written, or a
+ * field's type not at all; SURFACE_DECLARED stands for them. */
+static bool surface_other_files_decide(int lang, const char *key) {
+    if (strcmp(key, "emb") == 0 || strcmp(key, "fd") == 0) {
+        return true;
+    }
+    if (lang == CBM_LANG_PYTHON) {
+        return strcmp(key, "ty") == 0;
+    }
+    return lang == CBM_LANG_RUST && (strcmp(key, "spt") == 0 || strcmp(key, "ret") == 0);
+}
+
+/* Every key of `a`'s definition is in `b`'s with an equal value, but the values
+ * that other files decide. */
+static bool surface_def_within(yyjson_val *a, yyjson_val *b) {
+    int lang = (int)yyjson_get_int(yyjson_obj_get(a, "lg"));
+    yyjson_obj_iter it = yyjson_obj_iter_with(a);
+    yyjson_val *key;
+    while ((key = yyjson_obj_iter_next(&it))) {
+        const char *name = yyjson_get_str(key);
+        if (!surface_other_files_decide(lang, name) &&
+            !yyjson_equals(yyjson_obj_iter_get_val(key), yyjson_obj_get(b, name))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Whether the definitions of two rows are equal in everything but the values
+ * that other files decide (surface_other_files_decide). */
 static bool surface_same_defs(yyjson_val *old_defs, yyjson_val *new_defs) {
     bool same = yyjson_arr_size(old_defs) == yyjson_arr_size(new_defs);
     yyjson_arr_iter was = yyjson_arr_iter_with(old_defs);
@@ -921,14 +952,7 @@ static bool surface_same_defs(yyjson_val *old_defs, yyjson_val *new_defs) {
     yyjson_val *old_def;
     while (same && (old_def = yyjson_arr_iter_next(&was))) {
         yyjson_val *new_def = yyjson_arr_iter_next(&now);
-        same = yyjson_obj_size(old_def) == yyjson_obj_size(new_def);
-        yyjson_obj_iter it = yyjson_obj_iter_with(old_def);
-        yyjson_val *key;
-        while (same && (key = yyjson_obj_iter_next(&it))) {
-            const char *name = yyjson_get_str(key);
-            same = strcmp(name, "emb") == 0 || strcmp(name, "fd") == 0 ||
-                   yyjson_equals(yyjson_obj_iter_get_val(key), yyjson_obj_get(new_def, name));
-        }
+        same = surface_def_within(old_def, new_def) && surface_def_within(new_def, old_def);
     }
     return same;
 }
@@ -1395,16 +1419,92 @@ static uint64_t surface_declared_text(uint64_t hash, const char *text) {
     return XXH3_64bits_withSeed(text, strlen(text) + SKIP_ONE, hash);
 }
 
-/* What stands behind the two values of a JS/TS row that other files decide
+/* Rust: the types a definition writes in its signature, or a field's type,
+ * as written. A Rust row holds every one of them, resolved where the project
+ * knows the path (surface_other_files_decide). */
+static uint64_t surface_declared_rust(uint64_t hash, const CBMDefinition *d) {
+    if (d->label && strcmp(d->label, "Field") == 0) {
+        hash = surface_declared_text(hash, d->parent_class);
+        hash = surface_declared_text(hash, d->name);
+        return surface_declared_text(hash, d->return_type);
+    }
+    if (!d->return_type && !d->signature_param_types) {
+        return hash;
+    }
+    hash = surface_declared_text(hash, d->qualified_name);
+    hash = surface_declared_text(hash, d->return_type);
+    for (int p = 0; d->signature_param_types && p < d->signature_param_count; p++) {
+        hash = surface_declared_text(hash, d->signature_param_types[p]);
+    }
+    return surface_declared_text(hash, NULL);
+}
+
+/* Whether the file writes a name that another file decides: a base, a field's, a
+ * parameter's, a result's or a variable's type. Without one, an import inside a
+ * function is part of that function's body. */
+static bool surface_names_types(const CBMFileResult *result) {
+    bool named = result->field_types.count > 0;
+    for (int i = 0; i < result->defs.count && !named; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        named = (d->base_classes && d->base_classes[0]) || (d->return_type && d->return_type[0]) ||
+                (d->param_types && d->param_types[0]) ||
+                (d->type_facts && d->type_facts->value_type);
+        for (int p = 0; !named && d->signature_param_types && p < d->signature_param_count; p++) {
+            named = d->signature_param_types[p] && strcmp(d->signature_param_types[p], "?") != 0;
+        }
+    }
+    return named;
+}
+
+/* Python and Rust: the other inputs of the values a row leaves to other files.
+ * Identities ("ty") read the names a class body or a function binds and the
+ * type parameters (CBMDefTypeFacts); bases, field types and Rust signature
+ * types resolve through the imports, all of them, also the ones only an
+ * annotation uses. Imports without their place in the file; one inside a function
+ * only where the file names a type; no parameter names, no default values. */
+static uint64_t surface_declared_inputs(uint64_t hash, const CBMFileResult *result) {
+    bool names_types = surface_names_types(result);
+    for (int i = 0; i < result->defs.count; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        const CBMDefTypeFacts *f = d->type_facts;
+        if (f && (f->class_bindings || f->global_names || f->type_params)) {
+            hash = surface_declared_text(hash, d->qualified_name);
+            hash = surface_declared_text(hash, f->class_bindings);
+            hash = surface_declared_text(hash, f->global_names);
+            hash = surface_declared_text(hash, f->type_params);
+        }
+    }
+    for (int i = 0; i < result->imports.count; i++) {
+        const CBMImport *imp = &result->imports.items[i];
+        if (imp->function_scope && !names_types) {
+            continue;
+        }
+        hash = surface_declared_text(hash, imp->local_name);
+        hash = surface_declared_text(hash, imp->module_path);
+        hash = surface_declared_text(hash, imp->member);
+        const char flags[] = {
+            (char)('0' + imp->is_default),     (char)('0' + imp->type_checking_only),
+            (char)('0' + imp->function_scope), (char)('0' + imp->local_name_synthesized),
+            (char)('a' + imp->kind),           '\0'};
+        hash = surface_declared_text(hash, flags);
+    }
+    return hash;
+}
+
+/* What stands behind the values of a row that other files decide
  * (surface_same_defs), as the source text has it: the bases of the definitions,
  * and for each field the name that the fold of the fields looks up
- * (pxc_field_items). Whether the name can be found is not asked here: a full index
- * finds `models.User` in ways that this file does not show. A field for which there
- * is no name to look up (`string`, a union) is in no row and counts for nothing.
- * The number is hashed with the row: a field that gets a class of another file for
- * its type is missing from the row of the file read alone, just as it was from the
- * stored one. */
-static uint64_t surface_declared(const CBMFileResult *result) {
+ * (pxc_field_items), JS/TS and Python each with its own annotation reader.
+ * Whether the name can be found is not asked here: a full index finds
+ * `models.User` in ways that this file does not show. A JS/TS field for which
+ * there is no name to look up (`string`, a union) is in no row and counts for
+ * nothing; a Python row holds it without a type, so it counts by its name. Rust:
+ * every field type and every type of a signature. Python and Rust also the other
+ * inputs of those values (surface_declared_inputs). The number is hashed with the
+ * row: a field that gets a class of another file for its type is missing from the
+ * row of the file read alone, just as it was from the stored one. Parameter names
+ * and default values are not in it. */
+static uint64_t surface_declared(const CBMFileResult *result, CBMLanguage language) {
     uint64_t hash = 0;
     for (int i = 0; i < result->defs.count; i++) {
         const CBMDefinition *d = &result->defs.items[i];
@@ -1412,16 +1512,24 @@ static uint64_t surface_declared(const CBMFileResult *result) {
             hash = surface_declared_text(hash, d->qualified_name);
             hash = surface_declared_text(hash, d->base_classes[b]);
         }
+        if (language == CBM_LANG_RUST) {
+            hash = surface_declared_rust(hash, d);
+        }
     }
-    if (result->field_types.count == 0) {
+    if (language == CBM_LANG_PYTHON || language == CBM_LANG_RUST) {
+        hash = surface_declared_inputs(hash, result);
+    }
+    if (result->field_types.count == 0 || language == CBM_LANG_RUST) {
         return hash;
     }
     CBMArena names;
     cbm_arena_init(&names);
     for (int i = 0; i < result->field_types.count; i++) {
         const CBMFieldType *field = &result->field_types.items[i];
-        const char *type = cbm_pxc_ts_annotation_type_name(&names, field->type_text);
-        if (type) {
+        const char *type = language == CBM_LANG_PYTHON
+                               ? cbm_pxc_py_annotation_type_name(&names, field->type_text)
+                               : cbm_pxc_ts_annotation_type_name(&names, field->type_text);
+        if (type || language == CBM_LANG_PYTHON) {
             hash = surface_declared_text(hash, field->class_qn);
             hash = surface_declared_text(hash, field->field_name);
             hash = surface_declared_text(hash, type);
@@ -1536,9 +1644,10 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
     }
     yyjson_mut_obj_add_val(doc, root, "reg", reg);
 
-    if (result && (language == CBM_LANG_JAVASCRIPT || language == CBM_LANG_TYPESCRIPT ||
-                   language == CBM_LANG_TSX)) {
-        yyjson_mut_obj_add_uint(doc, root, SURFACE_DECLARED, surface_declared(result));
+    if (result &&
+        (language == CBM_LANG_JAVASCRIPT || language == CBM_LANG_TYPESCRIPT ||
+         language == CBM_LANG_TSX || language == CBM_LANG_PYTHON || language == CBM_LANG_RUST)) {
+        yyjson_mut_obj_add_uint(doc, root, SURFACE_DECLARED, surface_declared(result, language));
     }
 
     /* VB.NET declared types the cross-file receiver resolution reads

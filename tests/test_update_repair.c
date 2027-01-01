@@ -1133,9 +1133,8 @@ TEST(update_repair_php_chain_of_parents_parallel) {
     PASS();
 }
 
-/* ── Python: no edit found that takes the repair route (removals,
- *    re-typed definitions and body edits rebuild in full), so the graph is
- *    compared whatever the route ─────────────────────────────────── */
+/* ── Python: a changed signature rebuilds in full, so the graph is compared
+ *    whatever the route ─────────────────────────────────────────── */
 
 static const ur_file_t py_files[] = {
     {"pkg/__init__.py", ""},
@@ -1164,6 +1163,93 @@ TEST(update_repair_python) {
 
 TEST(update_repair_python_parallel) {
     ASSERT_TRUE(ur_case_run(&py_case, true));
+    PASS();
+}
+
+/* ── Python and Rust: a comment and a statement in a body read one file again,
+ *    alone. Its bases, decorators and types come from other files or from the
+ *    file itself, under their own name or another ─────────────────── */
+
+#define UR_PY_OWN(tail)                                                                        \
+    "from .base import Base, deco\n\n\nclass Base:\n    def go(self):\n        return 9\n\n\n" \
+    "def deco(f):\n    return f\n\n\nclass Own(Base):\n    pass\n\n\n@deco\ndef by_own():\n"   \
+    "    return 1\n" tail
+#define UR_PY_RENAMED(body)                                                                       \
+    "from .base import Base as BB, deco as dd\nfrom . import base as b\n\n\nclass Renamed(BB):\n" \
+    "    part: b.Base\n\n    def run(self, other: b.Base):\n        " body                        \
+    "return other.go()\n\n\n@dd\ndef by_renamed():\n    return 1\n"
+static const ur_file_t py_body_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/base.py", "class Base:\n    def go(self):\n        return 1\n\n\ndef deco(f):\n"
+                    "    return f\n"},
+    {"pkg/own.py", UR_PY_OWN("")},
+    {"pkg/renamed.py", UR_PY_RENAMED("")},
+    {"pkg/app.py", "from .own import Own\nfrom .renamed import Renamed\n\n\n"
+                   "def run(o: Own, r: Renamed):\n    o.go()\n    return r.part.go()\n"},
+};
+static const char *const py_body_wanted[] = {
+    "CALLS urinc.pkg.app.run>urinc.pkg.base.Base.go\n",
+    "CALLS urinc.pkg.app.run>urinc.pkg.own.Base.go\n",
+    "DECORATES urinc.pkg.own.by_own>urinc.pkg.own.deco\n",
+    "DECORATES urinc.pkg.renamed.by_renamed>urinc.pkg.base.deco\n",
+    "INHERITS urinc.pkg.own.Own>urinc.pkg.own.Base\n",
+    "INHERITS urinc.pkg.renamed.Renamed>urinc.pkg.base.Base\n",
+    NULL};
+static const ur_case_t py_body_case = {py_body_files,
+                                       UR_COUNT(py_body_files),
+                                       "pkg/own.py",
+                                       UR_PY_OWN("# one more line\n"),
+                                       "pkg/pad%d.py",
+                                       "def pad%d():\n    return %d\n",
+                                       false,
+                                       py_body_wanted,
+                                       0};
+static const ur_file_t py_body_then = {"pkg/renamed.py", UR_PY_RENAMED("x = 1\n        ")};
+
+TEST(update_repair_python_body) {
+    ASSERT_TRUE(ur_case_run_ex(&py_body_case, &py_body_then, false, false));
+    PASS();
+}
+
+TEST(update_repair_python_body_parallel) {
+    ASSERT_TRUE(ur_case_run_ex(&py_body_case, &py_body_then, true, false));
+    PASS();
+}
+
+#define UR_RS_DEP(body)                                                                       \
+    "use crate::base::Shape as Sh;\nuse crate::base::Base;\n\npub struct Dep {\n"             \
+    "    pub part: Base,\n}\n\nimpl Sh for Dep {\n    fn area(&self) -> i32 {\n        " body \
+    "self.part.size()\n    }\n}\n"
+static const ur_file_t rust_body_files[] = {
+    {"Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"},
+    {"src/lib.rs", "pub mod app;\npub mod base;\npub mod dep;\n"},
+    {"src/base.rs", "pub trait Shape {\n    fn area(&self) -> i32;\n}\n\npub struct Base;\n"
+                    "impl Base {\n    pub fn size(&self) -> i32 {\n        1\n    }\n}\n"},
+    {"src/dep.rs", UR_RS_DEP("")},
+    {"src/app.rs", "use crate::dep::Dep;\n\npub fn run(d: &Dep) -> i32 {\n"
+                   "    d.part.size()\n}\n"},
+};
+static const char *const rust_body_wanted[] = {
+    "CALLS urinc.src.app.run>urinc.src.base.Base.size\n",
+    "IMPLEMENTS urinc.src.dep.Dep>urinc.src.base.Shape\n", NULL};
+static const ur_case_t rust_body_case = {rust_body_files,
+                                         UR_COUNT(rust_body_files),
+                                         "src/dep.rs",
+                                         UR_RS_DEP("// one more line\n        "),
+                                         "src/pad%d.rs",
+                                         "pub fn pad%d() -> i32 {\n    %d\n}\n",
+                                         false,
+                                         rust_body_wanted,
+                                         0};
+static const ur_file_t rust_body_then = {"src/dep.rs", UR_RS_DEP("let _x = 1;\n        ")};
+
+TEST(update_repair_rust_body) {
+    ASSERT_TRUE(ur_case_run_ex(&rust_body_case, &rust_body_then, false, false));
+    PASS();
+}
+
+TEST(update_repair_rust_body_parallel) {
+    ASSERT_TRUE(ur_case_run_ex(&rust_body_case, &rust_body_then, true, false));
     PASS();
 }
 
@@ -1458,4 +1544,8 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_csharp_parameters_parallel);
     RUN_TEST(update_repair_python);
     RUN_TEST(update_repair_python_parallel);
+    RUN_TEST(update_repair_python_body);
+    RUN_TEST(update_repair_python_body_parallel);
+    RUN_TEST(update_repair_rust_body);
+    RUN_TEST(update_repair_rust_body_parallel);
 }

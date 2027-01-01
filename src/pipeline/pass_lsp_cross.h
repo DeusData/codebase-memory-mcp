@@ -158,6 +158,12 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
  * project: NULL. */
 const char *cbm_pxc_ts_annotation_type_name(CBMArena *arena, const char *text);
 
+/* Python annotation text -> the one type name it declares, or NULL. Strips a
+ * string-literal forward reference and unwraps `Optional[X]`, `X | None` and
+ * `None | X`; anything else with brackets, commas or a real union (generics,
+ * Callable, Union[A, B]) names no single receiver type and is dropped. */
+const char *cbm_pxc_py_annotation_type_name(CBMArena *arena, const char *text);
+
 /* Detect TS dialect flags from a relative path. */
 void cbm_pxc_ts_modes(CBMLanguage lang, const char *rel_path, bool *out_js, bool *out_jsx,
                       bool *out_dts);
@@ -203,6 +209,11 @@ int cbm_pxc_build_calls_import_map(const cbm_gbuf_t *gbuf, const cbm_python_pack
 bool cbm_pxc_needs_lsp_map(CBMLanguage lang, const CBMFileResult *result);
 
 void cbm_pxc_free_import_map(const char **keys, const char **vals, int count);
+
+/* The module's own class `name`: the first in file order that the registry holds
+ * as a type, or NULL. */
+const char *cbm_pxc_python_own_class(const struct CBMPyBaseIndex *ix, const cbm_registry_t *reg,
+                                     const char *name);
 
 /* ── JS/TS barrel registry ──
  *

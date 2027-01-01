@@ -105,11 +105,13 @@ int cbm_lsp_surface_python_change(const char *old_json, const char *new_json);
  * 0 when both are absent or equal, -1 when either row is unreadable. */
 int cbm_lsp_surface_key_changed(const char *old_json, const char *new_json, const char *key);
 
-/* Whether two rows of one JS/TS file declare the same, though their hashes
- * differ: the closure plan reads a changed file alone, where the types that come
- * from other files have no resolved name, so after an edit of a body or a comment
- * its row is not the stored one. False for every other language, and when a row
- * cannot be read. */
+/* Whether two rows of one JS/TS, Python or Rust file declare the same, though
+ * their hashes differ: the closure plan reads a changed file alone, where the
+ * types that come from other files have no resolved name (a Python base is
+ * `Base`, where the stored row says `p.pkg.base.Base`; a Rust parameter type is
+ * written as in the source), so after an edit of a body or a comment its row is
+ * not the stored one. False for every other language, and when a row cannot be
+ * read. */
 bool cbm_lsp_surface_same_declarations(const char *old_json, const char *new_json);
 
 /* Why a repair cannot follow a change of a Go interface, or NULL when it can. A

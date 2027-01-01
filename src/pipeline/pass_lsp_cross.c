@@ -505,6 +505,25 @@ static const char *pxc_python_dotted_base_qn(const pxc_base_scope_t *bs, const c
     return NULL;
 }
 
+const char *cbm_pxc_python_own_class(const CBMPyBaseIndex *ix, const cbm_registry_t *reg,
+                                     const char *name) {
+    /* The base is spelled by its name: never a class only typed rules reach
+     * (cbm.h CBM_PROP_TYPED_ONLY), as in registry.c's sibling class-body base. */
+    const CBMDefinition *const *mods = NULL;
+    int n = cbm_py_base_index_module_defs(ix, name, &mods);
+    const CBMDefinition *pick = NULL;
+    for (int i = 0; i < n; i++) {
+        CBM_PY_BASE_VISIT(1);
+        const CBMDefinition *c = mods[i];
+        if ((!pick || c < pick) && c->label && strcmp(c->label, "Class") == 0 &&
+            !cbm_def_props_typed_only(c->extra_props) &&
+            cbm_label_is_type_like(cbm_registry_label_of(reg, c->qualified_name))) {
+            pick = c;
+        }
+    }
+    return pick ? pick->qualified_name : NULL;
+}
+
 /* Python: the binding a bare base `raw` of the class `d` reads, by
  * the one base-binding rule the per-file registration reads too
  * (cbm_py_base_binding, py_lsp.h). It decides only names the module also
@@ -528,23 +547,7 @@ static CBMPyBaseBinding pxc_python_base_binding(const pxc_base_scope_t *bs, cons
     const CBMPyNamespaceFact *import = NULL;
     CBMPyBaseBinding b = cbm_py_base_binding_ix(ix, d, raw, &import);
     if (b == CBM_PY_BASE_OWN_CLASS) {
-        /* The module's class of that name: the first in file order that the
-         * registry holds as a type. The base is spelled by its name: never a
-         * class only typed rules reach (cbm.h CBM_PROP_TYPED_ONLY), as in
-         * registry.c's sibling class-body base. */
-        const CBMDefinition *const *mods = NULL;
-        int n = cbm_py_base_index_module_defs(ix, raw, &mods);
-        const CBMDefinition *pick = NULL;
-        for (int i = 0; i < n; i++) {
-            CBM_PY_BASE_VISIT(1);
-            const CBMDefinition *c = mods[i];
-            if ((!pick || c < pick) && c->label && strcmp(c->label, "Class") == 0 &&
-                !cbm_def_props_typed_only(c->extra_props) &&
-                cbm_label_is_type_like(cbm_registry_label_of(bs->reg, c->qualified_name))) {
-                pick = c;
-            }
-        }
-        *own = pick ? pick->qualified_name : NULL;
+        *own = cbm_pxc_python_own_class(ix, bs->reg, raw);
     }
     return b;
 }
@@ -1953,7 +1956,7 @@ static cbm_type_scope_file_t *pxc_file_scope_begin(
  * string-literal forward reference and unwraps `Optional[X]`, `X | None` and
  * `None | X`; anything else with brackets, commas or a real union (generics,
  * Callable, Union[A, B]) names no single receiver type and is dropped. */
-static const char *pxc_py_annotation_type_name(CBMArena *arena, const char *text) {
+const char *cbm_pxc_py_annotation_type_name(CBMArena *arena, const char *text) {
     if (!text) {
         return NULL;
     }
@@ -5267,7 +5270,7 @@ typedef enum {
     PXC_FIELDS_DEFS,
     /* The file's annotated instance fields (CBMFileResult.field_types,
      * #1277), each annotation reduced to the one type it names
-     * (pxc_py_annotation_type_name) and resolved through the same registry,
+     * (cbm_pxc_py_annotation_type_name) and resolved through the same registry,
      * import map, weak-strategy and type-like vetoes as the file's base
      * classes (pxc_resolve_base_qn): a field whose type is not a
      * confidently-known project type is left out rather than guessed. Needs
@@ -6566,8 +6569,9 @@ static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_e
         if (!ft->class_qn || !cbm_ht_get(owners, ft->class_qn)) {
             continue;
         }
-        const char *name = e->field_type_name ? e->field_type_name(arena, ft->type_text)
-                                              : pxc_py_annotation_type_name(arena, ft->type_text);
+        const char *name = e->field_type_name
+                               ? e->field_type_name(arena, ft->type_text)
+                               : cbm_pxc_py_annotation_type_name(arena, ft->type_text);
         const char *qn = name ? pxc_resolve_base_qn(bs, name, module_qn, NULL) : NULL;
         /* Python: a field of another type is declared all the same, "name:". */
         if (!qn && bs->lang == CBM_LANG_PYTHON) {

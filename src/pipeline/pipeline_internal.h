@@ -1584,11 +1584,22 @@ typedef struct {
     const char **imp_vals;
     int imp_count;
     const cbm_php_vendor_names_t *php_vendor;
+    /* Python: what a base or a decorator reads where the class or function stands
+     * (cbm_py_base_index_new); NULL for the other languages. */
+    const struct CBMPyBaseIndex *py_names;
 } cbm_base_scope_t;
 
 int cbm_semantic_base_edges(const cbm_pipeline_ctx_t *ctx, cbm_gbuf_t *edges,
                             const CBMDefinition *def, const cbm_gbuf_node_t *node,
                             const cbm_base_scope_t *scope);
+
+/* Python: the module's own function or class that the decorator `name` of `def`
+ * is, when `res` took an import for it that an own definition has replaced. NULL:
+ * `res` stands. */
+const cbm_gbuf_node_t *cbm_semantic_own_decorator(const cbm_gbuf_t *gbuf,
+                                                  const cbm_base_scope_t *scope,
+                                                  const CBMDefinition *def, const char *name,
+                                                  const cbm_resolution_t *res);
 
 /* The IMPLEMENTS edge of a Rust `impl Trait for Type` written in file `rel`.
  * Such a block may stand in any file of the crate. Away from the type's file

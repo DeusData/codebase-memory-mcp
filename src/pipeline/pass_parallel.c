@@ -5270,11 +5270,15 @@ static void resolve_file_rw(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFi
 /* Resolve decorators → DECORATES edges for one definition. */
 static void resolve_def_decorators(resolve_ctx_t *rc, resolve_worker_state_t *ws,
                                    const CBMDefinition *def, const cbm_gbuf_node_t *node,
-                                   const char *mq, const char **ik, const char **iv, int ic,
-                                   CBMLanguage lang) {
+                                   const cbm_base_scope_t *scope) {
     if (!def->decorators) {
         return;
     }
+    const char *mq = scope->module_qn;
+    const char **ik = scope->imp_keys;
+    const char **iv = scope->imp_vals;
+    int ic = scope->imp_count;
+    CBMLanguage lang = scope->lang;
     for (int dc = 0; def->decorators[dc]; dc++) {
         char fn[CBM_SZ_256];
         extract_decorator_func(def->decorators[dc], fn, sizeof(fn));
@@ -5291,8 +5295,8 @@ static void resolve_def_decorators(resolve_ctx_t *rc, resolve_worker_state_t *ws
                 res = cbm_registry_resolve_lang(rc->registry, with_suffix, mq, ik, iv, ic, lang);
             }
         }
-        const cbm_gbuf_node_t *dn = NULL;
-        if (res.qualified_name && res.qualified_name[0] != '\0') {
+        const cbm_gbuf_node_t *dn = cbm_semantic_own_decorator(rc->main_gbuf, scope, def, fn, &res);
+        if (!dn && res.qualified_name && res.qualified_name[0] != '\0') {
             dn = cbm_gbuf_find_by_qn(rc->main_gbuf, res.qualified_name);
         }
         /* Qualified Rust proc-macro paths must not degrade to the decorated
@@ -5344,8 +5348,10 @@ static void resolve_file_semantic(resolve_ctx_t *rc, resolve_worker_state_t *ws,
                                   const char *module_qn, const char **imp_keys,
                                   const char **imp_vals, int imp_count,
                                   const cbm_php_vendor_names_t *php_vendor) {
+    CBMPyBaseIndex *py_names =
+        lang == CBM_LANG_PYTHON ? cbm_py_base_index_new(result, module_qn, rel) : NULL;
     const cbm_base_scope_t scope = {
-        &result->imports, rel, lang, module_qn, imp_keys, imp_vals, imp_count, php_vendor,
+        &result->imports, rel, lang, module_qn, imp_keys, imp_vals, imp_count, php_vendor, py_names,
     };
     for (int d = 0; d < result->defs.count; d++) {
         CBMDefinition *def = &result->defs.items[d];
@@ -5358,8 +5364,9 @@ static void resolve_file_semantic(resolve_ctx_t *rc, resolve_worker_state_t *ws,
         }
         ws->semantic_resolved +=
             cbm_semantic_base_edges(rc->pctx, ws->local_edge_buf, def, node, &scope);
-        resolve_def_decorators(rc, ws, def, node, module_qn, imp_keys, imp_vals, imp_count, lang);
+        resolve_def_decorators(rc, ws, def, node, &scope);
     }
+    cbm_py_base_index_free(py_names);
     for (int t = 0; t < result->impl_traits.count; t++) {
         CBMImplTrait *it = &result->impl_traits.items[t];
         if (!it->trait_name || !it->struct_name) {

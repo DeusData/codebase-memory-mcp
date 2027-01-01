@@ -8047,6 +8047,22 @@ CBMPyBaseBinding cbm_py_base_binding_ix(const CBMPyBaseIndex *ix, const CBMDefin
     return full ? py_ix_binding_full(full, d, bname, import) : CBM_PY_BASE_AS_BEFORE;
 }
 
+bool cbm_py_reads_own_def_ix(const CBMPyBaseIndex *ix, const CBMDefinition *d, const char *name) {
+    if (!ix || !ix->complete || !d || !d->qualified_name || !name || strchr(name, '.'))
+        return false;
+    const CBMPyBaseIndex *full = py_ix_full(ix);
+    const char *top = NULL;
+    bool in_function = false;
+    int pos = full ? py_ix_def_fact_pos(full, d, &top, &in_function) : -1;
+    int bound_at = -1;
+    int bindings = 0;
+    if (pos < 0 || !py_ix_binding_before(full, in_function ? full->r->py_namespace.count : pos,
+                                         name, &bound_at, &bindings))
+        return false;
+    return bound_at >= 0 && (!in_function || bindings == 1) &&
+           py_fact_is_def(&full->r->py_namespace.items[bound_at]);
+}
+
 CBMPyBaseBinding cbm_py_base_binding(const CBMFileResult *r, const CBMDefinition *d,
                                      const char *module_qn, const char *bname,
                                      const CBMPyNamespaceFact **import) {
