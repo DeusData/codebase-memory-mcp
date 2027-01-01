@@ -867,6 +867,8 @@ static const char *unsupported_clause_error(cbm_token_type_t type) {
         return "unsupported Cypher feature: YIELD clause";
     case TOK_CALL:
         return "unsupported Cypher feature: CALL clause (stored procedures not supported)";
+    case TOK_UNWIND:
+        return "unsupported Cypher feature: UNWIND clause";
     case TOK_FOREACH:
         return "unsupported Cypher feature: FOREACH clause";
     case TOK_MANDATORY:
@@ -1091,7 +1093,7 @@ bool cbm_query_binds_name(const cbm_query_t *q, const char *name, bool node_only
             }
         }
     }
-    return !node_only && q->unwind_alias && strcmp(q->unwind_alias, name) == 0;
+    return false;
 }
 
 /* Parse a bounded EXISTS predicate: EXISTS { (anchor)-[:TYPE]->() } — a
@@ -2102,53 +2104,6 @@ fail:
     return CBM_NOT_FOUND;
 }
 
-/* Parse UNWIND [...] AS var clause into query */
-static void parse_unwind_clause(parser_t *p, cbm_query_t *q) {
-    advance(p);
-    if (check(p, TOK_LBRACKET)) {
-        /* Literal list: [1, 2, 3] — collect as JSON array string */
-        advance(p);
-        char buf[CBM_SZ_2K] = "[";
-        int blen = SKIP_ONE;
-        /* snprintf returns the length it WOULD have written, so a single
-         * oversized token (string literals lex up to CBM_SZ_4K-1) can push
-         * blen past sizeof(buf). Clamp after every write and guard the raw
-         * buf[blen++] stores, mirroring format_collect_list(). */
-        const int cap = (int)sizeof(buf);
-        while (!check(p, TOK_RBRACKET) && !check(p, TOK_EOF)) {
-            if (blen > SKIP_ONE && blen < cap - SKIP_ONE) {
-                buf[blen++] = ',';
-            }
-            if (check(p, TOK_STRING)) {
-                blen += snprintf(buf + blen, (size_t)(cap - blen), "\"%s\"", peek(p)->text);
-                advance(p);
-            } else if (check(p, TOK_NUMBER)) {
-                blen += snprintf(buf + blen, (size_t)(cap - blen), "%s", peek(p)->text);
-                advance(p);
-            } else {
-                advance(p);
-            }
-            if (blen >= cap) {
-                blen = cap - SKIP_ONE;
-            }
-            match(p, TOK_COMMA);
-        }
-        expect(p, TOK_RBRACKET);
-        if (blen < cap - SKIP_ONE) {
-            buf[blen++] = ']';
-        }
-        buf[blen] = '\0';
-        q->unwind_expr = heap_strdup(buf);
-    } else if (check(p, TOK_IDENT)) {
-        q->unwind_expr = heap_strdup(advance(p)->text);
-    }
-    expect(p, TOK_AS);
-    const cbm_token_t *alias = expect(p, TOK_IDENT);
-    if (alias) {
-        q->unwind_alias = heap_strdup(alias->text);
-    }
-}
-
 /* Parse a chain of MATCH / OPTIONAL MATCH patterns into query.
  * Returns -1 on error (fills p->error). */
 static int parse_match_chain(parser_t *p, cbm_query_t *q, int *pat_cap) {
@@ -2182,12 +2137,6 @@ static int parse_post_where(parser_t *p, cbm_query_t *q, int *pat_cap) {
     if (parse_match_chain(p, q, pat_cap) < 0) {
         return CBM_NOT_FOUND;
     }
-    /* Check for unsupported keywords */
-    const char *unsup = unsupported_clause_error(peek(p)->type);
-    if (unsup) {
-        snprintf(p->error, sizeof(p->error), "%s", unsup);
-        return CBM_NOT_FOUND;
-    }
     /* Optional WITH clause (standalone, not STARTS WITH) */
     while (check(p, TOK_WITH) &&
            (p->pos < PAIR_LEN || p->tokens[p->pos - SKIP_ONE].type != TOK_STARTS)) {
@@ -2210,6 +2159,12 @@ static int parse_post_where(parser_t *p, cbm_query_t *q, int *pat_cap) {
         if (parse_where(p, &q->post_with_where) < 0) {
             return CBM_NOT_FOUND;
         }
+    }
+    /* Check for unsupported keywords */
+    const char *unsup = unsupported_clause_error(peek(p)->type);
+    if (unsup) {
+        snprintf(p->error, sizeof(p->error), "%s", unsup);
+        return CBM_NOT_FOUND;
     }
     /* Optional RETURN */
     if (parse_return(p, &q->ret) < 0) {
@@ -2242,10 +2197,6 @@ static int parse_query_block(parser_t *p, cbm_query_t **out) {
 
     cbm_query_t *q = calloc(CBM_ALLOC_ONE, sizeof(cbm_query_t));
     p->scope = q;
-
-    if (check(p, TOK_UNWIND)) {
-        parse_unwind_clause(p, q);
-    }
 
     bool first_optional = false;
     if (check(p, TOK_OPTIONAL)) {
@@ -2460,8 +2411,6 @@ void cbm_query_free(cbm_query_t *q) {
         }
         cbm_free(CBM_MEM_CLASS_OTHER, q->earlier_with);
         free_return_clause(q->ret);
-        safe_str_free(&q->unwind_expr);
-        safe_str_free(&q->unwind_alias);
         free(q);
         q = next;
     }
@@ -2992,47 +2941,85 @@ static bool eval_exists_condition(const cbm_condition_t *c, binding_t *b) {
     return c->negated ? !result : result;
 }
 
-/* a.x <op> b.y (#2591): the RHS operand is read from the same row. An unbound
- * RHS alias does not filter, like an unbound LHS. A missing (empty) property
- * on either side is NULL and the comparison is false, so two nodes that both
- * lack a property do not compare equal. */
-static bool eval_property_comparison(const cbm_condition_t *c, const char *actual, binding_t *b) {
+/* The value of a condition. UNKNOWN is openCypher's null: NOT keeps it, AND, OR
+ * and XOR follow the three-valued tables, and a row passes only on TRUE. */
+typedef enum { CYP_PARTIAL_FALSE = 0, CYP_PARTIAL_TRUE, CYP_PARTIAL_UNKNOWN } cyp_partial_t;
+
+static cyp_partial_t partial_of(bool value) {
+    return value ? CYP_PARTIAL_TRUE : CYP_PARTIAL_FALSE;
+}
+
+static bool partial_alias_unbound(binding_t *b, const char *alias) {
+    return alias && !binding_get(b, alias) && !binding_get_edge(b, alias);
+}
+
+/* Is a function's value null because of the variables it reads? One unbound
+ * argument is enough, except for coalesce, which skips null arguments. */
+static bool func_value_is_null(const cbm_condition_t *c, binding_t *b) {
+    if (c->arg_count == 0) {
+        return partial_alias_unbound(b, c->variable);
+    }
+    bool skips_null = strcmp(c->func, "coalesce") == 0;
+    for (int i = 0; i < c->arg_count; i++) {
+        bool null_arg = !c->args[i].literal && partial_alias_unbound(b, c->args[i].variable);
+        if (null_arg != skips_null) {
+            return null_arg;
+        }
+    }
+    return skips_null;
+}
+
+/* a.x <op> b.y (#2591): the RHS operand is read from the same row, and null when
+ * its alias is unbound. A missing (empty) property on either side makes the
+ * comparison false, so two nodes that both lack a property do not compare
+ * equal. */
+static cyp_partial_t eval_property_comparison(const cbm_condition_t *c, const char *actual,
+                                              binding_t *b) {
     cbm_condition_t rhs = {0};
     rhs.variable = c->rhs_variable;
     rhs.property = c->rhs_property;
     const char *expected = resolve_condition_value(&rhs, b);
     if (!expected) {
-        return true;
+        return CYP_PARTIAL_UNKNOWN;
     }
     if (actual[0] == '\0' || expected[0] == '\0') {
-        return false;
+        return CYP_PARTIAL_FALSE;
     }
     bool result = eval_comparison_op(c->op, actual, expected, true);
-    return c->negated ? !result : result;
+    return partial_of(c->negated ? !result : result);
 }
 
-/* Evaluate a WHERE condition against a binding */
-static bool eval_condition(const cbm_condition_t *c, binding_t *b) {
+/* Evaluate a WHERE condition against a binding. An alias without a value (an
+ * OPTIONAL MATCH that found nothing) is null: only IS NULL, IS NOT NULL and
+ * EXISTS have an answer for it. */
+static cyp_partial_t eval_condition(const cbm_condition_t *c, binding_t *b) {
     /* Label test: WHERE n:Label (#241) — compare the bound node's label
      * directly rather than a property value. */
     if (strcmp(c->op, "HAS_LABEL") == 0) {
+        if (partial_alias_unbound(b, c->variable)) {
+            return CYP_PARTIAL_UNKNOWN;
+        }
         cbm_node_t *n = binding_get(b, c->variable);
         bool result = n && n->label && c->value && strcmp(n->label, c->value) == 0;
-        return c->negated ? !result : result;
+        return partial_of(c->negated ? !result : result);
     }
 
     if (strcmp(c->op, "EXISTS") == 0) {
-        return eval_exists_condition(c, b);
+        return partial_of(eval_exists_condition(c, b));
     }
 
-    const char *actual = resolve_condition_value(c, b);
+    const char *actual = c->func && func_value_is_null(c, b) ? NULL : resolve_condition_value(c, b);
     /* coalesce(var.prop, literal) (#874): a missing/empty property value
      * falls back to the literal default before the operator runs. */
     if (c->coalesce_default && (!actual || actual[0] == '\0')) {
         actual = c->coalesce_default;
     }
     if (!actual) {
-        return true;
+        static const char *const null_op[2] = {"IS NULL", "IS NOT NULL"};
+        if (strcmp(c->op, "IS NULL") != 0 && strcmp(c->op, "IS NOT NULL") != 0) {
+            return CYP_PARTIAL_UNKNOWN;
+        }
+        return partial_of(strcmp(c->op, null_op[(int)c->negated]) == 0);
     }
 
     bool result;
@@ -3040,11 +3027,11 @@ static bool eval_condition(const cbm_condition_t *c, binding_t *b) {
     /* IS NULL / IS NOT NULL */
     if (strcmp(c->op, "IS NULL") == 0) {
         result = (actual[0] == '\0');
-        return c->negated ? !result : result;
+        return partial_of(c->negated ? !result : result);
     }
     if (strcmp(c->op, "IS NOT NULL") == 0) {
         result = (actual[0] != '\0');
-        return c->negated ? !result : result;
+        return partial_of(c->negated ? !result : result);
     }
 
     /* IN [...] */
@@ -3056,86 +3043,15 @@ static bool eval_condition(const cbm_condition_t *c, binding_t *b) {
                 break;
             }
         }
-        return c->negated ? !result : result;
+        return partial_of(c->negated ? !result : result);
     }
 
     if (c->rhs_variable) {
         return eval_property_comparison(c, actual, b);
     }
     result = eval_comparison_op(c->op, actual, c->value, false);
-    return c->negated ? !result : result;
+    return partial_of(c->negated ? !result : result);
 }
-
-/* Expression tree evaluator. Recurses into NOT and into the left operand of a
- * binary node; a chain of one operator is linked along the right child (see
- * expr_chain_link) and is walked here in a loop. */
-static bool eval_expr(const cbm_expr_t *e, binding_t *b) { // NOLINT(misc-no-recursion)
-    if (!e) {
-        return true;
-    }
-    if (e->type == EXPR_CONDITION) {
-        return eval_condition(&e->cond, b);
-    }
-    if (e->type == EXPR_NOT) {
-        return (!eval_expr(e->left, b)) != 0;
-    }
-    /* AND / OR / XOR. The nested form `a OP (b OP (c ...))` evaluates a, then
-     * b, then c, and AND/OR stop at the first operand that decides the result;
-     * the loop does exactly that, one link per iteration. A right child that
-     * is not a link of the same operator is the chain's last operand. */
-    const cbm_expr_type_t type = e->type;
-    bool acc = eval_expr(e->left, b);
-    const cbm_expr_t *rest = e->right;
-    for (;;) {
-        if ((type == EXPR_AND && !acc) || (type == EXPR_OR && acc)) {
-            return acc;
-        }
-        bool linked = rest && rest->type == type;
-        bool v = eval_expr(linked ? rest->left : rest, b);
-        /* AND reaches here only with acc true, OR only with acc false, so the
-         * combined value is v itself; XOR keeps the running parity. */
-        acc = (type == EXPR_XOR) ? (acc != v) : v;
-        if (!linked) {
-            return acc;
-        }
-        rest = rest->right;
-    }
-}
-
-/* Evaluate WHERE clause — uses expression tree if available, falls back to legacy */
-static bool eval_where(const cbm_where_clause_t *w, binding_t *b) {
-    if (!w) {
-        return true;
-    }
-    if (w->root) {
-        return eval_expr(w->root, b);
-    }
-
-    /* Legacy flat evaluation */
-    if (w->count == 0) {
-        return true;
-    }
-    bool is_and = (w->op && strcmp(w->op, "AND") == 0) != 0;
-    for (int i = 0; i < w->count; i++) {
-        bool r = eval_condition(&w->conditions[i], b);
-        if (is_and && !r) {
-            return false;
-        }
-        if (!is_and && r) {
-            return true;
-        }
-    }
-    return is_and;
-}
-
-/* Three-valued WHERE evaluation for the early (seed-row) pass in
- * execute_single: only the first MATCH alias is bound there, so a leaf on
- * any other alias is UNKNOWN rather than true. The two-valued evaluator
- * returns true for an unbound alias, which NOT / XOR then invert -- pruning
- * every seed before relationship expansion (distilled from PR #1245). The
- * full evaluation reruns after expansion (Step 3), so the early pass only has
- * to prune on a definite false. Allocation-free, O(expression nodes). */
-typedef enum { CYP_PARTIAL_FALSE = 0, CYP_PARTIAL_TRUE, CYP_PARTIAL_UNKNOWN } cyp_partial_t;
 
 static cyp_partial_t partial_and(cyp_partial_t l, cyp_partial_t r) {
     if (l == CYP_PARTIAL_FALSE || r == CYP_PARTIAL_FALSE) {
@@ -3153,25 +3069,26 @@ static cyp_partial_t partial_or(cyp_partial_t l, cyp_partial_t r) {
                                                               : CYP_PARTIAL_UNKNOWN;
 }
 
-static bool partial_alias_unbound(binding_t *b, const char *alias) {
-    return alias && !binding_get(b, alias) && !binding_get_edge(b, alias);
-}
-
-/* A condition is UNKNOWN while any alias it reads is not bound yet: its own
- * variable, the RHS of a property comparison (the b in a.x = b.y), and every
- * function argument's -- a func condition is filed under its first argument's
- * alias, so the b in coalesce(a.x, b.name) is only seen here. A literal-only
- * LHS has nothing to wait for. */
-static cyp_partial_t eval_condition_partial(const cbm_condition_t *c, binding_t *b) {
-    if (partial_alias_unbound(b, c->variable) || partial_alias_unbound(b, c->rhs_variable)) {
+/* `early` is the pass over the start nodes in execute_chunk: only the first
+ * MATCH alias is bound there, so a condition is UNKNOWN while any alias it reads
+ * is not bound YET, IS NULL included: its own variable, the RHS of a property
+ * comparison (the b in a.x = b.y), and every function argument's -- a func
+ * condition is filed under its first argument's alias, so the b in
+ * coalesce(a.x, b.name) is only seen here. A literal-only LHS has nothing to
+ * wait for. That pass prunes on a definite FALSE only (distilled from PR #1245);
+ * the full evaluation runs after the relationships are expanded, and there an
+ * unbound alias is null for good. */
+static cyp_partial_t eval_condition_partial(const cbm_condition_t *c, binding_t *b, bool early) {
+    if (early &&
+        (partial_alias_unbound(b, c->variable) || partial_alias_unbound(b, c->rhs_variable))) {
         return CYP_PARTIAL_UNKNOWN;
     }
-    for (int i = 0; i < c->arg_count; i++) {
+    for (int i = 0; early && i < c->arg_count; i++) {
         if (partial_alias_unbound(b, c->args[i].variable)) {
             return CYP_PARTIAL_UNKNOWN;
         }
     }
-    return eval_condition(c, b) ? CYP_PARTIAL_TRUE : CYP_PARTIAL_FALSE;
+    return eval_condition(c, b);
 }
 
 static cyp_partial_t partial_xor(cyp_partial_t l, cyp_partial_t r) {
@@ -3192,23 +3109,22 @@ static cyp_partial_t partial_combine(cbm_expr_type_t type, cyp_partial_t acc, cy
     return partial_xor(acc, v);
 }
 
-/* Same walk as eval_expr: recurses into NOT and into each operand, and follows
- * a chain of one operator (linked along the right child, see expr_chain_link)
- * in a loop, so a chain's length never becomes stack depth. This runs on every
- * seed row of execute_single, so it sees every WHERE chain the parser accepts.
+/* Expression tree evaluator: recurses into NOT and into each operand, and
+ * follows a chain of one operator (linked along the right child, see
+ * expr_chain_link) in a loop, so a chain's length never becomes stack depth.
  * The operands are read in the order of the nested form `a OP (b OP (c ...))`,
  * with its short-circuits: AND stops at the first definite false, OR at the
  * first definite true, and XOR reads every operand. */
 static cyp_partial_t eval_expr_partial(const cbm_expr_t *e, // NOLINT(misc-no-recursion)
-                                       binding_t *b) {
+                                       binding_t *b, bool early) {
     if (!e) {
         return CYP_PARTIAL_TRUE;
     }
     if (e->type == EXPR_CONDITION) {
-        return eval_condition_partial(&e->cond, b);
+        return eval_condition_partial(&e->cond, b, early);
     }
     if (e->type == EXPR_NOT) {
-        cyp_partial_t child = eval_expr_partial(e->left, b);
+        cyp_partial_t child = eval_expr_partial(e->left, b, early);
         if (child == CYP_PARTIAL_UNKNOWN) {
             return CYP_PARTIAL_UNKNOWN;
         }
@@ -3219,7 +3135,7 @@ static cyp_partial_t eval_expr_partial(const cbm_expr_t *e, // NOLINT(misc-no-re
      * operator is read as more links, which the operator's associativity
      * (three-valued as well) makes the same value. */
     const cbm_expr_type_t type = e->type;
-    cyp_partial_t acc = eval_expr_partial(e->left, b);
+    cyp_partial_t acc = eval_expr_partial(e->left, b, early);
     const cbm_expr_t *rest = e->right;
     for (;;) {
         if ((type == EXPR_AND && acc == CYP_PARTIAL_FALSE) ||
@@ -3227,7 +3143,7 @@ static cyp_partial_t eval_expr_partial(const cbm_expr_t *e, // NOLINT(misc-no-re
             return acc;
         }
         bool linked = rest && rest->type == type;
-        cyp_partial_t v = eval_expr_partial(linked ? rest->left : rest, b);
+        cyp_partial_t v = eval_expr_partial(linked ? rest->left : rest, b, early);
         acc = partial_combine(type, acc, v);
         if (!linked) {
             return acc;
@@ -3236,12 +3152,13 @@ static cyp_partial_t eval_expr_partial(const cbm_expr_t *e, // NOLINT(misc-no-re
     }
 }
 
-static cyp_partial_t eval_where_partial(const cbm_where_clause_t *w, binding_t *b) {
+/* Evaluate WHERE clause: uses the expression tree if available, falls back to legacy */
+static cyp_partial_t eval_where_partial(const cbm_where_clause_t *w, binding_t *b, bool early) {
     if (!w) {
         return CYP_PARTIAL_TRUE;
     }
     if (w->root) {
-        return eval_expr_partial(w->root, b);
+        return eval_expr_partial(w->root, b, early);
     }
     /* Legacy flat evaluation */
     if (w->count == 0) {
@@ -3250,7 +3167,7 @@ static cyp_partial_t eval_where_partial(const cbm_where_clause_t *w, binding_t *
     bool is_and = (w->op && strcmp(w->op, "AND") == 0) != 0;
     cyp_partial_t result = is_and ? CYP_PARTIAL_TRUE : CYP_PARTIAL_FALSE;
     for (int i = 0; i < w->count; i++) {
-        cyp_partial_t r = eval_condition_partial(&w->conditions[i], b);
+        cyp_partial_t r = eval_condition_partial(&w->conditions[i], b, early);
         result = is_and ? partial_and(result, r) : partial_or(result, r);
     }
     return result;
@@ -3644,7 +3561,7 @@ static const char *eval_case_expr(const cbm_case_expr_t *k, binding_t *b) {
         return "";
     }
     for (int i = 0; i < k->branch_count; i++) {
-        if (eval_expr(k->branches[i].when_expr, b)) {
+        if (eval_expr_partial(k->branches[i].when_expr, b, false) == CYP_PARTIAL_TRUE) {
             return k->branches[i].then_val ? k->branches[i].then_val : "";
         }
     }
@@ -3812,6 +3729,10 @@ static void process_edges(cbm_store_t *store, cbm_edge_t *edges, int edge_count,
     }
 }
 
+static bool rel_is_variable_length(const cbm_rel_pattern_t *rel) {
+    return rel->min_hops != SKIP_ONE || rel->max_hops != SKIP_ONE;
+}
+
 /* Expand variable-length relationship via BFS */
 /* Set when a variable-length hop range is clamped to the engine ceiling
  * during the CURRENT execution; cbm_cypher_execute turns it into
@@ -3954,7 +3875,7 @@ static void expand_pattern_rels(cbm_store_t *store, cbm_pattern_t *pat, binding_
         cbm_node_pattern_t *target_node = &pat->nodes[ri + SKIP_ONE];
         const char *to_var = target_node->variable ? target_node->variable : "_n_t";
 
-        bool is_variable_length = (rel->min_hops != SKIP_ONE || rel->max_hops != SKIP_ONE);
+        bool is_variable_length = rel_is_variable_length(rel);
 
         /* #1196: the hop's output buffer GROWS to hold every matched row —
          * the old bind_cap*10 ceiling silently dropped edges before WHERE and
@@ -5203,7 +5124,7 @@ static void filter_bindings_where(const cbm_where_clause_t *where, binding_t *vb
                                   int *vcount) {
     int kept = 0;
     for (int i = 0; i < *vcount; i++) {
-        if (eval_where(where, &vbindings[i])) {
+        if (eval_where_partial(where, &vbindings[i], false) == CYP_PARTIAL_TRUE) {
             if (kept != i) {
                 vbindings[kept] = vbindings[i];
             }
@@ -6566,7 +6487,7 @@ static int execute_chunk(cbm_store_t *store, cbm_query_t *q, const char *project
         binding_t b = {0};
         b.store = store;
         binding_take_node(&b, var_name, &nodes[i]);
-        bool pass = eval_where_partial(q->where, &b) != CYP_PARTIAL_FALSE;
+        bool pass = eval_where_partial(q->where, &b, true) != CYP_PARTIAL_FALSE;
         if (pass) {
             bindings[bind_count++] = b;
         } else {
@@ -6669,7 +6590,7 @@ static bool scope_holds(const char *const *names, int count, const char *want) {
     return false;
 }
 
-/* Every name the query's patterns declare, plus an UNWIND alias.
+/* Every name the query's patterns declare.
  * Answers -1 when there are more names than the cap holds. */
 static int collect_declared_names(const cbm_query_t *q, const char **out, int cap) {
     int n = 0;
@@ -6693,12 +6614,6 @@ static int collect_declared_names(const cbm_query_t *q, const char **out, int ca
                 out[n++] = var;
             }
         }
-    }
-    if (q->unwind_alias && !scope_holds(out, n, q->unwind_alias)) {
-        if (n >= cap) {
-            return -1;
-        }
-        out[n++] = q->unwind_alias;
     }
     return n;
 }
@@ -6772,8 +6687,8 @@ static char *var_capacity_error(const char *kind, int limit) {
  *
  * Refuse such a query instead, before any row is touched. Bounding the input
  * here is also what stops collect_declared_names below overflowing its array:
- * the patterns contribute at most CYP_MAX_VARS + CYP_MAX_EDGE_VARS names, plus
- * one UNWIND alias, which is well inside CYP_SCOPE_MAX_NAMES.
+ * the patterns contribute at most CYP_MAX_VARS + CYP_MAX_EDGE_VARS names,
+ * well inside CYP_SCOPE_MAX_NAMES.
  *
  * Counts DISTINCT variables across every pattern, because they all land in the
  * same binding: a multi-MATCH query shares one, and an OPTIONAL MATCH pattern
@@ -6823,6 +6738,120 @@ static char *check_pattern_var_capacity(const cbm_query_t *q) {
     return NULL;
 }
 
+/* ── The relationship of a variable-length path ──────────────────
+ *
+ * `-[r:CALLS*1..3]->` walks several relationships, so r is no single one: in
+ * openCypher it is a list, and the engine binds nothing to it. Every read of it
+ * used to answer without a word, and wrongly: r.confidence and type(r) were
+ * empty, count(r) was 0, and a WHERE on it kept every row or none. Refuse such a
+ * query instead. A name that is never read stays legal, and so does `*1..1`,
+ * which is one hop and binds r. */
+
+static bool cond_reads(const cbm_condition_t *c, const char *name) {
+    bool reads = (c->variable && strcmp(c->variable, name) == 0) ||
+                 (c->rhs_variable && strcmp(c->rhs_variable, name) == 0);
+    for (int i = 0; !reads && i < c->arg_count; i++) {
+        reads = c->args[i].variable && strcmp(c->args[i].variable, name) == 0;
+    }
+    return reads;
+}
+
+/* A chain of one operator is linked along the right child and followed in a
+ * loop, as in eval_expr_partial. */
+static bool expr_reads(const cbm_expr_t *e, const char *name) { // NOLINT(misc-no-recursion)
+    for (; e; e = e->right) {
+        if (e->type == EXPR_CONDITION) {
+            return cond_reads(&e->cond, name);
+        }
+        if (expr_reads(e->left, name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool where_reads(const cbm_where_clause_t *w, const char *name) {
+    bool reads = w && expr_reads(w->root, name);
+    for (int i = 0; w && !reads && i < w->count; i++) {
+        reads = cond_reads(&w->conditions[i], name);
+    }
+    return reads;
+}
+
+static bool item_reads(const cbm_return_item_t *item, const char *name) {
+    bool reads = !item->kase && item->variable && strcmp(item->variable, name) == 0;
+    for (int i = 0; !reads && i < item->arg_count; i++) {
+        reads = item->args[i].variable && strcmp(item->args[i].variable, name) == 0;
+    }
+    for (int i = 0; item->kase && !reads && i < item->kase->branch_count; i++) {
+        reads = expr_reads(item->kase->branches[i].when_expr, name);
+    }
+    return reads;
+}
+
+/* Does a WITH or RETURN read `name`? `*` reads every name, and a sort key does
+ * unless it is a column of the clause itself. */
+static bool clause_reads(const cbm_return_clause_t *rc, const char *name) {
+    bool reads = rc && rc->star;
+    for (int i = 0; rc && !reads && i < rc->count; i++) {
+        reads = item_reads(&rc->items[i], name);
+    }
+    size_t len = strlen(name);
+    for (int k = 0; rc && !reads && k < rc->order_key_count; k++) {
+        const char *key = rc->order_keys[k];
+        reads = strncmp(key, name, len) == 0 && (key[len] == '.' || key[len] == '\0') &&
+                cbm_with_sorts_unprojected(rc, key);
+    }
+    return reads;
+}
+
+/* Is `name` bound to one thing by another part of the patterns? */
+static bool pattern_binds_one(const cbm_query_t *q, const char *name) {
+    for (int pi = 0; pi < q->pattern_count; pi++) {
+        const cbm_pattern_t *pat = &q->patterns[pi];
+        for (int ni = 0; ni < pat->node_count; ni++) {
+            const char *var = pat->nodes[ni].variable;
+            if (var && strcmp(var, name) == 0) {
+                return true;
+            }
+        }
+        for (int ri = 0; ri < pat->rel_count; ri++) {
+            const cbm_rel_pattern_t *rel = &pat->rels[ri];
+            if (!rel_is_variable_length(rel) && rel->variable && strcmp(rel->variable, name) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Answers NULL, or a heap message naming the first such relationship. Only the
+ * first WITH reads the patterns; a later clause reads what it left behind. */
+static char *check_path_relationship_use(const cbm_query_t *q) {
+    const cbm_return_clause_t *reader = q->with_clause ? q->with_clause : q->ret;
+    if (q->earlier_with_count > 0) {
+        reader = q->earlier_with[0].clause;
+    }
+    for (int pi = 0; pi < q->pattern_count; pi++) {
+        for (int ri = 0; ri < q->patterns[pi].rel_count; ri++) {
+            const cbm_rel_pattern_t *rel = &q->patterns[pi].rels[ri];
+            const char *name = rel->variable;
+            if (!name || !rel_is_variable_length(rel) || pattern_binds_one(q, name) ||
+                !(where_reads(q->where, name) || clause_reads(reader, name))) {
+                continue;
+            }
+            char buf[CBM_SZ_512];
+            snprintf(buf, sizeof(buf),
+                     "unsupported Cypher feature: reading relationship '%s' of a variable-length "
+                     "path - use the nodes instead, match single hops (-[%s]->), or leave the "
+                     "name off",
+                     name, name);
+            return heap_strdup(buf);
+        }
+    }
+    return NULL;
+}
+
 /* Answers NULL when the query is fine, or a heap message naming the first
  * variable that is not in scope. Checks one query; the caller walks a UNION. */
 static char *check_projection_scope(const cbm_query_t *q) {
@@ -6831,6 +6860,10 @@ static char *check_projection_scope(const cbm_query_t *q) {
     char *capacity_err = check_pattern_var_capacity(q);
     if (capacity_err) {
         return capacity_err;
+    }
+    char *path_err = check_path_relationship_use(q);
+    if (path_err) {
+        return path_err;
     }
 
     const char *declared[CYP_SCOPE_MAX_NAMES];

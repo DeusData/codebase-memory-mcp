@@ -261,6 +261,7 @@ typedef struct {
     int max_access_depth;     // deepest chained member/subscript access (a.b.c.d)
     int linear_scan_in_loop;  // count of linear-scan calls (find/contains/indexOf) inside loops
     int alloc_in_loop;        // count of allocation/append calls inside loops
+    int orm_call_in_loop;     // count of ORM query calls inside loop bodies (N+1 queries)
     bool recursion_in_loop;   // a self-call occurs inside a loop body
     bool unguarded_recursion; // recursive with no self-call guarded by a conditional
     int lines;                // body line count
@@ -569,6 +570,32 @@ typedef struct {
  * mix with letters outside backquotes), so no other definition spells it. */
 #define CBM_SCALA_OBJECT_QN_SUFFIX "#object"
 
+/* The qualified name of a function that is a member of a JS/TS object literal
+ * (`{ run() {} }`, `{ run: () => {} }`) is `<scope QN>.<name>`, the scope being
+ * the module or a namespace, whatever object it stands in. Where several of one
+ * file share it, the last in the file keeps it and the n-th of the others is
+ * `<scope QN>.<name>#callback<n>`, counted from 1 in file order over all script
+ * blocks of a page: an ordinal, not a line, so moving lines above renames
+ * nothing. `name` and label stay, and the node carries CBM_PROP_TYPED_ONLY, so
+ * every lookup by name answers as if the last were the only one. The calls,
+ * references and writes in its body are its own.
+ *
+ * Limits: a declaration of that name in the same scope (`function run() {}`)
+ * shares the plain name with the last member, and the two are one node. A call
+ * to a member by its object (`one.run()`) is linked to the last member of that
+ * name.
+ *
+ * The TypeScript engine names the caller in each of these bodies by the shared
+ * name. Such a row belongs to a call or reference only at its exact source
+ * occurrence, which stands in one body (cbm_js_callback_shares_qn). */
+#define CBM_JS_CALLBACK_QN_SUFFIX "#callback"
+/* The length of the shared name in `qn`, or 0 when `qn` does not end in that
+ * suffix and an ordinal. A private method `#callback1` has no such ending: a '.'
+ * stands before its '#'. */
+size_t cbm_js_callback_base_len(const char *qn);
+/* True when `caller_qn` is `shared_qn` plus that suffix and an ordinal. */
+bool cbm_js_callback_shares_qn(const char *caller_qn, const char *shared_qn);
+
 /* Byte offsets are meaningful only within the source buffer that produced
  * them. C/C++/CUDA run both raw and preprocessed extraction passes, and those
  * buffers can contain unrelated occurrences at the same numeric span. */
@@ -614,6 +641,9 @@ typedef struct {
     uint8_t call_form : 2;               // CBMCallForm: the kind of declaration the call's
                                          // syntax can name. Set for PHP; OTHER for every other
                                          // language. Shares the byte of source_origin.
+    bool in_loop_body : 1;               // in the body of an enclosing loop. loop_depth also counts
+                                         // a loop's header: f in `for x in f():` has loop_depth 1
+                                         // and not this. Shares a byte to keep the record's size.
     bool is_method : 1;                  // method/member call with an UNRESOLVED receiver. Perl:
                                          // arrow/method call ($obj->m). TS/JS/TSX: member call
                                          // x.foo() whose receiver is not this/super. Python:
@@ -1843,7 +1873,19 @@ typedef struct {
      * js_base_consts), NULL until the first axios client asks. */
     struct CBMHashTable *js_base_consts;
     const char *cpp_namespace_names;
+    /* JS family: the functions of the file that are object members, by start
+     * byte, once the definitions walk is done; allocated in `scratch`. */
+    struct CBMJsCallback *js_callbacks;
+    int js_callback_count;
+    int js_callback_cap;
+    /* A page with several script blocks: the names of the members met so far
+     * (CBMHashTable), handed from block to block. NULL for a program of its own. */
+    void *js_callback_names;
 } CBMExtractCtx;
+
+/* The name of the object member `node` is, or NULL (extract_defs.c). The string
+ * is written in place when a later member of the file takes the plain name. */
+const char *cbm_js_callback_qn(const CBMExtractCtx *ctx, TSNode node);
 
 /* Internal configured-definition seams. No declarations pointer enters a result. */
 /* A configured test form the extractor cannot map degrades the FILE, not
@@ -1937,6 +1979,9 @@ void cbm_test_span_index_view(CBMTestSpanMap *map, CBMArena *a, TSNode root);
  * since reset. */
 void cbm_test_span_test_reset(void);
 uint64_t cbm_test_span_test_work(void);
+/* Object members settled, and steps of the lookup of their names. */
+void cbm_js_callback_test_reset(void);
+uint64_t cbm_js_callback_test_work(void);
 void cbm_test_span_test_count(uint64_t work);
 #endif
 
