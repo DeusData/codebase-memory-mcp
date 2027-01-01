@@ -415,9 +415,14 @@ bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const
  * from the file `target`, not through another one that passes it on. `local` is borrowed
  * until that file ends: the IMPORTS edges are looked through once for each name. */
 bool cbm_js_imports_straight_from(const char *project, const char *local, const char *target);
+/* Whether `res` found an object member by a name that does not say which object is meant
+ * (CBM_PROP_SHARED_MEMBER). */
+bool cbm_registry_shared_member_by_name(const cbm_registry_t *r, const cbm_gbuf_t *graph,
+                                        const cbm_resolution_t *res);
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
 /* Imports, IMPORTS edges and questions looked at by these two rules. */
 uint64_t cbm_registry_test_js_module_name_work(void);
+uint64_t cbm_registry_test_shared_member_work(void);
 #endif
 /* JS/TS #3406: a bare callee a flat `const { m: c } = require('./x')` binds (in
  * `imports`) is member `m` of `x` or nothing. True when it claims the call, with
@@ -3098,8 +3103,31 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      has the type that its `@var` or its constructor names (php_lsp.c, #953).
  *      An index built before holds the old routes and calls for its unchanged
  *      files, so it rebuilds once on upgrade.
+ *  107: Rust: a definition found by its name alone is no target where the syntax of
+ *      the call contradicts it: `x.f()` and `T::f()` have no edge to a free function
+ *      or a field, `f()` and `m::f()` none to a method or a field (extract_calls.c,
+ *      registry.c). An index built without this holds such edges for its unchanged
+ *      files, so it rebuilds once on upgrade.
+ *  108: JS and TS: a call, use or write found by name alone has no edge to an
+ *      object member whose name members of several objects of its file share and
+ *      nothing else in the file has (cbm.h CBM_PROP_SHARED_MEMBER). A call so
+ *      refused is in the unresolved calls of its file. An index built before has an
+ *      edge to the last of those members from its unchanged files, so it rebuilds
+ *      once on upgrade.
+ *  109: Rust: the engine walks the bodies that a trait gives its methods, so their calls
+ *      go by the types of their receivers (rust_lsp.c). An index built without this
+ *      holds name guesses for the trait bodies of its unchanged files, so it rebuilds
+ *      once on upgrade.
+ *  110: PHP: a class import names its class although another `use` of the file
+ *      cannot be placed; a parent is the class its own file names, also behind
+ *      a parent of a third file; and a property another type declares for its
+ *      readers has its declared type (php_lsp.c, extract_defs.c,
+ *      pass_lsp_cross.c). The stored surface of a PHP type holds the full names
+ *      of its bases and those property types. An index built without this lacks
+ *      the calls and these facts for its unchanged files, so it rebuilds once
+ *      on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 106 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 110 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -3343,7 +3371,11 @@ void cbm_pipeline_set_lsp_surfaces(cbm_pipeline_t *p, cbm_lsp_surface_row_t *row
 typedef struct {
     const char *candidate_qn;
     bool calls_emitted;
+    bool shared_member; /* refused: the name of several objects' members */
 } CBMCallEvidence;
+/* Add a row for every refused call (CBMCallEvidence.shared_member), which the engine has
+ * none for where the call stands outside of a function or in a file it does not read. */
+void cbm_pipeline_note_shared_member_calls(CBMFileResult *result, const CBMCallEvidence *evidence);
 void cbm_pipeline_record_unresolved_calls(cbm_pipeline_t *p, const char *rel_path,
                                           const CBMFileResult *result,
                                           const CBMCallEvidence *evidence);

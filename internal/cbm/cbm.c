@@ -5835,6 +5835,7 @@ static CBMFileResult *extract_file_ex_body(
     }
     cbm_test_declarations_finish(&ctx);
     cbm_extract_imports(&ctx);
+    cbm_js_settle_shared_members(&ctx);
     cbm_extract_python_namespace_facts(&ctx);
     // The scope facts (extract_scope.c) step on the unified walk's cursor: one
     // traversal of the tree for both. Begin reads the file's definitions and

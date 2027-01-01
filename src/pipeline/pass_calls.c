@@ -2073,9 +2073,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                             imp_count, cbm_pipeline_get_pkgmap(),
                                             cbm_pipeline_get_nsmap()) ||
         /* MUST match pass_parallel.c exactly. */
-        (call->call_form != CBM_CALL_FORM_OTHER &&
-         cbm_call_names_other_kind(call->call_form,
-                                   cbm_registry_label_of(ctx->registry, res.qualified_name))) ||
+        cbm_call_names_other_kind(ctx->registry, call, res.qualified_name) ||
         /* MUST match pass_parallel.c exactly. */
         (lang == CBM_LANG_PHP && cbm_suppress_weak_member_match(true, true, res.strategy) &&
          cbm_pipeline_lsp_index_php_receiver_unindexed(lsp_index, lsp_calls, call, ctx->registry,
@@ -2167,6 +2165,11 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
         drop_plain_call || cbm_python_suppress_guess_into_tests(
                                lang, cbm_pipeline_caller_is_test(source_node, rel, lang),
                                target_node->file_path, res.strategy);
+    /* Last: the record of a refused call is for one that no other rule drops. MUST match
+     * pass_parallel.c exactly. */
+    evidence->shared_member =
+        !drop_plain_call && cbm_registry_shared_member_by_name(ctx->registry, ctx->gbuf, &res);
+    drop_plain_call = drop_plain_call || evidence->shared_member;
     evidence->candidate_qn = target_node->qualified_name;
     evidence->calls_emitted |=
         emit_classified_edge(ctx, call, source_node, target_node, &res, module_qn, result, imp_keys,
@@ -2406,6 +2409,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         cbm_pipeline_external_import_index_free(&ext_imports);
         cbm_pipeline_lsp_index_free(&lsp_index);
 
+        cbm_pipeline_note_shared_member_calls(result, evidence);
         cbm_pipeline_record_unresolved_calls(ctx->pipeline, rel, result, evidence);
         cbm_free(CBM_MEM_CLASS_RESOLVE, evidence);
         free(module_qn);

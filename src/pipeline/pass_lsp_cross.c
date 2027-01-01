@@ -1781,7 +1781,9 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
         char *kinds = kinds_ok ? (char *)cbm_arena_alloc(arena, (size_t)(nb + nm + 2)) : NULL;
         if (all && kinds) {
             for (int i = 0; i < nb; i++) {
-                all[i] = src->base_classes[i];
+                /* A PHP base by its full name (`\A\B`): the namespace and the
+                 * `use` aliases that give the spelling its meaning stay behind. */
+                all[i] = facts->base_fqns ? facts->base_fqns[i] : src->base_classes[i];
                 kinds[i] = facts->base_kinds[i];
             }
             for (int i = 0; i < nm; i++) {
@@ -1861,6 +1863,8 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
         /* A method without a body: a trait's is a requirement to the member
          * lookup (member_walk.h). */
         dst->is_abstract = src->is_abstract;
+        dst->field_defs =
+            facts && facts->php_fields ? cbm_arena_strdup(arena, facts->php_fields) : NULL;
     }
     if (lang == CBM_LANG_RUBY) {
         dst->is_singleton = src->is_singleton;
@@ -1872,6 +1876,7 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
     if (lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX) {
         dst->is_getter = src->is_getter;
         dst->is_setter = src->is_setter;
+        dst->shared_member = cbm_props_have(src->extra_props, CBM_PROP_SHARED_MEMBER);
         /* A member declared without a body: the TS resolver reaches it through
          * a receiver of its owner's type only (CBM_FUNC_FLAG_SIGNATURE). */
         dst->is_abstract = src->is_abstract;

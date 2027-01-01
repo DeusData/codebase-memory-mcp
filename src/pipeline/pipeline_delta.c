@@ -1454,7 +1454,10 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
      * re-resolved caller that imports it takes its URL from them.
      *
      * And the type of a Go field that may hold an HTTP handler: a re-resolved
-     * route finds its handler by it (go_handler_field). */
+     * route finds its handler by it (go_handler_field).
+     *
+     * And the mark of an object member that no lookup by name finds
+     * (CBM_PROP_SHARED_MEMBER), which the registry seed reads back. */
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(
             db,
@@ -1516,7 +1519,10 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
             "\":\"true\"'"
             " ELSE '\"" CBM_PROP_PARSE_UNCERTAIN "\":\"true\"' END"
             " WHEN instr(properties, '\"" CBM_PROP_BASES_UNREAD "\"') > 0"
-            " THEN '\"" CBM_PROP_BASES_UNREAD "\":\"true\"' END"
+            " THEN '\"" CBM_PROP_BASES_UNREAD "\":\"true\"'"
+            " WHEN label = 'Function'"
+            " AND instr(properties, '\"" CBM_PROP_SHARED_MEMBER "\":') > 0"
+            " THEN '\"" CBM_PROP_SHARED_MEMBER "\":\"true\"' END"
             " FROM nodes"
             " WHERE project = ?1 AND label NOT IN"
             " ('Macro','Comment','Section','Branch','Commit','Tag')"
@@ -1546,8 +1552,9 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
         const char *vb6_kind = (const char *)sqlite3_column_text(stmt, 12);
         bool vb6_member = delta_vb6_member_kind(vb6_kind);
         /* What the bare-call rule for C++ takes for unclear: a definition the
-         * parser may have misread, a class whose bases it could not read. */
-        const char *cpp_marks = (const char *)sqlite3_column_text(stmt, 13);
+         * parser may have misread, a class whose bases it could not read. Or a
+         * JS/TS object member's mark. */
+        const char *more_marks = (const char *)sqlite3_column_text(stmt, 13);
         char *owner_props =
             parent ? delta_owner_props(project, name, qn, parent, client_props) : NULL;
         const char *props = owner_props ? owner_props : (client_props ? client_props : "{}");
@@ -1559,9 +1566,9 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
         const char *verdict_props = test_props ? test_props : seed_props;
         char *vb6_props = vb6_member ? delta_vb6_member_props(verdict_props, vb6_kind) : NULL;
         char *marked =
-            cpp_marks ? delta_props_with(vb6_props ? vb6_props : verdict_props, cpp_marks) : NULL;
+            more_marks ? delta_props_with(vb6_props ? vb6_props : verdict_props, more_marks) : NULL;
         if ((is_test && !test_props) || (typed_only && !typed_props) ||
-            (vb6_member && !vb6_props) || (cpp_marks && !marked)) {
+            (vb6_member && !vb6_props) || (more_marks && !marked)) {
             /* A proxy without its verdict would rank as production code, one
              * without its exclusion would join the name strategies, a VB6
              * member without its kind would take any call; the run cannot be

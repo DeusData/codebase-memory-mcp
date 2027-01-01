@@ -966,6 +966,104 @@ TEST(update_repair_php_function_beside_variable_parallel) {
     PASS();
 }
 
+/* ── PHP: a call follows properties and parents through files its own file has no edge
+ *    to: Leaf -> Mid -> Root, where Root's parent and property decide where Leaf's
+ *    calls go, and $b->solo->conn, where Solo's property does. An edit of a type's
+ *    property types or bases rebuilds, whether or not something inherits from it; an
+ *    edit that leaves both is repaired ──────────────────────────── */
+
+#define UR_PHP(ns, body) "<?php\nnamespace " ns ";\n" body "\n"
+#define UR_PHP_CHAIN(root)                                                                     \
+    {"src/One.php", UR_PHP("Demo\\A", "class One { public function ask() { return 1; }\n"      \
+                                      "    public function up() { return 1; } }")},            \
+        {"src/Two.php", UR_PHP("Demo\\B", "class Two { public function ask() { return 2; }\n"  \
+                                          "    public function up() { return 2; } }")},        \
+        {"src/Root.php", root},                                                                \
+        {"src/Mid.php", UR_PHP("Demo\\D", "use Demo\\C\\Root;\nclass Mid extends Root {}")}, { \
+        "src/Leaf.php", UR_PHP("Demo\\E", "use Demo\\D\\Mid;\nclass Leaf extends Mid {\n"      \
+                                          "    public function viaProp() { return "            \
+                                          "$this->conn->ask(); }\n"                            \
+                                          "    public function viaParent() { return "          \
+                                          "$this->up(); }\n}")                                 \
+    }
+#define UR_PHP_ROOT(parent, type)                                                  \
+    UR_PHP("Demo\\C", "use Demo\\A\\One;\nuse Demo\\B\\Two;\nabstract class Root " \
+                      "extends " parent " {\n    protected " type " $conn;\n}")
+
+static const ur_file_t php_chain_files[] = {UR_PHP_CHAIN(UR_PHP_ROOT("One", "One"))};
+static const char *const php_prop_wanted[] = {
+    "CALLS urinc.src.Leaf.Leaf.viaProp>urinc.src.Two.Two.ask\n",
+    "CALLS urinc.src.Leaf.Leaf.viaParent>urinc.src.One.One.up\n", NULL};
+static const char *const php_parent_wanted[] = {
+    "CALLS urinc.src.Leaf.Leaf.viaProp>urinc.src.One.One.ask\n",
+    "CALLS urinc.src.Leaf.Leaf.viaParent>urinc.src.Two.Two.up\n", NULL};
+#define UR_PHP_SOLO(type, body)                                              \
+    UR_PHP("Demo\\F", "use Demo\\A\\One;\nuse Demo\\B\\Two;\nclass Solo {\n" \
+                      "    public " type " $conn;\n"                         \
+                      "    public function go() { " body "return $this->conn->ask(); }\n}")
+#define UR_PHP_UNDER(parent) \
+    UR_PHP("Demo\\F", "use Demo\\A\\One;\nuse Demo\\B\\Two;\nclass Under extends " parent " {}")
+/* Call reaches Solo and Under only through Box's properties; nothing inherits from
+ * either of the two. */
+static const ur_file_t php_solo_files[] = {
+    UR_PHP_CHAIN(UR_PHP_ROOT("One", "One")),
+    {"src/Solo.php", UR_PHP_SOLO("One", "")},
+    {"src/Under.php", UR_PHP_UNDER("One")},
+    {"src/Box.php", UR_PHP("Demo\\G", "use Demo\\F\\Solo;\nuse Demo\\F\\Under;\nclass Box {\n"
+                                      "    public Solo $solo;\n    public Under $under;\n}")},
+    {"src/Call.php",
+     UR_PHP("Demo\\H", "use Demo\\G\\Box;\nclass Call {\n"
+                       "    public function prop(Box $b) { return $b->solo->conn->ask(); }\n"
+                       "    public function base(Box $b) { return $b->under->up(); }\n}")}};
+static const char *const php_solo_wanted[] = {
+    "CALLS urinc.src.Solo.Solo.go>urinc.src.Two.Two.ask\n",
+    "CALLS urinc.src.Call.Call.prop>urinc.src.Two.Two.ask\n",
+    "CALLS urinc.src.Call.Call.base>urinc.src.One.One.up\n", NULL};
+static const char *const php_under_wanted[] = {
+    "CALLS urinc.src.Call.Call.prop>urinc.src.One.One.ask\n",
+    "CALLS urinc.src.Call.Call.base>urinc.src.Two.Two.up\n", NULL};
+static const char *const php_kept_wanted[] = {
+    "CALLS urinc.src.Call.Call.prop>urinc.src.One.One.ask\n",
+    "CALLS urinc.src.Call.Call.base>urinc.src.One.One.up\n", NULL};
+
+#define UR_PHP_CASE(files, name, text, any, wanted)                           \
+    {files,                                                                   \
+     UR_COUNT(files),                                                         \
+     name,                                                                    \
+     text,                                                                    \
+     "src/Pad%d.php",                                                         \
+     "<?php\nnamespace Demo;\nclass Pad%d { function p() { return %d; } }\n", \
+     any,                                                                     \
+     wanted,                                                                  \
+     0}
+
+static const ur_case_t php_chain_cases[] = {
+    UR_PHP_CASE(php_chain_files, "src/Root.php", UR_PHP_ROOT("One", "Two"), true, php_prop_wanted),
+    UR_PHP_CASE(php_chain_files, "src/Root.php", UR_PHP_ROOT("Two", "One"), true,
+                php_parent_wanted),
+    UR_PHP_CASE(php_solo_files, "src/Solo.php", UR_PHP_SOLO("Two", ""), true, php_solo_wanted),
+    UR_PHP_CASE(php_solo_files, "src/Under.php", UR_PHP_UNDER("Two"), true, php_under_wanted),
+    UR_PHP_CASE(php_solo_files, "src/Solo.php", UR_PHP_SOLO("One", "$n = 1; "), false,
+                php_kept_wanted)};
+
+static bool ur_php_chain_cases(bool parallel) {
+    bool ok = true;
+    for (int i = 0; i < UR_COUNT(php_chain_cases); i++) {
+        ok = ur_case_run(&php_chain_cases[i], parallel) && ok;
+    }
+    return ok;
+}
+
+TEST(update_repair_php_chain_of_parents) {
+    ASSERT_TRUE(ur_php_chain_cases(false));
+    PASS();
+}
+
+TEST(update_repair_php_chain_of_parents_parallel) {
+    ASSERT_TRUE(ur_php_chain_cases(true));
+    PASS();
+}
+
 /* ── Python: no edit found that takes the repair route (removals,
  *    re-typed definitions and body edits rebuild in full), so the graph is
  *    compared whatever the route ─────────────────────────────────── */
@@ -1257,6 +1355,8 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_php_parallel);
     RUN_TEST(update_repair_php_function_beside_variable);
     RUN_TEST(update_repair_php_function_beside_variable_parallel);
+    RUN_TEST(update_repair_php_chain_of_parents);
+    RUN_TEST(update_repair_php_chain_of_parents_parallel);
     RUN_TEST(update_repair_go);
     RUN_TEST(update_repair_go_parallel);
     RUN_TEST(update_repair_go_sibling_import);

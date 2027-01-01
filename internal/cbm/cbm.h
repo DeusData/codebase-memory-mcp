@@ -418,6 +418,13 @@ typedef struct CBMDefTypeFacts {
     const char **mixins;
     const char *mixin_kinds;
     const char *member_rules;
+    /* PHP: the properties other types can read, of those the body and the constructor's
+     * parameters declare with one class type, as "name:\A\B|name:\C" (the type's full name
+     * as for base_fqns; `?X`, `X|null` and `X|false` count as X). Left out, so that no
+     * reader gets a type from them: a union or intersection of classes, a builtin type,
+     * `self`, an untyped property and a class's private one. A trait's private property is
+     * "name:-\A\B": only the class that uses the trait has it. */
+    const char *php_fields;
 } CBMDefTypeFacts;
 
 /* extra_props key of a generated member, one the compiler writes and the
@@ -455,6 +462,13 @@ typedef struct CBMDefTypeFacts {
  * says why a CBM_PROP_GENERATED member keeps the weaker qn-only rule. */
 #define CBM_PROP_TYPED_ONLY "typed_only"
 #define CBM_TYPED_ONLY_TRUE "true"
+
+/* extra_props key of the object member that has the plain name of a JS/TS file
+ * which members of two or more objects share (CBM_JS_CALLBACK_QN_SUFFIX) and which
+ * no other definition of the file has. A name alone does not say which member is
+ * meant, so what is found by name has no edge to it. Value "true"; the node keeps the
+ * property. */
+#define CBM_PROP_SHARED_MEMBER "shared_member"
 
 /* extra_props key of the full proto name of a gRPC service ("shop.v1.Cart"),
  * on a .proto service that has a package and on what generated code declares for
@@ -574,13 +588,17 @@ typedef struct {
  * `<scope QN>.<name>#callback<n>`, counted from 1 in file order over all script
  * blocks of a page: an ordinal, not a line, so moving lines above renames
  * nothing. `name` and label stay, and the node carries CBM_PROP_TYPED_ONLY, so
- * every lookup by name answers as if the last were the only one. The calls,
- * references and writes in its body are its own.
+ * every lookup by name finds the last alone, and refuses it when only members have
+ * the name (CBM_PROP_SHARED_MEMBER). The calls, references and writes in its body
+ * are its own.
  *
  * Limits: a declaration of that name in the same scope (`function run() {}`)
- * shares the plain name with the last member, and the two are one node. A call
- * to a member by its object (`one.run()`) is linked to the last member of that
- * name.
+ * shares the plain name with the last member, and the two are one node. A call to
+ * a member by its object (`one.run()`) has no edge when members of several objects
+ * share the name, also where the object is the one that the module exports. Two files
+ * of one module name (api.js beside api.ts) have one node for a name: where members of
+ * several objects share it in the first by path, a function of the other has no edge by
+ * that name.
  *
  * The TypeScript engine names the caller in each of these bodies by the shared
  * name. Such a row belongs to a call or reference only at its exact source
@@ -605,11 +623,16 @@ typedef enum {
  * kind of declaration such a call can name. PHP sets it: `f()` names a function
  * and only a function; `$x->m()`, `$x?->m()` and `X::m()` name a method and only a
  * method; `$f()`, `$x->$m()`, `X::$m()` and `new X` are CBM_CALL_FORM_OTHER, as is
- * every call of a language that does not set it. */
+ * every call of a language that does not set it. Rust sets it: `f()`, `m::f()` and
+ * `f!()` are CBM_CALL_FORM_FUNCTION; `x.f()` and `T::f()` are CBM_CALL_FORM_MEMBER, which
+ * names a method and, unlike PHP's, no field: a field is called as `(x.f)()`, and a
+ * field beside a method of its name has a node of its own. `m` and `T` are told apart by
+ * lower and upper case, which cbm_call_names_other_kind checks against the project. */
 typedef enum {
     CBM_CALL_FORM_OTHER = 0,
     CBM_CALL_FORM_FUNCTION,
     CBM_CALL_FORM_METHOD,
+    CBM_CALL_FORM_MEMBER,
 } CBMCallForm;
 
 typedef struct {
@@ -636,8 +659,8 @@ typedef struct {
     int16_t arg_count;                   // captured arguments (<= CBM_MAX_CALL_ARGS)
     uint8_t source_origin : 2;           // CBMSourceOrigin; avoid a 4-byte Windows enum bitfield
     uint8_t call_form : 2;               // CBMCallForm: the kind of declaration the call's
-                                         // syntax can name. Set for PHP; OTHER for every other
-                                         // language. Shares the byte of source_origin.
+                                         // syntax can name. Set for PHP and Rust; OTHER for every
+                                         // other language. Shares the byte of source_origin.
     bool in_loop_body : 1;               // in the body of an enclosing loop. loop_depth also counts
                                          // a loop's header: f in `for x in f():` has loop_depth 1
                                          // and not this. Shares a byte to keep the record's size.
@@ -1886,6 +1909,9 @@ typedef struct {
      * (extract_defs.c php_names_at); NULL until a class uses a trait;
      * allocated in `scratch`. */
     void *php_names;
+    /* Rust: the file's inline modules with a name in upper case (extract_calls.c),
+     * NULL until a path through such a name asks; allocated in `scratch`. */
+    void *rust_upper_modules;
     /* Python: the calls that register on a router with a prefix (helpers.c
      * cbm_py_router_route_path), NULL until a route call asks; allocated in
      * `scratch` and tied to the `source` it was built for. */
@@ -1907,6 +1933,12 @@ typedef struct {
 /* The name of the object member `node` is, or NULL (extract_defs.c). The string
  * is written in place when a later member of the file takes the plain name. */
 const char *cbm_js_callback_qn(const CBMExtractCtx *ctx, TSNode node);
+
+/* Take CBM_PROP_SHARED_MEMBER off the names that another definition of the file has as
+ * well. Once per file, after its definitions, those of all script blocks included. */
+void cbm_js_settle_shared_members(CBMExtractCtx *ctx);
+/* Whether `extra_props` (key, value, ..., NULL) have `key`. */
+bool cbm_props_have(const char *const *extra_props, const char *key);
 
 /* Internal configured-definition seams. No declarations pointer enters a result. */
 /* A configured test form the extractor cannot map degrades the FILE, not

@@ -21014,6 +21014,55 @@ TEST(objectscript_routine_tags) {
     PASS();
 }
 
+/* What a Rust call can name is read from its syntax: a name, a path through a module and a
+ * macro name a function, a value's or a type's member names a method. A called value fixes
+ * nothing, nor does a path through a module named like a type. */
+TEST(rust_call_form_follows_the_syntax) {
+    static const struct {
+        const char *call;
+        int form;
+    } want[] = {
+        {"plain()", CBM_CALL_FORM_FUNCTION},
+        {"store::inner::plain()", CBM_CALL_FORM_FUNCTION},
+        {"crate::plain()", CBM_CALL_FORM_FUNCTION},
+        {"plain::<u8>()", CBM_CALL_FORM_FUNCTION},
+        {"plain!(1)", CBM_CALL_FORM_FUNCTION},
+        {"x.plain()", CBM_CALL_FORM_MEMBER},
+        {"x.y.plain::<u8>()", CBM_CALL_FORM_MEMBER},
+        {"x.r#move()", CBM_CALL_FORM_MEMBER},
+        {"Store::plain()", CBM_CALL_FORM_MEMBER},
+        {"store::Store::plain()", CBM_CALL_FORM_MEMBER},
+        {"Self::plain()", CBM_CALL_FORM_MEMBER},
+        {"Vec::<u8>::plain()", CBM_CALL_FORM_MEMBER},
+        {"<Store as Sink>::plain()", CBM_CALL_FORM_MEMBER},
+        {"u32::plain(1)", CBM_CALL_FORM_MEMBER},
+        {"Near::plain()", CBM_CALL_FORM_OTHER},
+        {"Near::Far::plain()", CBM_CALL_FORM_OTHER},
+        {"near::plain()", CBM_CALL_FORM_FUNCTION},
+        {"(x.plain)()", CBM_CALL_FORM_OTHER},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        char src[256];
+        snprintf(src, sizeof(src),
+                 "fn t(x: X) { %s; }\nmod near { mod inner {} }\nmod Near { mod Far {} }\n",
+                 want[i].call);
+        CBMFileResult *r =
+            cbm_extract_file(src, (int)strlen(src), CBM_LANG_RUST, "t", "t.rs", 0, NULL, NULL);
+        ASSERT_NOT_NULL(r);
+        int form = r->calls.count == 1 ? (int)r->calls.items[0].call_form : -1;
+        /* A called value has no name to record, so it may be no call at all. */
+        if (form != want[i].form && !(want[i].form == CBM_CALL_FORM_OTHER && r->calls.count == 0)) {
+            printf("  %s: %d calls, form %d, want %d\n", want[i].call, r->calls.count, form,
+                   want[i].form);
+            wrong++;
+        }
+        cbm_free_result(r);
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* Each routine call form keeps the callee text it had before the grammar hid
  * line_ref under routine_tag_call and extrinsic_function. */
 TEST(objectscript_routine_call_forms_callee_text) {
@@ -26294,6 +26343,7 @@ SUITE(extraction) {
     RUN_TEST(objectscript_udl_multiple_bases);
     RUN_TEST(objectscript_udl_properties);
     RUN_TEST(objectscript_routine_tags);
+    RUN_TEST(rust_call_form_follows_the_syntax);
     RUN_TEST(objectscript_routine_call_forms_callee_text);
     RUN_TEST(objectscript_udl_query_member);
     RUN_TEST(objectscript_udl_index_member);

@@ -1635,6 +1635,9 @@ static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
                    cbm_registry_test_double_path(node->file_path);
     cbm_registry_add_lang_in_module(seed->registry, node->name, node->qualified_name, node->label,
                                     lang, prefix_len, is_test);
+    if (cbm_node_props_shared_member(node->properties_json)) {
+        cbm_registry_note_shared_member(seed->registry, node->qualified_name);
+    }
     if (node->properties_json) {
         const char *mask = strstr(node->properties_json, "\"param_default_mask\":\"");
         const char *count = strstr(node->properties_json, "\"selector_param_count\":");
@@ -4649,6 +4652,10 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         if (surface_added_names(stored_row->defs_json, fresh_row->defs_json, &added) != 0 ||
             added) {
             why = "added_definition_names";
+        } else if (cbm_lsp_surface_key_changed(stored_row->defs_json, fresh_row->defs_json,
+                                               "shared") != 0) {
+            /* A call that was refused has no edge that leads to its file. */
+            why = "shared_members_changed";
         } else if (!doc_scope_repairable(stored_row->defs_json, fresh_row->defs_json,
                                          removed_names)) {
             why = "doc_scope_changed";
@@ -4689,6 +4696,10 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         if (why) {
             break;
         }
+        if (gone && cbm_lsp_surface_key_changed(gone->defs_json, "{}", "shared") != 0) {
+            why = "shared_members_changed";
+            break;
+        }
         dep_targets[dep_target_count++] = changed_paths[n_changed + i];
         if (gone && !doc_scope_repairable(gone->defs_json, NULL, removed_names)) {
             gone_scope_changed = true;
@@ -4705,6 +4716,9 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
     if (!why && identity_count > 0) {
         why = cbm_lsp_surface_identity_decline(identity_old, identity_new, identity_count,
                                                plan->stored_rows, plan->stored_count, NULL);
+    }
+    if (!why && identity_count > 0) {
+        why = cbm_lsp_surface_php_property_decline(identity_old, identity_new, identity_count);
     }
 
     /* A body edit keeps a file's names but moves its lines: a document that

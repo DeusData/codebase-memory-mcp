@@ -431,6 +431,14 @@ bool cbm_def_props_typed_only(const char *const *extra_props);
 /* The stored-node twin, for the incremental registry seeds. Pure. */
 bool cbm_node_props_typed_only(const char *properties_json);
 
+/* A definition or node with CBM_PROP_SHARED_MEMBER (cbm.h) is registered like any
+ * other and noted here. A name rule's answer that it is, by the mark of the node in
+ * `graph`, is refused. */
+void cbm_registry_note_shared_member(cbm_registry_t *r, const char *qualified_name);
+bool cbm_registry_is_shared_member(const cbm_registry_t *r, const cbm_gbuf_t *graph,
+                                   const char *qualified_name);
+bool cbm_node_props_shared_member(const char *properties_json);
+
 /* The same two for a member signature (`generated: signature`). Pure. */
 bool cbm_def_props_signature(const char *const *extra_props);
 bool cbm_node_props_signature(const char *properties_json);
@@ -562,10 +570,11 @@ bool cbm_fsharp_suppress_dotnet_member(bool enabled, const char *callee_name, co
 
 /* The answer's label proves another kind than the call's syntax can name (a
  * CBMCallForm): a Method or Field for `f()`, a Function for `$x->m()` and `X::m()` in
- * PHP. False for every other label and for a call without a form. Asked of the name
- * chain's answers only, never of an engine's. Both resolvers MUST apply it the same
- * way, and look the label up only for a call that has a form. */
-bool cbm_call_names_other_kind(uint8_t call_form, const char *target_label);
+ * PHP, a Function or Field for `x.f()` and `T::f()` in Rust. False for every other label,
+ * for a call without a form, and where the project shows that a path in Rust leads through
+ * a type in lower case or a module in upper case. Asked of the name chain's answers only,
+ * never of an engine's. Both resolvers MUST apply it the same way. */
+bool cbm_call_names_other_kind(const cbm_registry_t *r, const CBMCall *call, const char *target_qn);
 
 /* After an LSP answer that named the caller itself: true when the name
  * chain's answer (its strategy) is explained by an import, a qualified path,
