@@ -1180,13 +1180,6 @@ static bool resolver_names_another(const CBMFileResult *result, const CBMCall *c
     return false;
 }
 
-/* The one binding-precedence choice of both call resolvers (MUST match
- * pass_parallel.c): a flat `require` member binding (#3406), then a whole-module
- * binding of an anonymous `module.exports` function (#3446), before generic
- * name resolution, then the VB6 step (cbm_registry_resolve_vb6_call), then
- * OCaml's enclosing modules' binding written before the call, then a member of
- * the caller's own class (Java and Kotlin, cbm_registry_resolve_own_member),
- * else cbm_registry_resolve_call_scoped. */
 /* Whether the method `qn` that `typed` (`Type.method`) resolved to belongs to
  * Type: the segment before its own name is Type itself, not a name that ends
  * in it. The registry has matched the method (an Objective-C selector may be
@@ -1204,6 +1197,14 @@ static bool typed_target_owned(const char *qn, const char *typed) {
            (owner == qn || owner[-1] == '.');
 }
 
+/* The one binding-precedence choice of both call resolvers (MUST match
+ * pass_parallel.c): a `Type.method` of a declared receiver type (typed_receiver),
+ * then a flat `require` member binding (#3406), then a whole-module
+ * binding of an anonymous `module.exports` function (#3446), before generic
+ * name resolution, then the VB6 step (cbm_registry_resolve_vb6_call), then
+ * OCaml's enclosing modules' binding written before the call, then a member of
+ * the caller's own class (Java and Kotlin, cbm_registry_resolve_own_member),
+ * else cbm_registry_resolve_call_scoped. */
 cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const cbm_gbuf_t *gb,
                                                  const CBMCall *call, const char *module_qn,
                                                  const char **import_map_keys,

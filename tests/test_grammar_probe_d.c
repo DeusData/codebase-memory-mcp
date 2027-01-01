@@ -2229,7 +2229,7 @@ TEST(probe_objc_typed_receiver_inherited_method) {
  * interface's, a generic bound's) names no other class's method of that name. */
 TEST(probe_dart_typed_receiver_without_own_method) {
     const GpdFile files[] = {
-        {"m.dart",
+        {"lib/shapes.dart",
          "class Shape {\n"
          "  int area() { return 0; }\n"
          "}\n"
@@ -2242,7 +2242,9 @@ TEST(probe_dart_typed_receiver_without_own_method) {
          "}\n"
          "class Other {\n"
          "  int load() { return 3; }\n"
-         "}\n"
+         "}\n"},
+        {"lib/use.dart",
+         "import 'shapes.dart';\n"
          "int inherited(Square s) {\n"
          "  return s.area();\n"
          "}\n"
