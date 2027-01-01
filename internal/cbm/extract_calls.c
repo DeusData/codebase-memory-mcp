@@ -5393,30 +5393,57 @@ static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
     return NULL;
 }
 
-// Extract JSX component refs (uppercase tags) as CALLS edges.
-static void extract_jsx_component_ref(CBMExtractCtx *ctx, TSNode node, const char *kind,
-                                      const char *enclosing_func_qn) {
-    if (strcmp(kind, "jsx_self_closing_element") != 0 && strcmp(kind, "jsx_opening_element") != 0) {
-        return;
+static TSNode terminal_callee_leaf(const CBMExtractCtx *ctx, TSNode expr);
+
+// Extract JSX component refs (uppercase tags and member-expression tags like
+// `<Ns.Part />` or `<low.Panel />`) as CALLS edges. For a member tag, return an
+// invocation descriptor so its terminal leaf is no USAGE by its name: `Part` alone names
+// anything, and only the resolver can say which one it is. Closing tags (`</Ns.Part>`) emit no
+// second CALLS edge, but still consume their leaf. A bare `<App />` names what it uses: where that
+// is an object (`const App = memo(...)`), no call can be drawn, and the use is what is left.
+static CBMInvocationDescriptor extract_jsx_component_ref(CBMExtractCtx *ctx, TSNode node,
+                                                         const char *kind,
+                                                         const char *enclosing_func_qn) {
+    CBMInvocationDescriptor invocation = {0};
+    bool is_closing = strcmp(kind, "jsx_closing_element") == 0;
+    if (!is_closing && strcmp(kind, "jsx_self_closing_element") != 0 &&
+        strcmp(kind, "jsx_opening_element") != 0) {
+        return invocation;
     }
     TSNode name_node = ts_node_child_by_field_name(node, TS_FIELD("name"));
+    if (ts_node_is_null(name_node) && is_closing) {
+        name_node = ts_node_named_child(node, 0);
+    }
     if (ts_node_is_null(name_node)) {
-        return;
+        return invocation;
     }
+    bool is_member = strcmp(ts_node_type(name_node), "member_expression") == 0;
     char *name = cbm_node_text(ctx->arena, name_node, ctx->source);
-    if (name && name[0] >= 'A' && name[0] <= 'Z') {
-        CBMCall call = {0};
-        call.callee_name = name;
-        call.enclosing_func_qn = enclosing_func_qn;
-        call.site_start_byte = ts_node_start_byte(node);
-        call.site_end_byte = ts_node_end_byte(node);
-        /* An uppercase tag is only a component invocation when the TS resolver
-         * proves which lexical value owns it.  In particular, a parameter or
-         * local named like a module component must not fall through to the
-         * textual call resolver. */
-        call.requires_lsp_resolution = true;
-        cbm_calls_push(&ctx->result->calls, ctx->arena, call);
+    if (name && (is_member || (name[0] >= 'A' && name[0] <= 'Z'))) {
+        if (!is_closing) {
+            CBMCall call = {0};
+            call.callee_name = name;
+            call.enclosing_func_qn = enclosing_func_qn;
+            call.site_start_byte = ts_node_start_byte(node);
+            call.site_end_byte = ts_node_end_byte(node);
+            /* A component tag is only a component invocation when the TS
+             * resolver proves which lexical value owns it.  In particular, a
+             * parameter, local, or unresolved namespace member must not fall
+             * through to the textual call resolver. */
+            call.requires_lsp_resolution = true;
+            cbm_calls_push(&ctx->result->calls, ctx->arena, call);
+        }
+        if (!is_member) {
+            return invocation;
+        }
+        invocation.kind = is_closing ? CBM_INVOCATION_PRIMARY : CBM_INVOCATION_ELEMENT;
+        invocation.site = node;
+        invocation.callee_name = name;
+        invocation.raw_call_emitted = true;
+        invocation.callee_expr = name_node;
+        invocation.callee_leaf = terminal_callee_leaf(ctx, name_node);
     }
+    return invocation;
 }
 
 static bool kotlin_direct_unnamed_token(TSNode node, const char *token) {
@@ -5838,6 +5865,27 @@ static void extract_kotlin_desugared_calls(CBMExtractCtx *ctx, TSNode node, cons
         kt_push_implicit_call(ctx, node, "hasNext", enclosing_func_qn);
         kt_push_implicit_call(ctx, node, "next", enclosing_func_qn);
     }
+}
+
+static CBMCallForm php_call_form(TSNode node) {
+    const char *kind = ts_node_type(node);
+    bool function = strcmp(kind, "function_call_expression") == 0;
+    if (!function && strcmp(kind, "member_call_expression") != 0 &&
+        strcmp(kind, "nullsafe_member_call_expression") != 0 &&
+        strcmp(kind, "scoped_call_expression") != 0) {
+        return CBM_CALL_FORM_OTHER;
+    }
+    TSNode name = function ? ts_node_child_by_field_name(node, TS_FIELD("function"))
+                           : ts_node_child_by_field_name(node, TS_FIELD("name"));
+    if (ts_node_is_null(name)) {
+        return CBM_CALL_FORM_OTHER;
+    }
+    const char *nk = ts_node_type(name);
+    if (strcmp(nk, "name") != 0 &&
+        !(function && (strcmp(nk, "qualified_name") == 0 || strcmp(nk, "relative_name") == 0))) {
+        return CBM_CALL_FORM_OTHER;
+    }
+    return function ? CBM_CALL_FORM_FUNCTION : CBM_CALL_FORM_METHOD;
 }
 
 static bool php_is_first_class_callable(TSNode node) {
@@ -7446,6 +7494,8 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
             call.start_line = (int)ts_node_start_point(node).row + TS_LINE_OFFSET;
             call.site_start_byte = ts_node_start_byte(node);
             call.site_end_byte = ts_node_end_byte(node);
+            call.in_loop_body = call.site_start_byte >= state->loop_body_start &&
+                                call.site_start_byte < state->loop_body_end;
             if (ctx->language == CBM_LANG_VB6) {
                 vb6_callee_facts(ctx->arena, node, ctx->source, state, &call);
             }
@@ -7502,6 +7552,10 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
                                 cbm_walk_amd_dependency_binds(ctx, state, js_receiver_root(obj));
                         }
                     }
+                } else if (!ts_node_is_null(fn) && strcmp(ts_node_type(fn), "identifier") == 0) {
+                    /* Until the bindings of the file say otherwise
+                     * (flag_js_locally_bound_callees). */
+                    call.js_callee_unbound = true;
                 }
             }
             // Go receiver-aware guard (same direction as the TS/JS flag above).
@@ -7521,6 +7575,9 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
                     strcmp(ts_node_type(gofn), "selector_expression") == 0) {
                     call.is_method = true;
                 }
+            }
+            if (ctx->language == CBM_LANG_PHP) {
+                call.call_form = (uint8_t)php_call_form(node);
             }
             // Swift initializer guard (#2379; same direction). Flag `T.init(...)`,
             // as written or as a rewritten super.init. Nearly every type has an
@@ -7722,7 +7779,11 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
     }
 
     if (ctx->language == CBM_LANG_TSX || ctx->language == CBM_LANG_JAVASCRIPT) {
-        extract_jsx_component_ref(ctx, node, ts_node_type(node), state->enclosing_func_qn);
+        CBMInvocationDescriptor jsx_inv =
+            extract_jsx_component_ref(ctx, node, ts_node_type(node), state->enclosing_func_qn);
+        if (jsx_inv.raw_call_emitted) {
+            invocation = jsx_inv;
+        }
     }
 
     if (ctx->language == CBM_LANG_KOTLIN) {

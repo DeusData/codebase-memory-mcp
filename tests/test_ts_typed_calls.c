@@ -1298,7 +1298,8 @@ TEST(ts_typed_calls_namespace_function_is_no_implementation) {
 
 /* Files of one module define one qualified name: an interface in Port.ts, the
  * class in Port.tsx. The method with a body keeps the node (its span, no mark),
- * and names and the override matcher find it. */
+ * and a value of the type and the override matcher find it. A bare `stop()` has no
+ * receiver, so it names no method (#1355). */
 #define TT_TWIN_PORT "export interface Port { stop(): void; rest(): void; }\n"
 #define TT_TWIN_CLASS(body) \
     "// one\n// two\nexport class Port {\n  stop() {\n" body "    return 1;\n  }\n}\n"
@@ -1320,7 +1321,7 @@ static int tt_check_twin(const char *db) {
     ok &= tt_expect_prop(db, "src.Port.Port.stop", "typed_only", "(none)");
     ok &= tt_expect_prop(db, "src.Port.Port.rest", "typed_only", "true");
     ok &= tt_expect(db, "viaType", "stop", "src.Port.Port.stop");
-    ok &= tt_expect_by(db, "bare", "stop", "src.Port.Port.stop", "");
+    ok &= tt_expect_none(db, "bare", "stop");
     return ok;
 }
 

@@ -8298,6 +8298,38 @@ TEST(cpp_gtest_same_name_collision_issue1266) {
 }
 
 /* #1266: TEST_F fixture macro also produces unique names. */
+/* Below src/ the name test_* marks no test file, but what a file says itself
+ * does: a GoogleTest macro and Rust's #[test]. The function beside it is none. */
+TEST(test_marked_by_content_below_src) {
+    static const struct {
+        const char *source;
+        CBMLanguage language;
+        const char *path;
+        const char *test;
+        const char *other;
+    } files[] = {{"#include <gtest/gtest.h>\nint twice(int x) { return 2 * x; }\n"
+                  "TEST(Engine, Runs) { twice(1); }\n",
+                  CBM_LANG_CPP, "src/test_engine.cpp", "TEST_Engine_Runs", "twice"},
+                 {"fn twice(x: i32) -> i32 { 2 * x }\n\n#[test]\nfn runs() { twice(1); }\n",
+                  CBM_LANG_RUST, "src/test_utils.rs", "runs", "twice"}};
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        CBMFileResult *r = extract(files[i].source, files[i].language, "t", files[i].path);
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->is_test_file);
+        int tests = 0;
+        int others = 0;
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            tests += strcmp(def->name, files[i].test) == 0 && def->is_test;
+            others += strcmp(def->name, files[i].other) == 0 && !def->is_test;
+        }
+        ASSERT_EQ(tests, 1);
+        ASSERT_EQ(others, 1);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
 TEST(cpp_gtest_f_unique_name_issue1266) {
     CBMFileResult *r = extract("TEST_F(MyFixture, FirstTest) { doStuff(); }\n"
                                "TEST_F(MyFixture, SecondTest) { doOtherStuff(); }\n",
@@ -14689,6 +14721,160 @@ TEST(complexity_linear_scan_in_loop) {
     PASS();
 }
 
+/* orm_call_in_loop of `func` in `src`; -1 when the function is not extracted. */
+static int orm_calls_in_loop(const char *src, CBMLanguage lang, const char *path,
+                             const char *func) {
+    CBMFileResult *r = extract(src, lang, "t", path);
+    const CBMDefinition *d = r ? find_def(r, func) : NULL;
+    int n = d ? d->orm_call_in_loop : -1;
+    if (r) {
+        cbm_free_result(r);
+    }
+    return n;
+}
+
+/* #600: only a query in a loop BODY is repeated by the loop. One that ran before
+ * the loop, or that the loop iterates over, runs once. */
+TEST(complexity_orm_call_in_loop_python_issue600) {
+    const char *src = "def inside(pks):\n"
+                      "    for pk in pks:\n"
+                      "        obj = Model.objects.get(pk=pk)\n"
+                      "\n"
+                      "def outside(qs):\n"
+                      "    rows = list(qs.filter(active=True))\n"
+                      "    for r in rows:\n"
+                      "        do(r)\n"
+                      "\n"
+                      "def header(qs):\n"
+                      "    for r in qs.filter(active=True):\n"
+                      "        do(r)\n"
+                      "\n"
+                      "def after(pks):\n"
+                      "    for pk in pks:\n"
+                      "        do(pk)\n"
+                      "    return Model.objects.get(pk=1)\n"
+                      "\n"
+                      "def inner_header(parents):\n"
+                      "    for p in parents:\n"
+                      "        for c in Child.objects.filter(parent=p):\n"
+                      "            do(c)\n"
+                      "\n"
+                      "def chain(pks, qs):\n"
+                      "    for pk in pks:\n"
+                      "        Model.objects.filter(pk=pk).order_by('x').first()\n"
+                      "        qs.filter(pk=pk)\n";
+    ASSERT_EQ(orm_calls_in_loop(src, CBM_LANG_PYTHON, "a.py", "inside"), 1);
+    ASSERT_EQ(orm_calls_in_loop(src, CBM_LANG_PYTHON, "a.py", "outside"), 0);
+    ASSERT_EQ(orm_calls_in_loop(src, CBM_LANG_PYTHON, "a.py", "header"), 0);
+    ASSERT_EQ(orm_calls_in_loop(src, CBM_LANG_PYTHON, "a.py", "after"), 0);
+    /* The inner loop's header is in the outer loop's body. */
+    ASSERT_EQ(orm_calls_in_loop(src, CBM_LANG_PYTHON, "a.py", "inner_header"), 1);
+    /* A method chain is one query. */
+    ASSERT_EQ(orm_calls_in_loop(src, CBM_LANG_PYTHON, "a.py", "chain"), 2);
+    PASS();
+}
+
+/* #600: the receiver decides, not the method name alone. */
+TEST(complexity_orm_call_receiver_issue600) {
+    const char *py = "def orm(ids, session):\n"
+                     "    for i in ids:\n"
+                     "        session.query(User).filter_by(id=i).first()\n"
+                     "        self.db_session.execute(stmt)\n"
+                     "        session.get(User, i)\n"
+                     "\n"
+                     "def other(urls, session, cache):\n"
+                     "    for u in urls:\n"
+                     "        session.get(u)\n"
+                     "        session.get('https://example.com', timeout=3)\n"
+                     "        session.get(BASE_URL, timeout=3)\n"
+                     "        cache.get(u)\n"
+                     "        self.objects.get(u)\n"
+                     "        items.filter(u)\n"
+                     "        get(u)\n";
+    ASSERT_EQ(orm_calls_in_loop(py, CBM_LANG_PYTHON, "b.py", "orm"), 3);
+    ASSERT_EQ(orm_calls_in_loop(py, CBM_LANG_PYTHON, "b.py", "other"), 0);
+
+    const char *js = "async function orm(ids) {\n"
+                     "  for (const id of ids) {\n"
+                     "    await User.findByPk(id);\n"
+                     "    await prisma.post.findMany({ where: { id } });\n"
+                     "    await this.userRepository.findOne(id);\n"
+                     "  }\n"
+                     "}\n"
+                     "async function header() {\n"
+                     "  for (const u of await User.findAll()) {\n"
+                     "    use(u);\n"
+                     "  }\n"
+                     "}\n"
+                     "function other(ids) {\n"
+                     "  for (const id of ids) {\n"
+                     "    soup.findAll(id);\n"
+                     "    ids.find((x) => x === id);\n"
+                     "    Object.create(id);\n"
+                     "  }\n"
+                     "}\n";
+    ASSERT_EQ(orm_calls_in_loop(js, CBM_LANG_JAVASCRIPT, "b.js", "orm"), 3);
+    ASSERT_EQ(orm_calls_in_loop(js, CBM_LANG_JAVASCRIPT, "b.js", "header"), 0);
+    ASSERT_EQ(orm_calls_in_loop(js, CBM_LANG_JAVASCRIPT, "b.js", "other"), 0);
+
+    const char *java = "class S {\n"
+                       "  void orm(List<Long> ids) {\n"
+                       "    for (Long id : ids) { userRepository.findById(id); }\n"
+                       "  }\n"
+                       "  void header() {\n"
+                       "    for (User u : userRepository.findAll()) { use(u); }\n"
+                       "  }\n"
+                       "}\n";
+    ASSERT_EQ(orm_calls_in_loop(java, CBM_LANG_JAVA, "S.java", "orm"), 1);
+    ASSERT_EQ(orm_calls_in_loop(java, CBM_LANG_JAVA, "S.java", "header"), 0);
+
+    /* The Kotlin grammar names no loop body: the last child is the body. */
+    const char *kt = "fun orm(ids: List<Long>) {\n"
+                     "    for (id in ids) { userRepository.findById(id) }\n"
+                     "}\n"
+                     "fun header() {\n"
+                     "    for (u in userRepository.findAll()) { use(u) }\n"
+                     "}\n";
+    ASSERT_EQ(orm_calls_in_loop(kt, CBM_LANG_KOTLIN, "s.kt", "orm"), 1);
+    ASSERT_EQ(orm_calls_in_loop(kt, CBM_LANG_KOTLIN, "s.kt", "header"), 0);
+    PASS();
+}
+
+/* #600: the condition of `do { } while` stands behind the body, and the grammars
+ * of Kotlin and Swift name neither of the two a body. */
+TEST(complexity_orm_call_loop_that_ends_with_its_condition_issue600) {
+    const char *kt = "fun body(id: Long) {\n"
+                     "    do { userRepository.findById(id) } while (more())\n"
+                     "}\n"
+                     "fun noted(id: Long) {\n"
+                     "    do /* each */ { userRepository.findById(id) } while (more())\n"
+                     "}\n"
+                     "fun condition(id: Long) {\n"
+                     "    do { go() } while (userRepository.findById(id) != null)\n"
+                     "}\n";
+    ASSERT_EQ(orm_calls_in_loop(kt, CBM_LANG_KOTLIN, "d.kt", "body"), 1);
+    ASSERT_EQ(orm_calls_in_loop(kt, CBM_LANG_KOTLIN, "d.kt", "noted"), 1);
+    ASSERT_EQ(orm_calls_in_loop(kt, CBM_LANG_KOTLIN, "d.kt", "condition"), 0);
+
+    const char *swift = "func body(id: Int) {\n"
+                        "    repeat { User.findById(id) } while more()\n"
+                        "}\n"
+                        "func condition(id: Int) {\n"
+                        "    repeat { go() } while User.findById(id)\n"
+                        "}\n"
+                        "func bare(id: Int) {\n"
+                        "    repeat { } while User.findById(id)\n"
+                        "}\n"
+                        "func plain(ids: [Int]) {\n"
+                        "    for id in ids { User.findById(id) }\n"
+                        "}\n";
+    ASSERT_EQ(orm_calls_in_loop(swift, CBM_LANG_SWIFT, "d.swift", "body"), 1);
+    ASSERT_EQ(orm_calls_in_loop(swift, CBM_LANG_SWIFT, "d.swift", "condition"), 0);
+    ASSERT_EQ(orm_calls_in_loop(swift, CBM_LANG_SWIFT, "d.swift", "bare"), 0);
+    ASSERT_EQ(orm_calls_in_loop(swift, CBM_LANG_SWIFT, "d.swift", "plain"), 1);
+    PASS();
+}
+
 /* Self-call inside a loop, not guarded by any conditional → recursion_in_loop
  * and unguarded_recursion both set. */
 TEST(complexity_recursion_in_loop_unguarded) {
@@ -15559,6 +15745,70 @@ TEST(extract_python_bare_call_flags_locally_bound_callee) {
         }
         ASSERT_EQ(cases[c].seen, 1);
     }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #1355: a bare JS/TS call is flagged unbound when no scope around it binds the
+ * name in any form: a member can only be called bare through such a binding. */
+TEST(extract_ts_bare_call_flags_unbound_callee) {
+    CBMFileResult *r = extract(
+        "import { imported } from './lib';\n"
+        "const { modMember, sub: { deepMember } } = api;\n"
+        "const { required } = require('./other');\n"
+        "function here({ paramMember, dflt = 1 }, plain) {\n"
+        "  const { localMember, key: renamed, key2: other = 1, ...rest } = api;\n"
+        "  const alias = api.alias;\n"
+        "  for (const { loopMember } of api) { loopMember(); }\n"
+        "  try { imported(); } catch ({ caught }) { caught(); }\n"
+        "  modMember(); deepMember(); required(); paramMember(); dflt(); plain();\n"
+        "  localMember(); renamed(); other(); rest(); alias(); late();\n"
+        "  const { late } = api;\n"
+        "  describe?.('x'); it<string>('y');\n"
+        "  (0, api.commaMember)(); api.dotted(); api[0].indexed(); new Built();\n"
+        "}\n"
+        "function elsewhere() { gone(); const f = () => { const { gone } = api; }; return f; }\n",
+        CBM_LANG_TYPESCRIPT, "t", "use.ts");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    struct {
+        const char *callee;
+        bool unbound;
+        int seen;
+    } cases[] = {
+        {"imported", false, 0},    {"loopMember", false, 0}, {"caught", false, 0},
+        {"modMember", false, 0},   {"deepMember", false, 0}, {"required", false, 0},
+        {"paramMember", false, 0}, {"dflt", false, 0},       {"plain", false, 0},
+        {"localMember", false, 0}, {"renamed", false, 0},    {"other", false, 0},
+        {"rest", false, 0},        {"alias", false, 0},      {"late", false, 0},
+        {"api.dotted", false, 0},  {"Built", false, 0},      {"describe", true, 0},
+        {"it", true, 0},           {"gone", true, 0},
+    };
+    const int case_count = (int)(sizeof(cases) / sizeof(cases[0]));
+    int unbound = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *call = &r->calls.items[i];
+        unbound += call->js_callee_unbound;
+        for (int c = 0; c < case_count; c++) {
+            if (call->callee_name && strcmp(call->callee_name, cases[c].callee) == 0) {
+                cases[c].seen++;
+                if (call->js_callee_unbound != cases[c].unbound) {
+                    printf("  %s(): unbound is %d\n", call->callee_name, call->js_callee_unbound);
+                }
+                ASSERT_EQ(call->js_callee_unbound, cases[c].unbound);
+            }
+        }
+    }
+    int want_unbound = 0;
+    for (int c = 0; c < case_count; c++) {
+        want_unbound += cases[c].unbound;
+        if (cases[c].seen != 1) {
+            printf("  %s() extracted %d times\n", cases[c].callee, cases[c].seen);
+        }
+        ASSERT_EQ(cases[c].seen, 1);
+    }
+    /* No other call of the file (a comma, an index, a member) is flagged. */
+    ASSERT_EQ(unbound, want_unbound);
     cbm_free_result(r);
     PASS();
 }
@@ -25509,11 +25759,163 @@ TEST(grpc_go_client_carries_its_service_issue953) {
     PASS();
 }
 
+static const char *axios_base_url_of(const CBMFileResult *r, const char *name) {
+    if (!r) {
+        return NULL;
+    }
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && strcmp(d->name, name) == 0 && d->http_client) {
+            return d->http_base_url ? d->http_base_url : "";
+        }
+    }
+    return NULL;
+}
+
+/* #3366: a constant is known from its line on, however many stand between it and the
+ * client; one that is declared twice is not known, nor is one used before its line. */
+TEST(axios_baseurl_constants_in_file_order_issue3366) {
+    const char *src = "import axios from 'axios';\n"
+                      "const early = late;\n"
+                      "const late = '/late', c0 = '/c';\n"
+                      "const c1 = c0; const c2 = c1; const c3 = c2; const c4 = c3;\n"
+                      "const c5 = c4; const c6 = c5; const c7 = c6; const c8 = `${c7}/8`;\n"
+                      "const origin = `${process.env.HOST}/v1`;\n"
+                      "const twice = '/one';\n"
+                      "const twice = '/two';\n"
+                      "export const chain = axios.create({ baseURL: c8 });\n"
+                      "export const second = axios.create({ baseURL: late });\n"
+                      "export const before = axios.create({ baseURL: early });\n"
+                      "export const both = axios.create({ baseURL: twice });\n"
+                      "export const behind = axios.create({ baseURL: origin });\n"
+                      "export const inside = axios.create({ baseURL: `${origin}/x` });\n";
+    CBMFileResult *r = extract(src, CBM_LANG_TYPESCRIPT, "t", "src/order.ts");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(axios_base_url_of(r, "chain"), "/c/8");
+    ASSERT_STR_EQ(axios_base_url_of(r, "second"), "/late");
+    ASSERT_STR_EQ(axios_base_url_of(r, "before"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "both"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "behind"), "/v1");
+    ASSERT_STR_EQ(axios_base_url_of(r, "inside"), "/x");
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The work for N clients that name N constants, each made of the one before it, and of a
+ * long text that many constants name. */
+static uint64_t axios_base_url_work(int n) {
+    enum { LINE = 128, LONG = 4000 };
+    size_t cap = (size_t)n * LINE * 3 + LONG + LINE;
+    char *src = malloc(cap);
+    if (!src) {
+        return 0;
+    }
+    size_t at =
+        (size_t)snprintf(src, cap, "import axios from 'axios';\nconst c0 = '/v';\nconst big = '/");
+    memset(src + at, 'x', LONG);
+    at += LONG;
+    at += (size_t)snprintf(src + at, cap - at, "';\n");
+    for (int i = 1; i <= n; i++) {
+        at += (size_t)snprintf(src + at, cap - at,
+                               "const c%d = c%d;\nconst b%d = big + '';\n"
+                               "export const k%d = axios.create({ baseURL: c%d });\n",
+                               i, i - 1, i, i, i);
+    }
+    uint64_t before = cbm_extract_test_js_base_url_work();
+    CBMFileResult *r = extract(src, CBM_LANG_TYPESCRIPT, "t", "src/many.ts");
+    uint64_t work = cbm_extract_test_js_base_url_work() - before;
+    char last[32];
+    snprintf(last, sizeof(last), "k%d", n);
+    const char *url = axios_base_url_of(r, last);
+    bool ok = url && strcmp(url, "/v") == 0;
+    cbm_free_result(r);
+    free(src);
+    return ok ? work : 0;
+}
+
+/* Twice the clients and constants are twice the work: each constant is worked out once,
+ * and a text that is too long for a base URL is not read at all. */
+TEST(axios_baseurl_constants_are_read_once) {
+    uint64_t one = axios_base_url_work(200);
+    uint64_t two = axios_base_url_work(400);
+    printf("  [base url] work %llu, twice the file %llu\n", (unsigned long long)one,
+           (unsigned long long)two);
+    ASSERT_GT(one, 200);
+    ASSERT_LT(two, one * 5 / 2);
+    ASSERT_LT(one, 200 * 20);
+    PASS();
+}
+
+/* #3366: static baseURL resolution for axios.create({ baseURL: ... }). */
+TEST(axios_baseurl_static_expressions_issue3366) {
+    const char *src =
+        "import axios from 'axios';\n"
+        "const API_PREFIX = '/api';\n"
+        "export const ORIGIN = 'https://api.example.com';\n"
+        "const baseURL = '/shorthand';\n"
+        "let MUTABLE = '/mutable';\n"
+        "export const litClient = axios.create({ baseURL: '/api' });\n"
+        "export const tplPlain = axios.create({ baseURL: `/v1` });\n"
+        "export const tplEnv = axios.create({ baseURL: `${process.env.API_ORIGIN}/api` });\n"
+        "export const tplScheme = axios.create({ baseURL: `https://${host}/api/v2` });\n"
+        "export const tplHostPort = axios.create({ baseURL: `http://${host}:${port}/api` });\n"
+        "export const tplConst = axios.create({ baseURL: `${ORIGIN}/api` });\n"
+        "export const nullishClient = axios.create({ baseURL: process.env.API_BASE ?? '/api' });\n"
+        "export const orClient = axios.create({ baseURL: import.meta.env.VITE_API || '/v3' });\n"
+        "export const chainFallback = axios.create({ baseURL: process.env.A ?? process.env.B ?? "
+        "API_PREFIX });\n"
+        "export const constClient = axios.create({ baseURL: API_PREFIX });\n"
+        "export const shortClient = axios.create({ baseURL });\n"
+        "export const plusEnv = axios.create({ baseURL: process.env.API_ORIGIN + '/api' });\n"
+        "export const plusConst = axios.create({ baseURL: ORIGIN + '/v4' });\n"
+        "export const castClient = axios.create({ baseURL: (process.env.API_BASE ?? '/cast') as "
+        "string });\n"
+        "export const envOnly = axios.create({ baseURL: process.env.API_BASE_URL });\n"
+        "export const dynSlashOnly = axios.create({ baseURL: `${process.env.API_ORIGIN}/` });\n"
+        "export const dynNoSlash = axios.create({ baseURL: `${process.env.API_ORIGIN}api` });\n"
+        "export const dynTrailing = axios.create({ baseURL: `/api/${version}` });\n"
+        "export const dynMidPath = axios.create({ baseURL: `${host}/v1/${tenant}/items` });\n"
+        "export const letClient = axios.create({ baseURL: MUTABLE });\n"
+        "export const badFallback = axios.create({ baseURL: process.env.X ?? 'not-a-path' });\n"
+        "export const emptyFallback = axios.create({ baseURL: process.env.X ?? '' });\n";
+
+    CBMFileResult *r = extract(src, CBM_LANG_TYPESCRIPT, "t", "src/clients.ts");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(axios_base_url_of(r, "litClient"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "tplPlain"), "/v1");
+    ASSERT_STR_EQ(axios_base_url_of(r, "tplEnv"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "tplScheme"), "/api/v2");
+    ASSERT_STR_EQ(axios_base_url_of(r, "tplHostPort"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "tplConst"), "https://api.example.com/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "nullishClient"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "orClient"), "/v3");
+    ASSERT_STR_EQ(axios_base_url_of(r, "chainFallback"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "constClient"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "shortClient"), "/shorthand");
+    ASSERT_STR_EQ(axios_base_url_of(r, "plusEnv"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "plusConst"), "https://api.example.com/v4");
+    ASSERT_STR_EQ(axios_base_url_of(r, "castClient"), "/cast");
+    /* Negative controls: dynamic or invalid baseURLs must remain unset. */
+    ASSERT_STR_EQ(axios_base_url_of(r, "envOnly"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "dynSlashOnly"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "dynNoSlash"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "dynTrailing"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "dynMidPath"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "letClient"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "badFallback"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "emptyFallback"), "");
+    cbm_free_result(r);
+    PASS();
+}
+
 SUITE(extraction) {
     RUN_TEST(grpc_proto_service_carries_its_package_issue953);
     RUN_TEST(grpc_go_client_carries_its_service_issue953);
     RUN_TEST(go_kit_grpc_client_names_issue3537);
     RUN_TEST(go_constant_carries_its_grpc_service_issue3537);
+    RUN_TEST(axios_baseurl_static_expressions_issue3366);
+    RUN_TEST(axios_baseurl_constants_in_file_order_issue3366);
+    RUN_TEST(axios_baseurl_constants_are_read_once);
 #ifdef _WIN32
     RUN_TEST(extraction_marker_round_trips_non_ascii_environment_path);
 #endif
@@ -25566,6 +25968,7 @@ SUITE(extraction) {
     RUN_TEST(extract_flag_exempt_method_call_not_flagged_is_method);
     RUN_TEST(extract_python_member_call_flags_is_method);
     RUN_TEST(extract_python_bare_call_flags_locally_bound_callee);
+    RUN_TEST(extract_ts_bare_call_flags_unbound_callee);
     RUN_TEST(extract_tsx_bare_call_flags_locally_bound_callee);
     RUN_TEST(extract_python_bare_call_flag_is_depth_independent);
     RUN_TEST(extract_go_selector_call_flags_is_method);
@@ -25952,6 +26355,7 @@ SUITE(extraction) {
     RUN_TEST(cpp_function);
     RUN_TEST(cpp_gtest_same_name_collision_issue1266);
     RUN_TEST(cpp_gtest_f_unique_name_issue1266);
+    RUN_TEST(test_marked_by_content_below_src);
     RUN_TEST(cpp_gtest_body_caller_is_test_node);
     RUN_TEST(cpp_gtest_preprocessed_view_names_the_raw_test);
     RUN_TEST(cpp_gtest_preprocessed_view_one_line_pair);
@@ -26195,6 +26599,9 @@ SUITE(extraction) {
     RUN_TEST(complexity_loop_with_branch);
     RUN_TEST(complexity_flat_no_loops);
     RUN_TEST(complexity_linear_scan_in_loop);
+    RUN_TEST(complexity_orm_call_in_loop_python_issue600);
+    RUN_TEST(complexity_orm_call_receiver_issue600);
+    RUN_TEST(complexity_orm_call_loop_that_ends_with_its_condition_issue600);
     RUN_TEST(complexity_recursion_in_loop_unguarded);
     RUN_TEST(complexity_guarded_recursion);
     RUN_TEST(complexity_super_only_not_recursive);

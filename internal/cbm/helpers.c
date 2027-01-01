@@ -944,6 +944,19 @@ bool cbm_jvm_match_test_filename(const char *base, size_t base_len, bool allow_s
     return true;
 }
 
+bool cbm_test_prefix_marks_test(const char *rel_path) {
+    const char *base = path_basename(rel_path);
+    if (!has_prefix(base, "test_")) {
+        return false;
+    }
+    for (const char *p = rel_path; (p = strstr(p, "src/")) != NULL && p < base; p++) {
+        if (p == rel_path || p[-1] == '/') {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool cbm_is_test_file(const char *rel_path, CBMLanguage lang) {
     if (!rel_path) {
         return false;
@@ -971,7 +984,7 @@ bool cbm_is_test_file(const char *rel_path, CBMLanguage lang) {
         strip_ext(base, noext, sizeof(noext));
         return has_suffix(noext, ".test") || has_suffix(noext, ".spec") ||
                has_suffix(noext, "_test") || has_suffix(noext, "_spec") ||
-               has_prefix(base, "test_");
+               cbm_test_prefix_marks_test(rel_path);
     }
     case CBM_LANG_JAVA:
     case CBM_LANG_KOTLIN:
@@ -980,10 +993,10 @@ bool cbm_is_test_file(const char *rel_path, CBMLanguage lang) {
         return has_suffix(base, "Test.scala") || has_suffix(base, "Spec.scala");
     case CBM_LANG_RUST:
         // Rust tests are typically mod tests inside the file, but test files too
-        return has_suffix(base, "_test.rs") || has_prefix(base, "test_");
+        return has_suffix(base, "_test.rs") || cbm_test_prefix_marks_test(rel_path);
     case CBM_LANG_RUBY:
         return has_suffix(base, "_test.rb") || has_suffix(base, "_spec.rb") ||
-               has_prefix(base, "test_");
+               cbm_test_prefix_marks_test(rel_path);
     case CBM_LANG_PHP:
         return has_suffix(base, "Test.php");
     case CBM_LANG_CSHARP:
@@ -993,7 +1006,7 @@ bool cbm_is_test_file(const char *rel_path, CBMLanguage lang) {
     case CBM_LANG_CPP:
     case CBM_LANG_C:
         return has_suffix(base, "_test.c") || has_suffix(base, "_test.cc") ||
-               has_suffix(base, "_test.cpp") || has_prefix(base, "test_");
+               has_suffix(base, "_test.cpp") || cbm_test_prefix_marks_test(rel_path);
     case CBM_LANG_MATLAB:
         return has_prefix(base, "test_") || has_prefix(base, "Test");
     default:
@@ -1190,6 +1203,26 @@ bool cbm_kind_in_set(TSNode node, const char **types) {
         }
     }
     return kind_in_set_strcmp(node, (const char *const *)types);
+}
+
+size_t cbm_js_callback_base_len(const char *qn) {
+    size_t len = strlen(qn);
+    size_t end = len;
+    while (end > 0 && qn[end - SKIP_ONE] >= '0' && qn[end - SKIP_ONE] <= '9') {
+        end--;
+    }
+    size_t suffix = strlen(CBM_JS_CALLBACK_QN_SUFFIX);
+    if (end == len || end <= suffix ||
+        memcmp(qn + end - suffix, CBM_JS_CALLBACK_QN_SUFFIX, suffix) != 0 ||
+        qn[end - suffix - SKIP_ONE] == '.') {
+        return 0;
+    }
+    return end - suffix;
+}
+
+bool cbm_js_callback_shares_qn(const char *caller_qn, const char *shared_qn) {
+    size_t shared = cbm_js_callback_base_len(caller_qn);
+    return shared > 0 && strncmp(caller_qn, shared_qn, shared) == 0 && shared_qn[shared] == '\0';
 }
 
 bool cbm_is_namespace_scope_kind(CBMLanguage lang, const char *kind) {

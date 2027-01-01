@@ -2045,6 +2045,130 @@ TEST(tslsp_nested_namespace_preserves_exact_callers) {
     PASS();
 }
 
+/* Two object members of one name: the engine names both callers by that name, and
+ * its row answers a call only at the call's own occurrence, never a call of the
+ * other member. A parameter hides a function of the file in its own member. */
+TEST(tslsp_same_named_object_members_join_by_site) {
+    static const char source[] =
+        "class Store { put() {} take() {} }\n"
+        "function done() {}\n"
+        "function accept(callback: () => void) {}\n"
+        "const a = {act(s: Store, {done}: any) { s.put(); accept(done); }};\n"
+        "const b = {act(s: Store) { s.take(); accept(done); }};\n";
+    CBMFileResult *r = extract_ts(source);
+    ASSERT_NOT_NULL(r);
+    const CBMCall *put = NULL;
+    const CBMCall *take = NULL;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *call = &r->calls.items[i];
+        put = strcmp(call->callee_name, "s.put") == 0 ? call : put;
+        take = strcmp(call->callee_name, "s.take") == 0 ? call : take;
+    }
+    ASSERT_NOT_NULL(put);
+    ASSERT_NOT_NULL(take);
+    ASSERT_STR_EQ(put->enclosing_func_qn, "test.main.act" CBM_JS_CALLBACK_QN_SUFFIX "1");
+    ASSERT_STR_EQ(take->enclosing_func_qn, "test.main.act");
+    const CBMResolvedCall *row = cbm_pipeline_find_lsp_resolution(&r->resolved_calls, put, false);
+    ASSERT_NOT_NULL(row);
+    ASSERT_STR_EQ(row->callee_qn, "test.main.Store.put");
+    /* A row without a span cannot say which of the two it means. */
+    CBMResolvedCall spanless = *row;
+    spanless.site_start_byte = 0;
+    spanless.site_end_byte = 0;
+    CBMResolvedCallArray only = {.items = &spanless, .count = 1, .cap = 1};
+    ASSERT_NULL(cbm_pipeline_find_lsp_resolution(&only, put, false));
+    row = cbm_pipeline_find_lsp_resolution(&r->resolved_calls, take, false);
+    ASSERT_NOT_NULL(row);
+    ASSERT_STR_EQ(row->callee_qn, "test.main.Store.take");
+    CBMCall elsewhere = *put;
+    elsewhere.site_start_byte = take->site_start_byte;
+    elsewhere.site_end_byte = take->site_end_byte;
+    ASSERT_NULL(cbm_pipeline_find_lsp_resolution(&r->resolved_calls, &elsewhere, false));
+    elsewhere.site_start_byte = 0;
+    elsewhere.site_end_byte = 0;
+    ASSERT_NULL(cbm_pipeline_find_lsp_resolution(&r->resolved_calls, &elsewhere, false));
+    int hidden = 0;
+    int open = 0;
+    for (int i = 0; i < r->usages.count; i++) {
+        const CBMUsage *usage = &r->usages.items[i];
+        if (usage->may_be_call_reference && strcmp(usage->ref_name, "done") == 0) {
+            hidden += usage->semantic_reference_blocked;
+            open += !usage->semantic_reference_blocked;
+        }
+    }
+    ASSERT_EQ(hidden, 1);
+    ASSERT_EQ(open, 1);
+    ASSERT_TRUE(cbm_js_callback_shares_qn("p.m.act#callback12", "p.m.act"));
+    ASSERT_FALSE(cbm_js_callback_shares_qn("p.m.act", "p.m.act"));
+    ASSERT_FALSE(cbm_js_callback_shares_qn("p.m.act#callback", "p.m.act"));
+    ASSERT_FALSE(cbm_js_callback_shares_qn("p.m.act#callback1.x", "p.m.act"));
+    ASSERT_FALSE(cbm_js_callback_shares_qn("p.m.actor#callback1", "p.m.act"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The body of a method of an object in a class field is no code of the module's
+ * top level: its caller is neither the module nor the class's method of that
+ * name, and its constants are not the module's. */
+TEST(tslsp_object_in_a_class_field_is_a_function_scope) {
+    CBMFileResult *r = extract_ts("class A {\n"
+                                  "  plain = mark();\n"
+                                  "  h = { run() { const path = '/inner'; load(path); } };\n"
+                                  "  run() {}\n"
+                                  "}\n"
+                                  "function top() { send(path); }\n");
+    ASSERT_NOT_NULL(r);
+    int seen = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *call = &r->calls.items[i];
+        if (strcmp(call->callee_name, "mark") == 0) {
+            ASSERT_STR_EQ(call->enclosing_func_qn, "test.main");
+            seen++;
+        } else if (strcmp(call->callee_name, "load") == 0) {
+            ASSERT_STR_EQ(call->enclosing_func_qn, "test.main.A.run#local");
+            seen++;
+        } else if (strcmp(call->callee_name, "send") == 0) {
+            ASSERT_TRUE(!call->first_string_arg || strcmp(call->first_string_arg, "/inner") != 0);
+            seen++;
+        }
+    }
+    ASSERT_EQ(seen, 3);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Object members are named before the step that drops a signature beside its
+ * implementation: the rows of the walk hold places in the definitions, and the
+ * dropped one stands in front of them. */
+TEST(tslsp_object_members_are_named_before_a_signature_is_dropped) {
+    CBMFileResult *r = extract_ts("class Shape { area() { return 1; } }\n"
+                                  "interface Shape { area(): number; }\n"
+                                  "const a = {run() {}};\n"
+                                  "const b = {run() {}};\n"
+                                  "function tail() {}\n");
+    ASSERT_NOT_NULL(r);
+    static const char *const names[] = {[3] = "test.main.run" CBM_JS_CALLBACK_QN_SUFFIX "1",
+                                        [4] = "test.main.run",
+                                        [5] = "test.main.tail"};
+    int seen = 0;
+    int areas = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        areas += strcmp(d->qualified_name, "test.main.Shape.area") == 0;
+        if (d->start_line >= 3 && strcmp(d->label, "Function") == 0) {
+            ASSERT_STR_EQ(d->qualified_name, names[d->start_line]);
+            bool marked = d->extra_props && d->extra_props[0] &&
+                          strcmp(d->extra_props[0], CBM_PROP_TYPED_ONLY) == 0;
+            ASSERT_EQ(marked, d->start_line == 3);
+            seen++;
+        }
+    }
+    ASSERT_EQ(areas, 1);
+    ASSERT_EQ(seen, 3);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(tslsp_nocrash_async_generator) {
     CBMFileResult *r = extract_ts("async function* go() { yield 1; yield 2; }\n");
     ASSERT_NOT_NULL(r);
@@ -7325,6 +7449,9 @@ SUITE(ts_lsp) {
     RUN_TEST(tslsp_nocrash_namespace);
     RUN_TEST(tslsp_imported_namespace_shadows_local_namespace);
     RUN_TEST(tslsp_nested_namespace_preserves_exact_callers);
+    RUN_TEST(tslsp_same_named_object_members_join_by_site);
+    RUN_TEST(tslsp_object_in_a_class_field_is_a_function_scope);
+    RUN_TEST(tslsp_object_members_are_named_before_a_signature_is_dropped);
     RUN_TEST(tslsp_nocrash_async_generator);
     RUN_TEST(tslsp_nocrash_template_literal_expr);
     RUN_TEST(tslsp_nocrash_complex_generic_constraint);

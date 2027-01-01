@@ -2054,6 +2054,12 @@ static const char skill_content[] =
     "direction=\"outbound\")`\n"
     "- High fan-in: `search_graph(min_degree=10, relationship=\"CALLS\", "
     "direction=\"inbound\")`\n"
+    "- Costly loops: functions and methods carry `orm_call_in_loop` (calls in the body of a "
+    "loop that look like a database query), `linear_scan_in_loop` and `alloc_in_loop`. "
+    "Candidates for N+1 queries: `query_graph` with `MATCH (f) WHERE f.orm_call_in_loop > 0 "
+    "AND f.is_test = false RETURN f.qualified_name, f.file_path, f.orm_call_in_loop "
+    "ORDER BY f.orm_call_in_loop DESC LIMIT 20`. Calls are matched by name, so read the loop "
+    "before reporting one.\n"
     "\n"
     "## 17 MCP Tools\n"
     "`index_repository`, `index_status`, `list_projects`, `delete_project`,\n"
@@ -15538,9 +15544,9 @@ static void build_update_url(char *url, int url_sz, const char *os, const char *
         base_url = "https://github.com/DeusData/codebase-memory-mcp/releases/latest/download";
     }
     /* Linux ships a fully-static "-portable" build; the standard linux binary
-     * dynamically links glibc 2.38+ and fails on older distros. macOS/Windows
-     * have no such variant. Keep in sync with install.sh / install.js / pypi
-     * _cli.py. */
+     * is built on Ubuntu 22.04, dynamically links glibc 2.35+ and fails on
+     * older distros. macOS/Windows have no such variant. Keep in sync with
+     * install.sh / install.js / pypi _cli.py. */
     const char *portable = (strcmp(os, "linux") == 0) ? "-portable" : "";
     snprintf(url, url_sz, "%s/codebase-memory-mcp-%s-%s%s.%s", base_url, os, arch, portable, ext);
 }

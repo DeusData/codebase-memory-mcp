@@ -292,13 +292,13 @@ static void build_def_props(char *buf, size_t bufsize, const CBMDefinition *def)
                      "{\"complexity\":%d,\"cognitive\":%d,\"loop_count\":%d,\"loop_depth\":%d,"
                      "\"self_recursive\":%s,\"param_count\":%d,\"max_access_depth\":%d,"
                      "\"linear_scan_in_loop\":%d,\"alloc_in_loop\":%d,\"recursion_in_loop\":%s,"
-                     "\"unguarded_recursion\":%s,"
+                     "\"unguarded_recursion\":%s,\"orm_call_in_loop\":%d,"
                      "\"lines\":%d,\"is_exported\":%s,\"is_test\":%s,\"is_entry_point\":%s%s",
                      def->complexity, def->cognitive, def->loop_count, def->loop_depth,
                      def->is_recursive ? "true" : "false", def->param_count, def->max_access_depth,
                      def->linear_scan_in_loop, def->alloc_in_loop,
                      def->recursion_in_loop ? "true" : "false",
-                     def->unguarded_recursion ? "true" : "false", def->lines,
+                     def->unguarded_recursion ? "true" : "false", def->orm_call_in_loop, def->lines,
                      def->is_exported ? "true" : "false", def->is_test ? "true" : "false",
                      def->is_entry_point ? "true" : "false", test_role);
     } else {
@@ -1006,6 +1006,7 @@ static int create_import_edges_for_file(cbm_pipeline_ctx_t *ctx, const CBMFileRe
                 count++;
             }
         }
+        cbm_pxc_ts_barrels_request_namespace_calls(barrels, result);
     }
     free(file_qn);
     return count;
