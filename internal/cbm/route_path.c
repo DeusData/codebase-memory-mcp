@@ -46,8 +46,7 @@ const char *cbm_route_canon_path(const char *in, char *out, size_t out_sz) {
         char c = in[i];
         /* Express uses dots and hyphens to separate parameters within a segment.
          * Without framework context, keep an ambiguous literal like "b:c" intact. */
-        bool at_param_start =
-            i == 0 || in[i - 1] == '/' || in[i - 1] == '.' || in[i - 1] == '-';
+        bool at_param_start = i == 0 || in[i - 1] == '/' || in[i - 1] == '.' || in[i - 1] == '-';
         bool is_param = false;
 
         if (c == ':' && at_param_start && is_route_ident_char(in[i + 1])) {
