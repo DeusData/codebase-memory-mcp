@@ -4533,9 +4533,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                                 imp_keys, imp_count, cbm_pipeline_get_pkgmap(),
                                                 cbm_pipeline_get_nsmap()) ||
             /* MUST match pass_calls.c, where an engine's answer has returned already. */
-            (!lsp_target && call->call_form != CBM_CALL_FORM_OTHER &&
-             cbm_call_names_other_kind(call->call_form,
-                                       cbm_registry_label_of(rc->registry, res.qualified_name))) ||
+            (!lsp_target && cbm_call_names_other_kind(rc->registry, call, res.qualified_name)) ||
             /* MUST match pass_calls.c exactly. */
             (lang == CBM_LANG_PHP && cbm_suppress_weak_member_match(true, true, res.strategy) &&
              cbm_pipeline_lsp_index_php_receiver_unindexed(&lsp_index, &result->resolved_calls,

@@ -101,6 +101,7 @@ typedef struct {
      * = unknown, compatible with every caller), one byte per entry. Grown in
      * lockstep with is_test, so is_test_cap bounds it too. */
     uint8_t *lang;
+    bool has_rust_type; /* one of them is a type of a Rust file */
 } qn_array_t;
 
 typedef struct {
@@ -957,6 +958,97 @@ bool cbm_fsharp_suppress_dotnet_member(bool enabled, const char *callee_name,
     return false;
 }
 
+/* The name that ends at `end`: its length. */
+static size_t name_before(const char *start, const char *end) {
+    const char *at = end;
+    while (at > start && (isalnum((unsigned char)at[-1]) || at[-1] == '_')) {
+        at--;
+    }
+    return (size_t)(end - at);
+}
+
+/* The name `T` that a path `a::T::f` leads through: where it ends, NULL without a path, as
+ * in `f` and `x.f`. Its length is 0 where a type is written out (`Vec<u8>::f`). */
+static const char *path_through(const char *callee, size_t *len) {
+    const char *end = callee ? simple_name(callee) : NULL;
+    if (!end || end == callee || end[-1] != ':') {
+        return NULL;
+    }
+    while (end > callee && end[-1] == ':') {
+        end--;
+    }
+    *len = name_before(callee, end);
+    return end;
+}
+
+static bool names_rust_type(const cbm_registry_t *r, const char *name, size_t len) {
+    char key[CBM_SZ_256];
+    if (len == 0 || len >= sizeof(key)) {
+        return false;
+    }
+    memcpy(key, name, len);
+    key[len] = '\0';
+    const qn_array_t *named = cbm_ht_get(r->by_name, key);
+    return named && named->has_rust_type;
+}
+
+/* Whether the path `m::T::f` can lead to the method `method_qn` through a type `T` that is
+ * named like a module: the method's owner has the name (also a type without a node, of a
+ * dependency or written by a macro, as in `impl Ext for timeval`), or a type of the project
+ * has it (an alias of the owner). */
+static bool path_meets_method(const cbm_registry_t *r, const char *callee, const char *method_qn) {
+    size_t len = 0;
+    const char *end = path_through(callee, &len);
+    const char *owner_end = strrchr(method_qn, '.');
+    if (!end || len == 0 || !owner_end) {
+        return false;
+    }
+    bool owner =
+        name_before(method_qn, owner_end) == len && strncmp(owner_end - len, end - len, len) == 0;
+    return owner || names_rust_type(r, end - len, len);
+}
+
+/* Whether the path `a::M::f` can lead to the function `function_qn` through a module `M`
+ * that is named like a type: it starts in this crate, or one of its names is one of the
+ * function's own path. A module inside a file has no part in that path, so `M` need not be
+ * there itself. Where a type has the name `M` too, only a name in upper case tells:
+ * `store::Store::f()` is no function of store. */
+static bool path_meets_function(const cbm_registry_t *r, const char *callee,
+                                const char *function_qn) {
+    size_t through = 0;
+    const char *leaf = path_through(callee, &through);
+    const char *qn_end = strrchr(function_qn, '.');
+    if (!leaf || through == 0 || !qn_end) {
+        return false;
+    }
+    bool type = names_rust_type(r, leaf - through, through);
+    for (const char *at = callee; at < leaf;) {
+        size_t len = 0;
+        while (isalnum((unsigned char)at[len]) || at[len] == '_') {
+            len++;
+        }
+        if (len == 0) {
+            at++;
+            continue;
+        }
+        if (!type && ((len == 5 && strncmp(at, "crate", len) == 0) ||
+                      (len == 5 && strncmp(at, "super", len) == 0) ||
+                      (len == 4 && strncmp(at, "self", len) == 0))) {
+            return true;
+        }
+        for (const char *seg = function_qn;
+             seg < qn_end && (!type || isupper((unsigned char)*at));) {
+            size_t seg_len = strcspn(seg, ".");
+            if (seg_len == len && strncmp(seg, at, len) == 0) {
+                return true;
+            }
+            seg += seg_len + SKIP_ONE;
+        }
+        at += len;
+    }
+    return false;
+}
+
 /* In PHP `count($xs)` never calls a method named count, and `$x->render()` never a
  * function render. The name chain knows no such border, so its answer of the other
  * kind is refused, whatever step found it. A veto, never a re-pick: the call stays
@@ -965,15 +1057,35 @@ bool cbm_fsharp_suppress_dotnet_member(bool enabled, const char *callee_name,
  * Only a member's label refuses `f()`. A variable, a class and a function of one name
  * at the top level of one file share a QN, and the registry holds one label for the
  * three, so those labels decide nothing. A member's QN holds its class too; a function
- * shares it only where a file a/X.php stands beside a file a.php with a class X. */
-bool cbm_call_names_other_kind(uint8_t call_form, const char *target_label) {
-    if (!target_label) {
+ * shares it only where a file a/X.php stands beside a file a.php with a class X.
+ *
+ * A path in Rust is read as one through a module or a type by lower and upper case. The
+ * project can say otherwise: `raw_db::open()` is a method where raw_db is a type, and
+ * `Gpu::Queue::submit()` a function where the function is in Gpu. Not seen, and refused:
+ * a type that a `use` renames to lower case, a module that one renames to upper case, and
+ * an upper-case module inside a file whose own path has no name of the call's. */
+bool cbm_call_names_other_kind(const cbm_registry_t *r, const CBMCall *call,
+                               const char *target_qn) {
+    const char *label =
+        call->call_form == CBM_CALL_FORM_OTHER ? NULL : cbm_registry_label_of(r, target_qn);
+    if (!label) {
         return false;
     }
-    if (call_form == CBM_CALL_FORM_FUNCTION) {
-        return strcmp(target_label, "Method") == 0 || strcmp(target_label, "Field") == 0;
+    bool function = strcmp(label, "Function") == 0;
+    switch (call->call_form) {
+    case CBM_CALL_FORM_FUNCTION:
+        if (strcmp(label, "Method") != 0) {
+            return strcmp(label, "Field") == 0;
+        }
+        return !path_meets_method(r, call->callee_name, target_qn);
+    case CBM_CALL_FORM_MEMBER:
+        if (!function) {
+            return strcmp(label, "Field") == 0;
+        }
+        return !path_meets_function(r, call->callee_name, target_qn);
+    default:
+        return function;
     }
-    return call_form == CBM_CALL_FORM_METHOD && strcmp(target_label, "Function") == 0;
 }
 
 /* ── Python builtin-type members ─────────────────────────────────────────
@@ -2946,6 +3058,12 @@ void cbm_registry_add_lang_in_module(cbm_registry_t *r, const char *name,
     const char *primary =
         name && cbm_qn_callable_base_len_named(owned_qn, name) < strlen(owned_qn) ? name : derived;
     index_under_name(r, primary, owned_qn, is_test, lang);
+    if (lang == CBM_LANG_RUST && cbm_label_is_type_like(label)) {
+        qn_array_t *named = cbm_ht_get(r->by_name, primary);
+        if (named) {
+            named->has_rust_type = true;
+        }
+    }
     if (lang == CBM_LANG_VISUALBASIC) {
         vb_index_folded(r, primary);
     }

@@ -605,11 +605,16 @@ typedef enum {
  * kind of declaration such a call can name. PHP sets it: `f()` names a function
  * and only a function; `$x->m()`, `$x?->m()` and `X::m()` name a method and only a
  * method; `$f()`, `$x->$m()`, `X::$m()` and `new X` are CBM_CALL_FORM_OTHER, as is
- * every call of a language that does not set it. */
+ * every call of a language that does not set it. Rust sets it: `f()`, `m::f()` and
+ * `f!()` are CBM_CALL_FORM_FUNCTION; `x.f()` and `T::f()` are CBM_CALL_FORM_MEMBER, which
+ * names a method and, unlike PHP's, no field: a field is called as `(x.f)()`, and a
+ * field beside a method of its name has a node of its own. `m` and `T` are told apart by
+ * lower and upper case, which cbm_call_names_other_kind checks against the project. */
 typedef enum {
     CBM_CALL_FORM_OTHER = 0,
     CBM_CALL_FORM_FUNCTION,
     CBM_CALL_FORM_METHOD,
+    CBM_CALL_FORM_MEMBER,
 } CBMCallForm;
 
 typedef struct {
@@ -636,8 +641,8 @@ typedef struct {
     int16_t arg_count;                   // captured arguments (<= CBM_MAX_CALL_ARGS)
     uint8_t source_origin : 2;           // CBMSourceOrigin; avoid a 4-byte Windows enum bitfield
     uint8_t call_form : 2;               // CBMCallForm: the kind of declaration the call's
-                                         // syntax can name. Set for PHP; OTHER for every other
-                                         // language. Shares the byte of source_origin.
+                                         // syntax can name. Set for PHP and Rust; OTHER for every
+                                         // other language. Shares the byte of source_origin.
     bool in_loop_body : 1;               // in the body of an enclosing loop. loop_depth also counts
                                          // a loop's header: f in `for x in f():` has loop_depth 1
                                          // and not this. Shares a byte to keep the record's size.
@@ -1886,6 +1891,9 @@ typedef struct {
      * (extract_defs.c php_names_at); NULL until a class uses a trait;
      * allocated in `scratch`. */
     void *php_names;
+    /* Rust: the file's inline modules with a name in upper case (extract_calls.c),
+     * NULL until a path through such a name asks; allocated in `scratch`. */
+    void *rust_upper_modules;
     /* Python: the calls that register on a router with a prefix (helpers.c
      * cbm_py_router_route_path), NULL until a route call asks; allocated in
      * `scratch` and tied to the `source` it was built for. */

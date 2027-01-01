@@ -6211,6 +6211,122 @@ static CBMCallForm php_call_form(TSNode node) {
     return function ? CBM_CALL_FORM_FUNCTION : CBM_CALL_FORM_METHOD;
 }
 
+/* The inline modules of one file with a name in upper case; `more` when they are not all
+ * listed. */
+enum { RUST_UPPER_MODULES_MAX = 64 };
+typedef struct {
+    const char *names[RUST_UPPER_MODULES_MAX];
+    int count;
+    bool more;
+} rust_upper_modules_t;
+
+static void rust_list_upper_modules(CBMExtractCtx *ctx, TSNode items, rust_upper_modules_t *out) {
+    TSTreeCursor cursor = ts_tree_cursor_new(items);
+    int depth = 0;
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more;) {
+        TSNode item = ts_tree_cursor_current_node(&cursor);
+        bool deeper = false;
+        if (strcmp(ts_node_type(item), "mod_item") == 0) {
+            TSNode name = ts_node_child_by_field_name(item, TS_FIELD("name"));
+            const char *text =
+                ts_node_is_null(name) ? NULL : cbm_node_text(ctx->arena, name, ctx->source);
+            if (text && isupper((unsigned char)text[0])) {
+                if (out->count < RUST_UPPER_MODULES_MAX) {
+                    out->names[out->count++] = text;
+                } else {
+                    out->more = true;
+                }
+            }
+            deeper = true;
+        } else if (depth > 0 && strcmp(ts_node_type(item), "declaration_list") == 0) {
+            deeper = true;
+        }
+        if (deeper && ts_tree_cursor_goto_first_child(&cursor)) {
+            depth++;
+            continue;
+        }
+        while (!(more = ts_tree_cursor_goto_next_sibling(&cursor)) && depth > 0) {
+            ts_tree_cursor_goto_parent(&cursor);
+            depth--;
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+}
+
+static bool rust_names_own_module(CBMExtractCtx *ctx, const char *name) {
+    rust_upper_modules_t *mods = ctx->rust_upper_modules;
+    if (!mods) {
+        mods = cbm_arena_calloc(ctx->scratch ? ctx->scratch : ctx->arena, sizeof(*mods));
+        if (!mods) {
+            return true;
+        }
+        rust_list_upper_modules(ctx, ctx->root, mods);
+        ctx->rust_upper_modules = mods;
+    }
+    for (int i = 0; i < mods->count; i++) {
+        if (strcmp(mods->names[i], name) == 0) {
+            return true;
+        }
+    }
+    return mods->more;
+}
+
+/* The name a path leads through (`T` of `a::T::f`), read as a type: one in upper case, with
+ * type arguments, in `<...>`, or a primitive's. One in upper case that the file declares as
+ * a module decides nothing. */
+static CBMCallForm rust_path_form(CBMExtractCtx *ctx, TSNode path) {
+    static const char *const primitives[] = {"str", "bool", "char",  "u8",  "u16", "u32",
+                                             "u64", "u128", "usize", "i8",  "i16", "i32",
+                                             "i64", "i128", "isize", "f32", "f64", NULL};
+    if (!ts_node_is_null(path) && strcmp(ts_node_type(path), "scoped_identifier") == 0) {
+        path = ts_node_child_by_field_name(path, TS_FIELD("name"));
+    }
+    if (ts_node_is_null(path)) {
+        return CBM_CALL_FORM_FUNCTION; /* `::f()` */
+    }
+    const char *kind = ts_node_type(path);
+    if (strcmp(kind, "generic_type") == 0 || strcmp(kind, "bracketed_type") == 0) {
+        return CBM_CALL_FORM_MEMBER;
+    }
+    if (strcmp(kind, "metavariable") == 0) {
+        return CBM_CALL_FORM_OTHER;
+    }
+    const char *name = cbm_node_text(ctx->arena, path, ctx->source);
+    if (!name || !name[0]) {
+        return CBM_CALL_FORM_OTHER;
+    }
+    for (const char *const *p = primitives; *p; p++) {
+        if (strcmp(*p, name) == 0) {
+            return CBM_CALL_FORM_MEMBER;
+        }
+    }
+    if (!isupper((unsigned char)name[0])) {
+        return CBM_CALL_FORM_FUNCTION;
+    }
+    return rust_names_own_module(ctx, name) ? CBM_CALL_FORM_OTHER : CBM_CALL_FORM_MEMBER;
+}
+
+static CBMCallForm rust_call_form(CBMExtractCtx *ctx, TSNode node) {
+    if (strcmp(ts_node_type(node), "macro_invocation") == 0) {
+        return CBM_CALL_FORM_FUNCTION;
+    }
+    TSNode function = ts_node_child_by_field_name(node, TS_FIELD("function"));
+    if (!ts_node_is_null(function) && strcmp(ts_node_type(function), "generic_function") == 0) {
+        function = ts_node_child_by_field_name(function, TS_FIELD("function"));
+    }
+    if (ts_node_is_null(function)) {
+        return CBM_CALL_FORM_OTHER;
+    }
+    const char *kind = ts_node_type(function);
+    if (strcmp(kind, "identifier") == 0) {
+        return CBM_CALL_FORM_FUNCTION;
+    }
+    if (strcmp(kind, "scoped_identifier") == 0) {
+        return rust_path_form(ctx, ts_node_child_by_field_name(function, TS_FIELD("path")));
+    }
+    return strcmp(kind, "field_expression") == 0 ? CBM_CALL_FORM_MEMBER : CBM_CALL_FORM_OTHER;
+}
+
 static bool php_is_first_class_callable(TSNode node) {
     TSNode args = ts_node_child_by_field_name(node, TS_FIELD("arguments"));
     if (ts_node_is_null(args)) {
@@ -7549,6 +7665,9 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
             }
             if (ctx->language == CBM_LANG_PHP) {
                 call.call_form = (uint8_t)php_call_form(node);
+            }
+            if (ctx->language == CBM_LANG_RUST) {
+                call.call_form = (uint8_t)rust_call_form(ctx, node);
             }
             // Swift initializer guard (#2379; same direction). Flag `T.init(...)`,
             // as written or as a rewritten super.init. Nearly every type has an

@@ -3098,8 +3098,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      has the type that its `@var` or its constructor names (php_lsp.c, #953).
  *      An index built before holds the old routes and calls for its unchanged
  *      files, so it rebuilds once on upgrade.
+ *  107: Rust: a definition found by its name alone is no target where the syntax of
+ *      the call contradicts it: `x.f()` and `T::f()` have no edge to a free function
+ *      or a field, `f()` and `m::f()` none to a method or a field (extract_calls.c,
+ *      registry.c). An index built without this holds such edges for its unchanged
+ *      files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 106 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 107 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
