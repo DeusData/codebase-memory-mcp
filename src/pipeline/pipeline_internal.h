@@ -3193,8 +3193,24 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      parameter takes the receiver (cs_lsp.c, #3323). An index built before
  *      holds the old edges for its unchanged files, so it rebuilds once on
  *      upgrade.
+ *  113: C++: a data member named without an object has its type, every local hides
+ *      it, and of several classes of one name the headers that the file includes
+ *      decide; an include means the header a compiler would take (c_lsp.c,
+ *      pass_lsp_cross.c, #2541). Java: the variable of a for-each, a catch
+ *      parameter, a resource and a pattern's variable are locals, and `this.x` and
+ *      its like name the field of the class that is meant (java_scope.c,
+ *      extract_usages.c, registry.c). TypeScript and JavaScript: an element
+ *      `<App />` calls its component outside of functions as well (ts_lsp.c,
+ *      extract_usages.c), and a member of a typed object literal overrides the
+ *      method of that type (extract_literals.c, pass_semantic.c, #3355). C#:
+ *      `a?.M()` is a call of M on a, as `a.M()` is (extract_calls.c, cs_lsp.c,
+ *      #3783). PHP: a class without a name has its types when the file returns it
+ *      (php_lsp.c). SQL: `SET name = value` among the options of CREATE FUNCTION is
+ *      part of the function (#3752). Julia: the calls in the target of an
+ *      assignment are calls (extract_calls.c, #3790). An index built before holds
+ *      the old edges for its unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 112 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 113 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
