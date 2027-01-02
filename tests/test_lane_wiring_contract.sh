@@ -90,6 +90,9 @@ require("scripts/ci/select-lanes.sh --format github-output" in changes,
 require("--expect-files" in changes and "github.event.pull_request.changed_files" in changes,
         "pr.yml changes must pass the PR's changed_files to the selector (--expect-files), "
         "so a truncated file list selects everything")
+require("--base HEAD^1" in changes and re.search(r"(?m)^          fetch-depth: 2$", changes) is not None,
+        "pr.yml changes must give the selector the base side of the merge commit (--base HEAD^1 "
+        "and a depth-2 checkout), or every registration in Makefile.cbm runs everything")
 for key in ("tier", "full", "lanes"):
     require(re.search(rf"(?m)^      {key}: \$\{{\{{ steps\.select\.outputs\.{key} \}}\}}$", changes),
             f"pr.yml changes must output {key}")
