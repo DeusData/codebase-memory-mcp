@@ -1829,8 +1829,9 @@ void cbm_pipeline_unlink_py_protocols(cbm_gbuf_t *gb);
 int cbm_pipeline_link_py_protocols(cbm_gbuf_t *gb);
 
 /* The same step fed by hand, for a graph that is in a store: every Python class,
- * classes_done, then the methods and the INHERITS edges of the classes, then
- * link, which calls `fn` for each edge (one edge may come twice). */
+ * classes_done, then the methods and the INHERITS edges of the classes and the
+ * IMPORTS edges of the files, then link, which calls `fn` for each edge (one edge
+ * may come twice). */
 typedef struct cbm_py_protocols cbm_py_protocols_t;
 typedef void (*cbm_py_protocol_edge_fn)(int64_t from, int64_t to, const char *type, void *ud);
 cbm_py_protocols_t *cbm_py_protocols_new(void);
@@ -1843,8 +1844,14 @@ void cbm_py_protocols_classes_done(cbm_py_protocols_t *pp);
 void cbm_py_protocols_add_method(cbm_py_protocols_t *pp, int64_t cls, int64_t id, const char *name,
                                  const char *props);
 void cbm_py_protocols_add_base(cbm_py_protocols_t *pp, int64_t cls, int64_t base);
+void cbm_py_protocols_add_import(cbm_py_protocols_t *pp, const char *file, const char *local_name,
+                                 int64_t target, const char *target_file);
 int cbm_py_protocols_link(cbm_py_protocols_t *pp, cbm_py_protocol_edge_fn fn, void *ud);
 bool cbm_py_protocols_is_python(const char *path);
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Classes visited and members read by all links so far. */
+extern _Atomic uint64_t cbm_py_protocols_steps;
+#endif
 
 /* A call through a Python client whose generated file is not in the project knows
  * the file's module, and its Route has the module key
@@ -3079,8 +3086,9 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      rebuilds once on upgrade.
  * 106: Python: a class that satisfies a typing.Protocol without naming it has
  *      IMPLEMENTS and OVERRIDE edges to it (pass_py_protocols.c). An index built
- *      before lacks the attributes of a class and the `async` of a method, which
- *      the comparison reads, so it rebuilds once on upgrade.
+ *      before lacks what the comparison reads (the attributes of a class, which
+ *      of its bases is typing's Protocol, the `async` of a method), so it
+ *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
 enum { CBM_SEMANTIC_INDEX_VERSION = 106 };
 

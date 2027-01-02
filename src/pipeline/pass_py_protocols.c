@@ -14,8 +14,11 @@
  * leads to the other. A type that cannot be read is no proof. A Protocol of
  * attributes and properties alone is left out: nothing calls through it.
  *
- * All inputs are node properties and the INHERITS / DEFINES_METHOD edges, so an
- * update drops the inferred edges and makes them again from the whole graph
+ * A name in an annotation is the file's own class, else what the file imports
+ * under it, else not known.
+ *
+ * All inputs are node properties and the INHERITS, DEFINES_METHOD and IMPORTS
+ * edges, so an update drops the inferred edges and makes them again from the whole graph
  * (cbm_delta_link_py_protocols) and equals a full index.
  */
 #include "pipeline/pipeline.h"
@@ -30,15 +33,21 @@
 #include <yyjson/yyjson.h>
 
 #include <ctype.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-enum {
-    PP_MAX_DEPTH = 32, /* base chains, type texts and Protocols inside each other */
-    PP_PAIR_BUCKETS = 1024,
-};
+enum { PP_MAX_DEPTH = 32 }; /* type texts and Protocols inside each other */
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+_Atomic uint64_t cbm_py_protocols_steps = 0;
+#define PP_STEPS(n) \
+    atomic_fetch_add_explicit(&cbm_py_protocols_steps, (uint64_t)(n), memory_order_relaxed)
+#else
+#define PP_STEPS(n) ((void)0)
+#endif
 
 typedef enum { PP_POSITIONAL, PP_POSITIONAL_ONLY, PP_KEYWORD, PP_ARGS, PP_KWARGS } pp_kind_t;
 
@@ -70,7 +79,7 @@ typedef struct {
     const char *file;
     const char **base_texts; /* as written, NULL-terminated */
     const char *type_params; /* "|T|U|" or "" */
-    pp_member_t *members;    /* sorted by name, methods before attributes */
+    pp_member_t *members;    /* its own */
     int member_count;
     int member_cap;
     int *bases; /* class indices, in source order */
@@ -78,8 +87,14 @@ typedef struct {
     int *subs; /* classes that name this one as a base */
     int sub_count;
     int sub_cap;
+    int *line; /* the class and all its bases, each once and before its own bases */
+    int line_count;
+    const pp_member_t **all; /* its own and inherited members by name, the nearest of each */
+    int all_count;
+    bool all_read;
     int stamp;
     bool is_protocol;
+    const char *protocol_base; /* the base that is typing.Protocol, as written, or "" */
 } pp_class_t;
 
 typedef struct {
@@ -87,12 +102,17 @@ typedef struct {
     int64_t to;
 } pp_base_edge_t;
 
+/* What a name that a file imports leads to. */
+typedef struct {
+    int64_t target;
+    const char *file; /* the target's; NULL when the file imports the name twice */
+} pp_import_t;
+
 /* The answer for one (class, Protocol) pair. */
-typedef struct pp_pair {
-    int cls;
-    int protocol;
-    bool fits;
-    struct pp_pair *next;
+typedef enum { PP_UNASKED, PP_OPEN, PP_FITS, PP_MISFIT } pp_answer_t;
+typedef struct {
+    pp_answer_t answer;
+    int rests_on; /* of an open one: the outermost open question it rests on */
 } pp_pair_t;
 
 struct cbm_py_protocols {
@@ -103,10 +123,18 @@ struct cbm_py_protocols {
     pp_base_edge_t *base_edges;
     int base_edge_count;
     int base_edge_cap;
-    CBMHashTable *by_name; /* class name -> index + 1, or -1 when several have it */
     CBMHashTable *by_file; /* "file:name" -> index + 1 */
+    CBMHashTable *imports; /* "file:local name" -> pp_import_t */
     CBMHashTable *owners;  /* method name -> pp_owners_t */
-    pp_pair_t *pairs[PP_PAIR_BUCKETS];
+    CBMHashTable *pairs;   /* "class:Protocol" -> pp_pair_t */
+    pp_pair_t **open;      /* the pairs without a final answer, in the order they were asked */
+    int open_count;
+    int open_cap;
+    int asking;   /* questions that are being answered, one inside the other */
+    int rests_on; /* the outermost of them that the current answer rests on */
+    int *walk;    /* scratch of pp_line: three times the number of classes */
+    int64_t *ids; /* the nodes of the classes in order, and the class of each */
+    int *index;
     int stamp;
     bool failed;
 };
@@ -123,6 +151,8 @@ cbm_py_protocols_t *cbm_py_protocols_new(void) {
     cbm_py_protocols_t *pp = cbm_calloc(CBM_MEM_CLASS_SEMANTIC, sizeof(*pp));
     if (pp) {
         cbm_arena_init(&pp->arena);
+        pp->imports = cbm_ht_create_in(CBM_MEM_CLASS_SEMANTIC, (uint32_t)CBM_SZ_1K);
+        pp->failed = !pp->imports;
     }
     return pp;
 }
@@ -131,9 +161,14 @@ void cbm_py_protocols_free(cbm_py_protocols_t *pp) {
     if (!pp) {
         return;
     }
-    cbm_ht_free(pp->by_name);
     cbm_ht_free(pp->by_file);
+    cbm_ht_free(pp->imports);
     cbm_ht_free(pp->owners);
+    cbm_ht_free(pp->pairs);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, pp->open);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, pp->walk);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, pp->ids);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, pp->index);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, pp->classes);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, pp->base_edges);
     cbm_arena_destroy(&pp->arena);
@@ -196,23 +231,21 @@ static bool pp_text_is(const char *s, size_t n, const char *want) {
     return strlen(want) == n && memcmp(s, want, n) == 0;
 }
 
+static bool pp_in_name(char ch) {
+    return ch == '_' || isalnum((unsigned char)ch) || (unsigned char)ch >= 0x80;
+}
+
 /* The last segment of the dotted name a type text or a base starts with. */
 static const char *pp_head(const char *text, size_t *len) {
     const char *from = text;
     const char *p = text;
-    for (; *p == '_' || *p == '.' || isalnum((unsigned char)*p) || (unsigned char)*p >= 0x80; p++) {
+    for (; *p == '.' || pp_in_name(*p); p++) {
         if (*p == '.') {
             from = p + SKIP_ONE;
         }
     }
     *len = (size_t)(p - from);
     return from;
-}
-
-static bool pp_is_protocol_base(const char *text) {
-    size_t n = 0;
-    const char *head = pp_head(text, &n);
-    return pp_text_is(head, n, "Protocol") && (head[n] == '\0' || head[n] == '[');
 }
 
 /* A type text without whitespace and quotes. */
@@ -291,9 +324,11 @@ void cbm_py_protocols_add_class(cbm_py_protocols_t *pp, int64_t id, const char *
         const char *text = yyjson_get_str(base);
         if (text && c->base_texts) {
             c->base_texts[kept++] = pp_normalize(pp, text, strlen(text));
-            c->is_protocol = c->is_protocol || pp_is_protocol_base(text);
         }
     }
+    const char *protocol_base = pp_json_str(root, CBM_PROP_PY_PROTOCOL);
+    c->protocol_base = pp_dup(pp, protocol_base, strlen(protocol_base));
+    c->is_protocol = protocol_base[0] != '\0';
     const char *type_params = pp_json_str(root, CBM_PROP_PY_TYPE_PARAMS);
     if (type_params[0]) {
         char *framed = cbm_arena_sprintf(&pp->arena, "|%s|", type_params);
@@ -309,6 +344,26 @@ void cbm_py_protocols_add_base(cbm_py_protocols_t *pp, int64_t cls, int64_t base
                 sizeof(pp_base_edge_t))) {
         pp->base_edges[pp->base_edge_count++] = (pp_base_edge_t){cls, base};
     }
+}
+
+void cbm_py_protocols_add_import(cbm_py_protocols_t *pp, const char *file, const char *local_name,
+                                 int64_t target, const char *target_file) {
+    if (!pp || pp->failed || !file || !local_name || !local_name[0] || !target_file) {
+        return;
+    }
+    char *key = cbm_arena_sprintf(&pp->arena, "%s:%s", file, local_name);
+    pp_import_t *known = key ? cbm_ht_get(pp->imports, key) : NULL;
+    if (known) {
+        known->file = known->target == target ? known->file : NULL;
+        return;
+    }
+    pp_import_t *import = key ? pp_alloc(pp, sizeof(*import)) : NULL;
+    if (!import) {
+        pp->failed = true;
+        return;
+    }
+    *import = (pp_import_t){target, pp_dup(pp, target_file, strlen(target_file))};
+    cbm_ht_set(pp->imports, key, import);
 }
 
 bool cbm_py_protocols_any(const cbm_py_protocols_t *pp) {
@@ -349,8 +404,7 @@ static bool pp_decorator_is(const char *decorator, const char *want) {
 /* One parameter text: name, annotation, default. */
 static void pp_read_param(cbm_py_protocols_t *pp, pp_param_t *p, const char *s, size_t n) {
     size_t name_len = 0;
-    while (name_len < n && (s[name_len] == '_' || isalnum((unsigned char)s[name_len]) ||
-                            (unsigned char)s[name_len] >= 0x80)) {
+    while (name_len < n && pp_in_name(s[name_len])) {
         name_len++;
     }
     p->name = pp_dup(pp, s, name_len);
@@ -514,50 +568,69 @@ static int pp_cmp_class_qn(const void *a, const void *b) {
     return by_qn ? by_qn : strcmp(x->file, y->file);
 }
 
-/* A method stands before an attribute of the same name. */
-static int pp_cmp_member(const void *a, const void *b) {
-    const pp_member_t *x = a;
-    const pp_member_t *y = b;
-    int by_name = strcmp(x->name, y->name);
-    return by_name ? by_name : (x->id == 0) - (y->id == 0);
-}
-
 static int pp_index(const void *slot) {
     return (int)((intptr_t)slot - SKIP_ONE);
 }
 
-static int pp_class_in_file(cbm_py_protocols_t *pp, const char *file, const char *name, size_t n) {
+static int pp_cmp_id(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a;
+    int64_t y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+
+/* The class with this node, or -1. */
+static int pp_index_of(const cbm_py_protocols_t *pp, int64_t id) {
+    const int64_t *at = bsearch(&id, pp->ids, (size_t)pp->count, sizeof(*pp->ids), pp_cmp_id);
+    return at ? pp->index[at - pp->ids] : -1;
+}
+
+static void *pp_in_file(const CBMHashTable *table, const char *file, const char *name, size_t n) {
     char key[CBM_SZ_1K];
     int len = snprintf(key, sizeof(key), "%s:%.*s", file, (int)n, name);
-    return len > 0 && (size_t)len < sizeof(key) ? pp_index(cbm_ht_get(pp->by_file, key)) : -1;
+    return n && len > 0 && (size_t)len < sizeof(key) ? cbm_ht_get(table, key) : NULL;
 }
 
-/* The class a name written in class `at` means: one of the same file, else the
- * only one of the project with that name; -1 when it is not known. */
-static int pp_find_class(cbm_py_protocols_t *pp, int at, const char *name, size_t n) {
-    if (!n || n >= CBM_SZ_256) {
-        return -1;
+/* The class that the dotted name at the start of `text` means in `file`: one of
+ * the file, else what the file imports under the name. -1 when it is not known:
+ * a class of the project that only has the same name says nothing. */
+static int pp_find_class(cbm_py_protocols_t *pp, const char *file, const char *text, size_t n) {
+    size_t first = 0; /* `first.last`, or the one name */
+    while (first < n && pp_in_name(text[first])) {
+        first++;
     }
-    int found = pp_class_in_file(pp, pp->classes[at].file, name, n);
-    if (found >= 0) {
-        return found;
-    }
-    char key[CBM_SZ_256];
-    memcpy(key, name, n);
-    key[n] = '\0';
-    void *slot = cbm_ht_get(pp->by_name, key);
-    return (intptr_t)slot > 0 ? pp_index(slot) : -1;
-}
-
-/* Where the base text of a class that names `base` stands, for source order. */
-static int pp_base_position(const pp_class_t *c, const pp_class_t *base) {
-    int i = 0;
-    for (; c->base_texts && c->base_texts[i]; i++) {
-        size_t n = 0;
-        const char *head = pp_head(c->base_texts[i], &n);
-        if (pp_text_is(head, n, base->name)) {
-            return i;
+    size_t last = 0;
+    size_t end = first;
+    while (end < n && text[end] == '.') {
+        last = end + SKIP_ONE;
+        end = last;
+        while (end < n && pp_in_name(text[end])) {
+            end++;
         }
+    }
+    void *own = pp_in_file(pp->by_file, file, text, first);
+    const pp_import_t *import = own ? NULL : pp_in_file(pp->imports, file, text, first);
+    if (!last) {
+        return own ? pp_index(own) : import && import->file ? pp_index_of(pp, import->target) : -1;
+    }
+    /* `module.Name`, `Outer.Inner` */
+    const char *in = own ? file : import ? import->file : NULL;
+    return in ? pp_index(pp_in_file(pp->by_file, in, text + last, end - last)) : -1;
+}
+
+/* Whether a base text of class `at` names the class `base`. */
+static bool pp_names(cbm_py_protocols_t *pp, int at, const char *text, int base) {
+    int found = pp_find_class(pp, pp->classes[at].file, text, strlen(text));
+    size_t n = 0;
+    const char *head = pp_head(text, &n);
+    return found >= 0 ? found == base : pp_text_is(head, n, pp->classes[base].name);
+}
+
+/* Where the base text of class `cls` that names `base` stands, for source order. */
+static int pp_base_position(cbm_py_protocols_t *pp, int cls, int base) {
+    const char **texts = pp->classes[cls].base_texts;
+    int i = 0;
+    while (texts && texts[i] && !pp_names(pp, cls, texts[i], base)) {
+        i++;
     }
     return i;
 }
@@ -573,9 +646,9 @@ static void pp_link_base(cbm_py_protocols_t *pp, int cls, int base) {
     for (int i = 0; i < c->base_count; i++) {
         bases[i] = c->bases[i];
     }
-    int position = pp_base_position(c, b);
+    int position = pp_base_position(pp, cls, base);
     while (at > 0) {
-        int before = pp_base_position(c, &pp->classes[bases[at - SKIP_ONE]]);
+        int before = pp_base_position(pp, cls, bases[at - SKIP_ONE]);
         if (before < position || (before == position && bases[at - SKIP_ONE] < base)) {
             break;
         }
@@ -602,54 +675,32 @@ static void pp_add_owner(cbm_py_protocols_t *pp, const char *name, int cls) {
     }
 }
 
-static int pp_cmp_id(const void *a, const void *b) {
-    int64_t x = *(const int64_t *)a;
-    int64_t y = *(const int64_t *)b;
-    return (x > y) - (x < y);
-}
-
 /* Orders the classes by name, which no id decides, and builds the lookups. */
 static bool pp_build(cbm_py_protocols_t *pp) {
-    int64_t *ids = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)pp->count * sizeof(*ids));
-    int *index = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)pp->count * sizeof(*index));
-    pp->by_name = cbm_ht_create_in(CBM_MEM_CLASS_SEMANTIC, (uint32_t)pp->count);
+    size_t n = (size_t)pp->count;
+    pp->ids = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, n * sizeof(*pp->ids));
+    pp->index = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, n * sizeof(*pp->index));
+    pp->walk = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, 3 * n * sizeof(*pp->walk));
     pp->by_file = cbm_ht_create_in(CBM_MEM_CLASS_SEMANTIC, (uint32_t)pp->count);
     pp->owners = cbm_ht_create_in(CBM_MEM_CLASS_SEMANTIC, (uint32_t)CBM_SZ_1K);
-    bool ok = ids && index && pp->by_name && pp->by_file && pp->owners;
-    if (ok) {
-        /* id order -> name order: the base edges name ids. */
-        for (int i = 0; i < pp->count; i++) {
-            ids[i] = pp->classes[i].id;
-        }
-        qsort(pp->classes, (size_t)pp->count, sizeof(pp_class_t), pp_cmp_class_qn);
-        for (int i = 0; i < pp->count; i++) {
-            const int64_t *at =
-                bsearch(&pp->classes[i].id, ids, (size_t)pp->count, sizeof(*ids), pp_cmp_id);
-            index[at - ids] = i;
-        }
-        for (int e = 0; e < pp->base_edge_count; e++) {
-            const pp_base_edge_t *edge = &pp->base_edges[e];
-            const int64_t *from =
-                bsearch(&edge->from, ids, (size_t)pp->count, sizeof(*ids), pp_cmp_id);
-            const int64_t *to = bsearch(&edge->to, ids, (size_t)pp->count, sizeof(*ids), pp_cmp_id);
-            if (from && to) {
-                pp_link_base(pp, index[from - ids], index[to - ids]);
-            }
-        }
+    pp->pairs = cbm_ht_create_in(CBM_MEM_CLASS_SEMANTIC, (uint32_t)CBM_SZ_1K);
+    if (!pp->ids || !pp->index || !pp->walk || !pp->by_file || !pp->owners || !pp->pairs) {
+        return false;
     }
-    for (int i = 0; ok && i < pp->count; i++) {
+    for (int i = 0; i < pp->count; i++) {
+        pp->ids[i] = pp->classes[i].id;
+    }
+    qsort(pp->classes, n, sizeof(pp_class_t), pp_cmp_class_qn);
+    for (int i = 0; i < pp->count; i++) {
         pp_class_t *c = &pp->classes[i];
-        if (c->member_count > 0) {
-            qsort(c->members, (size_t)c->member_count, sizeof(pp_member_t), pp_cmp_member);
-        }
+        const int64_t *at = bsearch(&c->id, pp->ids, n, sizeof(*pp->ids), pp_cmp_id);
+        pp->index[at - pp->ids] = i;
         for (int m = 0; m < c->member_count; m++) {
             c->members[m].owner = i;
             if (c->members[m].is_method) {
                 pp_add_owner(pp, c->members[m].name, i);
             }
         }
-        bool taken = cbm_ht_has(pp->by_name, c->name);
-        cbm_ht_set(pp->by_name, c->name, (void *)(intptr_t)(taken ? -1 : i + SKIP_ONE));
         char *key = cbm_arena_sprintf(&pp->arena, "%s:%s", c->file, c->name);
         if (!key) {
             pp->failed = true;
@@ -657,65 +708,142 @@ static bool pp_build(cbm_py_protocols_t *pp) {
             cbm_ht_set(pp->by_file, key, (void *)(intptr_t)(i + SKIP_ONE));
         }
     }
-    cbm_free(CBM_MEM_CLASS_SEMANTIC, ids);
-    cbm_free(CBM_MEM_CLASS_SEMANTIC, index);
-    return ok && !pp->failed;
+    for (int e = 0; e < pp->base_edge_count; e++) {
+        int from = pp_index_of(pp, pp->base_edges[e].from);
+        int to = pp_index_of(pp, pp->base_edges[e].to);
+        if (from >= 0 && to >= 0) {
+            pp_link_base(pp, from, to);
+        }
+    }
+    return !pp->failed;
 }
 
-static const pp_member_t *pp_own_member(const pp_class_t *c, const char *name) {
+/* ── The bases and members of a class ─────────────────────────────── */
+
+/* Lists the class and all its bases, each once: a class before its bases and
+ * these in source order, as Python looks a member up. */
+static void pp_line(cbm_py_protocols_t *pp, pp_class_t *c) {
+    if (c->line) {
+        return;
+    }
+    int *stack = pp->walk;
+    int *left = stack + pp->count; /* of each class on the stack: bases still to visit */
+    int *done = left + pp->count;  /* bases before the classes that name them */
+    int depth = 0;
+    int n = 0;
+    pp->stamp++;
+    c->stamp = pp->stamp;
+    stack[depth] = (int)(c - pp->classes);
+    left[depth++] = c->base_count;
+    while (depth > 0) {
+        int top = depth - SKIP_ONE;
+        const pp_class_t *at = &pp->classes[stack[top]];
+        PP_STEPS(1);
+        if (left[top] == 0) {
+            done[n++] = stack[top];
+            depth--;
+            continue;
+        }
+        int base = at->bases[--left[top]];
+        if (pp->classes[base].stamp != pp->stamp) {
+            pp->classes[base].stamp = pp->stamp;
+            stack[depth] = base;
+            left[depth++] = pp->classes[base].base_count;
+        }
+    }
+    c->line = pp_alloc(pp, (size_t)n * sizeof(int));
+    for (int i = 0; c->line && i < n; i++) {
+        c->line[i] = done[n - SKIP_ONE - i];
+    }
+    c->line_count = c->line ? n : 0;
+}
+
+typedef struct {
+    const pp_member_t *member;
+    int at; /* the place of its class in the line */
+} pp_found_t;
+
+/* By name; of one name the nearest first, a method before an attribute. */
+static int pp_cmp_found(const void *a, const void *b) {
+    const pp_found_t *x = a;
+    const pp_found_t *y = b;
+    int by_name = strcmp(x->member->name, y->member->name);
+    if (by_name) {
+        return by_name;
+    }
+    return x->at != y->at ? (x->at > y->at) - (x->at < y->at)
+                          : (x->member->id == 0) - (y->member->id == 0);
+}
+
+/* Lists the members of a class, inherited ones too, once for all questions. */
+static const pp_class_t *pp_members(cbm_py_protocols_t *pp, int cls) {
+    pp_class_t *c = &pp->classes[cls];
+    if (c->all_read) {
+        return c;
+    }
+    c->all_read = true;
+    pp_line(pp, c);
+    int total = 0;
+    for (int i = 0; i < c->line_count; i++) {
+        total += pp->classes[c->line[i]].member_count;
+    }
+    if (!total) {
+        return c;
+    }
+    pp_found_t *found = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)total * sizeof(*found));
+    c->all = pp_alloc(pp, (size_t)total * sizeof(const pp_member_t *));
+    if (!found || !c->all) {
+        pp->failed = true;
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, found);
+        return c;
+    }
+    int n = 0;
+    for (int i = 0; i < c->line_count; i++) {
+        const pp_class_t *from = &pp->classes[c->line[i]];
+        for (int m = 0; m < from->member_count; m++) {
+            found[n++] = (pp_found_t){&from->members[m], i};
+        }
+    }
+    PP_STEPS(total);
+    qsort(found, (size_t)total, sizeof(*found), pp_cmp_found);
+    for (int i = 0; i < total; i++) {
+        if (i == 0 || strcmp(found[i].member->name, found[i - SKIP_ONE].member->name) != 0) {
+            c->all[c->all_count++] = found[i].member;
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, found);
+    return c;
+}
+
+/* A member of the class or of a base, the nearest first. */
+static const pp_member_t *pp_member(cbm_py_protocols_t *pp, int cls, const char *name) {
+    const pp_class_t *c = pp_members(pp, cls);
     int lo = 0;
-    int hi = c->member_count;
-    while (lo < hi) { /* the first of the name: the method before the attribute */
+    int hi = c->all_count;
+    while (lo < hi) {
         int mid = lo + (hi - lo) / PAIR_LEN;
-        if (strcmp(c->members[mid].name, name) < 0) {
+        int order = strcmp(c->all[mid]->name, name);
+        if (order == 0) {
+            return c->all[mid];
+        }
+        if (order < 0) {
             lo = mid + SKIP_ONE;
         } else {
             hi = mid;
         }
     }
-    return lo < c->member_count && strcmp(c->members[lo].name, name) == 0 ? &c->members[lo] : NULL;
+    return NULL;
 }
 
-static const pp_member_t *pp_member_walk(cbm_py_protocols_t *pp, int cls, const char *name,
-                                         int depth) {
+static bool pp_descends(cbm_py_protocols_t *pp, int cls, int from) {
     pp_class_t *c = &pp->classes[cls];
-    if (c->stamp == pp->stamp || depth > PP_MAX_DEPTH) {
-        return NULL;
-    }
-    c->stamp = pp->stamp;
-    const pp_member_t *m = pp_own_member(c, name);
-    for (int i = 0; !m && i < c->base_count; i++) {
-        m = pp_member_walk(pp, c->bases[i], name, depth + SKIP_ONE);
-    }
-    return m;
-}
-
-/* A member of the class or of a base, the nearest first. */
-static const pp_member_t *pp_member(cbm_py_protocols_t *pp, int cls, const char *name) {
-    pp->stamp++;
-    return pp_member_walk(pp, cls, name, 0);
-}
-
-static bool pp_descends_walk(cbm_py_protocols_t *pp, int cls, int from, int depth) {
-    pp_class_t *c = &pp->classes[cls];
-    if (cls == from) {
-        return true;
-    }
-    if (c->stamp == pp->stamp || depth > PP_MAX_DEPTH) {
-        return false;
-    }
-    c->stamp = pp->stamp;
-    for (int i = 0; i < c->base_count; i++) {
-        if (pp_descends_walk(pp, c->bases[i], from, depth + SKIP_ONE)) {
+    pp_line(pp, c);
+    for (int i = 0; i < c->line_count; i++) {
+        if (c->line[i] == from) {
             return true;
         }
     }
     return false;
-}
-
-static bool pp_descends(cbm_py_protocols_t *pp, int cls, int from) {
-    pp->stamp++;
-    return pp_descends_walk(pp, cls, from, 0);
 }
 
 /* ── Types ────────────────────────────────────────────────────────── */
@@ -731,6 +859,11 @@ typedef struct {
 static bool pp_fits(cbm_py_protocols_t *pp, int cls, int protocol, int depth);
 static bool pp_assignable(cbm_py_protocols_t *pp, pp_type_t a, pp_type_t b, int depth);
 
+/* The class a type names, -1 when it is not known. */
+static int pp_class_of(cbm_py_protocols_t *pp, pp_type_t t) {
+    return pp_find_class(pp, pp->classes[t.at].file, t.s, t.n);
+}
+
 static pp_type_t pp_type_of(const char *type, const pp_member_t *in, int cls) {
     return (pp_type_t){type, strlen(type), in->owner, cls};
 }
@@ -739,9 +872,7 @@ static pp_type_t pp_type_of(const char *type, const pp_member_t *in, int cls) {
 static const char *pp_type_head(pp_type_t t, size_t *len) {
     size_t from = 0;
     size_t i = 0;
-    for (; i < t.n && (t.s[i] == '_' || t.s[i] == '.' || isalnum((unsigned char)t.s[i]) ||
-                       (unsigned char)t.s[i] >= 0x80);
-         i++) {
+    for (; i < t.n && (t.s[i] == '.' || pp_in_name(t.s[i])); i++) {
         from = t.s[i] == '.' ? i + SKIP_ONE : from;
     }
     *len = i - from;
@@ -825,7 +956,7 @@ static pp_type_t pp_unwrap(pp_type_t t) {
  * (`Protocol[T]`), or, inside brackets, an all-capital name that is none. */
 static bool pp_is_type_variable(cbm_py_protocols_t *pp, int at, const char *name, size_t n,
                                 bool bracketed) {
-    if (pp_find_class(pp, at, name, n) >= 0) {
+    if (pp_find_class(pp, pp->classes[at].file, name, n) >= 0) {
         return false;
     }
     bool capital = bracketed;
@@ -862,10 +993,12 @@ static bool pp_has_type_variable(cbm_py_protocols_t *pp, pp_type_t t) {
     size_t i = 0;
     while (i < t.n) {
         size_t from = i;
-        while (i < t.n && (t.s[i] == '_' || isalnum((unsigned char)t.s[i]))) {
+        bool dotted = false; /* `module.Name` is no variable */
+        while (i < t.n && (t.s[i] == '.' || pp_in_name(t.s[i]))) {
+            dotted = dotted || t.s[i] == '.';
             i++;
         }
-        if (i > from && pp_is_type_variable(pp, t.at, t.s + from, i - from, bracketed)) {
+        if (i > from && !dotted && pp_is_type_variable(pp, t.at, t.s + from, i - from, bracketed)) {
             return true;
         }
         i += i == from;
@@ -942,7 +1075,7 @@ static pp_type_t pp_value_type(cbm_py_protocols_t *pp, pp_type_t t) {
         return t;
     }
     pp_type_t name = {t.s + SKIP_ONE, t.n - PAIR_LEN, t.at, t.self};
-    int cls = pp_find_class(pp, t.at, name.s, name.n);
+    int cls = pp_class_of(pp, name);
     bool known = cls >= 0 && t.s[t.n - SKIP_ONE] == '(';
     if (cls >= 0 && !known) {
         const pp_class_t *c = &pp->classes[cls];
@@ -975,7 +1108,13 @@ static bool pp_is_union(pp_type_t t) {
 static bool pp_assignable(cbm_py_protocols_t *pp, pp_type_t a, pp_type_t b, int depth) {
     a = pp_unwrap(pp_value_type(pp, a));
     b = pp_unwrap(pp_value_type(pp, b));
-    if (!a.n || !b.n || depth > PP_MAX_DEPTH || (a.n == b.n && memcmp(a.s, b.s, a.n) == 0)) {
+    if (depth > PP_MAX_DEPTH) {
+        pp->rests_on = -1; /* not read to its end */
+        return true;
+    }
+    /* The same text in one file is the same type, in two files it need not be. */
+    bool one_file = strcmp(pp->classes[a.at].file, pp->classes[b.at].file) == 0;
+    if (!a.n || !b.n || (one_file && a.n == b.n && memcmp(a.s, b.s, a.n) == 0)) {
         return true;
     }
     size_t head_a_len = 0;
@@ -1015,12 +1154,8 @@ static bool pp_assignable(cbm_py_protocols_t *pp, pp_type_t a, pp_type_t b, int 
     if (builtin_a >= 0 && builtin_b >= 0) {
         return pp_builtin_assignable(builtin_a, builtin_b);
     }
-    int class_a = pp_text_is(head_a, head_a_len, "Self")
-                      ? a.self
-                      : pp_find_class(pp, a.at, head_a, head_a_len);
-    int class_b = pp_text_is(head_b, head_b_len, "Self")
-                      ? b.self
-                      : pp_find_class(pp, b.at, head_b, head_b_len);
+    int class_a = pp_text_is(head_a, head_a_len, "Self") ? a.self : pp_class_of(pp, a);
+    int class_b = pp_text_is(head_b, head_b_len, "Self") ? b.self : pp_class_of(pp, b);
     if (class_a >= 0 && class_b >= 0) {
         if (pp_descends(pp, class_a, class_b)) {
             return true;
@@ -1145,36 +1280,19 @@ static bool pp_method_fits(cbm_py_protocols_t *pp, int cls, const pp_member_t *h
 
 typedef bool (*pp_member_fn)(cbm_py_protocols_t *pp, const pp_member_t *want, void *ud);
 
-static bool pp_each_member_walk(cbm_py_protocols_t *pp, int protocol, int root, pp_member_fn fn,
-                                void *ud, int depth) {
-    const pp_class_t *c = &pp->classes[protocol];
-    if (depth > PP_MAX_DEPTH) {
-        return true;
-    }
-    for (int i = 0; i < c->member_count; i++) {
-        const char *name = c->members[i].name;
-        bool again = i > 0 && strcmp(c->members[i - SKIP_ONE].name, name) == 0;
-        if (again || strcmp(name, "__init__") == 0 || strcmp(name, "__slots__") == 0) {
-            continue;
-        }
-        /* The nearest declaration is the one that counts. */
-        const pp_member_t *nearest = depth ? pp_member(pp, root, name) : &c->members[i];
-        if (nearest == &c->members[i] && !fn(pp, nearest, ud)) {
-            return false;
-        }
-    }
-    for (int i = 0; i < c->base_count; i++) {
-        if (!pp_each_member_walk(pp, c->bases[i], root, fn, ud, depth + SKIP_ONE)) {
+/* Every member the Protocol asks for, those of its base Protocols too, until
+ * `fn` answers false. */
+static bool pp_each_member(cbm_py_protocols_t *pp, int protocol, pp_member_fn fn, void *ud) {
+    const pp_class_t *c = pp_members(pp, protocol);
+    PP_STEPS(c->all_count);
+    for (int i = 0; i < c->all_count; i++) {
+        const char *name = c->all[i]->name;
+        if (strcmp(name, "__init__") != 0 && strcmp(name, "__slots__") != 0 &&
+            !fn(pp, c->all[i], ud)) {
             return false;
         }
     }
     return true;
-}
-
-/* Every member the Protocol asks for, those of its base Protocols too, until
- * `fn` answers false. */
-static bool pp_each_member(cbm_py_protocols_t *pp, int protocol, pp_member_fn fn, void *ud) {
-    return pp_each_member_walk(pp, protocol, protocol, fn, ud, 0);
 }
 
 typedef struct {
@@ -1207,7 +1325,6 @@ static bool pp_check_member(cbm_py_protocols_t *pp, const pp_member_t *want, voi
  * the base; without methods it asks for nothing a class could lack. */
 static const char *const *pp_outer_members(const char *name, size_t n) {
     static const char *const known[][5] = {
-        {"Protocol", NULL},
         {"Generic", NULL},
         {"ABC", NULL},
         {"object", NULL},
@@ -1242,56 +1359,103 @@ static const char *const *pp_outer_members(const char *name, size_t n) {
 
 /* Whether the class has what the Protocol takes from bases outside the project.
  * A base that is not known may ask for more: no class is said to fit. */
-static bool pp_outer_fits(cbm_py_protocols_t *pp, int cls, int protocol, int depth) {
-    const pp_class_t *c = &pp->classes[protocol];
-    for (int i = 0; c->base_texts && c->base_texts[i]; i++) {
-        size_t n = 0;
-        const char *head = pp_head(c->base_texts[i], &n);
-        bool inside = false;
-        for (int b = 0; b < c->base_count; b++) {
-            inside = inside || pp_text_is(head, n, pp->classes[c->bases[b]].name);
-        }
-        if (inside) {
-            continue;
-        }
-        const char *const *members = pp_outer_members(head, n);
-        if (!members) {
-            return false;
-        }
-        for (; *members; members++) {
-            if (!pp_member(pp, cls, *members)) {
+static bool pp_outer_fits(cbm_py_protocols_t *pp, int cls, int protocol) {
+    pp_class_t *p = &pp->classes[protocol];
+    pp_line(pp, p);
+    for (int l = 0; l < p->line_count; l++) {
+        const pp_class_t *c = &pp->classes[p->line[l]];
+        PP_STEPS(1);
+        for (int i = 0; c->base_texts && c->base_texts[i]; i++) {
+            const char *text = c->base_texts[i];
+            bool known = pp_text_is(text, strcspn(text, "["), c->protocol_base);
+            for (int b = 0; !known && b < c->base_count; b++) {
+                known = pp_names(pp, p->line[l], text, c->bases[b]);
+            }
+            size_t n = 0;
+            const char *head = pp_head(text, &n);
+            const char *const *members = known ? NULL : pp_outer_members(head, n);
+            if (!known && !members) {
                 return false;
             }
-        }
-    }
-    for (int b = 0; b < c->base_count; b++) {
-        if (depth > PP_MAX_DEPTH || !pp_outer_fits(pp, cls, c->bases[b], depth + SKIP_ONE)) {
-            return false;
+            for (; members && *members; members++) {
+                if (!pp_member(pp, cls, *members)) {
+                    return false;
+                }
+            }
         }
     }
     return true;
 }
 
-/* Whether nothing proves that the class does not satisfy the Protocol. A pair
- * that is asked again while it is being answered counts as fitting. */
-static bool pp_fits(cbm_py_protocols_t *pp, int cls, int protocol, int depth) {
-    unsigned slot = ((unsigned)cls * 31U + (unsigned)protocol) % PP_PAIR_BUCKETS;
-    for (const pp_pair_t *p = pp->pairs[slot]; p; p = p->next) {
-        if (p->cls == cls && p->protocol == protocol) {
-            return p->fits;
+static pp_pair_t *pp_pair(cbm_py_protocols_t *pp, int cls, int protocol) {
+    char key[CBM_SZ_32];
+    snprintf(key, sizeof(key), "%d:%d", cls, protocol);
+    pp_pair_t *pair = cbm_ht_get(pp->pairs, key);
+    if (!pair) {
+        pair = pp_alloc(pp, sizeof(*pair));
+        const char *kept = pp_dup(pp, key, strlen(key));
+        if (pair && kept[0]) {
+            cbm_ht_set(pp->pairs, kept, pair);
         }
     }
-    pp_pair_t *pair = pp_alloc(pp, sizeof(*pair));
-    if (!pair) {
+    return pair;
+}
+
+/* Ends every open pair from `first` on. */
+static void pp_close(cbm_py_protocols_t *pp, int first, pp_answer_t answer) {
+    while (pp->open_count > first) {
+        pp->open[--pp->open_count]->answer = answer;
+    }
+}
+
+/* Whether nothing proves that the class does not satisfy the Protocol.
+ *
+ * Two Protocols may name each other, so a pair that is asked again while it is
+ * being answered counts as fitting. A "no" holds all the same: it was found
+ * although everything open was taken for a "yes". A "yes" that rests on an open
+ * question stays open until that one has its answer, and is asked again when
+ * the answer is "no". */
+static bool pp_fits(cbm_py_protocols_t *pp, int cls, int protocol, int depth) {
+    pp_pair_t *pair = pp_pair(pp, cls, protocol);
+    if (!pair || pair->answer == PP_MISFIT) {
         return false;
     }
-    *pair = (pp_pair_t){cls, protocol, true, pp->pairs[slot]};
-    pp->pairs[slot] = pair;
+    if (pair->answer == PP_OPEN && pair->rests_on < pp->rests_on) {
+        pp->rests_on = pair->rests_on;
+    }
+    if (pair->answer != PP_UNASKED) {
+        return true;
+    }
+    int first = pp->open_count;
+    if (!pp_room(pp, (void **)&pp->open, first, &pp->open_cap, sizeof(pp_pair_t *))) {
+        return false;
+    }
+    int own = pp->asking++;
+    int outer = pp->rests_on;
+    pp->open[pp->open_count++] = pair;
+    *pair = (pp_pair_t){PP_OPEN, own};
+    pp->rests_on = own;
     pp_check_t check = {cls, depth};
-    pair->fits =
-        pp_descends(pp, cls, protocol) || (pp_outer_fits(pp, cls, protocol, 0) &&
-                                           pp_each_member(pp, protocol, pp_check_member, &check));
-    return pair->fits;
+    bool fits =
+        pp_descends(pp, cls, protocol) ||
+        (pp_outer_fits(pp, cls, protocol) && pp_each_member(pp, protocol, pp_check_member, &check));
+    int rests_on = pp->rests_on;
+    pp->rests_on = outer;
+    pp->asking--;
+    if (!fits) {
+        pp_close(pp, first, PP_UNASKED);
+        pair->answer = PP_MISFIT;
+    } else if (rests_on == own) {
+        pp_close(pp, first, PP_FITS);
+    } else if (own == 0) {
+        pp_close(pp, first, PP_UNASKED); /* a part was not read to its end */
+    } else {
+        for (int i = first; i < pp->open_count; i++) {
+            pp->open[i]->rests_on = rests_on;
+        }
+        pp->rests_on = rests_on < outer ? rests_on : outer;
+    }
+    return fits;
 }
 
 /* ── The edges ────────────────────────────────────────────────────── */
@@ -1462,6 +1626,27 @@ static bool pp_has_edge(const cbm_gbuf_t *gb, const pp_edge_t *e) {
     return false;
 }
 
+static void pp_read_imports(cbm_py_protocols_t *pp, const cbm_gbuf_t *gb) {
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    if (cbm_gbuf_find_edges_by_type(gb, "IMPORTS", &edges, &count) != 0) {
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        const cbm_gbuf_node_t *from = cbm_gbuf_find_by_id(gb, edges[i]->source_id);
+        const cbm_gbuf_node_t *to = cbm_gbuf_find_by_id(gb, edges[i]->target_id);
+        const char *props = edges[i]->properties_json;
+        if (!from || !to || !props || !cbm_py_protocols_is_python(from->file_path)) {
+            continue;
+        }
+        yyjson_doc *doc = yyjson_read(props, strlen(props), 0);
+        cbm_py_protocols_add_import(pp, from->file_path,
+                                    pp_json_str(yyjson_doc_get_root(doc), "local_name"), to->id,
+                                    to->file_path);
+        yyjson_doc_free(doc);
+    }
+}
+
 int cbm_pipeline_link_py_protocols(cbm_gbuf_t *gb) {
     const cbm_gbuf_node_t **nodes = NULL;
     int count = 0;
@@ -1479,6 +1664,7 @@ int cbm_pipeline_link_py_protocols(cbm_gbuf_t *gb) {
     int linked = pp ? 0 : -1;
     if (cbm_py_protocols_any(pp)) {
         cbm_py_protocols_classes_done(pp);
+        pp_read_imports(pp, gb);
         for (int i = 0; i < count; i++) {
             const cbm_gbuf_edge_t **edges = NULL;
             int edge_count = 0;

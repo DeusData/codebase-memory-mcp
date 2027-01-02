@@ -2319,6 +2319,11 @@ static void delta_py_base(sqlite3_stmt *stmt, void *ud) {
     cbm_py_protocols_add_base(ud, sqlite3_column_int64(stmt, 0), sqlite3_column_int64(stmt, 1));
 }
 
+static void delta_py_import(sqlite3_stmt *stmt, void *ud) {
+    cbm_py_protocols_add_import(ud, delta_text(stmt, 0), delta_text(stmt, 1),
+                                sqlite3_column_int64(stmt, 2), delta_text(stmt, 3));
+}
+
 typedef struct {
     sqlite3_stmt *insert;
     bool ok;
@@ -2359,6 +2364,12 @@ int cbm_delta_link_py_protocols(cbm_store_t *store, const char *project) {
                             " JOIN edges e ON e.source_id = c.id AND e.type = 'INHERITS'"
                             " WHERE " DELTA_PY_CLASS,
                             delta_py_base, pp) >= 0 &&
+             delta_each_row(store, project,
+                            "SELECT f.file_path, e.local_name_gen, t.id, t.file_path FROM edges e"
+                            " JOIN nodes f ON f.id = e.source_id JOIN nodes t ON t.id = e.target_id"
+                            " WHERE e.project = ?1 AND e.type = 'IMPORTS'"
+                            " AND (f.file_path LIKE '%.py' OR f.file_path LIKE '%.pyi')",
+                            delta_py_import, pp) >= 0 &&
              /* An edge the source states stays as it is. */
              sqlite3_prepare_v2(
                  db,

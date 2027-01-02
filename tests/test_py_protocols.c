@@ -12,6 +12,7 @@
 #include <store/store.h>
 #include <sqlite3.h>
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -152,10 +153,9 @@ static bool pyp_write(const char *root, const char *name, const char *content) {
     return th_write_file(path, content) == 0;
 }
 
-static bool pyp_fixture(const char *root, int pads) {
-    bool ok = pyp_write(root, "__init__.py", "") && pyp_write(root, "ports.py", PYP_PORTS) &&
-              pyp_write(root, "fits.py", PYP_FITS) && pyp_write(root, "misfits.py", PYP_MISFITS) &&
-              pyp_write(root, "use.py", PYP_USE) && pyp_write(root, "cartlib.sh", PYP_CARTLIB);
+/* Files enough for the parallel route. */
+static bool pyp_pads(const char *root, int pads) {
+    bool ok = true;
     for (int i = 0; ok && i < pads; i++) {
         char name[64];
         char body[128];
@@ -164,6 +164,13 @@ static bool pyp_fixture(const char *root, int pads) {
         ok = pyp_write(root, name, body);
     }
     return ok;
+}
+
+static bool pyp_fixture(const char *root, int pads) {
+    bool ok = pyp_write(root, "__init__.py", "") && pyp_write(root, "ports.py", PYP_PORTS) &&
+              pyp_write(root, "fits.py", PYP_FITS) && pyp_write(root, "misfits.py", PYP_MISFITS) &&
+              pyp_write(root, "use.py", PYP_USE) && pyp_write(root, "cartlib.sh", PYP_CARTLIB);
+    return ok && pyp_pads(root, pads);
 }
 
 static cbm_store_t *pyp_index(const char *root, const char *db, bool parallel) {
@@ -284,11 +291,11 @@ TEST(py_protocols_store_twin_equals_full) {
     PASS();
 }
 
-/* One edit, an update, and a full index of the same
- * tree. `partial` picks the update that works on the whole graph in memory,
- * else it is the repair on the store. */
-static bool pyp_update_equals_full(const char *name, const char *content, bool partial,
-                                   const char *gone, const char *made) {
+/* One edit, an update, and a full index of the same tree. `before`: what the file
+ * holds at first, NULL when the fixture has it. `partial` picks the update that works on the whole
+ * graph in memory, else it is the repair on the store. */
+static bool pyp_update_equals_full(const char *name, const char *before, const char *content,
+                                   bool partial, const char *gone, const char *made) {
     static char inc[PYP_TEXT];
     static char full[PYP_TEXT];
     /* The update in memory only runs in tests and loses edges of other kinds. */
@@ -298,7 +305,7 @@ static bool pyp_update_equals_full(const char *name, const char *content, bool p
     char full_db[PYP_PATH];
     snprintf(inc_db, sizeof(inc_db), "%s/inc.db", root);
     snprintf(full_db, sizeof(full_db), "%s/full.db", root);
-    bool ok = pyp_fixture(root, PYP_PADS);
+    bool ok = pyp_fixture(root, PYP_PADS) && (!before || pyp_write(root, name, before));
     cbm_store_t *store = ok ? pyp_index(root, inc_db, false) : NULL;
     ok = store && (!gone || strstr(pyp_rows(store, PYP_ALL_EDGES, inc), gone));
     cbm_store_close(store);
@@ -324,21 +331,21 @@ static bool pyp_update_equals_full(const char *name, const char *content, bool p
     return ok;
 }
 
-/* A Python edit rebuilds in full; the repair parses a Python file only because it
- * reaches into an edited file of another language. fits.py imports from cartlib,
+/* The repair parses a Python file because it reaches into an edited file of
+ * another language. fits.py imports from cartlib,
  * so an edit of cartlib.sh takes its classes out of the graph and puts them back.
  * The Protocol's file is not read. */
 TEST(py_protocols_repair_equals_full) {
     ASSERT_TRUE(pyp_update_equals_full(
-        "cartlib.sh", "#!/bin/sh\nrender_basket() {\n  echo basket\n}\n", false, "close_basket",
-        "IMPLEMENTS pyp.pkg.fits.StoreSql>pyp.pkg.ports.Store "));
+        "cartlib.sh", NULL, "#!/bin/sh\nrender_basket() {\n  echo basket\n}\n", false,
+        "close_basket", "IMPLEMENTS pyp.pkg.fits.StoreSql>pyp.pkg.ports.Store "));
     PASS();
 }
 
 /* The class changes, the Protocol's file is not parsed again. */
 TEST(py_protocols_update_of_a_class_equals_full) {
     ASSERT_TRUE(pyp_update_equals_full(
-        "fits.py",
+        "fits.py", NULL,
         "from pkg.ports import Basket\n\n\n"
         "class StoreSql:\n"
         "    async def load(self, key: str, region: str) -> Basket: ...\n\n"
@@ -355,7 +362,7 @@ TEST(py_protocols_update_of_a_class_equals_full) {
  * stop to satisfy it. */
 TEST(py_protocols_update_of_a_protocol_equals_full) {
     ASSERT_TRUE(pyp_update_equals_full(
-        "ports.py",
+        "ports.py", NULL,
         "from typing import Protocol\n\n\n"
         "class Basket:\n    total: int\n\n\n"
         "class GiftBasket(Basket):\n    pass\n\n\n"
@@ -367,6 +374,184 @@ TEST(py_protocols_update_of_a_protocol_equals_full) {
     PASS();
 }
 
+/* ── One question each: a few files and the inferred edges they give ── */
+
+typedef struct {
+    const char *name;
+    const char *text;
+} pyp_file_t;
+
+/* Every inferred edge of a project of these files, as "TYPE source>target". */
+static const char *pyp_edges_of(const pyp_file_t *files, size_t count, bool parallel, char *out) {
+    char *root = th_mktempdir("cbm-pyp");
+    char db[PYP_PATH];
+    snprintf(db, sizeof(db), "%s/graph.db", root);
+    bool ok = pyp_write(root, "__init__.py", "") && (!parallel || pyp_pads(root, PYP_PADS));
+    for (size_t i = 0; ok && i < count; i++) {
+        ok = pyp_write(root, files[i].name, files[i].text);
+    }
+    cbm_store_t *store = ok ? pyp_index(root, db, parallel) : NULL;
+    const char *rows =
+        store ? pyp_rows(store,
+                         "SELECT e.type || ' ' || replace(s.qualified_name, 'pyp.pkg.', '') || '>'"
+                         " || replace(t.qualified_name, 'pyp.pkg.', '') FROM edges e"
+                         " JOIN nodes s ON s.id = e.source_id JOIN nodes t ON t.id = e.target_id"
+                         " WHERE e.properties = '" CBM_PY_PROTOCOL_EDGE_PROPS "' ORDER BY 1",
+                         out)
+              : "no index";
+    cbm_store_close(store);
+    th_rmtree(root);
+    return rows;
+}
+
+#define ASSERT_PYP_EDGES(files, want)                                                              \
+    do {                                                                                           \
+        static char got_[PYP_TEXT];                                                                \
+        ASSERT_STR_EQ(pyp_edges_of(files, sizeof(files) / sizeof((files)[0]), false, got_), want); \
+        ASSERT_STR_EQ(pyp_edges_of(files, sizeof(files) / sizeof((files)[0]), true, got_), want);  \
+    } while (0)
+
+/* A Protocol is a class with typing's Protocol among its bases, whatever the file
+ * calls it, and not one with a base that is called so. */
+TEST(py_protocols_only_typings_protocol_counts) {
+    static const pyp_file_t files[] = {
+        {"wire.py", "from wirelib import Protocol\n\n\n"
+                    "class Echo(Protocol):\n    def opened(self) -> None: ...\n"},
+        {"wire2.py", "import wirelib\n\n\n"
+                     "class Ping(wirelib.Protocol):\n    def opened(self) -> None: ...\n"},
+        {"ui.py", "class Window:\n    def opened(self) -> None: ...\n"},
+        {"shapes.py", "import typing as t\n"
+                      "from typing import Protocol as Shape\n\n\n"
+                      "class Store(Shape):\n    def load(self, key: str) -> str: ...\n\n\n"
+                      "class Saver(t.Protocol):\n    def save(self, key: str) -> None: ...\n"},
+        {"disk.py", "class Disk:\n"
+                    "    def load(self, key: str) -> str: ...\n\n"
+                    "    def save(self, key: str) -> None: ...\n"},
+    };
+    ASSERT_PYP_EDGES(files, "IMPLEMENTS disk.Disk>shapes.Saver\n"
+                            "IMPLEMENTS disk.Disk>shapes.Store\n"
+                            "OVERRIDE disk.Disk.load>shapes.Store.load\n"
+                            "OVERRIDE disk.Disk.save>shapes.Saver.save\n");
+    PASS();
+}
+
+/* Two Protocols name each other. Basket is no Cart because of `put`, so Person is
+ * no Owner, although that is asked while Basket still counts as a Cart. Tray and
+ * Guest differ from them in nothing but that `put` fits. */
+TEST(py_protocols_an_open_answer_is_not_kept) {
+    static const pyp_file_t files[] = {
+        {"ports.py", "from typing import Protocol\n\n\n"
+                     "class Cart(Protocol):\n"
+                     "    def get_owner(self) -> 'Owner': ...\n\n"
+                     "    def put(self, n: int) -> None: ...\n\n\n"
+                     "class Owner(Protocol):\n    def cart(self) -> Cart: ...\n"},
+        {"shop.py", "class Basket:\n"
+                    "    def get_owner(self) -> 'Person': ...\n\n"
+                    "    def put(self, n: str) -> None: ...\n\n\n"
+                    "class Person:\n    def cart(self) -> Basket: ...\n\n\n"
+                    "class Tray:\n"
+                    "    def get_owner(self) -> 'Guest': ...\n\n"
+                    "    def put(self, n: int) -> None: ...\n\n\n"
+                    "class Guest:\n    def cart(self) -> Tray: ...\n"},
+    };
+    ASSERT_PYP_EDGES(files, "IMPLEMENTS shop.Guest>ports.Owner\n"
+                            "IMPLEMENTS shop.Tray>ports.Cart\n"
+                            "OVERRIDE shop.Guest.cart>ports.Owner.cart\n"
+                            "OVERRIDE shop.Tray.get_owner>ports.Cart.get_owner\n"
+                            "OVERRIDE shop.Tray.put>ports.Cart.put\n");
+    PASS();
+}
+
+/* A name in an annotation is the class the file imports, not a class of the
+ * project that has the name: `Amount` of the library is not known, so it is no
+ * proof against `int`. The widget imported as `Sum` is known, and no `int`. */
+TEST(py_protocols_annotations_mean_what_the_file_imports) {
+    static const pyp_file_t files[] = {
+        {"ledger.py", "from typing import Protocol\n\n"
+                      "from moneylib import Amount\n"
+                      "from . import widgets\n"
+                      "from pkg.widgets import Amount as Sum\n\n\n"
+                      "class Priced(Protocol):\n    def price(self) -> Amount: ...\n\n\n"
+                      "class Summed(Protocol):\n    def sum(self) -> Sum: ...\n\n\n"
+                      "class Drawn(Protocol):\n    def draw(self) -> widgets.Amount: ...\n"},
+        {"widgets.py", "class Amount:\n    pass\n"},
+        {"item.py", "from pkg.widgets import Amount\n\n\n"
+                    "class Item:\n"
+                    "    def price(self) -> int: ...\n\n"
+                    "    def sum(self) -> int: ...\n\n"
+                    "    def draw(self) -> int: ...\n\n\n"
+                    "class Widget:\n"
+                    "    def sum(self) -> Amount: ...\n\n"
+                    "    def draw(self) -> Amount: ...\n"},
+    };
+    ASSERT_PYP_EDGES(files, "IMPLEMENTS item.Item>ledger.Priced\n"
+                            "IMPLEMENTS item.Widget>ledger.Drawn\n"
+                            "IMPLEMENTS item.Widget>ledger.Summed\n"
+                            "OVERRIDE item.Item.price>ledger.Priced.price\n"
+                            "OVERRIDE item.Widget.draw>ledger.Drawn.draw\n"
+                            "OVERRIDE item.Widget.sum>ledger.Summed.sum\n");
+    PASS();
+}
+
+/* Protocols in layers, two in each, and every one names both of the layer below;
+ * one class fits all. Returns the steps the links took. */
+static uint64_t pyp_layer_steps(int layers) {
+    static char ports[PYP_TEXT];
+    static char got[PYP_TEXT];
+    size_t n = (size_t)snprintf(ports, sizeof(ports),
+                                "from typing import Protocol\n\n\n"
+                                "class A0(Protocol):\n    def a0(self) -> None: ...\n\n\n"
+                                "class B0(Protocol):\n    def b0(self) -> None: ...\n");
+    for (int i = 1; i <= layers; i++) {
+        n += (size_t)snprintf(ports + n, sizeof(ports) - n,
+                              "\n\nclass A%d(A%d, B%d, Protocol): ...\n"
+                              "\n\nclass B%d(A%d, B%d, Protocol): ...\n",
+                              i, i - 1, i - 1, i, i - 1, i - 1);
+    }
+    const pyp_file_t files[] = {
+        {"ports.py", ports},
+        {"both.py", "class Both:\n"
+                    "    def a0(self) -> None: ...\n\n"
+                    "    def b0(self) -> None: ...\n"},
+    };
+    uint64_t before = atomic_load(&cbm_py_protocols_steps);
+    pyp_edges_of(files, 2, false, got);
+    uint64_t steps = atomic_load(&cbm_py_protocols_steps) - before;
+    char top[64];
+    snprintf(top, sizeof(top), "IMPLEMENTS both.Both>ports.B%d\n", layers);
+    return strstr(got, top) ? steps : 0;
+}
+
+/* A base that several Protocols share is read once for each of them: twice the
+ * layers, twice the Protocols with twice the bases, so four times the steps. Down
+ * every path it would be 32 times. */
+TEST(py_protocols_shared_bases_are_visited_once) {
+    uint64_t five = pyp_layer_steps(5);
+    uint64_t ten = pyp_layer_steps(10);
+    printf("    steps %llu -> %llu\n", (unsigned long long)five, (unsigned long long)ten);
+    ASSERT_GT((long long)five, 0);
+    ASSERT_GT((long long)ten, 0);
+    ASSERT_TRUE(ten <= five * 4);
+    PASS();
+}
+
+/* The body of one method changes and nothing else: the file is repaired on the
+ * store, and the Protocol's file is not read. */
+TEST(py_protocols_body_edit_equals_full) {
+#define PYP_DISK(body)                                                            \
+    "from pkg.ports import Basket\n\n\n"                                          \
+    "class StoreDisk:\n"                                                          \
+    "    async def load(self, key: str) -> Basket:\n        " body "\n\n"         \
+    "    async def save(self, basket: Basket, *, force: bool = False) -> None:\n" \
+    "        ...\n"
+    static const char edge[] = "IMPLEMENTS pyp.pkg.disk.StoreDisk>pyp.pkg.ports.Store ";
+    ASSERT_TRUE(pyp_update_equals_full("disk.py", PYP_DISK("return Basket()"),
+                                       PYP_DISK("basket = Basket()\n        return basket"), false,
+                                       NULL, edge));
+#undef PYP_DISK
+    PASS();
+}
+
 SUITE(py_protocols) {
     RUN_TEST(py_protocols_link_the_classes_that_fit);
     RUN_TEST(py_protocols_link_the_classes_that_fit_parallel);
@@ -374,4 +559,9 @@ SUITE(py_protocols) {
     RUN_TEST(py_protocols_repair_equals_full);
     RUN_TEST(py_protocols_update_of_a_class_equals_full);
     RUN_TEST(py_protocols_update_of_a_protocol_equals_full);
+    RUN_TEST(py_protocols_only_typings_protocol_counts);
+    RUN_TEST(py_protocols_an_open_answer_is_not_kept);
+    RUN_TEST(py_protocols_annotations_mean_what_the_file_imports);
+    RUN_TEST(py_protocols_shared_bases_are_visited_once);
+    RUN_TEST(py_protocols_body_edit_equals_full);
 }
