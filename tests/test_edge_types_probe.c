@@ -143,7 +143,7 @@ static int et_edge_present(const EtFile *files, int nfiles, const char *edge, in
     return got >= floor;
 }
 
-enum { ET_ROUTE_ASSERT_MAX = 16 };
+enum { ET_ROUTE_ASSERT_MAX = 32 };
 
 static cbm_store_t *et_index_parallel(EtProj *lp, const EtFile *meaningful, int n_mean);
 
@@ -227,7 +227,7 @@ static int et_routes_exact(const EtFile *files, int nfiles, const char **routes)
 
 /* Index meaningful[] plus PARALLEL_PAD_FILES trivial pad files to force the
  * parallel pipeline path (MIN_FILES_FOR_PARALLEL = 50). */
-enum { ET_PARALLEL_PAD = 52, ET_PAD_MAX = 68 /* 52 pad + 16 meaningful */ };
+enum { ET_PARALLEL_PAD = 52, ET_PAD_MAX = 84 /* 52 pad + 32 meaningful */ };
 
 static cbm_store_t *et_index_parallel(EtProj *lp, const EtFile *meaningful, int n_mean) {
     static char pad_name[ET_PARALLEL_PAD][48];
@@ -727,6 +727,420 @@ TEST(usage_jsx_part_outside_of_functions_parallel) {
     ASSERT_TRUE(et_tsx_outside_run(1));
     PASS();
 }
+
+/* The CALLS and USAGE edges of a few files are exactly these, and no element gives a
+ * CALL_REFERENCE. Indexed on the sequential and on the parallel route. */
+static int et_tsx_edges(const EtFile *files, int n, const EtLink *calls, int ncalls,
+                        const EtLink *uses, int nuses) {
+    int ok = 1;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        EtProj lp;
+        cbm_store_t *store =
+            parallel ? et_index_parallel(&lp, files, n) : et_index_files(&lp, files, n);
+        ok = et_links_exact(store, lp.project, "CALLS", NULL, calls, ncalls) && ok;
+        ok = et_links_exact(store, lp.project, "USAGE", NULL, uses, nuses) && ok;
+        ok = et_links_exact(store, lp.project, "CALL_REFERENCE", NULL, NULL, 0) && ok;
+        et_cleanup(&lp, store);
+    }
+    return ok;
+}
+
+#define ET_COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+/* `const App = () => ..` at the top of a file is the definition that its elements name.
+ * A parameter or an inner constant of the name hides it, and an object is used. The
+ * definitions of an index file are named after its folder. */
+TEST(calls_jsx_of_the_files_own_constant) {
+    static const EtFile files[] = {
+        {"own.tsx", "const App = () => <i />;\nconst Obj = wrap(() => <i />);\n"
+                    "export function page() { return <App />; }\n"
+                    "export function object() { return <Obj />; }\n"
+                    "export function given(App: any) { return <App />; }\n"
+                    "export function inner() { const App = pick(); return <App />; }\n"},
+        {"site/index.tsx", "function Top() { return <i />; }\nconst Low = () => <i />;\n"
+                           "export function site() { return <Top />; }\n"
+                           "export function foot() { return <Low />; }\n"},
+        {"other.tsx", "export function App() { return <u />; }\n"},
+    };
+    static const EtLink calls[] = {{"own.tsx", "page", "own.tsx", "App"},
+                                   {"site/index.tsx", "site", "site/index.tsx", "Top"},
+                                   {"site/index.tsx", "foot", "site/index.tsx", "Low"}};
+    static const EtLink uses[] = {{"own.tsx", "object", "own.tsx", "Obj"}};
+    ASSERT_TRUE(et_tsx_edges(files, ET_COUNT(files), calls, 3, uses, 1));
+    PASS();
+}
+
+/* `<App />` outside of every function: in `render(..)`, as a constant, in a route table, in
+ * a wrapped component, in the same file as its constant. The source is the module, or the
+ * member or field that holds it. An object is used, a parameter hides the component, and
+ * names that are not there, a package's and HTML's have no edge. */
+TEST(calls_jsx_outside_of_functions) {
+#define ET_UI "import { App, Shown, Obj } from './ui';\n"
+    static const EtFile files[] = {
+        {"ui/parts.tsx", "import { wrap } from 'lib';\nexport function App() { return <i />; }\n"
+                         "export const Obj = wrap(() => <b />);\n"
+                         "export default function Main() { return <i />; }\n"},
+        {"ui/index.ts", "export { App, App as Shown, Obj } from './parts';\n"},
+        {"other.tsx", "export function Shown() { return <u />; }\n"
+                      "export function Gone() { return <u />; }\n"
+                      "export function Q() { return <u />; }\n"},
+        {"main.tsx", ET_UI "createRoot(document.body).render(<Strict><App /></Strict>);\n"},
+        {"routes.tsx", ET_UI "export const r = [{ element: <Shown /> }, { element: <Obj /> }];\n"},
+        {"constant.tsx", "import Any from './ui/parts';\nexport const shown = <Any />;\n"},
+        {"renamed.tsx", "import { App as Q } from './ui';\nmount(<Q />);\n"},
+        {"wrapped.tsx", ET_UI "export const W = wrap(() => <App />);\n"},
+        {"member.tsx", ET_UI "export const page = { body: { render() { return <App />; } } };\n"},
+        {"field.tsx", ET_UI "export class Panel { field = () => <App />; }\n"},
+        {"same.tsx", "const Root = () => <i />;\nmount(<Root />);\n"},
+        {"hidden.tsx", ET_UI "items.map((App) => <App />);\n"},
+        {"none.tsx", "import { Gone } from './ui';\nimport { App } from '@x/ui';\n"
+                     "mount(<div><Gone /><App /></div>);\n"},
+    };
+#undef ET_UI
+    static const EtLink calls[] = {
+        {"main.tsx", "main.tsx", "ui/parts.tsx", "App"},
+        {"routes.tsx", "routes.tsx", "ui/parts.tsx", "App"},
+        {"constant.tsx", "constant.tsx", "ui/parts.tsx", "Main"},
+        {"renamed.tsx", "renamed.tsx", "ui/parts.tsx", "App"},
+        {"wrapped.tsx", "wrapped.tsx", "ui/parts.tsx", "App"},
+        {"member.tsx", "render", "ui/parts.tsx", "App"},
+        {"field.tsx", "field", "ui/parts.tsx", "App"},
+        {"same.tsx", "same.tsx", "same.tsx", "Root"},
+    };
+    static const EtLink uses[] = {
+        {"routes.tsx", "routes.tsx", "ui/parts.tsx", "Obj"},
+        {"field.tsx", "field.tsx", "field.tsx", "field"},
+    };
+    ASSERT_TRUE(et_tsx_edges(files, ET_COUNT(files), calls, ET_COUNT(calls), uses, ET_COUNT(uses)));
+    PASS();
+}
+
+/* The element of a class makes an instance of it, as `new App()` does, bare or behind a
+ * namespace, in a function or outside. The element decides, not the base class. */
+TEST(calls_jsx_of_a_class) {
+    static const EtFile files[] = {
+        {"ui/parts.tsx", "export class App extends Component { render() { return <b />; } }\n"
+                         "export class Plain {}\nexport interface Shape { size: number }\n"},
+        {"ui/index.ts", "export { App, App as Shown, Plain } from './parts';\n"},
+        {"bare.tsx", "import { App, Shown, Plain } from './ui';\nmount(<App />);\n"
+                     "export function inside() { return <App />; }\n"
+                     "export function renamed() { return <Shown />; }\n"
+                     "export function plain() { return <Plain />; }\n"},
+        {"dotted.tsx", "import * as Ui from './ui';\nmount(<Ui.App />);\n"
+                       "export function part() { return <Ui.Shown />; }\n"},
+        {"own.tsx", "class Own extends Component {}\nexport function own() { return <Own />; }\n"},
+        {"site/index.tsx", "class Top extends Component {}\n"
+                           "export function site() { return <Top />; }\n"},
+        {"none.tsx", "import { Shape } from './ui/parts';\n"
+                     "export function none() { return <Shape />; }\n"},
+    };
+    static const EtLink calls[] = {
+        {"bare.tsx", "bare.tsx", "ui/parts.tsx", "App"},
+        {"bare.tsx", "inside", "ui/parts.tsx", "App"},
+        {"bare.tsx", "renamed", "ui/parts.tsx", "App"},
+        {"bare.tsx", "plain", "ui/parts.tsx", "Plain"},
+        {"dotted.tsx", "dotted.tsx", "ui/parts.tsx", "App"},
+        {"dotted.tsx", "part", "ui/parts.tsx", "App"},
+        {"own.tsx", "own", "own.tsx", "Own"},
+        {"site/index.tsx", "site", "site/index.tsx", "Top"},
+    };
+    static const EtLink uses[] = {{"none.tsx", "none", "ui/parts.tsx", "Shape"}};
+    ASSERT_TRUE(et_tsx_edges(files, ET_COUNT(files), calls, ET_COUNT(calls), uses, 1));
+    PASS();
+}
+
+/* One element has one edge: the call of a function of the file is no use of it as well.
+ * Where no call is found, as for a name out of `await import(..)`, the use stays. */
+TEST(calls_jsx_once_for_an_element) {
+    static const EtFile files[] = {
+        {"own.tsx", "function App(p: any) { return <i />; }\nmount(<App><i /></App>);\n"
+                    "export function page() { return <App />; }\n"
+                    "export function passed() { return use({ c: App }); }\n"},
+        {"late.tsx", "export function Late() { return <i />; }\n"},
+        {"lazy.tsx", "export async function open() {\n  const { Late } = await import('./late');\n"
+                     "  show(() => <Late>x</Late>);\n}\n"},
+    };
+    static const EtLink calls[] = {{"own.tsx", "own.tsx", "own.tsx", "App"},
+                                   {"own.tsx", "page", "own.tsx", "App"}};
+    static const EtLink uses[] = {{"own.tsx", "passed", "own.tsx", "App"},
+                                  {"lazy.tsx", "open", "late.tsx", "Late"}};
+    ASSERT_TRUE(et_tsx_edges(files, ET_COUNT(files), calls, 2, uses, 2));
+    PASS();
+}
+
+/* An element renders a component: it is no GraphQL operation because the component lies in a
+ * folder named like a library, nor a remote call because of its name. */
+TEST(calls_jsx_whatever_the_path_reminds_of) {
+    static const EtFile files[] = {
+        {"src/gql/panel.tsx", "export function Panel() { return <i />; }\n"
+                              "export function UserServiceClient() { return <i />; }\n"},
+        {"app.tsx", "import { Panel, UserServiceClient } from './src/gql/panel';\n"
+                    "mount(<Panel />);\n"
+                    "export function inside() { return <Panel />; }\n"
+                    "export function client() { return <UserServiceClient />; }\n"},
+    };
+    static const EtLink calls[] = {{"app.tsx", "app.tsx", "src/gql/panel.tsx", "Panel"},
+                                   {"app.tsx", "inside", "src/gql/panel.tsx", "Panel"},
+                                   {"app.tsx", "client", "src/gql/panel.tsx", "UserServiceClient"}};
+    ASSERT_TRUE(et_tsx_edges(files, ET_COUNT(files), calls, 3, NULL, 0));
+    PASS();
+}
+
+/* What hides the component: an element of a parameter, of a name out of a pattern and of a
+ * loop's variable is none of the component that has the name in the file or its imports. The
+ * plain call of a loop's variable stays what it was, and no method of its name is meant. */
+TEST(calls_jsx_not_of_a_hidden_component) {
+#define ET_ICONS "import { Icon, Plus } from './ui';\nimport * as Ui from './ui';\n"
+    static const EtFile files[] = {
+        {"ui.tsx", "export function Icon() { return <i />; }\nexport function Plus() { return <i />; }\n"},
+        {"given.tsx", ET_ICONS "export const a = list.map(Icon => <Icon />);\n"
+                               "export const b = list.map(async Ui => <Ui.Icon />);\n"
+                               "export function inside() { return list.map(Icon => <Icon />); }\n"},
+        {"fallback.tsx",
+         ET_ICONS "export const a = list.map(({ icon: Icon = Plus }) => <Icon />);\n"
+                  "export const b = list.map(({ Icon = Plus }) => <Icon />);\n"
+                  "export const c = list.map(([Icon = Plus]) => <Icon />);\n"
+                  "export const d = list.map(({ n: Ui = other }) => <Ui.Icon />);\n"
+                  "export function props({ icon: Icon = Plus }: any) { return <Icon />; }\n"
+                  "export function inner(p: any) { const { Icon = Plus } = p; return <Icon />; }\n"},
+        {"own.tsx", "const Icon = () => <i />;\nconst Plus = () => <i />;\n"
+                    "export const a = list.map(({ icon: Icon = Plus }) => <Icon />);\n"
+                    "export function props({ icon: Icon = Plus }: any) { return <Icon />; }\n"},
+        {"loops.tsx", ET_ICONS "for (const Icon of list) mount(<Icon />);\n"
+                               "for (const { Icon } of list) mount(<Icon />);\n"
+                               "for (let Icon = first; Icon; Icon = Icon.next) mount(<Icon />);\n"
+                               "switch (kind) { case 1: const Icon = pick(); mount(<Icon />); }\n"
+                               "try { go(); } catch (Icon) { mount(<Icon />); }\n"},
+        {"named.tsx", ET_ICONS "export const a = list.map((p: Icon) => <Icon />);\n"
+                               "export const b = list.map((p: typeof Plus) => <Plus />);\n"
+                               "export function key({ Plus: x, [Plus.id]: y }: any) { return <Plus />; }\n"
+                               "export function late(l: any) {\n"
+                               "  for (const { i: I = Plus } of l) mount(<Plus i={I} />);\n}\n"},
+        {"inner.tsx", "export function inner(l: any) {\n  return l.map(Cell => {\n"
+                      "    { class Cell extends Base {} return <Cell />; }\n  });\n}\n"},
+        {"kit.tsx", "export class Kit { Only() { return 1; } }\n"},
+        {"plain.tsx", "for (const Only of list) Only();\n"},
+        {"seen.tsx", ET_ICONS "for (const x of list) mount(<Icon x={x} />);\n"
+                              "export const a = list.map(({ x = 1 }) => <Ui.Plus x={x} />);\n"
+                              "switch (kind) { case 1: mount(<Plus />); }\n"},
+    };
+#undef ET_ICONS
+    static const EtLink calls[] = {{"named.tsx", "named.tsx", "ui.tsx", "Icon"},
+                                   {"named.tsx", "named.tsx", "ui.tsx", "Plus"},
+                                   {"named.tsx", "key", "ui.tsx", "Plus"},
+                                   {"named.tsx", "late", "ui.tsx", "Plus"},
+                                   {"inner.tsx", "inner", "inner.tsx", "Cell"},
+                                   {"seen.tsx", "seen.tsx", "ui.tsx", "Icon"},
+                                   {"seen.tsx", "seen.tsx", "ui.tsx", "Plus"}};
+    int ok = 1;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        EtProj lp;
+        cbm_store_t *store = parallel ? et_index_parallel(&lp, files, ET_COUNT(files))
+                                      : et_index_files(&lp, files, ET_COUNT(files));
+        ok = et_links_exact(store, lp.project, "CALLS", NULL, calls, ET_COUNT(calls)) && ok;
+        et_cleanup(&lp, store);
+    }
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* A constant at the top of a file is called only when its own value is the component: no type,
+ * object member or inner definition of its name takes the element. A function that it wraps
+ * under that name is the component. */
+TEST(calls_jsx_of_a_constant_only_by_its_value) {
+#define ET_USED "mount(<Box />);\nexport function inside() { return <Box />; }\n"
+    static const EtFile files[] = {
+        {"first.tsx", "const Box = styled.button`x`;\ntype Box = typeof Box;\n" ET_USED},
+        {"second.tsx", "type Box = { a: string };\nconst Box = styled.button`x`;\n" ET_USED},
+        {"later.tsx", "type Box = { a: string };\nlet Box: any;\n" ET_USED},
+        {"member.tsx",
+         "const Box = styled.a`x`;\nexport const parts = { Box: (p: any) => <a {...p} /> };\n" ET_USED},
+        {"arrow.tsx", "const Box = memo(function Inner() { return <i />; });\n"
+                      "export function outer() { const Box = () => <i />; return use(Box); }\n" ET_USED},
+        {"wraps.tsx", "const Box = memo(forwardRef(function Box(p, r) { return <i />; }));\n" ET_USED},
+        {"deep.tsx", "const Box = a(b(c(d(e(1, 2, 3, 4, 5, function Box() { return <i />; })))));\n" ET_USED},
+        {"both.tsx", "const Box = compose(withA(1), memo(class Box extends Base {}));\n" ET_USED},
+        {"plain.tsx", "interface Box { a: string }\nconst Box = (p: any) => <i />;\n" ET_USED},
+        {"required.tsx", "const { Box } = require('./plain');\n" ET_USED},
+    };
+#undef ET_USED
+    static const EtLink calls[] = {{"deep.tsx", "deep.tsx", "deep.tsx", "Box"},
+                                   {"deep.tsx", "inside", "deep.tsx", "Box"},
+                                   {"both.tsx", "both.tsx", "both.tsx", "Box"},
+                                   {"both.tsx", "inside", "both.tsx", "Box"},
+                                   {"wraps.tsx", "wraps.tsx", "wraps.tsx", "Box"},
+                                   {"wraps.tsx", "inside", "wraps.tsx", "Box"},
+                                   {"plain.tsx", "plain.tsx", "plain.tsx", "Box"},
+                                   {"plain.tsx", "inside", "plain.tsx", "Box"},
+                                   {"required.tsx", "required.tsx", "plain.tsx", "Box"},
+                                   {"required.tsx", "inside", "plain.tsx", "Box"}};
+    static const EtLink uses[] = {{"first.tsx", "first.tsx", "first.tsx", "Box"},
+                                  {"first.tsx", "inside", "first.tsx", "Box"},
+                                  {"second.tsx", "second.tsx", "second.tsx", "Box"},
+                                  {"second.tsx", "inside", "second.tsx", "Box"},
+                                  {"later.tsx", "later.tsx", "later.tsx", "Box"},
+                                  {"later.tsx", "inside", "later.tsx", "Box"}};
+    ASSERT_TRUE(et_tsx_edges(files, ET_COUNT(files), calls, ET_COUNT(calls), uses, ET_COUNT(uses)));
+    PASS();
+}
+
+/* An imported name that leads nowhere calls no definition of the file, a class inside a function
+ * as little as a function there. */
+TEST(calls_jsx_not_of_a_class_beside_an_import) {
+    static const EtFile files[] = {
+        {"app.tsx", "import { Row, Cell } from '@scope/ui';\n"
+                    "export function one() { class Row extends Base {} return use(Row); }\n"
+                    "export function two() { function Cell() { return <i />; } return use(Cell); }\n"
+                    "export function page() { return <Row><Cell /></Row>; }\nmount(<Row />);\n"},
+    };
+    int ok = 1;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        EtProj lp;
+        cbm_store_t *store = parallel ? et_index_parallel(&lp, files, 1) : et_index_files(&lp, files, 1);
+        ok = et_links_exact(store, lp.project, "CALLS", NULL, NULL, 0) && ok;
+        et_cleanup(&lp, store);
+    }
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* The OVERRIDE edges of a few files are exactly these, on both routes. */
+static int et_overrides(const EtFile *files, int n, const EtLink *want, int nwant) {
+    int ok = 1;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        EtProj lp;
+        cbm_store_t *store =
+            parallel ? et_index_parallel(&lp, files, n) : et_index_files(&lp, files, n);
+        ok = et_links_exact(store, lp.project, "OVERRIDE", NULL, want, nwant) && ok;
+        et_cleanup(&lp, store);
+    }
+    return ok;
+}
+
+#define ET_STORE                                                                         \
+    {"root.ts", "export interface Root { open(): void; }\n"},                            \
+        {"store.ts",                                                                     \
+         "import { Root } from './root';\n"                                              \
+         "export interface Store extends Root { save(x: any): void; load?(): any; }\n"}, \
+        {"other.ts", "export interface Other { save(x: any): void; }\n"},                \
+        {"ui/index.ts", "export { Store as Shop } from '../store';\n"}
+#define ET_SAVE "{ save(x) {} }"
+#define ET_TYPES "import { Store } from './store';\nimport { Other } from './other';\n"
+
+/* `const s: Store = { save() {} }`: the members of a typed literal override the methods of the
+ * type, wherever it is written for the literal itself. */
+TEST(override_ts_typed_literal) {
+    static const EtFile files[] = {
+        ET_STORE,
+        {"plain.ts",
+         ET_TYPES "const a: Store = { save: (x) => {}, load() { return 1; }, open() {} };\n"},
+        {"renamed.ts", "import { Store as S } from './store';\nconst a: S = " ET_SAVE ";\n"},
+        {"behind.ts", "import { Shop } from './ui';\nconst a: Shop = " ET_SAVE ";\n"},
+        {"spaces.ts", "import * as L from './store';\nconst a: L.Store = " ET_SAVE ";\n"},
+        {"satisfied.ts", ET_TYPES "const a = " ET_SAVE " as const satisfies Store;\n"},
+        {"cast.ts", ET_TYPES "const a = " ET_SAVE " as unknown as Store;\n"},
+        {"constant.ts", ET_TYPES "const a: Store = (" ET_SAVE ") as const;\n"},
+        {"wrapped.ts", ET_TYPES
+         "const a: Readonly<Required<Partial<Readonly<Partial<Required<Store>>>>>> = " ET_SAVE
+         ";\n"},
+        {"nullable.ts", ET_TYPES "const a: null | string | Store = " ET_SAVE ";\n"},
+        {"both.ts", ET_TYPES "const a: Store & (Other | null) = " ET_SAVE ";\n"},
+        {"made.ts", ET_TYPES "export function make(): Store { if (x) { return " ET_SAVE "; } }\n"},
+        {"arrow.ts", ET_TYPES "const make = async (): Promise<Store> => (" ET_SAVE ");\n"},
+        {"default.ts", ET_TYPES "export function f(s: Store = " ET_SAVE ") {}\n"},
+    };
+    static const EtLink want[] = {
+        {"plain.ts", "save", "store.ts", "save"},     {"plain.ts", "load", "store.ts", "load"},
+        {"plain.ts", "open", "root.ts", "open"},      {"renamed.ts", "save", "store.ts", "save"},
+        {"behind.ts", "save", "store.ts", "save"},    {"spaces.ts", "save", "store.ts", "save"},
+        {"satisfied.ts", "save", "store.ts", "save"}, {"cast.ts", "save", "store.ts", "save"},
+        {"constant.ts", "save", "store.ts", "save"},  {"wrapped.ts", "save", "store.ts", "save"},
+        {"nullable.ts", "save", "store.ts", "save"},  {"both.ts", "save", "store.ts", "save"},
+        {"both.ts", "save", "other.ts", "save"},      {"made.ts", "save", "store.ts", "save"},
+        {"arrow.ts", "save", "store.ts", "save"},     {"default.ts", "save", "store.ts", "save"},
+    };
+    ASSERT_TRUE(et_overrides(files, ET_COUNT(files), want, ET_COUNT(want)));
+    PASS();
+}
+
+/* No type, no edge: an untyped literal, one whose type stands elsewhere (inside another
+ * literal, in a list, in a call), a type that the file neither declares nor imports, one of two
+ * types, a function that stands elsewhere, a member that Omit or Pick leaves out or may leave out,
+ * and one whose node is that of another function of its name. */
+TEST(override_ts_literal_without_its_type) {
+    static const EtFile files[] = {
+        ET_STORE,
+        {"keys.ts", "export type Keys = 'save';\n"},
+        {"far.ts", "export interface ProxyHandler { get(): void; }\n"},
+        {"untyped.ts", ET_TYPES "const a = " ET_SAVE ";\nuse(" ET_SAVE ");\n"},
+        {"inner.ts", ET_TYPES "const a: Store = { inner: " ET_SAVE " };\n"},
+        {"body.ts", ET_TYPES "const a: Store = { other() { const b = " ET_SAVE "; } };\n"},
+        {"list.ts",
+         ET_TYPES "const a: Store[] = [" ET_SAVE "];\nconst b: Store = freeze(" ET_SAVE ");\n"},
+        {"record.ts", ET_TYPES "const a: Record<string, () => void> = " ET_SAVE ";\n"},
+        {"platform.ts", "const a: ProxyHandler = { get() {} };\n"},
+        {"package.ts", "import { Store } from '@x/ui';\nconst a: Store = " ET_SAVE ";\n"},
+        {"short.ts", ET_TYPES "function save(x: any) {}\nconst a: Store = { save };\n"
+                              "const b: Store = { open: save };\n"},
+        {"union.ts", ET_TYPES "const a: Store | Other = " ET_SAVE ";\n"},
+        {"omit.ts", ET_TYPES "const a: Omit<Store, 'x' | \"save\"> = " ET_SAVE ";\n"},
+        {"shared.ts", ET_TYPES "function f(): Store {\n  return { save(x) { save(x); } };\n"
+                               "  function save(x: any) {}\n}\n"},
+        {"pick.ts", ET_TYPES "const a: Pick<Store, 'load'> = " ET_SAVE ";\n"},
+        {"alias.ts",
+         ET_TYPES "import { Keys } from './keys';\nconst a: Omit<Store, Keys> = " ET_SAVE
+                  ";\nconst b: Pick<Store, 'x' | Keys> = " ET_SAVE ";\n"},
+        {"promise.ts",
+         ET_TYPES "function f(): Promise<Store> { return " ET_SAVE "; }\n"
+                  "function* g(): Generator<Store> { return " ET_SAVE "; }\n"
+                  "function h(): Store { return with(() => { return " ET_SAVE "; }); }\n"
+                  "function i(): Store { function* j() { return " ET_SAVE "; } }\n"
+                  "function* k(): Store { return " ET_SAVE "; }\n"},
+        {"left.ts", ET_TYPES "const a: Omit<Store, 'load'> = " ET_SAVE ";\n"
+                             "const b: Pick<Other, 'x' | 'save'> = " ET_SAVE ";\n"},
+    };
+    static const EtLink want[] = {{"left.ts", "save", "store.ts", "save"},
+                                  {"left.ts", "save", "other.ts", "save"}};
+    ASSERT_TRUE(et_overrides(files, ET_COUNT(files), want, ET_COUNT(want)));
+    PASS();
+}
+
+/* Literals that share a member's name each have their own edge, also to the method of a class.
+ * The nearest declaration counts, a shared base once, and bases in a circle end the walk. */
+TEST(override_ts_literals_of_one_name) {
+    static const EtFile files[] = {
+        {"one.ts", "export interface One { run(): void; }\n"},
+        {"real.ts", "export class Real { run() {} }\n"},
+        {"deep.ts", "export interface Deep { run(): void; end(): void; }\n"},
+        {"left.ts", "import { Deep } from './deep';\nexport interface Left extends Deep {}\n"},
+        {"right.ts", "import { Deep } from './deep';\n"
+                     "export interface Right extends Deep { run(): void; }\n"},
+        {"ring.ts",
+         "import { Gnir } from './gnir';\nexport interface Ring extends Gnir { a(): void; }\n"},
+        {"gnir.ts",
+         "import { Ring } from './ring';\nexport interface Gnir extends Ring { b(): void; }\n"},
+        {"many.ts", "import { One } from './one';\nimport { Real } from './real';\n"
+                    "const a: One = { run() {} };\nconst b: One = { run() {} };\n"
+                    "const c: Real = { run() {} };\nconst d = { run() {} };\n"},
+        {"lozenge.ts", "import { Left } from './left';\nimport { Right } from './right';\n"
+                       "interface Both extends Left, Right {}\n"
+                       "const a: Both = { run() {}, end() {} };\n"},
+        {"circle.ts",
+         "import { Ring } from './ring';\nconst a: Ring = { a() {}, b() {}, c() {} };\n"},
+    };
+    static const EtLink want[] = {
+        {"many.ts", "run", "one.ts", "run"},     {"many.ts", "run", "one.ts", "run"},
+        {"many.ts", "run", "real.ts", "run"},    {"lozenge.ts", "run", "right.ts", "run"},
+        {"lozenge.ts", "end", "deep.ts", "end"}, {"circle.ts", "a", "ring.ts", "a"},
+        {"circle.ts", "b", "gnir.ts", "b"},
+    };
+    ASSERT_TRUE(et_overrides(files, ET_COUNT(files), want, ET_COUNT(want)));
+    PASS();
+}
+
+#undef ET_STORE
+#undef ET_SAVE
+#undef ET_TYPES
 
 /* A bare element names what it uses. Where that is an object, as wrappers give one, no
  * call can be drawn, and the use stays. */
@@ -3502,6 +3916,17 @@ SUITE(edge_types_probe) {
     RUN_TEST(usage_jsx_part_of_a_namespace_parallel);
     RUN_TEST(usage_jsx_part_outside_of_functions_sequential);
     RUN_TEST(usage_jsx_part_outside_of_functions_parallel);
+    RUN_TEST(calls_jsx_whatever_the_path_reminds_of);
+    RUN_TEST(calls_jsx_once_for_an_element);
+    RUN_TEST(calls_jsx_of_a_class);
+    RUN_TEST(calls_jsx_outside_of_functions);
+    RUN_TEST(calls_jsx_of_the_files_own_constant);
+    RUN_TEST(calls_jsx_not_of_a_hidden_component);
+    RUN_TEST(calls_jsx_of_a_constant_only_by_its_value);
+    RUN_TEST(calls_jsx_not_of_a_class_beside_an_import);
+    RUN_TEST(override_ts_typed_literal);
+    RUN_TEST(override_ts_literal_without_its_type);
+    RUN_TEST(override_ts_literals_of_one_name);
     RUN_TEST(usage_jsx_bare_element_without_a_call);
     RUN_TEST(graphql_route_keyed_by_operation_name_issue598);
     RUN_TEST(graphql_operation_identity_parser_issue598);

@@ -488,6 +488,13 @@ typedef struct CBMDefTypeFacts {
  * property. */
 #define CBM_PROP_SHARED_MEMBER "shared_member"
 
+/* extra_props key of a member of a typed TypeScript object literal: the types whose method
+ * of its name it implements, as written and joined by CBM_LITERAL_TYPES_AND ("Store",
+ * "ui.Panel & Store"). The semantic pass gives it its OVERRIDE edges; it is no base of a
+ * class, and no INHERITS or IMPLEMENTS edge comes from it. */
+#define CBM_PROP_LITERAL_TYPE "literal_type"
+#define CBM_LITERAL_TYPES_AND " & "
+
 /* extra_props key of the full proto name of a gRPC service ("shop.v1.Cart"),
  * on a .proto service that has a package and on what generated code declares for
  * one: in Go the client interface and Unimplemented<X>Server, in Python the
@@ -704,7 +711,9 @@ typedef struct {
                                          // `new`, a literal; never an alias such as `const h = g`),
                                          // or an array-pattern element. Read by the
                                          // weak-local-binding guard (Python, JS family) and by the
-                                         // site hook's Dart answers (site_bind.c). Default false.
+                                         // site hook's Dart answers (site_bind.c). A JSX element:
+                                         // its name, or the `Ns` of `<Ns.Part />`, is bound to no
+                                         // component (js_note_component). Default false.
     bool receiver_is_amd_dependency : 1; // JS/TS member call x.foo() whose receiver root x is a
                                          // parameter the factory of an enclosing AMD
                                          // define([...], fn) / require([...], fn) binds to a
@@ -902,6 +911,7 @@ typedef struct {
     /* CBMReexportKind: ES `export {a as b} from` or `export * from`; NONE
      * otherwise. Fills padding: the struct does not grow. */
     uint8_t reexport;
+    bool angled; // C family: written `<x.h>`, so no file beside the includer is meant first
 } CBMImport;
 
 /* CBMImport.vis */
@@ -1111,6 +1121,7 @@ typedef struct {
     unsigned of_other_type : 1;    // Java and Kotlin, `X.f`: f is a member of the type X, which
                                    // is none of the classes around the reference
     unsigned java_owner : 3;       // Java: whose x `this.x` and its like name (CBMJavaOwner)
+    unsigned element_name : 1;     // JS/TS, `<App />`: no use when the resolver calls App there
 } CBMUsage;
 
 typedef struct {
@@ -1940,7 +1951,8 @@ typedef struct {
      * VB member call asks; allocated in `arena` (the receiver_type strings
      * outlive `scratch`). */
     void *vb_scope_types;
-    void *receiver_types; // declared types of locals, see typed_callee (extract_calls.c)
+    void *receiver_types;   // declared types of locals, see typed_callee (extract_calls.c)
+    void *fortran_bindings; // type bindings of the file, see fortran_bound_procedure
     /* Scala: the companion-object answers (helpers.c cbm_scala_is_companion_object),
      * NULL until the first object asks; allocated in `scratch` (or `arena`) and
      * tied to the `source` it was built for, so a copy of this context with
@@ -1973,6 +1985,9 @@ typedef struct {
     /* JS family: the functions of the file that are object members, by start
      * byte, once the definitions walk is done; allocated in `scratch`. */
     struct CBMJsCallback *js_callbacks;
+    /* The object literal met last and the type written for it (ts_note_literal_type). */
+    const void *ts_literal;
+    TSNode ts_literal_type;
     int js_callback_count;
     int js_callback_cap;
     /* A page with several script blocks: the names of the members met so far

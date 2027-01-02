@@ -2502,6 +2502,29 @@ static bool pxc_rust_ident_char(char c) {
 static void pxc_rust_resolve_signature(CBMArena *arena, CBMLSPDef *d, const pxc_base_scope_t *scope,
                                        const char *module_qn, CBMHashTable *memo);
 
+bool cbm_pxc_is_c_source_file(const char *path) {
+    static const char *const endings[] = {".c", ".cc", ".cpp", ".cxx", ".cu", NULL};
+    const char *dot = path ? strrchr(path, '.') : NULL;
+    for (const char *const *e = endings; dot && *e; e++) {
+        if (strcmp(dot, *e) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool pxc_is_c_header(const char *path) {
+    static const char *const endings[] = {".h",   ".hh",  ".hpp", ".hxx",  ".cuh", ".inl",
+                                          ".ipp", ".inc", ".ixx", ".cppm", ".ccm", NULL};
+    const char *dot = strrchr(path, '.');
+    for (const char *const *e = endings; dot && *e; e++) {
+        if (strcmp(dot, *e) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Collect a project-wide CBMLSPDef[] from all cached results. Returns a
  * malloc'd array (caller frees) of length *out_count. String fields are
  * borrowed from cache[i]->arena and from def_modules[i] (also borrowed).
@@ -2671,6 +2694,7 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
         /* Rust: one answer per distinct path of the file's signatures. */
         CBMHashTable *rust_paths =
             files[fi].language == CBM_LANG_RUST ? cbm_ht_create(CBM_SZ_16) : NULL;
+        const bool in_source_file = cbm_pxc_is_c_source_file(files[fi].rel_path);
         for (int di = 0; di < fr->defs.count; di++) {
             const CBMDefinition *src = &fr->defs.items[di];
             if (pxc_build_lsp_def(arena, src, def_modules[fi], namespace_name, files[fi].language,
@@ -2684,6 +2708,7 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
                 defs[idx].members_unread = files[fi].language == CBM_LANG_KOTLIN &&
                                            cbm_label_is_type_like(src->label) &&
                                            pxc_meets_parse_gap(fr, src->start_line, src->end_line);
+                defs[idx].in_source_file = in_source_file;
                 idx++;
             }
         }
@@ -4468,6 +4493,11 @@ static bool pxc_python_row_binds_runtime(const CBMFileResult *result, const char
     return cbm_imports_local_binds_runtime_name(imports, local);
 }
 
+/* The key of a C include that several headers match equally well. The one it
+ * leads to still helps to match a function by name, but it does not tell which
+ * class a name means (pxc_c_includes). */
+static const char PXC_TIED_INCLUDE[] = "?";
+
 static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const cbm_python_packages_t *packages,
                                      const char *project_name, const char *rel_path,
                                      CBMLanguage lang, const CBMFileResult *result,
@@ -4600,6 +4630,10 @@ static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const cbm_python_pa
         if (!end || end <= start)
             continue;
         size_t n = (size_t)(end - start);
+        if ((lang == CBM_LANG_C || lang == CBM_LANG_CPP) && strstr(end, "\"candidates\":")) {
+            start = PXC_TIED_INCLUDE;
+            n = strlen(PXC_TIED_INCLUDE);
+        }
         if (last_binds && pxc_import_map_has_span(keys, count, start, n))
             continue;
         /* `import './x/safe'` binds no name, so its made-up one answers for none
@@ -5373,12 +5407,57 @@ static bool pxc_py_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
 
 /* ── C, C++, CUDA ── */
 
+/* What the resolver is to know of the includes. An include binds the File node
+ * (proj.dir.foo.h.__file__), a header's types live in the module proj.dir.foo:
+ * convert only this list, the import map also feeds base-class, usage and write
+ * resolution and keeps its values. An included source file goes in as one, since
+ * its types live in the module of the header of its stem, and so does the folder of
+ * a header (CBM_C_SOURCE_INCLUDE). The includes of a CUDA file are left out: they
+ * do not reach the header they name yet. */
+static int pxc_c_includes(const pxc_file_t *f, CBMArena *arena, const char ***paths,
+                          const char ***modules) {
+    static const char file_node[] = ".__file__";
+    const size_t cut = sizeof(file_node) - SKIP_ONE;
+    const size_t cap = (size_t)f->imp_count + SKIP_ONE;
+    *paths = cbm_arena_alloc(arena, cap * sizeof(**paths));
+    *modules = cbm_arena_alloc(arena, cap * sizeof(**modules));
+    if (!*paths || !*modules) {
+        return 0;
+    }
+    int count = 0;
+    const int includes = f->lang == CBM_LANG_CUDA ? 0 : f->imp_count;
+    for (int i = 0; i < includes; i++) {
+        size_t len = strlen(f->imp_vals[i]);
+        if (len <= cut || strcmp(f->imp_vals[i] + len - cut, file_node) != 0 ||
+            strcmp(f->imp_keys[i], PXC_TIED_INCLUDE) == 0) {
+            continue;
+        }
+        char *path = cbm_arena_strndup(arena, f->imp_vals[i], len - cut);
+        const bool source = cbm_pxc_is_c_source_file(path);
+        if (path && (source || pxc_is_c_header(path))) {
+            *strrchr(path, '.') = '\0';
+            (*paths)[count] = source ? CBM_C_SOURCE_INCLUDE : "";
+            (*modules)[count++] = path;
+        }
+    }
+    const char *last = f->module_qn ? strrchr(f->module_qn, '.') : NULL;
+    if (last && f->rel_path && !cbm_pxc_is_c_source_file(f->rel_path)) {
+        (*paths)[count] = CBM_C_SOURCE_INCLUDE;
+        (*modules)[count] = cbm_arena_strndup(arena, f->module_qn, (size_t)(last - f->module_qn));
+        count += (*modules)[count] != NULL;
+    }
+    return count;
+}
+
 static bool pxc_c_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     bool cpp_mode = (f->lang != CBM_LANG_C);
+    const char **paths;
+    const char **includes;
+    int include_count = pxc_c_includes(f, w->scratch, &paths, &includes);
     if (f->result->has_test_definition_owners) {
         if (!cbm_run_c_lsp_cross_with_registry_with_test_owners(
-                w->scratch, f->source, f->source_len, f->module_qn, cpp_mode, w->reg, f->imp_keys,
-                f->imp_vals, f->imp_count, f->result->cached_tree, w->out, CBM_SOURCE_ORIGIN_RAW,
+                w->scratch, f->source, f->source_len, f->module_qn, cpp_mode, w->reg, paths,
+                includes, include_count, f->result->cached_tree, w->out, CBM_SOURCE_ORIGIN_RAW,
                 f->result, f->result->cpp_test_macro_names)) {
             cbm_pipeline_test_owner_error(f->result);
             return false; /* no append and no fallback on an invalid proof */
@@ -5386,8 +5465,8 @@ static bool pxc_c_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
         return true;
     }
     CBMLSPStatus status = cbm_run_c_lsp_cross_with_registry_status(
-        w->scratch, f->source, f->source_len, f->module_qn, cpp_mode, w->reg, f->imp_keys,
-        f->imp_vals, f->imp_count, f->result->cached_tree, w->out, f->result->cpp_test_macro_names,
+        w->scratch, f->source, f->source_len, f->module_qn, cpp_mode, w->reg, paths, includes,
+        include_count, f->result->cached_tree, w->out, f->result->cpp_test_macro_names,
         &f->result->scope_moves);
     if (status != CBM_LSP_COMPLETE)
         cbm_c_lsp_record_failure(f->result, status);
@@ -5435,9 +5514,16 @@ static void pxc_ts_check_jsx_locals(const CBMImportArray *imports, CBMResolvedCa
     if (!imports->count)
         return;
     int kept = 0;
+    bool dropped = false; /* the row before this one */
     for (int i = 0; i < out->count; ++i) {
         const CBMResolvedCall *row = &out->items[i];
-        if (row->strategy && strcmp(row->strategy, "lsp_ts_jsx") == 0 && row->callee_qn) {
+        /* a called element's second row says so at its name, right behind the call */
+        if (dropped && row->strategy && strcmp(row->strategy, "lsp_ts_jsx_called") == 0)
+            continue;
+        dropped = false;
+        if (row->strategy && row->callee_qn &&
+            (strcmp(row->strategy, "lsp_ts_jsx") == 0 ||
+             strcmp(row->strategy, "lsp_ts_jsx_class") == 0)) {
             const char *name = pxc_import_leaf(row->callee_qn);
             bool imported = false;
             for (int j = 0; name && j < imports->count; ++j) {
@@ -5448,6 +5534,7 @@ static void pxc_ts_check_jsx_locals(const CBMImportArray *imports, CBMResolvedCa
                     break;
                 }
             }
+            dropped = imported;
             if (imported)
                 continue;
         }
@@ -5538,7 +5625,7 @@ static bool pxc_ts_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     cbm_run_ts_lsp_cross_with_registry_scoped(
         w->scratch, f->source, f->source_len, f->module_qn, pxc_ts_symbol_scope(f, w->scratch), js,
         jsx, dts, w->reg, ts_defs, ts_def_count, f->imp_keys, imports.modules, imports.names,
-        f->imp_count, f->result->cached_tree, &f->result->usages, w->out);
+        f->imp_count, f->result->cached_tree, &f->result->calls, w->out);
     cbm_free(CBM_MEM_CLASS_EXTRACT, ts_filtered);
     if (jsx)
         pxc_ts_check_jsx_locals(&f->result->imports, w->out);
@@ -5554,7 +5641,7 @@ static bool pxc_ts_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
     cbm_run_ts_lsp_cross_scoped(w->scratch, f->source, f->source_len, f->module_qn,
                                 pxc_ts_symbol_scope(f, w->scratch), js, jsx, dts, w->defs,
                                 w->def_count, f->imp_keys, imports.modules, imports.names,
-                                f->imp_count, f->result->cached_tree, &f->result->usages, w->out);
+                                f->imp_count, f->result->cached_tree, &f->result->calls, w->out);
     if (jsx)
         pxc_ts_check_jsx_locals(&f->result->imports, w->out);
     return true;
@@ -6996,10 +7083,6 @@ static bool pxc_project_crate(const CBMHashTable *pkgmap, const char *name) {
     return cbm_ht_get(pkgmap, name) || cbm_ht_get(pkgmap, alt);
 }
 
-/* A member crate's manifest (the package map keeps a Cargo package as the
- * module `<project>.<dir>.src.lib`): its registry dependencies join the
- * project's. A path dependency or one that names a crate of the project is
- * the project's own. */
 /* Collect the package map's modules (cbm_ht_foreach). */
 static void pxc_collect_module(const char *key, void *value, void *userdata) {
     (void)key;
@@ -7023,6 +7106,10 @@ static int pxc_module_cmp(const void *a, const void *b) {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
+/* A member crate's manifest (the package map keeps a Cargo package as the
+ * module `<project>.<dir>.src.lib`): its registry dependencies join the
+ * project's. A path dependency or one that names a crate of the project is
+ * the project's own. */
 static void pxc_merge_member_deps(pxc_member_deps_t *m, const char *qn) {
     const char *project = m->ctx->project_name;
     size_t plen = project ? strlen(project) : 0;
@@ -7117,6 +7204,7 @@ bool cbm_pxc_build_rust_manifest(const cbm_pipeline_ctx_t *ctx, CBMArena *marena
             pxc_merge_member_deps(members, members->modules[i]);
         }
     }
+    cbm_cargo_index_member_deps(root);
     if (!have && root->member_dep_count == 0) {
         return false;
     }

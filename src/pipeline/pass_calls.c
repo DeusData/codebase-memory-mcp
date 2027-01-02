@@ -1156,6 +1156,18 @@ static bool emit_http_async_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
     return false;
 }
 
+static bool emit_plain_calls_edge(cbm_gbuf_t *gbuf, const CBMCall *call,
+                                  const cbm_gbuf_node_t *source, const cbm_gbuf_node_t *target,
+                                  const cbm_resolution_t *res) {
+    char esc_c[CBM_SZ_256];
+    cbm_json_escape(esc_c, sizeof(esc_c), call->callee_name);
+    char props[CBM_SZ_512];
+    snprintf(props, sizeof(props),
+             "{\"callee\":\"%s\",\"confidence\":%.2f,\"strategy\":\"%s\",\"candidates\":%d}", esc_c,
+             res->confidence, res->strategy ? res->strategy : "unknown", res->candidate_count);
+    return calls_emit_edge(gbuf, source->id, target->id, "CALLS", props, sizeof(props), call);
+}
+
 /* Classify a resolved call and emit the appropriate edge. */
 /* When suppress_plain_calls is true (a TS/JS/TSX weak short-name member-call
  * match, #592/#606), the route/HTTP/ASYNC/CONFIG/gRPC/GraphQL/tRPC service
@@ -1168,6 +1180,10 @@ static bool emit_classified_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
                                  const CBMFileResult *result, const char **imp_keys,
                                  const char **imp_vals, int imp_count, bool suppress_plain_calls,
                                  const char *route_mount, CBMLanguage lang) {
+    /* MUST match pass_parallel.c emit_service_edge. */
+    if (cbm_pipeline_call_is_an_element(call, lang)) {
+        return !suppress_plain_calls && emit_plain_calls_edge(ctx->gbuf, call, source, target, res);
+    }
     cbm_svc_kind_t svc = cbm_service_pattern_match_in_project(
         res->qualified_name, target ? target->name : NULL,
         target && res->qualified_name && strcmp(target->qualified_name, res->qualified_name) == 0
@@ -1215,14 +1231,7 @@ static bool emit_classified_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
     if (suppress_plain_calls) {
         return false; /* weak TS/JS member-call match with an unresolved receiver (#606) */
     }
-    char esc_c2[CBM_SZ_256];
-    cbm_json_escape(esc_c2, sizeof(esc_c2), call->callee_name);
-    char props[CBM_SZ_512];
-    snprintf(props, sizeof(props),
-             "{\"callee\":\"%s\",\"confidence\":%.2f,\"strategy\":\"%s\",\"candidates\":%d}",
-             esc_c2, res->confidence, res->strategy ? res->strategy : "unknown",
-             res->candidate_count);
-    return calls_emit_edge(ctx->gbuf, source->id, target->id, "CALLS", props, sizeof(props), call);
+    return emit_plain_calls_edge(ctx->gbuf, call, source, target, res);
 }
 
 /* Find source node for a call: enclosing function or file node. */

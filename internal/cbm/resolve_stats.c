@@ -39,7 +39,9 @@ cbm_resolve_stats_snapshot_t cbm_resolve_stats_snapshot(const cbm_resolve_stats_
 }
 
 const char *cbm_resolve_stat_name(cbm_resolve_stat_t event) {
-    static const char *const names[] = {"lookup_probes", "syntax_child_steps"};
+    static const char *const names[] = {"lookup_probes",         "syntax_child_steps",
+                                        "receiver_lookup_steps", "receiver_table_steps",
+                                        "fortran_binding_steps", "cargo_dep_steps"};
     _Static_assert(sizeof(names) / sizeof(names[0]) == CBM_RESOLVE_STAT_COUNT,
                    "one name per counter");
     return (unsigned)event < CBM_RESOLVE_STAT_COUNT ? names[event] : "unknown";

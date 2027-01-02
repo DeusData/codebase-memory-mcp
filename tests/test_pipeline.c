@@ -18144,6 +18144,69 @@ TEST(pipeline_ts_crossfile_getter_chain_and_method_negative) {
     PASS();
 }
 
+/* An edge of `type` from `src` to `tgt` (QNs under `<project>.src.store.`)
+ * whose properties hold `fragment` (NULL: any). */
+static bool ts_store_edge(cbm_store_t *s, const char *project, const char *src, const char *tgt,
+                          const char *type, const char *fragment) {
+    char src_qn[512];
+    char tgt_qn[512];
+    snprintf(src_qn, sizeof(src_qn), "%s.src.store.%s", project, src);
+    snprintf(tgt_qn, sizeof(tgt_qn), "%s.src.store.%s", project, tgt);
+    cbm_node_t a = {0};
+    cbm_node_t b = {0};
+    bool found = false;
+    if (cbm_store_find_node_by_qn(s, project, src_qn, &a) == CBM_STORE_OK &&
+        cbm_store_find_node_by_qn(s, project, tgt_qn, &b) == CBM_STORE_OK) {
+        cbm_edge_t *edges = NULL;
+        int n = 0;
+        cbm_store_find_edges_by_source_type(s, a.id, type, &edges, &n);
+        for (int i = 0; i < n && !found; i++) {
+            found = edges[i].target_id == b.id &&
+                    (!fragment ||
+                     (edges[i].properties_json && strstr(edges[i].properties_json, fragment)));
+        }
+        cbm_store_free_edges(edges, n);
+    }
+    cbm_node_free_fields(&a);
+    cbm_node_free_fields(&b);
+    return found;
+}
+
+/* A member of an object literal assigned to a variable annotated with an
+ * interface OVERRIDEs the interface's method. */
+TEST(pipeline_ts_typed_literal_member_overrides) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_ts_iface_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "src/store.ts",
+                    "export interface Store {\n"
+                    "  saveUniqueKlm(x: number): void;\n"
+                    "}\n"
+                    "export const literal: Store = {\n"
+                    "  saveUniqueKlm(x: number) {},\n"
+                    "};\n");
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/ts_iface.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    bool literal_override =
+        ts_store_edge(s, project, "saveUniqueKlm", "Store.saveUniqueKlm", "OVERRIDE", NULL);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+
+    ASSERT_TRUE(literal_override);
+    PASS();
+}
+
 /* Issue #2297: a call through `import { foo as fooShared }` produced no CALLS
  * edge, so trace_path(foo, inbound) missed the caller. End to end through the
  * real pipeline: the renamed call, an app-local wrapper that shares the
@@ -39001,6 +39064,59 @@ static uint64_t ovr_match_work_for(int count, bool *all_bound) {
     return work;
 }
 
+/* `count` literals of each of `types` types, which share one base: the work of matching their
+ * members, and whether each overrides the method of the base. */
+static uint64_t ovr_literal_work_for(int types, int count, bool *all_bound) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("test-proj", "/tmp/test");
+    const char *signature = "{\"generated\":\"signature\",\"typed_only\":\"true\"}";
+    int64_t base = cbm_gbuf_upsert_node(gb, "Interface", "Base", "p.Base", "p.ts", 1, 2, "{}");
+    int64_t run = cbm_gbuf_upsert_node(gb, "Method", "run", "p.Base.run", "p.ts", 1, 1, signature);
+    cbm_gbuf_insert_edge(gb, base, run, "DEFINES_METHOD", "{}");
+    cbm_literal_types_t literals = {0};
+    bool ok = true;
+    for (int i = 0; i < types * count; i++) {
+        int t = i % types;
+        char name[32];
+        char qn[64];
+        snprintf(name, sizeof(name), "T%d", t);
+        snprintf(qn, sizeof(qn), "p.T%d", t);
+        cbm_literal_type_t one = {0};
+        one.type = cbm_gbuf_upsert_node(gb, "Interface", name, qn, "p.ts", t, t, "{}");
+        cbm_gbuf_insert_edge(gb, one.type, base, "IMPLEMENTS", "{}");
+        snprintf(qn, sizeof(qn), "p.run#callback%d", i);
+        one.member = cbm_gbuf_upsert_node(gb, "Function", "run", qn, "p.ts", i, i,
+                                          "{\"typed_only\":\"true\"}");
+        ok = cbm_literal_types_add(&literals, &one, 1) && ok;
+    }
+    atomic_int cancelled = 0;
+    cbm_pipeline_ctx_t ctx = {
+        .project_name = "test-proj",
+        .repo_path = "/tmp/test",
+        .gbuf = gb,
+        .cancelled = &cancelled,
+    };
+    uint64_t start = cbm_test_override_match_work();
+    *all_bound = cbm_pipeline_override_literals(&ctx, &literals) == types * count && ok;
+    uint64_t work = cbm_test_override_match_work() - start;
+    cbm_literal_types_free(&literals);
+    cbm_gbuf_free(gb);
+    return work;
+}
+
+TEST(override_literal_work_is_linear) {
+    bool bound[3] = {false, false, false};
+    uint64_t one = ovr_literal_work_for(20, 20, &bound[0]);
+    uint64_t more_literals = ovr_literal_work_for(20, 40, &bound[1]);
+    uint64_t more_types = ovr_literal_work_for(40, 20, &bound[2]);
+    printf("  literal work %llu -> %llu (literals), %llu (types); linear 2, quadratic 4\n",
+           (unsigned long long)one, (unsigned long long)more_literals,
+           (unsigned long long)more_types);
+    ASSERT_TRUE(bound[0] && bound[1] && bound[2]);
+    ASSERT_LT(more_literals, one * 3);
+    ASSERT_LT(more_types, one * 3);
+    PASS();
+}
+
 TEST(override_match_work_is_linear_in_the_methods) {
     bool small_bound = false;
     bool large_bound = false;
@@ -44749,6 +44865,43 @@ TEST(pipeline_imports_multi_symbol_edges) {
     PASS();
 }
 
+TEST(pipeline_julia_indexed_assignment_calls) {
+    const char *files[] = {"update.jl"};
+    const char *contents[] = {"pick() = 1\n"
+                              "replacement() = 2\n"
+                              "function update(cells)\n"
+                              "    cells[pick()] = replacement()\n"
+                              "end\n"};
+    ASSERT_EQ(setup_lang_repo(files, contents, 1), 0);
+    char db[512];
+    snprintf(db, sizeof(db), "%s/test.db", g_lang_tmpdir);
+    cbm_pipeline_t *p = cbm_pipeline_new(g_lang_tmpdir, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+
+    cbm_store_t *s = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(s);
+    const char *names[] = {"update", "pick", "replacement"};
+    int64_t ids[3];
+    for (int i = 0; i < 3; i++) {
+        cbm_node_t *nodes = NULL;
+        int count = 0;
+        ASSERT_EQ(cbm_store_find_nodes_by_name(s, cbm_pipeline_project_name(p), names[i], &nodes,
+                                               &count), CBM_STORE_OK);
+        ASSERT_EQ(count, 1);
+        ids[i] = nodes[0].id;
+        cbm_store_free_nodes(nodes, count);
+    }
+    ASSERT_EQ(pipeline_has_calls_edge(s, ids[0], ids[1]), 1);
+    ASSERT_EQ(pipeline_has_calls_edge(s, ids[0], ids[2]), 1);
+    ASSERT_EQ(pipeline_has_calls_edge(s, ids[1], ids[1]), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    teardown_lang_repo();
+    PASS();
+}
+
 TEST(pipeline_go_cross_package_call) {
     /* Port of TestGoCrossPackageCallViaImport */
     const char *files[] = {"main.go", "svc/handler.go"};
@@ -47969,6 +48122,7 @@ static const struct {
     {"a: b: if (!(o instanceof Tool item)) return; use(item);", false, false},
     {"a: while (!(o instanceof Tool item)) { for (;;) { if (k) break a; } } use(item);", true,
      false},
+    {"if (!(o instanceof Tool item)) { } use(item);", true, false},
     {"int item; item = 3;", false, false},
 };
 enum { JAVA_LOCAL_BODIES = sizeof(java_local_bodies) / sizeof(java_local_bodies[0]) };
@@ -48055,6 +48209,100 @@ TEST(pipeline_java_local_name_is_not_the_field) {
     bool par = false;
     ASSERT_EQ(cs_index_on_route(files, contents, 6, false, java_probe_local_bodies, &seq), 0);
     ASSERT_EQ(cs_index_on_route(files, contents, 6, true, java_probe_local_bodies, &par), 0);
+    ASSERT_TRUE(seq);
+    ASSERT_TRUE(par);
+    PASS();
+}
+
+/* `this.x` in an anonymous or a local class: what it inherits from a class of the
+ * project, and neither what a class around it has nor what it declares itself. */
+static void java_probe_inherited_this(cbm_store_t *s, const char *proj, bool *out) {
+    static const struct {
+        const char *source;
+        const char *field;
+        bool want;
+    } uses[] = {
+        {"q.A.beside", "q.B.worth", true}, /* a local of the name */
+        {"q.A.given", "q.B.worth", true},
+        {"q.A.each", "q.B.worth", true},
+        {"q.A.pattern", "q.B.worth", true},
+        {"q.A.nested", "q.B.worth", false}, /* the class has one of its own */
+        {"q.A.other", "q.A.lone", false},   /* B has none, A is only around it */
+        {"q.A.F.none", "q.A.only", false},  /* nor has what the library gives F */
+        {"q.A.java.__file__", "q.A.M.price", false},
+        {"q.D.java.__file__", "q.D.dear", false},
+        {"q.S5.up", "q.B2.rare", true},  /* two classes up */
+        {"q.G.near", "q.B.worth", true}, /* `G.super.x` */
+        {"q.G.near", "q.G.worth", false},
+        {"q.G.In.far", "q.G.worth", false},
+        {"q.H.deep", "q.H.sole", false}, /* a member class of a local one */
+        {"q.H.java.__file__", "q.H.sole", false},
+        {"q.P.java.__file__", "q.P.first", false}, /* the file makes the reference */
+        {"q.P.java.__file__", "q.P.second", false},
+        {"q.P.java.__file__", "q.P.third", false},
+        {"q.P.java.__file__", "q.P.later", false},
+        {"q.P.java.__file__", "q.P.own", true}, /* `this` is the P there */
+        {"q.R.java.__file__", "q.B2.rare", true},
+        {"q.A.object", "q.B.worth", true}, /* a parameter is no member of a class */
+    };
+    out[0] = true;
+    for (size_t i = 0; i < sizeof(uses) / sizeof(uses[0]); i++) {
+        if ((cs_arity_edge(s, proj, uses[i].source, uses[i].field, "USAGE") ||
+             cs_arity_edge(s, proj, uses[i].source, uses[i].field, "WRITES")) != uses[i].want) {
+            printf("  %s -> %s should be %d\n", uses[i].source, uses[i].field, uses[i].want);
+            out[0] = false;
+        }
+    }
+}
+
+TEST(pipeline_java_inherited_this_in_a_class_without_a_node) {
+    const char *files[] = {"q/Tool.java", "q/B.java",  "q/B2.java", "q/S6.java",
+                           "q/S5.java",   "q/E2.java", "q/D.java",  "q/G.java",
+                           "q/H.java",    "q/P.java",  "q/R.java",  "q/A.java"};
+    const char *contents[] = {
+        "package q;\n\npublic class Tool {\n}\n",
+        "package q;\n\npublic class B {\n    Tool worth;\n}\n",
+        "package q;\n\npublic class B2 {\n    Tool rare;\n}\n",
+        "package q;\n\npublic class S6 extends B2 {\n}\n",
+        "package q;\n\npublic class S5 extends S6 {\n    void use(Object o) { }\n"
+        "    void up() { use(this.rare); }\n}\n",
+        "package q;\n\npublic class E2 {\n    Tool dear;\n}\n",
+        "package q;\n\npublic class D {\n    Tool dear;\n    void use(Object o) { }\n"
+        "    void m() { new E2() { void z() { use(this.dear); } }; }\n}\n",
+        "package q;\n\npublic class G extends B {\n    Tool worth;\n    void use(Object o) { }\n"
+        "    void near() { use(G.super.worth); }\n"
+        "    class In {\n        void far() { use(G.super.worth); }\n    }\n}\n",
+        "package q;\n\npublic class H {\n    Tool sole;\n    void use(Object o) { }\n"
+        "    void deep() {\n        class L {\n            class N extends lib.Missing {\n"
+        "                { use(this.sole); }\n                void g() { use(this.sole); }\n"
+        "            }\n        }\n    }\n}\n",
+        "package q;\n\npublic class P {\n    Tool first;\n    Tool second;\n    Tool third;\n"
+        "    Tool own;\n    Object copy = this.own;\n"
+        "    Object f = new lib.Missing() { { use(this.first); } };\n"
+        "    { new lib.Missing() { { this.second = null; } }; }\n"
+        "    enum M { ONE { { use(this.third); } }; }\n"
+        "    Object g = new lib.Missing() { { use(this.later); } };\n    Tool later;\n}\n",
+        "package q;\n\npublic class R {\n    Object f = new B2() { { use(this.rare); } };\n}\n",
+        "package q;\n\npublic class A {\n    Tool only;\n    Tool lone;\n    void use(Object o) { "
+        "}\n"
+        "    class F extends lib.Missing {\n        void none() { use(this.only); }\n    }\n"
+        "    void other() { new B() { { use(this.lone); } }; }\n"
+        "    void beside() { Tool worth = null; new B() { { use(this.worth); } }; }\n"
+        "    void given(Tool worth) { new B() { { use(this.worth); } }; }\n"
+        "    void each(java.util.List<Tool> xs) {\n"
+        "        for (Tool worth : xs) { new B() { { use(this.worth); } }; }\n    }\n"
+        "    void pattern(Object o) {\n"
+        "        if (o instanceof Tool worth) { new B() { { use(this.worth); } }; }\n    }\n"
+        "    void nested() {\n        class L extends B {\n            Tool worth;\n"
+        "            class N { Tool worth; }\n            { use(this.worth); }\n        }\n    }\n"
+        "    void object(B b) { F2 f = (Tool worth) -> null; use(b.worth); }\n"
+        "    enum M {\n        ONE { Tool price; void f() { System.out.println(this.price); } };\n"
+        "        Tool price;\n    }\n}\n"};
+    enum { FILES = sizeof(files) / sizeof(files[0]) };
+    bool seq = false;
+    bool par = false;
+    ASSERT_EQ(cs_index_on_route(files, contents, FILES, false, java_probe_inherited_this, &seq), 0);
+    ASSERT_EQ(cs_index_on_route(files, contents, FILES, true, java_probe_inherited_this, &par), 0);
     ASSERT_TRUE(seq);
     ASSERT_TRUE(par);
     PASS();
@@ -62343,6 +62591,647 @@ TEST(pipeline_calls_args_overlong_argument_stops_cleanly) {
     PASS();
 }
 
+/* Duplicate receiver selection must preserve valid calls in both extraction
+ * paths. Names and fixtures here are synthetic and independent of any corpus. */
+static int check_cpp_receiver_candidates(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_receiver_rank_XXXXXX");
+    if (!cbm_mkdtemp(tmp))
+        return -1;
+    write_temp_file(tmp, "primary.h", "#pragma once\nclass Beacon { public: void Fire() {} };\n");
+    write_temp_file(tmp, "mirror.h", "#pragma once\nclass Beacon { public: void Fire() {} };\n");
+    write_temp_file(tmp, "caller.cpp",
+                    "#include \"primary.h\"\n"
+                    "void UseRef(Beacon& b) { b.Fire(); }\n"
+                    "void UsePtr(Beacon* b) { b->Fire(); }\n");
+    write_temp_file(tmp, "mirror_caller.cpp",
+                    "#include \"mirror.h\"\n"
+                    "void UseMirror(Beacon& b) { b.Fire(); }\n");
+    write_temp_file(tmp, "ambiguous.cpp",
+                    "#include \"primary.h\"\n#include \"mirror.h\"\n"
+                    "void UseBoth(Beacon& b) { b.Fire(); }\n");
+    write_temp_file(tmp, "sensor.h", "#pragma once\nclass Sensor { public: void Read() {} };\n");
+    write_temp_file(tmp, "sensor_forward.h", "class Sensor;\n");
+    write_temp_file(tmp, "sensor_idle.h", "class Sensor { public: void Idle() {} };\n");
+    write_temp_file(tmp, "unique.cpp",
+                    "#include \"sensor.h\"\n#include \"sensor_forward.h\"\n"
+                    "void UseUnique(Sensor& s) { s.Read(); }\n");
+    /* A standard iterator is not the iterator of the project's own class. */
+    write_temp_file(tmp, "tree.h",
+                    "#pragma once\nclass Tree {\npublic:\n    class iterator {\n    public:\n"
+                    "        bool operator!=(const iterator& o) const { return false; }\n"
+                    "        int hops() const { return 0; }\n    };\n    iterator begin();\n};\n");
+    write_temp_file(tmp, "tree_caller.cpp",
+                    "#include <map>\n#include \"tree.h\"\n"
+                    "int UseStd(std::map<int, int>& m) {\n    int n = 0;\n"
+                    "    for (std::map<int, int>::iterator it = m.begin(); it != m.end(); ++it)\n"
+                    "        n++;\n    return n;\n}\n"
+                    "int UseOwn(Tree& t) { Tree::iterator it = t.begin(); return it.hops(); }\n");
+    /* The class of the included header has the method without a body, so no
+     * node: another class of that name does not stand in for it. */
+    write_temp_file(tmp, "shape.h",
+                    "#pragma once\nclass Shape { public: virtual int Area() const = 0; };\n");
+    write_temp_file(tmp, "outer.h",
+                    "#pragma once\nclass Outer {\npublic:\n"
+                    "    class Shape { public: int Area() const { return 1; } };\n};\n");
+    write_temp_file(tmp, "shape_caller.cpp",
+                    "#include \"shape.h\"\nint UseShape(Shape* s) { return s->Area(); }\n");
+    /* Another library's optional: the project's own one tells what it points to. */
+    write_temp_file(tmp, "own_optional.h",
+                    "#pragma once\nnamespace own {\ntemplate <typename T> class optional {\n"
+                    "public:\n    T* operator->() { return ptr; }\n"
+                    "    bool has_value() const { return ptr; }\n    T* ptr;\n};\n}\n");
+    write_temp_file(tmp, "item.h",
+                    "#pragma once\nclass Item { public: int Size() const { return 1; } };\n");
+    write_temp_file(tmp, "item_caller.cpp",
+                    "#include \"item.h\"\n"
+                    "int UseItem(lib::optional<Item> it) { return it->Size(); }\n");
+    /* A namespace the build renames. */
+    write_temp_file(tmp, "proto.h",
+                    "#pragma once\nnamespace my_apache { namespace thrift {\n"
+                    "class Proto { public: int Skip() { return 1; } };\n} }\n");
+    write_temp_file(tmp, "proto_caller.cpp",
+                    "#include \"proto.h\"\n"
+                    "int UseProto(::apache::thrift::Proto* p) { return p->Skip(); }\n");
+    write_temp_file(tmp, "trace.h",
+                    "class Trace { public: bool Empty() { return true; } };\n"
+                    "class Context { public: Trace GetTrace() { return Trace(); } };\n");
+    write_temp_file(tmp, "trace_forward.h", "class Trace; class Context;\n");
+    write_temp_file(tmp, "trace_caller.cpp",
+                    "#include \"trace.h\"\n#include \"trace_forward.h\"\n"
+                    "bool UseTrace(Context& c) { return c.GetTrace().Empty(); }\n");
+    write_temp_file(tmp, "builder.h",
+                    "class Report;\n"
+                    "class Builder {\n"
+                    "    Report* report;\n"
+                    "public:\n"
+                    "    Report& GetReport() { return *report; }\n"
+                    "};\n");
+    write_temp_file(tmp, "report.h",
+                    "class Report { public: int Score() const { return 1; } };\n"
+                    "class Archive { public: int Score() const { return 2; } };\n");
+    write_temp_file(tmp, "report_caller.cpp",
+                    "#include \"builder.h\"\n#include \"report.h\"\n"
+                    "int UseReport(Builder& b) { auto& r = b.GetReport(); return r.Score(); }\n");
+    write_temp_file(tmp, "callback.h", "struct Ops { void (*Invoke)(void); };\n");
+    write_temp_file(tmp, "callback_mirror.h", "struct Ops { void (*Invoke)(void); };\n");
+    write_temp_file(tmp, "callback_other.h", "struct Ops { void (*Invoke)(void); };\n");
+    write_temp_file(tmp, "callback.c",
+                    "#include \"callback.h\"\n"
+                    "struct Ops;\n"
+                    "void UseCallback(struct Ops* p) { p->Invoke(); }\n");
+    for (int i = 0; parallel && i < 52; i++) {
+        char path[64];
+        char source[80];
+        snprintf(path, sizeof(path), "padding_%02d.c", i);
+        snprintf(source, sizeof(source), "int padding_%02d(void) { return %d; }\n", i, i);
+        write_temp_file(tmp, path, source);
+    }
+
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", parallel ? "4" : "1", 1);
+    char db[512];
+    snprintf(db, sizeof(db), "%s/receiver.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
+    const char *project = p ? cbm_pipeline_project_name(p) : NULL;
+    struct {
+        const char *caller;
+        const char *target;
+        int count;
+    } expected[] = {
+        {"caller.UseRef", "primary.Beacon.Fire", 1},
+        {"caller.UseRef", "mirror.Beacon.Fire", 0},
+        {"caller.UsePtr", "primary.Beacon.Fire", 1},
+        {"caller.UsePtr", "mirror.Beacon.Fire", 0},
+        {"mirror_caller.UseMirror", "mirror.Beacon.Fire", 1},
+        {"mirror_caller.UseMirror", "primary.Beacon.Fire", 0},
+        {"unique.UseUnique", "sensor.Sensor.Read", 1},
+        {"tree_caller.UseStd", "tree.Tree.iterator.operator!=", 0},
+        {"tree_caller.UseOwn", "tree.Tree.iterator.hops", 1},
+        {"shape_caller.UseShape", "outer.Outer.Shape.Area", 0},
+        {"item_caller.UseItem", "item.Item.Size", 1},
+        {"proto_caller.UseProto", "proto.my_apache.thrift.Proto.Skip", 1},
+        {"trace_caller.UseTrace", "trace.Context.GetTrace", 1},
+        {"trace_caller.UseTrace", "trace.Trace.Empty", 1},
+        {"report_caller.UseReport", "report.Report.Score", 1},
+        {"report_caller.UseReport", "report.Archive.Score", 0},
+        {"callback.UseCallback", "callback.Ops.Invoke", 1},
+    };
+    if (!s || !project)
+        rc = -1;
+    /* Both headers included: nothing tells the two apart, one of them stands. */
+    int both = s && project ? count_calls_between(s, project, "ambiguous.UseBoth", ".Beacon.Fire")
+                            : 0;
+    if (both != 1) {
+        printf("  ambiguous.UseBoth: %d edges, expected 1\n", both);
+        rc = -1;
+    }
+    for (size_t i = 0; s && project && i < sizeof(expected) / sizeof(expected[0]); i++) {
+        /* Check nodes first: zero edges must not pass on an unindexed fixture. */
+        const char *names[] = {expected[i].caller, expected[i].target};
+        int64_t ids[2] = {0};
+        for (int j = 0; j < 2; j++) {
+            char qn[512];
+            snprintf(qn, sizeof(qn), "%s.%s", project, names[j]);
+            cbm_node_t node = {0};
+            if (cbm_store_find_node_by_qn(s, project, qn, &node) != CBM_STORE_OK) {
+                printf("  receiver fixture missing %s\n", names[j]);
+                rc = -1;
+            } else {
+                ids[j] = node.id;
+            }
+            cbm_node_free_fields(&node);
+        }
+        int count = 0;
+        cbm_edge_t *edges = NULL;
+        int edge_count = 0;
+        if (cbm_store_find_edges_by_source_type(s, ids[0], "CALLS", &edges, &edge_count) !=
+            CBM_STORE_OK)
+            rc = -1;
+        for (int edge = 0; edge < edge_count; edge++) {
+            if (edges[edge].target_id == ids[1])
+                count++;
+        }
+        cbm_store_free_edges(edges, edge_count);
+        if (count != expected[i].count) {
+            printf("  %s: %s -> %s: expected %d, got %d\n", parallel ? "parallel" : "sequential",
+                   expected[i].caller, expected[i].target, expected[i].count, count);
+            rc = -1;
+        }
+    }
+    if (s)
+        cbm_store_close(s);
+    cbm_pipeline_free(p);
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    th_rmtree(tmp);
+    return rc;
+}
+
+/* Which class a receiver's name means, one shape per rule. `right` is the only
+ * method called `member` that the caller reaches; NULL: it reaches none. */
+static int check_cpp_receiver_scopes(bool parallel) {
+#define ONCE "#pragma once\n"
+    static const struct {
+        const char *name;
+        const char *text;
+    } files[] = {
+        /* A qualifier that is no part of the class's own name: a derived class, an
+         * alias, a namespace with nothing but a using-declaration. */
+        {"base.h", ONCE "class Base { public: class Slot { public: void turn() {} };\n"
+                        "class Item { public: void go() {} }; };\n"},
+        {"derived.h", ONCE "#include \"base.h\"\nclass Derived : public Base {};\n"
+                           "using Short = Base;\n"},
+        {"client.h", ONCE "namespace impl { class Client { public: void send() {} }; }\n"
+                          "namespace api { using impl::Client; }\n"},
+        {"qualified.cpp", "#include \"derived.h\"\n#include \"client.h\"\n"
+                          "void UseDerived(Derived::Slot& s) { s.turn(); }\n"
+                          "void UseAlias(Short::Slot& s) { s.turn(); }\n"
+                          "void UseApi(api::Client& c) { c.send(); }\n"},
+        /* The alias of a class around the one that is meant, beside a header whose own
+         * class of that name the qualified name cannot mean. */
+        {"aa/iter.h", ONCE "namespace db { class Iter { public: void seek() {} }; }\n"},
+        {"mm/skip.h", ONCE "namespace db { class Skip { public: class Iter { public:\n"
+                           "void seek() {} }; }; }\n"},
+        {"skips.h", ONCE "#include \"mm/skip.h\"\n"},
+        {"skip_use.cpp", "#include \"skips.h\"\n#include \"aa/iter.h\"\n"
+                         "namespace db { class Mem { typedef Skip Tab;\n"
+                         "void UseTab(Tab::Iter& i) { i.seek(); } }; }\n"},
+        /* Headers by other endings. */
+        {"mm/cog.inc", "class Cog { public: void mesh() {} };\n"},
+        {"zz/cog.h", ONCE "class Cog { public: void mesh() {} };\n"},
+        {"cog_use.cpp", "#include \"mm/cog.inc\"\nvoid UseCog(Cog& c) { c.mesh(); }\n"},
+        {"mm/cam.ixx", "class Cam { public: void mesh() {} };\n"},
+        {"zz/cam.h", ONCE "class Cam { public: void mesh() {} };\n"},
+        {"cam_use.cpp", "#include \"mm/cam.ixx\"\nvoid UseCam(Cam& c) { c.mesh(); }\n"},
+        /* A name inherited from a base goes before an unrelated class. */
+        {"zz/item.h", ONCE "class Item { public: void go() {} };\n"},
+        {"aa/item.h", ONCE "class Item { public: void go() {} };\n"},
+        {"inherited.cpp", "#include \"base.h\"\nclass Local : public Base {\npublic:\n"
+                          "    void UseInherited(Item& i) { i.go(); }\n};\n"},
+        /* The project's own class where the resolver guesses std::optional. */
+        {"box.h", ONCE "namespace dap { template <typename T> class optional { public:\n"
+                       "const T& value() const { return v; } void peek() {} T v; }; }\n"},
+        {"box_use.cpp", "#include \"box.h\"\n"
+                        "namespace dap { void UseBox(optional<int>& o) { o.peek(); } }\n"
+                        "int UseWritten() { dap::optional<int> o; return o.value(); }\n"},
+        /* A stand-in for a std class in the other branch of an #if. */
+        {"day.h", ONCE "#include <chrono>\n#if HAS_CALENDAR\nusing day = std::chrono::day;\n"
+                       "#else\nclass day { public: unsigned raw() const { return 1; } };\n#endif\n"
+                       "inline unsigned UseDay(day d) { return d.raw(); }\n"},
+        /* The right class comes in through all.h. Another header the file includes
+         * itself has a class of that name the bare name cannot mean: nested in a
+         * class, private to the source of its stem, in a folder of its stem, in a
+         * namespace that is not open, a typedef. */
+        {"aa/node.h", ONCE "class Node { public: void visit() {} };\n"},
+        {"aa/entry.h", ONCE "#include \"node.h\"\nclass Entry { public: void store() {}\n"
+                            "Node& node() { return n; } Node n; };\n"},
+        {"aa/engine.h", ONCE "struct Engine { void start() {} };\n"},
+        {"bb/peer.h", ONCE "class Peer { public: void dial() {} };\n"},
+        {"aa/logger.h", ONCE "namespace app { class Logger { public: void log() {} }; }\n"},
+        {"all.h", ONCE "#include \"aa/node.h\"\n#include \"aa/entry.h\"\n"
+                       "#include \"aa/engine.h\"\n#include \"bb/peer.h\"\n"
+                       "#include \"aa/logger.h\"\n"},
+        {"links.h", ONCE "class Links { public: struct Node { void visit() {} }; };\n"},
+        {"cache.h", ONCE "class Cache { public: void put(int k); };\n"},
+        {"cache.cpp", "#include \"cache.h\"\n#include \"links.h\"\n"
+                      "namespace { struct Entry { void store() {}\n"
+                      "Links::Node& node() { return n; } Links::Node n; }; }\n"
+                      "void Cache::put(int k) { Entry e; e.store(); }\n"},
+        {"aa/net.h", ONCE "void net_init();\n"},
+        {"aa/net/peer.h", ONCE "class Peer { public: void dial() {} };\n"},
+        {"legacy.h", ONCE "namespace legacy { class Logger { public: void log() {} }; }\n"},
+        {"handle.h", ONCE "typedef struct Engine Engine;\nvoid run(Engine* e);\n"},
+        {"through.cpp", "#include \"all.h\"\n#include \"links.h\"\n#include \"cache.h\"\n"
+                        "#include \"aa/net.h\"\n#include \"legacy.h\"\n#include \"handle.h\"\n"
+                        "void UseNode(Node& n) { n.visit(); }\n"
+                        "void UseEntry(Entry& e) { e.store(); }\n"
+                        "void UseWithin(Entry& e) { e.node().visit(); }\n"
+                        "void UsePeer(Peer& p) { p.dial(); }\n"
+                        "void UseEngine(Engine* e) { e->start(); }\n"
+                        "void UseLinks(Links::Node& n) { n.visit(); }\n"
+                        "using namespace app;\n"
+                        "void UseLogger(Logger& l) { l.log(); }\n"},
+        /* What `using` opens tells the class, also without an include of it, and not a
+         * header that happens to be called like the calling file. */
+        {"mm/conn.h", ONCE "namespace duck { class Conn { public: void query() {} }; }\n"},
+        {"aa/conn.h", ONCE "namespace cxx { class Conn { public: void query() {} }; }\n"},
+        {"zz/conn.h", ONCE "namespace old { class Conn { public: void query() {} }; }\n"},
+        {"conns.h", ONCE "#include \"mm/conn.h\"\n#include \"aa/conn.h\"\n#include \"zz/conn.h\"\n"},
+        {"zz/opened.h", ONCE "class Conn { public: void query() {} };\n"},
+        {"zz/declared.h", ONCE "class Conn { public: void query() {} };\n"},
+        {"opened.cpp", "#include \"conns.h\"\nusing namespace duck;\n"
+                       "void UseOpened(Conn& c) { c.query(); }\n"},
+        {"declared.cpp", "#include \"conns.h\"\nusing duck::Conn;\n"
+                         "void UseDeclared(Conn& c) { c.query(); }\n"},
+        /* An inline namespace between the qualifier and the class. */
+        {"lib.h", ONCE "namespace lib { inline namespace v2 { class Doc { public:\n"
+                       "void parse() {} }; } }\n"},
+        {"zz/lib.h", ONCE "namespace other { class Doc { public: void parse() {} }; }\n"},
+        {"aa/lib.h", ONCE "namespace other { class Doc { public: void parse() {} }; }\n"},
+        {"doc_use.cpp", "#include \"lib.h\"\nvoid UseDoc(lib::Doc& d) { d.parse(); }\n"},
+        /* The qualifiers written for a name go before the top level: a struct
+         * there is not what `google::Desc` means, also through an alias, or when
+         * the parser lost one of the two namespaces. */
+        {"pb/desc.h", ONCE "namespace google { class Desc { public: int full() { return 1; } "
+                           "}; }\n"},
+        {"aa/def.h", ONCE "struct Desc { int flags; };\n"},
+        {"desc_use.cpp", "#include \"pb/desc.h\"\nnamespace gen { using google::inner::Desc;\n"
+                         "int UseDesc(const Desc* d) { return d->full(); } }\n"},
+        {"desc_alias.cpp", "#include \"pb/desc.h\"\nnamespace pb = google;\n"
+                           "int UsePb(const pb::Desc* d) { return d->full(); }\n"},
+        /* C++17's `namespace lib::io` is the scope `lib::io::Opts` spells, the one
+         * a using line or an open `namespace lib { namespace io {` opens. */
+        {"aa/opts.h", ONCE "namespace lib::io { class Opts { public: int view() { return 1; } "
+                           "}; }\n"},
+        {"zz/opts.h", ONCE "namespace lib { namespace io { namespace text { struct Opts { int "
+                           "flags; }; } } }\n"},
+        {"opts.h", ONCE "#include \"aa/opts.h\"\n#include \"zz/opts.h\"\n"},
+        {"opts_use.cpp", "#include \"opts.h\"\nint UseWhole(lib::io::Opts& o) { return o.view(); "
+                         "}\nnamespace lib { namespace io {\n"
+                         "int UseInside(Opts& o) { return o.view(); }\n} }\n"},
+        {"opts_open.cpp", "#include \"opts.h\"\nusing namespace lib::io;\n"
+                          "int UseBare(Opts& o) { return o.view(); }\n"},
+        /* The included header goes before a deeper scope, and so does the class that
+         * has the member; else the innermost scope tells. */
+        {"mm/serv.h", ONCE "namespace net { class Serv { public: void hold() {} }; }\n"},
+        {"aa/serv.h", ONCE "namespace net { namespace bench { class Serv { public: void hold() {} "
+                           "}; } }\n"},
+        {"serv_use.cpp", "#include \"mm/serv.h\"\nnamespace net::bench {\n"
+                         "void UseServ(Serv& s) { s.hold(); }\n}\n"},
+        {"servs.h", ONCE "#include \"mm/serv.h\"\n#include \"aa/serv.h\"\n"},
+        {"serv_in.cpp", "#include \"servs.h\"\nnamespace net::bench {\n"
+                        "void UseInner(Serv& s) { s.hold(); }\n}\n"},
+        /* The enclosing namespace hides what `using namespace` brings. */
+        {"aa/logic.h", ONCE "namespace duck { class Logic { public: int id() { return 1; } }; }\n"},
+        {"zz/logic.h", ONCE "namespace parq { class Logic { public: int id() { return 2; } }; }\n"},
+        {"logic_use.cpp", "#include \"zz/logic.h\"\nusing namespace parq;\nnamespace duck {\n"
+                          "int UseLogic(const Logic& l) { return l.id(); }\n}\n"},
+        /* The scope, not a header that happens to be called like the calling file. */
+        {"aa/date.h", ONCE "namespace duck { struct Day { int week() { return 1; } }; }\n"},
+        {"zz/date.h", ONCE "struct Day { int week() { return 2; } };\n"},
+        {"mm/date.cpp", "namespace duck { int UseWeek(Day d) { return d.week(); } }\n"},
+        /* A field of the class itself, not the function of that name in another. */
+        {"far/kinds.h", ONCE "namespace duck { class Kind { public: static Kind DEC() { return "
+                             "Kind(); } }; }\n"},
+        {"zz/kinds.h", ONCE "namespace duck { namespace cxx { class Kind { public: int id; }; } "
+                            "}\n"},
+        {"parq.h", ONCE "namespace parq { class Dec { public: int read() { return 1; } };\n"
+                        "class Kind { public: Dec DEC; int UseField(); }; }\n"},
+        {"parq.cpp", "#include \"parq.h\"\nstruct Near { int read() { return 2; } };\n"
+                     "namespace parq {\n"
+                     "int Kind::UseField() { return this->DEC.read(); }\n}\n"},
+        /* Two scopes that both end in `detail` are not the same. */
+        {"aa/op.h", ONCE "class Op { public: int arity() { return 1; } };\n"},
+        {"zz/op.h", ONCE "namespace lib::jit::detail { class Op { public: int arity() { return 2; "
+                         "} }; }\n"},
+        {"op_use.cpp", "#include \"aa/op.h\"\nnamespace lib::detail {\n"
+                       "int UseOp(Op& o) { return o.arity(); }\n}\n"},
+        /* A type name another header wrote is not looked up from the inner
+         * namespace of the caller, which has a class of that name too. */
+        {"mm/schema.h", ONCE "namespace arrow { class Schema { public: int count() { return 1; } "
+                             "}; }\n"},
+        {"batch.h", ONCE "#include \"mm/schema.h\"\nnamespace arrow { class Batch { public:\n"
+                         "Schema* schema() { return 0; } }; }\n"},
+        {"proxy.h", ONCE "namespace arrow { namespace proxy { class Schema { public:\n"
+                         "int count() { return 2; } }; } }\n"},
+        {"proxy_use.cpp", "#include \"batch.h\"\n#include \"proxy.h\"\n"
+                          "namespace arrow { namespace proxy {\n"
+                          "int UseSchema(Batch& b) { return b.schema()->count(); }\n"
+                          "int UseProxy(Schema& s) { return s.count(); }\n} }\n"},
+        /* The interface's method has no node. The mock's is not called, but tells
+         * the type that comes out. */
+        {"info.h", ONCE "class Meter { public: void inc() {} };\n"
+                        "class Info { public: virtual Meter& meter() const = 0; };\n"},
+        {"mock.h", ONCE "#include \"info.h\"\nnamespace mock { class Info { public:\n"
+                        "Meter& meter() const { return m; } Meter& m; }; }\n"},
+        {"info_use.cpp", "#include \"info.h\"\nvoid UseInfo(const Info& i) { i.meter().inc(); }\n"},
+        /* One name, two meanings in one file. */
+        {"parts.h", ONCE "namespace right { class Part { public: void spin() {} }; }\n"
+                         "namespace wrong { class Part { public: void stop() {} }; }\n"},
+        {"parts_use.cpp", "#include \"parts.h\"\n"
+                          "namespace wrong { void TryWrong(Part& p) { p.spin(); } }\n"
+                          "namespace right { void UseRight(Part& p) { p.spin(); } }\n"},
+        {"all_parts.h", ONCE "#include \"parts.h\"\n"},
+        {"parts_late.cpp", "#include \"all_parts.h\"\nvoid TryEarly(Part& p) { p.spin(); }\n"
+                           "void UseLate() { using namespace right; Part p; p.spin(); }\n"},
+        /* What a source file declares it keeps for itself, nested or not; what a
+         * module exports it does not. */
+        {"probe.cpp", "struct Probe { void read() {} };\nvoid own(Probe& p) { p.read(); }\n"},
+        {"probe_use.cpp", "void UseProbe(Probe& p) { p.read(); }\n"},
+        {"lock.h", ONCE "namespace dam { class Lock { public: void lift() {} }; }\n"},
+        {"sluice.cpp", "#include \"lock.h\"\nstruct Hoist { void lift() {} };\n"
+                       "namespace dam { class Gate : public Lock {};\n"
+                       "class Dam { Gate* gate_; void UseGate() { gate_->lift(); } }; }\n"},
+        {"aa/gate.h", ONCE "class Gate { public: void lift() {} };\n"},
+        {"probe_named.cpp", "struct Probe;\nvoid UseNamed(Probe& p) { p.read(); }\n"},
+        {"valve.cppm", "export module valve;\nexport class Valve { public: void turn() {} };\n"},
+        {"valve_use.cpp", "import valve;\nvoid UseValve(Valve& v) { v.turn(); }\n"},
+        /* It does not when another file includes it as text, or when it includes a
+         * header beside it after the class. */
+        {"txt/init.inc.cpp", "struct Init { int make() { return 1; } };\n"},
+        {"zz/init.h", ONCE "struct Init { int make() { return 1; } };\n"},
+        {"zz/user.cpp", "#include \"../txt/init.inc.cpp\"\nint UseInit(Init& i) { return i.make(); }\n"},
+        {"mid/whole.cpp", "class Part { public: int size() { return 1; } };\n"
+                          "#include \"part.h\"\n"},
+        {"mid/part.h", "inline int UsePart(Part& p) { return p.size(); }\n"},
+        {"mid2/part.h", "inline int TryPart(Part& p) { return p.size(); }\n"},
+        /* Nothing tells: the class nearer to the calling file. */
+        {"n1/lamp.h", ONCE "class Lamp { public: void glow() {} };\n"},
+        {"n2/lamp.h", ONCE "class Lamp { public: void glow() {} };\n"},
+        {"n1/near.cpp", "void UseNear(Lamp& l) { l.glow(); }\n"},
+        {"n2/other.cpp", "void UseOther(Lamp& l) { l.glow(); }\n"},
+        /* C: the header beside the file; and an include that two headers match
+         * equally well tells nothing. */
+        {"c1/ops.h", "struct ops { int (*open)(int); int flags; };\n"},
+        {"c2/ops.h", "struct ops { int (*open)(int); int flags; };\n"},
+        {"c1/one.c", "#include \"ops.h\"\nint use_one(struct ops *o) { return o->open(1); }\n"},
+        {"c2/two.c", "#include \"ops.h\"\nint use_two(struct ops *o) { return o->open(1); }\n"},
+        /* C has no scope inside a struct: the nested one is meant as well. */
+        {"c1/list.h", "struct list { struct cell { int (*peek)(int); } head; };\n"},
+        {"c2/cell.h", "struct cell { int (*peek)(int); };\n"},
+        {"c1/cells.c",
+         "#include \"list.h\"\nint use_cell(struct cell *c) { return c->peek(1); }\n"},
+        {"t1/include/tied.h", "struct tied { int (*shut)(int); };\n"
+                              "static inline int tied_len(void) { return 1; }\n"},
+        {"t2/include/tied.h", "struct tied { int (*shut)(int); };\n"
+                              "static inline int tied_len(void) { return 1; }\n"},
+        {"far/far.c", "#include <tied.h>\nint use_far(struct tied *t) { return t->shut(1); }\n"},
+        /* It still helps to match a function by its name. */
+        {"far/all.h", "static inline int tied_len(void) { return 1; }\n"},
+        {"far/call.cpp", "#include <tied.h>\nint call_far() { return tied_len(); }\n"},
+    };
+#undef ONCE
+    static const struct {
+        const char *caller;
+        const char *member;
+        const char *right;
+    } expected[] = {
+        {".UseDerived", ".turn", "base.Base.Slot.turn"},
+        {".UseAlias", ".turn", "base.Base.Slot.turn"},
+        {".UseApi", ".send", "client.impl.Client.send"},
+        {".UseTab", ".seek", "mm.skip.db.Skip.Iter.seek"},
+        {".UseCog", ".mesh", "mm.cog.Cog.mesh"},
+        {".UseCam", ".mesh", "mm.cam.Cam.mesh"},
+        {".UseInherited", ".go", "base.Base.Item.go"},
+        {".UseBox", ".peek", "box.dap.optional.peek"},
+        {".UseWritten", ".value", "box.dap.optional.value"},
+        {".UseDay", ".raw", "day.day.raw"},
+        {".UseNode", ".visit", "aa.node.Node.visit"},
+        {".UseLinks", ".visit", "links.Links.Node.visit"},
+        {".UseEntry", ".store", "aa.entry.Entry.store"},
+        {".UseWithin", ".visit", "aa.node.Node.visit"},
+        {".UsePeer", ".dial", "bb.peer.Peer.dial"},
+        {".UseEngine", ".start", "aa.engine.Engine.start"},
+        {".UseLogger", ".log", "aa.logger.app.Logger.log"},
+        {".UseOpened", ".query", "mm.conn.duck.Conn.query"},
+        {".UseDeclared", ".query", "mm.conn.duck.Conn.query"},
+        {".UseDoc", ".parse", ".lib.lib.v2.Doc.parse"},
+        {".UseDesc", ".full", "pb.desc.google.Desc.full"},
+        {".UsePb", ".full", "pb.desc.google.Desc.full"},
+        {".UseWhole", ".view", "aa.opts.lib.io.Opts.view"},
+        {".UseInside", ".view", "aa.opts.lib.io.Opts.view"},
+        {".UseBare", ".view", "aa.opts.lib.io.Opts.view"},
+        {".UseLogic", ".id", "aa.logic.duck.Logic.id"},
+        {".UseWeek", ".week", "aa.date.duck.Day.week"},
+        {".UseField", ".read", "parq.parq.Dec.read"},
+        {".UseOp", ".arity", "aa.op.Op.arity"},
+        {".UseServ", ".hold", "mm.serv.net.Serv.hold"},
+        {".UseInner", ".hold", "aa.serv.net.bench.Serv.hold"},
+        {".UseSchema", ".count", "mm.schema.arrow.Schema.count"},
+        {".UseProxy", ".count", "proxy.arrow.proxy.Schema.count"},
+        {".UseInfo", ".meter", NULL},
+        {".UseInfo", ".inc", "info.Meter.inc"},
+        {".TryWrong", ".spin", NULL},
+        {".UseRight", ".spin", "parts.right.Part.spin"},
+        {".TryEarly", ".spin", NULL},
+        {".UseLate", ".spin", "parts.right.Part.spin"},
+        {".own", ".read", "probe.Probe.read"},
+        {".UseProbe", ".read", NULL},
+        {".UseGate", ".lift", "lock.dam.Lock.lift"},
+        {".UseNamed", ".read", "probe.Probe.read"},
+        {".UseValve", ".turn", "valve.Valve.turn"},
+        {".UseInit", ".make", "txt.init.inc.Init.make"},
+        {".UsePart", ".size", "mid.whole.Part.size"},
+        {".TryPart", ".size", NULL},
+        {".UseNear", ".glow", "n1.lamp.Lamp.glow"},
+        {".UseOther", ".glow", "n2.lamp.Lamp.glow"},
+        {".use_one", ".open", "c1.ops.ops.open"},
+        {".use_two", ".open", "c2.ops.ops.open"},
+        {".use_cell", ".peek", "c1.list.list.cell.peek"},
+        {".use_far", ".shut", NULL},
+        {".call_far", ".tied_len", "t1.include.tied.tied_len"},
+    };
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_rcvscope_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        return -1;
+    }
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        write_temp_file(tmp, files[i].name, files[i].text);
+    }
+    for (int i = 0; parallel && i < 60; i++) {
+        char name[64];
+        char body[64];
+        snprintf(name, sizeof(name), "fill/fill_%02d.cpp", i);
+        snprintf(body, sizeof(body), "int fill_%02d(void) { return %d; }\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    const char *old = getenv("CBM_WORKERS");
+    char *saved = old ? strdup(old) : NULL;
+    cbm_setenv("CBM_WORKERS", parallel ? "4" : "1", 1);
+    char db[512];
+    snprintf(db, sizeof(db), "%s/graph.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    int wrong = p && cbm_pipeline_run(p) == 0 ? 0 : 1;
+    cbm_store_t *s = wrong ? NULL : cbm_store_open_path(db);
+    for (size_t i = 0; s && i < sizeof(expected) / sizeof(expected[0]); i++) {
+        const char *project = cbm_pipeline_project_name(p);
+        const char *right = expected[i].right;
+        int all = count_calls_between(s, project, expected[i].caller, expected[i].member);
+        int hit = right ? count_calls_between(s, project, expected[i].caller, right) : 0;
+        if (all != (right ? 1 : 0) || hit != all) {
+            printf("  %s: %s%s: %d calls, %d of %s\n", parallel ? "parallel" : "sequential",
+                   expected[i].caller, expected[i].member, all, hit, right ? right : "none");
+            wrong++;
+        }
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    th_rmtree(tmp);
+    return wrong;
+}
+
+TEST(pipeline_cpp_receiver_names_and_scopes_sequential) {
+    ASSERT_EQ(check_cpp_receiver_scopes(false), 0);
+    PASS();
+}
+
+TEST(pipeline_cpp_receiver_names_and_scopes_parallel) {
+    ASSERT_EQ(check_cpp_receiver_scopes(true), 0);
+    PASS();
+}
+
+TEST(pipeline_cpp_receiver_member_candidates_sequential) {
+    ASSERT_EQ(check_cpp_receiver_candidates(false), 0);
+    PASS();
+}
+
+TEST(pipeline_cpp_receiver_member_candidates_parallel) {
+    ASSERT_EQ(check_cpp_receiver_candidates(true), 0);
+    PASS();
+}
+
+/* The C LSP's include list is converted to module form, but the shared import
+ * map keeps its values: in the parallel path that map also resolves base
+ * classes, and a module-form value let the out-of-line constructor Base::Base
+ * shadow its class (no INHERITS, no OVERRIDE). 52 padding files select the
+ * parallel path. */
+TEST(pipeline_cpp_constructor_namesake_base_parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_ctor_base_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "base.h",
+                    "#pragma once\n"
+                    "class Base {\npublic:\n    Base();\n    virtual ~Base();\n"
+                    "    virtual int run(int x);\n};\n");
+    write_temp_file(tmp, "base.cpp",
+                    "#include \"base.h\"\nBase::Base() {}\nBase::~Base() {}\n"
+                    "int Base::run(int x) { return x; }\n");
+    write_temp_file(tmp, "derived.h",
+                    "#pragma once\n#include \"base.h\"\n"
+                    "class Derived : public Base {\npublic:\n    Derived();\n"
+                    "    int run(int x) override;\n};\n");
+    write_temp_file(tmp, "derived.cpp",
+                    "#include \"derived.h\"\nDerived::Derived() : Base() {}\n"
+                    "int Derived::run(int x) { return Base::run(x) + 1; }\n");
+    for (int i = 0; i < 52; i++) {
+        char path[64];
+        char source[80];
+        snprintf(path, sizeof(path), "padding_%02d.cpp", i);
+        snprintf(source, sizeof(source), "int padding_%02d(int v) { return v + %d; }\n", i, i);
+        write_temp_file(tmp, path, source);
+    }
+
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", "4", 1);
+    char db[512];
+    snprintf(db, sizeof(db), "%s/ctor.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
+    const char *project = p ? cbm_pipeline_project_name(p) : NULL;
+    struct {
+        const char *source;
+        const char *target;
+        const char *type;
+    } expected[] = {
+        {"derived.Derived", "base.Base", "INHERITS"},
+        {"derived.Derived.run", "base.Base.run", "OVERRIDE"},
+    };
+    int found[2] = {0};
+    for (size_t i = 0; s && project && i < sizeof(expected) / sizeof(expected[0]); i++) {
+        const char *names[] = {expected[i].source, expected[i].target};
+        int64_t ids[2] = {0};
+        for (int j = 0; j < 2; j++) {
+            char qn[512];
+            snprintf(qn, sizeof(qn), "%s.%s", project, names[j]);
+            cbm_node_t node = {0};
+            if (cbm_store_find_node_by_qn(s, project, qn, &node) == CBM_STORE_OK) {
+                ids[j] = node.id;
+            } else {
+                printf("  constructor fixture missing %s\n", names[j]);
+            }
+            cbm_node_free_fields(&node);
+        }
+        cbm_edge_t *edges = NULL;
+        int edge_count = 0;
+        if (ids[0] && ids[1] &&
+            cbm_store_find_edges_by_source_type(s, ids[0], expected[i].type, &edges,
+                                                &edge_count) == CBM_STORE_OK) {
+            for (int e = 0; e < edge_count; e++) {
+                if (edges[e].target_id == ids[1]) {
+                    found[i]++;
+                }
+            }
+            cbm_store_free_edges(edges, edge_count);
+        }
+        if (found[i] != 1) {
+            printf("  %s -> %s: expected one %s edge, got %d\n", expected[i].source,
+                   expected[i].target, expected[i].type, found[i]);
+        }
+    }
+    if (s) {
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(found[0], 1);
+    ASSERT_EQ(found[1], 1);
+    PASS();
+}
+
 /* Discovery must choose the C++ grammar before the pipeline extracts .inc
  * symbols; a direct extractor-only test would miss that routing failure. */
 TEST(pipeline_inc_c_family_fragments) {
@@ -62668,6 +63557,64 @@ TEST(pipeline_c_include_lookup_stays_in_repo_root) {
     PASS();
 }
 
+/* Three headers with a class of the same name: the one the caller includes is
+ * called, and an update that swaps the include follows it, as a full index
+ * does. Two more headers it always includes have the class in a namespace; the
+ * name written without a qualifier means the one at the top level. */
+TEST(pipeline_cpp_receiver_follows_a_swapped_include_on_update) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_incrcv_XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char root[512];
+    char db[512];
+    snprintf(root, sizeof(root), "%s/repo", tmp);
+    snprintf(db, sizeof(db), "%s/graph.db", tmp);
+    static const char *const headers[] = {"lib/aa_first.h", "lib/primary.h", "lib/zz_last.h"};
+    for (size_t i = 0; i < sizeof(headers) / sizeof(headers[0]); i++) {
+        write_temp_file(root, headers[i],
+                        "#pragma once\nclass Beacon { public: void Fire() {} };\n");
+    }
+    write_temp_file(root, "lib/a_scoped.h",
+                    "#pragma once\nnamespace a { class Beacon { public: void Fire() {} }; }\n");
+    write_temp_file(root, "lib/zzz_scoped.h",
+                    "#pragma once\nnamespace z { class Beacon { public: void Fire() {} }; }\n");
+    for (int i = 0; i < 60; i++) {
+        char name[64];
+        char body[96];
+        snprintf(name, sizeof(name), "fill/fill_%02d.cpp", i);
+        snprintf(body, sizeof(body), "int fill_%02d(void) { return %d; }\n", i, i);
+        write_temp_file(root, name, body);
+    }
+    static const char *const included[] = {"primary", "zz_last", "aa_first"};
+    int wrong = 0;
+    for (size_t step = 0; step < sizeof(included) / sizeof(included[0]); step++) {
+        char body[256];
+        snprintf(body, sizeof(body),
+                 "#include \"a_scoped.h\"\n#include \"%s.h\"\n#include \"zzz_scoped.h\"\n"
+                 "void UseBeacon(Beacon& b) { b.Fire(); }\n",
+                 included[step]);
+        write_temp_file(root, "lib/caller.cpp", body);
+        cbm_pipeline_incremental_test_reset_faults();
+        int rc = inc_root_index_from(root, db, root);
+        cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+        cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
+        char target[64];
+        snprintf(target, sizeof(target), "%s.Beacon.Fire", included[step]);
+        int right = s ? count_calls_between(s, "incroot", "UseBeacon", target) : -1;
+        int all = s ? count_calls_between(s, "incroot", "UseBeacon", ".Beacon.Fire") : -1;
+        cbm_store_close(s);
+        if (right != 1 || all != 1 ||
+            (step > 0 && route != CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR)) {
+            printf("  %s.h included: %d right of %d calls, route %d\n", included[step], right, all,
+                   (int)route);
+            wrong++;
+        }
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* #2993: a C file's graph depends on the in-tree headers its includes read,
  * so an edit to a header alone changes its includers' graphs. lib/a.c
  * includes lib/m.h directly, lib/b.c through lib/mid.h; only lib/m.h's macro
@@ -62702,6 +63649,92 @@ static int inc_method_calls(const char *db, const char *from, const char *to) {
              "t.label='Method'",
              from, to);
     return k8s_inc_count(db, sql);
+}
+
+/* CALLS from a node named `from` to a Function named `to`. */
+static int inc_function_calls(const char *db, const char *from, const char *to) {
+    char sql[512];
+    snprintf(sql, sizeof(sql),
+             "SELECT COUNT(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+             "t.id=e.target_id WHERE e.type='CALLS' AND s.name='%s' AND t.name='%s' AND "
+             "t.label='Function'",
+             from, to);
+    return k8s_inc_count(db, sql);
+}
+
+/* A member's Cargo.toml gains a registry dependency `utils`: the member's call
+ * `utils::f()` no longer goes to another crate's `mod utils`, and the update
+ * gives what a full index gives. */
+static int inc_rust_member_manifest_case(const char *workers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_rust_member_toml_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    char root[512];
+    snprintf(root, sizeof(root), "%s/repo", tmp);
+    write_temp_file(root, "Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n");
+    write_temp_file(root, "a/Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\n");
+    write_temp_file(root, "a/src/lib.rs", "pub fn run() {\n    utils::f();\n}\n");
+    write_temp_file(root, "b/Cargo.toml", "[package]\nname = \"b\"\nversion = \"0.1.0\"\n");
+    write_temp_file(root, "b/src/lib.rs", "pub mod utils;\npub mod fill;\n");
+    write_temp_file(root, "b/src/utils.rs", "pub fn f() {}\n");
+    char fill[CBM_SZ_4K] = "";
+    for (int i = 0; i < 60; i++) {
+        char name[64];
+        char body[96];
+        snprintf(name, sizeof(name), "b/src/fill/f%02d.rs", i);
+        snprintf(body, sizeof(body), "pub fn fill_%02d() -> i32 {\n    %d\n}\n", i, i);
+        write_temp_file(root, name, body);
+        size_t used = strlen(fill);
+        snprintf(fill + used, sizeof(fill) - used, "pub mod f%02d;\n", i);
+    }
+    write_temp_file(root, "b/src/fill/mod.rs", fill);
+    char db[512];
+    char fresh_db[512];
+    snprintf(db, sizeof(db), "%s/graph.db", tmp);
+    snprintf(fresh_db, sizeof(fresh_db), "%s/fresh.db", tmp);
+    const char *old = getenv("CBM_WORKERS");
+    char *saved = old ? strdup(old) : NULL;
+    cbm_setenv("CBM_WORKERS", workers, 1);
+    int rc_full = inc_root_index_from(root, db, root);
+    int before = inc_function_calls(db, "run", "f");
+    write_temp_file(
+        root, "a/Cargo.toml",
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[dependencies]\nutils = \"1\"\n");
+    cbm_pipeline_incremental_test_reset_faults();
+    int rc_incr = inc_root_index_from(root, db, root);
+    int rc_fresh = inc_root_index_from(root, fresh_db, root);
+    inc_restore_workers(saved);
+    int after = inc_function_calls(db, "run", "f");
+    int fresh_after = inc_function_calls(fresh_db, "run", "f");
+    int incr_rows = 0;
+    int fresh_rows = 0;
+    uint64_t incr_digest = inc_root_graph_digest(db, &incr_rows);
+    uint64_t fresh_digest = inc_root_graph_digest(fresh_db, &fresh_rows);
+    th_rmtree(tmp);
+    if (before != 1 || after != 0 || fresh_after != 0 || incr_digest != fresh_digest) {
+        printf("  rust member manifest update (workers %s): before=%d after=%d fresh=%d rows "
+               "%d/%d\n",
+               workers, before, after, fresh_after, incr_rows, fresh_rows);
+    }
+    ASSERT_EQ(rc_full, 0);
+    ASSERT_EQ(rc_incr, 0);
+    ASSERT_EQ(rc_fresh, 0);
+    ASSERT_EQ(before, 1);
+    ASSERT_EQ(after, 0);
+    ASSERT_EQ(fresh_after, 0);
+    ASSERT_EQ(incr_rows, fresh_rows);
+    ASSERT(incr_digest == fresh_digest);
+    PASS();
+}
+
+TEST(pipeline_rust_member_manifest_update_matches_full) {
+    return inc_rust_member_manifest_case("1");
+}
+
+TEST(pipeline_rust_member_manifest_update_matches_full_parallel) {
+    return inc_rust_member_manifest_case("4");
 }
 
 /* Only the calling file changes. The class it calls into was read with a parse
@@ -65771,7 +66804,15 @@ TEST(pipeline_cpp_namespace_includers_over_budget_decline_to_full) {
 }
 
 SUITE(pipeline) {
+    RUN_TEST(pipeline_cpp_receiver_member_candidates_sequential);
+    RUN_TEST(pipeline_cpp_receiver_member_candidates_parallel);
+    RUN_TEST(pipeline_cpp_receiver_names_and_scopes_sequential);
+    RUN_TEST(pipeline_cpp_receiver_names_and_scopes_parallel);
+    RUN_TEST(pipeline_cpp_constructor_namesake_base_parallel);
+    RUN_TEST(pipeline_cpp_receiver_follows_a_swapped_include_on_update);
     RUN_TEST(pipeline_cpp_update_keeps_calls_onto_unclear_class);
+    RUN_TEST(pipeline_rust_member_manifest_update_matches_full);
+    RUN_TEST(pipeline_rust_member_manifest_update_matches_full_parallel);
     RUN_TEST(pipeline_c_header_edit_refreshes_includers_incrementally);
     RUN_TEST(pipeline_sequential_and_parallel_route_build_one_graph_issue2848);
     RUN_TEST(pipeline_small_project_update_matches_full_index_issue2848);
@@ -66076,6 +67117,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_ts_crossfile_new_instance_method_call_issue1354);
     RUN_TEST(pipeline_ts_crossfile_field_type_method_call);
     RUN_TEST(pipeline_ts_crossfile_getter_chain_and_method_negative);
+    RUN_TEST(pipeline_ts_typed_literal_member_overrides);
     RUN_TEST(pipeline_ts_renamed_import_call_issue2297);
     RUN_TEST(pipeline_ts_param_property_injection_issue514);
     RUN_TEST(pipeline_python_receiver_suppresses_weak_method_edge);
@@ -66390,6 +67432,7 @@ SUITE(pipeline_b) {
     RUN_TEST(override_explicit_walks_to_nearest_declaring_ancestor);
     RUN_TEST(override_signature_rule_stays_in_its_language);
     RUN_TEST(override_match_work_is_linear_in_the_methods);
+    RUN_TEST(override_literal_work_is_linear);
     RUN_TEST(override_python_through_intermediate_class);
     RUN_TEST(python_crossfile_typed_field_calls_issue1277);
     RUN_TEST(python_crossfile_typed_field_calls_issue1277_parallel);
@@ -66464,6 +67507,7 @@ SUITE(pipeline_b) {
 /* Third slice of the pipeline suite, split at the ~50%-runtime boundary of
  * pipeline_b so each slice stays well under ~200s on Windows ASan shards. */
 SUITE(pipeline_c) {
+    RUN_TEST(pipeline_julia_indexed_assignment_calls);
     RUN_TEST(pipeline_python_base_type_checking_reimport_is_matched_by_position);
     RUN_TEST(pipeline_python_base_type_checking_reimport_is_matched_by_position_parallel);
     RUN_TEST(pipeline_python_base_type_checking_import_dropped_from_the_list);
@@ -66924,6 +67968,7 @@ SUITE(pipeline_e) {
 SUITE(pipeline_semantic_manifest_repro) {
     RUN_TEST(pipeline_java_nested_interface_import);
     RUN_TEST(pipeline_java_local_name_is_not_the_field);
+    RUN_TEST(pipeline_java_inherited_this_in_a_class_without_a_node);
     RUN_TEST(pipeline_java_on_demand_imports_semantic_upgrade);
     RUN_TEST(pipeline_kotlin_declared_types_semantic_upgrade);
     RUN_TEST(incremental_downgrade_preserves_scope_and_artifact_across_change_noop_delete);

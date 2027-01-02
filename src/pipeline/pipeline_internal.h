@@ -1339,7 +1339,8 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
  * its local name, and for `export ... from` how it re-exports and the name it
  * takes from the module. A name is written whole, whatever its length. A JS/TS
  * named import also records its request in `barrels` (pass_lsp_cross.h;
- * nullable). */
+ * nullable). `copies` is what cbm_pipeline_resolve_import_target counted; above
+ * one the edge says so (`candidates`). */
 struct CBMTsBarrels;
 /* In the properties of an IMPORTS edge: the import binds no name
  * (`import './x'`), its local_name is the path's last segment
@@ -1348,8 +1349,16 @@ struct CBMTsBarrels;
  * the graph buffer keeps the greater text (edge_props_should_replace). */
 #define CBM_IMPORT_PROP_STAND_IN "\"binds\":false"
 void cbm_pipeline_insert_import_edge(const cbm_pipeline_ctx_t *ctx, const char *rel,
-                                     const CBMImport *imp, const cbm_gbuf_node_t *source,
-                                     const cbm_gbuf_node_t *target, struct CBMTsBarrels *barrels);
+                                     const CBMImport *imp, int copies,
+                                     const cbm_gbuf_node_t *source, const cbm_gbuf_node_t *target,
+                                     struct CBMTsBarrels *barrels);
+/* The same, and in *copies how many files the import may equally well name: more
+ * than one for a C include that several headers of that name match, none of them
+ * nearer than another (include_target_outranks). The node is the first by path. */
+const cbm_gbuf_node_t *cbm_pipeline_resolve_import_target(
+    const cbm_pipeline_ctx_t *ctx, const char *source_rel, const char *source_file_qn,
+    CBMLanguage language, const CBMImport *imp, CBMHashTable *namespace_map,
+    const cbm_scala_index_t *scala_index, int *copies);
 const cbm_gbuf_node_t *cbm_pipeline_resolve_rust_type_import(const cbm_pipeline_ctx_t *ctx,
                                                              const char *source_rel,
                                                              const char *path);
@@ -1591,9 +1600,26 @@ typedef struct {
     const struct CBMPyBaseIndex *py_names;
 } cbm_base_scope_t;
 
+/* The members of typed object literals and the type each implements (TypeScript,
+ * CBM_PROP_LITERAL_TYPE). They wait for cbm_pipeline_override_literals: only then does the
+ * graph hold the bases of the type. */
+typedef struct {
+    int64_t type;
+    int64_t member;
+} cbm_literal_type_t;
+typedef struct {
+    cbm_literal_type_t *items;
+    int count;
+    int cap;
+} cbm_literal_types_t;
+bool cbm_literal_types_add(cbm_literal_types_t *to, const cbm_literal_type_t *items, int count);
+void cbm_literal_types_free(cbm_literal_types_t *list);
+
+/* The INHERITS and IMPLEMENTS edges of `def`, and into `literals` what it implements as the
+ * member of a typed literal. */
 int cbm_semantic_base_edges(const cbm_pipeline_ctx_t *ctx, cbm_gbuf_t *edges,
                             const CBMDefinition *def, const cbm_gbuf_node_t *node,
-                            const cbm_base_scope_t *scope);
+                            const cbm_base_scope_t *scope, cbm_literal_types_t *literals);
 
 /* Python: the module's own function or class that the decorator `name` of `def`
  * is, when `res` took an import for it that an own definition has replaced. NULL:
@@ -1624,6 +1650,9 @@ const char *cbm_semantic_base_edge_type(const cbm_gbuf_node_t *base_node);
  * redefinition). Go is excluded: implicit satisfaction already covers it.
  * Returns edge count created. */
 int cbm_pipeline_override_explicit(cbm_pipeline_ctx_t *ctx);
+/* The same for the members of typed object literals: each overrides the method of its name
+ * of the type it implements, or of the nearest base that declares one. Sorts the list. */
+int cbm_pipeline_override_literals(cbm_pipeline_ctx_t *ctx, cbm_literal_types_t *literals);
 #ifdef CBM_ENABLE_TEST_SEAMS
 /* Methods visited matching overrides by name on this thread, cumulative. */
 uint64_t cbm_test_override_match_work(void);

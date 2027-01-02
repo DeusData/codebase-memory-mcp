@@ -2058,6 +2058,77 @@ TEST(ei_py_external_base_never_inherits_project_class) {
     PASS();
 }
 
+/* Several headers end with the text of an #include. `pads` more files take the
+ * parallel route. */
+static int ei_c_include_copies_case(int pads) {
+    static const EILangFile base[] = {
+        /* quoted: the file beside the includer; angled: the include path above it */
+        {"src/config.h", "#define OUTER 1\n"},
+        {"src/app/config.h", "#define INNER 1\n"},
+        {"src/util/time.h", "int outer_time(void);\n"},
+        {"src/app/util/time.h", "int inner_time(void);\n"},
+        {"src/app/quoted.c", "#include \"config.h\"\n"},
+        {"src/app/quoted_path.c", "#include \"util/time.h\"\n"},
+        {"src/app/angled.c", "#include <config.h>\n"},
+        {"src/app/angled_path.c", "#include <util/time.h>\n"},
+        /* an include path above the file goes before one that lies aside, however
+         * many folders that one shares with the file */
+        {"src/check.h", "int check(void);\n"},
+        {"src/app/mock/check.h", "int mock_check(void);\n"},
+        {"src/app/above.c", "#include <check.h>\n"},
+        /* fewest folders aside: include/ before ext/php/ */
+        {"include/rpc/buf.h", "int buf(void);\n"},
+        {"src/ext/php/rpc/buf.h", "int php_buf(void);\n"},
+        {"src/core/lib/aside.c", "#include <rpc/buf.h>\n"},
+        /* equally many aside: the one sharing most folders with the file */
+        {"include/asm/io.h", "int io(void);\n"},
+        {"arch/alpha/include/asm/io.h", "int alpha_io(void);\n"},
+        {"arch/x86/include/asm/io.h", "int x86_io(void);\n"},
+        {"arch/x86/kernel/near.c", "#include <asm/io.h>\n"},
+        /* nothing tells the two apart: the smaller path */
+        {"two/include/tie.h", "int two(void);\n"},
+        {"one/include/tie.h", "int one(void);\n"},
+        {"far/tie.c", "#include <tie.h>\n"},
+        /* the whole path as written: data/clock.h is no a/clock.h */
+        {"data/clock.h", "int data_clock(void);\n"},
+        {"lib/deep/a/clock.h", "int clock(void);\n"},
+        {"whole.c", "#include \"a/clock.h\"\n"},
+        {"data/alone.h", "int alone(void);\n"},
+        {"none.c", "#include \"a/alone.h\"\n"},
+    };
+    static const EIFileEdgeExpect want[] = {
+        {"src/app/quoted.c", "src/app/config.h"},
+        {"src/app/quoted_path.c", "src/app/util/time.h"},
+        {"src/app/angled.c", "src/config.h"},
+        {"src/app/angled_path.c", "src/util/time.h"},
+        {"src/app/above.c", "src/check.h"},
+        {"src/core/lib/aside.c", "include/rpc/buf.h"},
+        {"arch/x86/kernel/near.c", "arch/x86/include/asm/io.h"},
+        {"far/tie.c", "one/include/tie.h"},
+        {"whole.c", "lib/deep/a/clock.h"},
+    };
+    enum { BASE = sizeof(base) / sizeof(base[0]), WANT = sizeof(want) / sizeof(want[0]) };
+    static EILangFile files[BASE + 60];
+    static char names[60][32];
+    memcpy(files, base, sizeof(base));
+    for (int i = 0; i < pads; i++) {
+        snprintf(names[i], sizeof(names[i]), "pad/pad_%d.c", i);
+        files[BASE + i] = (EILangFile){names[i], "int pad;\n"};
+    }
+    return ei_file_edges_match(files, BASE + pads, want, WANT, WANT, "File");
+}
+
+/* Which of several headers of one name an #include takes: as a compiler, the one
+ * beside the file when it is quoted; else the one whose include path is the most
+ * likely, judged by where it lies. */
+TEST(ei_c_include_takes_the_likely_copy) {
+    int sequential_ok = ei_c_include_copies_case(0);
+    int parallel_ok = ei_c_include_copies_case(60);
+    ASSERT_TRUE(sequential_ok);
+    ASSERT_TRUE(parallel_ok);
+    PASS();
+}
+
 /* C++: header include should resolve to the header file node, not the same-stem
  * source node. Also exercises angle-bracket include resolution. */
 TEST(ei_cpp_header_include_targets_header_file) {
@@ -2696,6 +2767,49 @@ TEST(ei_cpp_each_access_has_its_own_field) {
 TEST(ei_cpp_each_access_has_its_own_field_parallel) {
     ASSERT_TRUE(ei_edge_table("cpp-access", ei_cpp_access_files, EI_COUNT(ei_cpp_access_files),
                               ei_cpp_access_rows, EI_COUNT(ei_cpp_access_rows), 60));
+    PASS();
+}
+
+/* Calls and accesses through a data member named without `this->`, whose class and whose
+ * type stand in other files. */
+static const EILangFile ei_cpp_member_files[] = {
+    {"cpp/node.h", "#pragma once\nstruct Node {\n  int left;\n  void run() {}\n};\n"},
+    {"cpp/a/decoy.h", "#pragma once\nstruct Decoy {\n  int left;\n  void run() {}\n};\n"},
+    {"cpp/list.h", "#pragma once\n#include \"node.h\"\nstruct Root { Node deep; };\n"
+                   "class List : public Root {\n  Node head;\n  Node* tail;\n public:\n"
+                   "  void go();\n  int count();\n  void far();\n"
+                   "  void here() { head.run(); }\n};\n"},
+    {"cpp/list.cpp", "#include \"list.h\"\nvoid List::go() { head.run(); }\n"
+                     "int List::count() { return tail->left; }\n"
+                     "void List::far() { deep.run(); }\n"},
+    /* The class only declares `next()`, which hides the pointer of its base. */
+    {"cpp/chain.h", "#pragma once\n#include \"node.h\"\nstruct Chain { Node* next; };\n"
+                    "struct Link : Chain { Other* next(); void walk(); void step(); };\n"},
+    {"cpp/chain.cpp", "#include \"chain.h\"\nvoid Link::walk() { next()->run(); }\n"
+                      "void Link::step() { for (Other* next : all()) next->run(); }\n"},
+};
+static const EIEdgeRow ei_cpp_member_rows[] = {
+    {"CALLS", "cpp.chain.Link.walk", "cpp.node.Node.run", true},
+    {"CALLS", "cpp.chain.Link.step", "cpp.node.Node.run", true},
+    {"CALLS", "cpp.list.List.go", "cpp.node.Node.run", false},
+    {"CALLS", "cpp.list.List.go", "cpp.a.decoy.Decoy.run", true},
+    {"CALLS", "cpp.list.List.far", "cpp.node.Node.run", false},
+    {"CALLS", "cpp.list.List.far", "cpp.a.decoy.Decoy.run", true},
+    {"CALLS", "cpp.list.List.here", "cpp.node.Node.run", false},
+    {"CALLS", "cpp.list.List.here", "cpp.a.decoy.Decoy.run", true},
+    {"USAGE", "cpp.list.List.count", "cpp.node.Node.left", false},
+    {"USAGE", "cpp.list.List.count", "cpp.a.decoy.Decoy.left", true},
+};
+
+TEST(ei_cpp_member_without_this_has_its_type) {
+    ASSERT_TRUE(ei_edge_table("cpp-member", ei_cpp_member_files, EI_COUNT(ei_cpp_member_files),
+                              ei_cpp_member_rows, EI_COUNT(ei_cpp_member_rows), 0));
+    PASS();
+}
+
+TEST(ei_cpp_member_without_this_has_its_type_parallel) {
+    ASSERT_TRUE(ei_edge_table("cpp-member", ei_cpp_member_files, EI_COUNT(ei_cpp_member_files),
+                              ei_cpp_member_rows, EI_COUNT(ei_cpp_member_rows), 60));
     PASS();
 }
 
@@ -6563,6 +6677,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_py_name_guess_does_not_lead_into_tests);
     RUN_TEST(ei_py_name_guess_into_tests_keeps_the_route);
     RUN_TEST(ei_cpp_header_include_targets_header_file);
+    RUN_TEST(ei_c_include_takes_the_likely_copy);
 
     /* ── GREEN GUARDS — Scala package-aware resolution ── */
     RUN_TEST(ei_scala_package_imports_ignore_physical_layout);
@@ -6579,6 +6694,8 @@ SUITE(edge_imports) {
     RUN_TEST(ei_cpp_fields_bind_by_object_type_parallel);
     RUN_TEST(ei_cpp_each_access_has_its_own_field);
     RUN_TEST(ei_cpp_each_access_has_its_own_field_parallel);
+    RUN_TEST(ei_cpp_member_without_this_has_its_type);
+    RUN_TEST(ei_cpp_member_without_this_has_its_type_parallel);
     RUN_TEST(ei_rust_named_fields_of_other_files);
     RUN_TEST(ei_rust_named_fields_of_other_files_parallel);
     RUN_TEST(ei_rust_fields_bind_by_object_type);

@@ -1947,10 +1947,12 @@ static int create_imports_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *re
             if (!imp->module_path) {
                 continue;
             }
-            const cbm_gbuf_node_t *target = cbm_pipeline_resolve_import_node(
-                ctx, rel, file_qn, language, imp, namespace_map, scala_index);
+            int copies = 1;
+            const cbm_gbuf_node_t *target = cbm_pipeline_resolve_import_target(
+                ctx, rel, file_qn, language, imp, namespace_map, scala_index, &copies);
             if (target && target->id != source_node->id) {
-                cbm_pipeline_insert_import_edge(ctx, rel, imp, source_node, target, barrels);
+                cbm_pipeline_insert_import_edge(ctx, rel, imp, copies, source_node, target,
+                                                barrels);
                 count++;
             }
         }
@@ -2135,7 +2137,9 @@ typedef struct __attribute__((aligned(CBM_CACHE_LINE))) {
     /* the shared layer's memo of this worker (site_bind.h), made on its
      * first lookup, freed after the workers join */
     cbm_site_memo_t *site_memo;
-    char _pad[CBM_CACHE_LINE - 3 * sizeof(void *) - ((PP_RING + 1) * sizeof(int))];
+    cbm_literal_types_t literals; /* of the files this worker resolved */
+    char _pad[CBM_CACHE_LINE - 3 * sizeof(void *) - ((PP_RING + 1) * sizeof(int)) -
+              sizeof(cbm_literal_types_t)];
 } resolve_worker_state_t;
 
 typedef struct {
@@ -3049,6 +3053,10 @@ static bool emit_service_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
                               const char **imp_keys, const char **imp_vals, int imp_count,
                               bool suppress_plain_calls, const char *route_mount,
                               CBMLanguage lang) {
+    /* MUST match pass_calls.c emit_classified_edge. */
+    if (cbm_pipeline_call_is_an_element(call, lang)) {
+        return !suppress_plain_calls && emit_normal_calls_edge(gbuf, source, target, call, res);
+    }
     cbm_svc_kind_t svc = cbm_service_pattern_match_in_project(
         res->qualified_name, target ? target->name : NULL,
         target && res->qualified_name && strcmp(target->qualified_name, res->qualified_name) == 0
@@ -4945,6 +4953,9 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
                 !cbm_pipeline_usage_allows_semantic_reference(usage, semantic_reference)) {
                 semantic_reference = NULL;
             }
+            if (cbm_pipeline_reference_is_an_element_called(semantic_reference)) {
+                continue;
+            }
             if (cbm_pipeline_emit_grpc_stub(
                     ws->local_edge_buf, src, semantic_reference, usage->ref_name,
                     cbm_pipeline_caller_is_test(src, rel, lang), rc->main_gbuf, rc->project_name)) {
@@ -5363,7 +5374,7 @@ static void resolve_file_semantic(resolve_ctx_t *rc, resolve_worker_state_t *ws,
             continue;
         }
         ws->semantic_resolved +=
-            cbm_semantic_base_edges(rc->pctx, ws->local_edge_buf, def, node, &scope);
+            cbm_semantic_base_edges(rc->pctx, ws->local_edge_buf, def, node, &scope, &ws->literals);
         resolve_def_decorators(rc, ws, def, node, &scope);
     }
     cbm_py_base_index_free(py_names);
@@ -6114,9 +6125,13 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
     int total_usages = 0;
     int total_semantic = 0;
     int total_lsp_overrides = 0;
+    cbm_literal_types_t literals = {0};
     for (int i = 0; i < worker_count; i++) {
         cbm_pipeline_site_memo_free(workers[i].site_memo);
         workers[i].site_memo = NULL;
+        (void)cbm_literal_types_add(&literals, workers[i].literals.items,
+                                    workers[i].literals.count);
+        cbm_literal_types_free(&workers[i].literals);
         if (workers[i].local_edge_buf) {
             cbm_gbuf_merge(ctx->gbuf, workers[i].local_edge_buf);
             total_calls += workers[i].calls_resolved;
@@ -6133,6 +6148,7 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
 
     if (atomic_load(&ctx->test_declarations_failed)) {
         cbm_log_error("pipeline.err", "phase", "test_declarations_resolve");
+        cbm_literal_types_free(&literals);
         return CBM_PIPELINE_ABORT_PRESERVE_DB;
     }
 
@@ -6142,6 +6158,8 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
     /* Explicit-language override detection (same serial full-graph tail the
      * sequential pipeline runs — the two venues must emit identical graphs). */
     total_lsp_overrides += cbm_pipeline_override_explicit(ctx);
+    total_lsp_overrides += cbm_pipeline_override_literals(ctx, &literals);
+    cbm_literal_types_free(&literals);
 
     if (atomic_load(ctx->cancelled)) {
         return CBM_NOT_FOUND;

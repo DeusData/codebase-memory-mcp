@@ -17713,6 +17713,313 @@ TEST(clsp_issue1527_depth_failure_reports_all_entry_points) {
     PASS();
 }
 
+/* Same-named classes and the file's includes: the class of an included header
+ * answers, also when the answer is that it has no such member; among several
+ * included ones a class that has it goes first. */
+TEST(clsp_duplicate_receiver_member_candidates) {
+    for (int reverse = 0; reverse < 2; reverse++) {
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        CBMTypeRegistry reg;
+        cbm_registry_init(&reg, &arena);
+        const char *qns[] = {"test.primary.Beacon", "test.mirror.Beacon", "test.forward.Beacon",
+                             "test.idle.Beacon"};
+        const char *modules[] = {"test.primary", "test.mirror", "test.forward", "test.idle"};
+        for (int n = 0; n < 4; n++) {
+            int i = reverse ? 3 - n : n;
+            CBMRegisteredType t = {0};
+            t.qualified_name = qns[i];
+            t.short_name = "Beacon";
+            t.origin_module = modules[i];
+            cbm_registry_add_type(&reg, t);
+            if (i < 2 || i == 3) {
+                CBMRegisteredFunc f = {0};
+                f.qualified_name =
+                    cbm_arena_sprintf(&arena, "%s.%s", qns[i], i == 3 ? "Idle" : "Fire");
+                f.receiver_type = qns[i];
+                f.short_name = i == 3 ? "Idle" : "Fire";
+                cbm_registry_add_func(&reg, f);
+            }
+        }
+        cbm_registry_finalize(&reg);
+        CBMResolvedCallArray out = {0};
+        CLSPContext ctx;
+        c_lsp_init(&ctx, &arena, "", 0, &reg, "test.caller", true, &out);
+        c_lsp_add_include(&ctx, "forward.h", "test.forward");
+        ASSERT_NULL(c_lookup_call_target(&ctx, "test.caller.Beacon", "Fire"));
+        c_lsp_add_include(&ctx, "idle.h", "test.idle");
+        const CBMRegisteredFunc *f = c_lookup_call_target(&ctx, "test.caller.Beacon", "Idle");
+        ASSERT_NOT_NULL(f);
+        ASSERT_STR_EQ(f->qualified_name, "test.idle.Beacon.Idle");
+        ASSERT_NULL(c_lookup_call_target(&ctx, "test.caller.Beacon", "Fire"));
+        c_lsp_add_include(&ctx, "primary.h", "test.primary");
+        f = c_lookup_call_target(&ctx, "test.caller.Beacon", "Fire");
+        ASSERT_NOT_NULL(f);
+        ASSERT_STR_EQ(f->qualified_name, "test.primary.Beacon.Fire");
+        c_lsp_add_include(&ctx, "mirror.h", "test.mirror");
+        f = c_lookup_call_target(&ctx, "test.caller.Beacon", "Fire");
+        ASSERT_NOT_NULL(f);
+        ASSERT_TRUE(strcmp(f->qualified_name, "test.primary.Beacon.Fire") == 0 ||
+                    strcmp(f->qualified_name, "test.mirror.Beacon.Fire") == 0);
+        cbm_arena_destroy(&arena);
+    }
+    PASS();
+}
+
+/* Synthetic duplicate receiver candidates: include provenance, module
+ * boundaries, explicit namespace and insertion order must all be respected. */
+TEST(clsp_duplicate_receiver_include_selection) {
+    for (int reverse = 0; reverse < 2; reverse++) {
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        CBMTypeRegistry reg;
+        cbm_registry_init(&reg, &arena);
+        const char *qns[] = {
+            "test.fixture_latch.FixtureLatch", "test.mirror.fixture_latch.FixtureLatch",
+            "test.fixture_latch_extra.FixtureLatch", "test.fixture_latch.North.FixtureLatch",
+            "test.fixture_latch.South.FixtureLatch"};
+        const char *modules[] = {"test.fixture_latch", "test.mirror.fixture_latch",
+                                 "test.fixture_latch_extra", "test.fixture_latch",
+                                 "test.fixture_latch"};
+        for (int n = 0; n < 5; n++) {
+            int i = reverse ? 4 - n : n;
+            CBMRegisteredType t = {0};
+            t.qualified_name = qns[i];
+            t.short_name = "FixtureLatch";
+            t.origin_module = modules[i];
+            cbm_registry_add_type(&reg, t);
+            CBMRegisteredFunc f = {0};
+            f.qualified_name = cbm_arena_sprintf(&arena, "%s.Acquire", qns[i]);
+            f.receiver_type = qns[i];
+            f.short_name = "Acquire";
+            cbm_registry_add_func(&reg, f);
+        }
+        cbm_registry_finalize(&reg);
+        CLSPContext ctx;
+        CBMResolvedCallArray out = {0};
+        c_lsp_init(&ctx, &arena, "", 0, &reg, "test.caller", true, &out);
+        c_lsp_add_include(&ctx, "fixture_latch.h", "test.fixture_latch");
+        const CBMRegisteredFunc *f = c_lookup_member(&ctx, "North.FixtureLatch", "Acquire");
+        ASSERT_NOT_NULL(f);
+        ASSERT_STR_EQ(f->qualified_name, "test.fixture_latch.North.FixtureLatch.Acquire");
+        f = c_lookup_member(&ctx, "test.caller.South.FixtureLatch", "Acquire");
+        ASSERT_NOT_NULL(f);
+        ASSERT_STR_EQ(f->qualified_name, "test.fixture_latch.South.FixtureLatch.Acquire");
+        // A qualifier nobody knows may be an alias or a macro; std is known.
+        ASSERT_NOT_NULL(c_lookup_call_target(&ctx, "Absent.FixtureLatch", "Acquire"));
+        ASSERT_NULL(c_lookup_call_target(&ctx, "std.Absent.FixtureLatch", "Acquire"));
+        // The same name may still tell which type comes out of the call.
+        ASSERT_NOT_NULL(c_lookup_member(&ctx, "std.Absent.FixtureLatch", "Acquire"));
+        // Directly declared FixtureLatch outranks namespaced homonyms and the
+        // textual-prefix sibling fixture_latch_extra.
+        f = c_lookup_member(&ctx, "test.caller.FixtureLatch", "Acquire");
+        ASSERT_NOT_NULL(f);
+        ASSERT_STR_EQ(f->qualified_name, "test.fixture_latch.FixtureLatch.Acquire");
+        c_lsp_add_include(&ctx, "mirror/fixture_latch.h", "test.mirror.fixture_latch");
+        f = c_lookup_member(&ctx, "test.caller.FixtureLatch", "Acquire");
+        ASSERT_NOT_NULL(f);
+        ASSERT_TRUE(
+            strcmp(f->qualified_name, "test.fixture_latch.FixtureLatch.Acquire") == 0 ||
+            strcmp(f->qualified_name, "test.mirror.fixture_latch.FixtureLatch.Acquire") == 0);
+        cbm_arena_destroy(&arena);
+    }
+    PASS();
+}
+
+/* Two unrelated classes `iterator`, one with the member: a name that only the
+ * short name ties to them (a typedef of a pointer, say) is no reason to look for
+ * the one that has it. The last one by name stands, in whatever order they come,
+ * also when that is the one without the member. Seen through a
+ * shared registry, whose misses are remembered: a miss for a call must not
+ * answer the question which type comes out, nor the other way round. */
+TEST(clsp_short_name_alone_prefers_no_member) {
+    for (int reverse = 0; reverse < 2; reverse++) {
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        CBMTypeRegistry reg;
+        cbm_registry_init(&reg, &arena);
+        const char *qns[] = {"test.range.Range.iterator", "test.list.List.iterator"};
+        const bool with_member = reverse == 0;
+        if (with_member) {
+            qns[0] = "test.array.Array.iterator";
+        }
+        for (int n = 0; n < 2; n++) {
+            CBMRegisteredType t = {0};
+            t.qualified_name = qns[reverse ? 1 - n : n];
+            t.short_name = "iterator";
+            cbm_registry_add_type(&reg, t);
+        }
+        CBMRegisteredFunc f = {0};
+        f.qualified_name = "test.list.List.iterator.step";
+        f.receiver_type = qns[1];
+        f.short_name = "step";
+        cbm_registry_add_func(&reg, f);
+        cbm_registry_finalize(&reg);
+        CLSPContext ctx;
+        CBMResolvedCallArray out = {0};
+        c_lsp_init(&ctx, &arena, "", 0, &reg, "test.caller", true, &out);
+        const CBMRegisteredFunc *step =
+            c_lookup_call_target(&ctx, "test.context.iterator", "step");
+        ASSERT_EQ(step == NULL, reverse == 1);
+
+        ctx.registry_shared = true;
+        for (int round = 0; round < 2; round++) {
+            ASSERT_NULL(c_lookup_call_target(&ctx, "Other.Range", "step"));
+            ASSERT_NULL(c_lookup_call_target(&ctx, "std.map.iterator", "step"));
+            /* Which type comes out is another question, and a miss of the call is
+             * no miss of it: the class that has the member tells. */
+            ASSERT_NOT_NULL(c_lookup_member(&ctx, "std.map.iterator", "step"));
+            ASSERT_NOT_NULL(c_lookup_member(&ctx, "test.context.iterator", "step"));
+            ASSERT_NULL(c_lookup_member(&ctx, "test.context.iterator", "gone"));
+        }
+        free(ctx.neg_memo);
+        cbm_arena_destroy(&arena);
+    }
+    PASS();
+}
+
+/* Two classes in the included header, one at its top level and one in a namespace:
+ * the one that has the member is called, and the top level decides only between
+ * two that have it. */
+TEST(clsp_member_goes_before_the_top_level_of_a_header) {
+    for (int reverse = 0; reverse < 2; reverse++) {
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        CBMTypeRegistry reg;
+        cbm_registry_init(&reg, &arena);
+        const char *qns[] = {"test.gauge.Gauge", "test.gauge.v6.Gauge"};
+        for (int n = 0; n < 2; n++) {
+            int i = reverse ? 1 - n : n;
+            CBMRegisteredType t = {0};
+            t.qualified_name = qns[i];
+            t.short_name = "Gauge";
+            t.origin_module = "test.gauge";
+            cbm_registry_add_type(&reg, t);
+            const char *members[] = {"Level", i == 1 ? "Read" : NULL};
+            for (int m = 0; m < 2 && members[m]; m++) {
+                CBMRegisteredFunc f = {0};
+                f.qualified_name = cbm_arena_sprintf(&arena, "%s.%s", qns[i], members[m]);
+                f.receiver_type = qns[i];
+                f.short_name = members[m];
+                cbm_registry_add_func(&reg, f);
+            }
+        }
+        cbm_registry_finalize(&reg);
+        CLSPContext ctx;
+        CBMResolvedCallArray out = {0};
+        c_lsp_init(&ctx, &arena, "", 0, &reg, "test.caller", true, &out);
+        c_lsp_add_include(&ctx, "gauge.h", "test.gauge");
+        const CBMRegisteredFunc *f = c_lookup_call_target(&ctx, "test.caller.Gauge", "Read");
+        ASSERT_NOT_NULL(f);
+        ASSERT_STR_EQ(f->qualified_name, "test.gauge.v6.Gauge.Read");
+        f = c_lookup_call_target(&ctx, "test.caller.Gauge", "Level");
+        ASSERT_NOT_NULL(f);
+        ASSERT_STR_EQ(f->qualified_name, "test.gauge.Gauge.Level");
+        cbm_arena_destroy(&arena);
+    }
+    PASS();
+}
+
+/* latch.h is included, latch_extra.h is not: a longer file name that starts alike
+ * is no evidence, so the last class by name stands in both orders. */
+TEST(clsp_include_names_a_whole_module) {
+    int extra = 0;
+    for (int reverse = 0; reverse < 2; reverse++) {
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        CBMTypeRegistry reg;
+        cbm_registry_init(&reg, &arena);
+        const char *qns[] = {"test.latch_extra.Twin", "test.other.Twin"};
+        for (int n = 0; n < 2; n++) {
+            const char *qn = qns[reverse ? 1 - n : n];
+            CBMRegisteredType t = {0};
+            t.qualified_name = qn;
+            t.short_name = "Twin";
+            t.origin_module = (reverse ? 1 - n : n) ? "test.other" : "test.latch_extra";
+            cbm_registry_add_type(&reg, t);
+            CBMRegisteredFunc f = {0};
+            f.qualified_name = cbm_arena_sprintf(&arena, "%s.Acquire", qn);
+            f.receiver_type = qn;
+            f.short_name = "Acquire";
+            cbm_registry_add_func(&reg, f);
+        }
+        cbm_registry_finalize(&reg);
+        CLSPContext ctx;
+        CBMResolvedCallArray out = {0};
+        c_lsp_init(&ctx, &arena, "", 0, &reg, "test.caller", true, &out);
+        c_lsp_add_include(&ctx, "latch.h", "test.latch");
+        const CBMRegisteredFunc *f = c_lookup_call_target(&ctx, "test.caller.Twin", "Acquire");
+        ASSERT_NOT_NULL(f);
+        extra += strcmp(f->qualified_name, "test.latch_extra.Twin.Acquire") == 0;
+        cbm_arena_destroy(&arena);
+    }
+    ASSERT_EQ(extra, 0);
+    PASS();
+}
+
+/* A name written as a class in a std class rules out the project's classes, but
+ * for a stand-in; any other qualifier rules out nothing. */
+TEST(clsp_std_names_rule_out_project_classes) {
+    static const struct {
+        const char *type_qn;
+        const char *short_name;
+        const char *class_qn;
+        const char *owner; /* a class around it, or NULL */
+        bool fits;
+    } cases[] = {
+        {"std.map.iterator", "iterator", "test.tree.Tree.iterator", NULL, false},
+        {".std.map.iterator", "iterator", "test.tree.Tree.iterator", NULL, false},
+        {"std.vector<test.tree.Tree>.iterator", "iterator", "test.tree.Tree.iterator", NULL, false},
+        {"std.map.iterator", "iterator", "test.map.Tree.iterator", NULL, false},
+        {"std.map.iterator", "iterator", "test.impl.std.map.iterator", NULL, true},
+        /* std::X is also the guess for a bare X */
+        {"std.optional", "optional", "test.own.dap.optional", NULL, true},
+        /* a stand-in in the calling file, unless it is nested in a class */
+        {"std.chrono.day", "day", "test.caller.day", NULL, true},
+        {"std.chrono.day", "day", "test.caller.cal.day", NULL, true},
+        {"std.chrono.day", "day", "test.caller.Cal.day", "test.caller.Cal", false},
+        /* an unknown qualifier may be an alias, a macro, a derived class */
+        {"cm.optional", "optional", "test.own.dap.optional", NULL, true},
+        {"Derived.Item", "Item", "test.base.Base.Item", NULL, true},
+        {"Tree.iterator", "iterator", "test.tree.ns.Tree.iterator", NULL, true},
+        {".apache.thrift.Proto", "Proto", "test.proto.my_apache.thrift.Proto", NULL, true},
+        {"iterator", "iterator", "test.tree.Tree.iterator", NULL, true},
+        {"test.caller.iterator", "iterator", "test.tree.Tree.iterator", NULL, true},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        CBMTypeRegistry reg;
+        cbm_registry_init(&reg, &arena);
+        CBMRegisteredType t = {0};
+        t.qualified_name = cases[i].class_qn;
+        t.short_name = cases[i].short_name;
+        cbm_registry_add_type(&reg, t);
+        if (cases[i].owner) {
+            CBMRegisteredType owner = {0};
+            owner.qualified_name = cases[i].owner;
+            owner.short_name = "Cal";
+            cbm_registry_add_type(&reg, owner);
+        }
+        CBMRegisteredFunc f = {0};
+        f.qualified_name = cbm_arena_sprintf(&arena, "%s.step", cases[i].class_qn);
+        f.receiver_type = cases[i].class_qn;
+        f.short_name = "step";
+        cbm_registry_add_func(&reg, f);
+        cbm_registry_finalize(&reg);
+        CLSPContext ctx;
+        CBMResolvedCallArray out = {0};
+        c_lsp_init(&ctx, &arena, "", 0, &reg, "test.caller", true, &out);
+        bool got = c_lookup_call_target(&ctx, cases[i].type_qn, "step") != NULL;
+        if (got != cases[i].fits) {
+            printf("  %s for %s: got %d\n", cases[i].class_qn, cases[i].type_qn, got);
+        }
+        ASSERT_EQ(got, cases[i].fits);
+        cbm_arena_destroy(&arena);
+    }
+    PASS();
+}
+
 TEST(clsp_qualified_type_annotations_skip_dead_registry_lookup) {
     enum { N = 500 };
     size_t sz = (size_t)N * 128 + 512;
@@ -17900,6 +18207,39 @@ static uint64_t member_search_steps(int alone, int shared) {
     return steps;
 }
 
+/* The steps taken for the class `Item` of a parameter: two classes have one, and the
+ * method around stands in a class over `shared` levels of shared bases. */
+static uint64_t scope_search_steps(int shared) {
+    enum { CAP = 20000 };
+    char *src = malloc(CAP);
+    int pos = snprintf(src, CAP, "struct One { struct Item { void go() {} }; };\n"
+                                 "struct Two { struct Item { void go() {} }; };\n"
+                                 "struct A0 {};\nstruct B0 {};\n");
+    for (int i = 1; i < shared; i++) {
+        pos += snprintf(src + pos, (size_t)(CAP - pos),
+                        "struct A%d : A%d, B%d {};\nstruct B%d : A%d, B%d {};\n", i, i - 1, i - 1, i,
+                        i - 1, i - 1);
+    }
+    (void)snprintf(src + pos, (size_t)(CAP - pos),
+                   "struct Top : A%d, B%d { void top(Item &i) { i.go(); } };\n", shared - 1,
+                   shared - 1);
+    (void)cbm_lsp_work_take();
+    CBMFileResult *r = extract_cpp(src);
+    const uint64_t steps = cbm_lsp_work_take();
+    free(src);
+    cbm_free_result(r);
+    return steps;
+}
+
+TEST(clsp_scope_of_a_class_with_shared_bases) {
+    const uint64_t few = scope_search_steps(6);
+    const uint64_t many = scope_search_steps(15);
+    printf("    scope over shared bases: 6 levels=%llu steps, 15 levels=%llu\n",
+           (unsigned long long)few, (unsigned long long)many);
+    ASSERT_LT(many, few * 5);
+    PASS();
+}
+
 /* A class that several others derive from is asked once for a name, also where the
  * search ends at its limit. */
 TEST(clsp_many_levels_of_shared_bases) {
@@ -17957,6 +18297,271 @@ TEST(clsp_notes_the_types_of_other_files) {
     PASS();
 }
 
+static int count_calls_from(const CBMFileResult *r, const char *caller, const char *target) {
+    int n = 0;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *row = &r->resolved_calls.items[i];
+        n += row->kind == CBM_RESOLVED_INVOCATION && row->confidence > 0 &&
+             strstr(row->caller_qn, caller) && strstr(row->callee_qn, target);
+    }
+    return n;
+}
+
+/* `head.run()` in a method is `this->head.run()`, unless a local has the name. */
+TEST(clsp_bare_member_has_its_type) {
+    CBMFileResult *r = extract_cpp(
+        "struct Other { void run() {} int left; };\n"
+        "struct Node { void run() {} int left; Node *next; };\n"
+        "struct Root { Node deep; };\n"
+        "Other peek();\n"
+        "struct List : Root {\n  Node head;\n  Node *tail;\n  Node peek;\n"
+        "  void own() { head.run(); }\n"
+        "  void arrow() { tail->next->run(); }\n"
+        "  void base() { deep.run(); }\n"
+        "  void inner() { auto f = [this] { head.run(); }; f(); }\n"
+        "  void field() { use(head.left); }\n"
+        "  void twin() { peek.run(); }\n"
+        "  void local() { Other head; head.run(); }\n"
+        "  void param(Other head) { head.run(); }\n"
+        "  void blind() { auto head = unseen(); head.run(); }\n"
+        "  template <class... A> void pack(A... head) { use(head.run()...); }\n"
+        "  void each() { for (auto &head : unseen()) head.run(); }\n"
+        "  void later();\n};\n"
+        "void List::later() { head.run(); }\n"
+        "void loose() { head.run(); }\n");
+    ASSERT_NOT_NULL(r);
+    int typed = count_calls_from(r, "List.own", "Node.run") +
+                count_calls_from(r, "List.arrow", "Node.run") +
+                count_calls_from(r, "List.base", "Node.run") +
+                count_calls_from(r, "List.inner", "Node.run") +
+                count_calls_from(r, "List.twin", "Node.run") +
+                count_calls_from(r, "List.later", "Node.run");
+    int field = count_field_rows(r, "List.field", "Node.left");
+    int hidden = count_calls_from(r, "List.local", "Node.run") +
+                 count_calls_from(r, "List.param", "Node.run") +
+                 count_calls_from(r, "List.blind", "Node.run") +
+                 count_calls_from(r, "List.pack", "Node.run") +
+                 count_calls_from(r, "List.each", "Node.run") +
+                 count_calls_from(r, "loose", "Node.run");
+    int locals = count_calls_from(r, "List.local", "Other.run") +
+                 count_calls_from(r, "List.param", "Other.run");
+    cbm_free_result(r);
+    ASSERT_EQ(typed, 6);
+    ASSERT_EQ(field, 1);
+    ASSERT_EQ(hidden, 0);
+    ASSERT_EQ(locals, 2);
+    PASS();
+}
+
+/* Every form of a local hides the member of its name, and is called by its own type
+ * where that is known. `child` is a Node pointer and `kid` a Node in the class. */
+TEST(clsp_every_local_hides_the_member) {
+    static const struct {
+        const char *body;
+        bool typed; /* the type of the local is known here */
+    } shapes[] = {
+        {"Other *child; child->run();", true},
+        {"Other *const child = get(); child->run();", true},
+        {"Other *child(nullptr); child->run();", false},
+        {"Other *child(given); child->run();", true},
+        {"Other *child(unseen); child->run();", false},
+        {"Other kid(unseen); kid.run();", false},
+        {"Other kid(int); use(kid(1));", false},
+        {"Other *child{nullptr}; child->run();", true},
+        {"Other *&child = given; child->run();", true},
+        {"auto *&child = given; child->run();", true},
+        {"auto *child = get(); child->run();", true},
+        {"Other *other = get(), *child = other; child->run();", true},
+        {"static Other *child = get(); child->run();", true},
+        {"Other kid[4]; kid[0].run();", true},
+        {"Other kid[2][2]; kid[0][0].run();", true},
+        {"Other *child[4]; child[0]->run();", true},
+        {"Other *child[1] = {given}; child[0]->run();", true},
+        {"Other (*kid)[2] = nullptr; (*kid)[0].run();", false},
+        {"Other (&kid)[2] = many; kid[0].run();", false},
+        {"Other &kid(one); kid.run();", true},
+        {"for (Other *child : all()) child->run();", true},
+        {"for (Other *const child : all()) child->run();", true},
+        {"for (Other *&child : all()) child->run();", true},
+        {"for (auto *child : all()) child->run();", false},
+        {"for (auto &child : all()) child->run();", false},
+        {"for (Other (&kid)[2] : rows()) kid[0].run();", false},
+        {"for (auto [child, x] : pairs()) child->run();", false},
+        {"for (auto &[child, x] : pairs()) child->run();", false},
+        {"for (Other *child = get(); child;) child->run();", true},
+        {"auto [child, x] = Pair(); child->run();", true},
+        {"auto &[child, x] = pair; child->run();", false},
+        {"try { } catch (Other kid) { kid.run(); }", true},
+        {"try { } catch (Other *child) { child->run(); }", true},
+        {"if (Other *child = get()) child->run();", true},
+        {"if (Other *child = get(); child) child->run();", true},
+        {"switch (Other *child = get(); 1) { case 1: child->run(); }", true},
+        {"while (Other *child = get()) child->run();", true},
+        {"auto f = [child = get()] { child->run(); }; f();", true},
+        {"Other *child = get(); auto f = [child] { child->run(); }; f();", true},
+        {"auto f = [](Other *child) { child->run(); }; f(get());", true},
+        {"auto f = [](Other *child[]) { child[0]->run(); }; f(nullptr);", true},
+    };
+    enum { SHAPES = sizeof(shapes) / sizeof(shapes[0]), CAP = 16384 };
+    char *src = malloc(CAP);
+    ASSERT_NOT_NULL(src);
+    int pos = snprintf(src, CAP,
+                       "struct Node { void run() {} };\nstruct Other { void run() {} };\n"
+                       "struct Pair { Other *first; Other *second; };\nOther *get();\n"
+                       "extern Other *given;\nextern Other one;\nextern Other many[2];\n"
+                       "Other *named;\nOther *row[2];\n"
+                       "struct List {\n  Node *child;\n  Node kid;\n  Node *named;\n  Node *row[2];\n"
+                       "  void proto() { Other *make(int); child->run(); }\n"
+                       "  void global() { named->run(); }\n  void globals() { row[0]->run(); }\n"
+                       "  void after() { { Other *child = get(); } child->run(); }\n");
+    for (int i = 0; i < SHAPES; i++) {
+        pos += snprintf(src + pos, (size_t)(CAP - pos), "  void s%d_() { %s }\n", i, shapes[i].body);
+    }
+    (void)snprintf(src + pos, (size_t)(CAP - pos), "};\n");
+    CBMFileResult *r = extract_cpp(src);
+    free(src);
+    ASSERT_NOT_NULL(r);
+    int bad = 0;
+    for (int i = 0; i < SHAPES; i++) {
+        char caller[32];
+        snprintf(caller, sizeof(caller), "List.s%d_", i);
+        const int member = count_calls_from(r, caller, "Node.run");
+        const int local = count_calls_from(r, caller, "Other.run");
+        if (member != 0 || local != shapes[i].typed) {
+            printf("    %s: %d calls of the member, %d of the local\n", shapes[i].body, member, local);
+            bad++;
+        }
+    }
+    const int plain = count_calls_from(r, "List.proto", "Node.run") +
+                      count_calls_from(r, "List.after", "Node.run") +
+                      count_calls_from(r, "List.global", "Node.run");
+    cbm_free_result(r);
+    ASSERT_EQ(bad, 0);
+    ASSERT_EQ(plain, 4);
+    PASS();
+}
+
+/* The type of a name that is known only behind one more step: a smart pointer class of
+ * the project, `const` in a template argument, a loop over a reference, an alias for the
+ * type of a member, and `Gear g(Gear::kSmall)`, which reads like a prototype. */
+TEST(clsp_types_one_step_further) {
+    static const char *const calls[] = {
+        "gear_->run();",
+        "(*gear_).run();",
+        "unique_ptr<Gear> own; own->run();",
+        "std::vector<const Gear *> all; for (const auto *g : all) g->run();",
+        "std::vector<const Gear *> all; for (auto g : all) g->run();",
+        "std::vector<const Gear> all; for (const auto &g : all) g.run();",
+        "std::vector<Gear *> v; const std::vector<Gear *> &all = v; for (auto *g : all) g->run();",
+        "for (auto *g : given) g->run();",
+        "for (auto *g : kept()) g->run();",
+        "named_->run();",
+        "Gear g(Gear::kSmall); g.run();",
+        "Gear g(1, Gear::kSmall); g.run();",
+        "Gear g(Other::kOne); g.run();",
+        "made(1).run();",
+        "found(1)->run();",
+    };
+    enum { CALLS = sizeof(calls) / sizeof(calls[0]), CAP = 8192 };
+    char *src = malloc(CAP);
+    ASSERT_NOT_NULL(src);
+    int pos = snprintf(
+        src, CAP,
+        "#include <vector>\n"
+        "template <class T> class unique_ptr : public base::unique_ptr<T> {\n public:\n"
+        "  using original = base::unique_ptr<T>;\n"
+        "  typename original::pointer operator->() const { return original::get(); }\n"
+        "  typename std::add_lvalue_reference<T>::type operator*() const { return *this; }\n};\n"
+        "struct Gear {\n  enum Size { kSmall };\n  void run() const {}\n};\n"
+        "struct Other {\n  enum Size { kOne };\n  struct Inner {};\n  typedef int Kind;\n"
+        "  void run() const {}\n};\n"
+        "Gear made(Other::Kind);\nGear *found(Other::Kind);\n"
+        "const std::vector<const Gear *> &kept();\n"
+        "struct Box {\n  using Ptr = std::unique_ptr<Gear>;\n  unique_ptr<Gear> gear_;\n"
+        "  Ptr named_;\n  void proto() { Gear other(Other::Inner); other.run(); }\n");
+    for (int i = 0; i < CALLS; i++) {
+        pos += snprintf(src + pos, (size_t)(CAP - pos),
+                        "  void s%d_(const std::vector<Gear *> &given) { %s }\n", i, calls[i]);
+    }
+    (void)snprintf(src + pos, (size_t)(CAP - pos), "};\n");
+    CBMFileResult *r = extract_cpp(src);
+    free(src);
+    ASSERT_NOT_NULL(r);
+    int bad = 0;
+    for (int i = 0; i < CALLS; i++) {
+        char caller[32];
+        snprintf(caller, sizeof(caller), "Box.s%d_", i);
+        if (count_calls_from(r, caller, "Gear.run") != 1) {
+            printf("    %s: no call of the class\n", calls[i]);
+            bad++;
+        }
+    }
+    const int proto = count_calls_from(r, "Box.proto", "Gear.run");
+    cbm_free_result(r);
+    ASSERT_EQ(bad, 0);
+    ASSERT_EQ(proto, 0);
+    PASS();
+}
+
+/* A method or a class of the nearer class hides the data member of a base, and what is
+ * called in `told()` is no data member that cannot be called. */
+TEST(clsp_nearer_member_hides_the_field_of_a_base) {
+    CBMFileResult *r = extract_cpp(
+        "struct Node { void run() {} };\nstruct Other { void run() {} };\n"
+        "struct Call { Other operator()(int) { return Other(); } };\n"
+        "struct Deep { Node *next; Node size; Node item; Node told; Node kept;\n"
+        "  Call paint; Call blend; };\n"
+        "struct Mid : Deep {\n  Other *next() { return nullptr; }\n  Other size() { return Other(); }\n"
+        "  struct item { void run() {} };\n  Other told();\n  Call fun;\n"
+        "  void by_next() { next()->run(); }\n  void by_size() { size().run(); }\n"
+        "  void by_item() { item().run(); }\n  void by_told() { told().run(); }\n"
+        "  void by_kept() { kept.run(); }\n  void by_call() { fun(1).run(); }\n"
+        "  Node paint(int) { return Node(); }\n  struct blend { blend(int) {} void run() {} };\n"
+        "  void as_method() { paint(1).run(); }\n  void as_class() { blend(1).run(); }\n};\n"
+        "struct Low : Mid { void by_low() { next()->run(); size().run(); kept.run(); } };\n");
+    ASSERT_NOT_NULL(r);
+    const int node = count_calls_from(r, "Mid.by_", "Node.run");
+    const int kept = count_calls_from(r, "Mid.by_kept", "Node.run");
+    const int next = count_calls_from(r, "Mid.by_next", "Other.run");
+    const int size = count_calls_from(r, "Mid.by_size", "Other.run");
+    const int item = count_calls_from(r, "Mid.by_item", "item.run");
+    const int call = count_calls_from(r, "Mid.by_call", "Other.run");
+    const int low = count_calls_from(r, "Low.by_low", "Node.run");
+    const int method = count_calls_from(r, "Mid.as_method", "Node.run");
+    const int nested = count_calls_from(r, "Mid.as_class", "blend.run");
+    cbm_free_result(r);
+    ASSERT_EQ(kept, 1);
+    ASSERT_EQ(node, 1);
+    ASSERT_EQ(next, 1);
+    ASSERT_EQ(size, 1);
+    ASSERT_EQ(item, 1);
+    ASSERT_EQ(call, 1);
+    ASSERT_EQ(low, 1);
+    ASSERT_EQ(method, 1);
+    ASSERT_EQ(nested, 1);
+    PASS();
+}
+
+/* A search for the scope that ends at its limit says nothing for a class nearer to it. */
+TEST(clsp_scope_of_a_class_after_a_longer_search) {
+    enum { LEVELS = 31, CAP = 8192 };
+    char src[CAP];
+    int pos = snprintf(src, sizeof(src), "struct C0 { struct Item { void go() {} }; };\n");
+    for (int i = 1; i < LEVELS; i++) {
+        pos += snprintf(src + pos, sizeof(src) - (size_t)pos, "struct C%d : C%d {};\n", i, i - 1);
+    }
+    (void)snprintf(src + pos, sizeof(src) - (size_t)pos,
+                   "struct Far : C25 { void far(Item &i) { i.go(); } };\n"
+                   "struct Near : C10 { void near_by(Item &i) { i.go(); } };\n"
+                   "struct Quay { struct Item { void go() {} }; };\n");
+    CBMFileResult *r = extract_cpp(src);
+    ASSERT_NOT_NULL(r);
+    const int right = count_calls_from(r, "Near.near_by", "C0.Item.go");
+    cbm_free_result(r);
+    ASSERT_EQ(right, 1);
+    PASS();
+}
+
 /* A capture with an initializer is a local of the lambda, whatever its type. */
 TEST(clsp_init_capture_hides_the_member) {
     CBMFileResult *r = extract_cpp("struct Pane {\n  int grid;\n"
@@ -17976,13 +18581,25 @@ TEST(clsp_init_capture_hides_the_member) {
 }
 
 SUITE(c_lsp) {
+    RUN_TEST(clsp_duplicate_receiver_include_selection);
+    RUN_TEST(clsp_duplicate_receiver_member_candidates);
+    RUN_TEST(clsp_std_names_rule_out_project_classes);
+    RUN_TEST(clsp_short_name_alone_prefers_no_member);
+    RUN_TEST(clsp_include_names_a_whole_module);
+    RUN_TEST(clsp_member_goes_before_the_top_level_of_a_header);
     RUN_TEST(clsp_bare_member_names_are_looked_up_once);
     RUN_TEST(clsp_bare_member_names_walk_each_base_once);
     RUN_TEST(clsp_bare_member_names_in_a_long_chain_of_bases);
     RUN_TEST(clsp_long_way_to_a_base_does_not_hide_the_short_one);
     RUN_TEST(clsp_many_levels_of_shared_bases);
+    RUN_TEST(clsp_scope_of_a_class_after_a_longer_search);
+    RUN_TEST(clsp_scope_of_a_class_with_shared_bases);
     RUN_TEST(clsp_parameters_hide_the_member);
     RUN_TEST(clsp_notes_the_types_of_other_files);
+    RUN_TEST(clsp_bare_member_has_its_type);
+    RUN_TEST(clsp_every_local_hides_the_member);
+    RUN_TEST(clsp_types_one_step_further);
+    RUN_TEST(clsp_nearer_member_hides_the_field_of_a_base);
     RUN_TEST(clsp_init_capture_hides_the_member);
     RUN_TEST(clsp_qualified_type_annotations_skip_dead_registry_lookup);
     RUN_TEST(clsp_issue1527_depth_failure_reports_all_entry_points);

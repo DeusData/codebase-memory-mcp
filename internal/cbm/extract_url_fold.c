@@ -779,9 +779,11 @@ bool cbm_url_fold_resolve_refs(const char *url, cbm_url_constant_fn constant, co
     b.text[0] = '\0';
     bool known = false;
     for (const char *p = url; *p && !b.overflow;) {
-        const char *close = strncmp(p, k_ref_open, PAIR_LEN) == 0 ? strchr(p, '}') : NULL;
+        /* Without a '}' behind it, this and every later "${" is plain text. */
+        bool ref = strncmp(p, k_ref_open, PAIR_LEN) == 0;
+        const char *close = ref ? strchr(p, '}') : NULL;
         const char *text = close ? p + PAIR_LEN : p;
-        const char *end = close ? close : strstr(p + SKIP_ONE, k_ref_open);
+        const char *end = ref ? close : strstr(p, k_ref_open);
         size_t len = end ? (size_t)(end - text) : strlen(text);
         char piece[FOLD_BUF];
         if (len >= sizeof(piece)) {

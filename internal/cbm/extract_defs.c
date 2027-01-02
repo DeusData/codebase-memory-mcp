@@ -10162,6 +10162,280 @@ struct CBMJsCallback {
     const char *qn;
 };
 
+/* -- TypeScript: the type of an object literal --
+ * `const ops: Store = { save() {} }` implements Store as a class does, so its members
+ * override the methods of Store. The type is the one written for the literal itself. */
+
+static bool node_kind_in(TSNode node, const char *const *kinds) {
+    const char *kind = ts_node_is_null(node) ? "" : ts_node_type(node);
+    for (; *kinds; kinds++) {
+        if (strcmp(kind, *kinds) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static TSNode last_named_child(TSNode node) {
+    uint32_t n = ts_node_named_child_count(node);
+    return n > 0 ? ts_node_named_child(node, n - SKIP_ONE) : (TSNode){0};
+}
+
+/* The result type of the function `fn`; of an async one what it promises. None for a
+ * generator, whose return is no value of its type. */
+static TSNode ts_returned_type(const CBMExtractCtx *ctx, TSNode fn) {
+    TSNode result = ts_node_child_by_field_name(fn, TS_FIELD("return_type"));
+    TSNode type = ts_node_is_null(result) ? result : ts_node_named_child(result, 0);
+    bool is_async = false;
+    for (uint32_t i = 0; !ts_node_is_null(type) && i < ts_node_child_count(fn); i++) {
+        TSNode child = ts_node_child(fn, i);
+        if (doc_kind_is(child, "*")) {
+            return (TSNode){0};
+        }
+        if (doc_kind_is(child, "formal_parameters") || doc_kind_is(child, "identifier")) {
+            break;
+        }
+        is_async = is_async || doc_kind_is(child, "async");
+    }
+    if (!is_async) {
+        return type;
+    }
+    TSNode name = ts_node_child_by_field_name(type, TS_FIELD("name"));
+    TSNode args = ts_node_child_by_field_name(type, TS_FIELD("type_arguments"));
+    return doc_kind_is(type, "generic_type") && node_text_is(name, ctx->source, "Promise") &&
+                   !ts_node_is_null(args)
+               ? ts_node_named_child(args, 0)
+               : (TSNode){0};
+}
+
+/* The type written for the object literal `object`: of the variable, the class field or the
+ * parameter it is the value of, of the function that returns it, or behind `as` and
+ * `satisfies`. None for a literal inside another one, in a list or in a call: its type
+ * stands elsewhere, and the one around it is not its own. */
+static TSNode ts_literal_type(const CBMExtractCtx *ctx, TSNode object) {
+    static const char *const functions[] = {"function_declaration",
+                                            "function_expression",
+                                            "arrow_function",
+                                            "method_definition",
+                                            "generator_function_declaration",
+                                            "generator_function",
+                                            "class_body",
+                                            NULL};
+    static const char *const holders[] = {"variable_declarator", "public_field_definition",
+                                          "required_parameter", "optional_parameter", NULL};
+    static const char *const casts[] = {"as_expression", "satisfies_expression", NULL};
+    static const char *const same_value[] = {"parenthesized_expression", "ternary_expression",
+                                             "binary_expression", NULL};
+    TSNode function = {0};
+    TSNode giver = {0}; /* of the type for the value on the way */
+    /* One way down instead of a climb: every step up starts at the root again. */
+    for (TSNode at = ctx->root; !ts_node_eq(at, object);) {
+        TSNode next = ts_node_child_with_descendant(at, object);
+        if (ts_node_is_null(next)) {
+            return next;
+        }
+        if (node_kind_in(at, functions)) {
+            TSNode body = ts_node_child_by_field_name(at, TS_FIELD("body"));
+            function = at;
+            giver = doc_kind_is(at, "arrow_function") && ts_node_eq(body, next) ? at : (TSNode){0};
+        } else if (doc_kind_is(at, "return_statement")) {
+            giver = function;
+        } else if (node_kind_in(at, holders)) {
+            TSNode value = ts_node_child_by_field_name(at, TS_FIELD("value"));
+            giver = ts_node_eq(value, next) ? at : (TSNode){0};
+        } else if (node_kind_in(at, casts)) {
+            /* `as const` names no type, and `as unknown as Store` the one behind it */
+            TSNode type = last_named_child(at);
+            giver = ts_node_eq(type, next) || node_text_is(type, ctx->source, "unknown") ||
+                            node_text_is(type, ctx->source, "any")
+                        ? giver
+                        : at;
+        } else if (doc_kind_is(at, "type_assertion")) {
+            giver = at;
+        } else if (!node_kind_in(at, same_value)) {
+            giver = (TSNode){0};
+        }
+        at = next;
+    }
+    if (node_kind_in(giver, functions)) {
+        return ts_returned_type(ctx, giver);
+    }
+    if (node_kind_in(giver, casts)) {
+        return last_named_child(giver);
+    }
+    bool cast = doc_kind_is(giver, "type_assertion");
+    TSNode type = ts_node_is_null(giver) ? giver
+                  : cast                 ? ts_node_named_child(giver, 0)
+                                         : ts_node_child_by_field_name(giver, TS_FIELD("type"));
+    return ts_node_is_null(type) ? type : ts_node_named_child(type, 0);
+}
+
+/* Whether the keys of `Omit<T, keys>` and `Pick<T, keys>` hold `name`: 1, 0, or -1 when they
+ * are not all written as strings, so that the answer stands elsewhere. */
+static int ts_keys_hold(const CBMExtractCtx *ctx, TSNode keys, const char *name) {
+    int found = 0;
+    size_t length = strlen(name);
+    for (TSNode rest = keys; !ts_node_is_null(rest);) {
+        bool several = doc_kind_is(rest, "union_type") || doc_kind_is(rest, "parenthesized_type");
+        uint32_t n = ts_node_named_child_count(rest);
+        TSNode key = several ? last_named_child(rest) : rest;
+        rest = several ? ts_node_named_child(rest, 0) : (TSNode){0};
+        if (several && n < PAIR_LEN) {
+            continue;
+        }
+        TSNode string = doc_kind_is(key, "literal_type") ? ts_node_named_child(key, 0) : key;
+        TSNode text = doc_kind_is(string, "string") && ts_node_named_child_count(string) == SKIP_ONE
+                          ? ts_node_named_child(string, 0)
+                          : (TSNode){0};
+        if (!doc_kind_is(text, "string_fragment")) {
+            return CBM_NOT_FOUND;
+        }
+        uint32_t start = ts_node_start_byte(text);
+        found = found || (ts_node_end_byte(text) - start == length &&
+                          memcmp(ctx->source + start, name, length) == 0);
+    }
+    return found;
+}
+
+/* Of `A | null`, the one side that an object can be; none when there are several. */
+static TSNode ts_only_object_side(const CBMExtractCtx *ctx, TSNode type) {
+    static const char *const no_object[] = {
+        "literal_type", "template_literal_type", "function_type", "array_type", "tuple_type", NULL};
+    TSNode only = {0};
+    while (!ts_node_is_null(type)) {
+        bool more = doc_kind_is(type, "union_type");
+        TSNode side = more ? last_named_child(type) : type;
+        TSNode next = more ? ts_node_named_child(type, 0) : (TSNode){0};
+        if (ts_node_is_null(side)) {
+            break;
+        }
+        if (more && ts_node_eq(side, next)) { /* `| A | B` starts with one */
+            type = next;
+            continue;
+        }
+        bool open = node_text_is(side, ctx->source, "any") ||
+                    node_text_is(side, ctx->source, "unknown") ||
+                    node_text_is(side, ctx->source, "object");
+        if (!node_kind_in(side, no_object) && (!doc_kind_is(side, "predefined_type") || open)) {
+            if (!ts_node_is_null(only)) {
+                return (TSNode){0};
+            }
+            only = side;
+        }
+        type = next;
+    }
+    return only;
+}
+
+typedef struct ts_type_todo {
+    TSNode type;
+    struct ts_type_todo *next;
+} ts_type_todo_t;
+
+static ts_type_todo_t *ts_type_push(CBMExtractCtx *ctx, ts_type_todo_t *list, TSNode type) {
+    CBMArena *scratch = ctx->scratch ? ctx->scratch : ctx->arena;
+    ts_type_todo_t *todo =
+        ts_node_is_null(type) ? NULL : (ts_type_todo_t *)cbm_arena_alloc(scratch, sizeof(*todo));
+    if (!todo) {
+        return list;
+    }
+    *todo = (ts_type_todo_t){type, list};
+    return todo;
+}
+
+typedef struct {
+    char *text;
+    size_t length;
+    size_t cap;
+} ts_type_names_t;
+
+/* Append the name `node` behind CBM_LITERAL_TYPES_AND. Without memory it is left out. */
+static void ts_type_name_add(CBMExtractCtx *ctx, ts_type_names_t *names, TSNode node) {
+    static const char joint[] = CBM_LITERAL_TYPES_AND;
+    size_t gap = names->length > 0 ? sizeof(joint) - SKIP_ONE : 0;
+    size_t length = ts_node_end_byte(node) - ts_node_start_byte(node);
+    size_t need = names->length + gap + length + SKIP_ONE;
+    if (need > names->cap) {
+        size_t cap = names->cap > 0 ? need * PAIR_LEN : need;
+        char *grown = (char *)cbm_arena_alloc(ctx->arena, cap);
+        if (!grown) {
+            return;
+        }
+        if (names->length > 0) {
+            memcpy(grown, names->text, names->length);
+        }
+        names->text = grown;
+        names->cap = cap;
+    }
+    memcpy(names->text + names->length, joint, gap);
+    memcpy(names->text + names->length + gap, ctx->source + ts_node_start_byte(node), length);
+    names->length += gap + length;
+    names->text[names->length] = '\0';
+}
+
+/* The names of the types that a literal of the type `type` implements with its member
+ * `member`, joined by " & ", or NULL. Partial, Required, Readonly and NonNullable are the type
+ * they wrap; Omit and Pick are it for the members they leave. Type arguments are dropped. */
+static const char *ts_literal_member_type(CBMExtractCtx *ctx, TSNode type, const char *member) {
+    static const char *const whole[] = {"Partial", "Required", "Readonly", "NonNullable", NULL};
+    ts_type_names_t names = {0};
+    for (ts_type_todo_t *todo = ts_type_push(ctx, NULL, type); todo;) {
+        TSNode t = todo->type;
+        todo = todo->next;
+        if (doc_kind_is(t, "parenthesized_type")) {
+            todo = ts_type_push(ctx, todo, ts_node_named_child(t, 0));
+        } else if (doc_kind_is(t, "union_type")) {
+            todo = ts_type_push(ctx, todo, ts_only_object_side(ctx, t));
+        } else if (doc_kind_is(t, "intersection_type")) {
+            todo = ts_type_push(ctx, todo, last_named_child(t));
+            if (ts_node_named_child_count(t) > SKIP_ONE) {
+                todo = ts_type_push(ctx, todo, ts_node_named_child(t, 0));
+            }
+        } else if (doc_kind_is(t, "generic_type")) {
+            TSNode name = ts_node_child_by_field_name(t, TS_FIELD("name"));
+            TSNode args = ts_node_child_by_field_name(t, TS_FIELD("type_arguments"));
+            if (ts_node_is_null(name) || ts_node_is_null(args)) {
+                continue;
+            }
+            bool omit = node_text_is(name, ctx->source, "Omit");
+            bool pick = node_text_is(name, ctx->source, "Pick");
+            bool wraps = omit || pick;
+            for (const char *const *w = whole; *w && !wraps; w++) {
+                wraps = node_text_is(name, ctx->source, *w);
+            }
+            TSNode inner = wraps ? ts_node_named_child(args, 0) : name;
+            int held =
+                omit || pick ? ts_keys_hold(ctx, ts_node_named_child(args, SKIP_ONE), member) : 0;
+            if (!(omit || pick) || held == (pick ? 1 : 0)) {
+                todo = ts_type_push(ctx, todo, inner);
+            }
+        } else if (doc_kind_is(t, "type_identifier") || doc_kind_is(t, "nested_type_identifier")) {
+            ts_type_name_add(ctx, &names, t);
+        }
+    }
+    return names.text;
+}
+
+/* Mark the definition pushed last, a member of `object`, with the types it implements. The
+ * members of one literal follow each other, so its type is looked up once for all. */
+static void ts_note_literal_type(CBMExtractCtx *ctx, TSNode object) {
+    if (ctx->language != CBM_LANG_TYPESCRIPT && ctx->language != CBM_LANG_TSX) {
+        return;
+    }
+    if (ctx->ts_literal != object.id) {
+        ctx->ts_literal = object.id;
+        ctx->ts_literal_type = ts_literal_type(ctx, object);
+    }
+    CBMDefinition *def = &ctx->result->defs.items[ctx->result->defs.count - SKIP_ONE];
+    const char *types = ts_node_is_null(ctx->ts_literal_type) || !def->name
+                            ? NULL
+                            : ts_literal_member_type(ctx, ctx->ts_literal_type, def->name);
+    if (types) {
+        def->extra_props =
+            cbm_props_with_pair(ctx->arena, def->extra_props, CBM_PROP_LITERAL_TYPE, types);
+    }
+}
+
 /* Note the definition pushed last for `node` when it is such a member. Without
  * memory it keeps the shared name. */
 static void js_callback_record(CBMExtractCtx *ctx, TSNode node) {
@@ -10175,6 +10449,7 @@ static void js_callback_record(CBMExtractCtx *ctx, TSNode node) {
         return;
     }
     TSNode object = method ? parent : ts_node_parent(parent);
+    ts_note_literal_type(ctx, object);
     if (ctx->js_callback_count == ctx->js_callback_cap) {
         int cap = ctx->js_callback_cap ? ctx->js_callback_cap * PAIR_LEN : CBM_SZ_16;
         CBMArena *scratch = ctx->scratch ? ctx->scratch : ctx->arena;

@@ -10301,6 +10301,32 @@ TEST(julia_function_extraction) {
     PASS();
 }
 
+/* A call in the target of an assignment runs, unless the target is the head of a function. */
+TEST(julia_calls_in_assignment_targets) {
+    CBMFileResult *r = extract("plain(x) = 1\n"
+                               "typed(x)::Int = 1\n"
+                               "bound(x::T) where T = 1\n"
+                               "function update(cells)\n"
+                               "    cells[pick()] = 1\n"
+                               "    cells[pick()].size = 1\n"
+                               "    table().size = 1\n"
+                               "    cells[pick()], rest = 1, 2\n"
+                               "    first(cells)[pick()] += 1\n"
+                               "end\n",
+                               CBM_LANG_JULIA, "t", "update.jl");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_calls_named(r, "pick"), 4);
+    ASSERT_EQ(count_calls_named(r, "table"), 1);
+    ASSERT_EQ(count_calls_named(r, "first"), 1);
+    ASSERT_EQ(count_calls_named(r, "plain"), 0);
+    ASSERT_EQ(count_calls_named(r, "typed"), 0);
+    ASSERT_EQ(count_calls_named(r, "bound"), 0);
+    ASSERT_EQ(count_calls_named(r, "update"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(julia_function_with_args) {
     CBMFileResult *r = extract("function add(a::Int, b::Int)::Int\n  return a + b\nend\n",
                                CBM_LANG_JULIA, "test", "math.jl");
@@ -27017,6 +27043,7 @@ SUITE(extraction) {
     RUN_TEST(vimscript_function_without_bang);
     RUN_TEST(julia_function_extraction);
     RUN_TEST(julia_function_with_args);
+    RUN_TEST(julia_calls_in_assignment_targets);
 
     /* Cross-cutting */
     RUN_TEST(python_calls);
