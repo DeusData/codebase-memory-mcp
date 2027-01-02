@@ -4157,8 +4157,9 @@ TEST(cpp_method_return_type_preserves_pointer_and_qualifier) {
 
 /* --- Python --- */
 /* #1277: annotated Python instance fields reach result->field_types (the
- * cross-file LSP's only source for them); nothing unannotated is guessed and
- * no graph def is minted for a field. */
+ * cross-file LSP's only source for them). A field without an annotation is there
+ * by the call that makes its value, "make()", and in a class with bases as "()"
+ * when it has no such call. No graph def is minted for a field. */
 static const char *py_field_type_of(const CBMFileResult *r, const char *cls_suffix,
                                     const char *field) {
     for (int i = 0; i < r->field_types.count; i++) {
@@ -4189,7 +4190,13 @@ TEST(python_annotated_instance_fields_exported_issue1277) {
                       "        def inner(other: Inner):\n"
                       "            self.hidden = other\n\n"
                       "    def later(self, x: Later):\n"
-                      "        self.late = x\n";
+                      "        self.late = x\n\n\n"
+                      "class Alone:\n"
+                      "    def __init__(self, n):\n"
+                      "        self.count = n\n"
+                      "        self.made = make()\n\n"
+                      "    def later(self):\n"
+                      "        self.late = make()\n";
     CBMFileResult *r = extract(src, CBM_LANG_PYTHON, "t", "trainer.py");
     ASSERT_NOT_NULL(r);
     ASSERT_STR_EQ(py_field_type_of(r, ".Trainer", "engine"), "Contract");
@@ -4198,13 +4205,21 @@ TEST(python_annotated_instance_fields_exported_issue1277) {
     ASSERT_STR_EQ(py_field_type_of(r, ".Trainer", "typed"), "Contract");
     ASSERT_STR_EQ(py_field_type_of(r, ".Trainer", "opt"), "'Other'");
     ASSERT_STR_EQ(py_field_type_of(r, ".Trainer", "nested"), "Nested");
+    ASSERT_STR_EQ(py_field_type_of(r, ".Trainer", "made"), "make()");
     /* Controls: no declared type, a nested function's binding, a non-__init__ method. */
-    ASSERT_NULL(py_field_type_of(r, ".Trainer", "plain"));
-    ASSERT_NULL(py_field_type_of(r, ".Trainer", "count"));
-    ASSERT_NULL(py_field_type_of(r, ".Trainer", "made"));
-    ASSERT_NULL(py_field_type_of(r, ".Trainer", "hidden"));
-    ASSERT_NULL(py_field_type_of(r, ".Trainer", "late"));
-    ASSERT_EQ(r->field_types.count, 6);
+    ASSERT_STR_EQ(py_field_type_of(r, ".Trainer", "plain"), "()");
+    ASSERT_STR_EQ(py_field_type_of(r, ".Trainer", "count"), "()");
+    ASSERT_STR_EQ(py_field_type_of(r, ".Trainer", "hidden"), "()");
+    ASSERT_STR_EQ(py_field_type_of(r, ".Trainer", "late"), "()");
+    int declared = 0;
+    for (int i = 0; i < r->field_types.count; i++) {
+        declared += strstr(r->field_types.items[i].type_text, "()") == NULL;
+    }
+    ASSERT_EQ(declared, 6);
+    /* No bases, nothing to hide: only the field that a call in __init__ makes. */
+    ASSERT_STR_EQ(py_field_type_of(r, ".Alone", "made"), "make()");
+    ASSERT_NULL(py_field_type_of(r, ".Alone", "count"));
+    ASSERT_NULL(py_field_type_of(r, ".Alone", "late"));
     for (int i = 0; i < r->defs.count; i++) {
         ASSERT_FALSE(r->defs.items[i].label && strcmp(r->defs.items[i].label, "Field") == 0);
     }
