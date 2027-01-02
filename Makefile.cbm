@@ -578,6 +578,7 @@ PIPELINE_SRCS = \
     src/pipeline/pass_ansible.c \
     src/pipeline/pass_docker.c \
     src/pipeline/pass_envjoin.c \
+    src/pipeline/go_field_funcs.c \
     src/pipeline/pass_ci.c \
     src/pipeline/pass_similarity.c \
     src/pipeline/pass_semantic_edges.c \

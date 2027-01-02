@@ -86,6 +86,7 @@ typedef struct {
     int64_t source_id;
     int64_t route_id;
     const char *handler; /* interned in the buffer's pool */
+    uint32_t site;
 } gb_handler_t;
 
 struct cbm_gbuf {
@@ -2795,13 +2796,20 @@ int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_i
     return gbuf_insert_edge(gb, source_id, target_id, type, properties_json, false);
 }
 
-void cbm_gbuf_note_handler(cbm_gbuf_t *gb, int64_t source_id, int64_t route_id,
+void cbm_gbuf_note_handler(cbm_gbuf_t *gb, int64_t source_id, int64_t route_id, uint32_t site,
                            const char *handler) {
     if (!gb || !handler) {
         return;
     }
-    gb_handler_t one = {source_id, route_id, gb_intern(gb, handler)};
+    gb_handler_t one = {source_id, route_id, gb_intern(gb, handler), site};
     cbm_da_push(&gb->handlers, one);
+}
+
+void cbm_gbuf_foreach_handler(const cbm_gbuf_t *gb, cbm_gbuf_handler_fn fn, void *ud) {
+    for (int i = 0; gb && i < gb->handlers.count; i++) {
+        const gb_handler_t *h = &gb->handlers.items[i];
+        fn(h->source_id, h->route_id, h->site, h->handler, ud);
+    }
 }
 
 int64_t cbm_gbuf_insert_standin_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
@@ -3185,7 +3193,7 @@ static void merge_remap_edges(cbm_gbuf_t *dst, cbm_gbuf_t *src, CBMHashTable *re
     for (int i = 0; i < src->handlers.count; i++) {
         const gb_handler_t *h = &src->handlers.items[i];
         cbm_gbuf_note_handler(dst, merge_remap_id(remap, h->source_id),
-                              merge_remap_id(remap, h->route_id), h->handler);
+                              merge_remap_id(remap, h->route_id), h->site, h->handler);
     }
 }
 

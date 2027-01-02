@@ -458,7 +458,7 @@ void cbm_pipeline_emit_def_route(cbm_gbuf_t *gb, int64_t func_id, const CBMDefin
 }
 
 bool cbm_pipeline_emit_route_registration(cbm_gbuf_t *gb, int64_t source_id, int64_t route_id,
-                                          const char *callee, const char *path,
+                                          uint32_t site, const char *callee, const char *path,
                                           const cbm_gbuf_node_t *handler) {
     char esc_callee[CBM_SZ_256]; /* sliced source text: escape quotes/newlines */
     char esc_path[CBM_SZ_512];
@@ -474,7 +474,7 @@ bool cbm_pipeline_emit_route_registration(cbm_gbuf_t *gb, int64_t source_id, int
         cbm_json_escape(esc_handler, sizeof(esc_handler), handler->qualified_name);
         (void)snprintf(props, sizeof(props), "{\"handler\":\"%s\"}", esc_handler);
         cbm_gbuf_insert_edge(gb, handler->id, route_id, "HANDLES", props);
-        cbm_gbuf_note_handler(gb, source_id, route_id, handler->qualified_name);
+        cbm_gbuf_note_handler(gb, source_id, route_id, site, handler->qualified_name);
     }
     return emitted;
 }
