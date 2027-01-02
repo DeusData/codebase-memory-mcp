@@ -68,6 +68,26 @@ typedef struct {
     bool in_namespace;
 } CBMCSUsing;
 
+/* A type the file declares: its bytes, the row of the type around it (-1: none)
+ * and its QN. */
+typedef struct {
+    uint32_t start;
+    uint32_t end;
+    int outer;
+    const char *qn;
+} cs_type_decl_t;
+
+/* The other declarations of one type (cs_namespace_twins), at most `cap`, as
+ * they were with `registered` types in the registry. */
+enum { CBM_CS_TWIN_SLOTS = 64 };
+typedef struct {
+    const CBMRegisteredType *type;
+    const CBMRegisteredType **twins;
+    int count;
+    int cap;
+    int registered;
+} cs_twins_t;
+
 /* CSLSPContext — per-file type-evaluation state. */
 typedef struct {
     CBMArena *arena;
@@ -75,6 +95,20 @@ typedef struct {
     int source_len;
     const CBMTypeRegistry *registry;
     CBMScope *current_scope;
+
+    /* A name being looked up (cs_probe_qn). */
+    char *probe;
+    size_t probe_cap;
+    /* The types the file declares, in the order they stand; listed when first
+     * asked for (cs_type_qn_at), also when there are none. */
+    cs_type_decl_t *type_decls;
+    int type_decl_count;
+    bool type_decls_listed;
+    /* The last answers of cs_namespace_twins. */
+    cs_twins_t twins[CBM_CS_TWIN_SLOTS];
+    /* The arguments of the call being resolved, plus one; 0 when no call is. A
+     * method that cannot take that many is not its target (cs_method_of). */
+    int call_args;
 
     /* Namespace stack (innermost first). C# allows nested + file-scoped. */
     const char **namespace_stack;
@@ -91,6 +125,11 @@ typedef struct {
      * alias never names another alias, so a target spelling its own alias
      * cannot recurse. */
     bool in_alias_target;
+    /* The registry has the types of this file only, their bases as written. */
+    bool single_file;
+    /* A type that no namespace in sight has may be the project's only one of
+     * that simple name, not the nearest of several (cs_resolve_type_name). */
+    bool only_unique_short_name;
 
     /* Enclosing class / struct / record / interface — the "type" body
      * we're currently inside. NULL outside type body. */

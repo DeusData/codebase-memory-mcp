@@ -728,6 +728,40 @@ TEST(store_search_pagination) {
     PASS();
 }
 
+/* Each page of a relationship search continues after the previous one, also for
+ * symbols that have both incoming and outgoing edges of that type. */
+TEST(store_search_relationship_pagination) {
+    int64_t ids[3];
+    cbm_store_t *s = setup_search_store(ids);
+    /* ids[0] already calls ids[1]; close the circle so that every symbol has both. */
+    cbm_edge_t e1 = {.project = "test", .source_id = ids[1], .target_id = ids[2], .type = "CALLS"};
+    cbm_edge_t e2 = {.project = "test", .source_id = ids[2], .target_id = ids[0], .type = "CALLS"};
+    ASSERT_GT(cbm_store_insert_edge(s, &e1), 0);
+    ASSERT_GT(cbm_store_insert_edge(s, &e2), 0);
+
+    static const char *const by_name[] = {"OrderService", "ProcessOrder", "SubmitOrder"};
+    /* Without and with a degree filter, which wraps the query. */
+    for (int min_degree = -1; min_degree <= 1; min_degree += 2) {
+        for (int i = 0; i < 3; i++) {
+            cbm_search_params_t params = {.project = "test",
+                                          .relationship = "CALLS",
+                                          .limit = 1,
+                                          .offset = i,
+                                          .min_degree = min_degree,
+                                          .max_degree = -1};
+            cbm_search_output_t out = {0};
+            ASSERT_EQ(cbm_store_search(s, &params, &out), CBM_STORE_OK);
+            ASSERT_EQ(out.total, 3);
+            ASSERT_EQ(out.count, 1);
+            ASSERT_STR_EQ(out.results[0].node.name, by_name[i]);
+            cbm_store_search_free(&out);
+        }
+    }
+
+    cbm_store_close(s);
+    PASS();
+}
+
 /* ── Search with degree filter ──────────────────────────────────── */
 
 static int search_result_index_by_name(const cbm_search_output_t *out, const char *name) {
@@ -737,6 +771,68 @@ static int search_result_index_by_name(const cbm_search_output_t *out, const cha
         }
     }
     return -1;
+}
+
+TEST(store_search_exclude_test_callers) {
+    int64_t ids[3];
+    cbm_store_t *s = setup_search_store(ids);
+    /* A test case and a helper call ProcessOrder alongside SubmitOrder.
+     * Caller roles come from the index, even in an ordinary source file. */
+    cbm_node_t source = {.project = "test",
+                         .label = "Function",
+                         .name = "Example",
+                         .qualified_name = "test.service.Example",
+                         .file_path = "service.go",
+                         .properties_json = "{\"is_test\":true}"};
+    cbm_edge_t call = {.project = "test",
+                       .source_id = cbm_store_upsert_node(s, &source),
+                       .target_id = ids[1],
+                       .type = "CALLS"};
+    ASSERT_TRUE(cbm_store_insert_edge(s, &call) > 0);
+    source.name = "Fixture";
+    source.qualified_name = "test.service.Fixture";
+    source.properties_json = "{\"test_role\":\"helper\"}";
+    call.source_id = cbm_store_upsert_node(s, &source);
+    ASSERT_TRUE(cbm_store_insert_edge(s, &call) > 0);
+
+    cbm_search_params_t p = {
+        .project = "test", .name_pattern = "^ProcessOrder$", .min_degree = -1, .max_degree = -1};
+    cbm_search_output_t out = {0};
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.count, 1);
+    ASSERT_EQ(out.results[0].in_degree, 3);
+    cbm_store_search_free(&out);
+
+    p.exclude_test_callers = true;
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.count, 1);
+    ASSERT_EQ(out.results[0].in_degree, 1);
+    cbm_store_search_free(&out);
+    p.max_degree = 0;
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, 0);
+    cbm_store_search_free(&out);
+
+    /* A mutable store must see a changed role on its next search. */
+    source.name = "SubmitOrder";
+    source.qualified_name = "test.main.SubmitOrder";
+    source.properties_json = "{\"test_role\":\"case\"}";
+    ASSERT_EQ(cbm_store_upsert_node(s, &source), ids[0]);
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, 1);
+    ASSERT_EQ(out.count, 1);
+    ASSERT_EQ(out.results[0].in_degree, 0);
+    cbm_store_search_free(&out);
+
+    /* Test nodes themselves stay visible, with their outgoing links. */
+    p.name_pattern = "^Fixture$";
+    p.max_degree = 1;
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.count, 1);
+    ASSERT_EQ(out.results[0].out_degree, 1);
+    cbm_store_search_free(&out);
+    cbm_store_close(s);
+    PASS();
 }
 
 TEST(store_search_degree_filter) {
@@ -764,6 +860,47 @@ TEST(store_search_degree_filter) {
     ASSERT_EQ(out.count, 0);
     cbm_store_search_free(&out);
 
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(store_search_in_degree_filter) {
+    int64_t ids[3];
+    cbm_store_t *s = setup_search_store(ids);
+    cbm_search_params_t p = {.project = "test",
+                             .min_degree = -1,
+                             .max_degree = -1,
+                             .has_in_degree_filter = true,
+                             .min_in_degree = -1,
+                             .max_in_degree = 0,
+                             .limit = 1};
+    cbm_search_output_t out = {0};
+    /* OrderService is isolated. SubmitOrder calls ProcessOrder. */
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, 2);
+    ASSERT_EQ(out.count, 1);
+    ASSERT_STR_EQ(out.results[0].node.name, "OrderService");
+    cbm_store_search_free(&out);
+
+    p.offset = 1;
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, 2);
+    ASSERT_EQ(out.count, 1);
+    ASSERT_STR_EQ(out.results[0].node.name, "SubmitOrder");
+    ASSERT_EQ(out.results[0].in_degree, 0);
+    ASSERT_EQ(out.results[0].out_degree, 1);
+    cbm_store_search_free(&out);
+
+    p.offset = 0;
+    p.min_degree = 1;
+    p.max_degree = 1;
+    p.min_in_degree = 1;
+    p.max_in_degree = 1;
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, 1);
+    ASSERT_EQ(out.count, 1);
+    ASSERT_STR_EQ(out.results[0].node.name, "ProcessOrder");
+    cbm_store_search_free(&out);
     cbm_store_close(s);
     PASS();
 }
@@ -2573,6 +2710,247 @@ TEST(store_fts_macro_qn_fence_adds_no_token_c1) {
     PASS();
 }
 
+static bool search_output_has_name(const cbm_search_output_t *out, const char *name) {
+    for (int i = 0; i < out->count; i++) {
+        if (out->results[i].node.name && strcmp(out->results[i].node.name, name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* exclude_entry_points=true must exclude is_entry_point and is_test nodes even
+ * when max_degree=0 (where out_deg==0 makes the inbound=0/outbound>0 check a
+ * no-op), while preserving unmarked dead code (including real production JSON
+ * false/null/string values, raw SQL NULL, empty string, and malformed JSON). */
+TEST(store_search_exclude_entry_points_max_degree_zero) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+
+    bool setup_ok = cbm_store_upsert_project(s, "p", "/tmp/p") == CBM_STORE_OK;
+    cbm_node_t dead_plain = {.project = "p",
+                             .label = "Function",
+                             .name = "dead_plain",
+                             .qualified_name = "p.mod.dead_plain",
+                             .file_path = "mod.go",
+                             .properties_json = "{}"};
+    cbm_node_t dead_null = {.project = "p",
+                            .label = "Function",
+                            .name = "dead_null_props",
+                            .qualified_name = "p.mod.dead_null_props",
+                            .file_path = "mod.go",
+                            .properties_json = "{}"};
+    cbm_node_t dead_empty = {.project = "p",
+                             .label = "Function",
+                             .name = "dead_empty_str",
+                             .qualified_name = "p.mod.dead_empty_str",
+                             .file_path = "mod.go",
+                             .properties_json = "{}"};
+    cbm_node_t dead_bad_json = {.project = "p",
+                                .label = "Function",
+                                .name = "dead_malformed_props",
+                                .qualified_name = "p.mod.dead_malformed_props",
+                                .file_path = "mod.go",
+                                .properties_json = "{not-valid-json"};
+    cbm_node_t dead_real_json = {.project = "p",
+                                 .label = "Function",
+                                 .name = "dead_real_json",
+                                 .qualified_name = "p.mod.dead_real_json",
+                                 .file_path = "mod.go",
+                                 .properties_json =
+                                     "{\"lines\":5,\"is_entry_point\":false,\"is_test\":false}"};
+    cbm_node_t dead_str_false = {.project = "p",
+                                 .label = "Function",
+                                 .name = "dead_str_false",
+                                 .qualified_name = "p.mod.dead_str_false",
+                                 .file_path = "mod.go",
+                                 .properties_json =
+                                     "{\"is_entry_point\":\"false\",\"is_test\":\"0\"}"};
+    cbm_node_t dead_str_true = {.project = "p",
+                                .label = "Function",
+                                .name = "dead_str_true",
+                                .qualified_name = "p.mod.dead_str_true",
+                                .file_path = "mod.go",
+                                .properties_json =
+                                    "{\"is_entry_point\":\"true\",\"is_test\":\"true\"}"};
+    cbm_node_t dead_null_val = {.project = "p",
+                                .label = "Function",
+                                .name = "dead_null_val",
+                                .qualified_name = "p.mod.dead_null_val",
+                                .file_path = "mod.go",
+                                .properties_json = "{\"is_entry_point\":null,\"is_test\":0}"};
+    cbm_node_t main_isolated = {.project = "p",
+                                .label = "Function",
+                                .name = "main_isolated",
+                                .qualified_name = "p.mod.main_isolated",
+                                .file_path = "mod.go",
+                                .properties_json = "{\"is_entry_point\":true}"};
+    cbm_node_t test_isolated = {.project = "p",
+                                .label = "Function",
+                                .name = "TestIsolated",
+                                .qualified_name = "p.mod.TestIsolated",
+                                .file_path = "mod_test.go",
+                                .properties_json = "{\"is_test\":true}"};
+    cbm_node_t main_calls = {.project = "p",
+                             .label = "Function",
+                             .name = "main_with_call",
+                             .qualified_name = "p.mod.main_with_call",
+                             .file_path = "mod.go",
+                             .properties_json = "{\"is_entry_point\":true}"};
+    cbm_node_t test_calls = {.project = "p",
+                             .label = "Function",
+                             .name = "TestWithCall",
+                             .qualified_name = "p.mod.TestWithCall",
+                             .file_path = "mod_test.go",
+                             .properties_json = "{\"is_test\":true}"};
+    cbm_node_t called_entry = {.project = "p",
+                               .label = "Function",
+                               .name = "called_entry",
+                               .qualified_name = "p.mod.called_entry",
+                               .file_path = "mod.go",
+                               .properties_json = "{\"is_entry_point\":true}"};
+    cbm_node_t unmarked_root = {.project = "p",
+                                .label = "Function",
+                                .name = "unmarked_root",
+                                .qualified_name = "p.mod.unmarked_root",
+                                .file_path = "mod.go",
+                                .properties_json = "{}"};
+    cbm_node_t callee = {.project = "p",
+                         .label = "Function",
+                         .name = "callee_helper",
+                         .qualified_name = "p.mod.callee_helper",
+                         .file_path = "mod.go",
+                         .properties_json = "{}"};
+
+    int64_t id_main_calls = 0, id_test_calls = 0, id_called_entry = 0;
+    int64_t id_unmarked_root = 0, id_callee = 0;
+    if (setup_ok) {
+        setup_ok = cbm_store_upsert_node(s, &dead_plain) > 0 &&
+                   cbm_store_upsert_node(s, &dead_null) > 0 &&
+                   cbm_store_upsert_node(s, &dead_empty) > 0 &&
+                   cbm_store_upsert_node(s, &dead_bad_json) > 0 &&
+                   cbm_store_upsert_node(s, &dead_real_json) > 0 &&
+                   cbm_store_upsert_node(s, &dead_str_false) > 0 &&
+                   cbm_store_upsert_node(s, &dead_str_true) > 0 &&
+                   cbm_store_upsert_node(s, &dead_null_val) > 0 &&
+                   cbm_store_upsert_node(s, &main_isolated) > 0 &&
+                   cbm_store_upsert_node(s, &test_isolated) > 0;
+        id_main_calls = cbm_store_upsert_node(s, &main_calls);
+        id_test_calls = cbm_store_upsert_node(s, &test_calls);
+        id_called_entry = cbm_store_upsert_node(s, &called_entry);
+        id_unmarked_root = cbm_store_upsert_node(s, &unmarked_root);
+        id_callee = cbm_store_upsert_node(s, &callee);
+        setup_ok = setup_ok && id_main_calls > 0 && id_test_calls > 0 && id_called_entry > 0 &&
+                   id_unmarked_root > 0 && id_callee > 0;
+    }
+
+    /* cbm_store_upsert_node() normalizes NULL/"" via safe_props(); write raw
+     * SQL NULL and empty string directly so those guard branches are exercised. */
+    if (setup_ok) {
+        sqlite3 *db = cbm_store_get_db(s);
+        setup_ok = sqlite3_exec(db,
+                                "UPDATE nodes SET properties = NULL WHERE name = 'dead_null_props';"
+                                "UPDATE nodes SET properties = '' WHERE name = 'dead_empty_str';",
+                                NULL, NULL, NULL) == SQLITE_OK;
+    }
+
+    if (setup_ok) {
+        cbm_edge_t e1 = {
+            .project = "p", .source_id = id_main_calls, .target_id = id_callee, .type = "CALLS"};
+        cbm_edge_t e2 = {
+            .project = "p", .source_id = id_test_calls, .target_id = id_callee, .type = "CALLS"};
+        cbm_edge_t e3 = {
+            .project = "p", .source_id = id_unmarked_root, .target_id = id_callee, .type = "CALLS"};
+        cbm_edge_t e4 = {.project = "p",
+                         .source_id = id_unmarked_root,
+                         .target_id = id_called_entry,
+                         .type = "CALLS"};
+        setup_ok = cbm_store_insert_edge(s, &e1) > 0 && cbm_store_insert_edge(s, &e2) > 0 &&
+                   cbm_store_insert_edge(s, &e3) > 0 && cbm_store_insert_edge(s, &e4) > 0;
+    }
+
+    int dead_count = -1, dead_total = -1;
+    int all_count = -1, all_total = -1;
+    int unb_count = -1, unb_total = -1;
+    bool dead_ok = false, all_ok = false, unb_ok = false;
+
+    if (setup_ok) {
+        /* (a) max_degree=0 + exclude_entry_points=true: keep only unmarked dead code */
+        cbm_search_params_t p_dead = {.project = "p",
+                                      .label = "Function",
+                                      .min_degree = -1,
+                                      .max_degree = 0,
+                                      .exclude_entry_points = true,
+                                      .limit = 50};
+        cbm_search_output_t out = {0};
+        int rc_dead = cbm_store_search(s, &p_dead, &out);
+        dead_count = out.count;
+        dead_total = out.total;
+        dead_ok = rc_dead == CBM_STORE_OK && search_output_has_name(&out, "dead_plain") &&
+                  search_output_has_name(&out, "dead_null_props") &&
+                  search_output_has_name(&out, "dead_empty_str") &&
+                  search_output_has_name(&out, "dead_malformed_props") &&
+                  search_output_has_name(&out, "dead_real_json") &&
+                  search_output_has_name(&out, "dead_str_false") &&
+                  search_output_has_name(&out, "dead_str_true") &&
+                  search_output_has_name(&out, "dead_null_val") &&
+                  !search_output_has_name(&out, "main_isolated") &&
+                  !search_output_has_name(&out, "TestIsolated");
+        cbm_store_search_free(&out);
+
+        /* (b) max_degree=0 + exclude_entry_points=false: all 10 isolated nodes returned */
+        cbm_search_params_t p_all_zero = {.project = "p",
+                                          .label = "Function",
+                                          .min_degree = -1,
+                                          .max_degree = 0,
+                                          .exclude_entry_points = false,
+                                          .limit = 50};
+        int rc_all = cbm_store_search(s, &p_all_zero, &out);
+        all_count = out.count;
+        all_total = out.total;
+        all_ok = rc_all == CBM_STORE_OK && search_output_has_name(&out, "main_isolated") &&
+                 search_output_has_name(&out, "TestIsolated");
+        cbm_store_search_free(&out);
+
+        /* (c) no degree filter + exclude_entry_points=true: excludes marked entry/test
+         * nodes (including called_entry with in_deg>=1) and unmarked call-graph roots,
+         * keeping all 8 dead_* nodes + callee_helper. */
+        cbm_search_params_t p_unbounded = {.project = "p",
+                                           .label = "Function",
+                                           .min_degree = -1,
+                                           .max_degree = -1,
+                                           .exclude_entry_points = true,
+                                           .limit = 50};
+        int rc_unb = cbm_store_search(s, &p_unbounded, &out);
+        unb_count = out.count;
+        unb_total = out.total;
+        unb_ok = rc_unb == CBM_STORE_OK && search_output_has_name(&out, "dead_plain") &&
+                 search_output_has_name(&out, "dead_real_json") &&
+                 search_output_has_name(&out, "dead_str_false") &&
+                 search_output_has_name(&out, "dead_str_true") &&
+                 search_output_has_name(&out, "callee_helper") &&
+                 !search_output_has_name(&out, "called_entry") &&
+                 !search_output_has_name(&out, "unmarked_root") &&
+                 !search_output_has_name(&out, "main_with_call") &&
+                 !search_output_has_name(&out, "TestWithCall");
+        cbm_store_search_free(&out);
+    }
+
+    cbm_store_close(s);
+
+    ASSERT_TRUE(setup_ok);
+    ASSERT_EQ(dead_count, 8);
+    ASSERT_EQ(dead_total, 8);
+    ASSERT_TRUE(dead_ok);
+    ASSERT_EQ(all_count, 10);
+    ASSERT_EQ(all_total, 10);
+    ASSERT_TRUE(all_ok);
+    ASSERT_EQ(unb_count, 9);
+    ASSERT_EQ(unb_total, 9);
+    ASSERT_TRUE(unb_ok);
+    PASS();
+}
+
 SUITE(store_search) {
     RUN_TEST(store_search_by_label);
     RUN_TEST(store_search_by_name_pattern);
@@ -2589,7 +2967,10 @@ SUITE(store_search) {
     RUN_TEST(store_search_by_file_pattern);
     RUN_TEST(store_search_file_pattern_substring_issue200);
     RUN_TEST(store_search_pagination);
+    RUN_TEST(store_search_relationship_pagination);
+    RUN_TEST(store_search_exclude_test_callers);
     RUN_TEST(store_search_degree_filter);
+    RUN_TEST(store_search_in_degree_filter);
     RUN_TEST(store_search_degree_counts_inherits);
     RUN_TEST(store_search_degree_calls_plus_inherits_no_double_count);
     RUN_TEST(store_search_min_degree_includes_inherits_only);
@@ -2663,4 +3044,5 @@ SUITE(store_search) {
     RUN_TEST(store_fts_rebuild_tolerates_legacy_four_column_table);
     RUN_TEST(store_fts_rebuild_incremental_adds_only_nodes_above_watermark);
     RUN_TEST(store_fts_macro_qn_fence_adds_no_token_c1);
+    RUN_TEST(store_search_exclude_entry_points_max_degree_zero);
 }

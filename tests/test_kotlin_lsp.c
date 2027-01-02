@@ -409,6 +409,41 @@ TEST(ktlsp_interface_dispatch) {
     PASS();
 }
 
+static bool has_def_named(const CBMFileResult *r, const char *name) {
+    for (int i = 0; i < r->defs.count; i++) {
+        if (r->defs.items[i].name && strcmp(r->defs.items[i].name, name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* #3639: a supertype that resolves back to the class (`class Foo : Foo()`
+ * with no import of the base, or two classes that extend each other) made
+ * the property lookup behind `this.y()` recurse until the stack overflowed,
+ * and the file was quarantined. The file must index and keep its members. */
+TEST(ktlsp_supertype_cycle_property_lookup) {
+    CBMFileResult *r = extract_kotlin("package a\n"
+                                      "class Foo : Foo() {\n"
+                                      "    fun x() { this.y() }\n"
+                                      "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(has_def_named(r, "Foo"));
+    ASSERT_TRUE(has_def_named(r, "x"));
+    cbm_free_result(r);
+
+    r = extract_kotlin("package a\n"
+                       "open class A : B() {\n"
+                       "    fun x() { this.y() }\n"
+                       "}\n"
+                       "open class B : A()\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(has_def_named(r, "A"));
+    ASSERT_TRUE(has_def_named(r, "x"));
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── 9. Smart casts ────────────────────────────────────────── */
 
 TEST(ktlsp_smartcast_is) {
@@ -1474,6 +1509,7 @@ SUITE(kotlin_lsp) {
     RUN_TEST(ktlsp_extension_method_on_list);
     RUN_TEST(ktlsp_super_call);
     RUN_TEST(ktlsp_interface_dispatch);
+    RUN_TEST(ktlsp_supertype_cycle_property_lookup);
     RUN_TEST(ktlsp_smartcast_is);
     RUN_TEST(ktlsp_smartcast_as);
     RUN_TEST(ktlsp_when_smartcast);

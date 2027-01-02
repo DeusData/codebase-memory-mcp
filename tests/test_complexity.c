@@ -446,6 +446,113 @@ static int cx_build_tsbarrel(const char *root, int k) {
     return 0;
 }
 
+/* One file with many namespace imports of one index and a call through each. Looking all
+ * calls through for every import is imports x calls (~4 per doubling). */
+enum { CX_TSSPACES_PER_K = 60 };
+static int cx_build_tsspaces(const char *root, int k) {
+    char path[1200];
+    int spaces = k * CX_TSSPACES_PER_K;
+    size_t cap = (size_t)spaces * 96 + 256;
+    char *text = malloc(cap);
+    if (!text) {
+        return -1;
+    }
+    size_t at = 0;
+    for (int j = 0; j < spaces; j++) {
+        at += (size_t)snprintf(text + at, cap - at, "import * as N%d from './lib';\n", j);
+    }
+    at += (size_t)snprintf(text + at, cap - at, "export function useAll(): void {\n");
+    for (int j = 0; j < spaces; j++) {
+        at += (size_t)snprintf(text + at, cap - at, "  N%d.shown();\n", j);
+    }
+    (void)snprintf(text + at, cap - at, "}\n");
+    bool ok = true;
+    const char *files[][2] = {
+        {"tsspaces/lib/impl.ts", "export function inner(): number {\n  return 1;\n}\n"},
+        {"tsspaces/lib/index.ts", "export { inner as shown } from './impl';\n"},
+        {"tsspaces/all.ts", text}};
+    for (int i = 0; ok && i < 3; i++) {
+        snprintf(path, sizeof(path), "%s/%s", root, files[i][0]);
+        ok = th_write_file(path, files[i][1]) == 0;
+    }
+    free(text);
+    return ok ? 0 : -1;
+}
+
+/* One file with many imported classes and a call through each, where the module of the
+ * classes has a free function of that name. Looking all imports through for each call is
+ * imports x calls (~4 per doubling). */
+enum { CX_TSCLASSES_PER_K = 60 };
+static int cx_build_tsclasses(const char *root, int k) {
+    int classes = k * CX_TSCLASSES_PER_K;
+    size_t cap = (size_t)classes * 96 + 256;
+    char *lib = malloc(cap);
+    char *app = malloc(cap);
+    bool ok = lib && app;
+    size_t l = 0;
+    size_t a = 0;
+    if (ok) {
+        l = (size_t)snprintf(lib, cap, "export function make(): number {\n  return 1;\n}\n");
+    }
+    for (int j = 0; ok && j < classes; j++) {
+        l += (size_t)snprintf(lib + l, cap - l, "export class C%d {\n  own(): void {}\n}\n", j);
+        a += (size_t)snprintf(app + a, cap - a, "import { C%d } from './lib';\n", j);
+    }
+    if (ok) {
+        a += (size_t)snprintf(app + a, cap - a, "export function useAll(): void {\n");
+    }
+    for (int j = 0; ok && j < classes; j++) {
+        a += (size_t)snprintf(app + a, cap - a, "  C%d.make();\n", j);
+    }
+    if (ok) {
+        (void)snprintf(app + a, cap - a, "}\n");
+    }
+    char path[1200];
+    snprintf(path, sizeof(path), "%s/tsclasses/lib.ts", root);
+    ok = ok && th_write_file(path, lib) == 0;
+    snprintf(path, sizeof(path), "%s/tsclasses/app.ts", root);
+    ok = ok && th_write_file(path, app) == 0;
+    free(lib);
+    free(app);
+    return ok ? 0 : -1;
+}
+
+/* One file with many imports and many calls on a client imported as the default of a module
+ * that has another client of its name. Looking the imports through for each call is
+ * imports x calls. */
+static int cx_build_tsclient(const char *root, int k) {
+    int n = k * CX_TSCLASSES_PER_K;
+    size_t cap = (size_t)n * 96 + 256;
+    char *app = malloc(cap);
+    bool ok = app != NULL;
+    size_t a = 0;
+    for (int j = 0; ok && j < n; j++) {
+        a += (size_t)snprintf(app + a, cap - a, "import { f%d } from './lib';\n", j);
+    }
+    if (ok) {
+        a += (size_t)snprintf(app + a, cap - a, "import api from './client';\n");
+    }
+    for (int j = 0; ok && j < n; j++) {
+        a += (size_t)snprintf(app + a, cap - a, "export const g%d = () => api.get('/x');\n", j);
+    }
+    char path[1200];
+    snprintf(path, sizeof(path), "%s/tsclient/client.ts", root);
+    ok = ok && th_write_file(path, "import axios from 'axios';\n"
+                                   "export const api = axios.create({ baseURL: '/one' });\n"
+                                   "export default axios.create({ baseURL: '/two' });\n") == 0;
+    snprintf(path, sizeof(path), "%s/tsclient/app.ts", root);
+    ok = ok && th_write_file(path, app) == 0;
+    free(app);
+    app = ok ? malloc(cap) : NULL;
+    for (int j = a = 0; app && j < n; j++) {
+        a += (size_t)snprintf(app + a, cap - a, "export function f%d() {}\n", j);
+    }
+    snprintf(path, sizeof(path), "%s/tsclient/lib.ts", root);
+    ok = app && th_write_file(path, app) == 0;
+    free(app);
+    return ok ? 0 : -1;
+}
+
 /* Corpus shape #4: a chain of TypeScript barrels entered at every level.
  * tschain/l0/index.ts star-exports base.ts, each tschain/lI/index.ts
  * star-exports the level below, and one importer per level imports baseFn
@@ -1400,6 +1507,49 @@ TEST(complexity_ts_shared_barrel_stays_linear) {
     PASS();
 }
 
+TEST(complexity_ts_namespace_members_take_one_walk) {
+    CxMetrics a = {0};
+    CxMetrics b = {0};
+    ASSERT_EQ(cx_measure(cx_build_tsspaces, "cbm_cxspaces_a", "cbm_cxspaces_b", &a, &b), 0);
+    double ratio = cx_ratio((double)b.barrel_steps, (double)a.barrel_steps);
+    printf(
+        "    namespace members: steps %llu -> %llu, ratio %.2f (linear ~2, imports x calls ~4)\n",
+        (unsigned long long)a.barrel_steps, (unsigned long long)b.barrel_steps, ratio);
+    /* every call is looked at, and no more than a few times */
+    ASSERT_GTE(a.barrel_steps, (uint64_t)(CX_K_BASE * CX_TSSPACES_PER_K));
+    ASSERT_TRUE(ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+TEST(complexity_ts_calls_on_imported_classes_look_imports_up_once) {
+    CxMetrics a = {0};
+    CxMetrics b = {0};
+    uint64_t w0 = cbm_registry_test_js_module_name_work();
+    ASSERT_EQ(cx_measure(cx_build_tsclasses, "cbm_cxclasses_a", "cbm_cxclasses_b", &a, &b), 0);
+    uint64_t work = cbm_registry_test_js_module_name_work() - w0;
+    /* both legs: each import and each call once */
+    uint64_t each = (uint64_t)3 * CX_K_BASE * CX_TSCLASSES_PER_K;
+    printf("    imported classes: %llu looked at, %llu imports\n", (unsigned long long)work,
+           (unsigned long long)each);
+    ASSERT_GTE(work, each); /* the calls reach the rule */
+    ASSERT_TRUE(work <= 3 * each);
+    PASS();
+}
+
+TEST(complexity_ts_calls_on_a_default_client_look_imports_up_once) {
+    CxMetrics a = {0};
+    CxMetrics b = {0};
+    uint64_t w0 = cbm_registry_test_js_module_name_work();
+    ASSERT_EQ(cx_measure(cx_build_tsclient, "cbm_cxclient_a", "cbm_cxclient_b", &a, &b), 0);
+    uint64_t work = cbm_registry_test_js_module_name_work() - w0;
+    uint64_t each = (uint64_t)3 * CX_K_BASE * CX_TSCLASSES_PER_K;
+    printf("    default client: %llu looked at, %llu imports\n", (unsigned long long)work,
+           (unsigned long long)each);
+    ASSERT_GTE(work, each); /* the calls reach the rule */
+    ASSERT_TRUE(work <= 3 * each);
+    PASS();
+}
+
 /* A chain of TS barrels that grows with k, entered at every level (shape
  * #4). Every importer must bind to the definition at the bottom, and the walk
  * work must stay linear: each importer walking the levels below its own would
@@ -2307,6 +2457,46 @@ TEST(complexity_go_route_bindings_are_near_linear) {
     PASS();
 }
 
+/* C++ namespace alias expansion (#2388): growing past the old 16-entry cap
+ * must stay O(1) per lookup for file-scope aliases (including oldest-alias
+ * lookups), unique sequential local aliases, and reused-name local aliases
+ * whose expired entries must unwind rather than grow the collision chain. */
+static const char *cx_line_cpp_file_alias(char *out, size_t cap, int i) {
+    snprintf(out, cap, "namespace a_%d = ns_%d;\nint f_%d() { a_0::go(); return a_%d::go(); }\n", i,
+             i, i, i);
+    return out;
+}
+static const char *cx_line_cpp_scoped_alias(char *out, size_t cap, int i) {
+    snprintf(out, cap, "int g_%d() { namespace loc_%d = ns_%d; return loc_%d::go(); }\n", i, i, i,
+             i);
+    return out;
+}
+static const char *cx_line_cpp_reused_scoped_alias(char *out, size_t cap, int i) {
+    snprintf(out, cap, "int h_%d() { { namespace loc = ns_%d; } return loc::go(); }\n", i, i);
+    return out;
+}
+TEST(complexity_cpp_ns_alias_lookup_is_linear) {
+    uint64_t file_base = 0;
+    uint64_t scoped_base = 0;
+    uint64_t reused_base = 0;
+    double file_ratio =
+        cx_extract_ratio(CBM_LANG_CPP, "file_aliases.cpp", "", cx_line_cpp_file_alias, "",
+                         CBM_RESOLVE_STAT_LOOKUP_PROBES, &file_base);
+    double scoped_ratio =
+        cx_extract_ratio(CBM_LANG_CPP, "scoped_aliases.cpp", "", cx_line_cpp_scoped_alias, "",
+                         CBM_RESOLVE_STAT_LOOKUP_PROBES, &scoped_base);
+    double reused_ratio = cx_extract_ratio(
+        CBM_LANG_CPP, "reused_aliases.cpp", "namespace loc = outer_ns;\n",
+        cx_line_cpp_reused_scoped_alias, "", CBM_RESOLVE_STAT_LOOKUP_PROBES, &reused_base);
+    ASSERT_GTE(file_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_GTE(scoped_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_GTE(reused_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(file_ratio >= CX_RATIO_LO && file_ratio <= CX_RATIO_HI);
+    ASSERT_TRUE(scoped_ratio >= CX_RATIO_LO && scoped_ratio <= CX_RATIO_HI);
+    ASSERT_TRUE(reused_ratio >= CX_RATIO_LO && reused_ratio <= CX_RATIO_HI);
+    PASS();
+}
+
 /* ── Language passes: imports and registrations found by name ───────────
  * Extraction runs the file's own language pass in-process. Its searches of the
  * import table and the registry charge lsp_work.h, one step per row compared or
@@ -2438,6 +2628,194 @@ TEST(complexity_python_pass_import_join_is_linear) {
     ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
     PASS();
 }
+/* Every elif sees what the conditions before it bound; each bound them all again. */
+static const char *cx_line_py_elif(char *out, size_t cap, int i) {
+    snprintf(out, cap, "    elif (y%d := x):\n        y%d.go()\n", i, i);
+    return out;
+}
+TEST(complexity_python_pass_elif_chain_is_linear) {
+    uint64_t base = 0;
+    double ratio = cx_pass_ratio(CBM_LANG_PYTHON, "elif.py", "def f(x):\n    if x:\n        pass\n",
+                                 cx_line_py_elif, "", &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+/* `import pkg.part_0`, `import pkg.part_1`, .. all bind pkg: each statement asked
+ * every row of the name, at the top of the module and in functions. */
+static const char *cx_line_py_one_package(char *out, size_t cap, int i) {
+    snprintf(out, cap, "import pkg.part_%d\npkg.part_%d.run()\n", i, i);
+    return out;
+}
+static const char *cx_line_py_one_package_def(char *out, size_t cap, int i) {
+    snprintf(out, cap, "def use_%d(x):\n    import pkg.part_%d\n    pkg.part_%d.run()\n", i, i, i);
+    return out;
+}
+TEST(complexity_python_pass_imports_of_one_package_are_linear) {
+    uint64_t top_base = 0;
+    uint64_t def_base = 0;
+    double top =
+        cx_pass_ratio(CBM_LANG_PYTHON, "package.py", "", cx_line_py_one_package, "", &top_base);
+    double def = cx_pass_ratio(CBM_LANG_PYTHON, "package_defs.py", "", cx_line_py_one_package_def,
+                               "", &def_base);
+    ASSERT_GTE(top_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_GTE(def_base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(top >= CX_RATIO_LO && top <= CX_RATIO_HI);
+    ASSERT_TRUE(def >= CX_RATIO_LO && def <= CX_RATIO_HI);
+    PASS();
+}
+/* `x.a.run()` with x: Library[Cart] asks what else the function uses through x.a:
+ * one walk per function files that, whatever the attributes and their order. */
+static const char *cx_line_py_type_argument(char *out, size_t cap, int i) {
+    snprintf(out, cap, "    x.a.run()\n    y.b.run()\n    d%d = x.a\n    d%d.run()\n", i, i);
+    return out;
+}
+TEST(complexity_python_pass_type_argument_uses_are_linear) {
+    uint64_t base = 0;
+    double ratio = cx_pass_ratio(CBM_LANG_PYTHON, "argument.py",
+                                 "from lib import Library\n\n\nclass Cart:\n    def run(self):\n"
+                                 "        return 1\n\n\n"
+                                 "def f(x: Library[Cart], y: Library[Cart]):\n",
+                                 cx_line_py_type_argument, "", &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES * 8);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+/* A named lambda is resolved again at each call, with what the function that
+ * defines it uses; the calling function's own uses are asked in between. */
+static const char *cx_line_py_lambda_call(char *out, size_t cap, int i) {
+    (void)i;
+    snprintf(out, cap, "    h()\n    x.a.run()\n");
+    return out;
+}
+TEST(complexity_python_pass_lambda_of_another_function_is_linear) {
+    uint64_t base = 0;
+    double ratio = cx_pass_ratio(CBM_LANG_PYTHON, "replay.py",
+                                 "from lib import Library\n\n\nclass Cart:\n    def run(self):\n"
+                                 "        return 1\n\n\n"
+                                 "def g(x: Library[Cart]):\n    h = lambda: x.a.run()\n"
+                                 "    return h\n\n\ndef f(x: Library[Cart]):\n",
+                                 cx_line_py_lambda_call, "", &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES * 4);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+/* Work of a file with `layers` layers of four classes, each with every class of
+ * the layer before as a base. */
+static uint64_t cx_py_layers_steps(int layers) {
+    enum { WIDTH = 4 };
+    size_t room = (size_t)layers * WIDTH * CX_BINDING_LINE_ROOM + CX_BINDING_LINE_ROOM * 4;
+    char *source = malloc(room);
+    if (!source)
+        return 0;
+    size_t length = (size_t)snprintf(source, room, "from lib import Library\n");
+    for (int i = 0; i < layers; i++) {
+        for (int j = 0; j < WIDTH; j++) {
+            length += (size_t)snprintf(source + length, room - length, "class L%d_%d", i, j);
+            for (int b = 0; i > 0 && b < WIDTH; b++)
+                length += (size_t)snprintf(source + length, room - length, "%sL%d_%d",
+                                           b ? ", " : "(", i - 1, b);
+            length += (size_t)snprintf(source + length, room - length, "%s:\n    pass\n",
+                                       i > 0 ? ")" : "");
+        }
+    }
+    snprintf(source + length, room - length, "def f(x: Library[L%d_0]):\n    x.a.nope()\n",
+             layers - 1);
+    int resolved = 0;
+    uint64_t digest = 0;
+    uint64_t steps = cx_lsp_steps_of(CBM_LANG_PYTHON, "layers.py", source, &resolved, &digest);
+    free(source);
+    return steps;
+}
+TEST(complexity_python_pass_shared_bases_are_asked_once) {
+    enum { LAYERS = 5 };
+    uint64_t first = cx_py_layers_steps(LAYERS);
+    uint64_t second = cx_py_layers_steps(LAYERS * 2);
+    printf("    layers of bases: steps %llu -> %llu\n", (unsigned long long)first,
+           (unsigned long long)second);
+    ASSERT_GT(first, (uint64_t)0);
+    /* The class walk merges orders, so it grows faster than the layers do. */
+    ASSERT_LTE(second, first * 8);
+    PASS();
+}
+/* A class nested in n others: its module is found from one copy of its name. */
+static uint64_t cx_py_nested_base_steps(int depth) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    size_t room = (size_t)depth * 4 + 32;
+    char *qn = cbm_arena_alloc(&arena, room);
+    if (!qn) {
+        cbm_arena_destroy(&arena);
+        return 0;
+    }
+    size_t length = (size_t)snprintf(qn, room, "proj.mod");
+    for (int i = 0; i < depth; i++)
+        length += (size_t)snprintf(qn + length, room - length, ".Nst");
+    CBMLSPDef def = {0};
+    def.qualified_name = qn;
+    def.short_name = "Nst";
+    def.label = "Class";
+    def.def_module_qn = "proj.mod";
+    def.embedded_types = "Unknown";
+    def.lang = CBM_LANG_PYTHON;
+    (void)cbm_lsp_work_take();
+    CBMTypeRegistry *reg = cbm_py_build_cross_registry(&arena, &def, 1);
+    uint64_t steps = cbm_lsp_work_take();
+    cbm_arena_destroy(&arena);
+    return reg ? steps : 0;
+}
+TEST(complexity_python_nested_class_base_lookup_is_linear) {
+    uint64_t first = cx_py_nested_base_steps(CX_BINDING_LINES);
+    uint64_t second = cx_py_nested_base_steps(CX_BINDING_LINES * 2);
+    double ratio = cx_ratio((double)second, (double)first);
+    printf("    nested class: steps %llu -> %llu (ratio %.2f)\n", (unsigned long long)first,
+           (unsigned long long)second, ratio);
+    ASSERT_GTE(first, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+/* Many imports of one package that the project does not hold: the file's import
+ * map asks once what they bind. */
+static const char *cx_line_py_outside_package(char *out, size_t cap, int i) {
+    snprintf(out, cap, "import google.part_%d\n", i);
+    return out;
+}
+static uint64_t cx_py_import_map_steps(int lines, int *count) {
+    char *source = cx_lines_text("", cx_line_py_outside_package, "", lines);
+    CBMFileResult *result = source ? cbm_extract_file(source, (int)strlen(source), CBM_LANG_PYTHON,
+                                                      "proj", "use.py", 0, NULL, NULL)
+                                   : NULL;
+    cbm_gbuf_t *gbuf = cbm_gbuf_new("proj", "/unused");
+    const char **keys = NULL;
+    const char **vals = NULL;
+    uint64_t steps = 0;
+    *count = -1;
+    if (result && gbuf && result->imports.count == lines) {
+        (void)cbm_lsp_work_take();
+        cbm_pxc_build_import_map_ex(gbuf, NULL, "proj", "use.py", CBM_LANG_PYTHON, result, true,
+                                    &keys, &vals, count);
+        steps = cbm_lsp_work_take();
+        cbm_pxc_free_import_map(keys, vals, *count);
+    }
+    cbm_gbuf_free(gbuf);
+    if (result)
+        cbm_free_result(result);
+    free(source);
+    return steps;
+}
+TEST(complexity_python_import_map_of_one_outside_package_is_linear) {
+    int counts[2];
+    uint64_t first = cx_py_import_map_steps(CX_BINDING_LINES, &counts[0]);
+    uint64_t second = cx_py_import_map_steps(CX_BINDING_LINES * 2, &counts[1]);
+    double ratio = cx_ratio((double)second, (double)first);
+    printf("    import map: steps %llu -> %llu (ratio %.2f)\n", (unsigned long long)first,
+           (unsigned long long)second, ratio);
+    ASSERT_EQ(counts[0], 0);
+    ASSERT_EQ(counts[1], 0);
+    ASSERT_GTE(first, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
 /* One statement can hold them all: generated SDK packages re-export thousands of names. */
 TEST(complexity_python_pass_wide_from_import_is_linear) {
     uint64_t base = 0;
@@ -2484,6 +2862,36 @@ static double cx_import_shape_ratio(const CxImportShape *shape, int lines, uint6
            (unsigned long long)digest[0], resolved[1], (unsigned long long)digest[1]);
     *base = first;
     return ratio;
+}
+
+/* Two classes in turn for one name, and a member of theirs on every line; then a
+ * class of its own on every line, and one member. */
+TEST(complexity_python_pass_type_argument_answers_are_kept) {
+    static const CxImportShape shape = {
+        CBM_LANG_PYTHON,
+        "turns.py",
+        "from lib import Library\n\n\nclass Cart:\n",
+        "    def m%d(self):\n        return %d\n",
+        "\n\nclass Order(Cart):\n    pass\n\n\ndef f(z):\n",
+        "    x: Library[Cart] = z\n    x.a.m%d()\n    x: Library[Order] = z\n    x.a.m%d()\n",
+        ""};
+    static const CxImportShape classes = {
+        CBM_LANG_PYTHON,
+        "classes.py",
+        "from lib import Library\n\n\nclass Cart:\n    def run(self):\n        return 1\n\n\n",
+        "class C%d(Cart):\n    n = %d\n",
+        "\n\ndef f(z):\n",
+        "    x: Library[C%d] = z\n    x.a.run(%d)\n",
+        ""};
+    uint64_t base = 0;
+    uint64_t classes_base = 0;
+    double ratio = cx_import_shape_ratio(&shape, CX_BINDING_LINES, &base);
+    double classes_ratio = cx_import_shape_ratio(&classes, CX_BINDING_LINES, &classes_base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES * 4);
+    ASSERT_GTE(classes_base, (uint64_t)CX_BINDING_LINES * 2);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    ASSERT_TRUE(classes_ratio >= CX_RATIO_LO && classes_ratio <= CX_RATIO_HI);
+    PASS();
 }
 
 TEST(complexity_go_import_uses_are_linear) {
@@ -2862,6 +3270,9 @@ SUITE(complexity) {
     RUN_TEST(complexity_importance_scoring_is_linear);
     RUN_TEST(complexity_shared_package_growth_stays_linear);
     RUN_TEST(complexity_ts_shared_barrel_stays_linear);
+    RUN_TEST(complexity_ts_namespace_members_take_one_walk);
+    RUN_TEST(complexity_ts_calls_on_imported_classes_look_imports_up_once);
+    RUN_TEST(complexity_ts_calls_on_a_default_client_look_imports_up_once);
     RUN_TEST(complexity_ts_barrel_chain_stays_linear);
     RUN_TEST(complexity_ts_barrels_share_a_star_target);
     RUN_TEST(complexity_ts_nested_barrels_times_names_stay_linear);
@@ -2876,6 +3287,7 @@ SUITE(complexity) {
     RUN_TEST(complexity_spawn_match_is_linear_in_a_files_imports);
     RUN_TEST(complexity_spawn_file_index_answers_as_the_rows_do);
     RUN_TEST(complexity_go_route_bindings_are_near_linear);
+    RUN_TEST(complexity_cpp_ns_alias_lookup_is_linear);
     RUN_TEST(complexity_name_rows_answer_as_a_scan_does);
     RUN_TEST(complexity_python_pass_import_join_is_linear);
 }
@@ -2883,6 +3295,14 @@ SUITE(complexity) {
 /* Second half of complexity, split so the 41-test scaling battery runs across
  * two parallel workers/shards instead of straggling on sanitizer legs. */
 SUITE(complexity_b) {
+    RUN_TEST(complexity_python_pass_elif_chain_is_linear);
+    RUN_TEST(complexity_python_pass_imports_of_one_package_are_linear);
+    RUN_TEST(complexity_python_pass_type_argument_uses_are_linear);
+    RUN_TEST(complexity_python_pass_type_argument_answers_are_kept);
+    RUN_TEST(complexity_python_pass_lambda_of_another_function_is_linear);
+    RUN_TEST(complexity_python_pass_shared_bases_are_asked_once);
+    RUN_TEST(complexity_python_nested_class_base_lookup_is_linear);
+    RUN_TEST(complexity_python_import_map_of_one_outside_package_is_linear);
     RUN_TEST(complexity_python_pass_wide_from_import_is_linear);
     RUN_TEST(complexity_go_import_uses_are_linear);
     RUN_TEST(complexity_go_pass_registration_is_linear);

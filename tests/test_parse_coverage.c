@@ -2178,6 +2178,81 @@ TEST(cs_malformed_conditional_remains_partial_issue1748) {
     PASS();
 }
 
+/* ── #1801: an interpolation hole straight after an escaped `{{` ─────────────
+ * In `$"{{{F("x")}}}"` the first two braces are an escaped `{` and the third
+ * opens a hole. The C# scanner read all three as string content. A string
+ * literal in the hole then ended the outer string early (parse_partial), and a
+ * hole without one parsed cleanly but lost its expression. */
+#define CS_1801_STATEMENT(statement)    \
+    "class M\n"                         \
+    "{\n"                               \
+    "    string Go(string[] items)\n"   \
+    "    {\n"                           \
+    "        " statement "\n"           \
+    "    }\n"                           \
+    "    string Head(string x) => x;\n" \
+    "    string Tail(int n) => null;\n" \
+    "    void AfterString() { }\n"      \
+    "}\n"
+
+TEST(cs_hole_after_escaped_brace_is_complete_issue1801) {
+    static const struct {
+        const char *src;
+        const char *call; /* made inside the hole */
+    } cases[] = {
+        /* the reported shapes: a string literal in the hole */
+        {CS_1801_STATEMENT("return $@\"HKLM\\Key\\{{{Head(\"x\")}}}\";"), "Head"},
+        {CS_1801_STATEMENT("return\n            $@\"HKLM\\Key\\{{{Head(\"x\")}}}\";"), "Head"},
+        {CS_1801_STATEMENT("return \"a\" +\n            $\"{{{Head(\", \")}}}\";"), "Head"},
+        {CS_1801_STATEMENT("return $\"a {{{Head(\"x\")}}} b\";"), "Head"},
+        {CS_1801_STATEMENT("return $\"{{{{{Head(\"x\")}}}}}\";"), "Head"},
+        {CS_1801_STATEMENT("return $\"{{{Tail(1)}}} {{{Head(\"x\")}}}\";"), "Head"},
+        /* no string literal: this parsed cleanly, but the call was gone */
+        {CS_1801_STATEMENT("return $\"{{{Tail(1)}}}\";"), "Tail"},
+        {CS_1801_STATEMENT("return $@\"{{{Tail(1)}}}\";"), "Tail"},
+        /* control: a hole with text between it and the escaped brace */
+        {CS_1801_STATEMENT("return $\"{{ {Head(\"x\")} }}\";"), "Head"},
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CBMFileResult *r = do_extract(cases[i].src, CBM_LANG_CSHARP, "M.cs");
+        ASSERT_NOT_NULL(r);
+        bool partial = r->parse_incomplete;
+        bool has_after = has_def(r, "AfterString");
+        bool has_call = has_call_named(r, cases[i].call);
+        if (partial || !has_after || !has_call) {
+            fprintf(stderr, "  case %zu: partial=%d ranges=%s after_def=%d %s_call=%d\n", i,
+                    partial, r->error_ranges ? r->error_ranges : "(none)", has_after, cases[i].call,
+                    has_call);
+            failures++;
+        }
+        cbm_free_result(r);
+    }
+    if (failures != 0) {
+        FAIL("an interpolation hole after an escaped brace must parse completely");
+    }
+    PASS();
+}
+
+/* GUARD: an even run of braces is escaped text only, so it opens no hole. */
+TEST(cs_escaped_braces_open_no_hole_issue1801) {
+    static const char *const sources[] = {
+        CS_1801_STATEMENT("return $\"{{Tail(1)}}\";"),
+        CS_1801_STATEMENT("return $\"{{{{Tail(1)}}}}\";"),
+        CS_1801_STATEMENT("return $@\"{{{{Tail(1)}}}}\";"),
+    };
+    for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); i++) {
+        CBMFileResult *r = do_extract(sources[i], CBM_LANG_CSHARP, "M.cs");
+        ASSERT_NOT_NULL(r);
+        bool partial = r->parse_incomplete;
+        bool has_call = has_call_named(r, "Tail");
+        cbm_free_result(r);
+        ASSERT_FALSE(partial);
+        ASSERT_FALSE(has_call);
+    }
+    PASS();
+}
+
 /* ── #2078: every file is parsed as if it ended with a newline ───────────────
  *
  * Several grammars need a line terminator that a file's last line may simply
@@ -3488,6 +3563,8 @@ SUITE(parse_coverage) {
     RUN_TEST(cs_collection_expression_in_conditional_is_complete_issue1748);
     RUN_TEST(cs_calls_inside_collection_expression_extracted_issue1748);
     RUN_TEST(cs_malformed_conditional_remains_partial_issue1748);
+    RUN_TEST(cs_hole_after_escaped_brace_is_complete_issue1801);
+    RUN_TEST(cs_escaped_braces_open_no_hole_issue1801);
     RUN_TEST(markdown_unterminated_last_line_is_clean_issue2078);
     RUN_TEST(markdown_terminated_last_line_controls_unchanged_issue2078);
     RUN_TEST(code_without_final_newline_extracts_identically_issue2078);

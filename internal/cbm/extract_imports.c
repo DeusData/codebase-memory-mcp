@@ -40,11 +40,13 @@ static void parse_dart_imports(CBMExtractCtx *ctx);
 static void parse_haskell_imports(CBMExtractCtx *ctx);
 static void parse_zig_imports(CBMExtractCtx *ctx);
 static void parse_generic_imports(CBMExtractCtx *ctx, const char *node_type);
+static void parse_perl_imports(CBMExtractCtx *ctx);
 static void parse_wolfram_imports(CBMExtractCtx *ctx);
 static void parse_php_imports(CBMExtractCtx *ctx);
 static void parse_csharp_imports(CBMExtractCtx *ctx);
 static void parse_visual_basic_imports(CBMExtractCtx *ctx);
 static void parse_spec_imports(CBMExtractCtx *ctx);
+static void parse_julia_imports(CBMExtractCtx *ctx);
 static void parse_hare_imports(CBMExtractCtx *ctx);
 static void parse_pascal_imports(CBMExtractCtx *ctx);
 static void parse_powershell_imports(CBMExtractCtx *ctx);
@@ -142,8 +144,157 @@ static const char *python_join_from_import(CBMArena *a, const char *module, cons
 // --- Go imports ---
 // import_declaration -> import_spec_list -> import_spec -> (name, path)
 
+/* `m/store/v2`: the folder `store` and the version `v2`. False for any other
+ * path, also when the folder cannot be a package identifier. */
+static bool go_split_version(CBMArena *a, const char *path, const char **folder,
+                             const char **version) {
+    const char *slash = strrchr(path, '/');
+    if (!slash || slash == path || slash[1] != 'v' || slash[2] < '2' || slash[2] > '9') {
+        return false;
+    }
+    const char *end = slash + 2;
+    while (*end >= '0' && *end <= '9') {
+        end++;
+    }
+    const char *parent = slash;
+    while (parent > path && parent[-1] != '/') {
+        parent--;
+    }
+    bool valid = *end == '\0' && parent < slash &&
+                 ((*parent >= 'a' && *parent <= 'z') || (*parent >= 'A' && *parent <= 'Z') ||
+                  *parent == '_');
+    for (const char *p = parent + SKIP_ONE; valid && p < slash; p++) {
+        valid = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ||
+                *p == '_';
+    }
+    if (valid) {
+        *folder = cbm_arena_strndup(a, parent, (size_t)(slash - parent));
+        *version = slash + SKIP_ONE;
+    }
+    return valid && *folder;
+}
+
+/* An import `m/store/v2` without a name of its own. */
+typedef struct GoVersionImport {
+    const char *folder;
+    const char *version;
+    struct GoVersionImport *next;
+} GoVersionImport;
+
+/* The names of a Go file: `written` holds each x of an `x.y`, `declared` what the
+ * file declares itself, a variable or an import. Both NULL until read. */
+typedef struct {
+    CBMHashTable *written;
+    CBMHashTable *declared;
+    GoVersionImport *imports;
+} GoFileNames;
+
+static void go_add_name(CBMExtractCtx *ctx, CBMHashTable *set, TSNode node) {
+    const char *kind = ts_node_is_null(node) ? "" : ts_node_type(node);
+    if (strcmp(kind, "identifier") == 0 || strcmp(kind, "type_identifier") == 0 ||
+        strcmp(kind, "package_identifier") == 0) {
+        const char *name = cbm_node_text(ctx->arena, node, ctx->source);
+        if (name && !cbm_ht_get(set, name)) {
+            cbm_ht_set(set, name, (void *)name);
+        }
+    }
+}
+
+static void go_add_version_import(CBMExtractCtx *ctx, GoFileNames *names, TSNode spec) {
+    CBMArena *a = ctx->arena;
+    TSNode path_node = ts_node_child_by_field_name(spec, TS_FIELD("path"));
+    GoVersionImport *imp = (GoVersionImport *)cbm_arena_alloc(a, sizeof(*imp));
+    if (!imp || ts_node_is_null(path_node) ||
+        !ts_node_is_null(ts_node_child_by_field_name(spec, TS_FIELD("name")))) {
+        return;
+    }
+    const char *path = strip_quotes(a, cbm_node_text(a, path_node, ctx->source));
+    if (path && go_split_version(a, path, &imp->folder, &imp->version)) {
+        imp->next = names->imports;
+        names->imports = imp;
+    }
+}
+
+static void go_add_node_names(CBMExtractCtx *ctx, GoFileNames *names, TSNode node,
+                              const char *field) {
+    const char *kind = ts_node_type(node);
+    TSNode list = {0};
+    if (strcmp(kind, "selector_expression") == 0) {
+        go_add_name(ctx, names->written, ts_node_child_by_field_name(node, TS_FIELD("operand")));
+    } else if (strcmp(kind, "qualified_type") == 0) {
+        go_add_name(ctx, names->written, ts_node_child_by_field_name(node, TS_FIELD("package")));
+    } else if (strcmp(kind, "import_spec") == 0) {
+        go_add_version_import(ctx, names, node);
+    } else if (field && strcmp(field, "name") == 0) {
+        go_add_name(ctx, names->declared, node);
+    } else if (strcmp(kind, "short_var_declaration") == 0 || strcmp(kind, "range_clause") == 0 ||
+               strcmp(kind, "receive_statement") == 0) {
+        list = ts_node_child_by_field_name(node, TS_FIELD("left"));
+    } else if (strcmp(kind, "type_switch_statement") == 0) {
+        list = ts_node_child_by_field_name(node, TS_FIELD("alias"));
+    }
+    uint32_t count = ts_node_is_null(list) ? 0 : ts_node_named_child_count(list);
+    for (uint32_t i = 0; i < count; i++) {
+        go_add_name(ctx, names->declared, ts_node_named_child(list, i));
+    }
+}
+
+/* The tree and not the text: a comment and a string write no name. */
+static void go_read_names(CBMExtractCtx *ctx, GoFileNames *names) {
+    names->written = cbm_ht_create(CBM_SZ_64);
+    names->declared = cbm_ht_create(CBM_SZ_64);
+    if (!names->written || !names->declared) {
+        return;
+    }
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    bool more = true;
+    while (more) {
+        go_add_node_names(ctx, names, ts_tree_cursor_current_node(&cursor),
+                          ts_tree_cursor_current_field_name(&cursor));
+        more = ts_tree_cursor_goto_first_child(&cursor);
+        while (!more) {
+            more = ts_tree_cursor_goto_next_sibling(&cursor);
+            if (!more && !ts_tree_cursor_goto_parent(&cursor)) {
+                break;
+            }
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    /* An import whose folder is not written is named by its version. */
+    for (const GoVersionImport *imp = names->imports; imp; imp = imp->next) {
+        if (!cbm_ht_get(names->written, imp->folder)) {
+            cbm_ht_set(names->declared, imp->version, (void *)imp->version);
+        }
+    }
+}
+
+/* A semantic-import version suffix (`/v2`, `/v3`, ...) versions the module;
+ * it is not the package identifier used by Go source. Prefer the preceding
+ * path component when it is a plausible package identifier. This is the same
+ * conventional fallback used when the target package clause is unavailable;
+ * an explicit import name remains authoritative in parse_go_import_spec.
+ * A package can be named `v2` as well (`k8s.io/api/autoscaling/v2`), and the file
+ * says so: Go refuses an unused import, so a file that writes `v2.X` and never
+ * `autoscaling.X` names it v2. One that writes both does too (`autoscaling` is a
+ * variable), unless v2 is declared: a variable, or another import named v2. */
+static const char *go_import_local_name(CBMExtractCtx *ctx, const char *path, GoFileNames *names) {
+    const char *folder = NULL;
+    const char *version = NULL;
+    if (!go_split_version(ctx->arena, path, &folder, &version)) {
+        return path_last(ctx->arena, path);
+    }
+    if (!names->written) {
+        go_read_names(ctx, names);
+    }
+    if (!names->written || !names->declared || !cbm_ht_get(names->written, version)) {
+        return folder;
+    }
+    bool folder_named = cbm_ht_get(names->written, folder) && cbm_ht_get(names->declared, version);
+    return folder_named ? folder : version;
+}
+
 // Parse a single Go import_spec node.
-static void parse_go_import_spec(CBMExtractCtx *ctx, TSNode spec) {
+static void parse_go_import_spec(CBMExtractCtx *ctx, TSNode spec, GoFileNames *names) {
     CBMArena *a = ctx->arena;
     TSNode path_node = ts_node_child_by_field_name(spec, TS_FIELD("path"));
     if (ts_node_is_null(path_node)) {
@@ -168,8 +319,8 @@ static void parse_go_import_spec(CBMExtractCtx *ctx, TSNode spec) {
     }
 
     TSNode name_node = ts_node_child_by_field_name(spec, TS_FIELD("name"));
-    const char *local_name =
-        !ts_node_is_null(name_node) ? cbm_node_text(a, name_node, ctx->source) : path_last(a, path);
+    const char *local_name = !ts_node_is_null(name_node) ? cbm_node_text(a, name_node, ctx->source)
+                                                         : go_import_local_name(ctx, path, names);
 
     CBMImport imp = {.local_name = local_name, .module_path = path};
     cbm_imports_push(&ctx->result->imports, a, imp);
@@ -181,6 +332,7 @@ static void parse_go_imports(CBMExtractCtx *ctx) {
         ts_tree_cursor_delete(&cursor);
         return;
     }
+    GoFileNames names = {0};
     do {
         TSNode decl = ts_tree_cursor_current_node(&cursor);
         if (strcmp(ts_node_type(decl), "import_declaration") != 0) {
@@ -192,18 +344,20 @@ static void parse_go_imports(CBMExtractCtx *ctx) {
             TSNode child = ts_node_child(decl, j);
             const char *ck = ts_node_type(child);
             if (strcmp(ck, "import_spec") == 0) {
-                parse_go_import_spec(ctx, child);
+                parse_go_import_spec(ctx, child, &names);
             } else if (strcmp(ck, "import_spec_list") == 0) {
                 uint32_t sc = ts_node_child_count(child);
                 for (uint32_t k = 0; k < sc; k++) {
                     TSNode spec = ts_node_child(child, k);
                     if (strcmp(ts_node_type(spec), "import_spec") == 0) {
-                        parse_go_import_spec(ctx, spec);
+                        parse_go_import_spec(ctx, spec, &names);
                     }
                 }
             }
         }
     } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    cbm_ht_free(names.written);
+    cbm_ht_free(names.declared);
     ts_tree_cursor_delete(&cursor);
 }
 
@@ -231,33 +385,23 @@ static void emit_py_aliased_import(CBMExtractCtx *ctx, TSNode child, const char 
 }
 
 // Process a single Python import_statement node (import X, import X as Y).
+// `import a, b as c` gives every module the `name` field, so walk all the
+// children: ts_node_child_by_field_name would return only the first one.
 static void process_py_import_stmt(CBMExtractCtx *ctx, TSNode node) {
     CBMArena *a = ctx->arena;
-    TSNode name_node = ts_node_child_by_field_name(node, TS_FIELD("name"));
-    if (ts_node_is_null(name_node)) {
-        uint32_t nc = ts_node_child_count(node);
-        for (uint32_t j = 0; j < nc; j++) {
-            TSNode child = ts_node_child(node, j);
-            const char *ck = ts_node_type(child);
-            if (strcmp(ck, "dotted_name") == 0 || strcmp(ck, "identifier") == 0) {
-                char *mod = cbm_node_text(a, child, ctx->source);
-                if (mod && mod[0]) {
-                    CBMImport imp = {.local_name = python_import_root(a, mod), .module_path = mod};
-                    cbm_imports_push(&ctx->result->imports, a, imp);
-                }
-            } else if (strcmp(ck, "aliased_import") == 0) {
-                emit_py_aliased_import(ctx, child, NULL);
+    uint32_t nc = ts_node_child_count(node);
+    for (uint32_t j = 0; j < nc; j++) {
+        TSNode child = ts_node_child(node, j);
+        const char *ck = ts_node_type(child);
+        if (strcmp(ck, "dotted_name") == 0 || strcmp(ck, "identifier") == 0) {
+            char *mod = cbm_node_text(a, child, ctx->source);
+            if (mod && mod[0]) {
+                CBMImport imp = {.local_name = python_import_root(a, mod), .module_path = mod};
+                cbm_imports_push(&ctx->result->imports, a, imp);
             }
-        }
-    } else if (strcmp(ts_node_type(name_node), "aliased_import") == 0) {
-        /* `import util as u` — the import_statement's `name` field points at the
-         * aliased_import; extract its real module name (not "util as u"). */
-        emit_py_aliased_import(ctx, name_node, NULL);
-    } else {
-        char *mod = cbm_node_text(a, name_node, ctx->source);
-        if (mod && mod[0]) {
-            CBMImport imp = {.local_name = python_import_root(a, mod), .module_path = mod};
-            cbm_imports_push(&ctx->result->imports, a, imp);
+        } else if (strcmp(ck, "aliased_import") == 0) {
+            /* `import util as u`: take the real module name, not "util as u". */
+            emit_py_aliased_import(ctx, child, NULL);
         }
     }
 }
@@ -3730,6 +3874,60 @@ static void parse_generic_imports(CBMExtractCtx *ctx, const char *node_type) {
     ts_tree_cursor_delete(&cursor);
 }
 
+// --- Perl imports ---
+
+/* `require My::Other` and `require 'My/Other.pm'`: a module or file known from
+ * the text. `require $class`, an interpolated string and `require 5.010` are
+ * none. */
+static void perl_require_import(CBMExtractCtx *ctx, TSNode node) {
+    CBMArena *a = ctx->arena;
+    if (ts_node_named_child_count(node) == 0) {
+        return;
+    }
+    TSNode arg = ts_node_named_child(node, 0);
+    const char *kind = ts_node_type(arg);
+    bool quoted = strstr(kind, "string_literal") != NULL;
+    if (!quoted && strcmp(kind, "bareword") != 0) {
+        return;
+    }
+    char *path = strip_quotes(a, cbm_node_text(a, arg, ctx->source));
+    if (!path || !path[0] || (quoted && strpbrk(path, "$@\\"))) {
+        return;
+    }
+    /* The name bound is the module's last part: Other for My/Other.pm. */
+    const char *slash = strrchr(path, '/');
+    char *local = cbm_arena_strdup(a, slash ? slash + SKIP_ONE : path_last(a, path));
+    char *dot = quoted && local ? strrchr(local, '.') : NULL;
+    if (dot && dot != local) {
+        *dot = '\0';
+    }
+    CBMImport imp = {.local_name = local, .module_path = path};
+    cbm_imports_push(&ctx->result->imports, a, imp);
+}
+
+/* `use` and `require`, at any depth: `package Foo { use Bar; }`, a `require`
+ * in a sub or behind a condition. */
+static void parse_perl_imports(CBMExtractCtx *ctx) {
+    TSNodeStack stack;
+    ts_nstack_init(&stack, ctx, CBM_SZ_512);
+    ts_nstack_push(&stack, ctx->root);
+    while (stack.count > 0) {
+        TSNode node = ts_nstack_pop(&stack);
+        const char *kind = ts_node_type(node);
+        if (strcmp(kind, "use_statement") == 0) {
+            if (!try_generic_path_fields(ctx, node)) {
+                generic_import_from_text(ctx, node);
+            }
+            continue;
+        }
+        if (strcmp(kind, "require_expression") == 0) {
+            perl_require_import(ctx, node);
+            continue;
+        }
+        ts_nstack_push_children(&stack, node);
+    }
+}
+
 // --- Scala imports ---
 
 static char *scala_trim_span(CBMArena *a, const char *start, const char *end) {
@@ -3964,6 +4162,7 @@ static void parse_scala_imports(CBMExtractCtx *ctx) {
 //
 // The header's text runs to the end of the line, comments included
 // (`import a.B // why`): they go, and a run of blanks (`a.B   as  C`) is one.
+// An alias (`import a.B as C`) binds C to the path a.B.
 static void extract_one_import_header(CBMExtractCtx *ctx, TSNode header) {
     if (try_generic_path_fields(ctx, header)) {
         return;
@@ -3986,7 +4185,13 @@ static void extract_one_import_header(CBMExtractCtx *ctx, TSNode header) {
     if (n > strlen("import ") && strncmp(text, "import ", strlen("import ")) == 0) {
         text[n] = '\0';
         text += strlen("import ");
-        CBMImport imp = {.local_name = path_last(ctx->arena, text), .module_path = text};
+        char *as = strstr(text, " as ");
+        const char *local = as ? as + strlen(" as ") : NULL;
+        if (as) {
+            *as = '\0';
+        }
+        CBMImport imp = {.local_name = local ? local : path_last(ctx->arena, text),
+                         .module_path = text};
         cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
     }
 }
@@ -4069,6 +4274,24 @@ static void parse_dart_imports(CBMExtractCtx *ctx) {
 // only scanned root children for "import", missing the container -> 0 imports.
 // Descend into `imports` (and accept a root-level `import`) and reuse the generic
 // path extractors, which pick up the "module" field.
+//
+// `import qualified Data.Map as M` binds M, not Map: the `alias` field is the
+// local name of the module.
+static void haskell_record_import(CBMExtractCtx *ctx, TSNode node) {
+    TSNode module = ts_node_child_by_field_name(node, TS_FIELD("module"));
+    TSNode alias = ts_node_child_by_field_name(node, TS_FIELD("alias"));
+    if (ts_node_is_null(module) || ts_node_is_null(alias)) {
+        extract_one_import_header(ctx, node);
+        return;
+    }
+    char *path = cbm_node_text(ctx->arena, module, ctx->source);
+    char *local = cbm_node_text(ctx->arena, alias, ctx->source);
+    if (path && path[0] && local && local[0]) {
+        CBMImport imp = {.local_name = local, .module_path = path};
+        cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+    }
+}
+
 static void parse_haskell_imports(CBMExtractCtx *ctx) {
     TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
     if (!ts_tree_cursor_goto_first_child(&cursor)) {
@@ -4079,13 +4302,13 @@ static void parse_haskell_imports(CBMExtractCtx *ctx) {
         TSNode node = ts_tree_cursor_current_node(&cursor);
         const char *kind = ts_node_type(node);
         if (strcmp(kind, "import") == 0) {
-            extract_one_import_header(ctx, node);
+            haskell_record_import(ctx, node);
         } else if (strcmp(kind, "imports") == 0) {
             uint32_t nc = ts_node_child_count(node);
             for (uint32_t j = 0; j < nc; j++) {
                 TSNode child = ts_node_child(node, j);
                 if (strcmp(ts_node_type(child), "import") == 0) {
-                    extract_one_import_header(ctx, child);
+                    haskell_record_import(ctx, child);
                 }
             }
         }
@@ -4326,49 +4549,59 @@ static void parse_php_imports(CBMExtractCtx *ctx) {
 // generic path-field extractor wrongly returns the alias `F`, so we instead
 // take the LAST qualified_name/identifier (the real namespace/type), and use
 // the `name` field as local_name when present.
-static void parse_csharp_imports(CBMExtractCtx *ctx) {
+static void csharp_record_using(CBMExtractCtx *ctx, TSNode node) {
     CBMArena *a = ctx->arena;
-    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
-    if (!ts_tree_cursor_goto_first_child(&cursor)) {
-        ts_tree_cursor_delete(&cursor);
+    TSNode alias = ts_node_child_by_field_name(node, TS_FIELD("name"));
+    TSNode path_node = node;
+    bool found = false;
+    uint32_t nc = ts_node_named_child_count(node);
+    for (int i = (int)nc - 1; i >= 0; i--) {
+        TSNode c = ts_node_named_child(node, (uint32_t)i);
+        if (!ts_node_is_null(alias) && ts_node_eq(c, alias)) {
+            continue;
+        }
+        const char *ck = ts_node_type(c);
+        if (strcmp(ck, "qualified_name") == 0 || strcmp(ck, "identifier") == 0 ||
+            strcmp(ck, "member_access_expression") == 0 || strcmp(ck, "name") == 0) {
+            path_node = c;
+            found = true;
+            break;
+        }
+    }
+    char *path = found ? cbm_node_text(a, path_node, ctx->source) : NULL;
+    if (!path || !path[0]) {
+        // Fallback to text stripping (handles `using static X;`).
+        if (!try_generic_path_fields(ctx, node)) {
+            generic_import_from_text(ctx, node);
+        }
         return;
     }
-    do {
-        TSNode node = ts_tree_cursor_current_node(&cursor);
-        if (strcmp(ts_node_type(node), "using_directive") != 0) {
-            continue;
-        }
-        // Find the right-most qualified_name / identifier (the namespace/type),
-        // which is the import target even in the alias form `using F = X;`.
-        TSNode path_node = node;
-        bool found = false;
-        uint32_t nc = ts_node_named_child_count(node);
-        for (int i = (int)nc - 1; i >= 0; i--) {
-            TSNode c = ts_node_named_child(node, (uint32_t)i);
-            const char *ck = ts_node_type(c);
-            if (strcmp(ck, "qualified_name") == 0 || strcmp(ck, "identifier") == 0 ||
-                strcmp(ck, "member_access_expression") == 0 || strcmp(ck, "name") == 0) {
-                path_node = c;
-                found = true;
-                break;
+    const char *local =
+        !ts_node_is_null(alias) ? cbm_node_text(a, alias, ctx->source) : path_last(a, path);
+    CBMImport imp = {.local_name = local, .module_path = path};
+    cbm_imports_push(&ctx->result->imports, a, imp);
+}
+
+// Using directives sit at the top level or in a block-scoped namespace's
+// declaration_list (`namespace N { using X; }`), so descend into those.
+static void csharp_walk_usings(CBMExtractCtx *ctx, TSNode parent) {
+    uint32_t nc = ts_node_named_child_count(parent);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode node = ts_node_named_child(parent, i);
+        const char *kind = ts_node_type(node);
+        if (strcmp(kind, "using_directive") == 0) {
+            csharp_record_using(ctx, node);
+        } else if (strcmp(kind, "namespace_declaration") == 0) {
+            TSNode body = ts_node_child_by_field_name(node, TS_FIELD("body"));
+            if (!ts_node_is_null(body)) {
+                csharp_walk_usings(ctx, body);
             }
         }
-        char *path = found ? cbm_node_text(a, path_node, ctx->source) : NULL;
-        if (!path || !path[0]) {
-            // Fallback to text stripping (handles `using static X;`).
-            if (!try_generic_path_fields(ctx, node)) {
-                generic_import_from_text(ctx, node);
-            }
-            continue;
-        }
-        // Alias name, if any.
-        TSNode alias = ts_node_child_by_field_name(node, TS_FIELD("alias"));
-        const char *local =
-            !ts_node_is_null(alias) ? cbm_node_text(a, alias, ctx->source) : path_last(a, path);
-        CBMImport imp = {.local_name = local, .module_path = path};
-        cbm_imports_push(&ctx->result->imports, a, imp);
-    } while (ts_tree_cursor_goto_next_sibling(&cursor));
-    ts_tree_cursor_delete(&cursor);
+    }
+}
+
+static void parse_csharp_imports(CBMExtractCtx *ctx) {
+    csharp_walk_usings(ctx, ctx->root);
 }
 
 // --- VB.NET imports ---
@@ -4449,6 +4682,83 @@ static void parse_spec_imports(CBMExtractCtx *ctx) {
         }
     } while (ts_tree_cursor_goto_next_sibling(&cursor));
     ts_tree_cursor_delete(&cursor);
+}
+
+// --- Julia imports ---
+// `using A, B` and `import C: d, e` list several names in one statement:
+// tree-sitter-julia gives each module its own identifier/import_path child, an
+// `X as Y` an import_alias, and `M: a, b` a selected_import whose first child
+// is the module and the rest the names it binds. Each name is its own import
+// (`C: d` binds d with the path C.d, as a Python `from C import d` does).
+// The spec's other import kinds keep the generic text handling.
+static bool julia_import_name(CBMExtractCtx *ctx, TSNode node, const char **path,
+                              const char **local) {
+    CBMArena *a = ctx->arena;
+    if (strcmp(ts_node_type(node), "import_alias") == 0) {
+        if (ts_node_named_child_count(node) < PAIR_LEN) {
+            return false;
+        }
+        *path = cbm_node_text(a, ts_node_named_child(node, 0), ctx->source);
+        *local = cbm_node_text(a, ts_node_named_child(node, SKIP_ONE), ctx->source);
+    } else {
+        *path = cbm_node_text(a, node, ctx->source);
+        *local = *path ? path_last(a, *path) : NULL;
+    }
+    return *path && (*path)[0] && *local && (*local)[0];
+}
+
+static void julia_push_import(CBMExtractCtx *ctx, TSNode stmt, const char *path,
+                              const char *local) {
+    CBMImport imp = {.local_name = local, .module_path = path};
+    imp.start_byte = ts_node_start_byte(stmt);
+    cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+}
+
+static void julia_record_import(CBMExtractCtx *ctx, TSNode stmt) {
+    CBMArena *a = ctx->arena;
+    uint32_t nc = ts_node_named_child_count(stmt);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode child = ts_node_named_child(stmt, i);
+        const char *path = NULL;
+        const char *local = NULL;
+        if (strcmp(ts_node_type(child), "selected_import") != 0) {
+            if (julia_import_name(ctx, child, &path, &local)) {
+                julia_push_import(ctx, stmt, path, local);
+            }
+            continue;
+        }
+        uint32_t sc = ts_node_named_child_count(child);
+        char *mod = sc > 0 ? cbm_node_text(a, ts_node_named_child(child, 0), ctx->source) : NULL;
+        if (!mod || !mod[0]) {
+            continue;
+        }
+        for (uint32_t k = SKIP_ONE; k < sc; k++) {
+            if (julia_import_name(ctx, ts_node_named_child(child, k), &path, &local)) {
+                julia_push_import(ctx, stmt, python_join_from_import(a, mod, path), local);
+            }
+        }
+    }
+}
+
+static void parse_julia_imports(CBMExtractCtx *ctx) {
+    const CBMLangSpec *spec = cbm_lang_spec(ctx->language);
+    uint32_t nc = ts_node_named_child_count(ctx->root);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode node = ts_node_named_child(ctx->root, i);
+        const char *kind = ts_node_type(node);
+        if (strcmp(kind, "using_statement") == 0 || strcmp(kind, "import_statement") == 0) {
+            julia_record_import(ctx, node);
+        } else if (spec && spec->import_node_types &&
+                   spec_type_matches(spec->import_node_types, kind)) {
+            int first = ctx->result->imports.count;
+            if (!try_generic_path_fields(ctx, node)) {
+                generic_import_from_text(ctx, node);
+            }
+            for (int k = first; k < ctx->result->imports.count; k++) {
+                ctx->result->imports.items[k].start_byte = ts_node_start_byte(node);
+            }
+        }
+    }
 }
 
 // --- Embedded-language structure and imports ---
@@ -4627,6 +4937,7 @@ static void parse_one_embedded_block(CBMExtractCtx *ctx, TSNode content,
         .root = ts_tree_root_node(tree),
         .macro_table = ctx->macro_table,
         .return_type_table = ctx->return_type_table,
+        .js_callback_names = ctx->js_callback_names,
     };
     cbm_extract_definitions_without_module(&sub_ctx);
     walk_es_imports(&sub_ctx, sub_ctx.root);
@@ -5265,9 +5576,16 @@ static void parse_embedded_imports(CBMExtractCtx *ctx) {
     if (!spec || !spec->embedded_imports) {
         return;
     }
+    /* The programs of a page are one module, whichever entry finds them, so the
+     * names of object members count over all of them (cbm.h
+     * CBM_JS_CALLBACK_QN_SUFFIX). */
+    CBMHashTable *names = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, CBM_SZ_16);
+    ctx->js_callback_names = names;
     for (const CBMEmbeddedLangSpec *e = spec->embedded_imports; e->script_node_type != NULL; e++) {
         parse_embedded_blocks(ctx, e);
     }
+    ctx->js_callback_names = NULL;
+    cbm_ht_free(names);
     if (ctx->language == CBM_LANG_SVELTE) {
         parse_svelte_markup_expressions(ctx);
     }
@@ -6792,7 +7110,7 @@ void cbm_extract_imports(CBMExtractCtx *ctx) {
         parse_css_imports(ctx);
         break;
     case CBM_LANG_PERL:
-        parse_generic_imports(ctx, "use_statement");
+        parse_perl_imports(ctx);
         break;
     case CBM_LANG_GROOVY:
         parse_generic_imports(ctx, "groovy_import");
@@ -6938,6 +7256,9 @@ void cbm_extract_imports(CBMExtractCtx *ctx) {
     case CBM_LANG_CFML:
         parse_embedded_imports(ctx);
         parse_cfml_imports(ctx);
+        break;
+    case CBM_LANG_JULIA:
+        parse_julia_imports(ctx);
         break;
     default:
         // Grammar-only languages with no dedicated parser: consume the
