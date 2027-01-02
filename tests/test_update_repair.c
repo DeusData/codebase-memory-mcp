@@ -1406,6 +1406,83 @@ TEST(update_repair_ts_signature_behind_an_index_parallel) {
     PASS();
 }
 
+/* TypeScript: an interface drops its own declaration of a method, and typed object literals in
+ * other files override the one of its base then, in a file that is not read again: one with the
+ * edited interface as its type, one behind an index, and one whose type only extends it. Two
+ * classes of the same file exchange their methods, so that a literal without an edge gets one.
+ * (A new signature makes the update a full index.) */
+#define UR_TYPES(own, real, fake)                                        \
+    "import { Root } from './root';\n"                                   \
+    "export interface Store extends Root {\n  load(): void;" own "\n}\n" \
+    "export class Real {\n  " real "() {}\n}\nexport class Fake {\n  " fake "() {}\n}\n"
+static const ur_file_t ts_literal_files[] = {
+    {"src/root.ts", "export interface Root {\n  save(): void;\n}\n"},
+    {"src/store.ts", UR_TYPES("\n  save(): void;", "run", "stop")},
+    {"src/lib/index.ts", "export { Store as Shop } from '../store';\n"},
+    {"src/sub.ts", "import { Store } from './store';\nexport interface Sub extends Store {\n"
+                   "  more(): void;\n}\n"},
+    {"src/lit.ts", "import { Store } from './store';\n"
+                   "export const lit: Store = {\n  save() {},\n  load() {},\n};\n"},
+    {"src/shop.ts", "import { Shop } from './lib';\n"
+                    "export const shop: Shop = {\n  save: () => {},\n};\n"},
+    {"src/far.ts", "import { Sub } from './sub';\n"
+                   "export const far: Sub = {\n  save() {},\n};\n"},
+    {"src/real.ts", "import { Real } from './store';\n"
+                    "export const real: Partial<Real> = {\n  stop() {},\n};\n"},
+};
+static const char *const ts_literal_wanted[] = {
+    "OVERRIDE urinc.src.lit.save>urinc.src.root.Root.save\n",
+    "OVERRIDE urinc.src.lit.load>urinc.src.store.Store.load\n",
+    "OVERRIDE urinc.src.shop.save>urinc.src.root.Root.save\n",
+    "OVERRIDE urinc.src.far.save>urinc.src.root.Root.save\n",
+    "OVERRIDE urinc.src.real.stop>urinc.src.store.Real.stop\n",
+    NULL};
+static const ur_case_t ts_literal_case = {ts_literal_files,
+                                          UR_COUNT(ts_literal_files),
+                                          "src/store.ts",
+                                          UR_TYPES("", "stop", "run"),
+                                          "src/pad%d.ts",
+                                          "export function pad%d(): number { return %d; }\n",
+                                          false,
+                                          ts_literal_wanted,
+                                          24};
+#undef UR_TYPES
+
+/* Only the file of the literal is read again: its type, and the interface that the type extends
+ * and that declares the method, stay as they are. */
+static const char *const ts_literal_kept_wanted[] = {
+    "OVERRIDE urinc.src.far.save>urinc.src.store.Store.save\n", NULL};
+static const ur_case_t ts_literal_kept_case = {
+    ts_literal_files,
+    UR_COUNT(ts_literal_files),
+    "src/far.ts",
+    "import { Sub } from './sub';\nexport const far: Sub = {\n  save() {\n    return;\n  },\n};\n",
+    "src/pad%d.ts",
+    "export function pad%d(): number { return %d; }\n",
+    false,
+    ts_literal_kept_wanted,
+    24};
+
+TEST(update_repair_ts_typed_literal_alone) {
+    ASSERT_TRUE(ur_case_run(&ts_literal_kept_case, false));
+    PASS();
+}
+
+TEST(update_repair_ts_typed_literal_alone_parallel) {
+    ASSERT_TRUE(ur_case_run(&ts_literal_kept_case, true));
+    PASS();
+}
+
+TEST(update_repair_ts_typed_literal) {
+    ASSERT_TRUE(ur_case_run(&ts_literal_case, false));
+    PASS();
+}
+
+TEST(update_repair_ts_typed_literal_parallel) {
+    ASSERT_TRUE(ur_case_run(&ts_literal_case, true));
+    PASS();
+}
+
 /* Of the saved edges out of a node only those of the types asked for stand in. */
 TEST(update_repair_saved_edges_stand_in_by_type) {
     cbm_gbuf_t *gb = cbm_gbuf_new("p", "/tmp");
@@ -1764,6 +1841,10 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_failed_import_load_rebuilds_parallel);
     RUN_TEST(update_repair_ts_signature_behind_an_index);
     RUN_TEST(update_repair_ts_signature_behind_an_index_parallel);
+    RUN_TEST(update_repair_ts_typed_literal);
+    RUN_TEST(update_repair_ts_typed_literal_parallel);
+    RUN_TEST(update_repair_ts_typed_literal_alone);
+    RUN_TEST(update_repair_ts_typed_literal_alone_parallel);
     RUN_TEST(update_repair_saved_edges_stand_in_by_type);
     RUN_TEST(update_repair_cpp);
     RUN_TEST(update_repair_cpp_parallel);

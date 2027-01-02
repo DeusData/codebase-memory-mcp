@@ -488,6 +488,13 @@ typedef struct CBMDefTypeFacts {
  * property. */
 #define CBM_PROP_SHARED_MEMBER "shared_member"
 
+/* extra_props key of a member of a typed TypeScript object literal: the types whose method
+ * of its name it implements, as written and joined by CBM_LITERAL_TYPES_AND ("Store",
+ * "ui.Panel & Store"). The semantic pass gives it its OVERRIDE edges; it is no base of a
+ * class, and no INHERITS or IMPLEMENTS edge comes from it. */
+#define CBM_PROP_LITERAL_TYPE "literal_type"
+#define CBM_LITERAL_TYPES_AND " & "
+
 /* extra_props key of the full proto name of a gRPC service ("shop.v1.Cart"),
  * on a .proto service that has a package and on what generated code declares for
  * one: in Go the client interface and Unimplemented<X>Server, in Python the
@@ -1977,6 +1984,9 @@ typedef struct {
     /* JS family: the functions of the file that are object members, by start
      * byte, once the definitions walk is done; allocated in `scratch`. */
     struct CBMJsCallback *js_callbacks;
+    /* The object literal met last and the type written for it (ts_note_literal_type). */
+    const void *ts_literal;
+    TSNode ts_literal_type;
     int js_callback_count;
     int js_callback_cap;
     /* A page with several script blocks: the names of the members met so far

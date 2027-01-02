@@ -18144,6 +18144,69 @@ TEST(pipeline_ts_crossfile_getter_chain_and_method_negative) {
     PASS();
 }
 
+/* An edge of `type` from `src` to `tgt` (QNs under `<project>.src.store.`)
+ * whose properties hold `fragment` (NULL: any). */
+static bool ts_store_edge(cbm_store_t *s, const char *project, const char *src, const char *tgt,
+                          const char *type, const char *fragment) {
+    char src_qn[512];
+    char tgt_qn[512];
+    snprintf(src_qn, sizeof(src_qn), "%s.src.store.%s", project, src);
+    snprintf(tgt_qn, sizeof(tgt_qn), "%s.src.store.%s", project, tgt);
+    cbm_node_t a = {0};
+    cbm_node_t b = {0};
+    bool found = false;
+    if (cbm_store_find_node_by_qn(s, project, src_qn, &a) == CBM_STORE_OK &&
+        cbm_store_find_node_by_qn(s, project, tgt_qn, &b) == CBM_STORE_OK) {
+        cbm_edge_t *edges = NULL;
+        int n = 0;
+        cbm_store_find_edges_by_source_type(s, a.id, type, &edges, &n);
+        for (int i = 0; i < n && !found; i++) {
+            found = edges[i].target_id == b.id &&
+                    (!fragment ||
+                     (edges[i].properties_json && strstr(edges[i].properties_json, fragment)));
+        }
+        cbm_store_free_edges(edges, n);
+    }
+    cbm_node_free_fields(&a);
+    cbm_node_free_fields(&b);
+    return found;
+}
+
+/* A member of an object literal assigned to a variable annotated with an
+ * interface OVERRIDEs the interface's method. */
+TEST(pipeline_ts_typed_literal_member_overrides) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_ts_iface_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "src/store.ts",
+                    "export interface Store {\n"
+                    "  saveUniqueKlm(x: number): void;\n"
+                    "}\n"
+                    "export const literal: Store = {\n"
+                    "  saveUniqueKlm(x: number) {},\n"
+                    "};\n");
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/ts_iface.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    bool literal_override =
+        ts_store_edge(s, project, "saveUniqueKlm", "Store.saveUniqueKlm", "OVERRIDE", NULL);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+
+    ASSERT_TRUE(literal_override);
+    PASS();
+}
+
 /* Issue #2297: a call through `import { foo as fooShared }` produced no CALLS
  * edge, so trace_path(foo, inbound) missed the caller. End to end through the
  * real pipeline: the renamed call, an app-local wrapper that shares the
@@ -38999,6 +39062,59 @@ static uint64_t ovr_match_work_for(int count, bool *all_bound) {
     free(ids);
     cbm_gbuf_free(gb);
     return work;
+}
+
+/* `count` literals of each of `types` types, which share one base: the work of matching their
+ * members, and whether each overrides the method of the base. */
+static uint64_t ovr_literal_work_for(int types, int count, bool *all_bound) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("test-proj", "/tmp/test");
+    const char *signature = "{\"generated\":\"signature\",\"typed_only\":\"true\"}";
+    int64_t base = cbm_gbuf_upsert_node(gb, "Interface", "Base", "p.Base", "p.ts", 1, 2, "{}");
+    int64_t run = cbm_gbuf_upsert_node(gb, "Method", "run", "p.Base.run", "p.ts", 1, 1, signature);
+    cbm_gbuf_insert_edge(gb, base, run, "DEFINES_METHOD", "{}");
+    cbm_literal_types_t literals = {0};
+    bool ok = true;
+    for (int i = 0; i < types * count; i++) {
+        int t = i % types;
+        char name[32];
+        char qn[64];
+        snprintf(name, sizeof(name), "T%d", t);
+        snprintf(qn, sizeof(qn), "p.T%d", t);
+        cbm_literal_type_t one = {0};
+        one.type = cbm_gbuf_upsert_node(gb, "Interface", name, qn, "p.ts", t, t, "{}");
+        cbm_gbuf_insert_edge(gb, one.type, base, "IMPLEMENTS", "{}");
+        snprintf(qn, sizeof(qn), "p.run#callback%d", i);
+        one.member = cbm_gbuf_upsert_node(gb, "Function", "run", qn, "p.ts", i, i,
+                                          "{\"typed_only\":\"true\"}");
+        ok = cbm_literal_types_add(&literals, &one, 1) && ok;
+    }
+    atomic_int cancelled = 0;
+    cbm_pipeline_ctx_t ctx = {
+        .project_name = "test-proj",
+        .repo_path = "/tmp/test",
+        .gbuf = gb,
+        .cancelled = &cancelled,
+    };
+    uint64_t start = cbm_test_override_match_work();
+    *all_bound = cbm_pipeline_override_literals(&ctx, &literals) == types * count && ok;
+    uint64_t work = cbm_test_override_match_work() - start;
+    cbm_literal_types_free(&literals);
+    cbm_gbuf_free(gb);
+    return work;
+}
+
+TEST(override_literal_work_is_linear) {
+    bool bound[3] = {false, false, false};
+    uint64_t one = ovr_literal_work_for(20, 20, &bound[0]);
+    uint64_t more_literals = ovr_literal_work_for(20, 40, &bound[1]);
+    uint64_t more_types = ovr_literal_work_for(40, 20, &bound[2]);
+    printf("  literal work %llu -> %llu (literals), %llu (types); linear 2, quadratic 4\n",
+           (unsigned long long)one, (unsigned long long)more_literals,
+           (unsigned long long)more_types);
+    ASSERT_TRUE(bound[0] && bound[1] && bound[2]);
+    ASSERT_LT(more_literals, one * 3);
+    ASSERT_LT(more_types, one * 3);
+    PASS();
 }
 
 TEST(override_match_work_is_linear_in_the_methods) {
@@ -66048,6 +66164,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_ts_crossfile_new_instance_method_call_issue1354);
     RUN_TEST(pipeline_ts_crossfile_field_type_method_call);
     RUN_TEST(pipeline_ts_crossfile_getter_chain_and_method_negative);
+    RUN_TEST(pipeline_ts_typed_literal_member_overrides);
     RUN_TEST(pipeline_ts_renamed_import_call_issue2297);
     RUN_TEST(pipeline_ts_param_property_injection_issue514);
     RUN_TEST(pipeline_python_receiver_suppresses_weak_method_edge);
@@ -66362,6 +66479,7 @@ SUITE(pipeline_b) {
     RUN_TEST(override_explicit_walks_to_nearest_declaring_ancestor);
     RUN_TEST(override_signature_rule_stays_in_its_language);
     RUN_TEST(override_match_work_is_linear_in_the_methods);
+    RUN_TEST(override_literal_work_is_linear);
     RUN_TEST(override_python_through_intermediate_class);
     RUN_TEST(python_crossfile_typed_field_calls_issue1277);
     RUN_TEST(python_crossfile_typed_field_calls_issue1277_parallel);

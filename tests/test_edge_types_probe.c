@@ -143,7 +143,7 @@ static int et_edge_present(const EtFile *files, int nfiles, const char *edge, in
     return got >= floor;
 }
 
-enum { ET_ROUTE_ASSERT_MAX = 16 };
+enum { ET_ROUTE_ASSERT_MAX = 32 };
 
 static cbm_store_t *et_index_parallel(EtProj *lp, const EtFile *meaningful, int n_mean);
 
@@ -227,7 +227,7 @@ static int et_routes_exact(const EtFile *files, int nfiles, const char **routes)
 
 /* Index meaningful[] plus PARALLEL_PAD_FILES trivial pad files to force the
  * parallel pipeline path (MIN_FILES_FOR_PARALLEL = 50). */
-enum { ET_PARALLEL_PAD = 52, ET_PAD_MAX = 68 /* 52 pad + 16 meaningful */ };
+enum { ET_PARALLEL_PAD = 52, ET_PAD_MAX = 84 /* 52 pad + 32 meaningful */ };
 
 static cbm_store_t *et_index_parallel(EtProj *lp, const EtFile *meaningful, int n_mean) {
     static char pad_name[ET_PARALLEL_PAD][48];
@@ -1003,6 +1003,144 @@ TEST(calls_jsx_not_of_a_class_beside_an_import) {
     ASSERT_TRUE(ok);
     PASS();
 }
+
+/* The OVERRIDE edges of a few files are exactly these, on both routes. */
+static int et_overrides(const EtFile *files, int n, const EtLink *want, int nwant) {
+    int ok = 1;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        EtProj lp;
+        cbm_store_t *store =
+            parallel ? et_index_parallel(&lp, files, n) : et_index_files(&lp, files, n);
+        ok = et_links_exact(store, lp.project, "OVERRIDE", NULL, want, nwant) && ok;
+        et_cleanup(&lp, store);
+    }
+    return ok;
+}
+
+#define ET_STORE                                                                         \
+    {"root.ts", "export interface Root { open(): void; }\n"},                            \
+        {"store.ts",                                                                     \
+         "import { Root } from './root';\n"                                              \
+         "export interface Store extends Root { save(x: any): void; load?(): any; }\n"}, \
+        {"other.ts", "export interface Other { save(x: any): void; }\n"},                \
+        {"ui/index.ts", "export { Store as Shop } from '../store';\n"}
+#define ET_SAVE "{ save(x) {} }"
+#define ET_TYPES "import { Store } from './store';\nimport { Other } from './other';\n"
+
+/* `const s: Store = { save() {} }`: the members of a typed literal override the methods of the
+ * type, wherever it is written for the literal itself. */
+TEST(override_ts_typed_literal) {
+    static const EtFile files[] = {
+        ET_STORE,
+        {"plain.ts",
+         ET_TYPES "const a: Store = { save: (x) => {}, load() { return 1; }, open() {} };\n"},
+        {"renamed.ts", "import { Store as S } from './store';\nconst a: S = " ET_SAVE ";\n"},
+        {"behind.ts", "import { Shop } from './ui';\nconst a: Shop = " ET_SAVE ";\n"},
+        {"spaces.ts", "import * as L from './store';\nconst a: L.Store = " ET_SAVE ";\n"},
+        {"satisfied.ts", ET_TYPES "const a = " ET_SAVE " as const satisfies Store;\n"},
+        {"cast.ts", ET_TYPES "const a = " ET_SAVE " as unknown as Store;\n"},
+        {"constant.ts", ET_TYPES "const a: Store = (" ET_SAVE ") as const;\n"},
+        {"wrapped.ts", ET_TYPES
+         "const a: Readonly<Required<Partial<Readonly<Partial<Required<Store>>>>>> = " ET_SAVE
+         ";\n"},
+        {"nullable.ts", ET_TYPES "const a: null | string | Store = " ET_SAVE ";\n"},
+        {"both.ts", ET_TYPES "const a: Store & (Other | null) = " ET_SAVE ";\n"},
+        {"made.ts", ET_TYPES "export function make(): Store { if (x) { return " ET_SAVE "; } }\n"},
+        {"arrow.ts", ET_TYPES "const make = async (): Promise<Store> => (" ET_SAVE ");\n"},
+        {"default.ts", ET_TYPES "export function f(s: Store = " ET_SAVE ") {}\n"},
+    };
+    static const EtLink want[] = {
+        {"plain.ts", "save", "store.ts", "save"},     {"plain.ts", "load", "store.ts", "load"},
+        {"plain.ts", "open", "root.ts", "open"},      {"renamed.ts", "save", "store.ts", "save"},
+        {"behind.ts", "save", "store.ts", "save"},    {"spaces.ts", "save", "store.ts", "save"},
+        {"satisfied.ts", "save", "store.ts", "save"}, {"cast.ts", "save", "store.ts", "save"},
+        {"constant.ts", "save", "store.ts", "save"},  {"wrapped.ts", "save", "store.ts", "save"},
+        {"nullable.ts", "save", "store.ts", "save"},  {"both.ts", "save", "store.ts", "save"},
+        {"both.ts", "save", "other.ts", "save"},      {"made.ts", "save", "store.ts", "save"},
+        {"arrow.ts", "save", "store.ts", "save"},     {"default.ts", "save", "store.ts", "save"},
+    };
+    ASSERT_TRUE(et_overrides(files, ET_COUNT(files), want, ET_COUNT(want)));
+    PASS();
+}
+
+/* No type, no edge: an untyped literal, one whose type stands elsewhere (inside another
+ * literal, in a list, in a call), a type that the file neither declares nor imports, one of two
+ * types, a function that stands elsewhere, a member that Omit or Pick leaves out or may leave out,
+ * and one whose node is that of another function of its name. */
+TEST(override_ts_literal_without_its_type) {
+    static const EtFile files[] = {
+        ET_STORE,
+        {"keys.ts", "export type Keys = 'save';\n"},
+        {"far.ts", "export interface ProxyHandler { get(): void; }\n"},
+        {"untyped.ts", ET_TYPES "const a = " ET_SAVE ";\nuse(" ET_SAVE ");\n"},
+        {"inner.ts", ET_TYPES "const a: Store = { inner: " ET_SAVE " };\n"},
+        {"body.ts", ET_TYPES "const a: Store = { other() { const b = " ET_SAVE "; } };\n"},
+        {"list.ts",
+         ET_TYPES "const a: Store[] = [" ET_SAVE "];\nconst b: Store = freeze(" ET_SAVE ");\n"},
+        {"record.ts", ET_TYPES "const a: Record<string, () => void> = " ET_SAVE ";\n"},
+        {"platform.ts", "const a: ProxyHandler = { get() {} };\n"},
+        {"package.ts", "import { Store } from '@x/ui';\nconst a: Store = " ET_SAVE ";\n"},
+        {"short.ts", ET_TYPES "function save(x: any) {}\nconst a: Store = { save };\n"
+                              "const b: Store = { open: save };\n"},
+        {"union.ts", ET_TYPES "const a: Store | Other = " ET_SAVE ";\n"},
+        {"omit.ts", ET_TYPES "const a: Omit<Store, 'x' | \"save\"> = " ET_SAVE ";\n"},
+        {"shared.ts", ET_TYPES "function f(): Store {\n  return { save(x) { save(x); } };\n"
+                               "  function save(x: any) {}\n}\n"},
+        {"pick.ts", ET_TYPES "const a: Pick<Store, 'load'> = " ET_SAVE ";\n"},
+        {"alias.ts",
+         ET_TYPES "import { Keys } from './keys';\nconst a: Omit<Store, Keys> = " ET_SAVE
+                  ";\nconst b: Pick<Store, 'x' | Keys> = " ET_SAVE ";\n"},
+        {"promise.ts",
+         ET_TYPES "function f(): Promise<Store> { return " ET_SAVE "; }\n"
+                  "function* g(): Generator<Store> { return " ET_SAVE "; }\n"
+                  "function h(): Store { return with(() => { return " ET_SAVE "; }); }\n"
+                  "function i(): Store { function* j() { return " ET_SAVE "; } }\n"
+                  "function* k(): Store { return " ET_SAVE "; }\n"},
+        {"left.ts", ET_TYPES "const a: Omit<Store, 'load'> = " ET_SAVE ";\n"
+                             "const b: Pick<Other, 'x' | 'save'> = " ET_SAVE ";\n"},
+    };
+    static const EtLink want[] = {{"left.ts", "save", "store.ts", "save"},
+                                  {"left.ts", "save", "other.ts", "save"}};
+    ASSERT_TRUE(et_overrides(files, ET_COUNT(files), want, ET_COUNT(want)));
+    PASS();
+}
+
+/* Literals that share a member's name each have their own edge, also to the method of a class.
+ * The nearest declaration counts, a shared base once, and bases in a circle end the walk. */
+TEST(override_ts_literals_of_one_name) {
+    static const EtFile files[] = {
+        {"one.ts", "export interface One { run(): void; }\n"},
+        {"real.ts", "export class Real { run() {} }\n"},
+        {"deep.ts", "export interface Deep { run(): void; end(): void; }\n"},
+        {"left.ts", "import { Deep } from './deep';\nexport interface Left extends Deep {}\n"},
+        {"right.ts", "import { Deep } from './deep';\n"
+                     "export interface Right extends Deep { run(): void; }\n"},
+        {"ring.ts",
+         "import { Gnir } from './gnir';\nexport interface Ring extends Gnir { a(): void; }\n"},
+        {"gnir.ts",
+         "import { Ring } from './ring';\nexport interface Gnir extends Ring { b(): void; }\n"},
+        {"many.ts", "import { One } from './one';\nimport { Real } from './real';\n"
+                    "const a: One = { run() {} };\nconst b: One = { run() {} };\n"
+                    "const c: Real = { run() {} };\nconst d = { run() {} };\n"},
+        {"lozenge.ts", "import { Left } from './left';\nimport { Right } from './right';\n"
+                       "interface Both extends Left, Right {}\n"
+                       "const a: Both = { run() {}, end() {} };\n"},
+        {"circle.ts",
+         "import { Ring } from './ring';\nconst a: Ring = { a() {}, b() {}, c() {} };\n"},
+    };
+    static const EtLink want[] = {
+        {"many.ts", "run", "one.ts", "run"},     {"many.ts", "run", "one.ts", "run"},
+        {"many.ts", "run", "real.ts", "run"},    {"lozenge.ts", "run", "right.ts", "run"},
+        {"lozenge.ts", "end", "deep.ts", "end"}, {"circle.ts", "a", "ring.ts", "a"},
+        {"circle.ts", "b", "gnir.ts", "b"},
+    };
+    ASSERT_TRUE(et_overrides(files, ET_COUNT(files), want, ET_COUNT(want)));
+    PASS();
+}
+
+#undef ET_STORE
+#undef ET_SAVE
+#undef ET_TYPES
 
 /* A bare element names what it uses. Where that is an object, as wrappers give one, no
  * call can be drawn, and the use stays. */
@@ -3786,6 +3924,9 @@ SUITE(edge_types_probe) {
     RUN_TEST(calls_jsx_not_of_a_hidden_component);
     RUN_TEST(calls_jsx_of_a_constant_only_by_its_value);
     RUN_TEST(calls_jsx_not_of_a_class_beside_an_import);
+    RUN_TEST(override_ts_typed_literal);
+    RUN_TEST(override_ts_literal_without_its_type);
+    RUN_TEST(override_ts_literals_of_one_name);
     RUN_TEST(usage_jsx_bare_element_without_a_call);
     RUN_TEST(graphql_route_keyed_by_operation_name_issue598);
     RUN_TEST(graphql_operation_identity_parser_issue598);

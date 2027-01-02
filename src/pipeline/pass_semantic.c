@@ -642,10 +642,80 @@ static const cbm_gbuf_node_t *sem_resolve_base(const cbm_pipeline_ctx_t *ctx,
     return cbm_gbuf_find_by_qn(ctx->gbuf, qn);
 }
 
+bool cbm_literal_types_add(cbm_literal_types_t *to, const cbm_literal_type_t *items, int count) {
+    if (to->count + count > to->cap) {
+        int cap = to->cap ? to->cap * PAIR_LEN : CBM_SZ_16;
+        cap = cap < to->count + count ? to->count + count : cap;
+        cbm_literal_type_t *grown =
+            cbm_realloc(CBM_MEM_CLASS_SEMANTIC, to->items, (size_t)cap * sizeof(*grown));
+        if (!grown) {
+            cbm_log_warn("pass.overrides.literals_lost", "reason", "no_memory", "members",
+                         itoa_log(count));
+            return false;
+        }
+        to->items = grown;
+        to->cap = cap;
+    }
+    if (count > 0) {
+        memcpy(to->items + to->count, items, (size_t)count * sizeof(*items));
+        to->count += count;
+    }
+    return true;
+}
+
+void cbm_literal_types_free(cbm_literal_types_t *list) {
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, list->items);
+    *list = (cbm_literal_types_t){0};
+}
+
+/* The type `name` that a literal is written with: one of its own file or one it imports. A
+ * class's base may be found by its name alone; a literal's type is not, since most types
+ * that a file neither declares nor imports are the platform's (`ProxyHandler`). */
+static const cbm_gbuf_node_t *sem_literal_type_node(const cbm_pipeline_ctx_t *ctx, const char *name,
+                                                    const cbm_base_scope_t *scope) {
+    cbm_resolution_t res =
+        cbm_registry_resolve_base(ctx->registry, name, scope->module_qn, scope->imp_keys,
+                                  scope->imp_vals, scope->imp_count, scope->lang);
+    if (!res.qualified_name || !res.strategy ||
+        (strcmp(res.strategy, "import_map") != 0 && strcmp(res.strategy, "same_module") != 0) ||
+        !cbm_label_is_type_like(cbm_registry_label_of(ctx->registry, res.qualified_name))) {
+        return NULL;
+    }
+    return cbm_gbuf_find_by_qn(ctx->gbuf, res.qualified_name);
+}
+
+/* Note the types that the member `node` of a typed object literal implements. Where the member
+ * shares its qualified name with another function of the file, the node can be that one. */
+static void sem_note_literal_types(const cbm_pipeline_ctx_t *ctx, const CBMDefinition *def,
+                                   const cbm_gbuf_node_t *node, const cbm_base_scope_t *scope,
+                                   cbm_literal_types_t *literals) {
+    const char *types = NULL;
+    for (const char **kv = def->extra_props; kv && kv[0] && !types; kv += PAIR_LEN) {
+        types = strcmp(kv[0], CBM_PROP_LITERAL_TYPE) == 0 ? kv[SKIP_ONE] : NULL;
+    }
+    char *names = types && node->start_line == def->start_line
+                      ? cbm_mem_strdup(CBM_MEM_CLASS_SEMANTIC, types)
+                      : NULL;
+    for (char *name = names; name;) {
+        char *end = strstr(name, CBM_LITERAL_TYPES_AND);
+        if (end) {
+            *end = '\0';
+        }
+        const cbm_gbuf_node_t *type = sem_literal_type_node(ctx, name, scope);
+        if (type) {
+            const cbm_literal_type_t one = {.type = type->id, .member = node->id};
+            (void)cbm_literal_types_add(literals, &one, SKIP_ONE);
+        }
+        name = end ? end + strlen(CBM_LITERAL_TYPES_AND) : NULL;
+    }
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, names);
+}
+
 int cbm_semantic_base_edges(const cbm_pipeline_ctx_t *ctx, cbm_gbuf_t *edges,
                             const CBMDefinition *def, const cbm_gbuf_node_t *node,
-                            const cbm_base_scope_t *scope) {
+                            const cbm_base_scope_t *scope, cbm_literal_types_t *literals) {
     int count = 0;
+    sem_note_literal_types(ctx, def, node, scope, literals);
     for (int b = 0; def->base_classes && def->base_classes[b]; b++) {
         const cbm_gbuf_node_t *base = sem_resolve_base(ctx, def, b, scope);
         if (base && node->id != base->id) {
@@ -658,8 +728,8 @@ int cbm_semantic_base_edges(const cbm_pipeline_ctx_t *ctx, cbm_gbuf_t *edges,
 }
 
 static void sem_process_def_edges(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def,
-                                  const cbm_base_scope_t *scope, int *inherits_count,
-                                  int *decorates_count) {
+                                  const cbm_base_scope_t *scope, cbm_literal_types_t *literals,
+                                  int *inherits_count, int *decorates_count) {
     if (!def->qualified_name) {
         return;
     }
@@ -667,7 +737,7 @@ static void sem_process_def_edges(cbm_pipeline_ctx_t *ctx, const CBMDefinition *
     if (!node) {
         return;
     }
-    *inherits_count += cbm_semantic_base_edges(ctx, ctx->gbuf, def, node, scope);
+    *inherits_count += cbm_semantic_base_edges(ctx, ctx->gbuf, def, node, scope, literals);
     if (def->decorators) {
         for (int dc = 0; def->decorators[dc]; dc++) {
             resolve_decorator(ctx, node, def, def->decorators[dc], scope, decorates_count);
@@ -767,9 +837,11 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
     int decorates_count = 0;
     int implements_count = 0;
     int errors = 0;
+    cbm_literal_types_t literals = {0};
 
     for (int i = 0; i < file_count; i++) {
         if (cbm_pipeline_check_cancel(ctx)) {
+            cbm_literal_types_free(&literals);
             return CBM_NOT_FOUND;
         }
 
@@ -779,6 +851,7 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
         CBMFileResult *result = sem_get_or_extract(ctx, i, &files[i], &result_owned);
         if (!result) {
             if (atomic_load(&ctx->test_declarations_failed)) {
+                cbm_literal_types_free(&literals);
                 return CBM_PIPELINE_ABORT_PRESERVE_DB;
             }
             errors++;
@@ -789,6 +862,7 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
             if (result_owned) {
                 cbm_free_result(result);
             }
+            cbm_literal_types_free(&literals);
             return CBM_PIPELINE_ABORT_PRESERVE_DB;
         }
 
@@ -815,7 +889,7 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
             imp_vals,         imp_count, &php_vendor,       py_names,
         };
         for (int d = 0; d < result->defs.count; d++) {
-            sem_process_def_edges(ctx, &result->defs.items[d], &scope, &inherits_count,
+            sem_process_def_edges(ctx, &result->defs.items[d], &scope, &literals, &inherits_count,
                                   &decorates_count);
         }
 
@@ -839,6 +913,8 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
 
     /* ── Explicit-language override detection (full graph, serial) ── */
     int overrides = cbm_pipeline_override_explicit(ctx);
+    overrides += cbm_pipeline_override_literals(ctx, &literals);
+    cbm_literal_types_free(&literals);
 
     cbm_log_info("pass.done", "pass", "semantic", "inherits", itoa_log(inherits_count), "decorates",
                  itoa_log(decorates_count), "implements", itoa_log(implements_count), "overrides",
@@ -997,6 +1073,12 @@ typedef struct {
     const cbm_gbuf_node_t *sig_found; /* ... and the first marked signature */
 } ovr_member_t;
 
+typedef enum {
+    OVR_CLASS,    /* the matcher alone */
+    OVR_TS_CLASS, /* a class in a TypeScript or JavaScript file: signatures too */
+    OVR_LITERAL,  /* the members of the typed object literals of one type */
+} ovr_rule_t;
+
 typedef struct {
     ovr_id_list_t visited; /* sorted */
     ovr_id_list_t level;
@@ -1021,10 +1103,14 @@ uint64_t cbm_test_override_match_work(void) {
  * level: its bindings are committed by the caller after the whole level ran, so
  * equally near declarations all bind. Matched by name: a node only typed rules
  * reach (cbm.h CBM_PROP_TYPED_ONLY) is on neither side, as if absent -- the
- * method goes on to the next level and binds there. With `signatures` the rule
- * above follows, on the same lookup. One lookup per method of the ancestor. */
-static int ovr_match_ancestor(cbm_gbuf_t *gb, ovr_walk_t *w, int count, bool signatures,
+ * method goes on to the next level and binds there. But a literal's member counts
+ * with that mark too: it has it because another literal has a member of its name,
+ * and the written type says what it implements. In a TypeScript or JavaScript file
+ * the signature rule above follows, on the same lookup. One lookup per method of
+ * the ancestor. */
+static int ovr_match_ancestor(cbm_gbuf_t *gb, ovr_walk_t *w, int count, ovr_rule_t rule,
                               int64_t ancestor) {
+    bool signatures = rule != OVR_CLASS;
     const cbm_gbuf_edge_t **base_dm = NULL;
     int base_dm_count = 0;
     cbm_gbuf_find_edges_by_source_type(gb, ancestor, "DEFINES_METHOD", &base_dm, &base_dm_count);
@@ -1055,7 +1141,7 @@ static int ovr_match_ancestor(cbm_gbuf_t *gb, ovr_walk_t *w, int count, bool sig
     int created = 0;
     for (int c = 0; c < count; c++) {
         ovr_member_t *m = &w->members[c];
-        if (m->found && !m->bound && cbm_gbuf_node_name_lookup(m->node)) {
+        if (m->found && !m->bound && (rule == OVR_LITERAL || cbm_gbuf_node_name_lookup(m->node))) {
             cbm_gbuf_insert_edge(gb, m->node->id, m->found->id, "OVERRIDE", "{}");
             m->bound_now = true;
             created++;
@@ -1080,10 +1166,11 @@ static void ovr_walk_free(ovr_walk_t *w) {
     cbm_ht_free(w->names);
 }
 
-/* The class's methods, with their names indexed; methods of one name are chained
- * in order. False when out of memory. */
+/* The methods of the class, the targets of `cls_dm`, or the `literals` of one type (then
+ * `cls_dm` is NULL), with their names indexed; methods of one name are chained in order.
+ * False when out of memory. */
 static bool ovr_walk_set_members(cbm_gbuf_t *gb, ovr_walk_t *w, const cbm_gbuf_edge_t **cls_dm,
-                                 int n) {
+                                 const cbm_literal_type_t *literals, int n) {
     if (n > w->members_cap) {
         ovr_member_t *grown =
             cbm_realloc(CBM_MEM_CLASS_SEMANTIC, w->members, (size_t)n * sizeof(*grown));
@@ -1099,7 +1186,8 @@ static bool ovr_walk_set_members(cbm_gbuf_t *gb, ovr_walk_t *w, const cbm_gbuf_e
         return false;
     }
     for (int c = n - SKIP_ONE; c >= 0; c--) {
-        const cbm_gbuf_node_t *cm = cbm_gbuf_find_by_id(gb, cls_dm[c]->target_id);
+        const cbm_gbuf_node_t *cm =
+            cbm_gbuf_find_by_id(gb, cls_dm ? cls_dm[c]->target_id : literals[c].member);
         cm = cm && cm->name ? cm : NULL;
         w->members[c] = (ovr_member_t){.node = cm, .same_name = CBM_NOT_FOUND};
         if (cm) {
@@ -1131,22 +1219,12 @@ static bool ovr_walk_advance(ovr_walk_t *w) {
     return true;
 }
 
-/* All OVERRIDE edges of one class: walk its ancestors level by level until
- * every method is bound or the ancestors run out. With `signatures` (a class
- * in a TypeScript/JavaScript file) the signature rule above runs at each
- * ancestor the walk visits, after the matcher; the walk's extent and the
- * matcher's answers are the same either way. */
-static int ovr_class_overrides(cbm_gbuf_t *gb, int64_t cls_id, ovr_walk_t *w, bool signatures) {
-    const cbm_gbuf_edge_t **cls_dm = NULL;
-    int cls_dm_count = 0;
-    cbm_gbuf_find_edges_by_source_type(gb, cls_id, "DEFINES_METHOD", &cls_dm, &cls_dm_count);
-    if (cls_dm_count == 0 || !ovr_walk_set_members(gb, w, cls_dm, cls_dm_count)) {
-        return 0;
-    }
-    w->visited.count = 0;
-    w->next.count = 0;
-    if (!ovr_ids_push(&w->visited, cls_id) || !ovr_push_bases(gb, cls_id, &w->next) ||
-        !ovr_walk_advance(w)) {
+/* All OVERRIDE edges of the members set in `w`: walk the ancestors level by level, from
+ * those in `next`, until every method is bound or the ancestors run out. In a TypeScript or
+ * JavaScript file the signature rule above runs at each ancestor the walk visits, after the
+ * matcher; the walk's extent and the matcher's answers are the same either way. */
+static int ovr_walk_run(cbm_gbuf_t *gb, ovr_walk_t *w, int cls_dm_count, ovr_rule_t rule) {
+    if (!ovr_walk_advance(w)) {
         return 0;
     }
     int created = 0;
@@ -1154,7 +1232,7 @@ static int ovr_class_overrides(cbm_gbuf_t *gb, int64_t cls_id, ovr_walk_t *w, bo
     const int max_levels = cbm_gbuf_node_count(gb); /* invariant, never reached */
     for (int depth = 0; w->level.count > 0 && unbound > 0 && depth < max_levels; depth++) {
         for (int i = 0; i < w->level.count; i++) {
-            created += ovr_match_ancestor(gb, w, cls_dm_count, signatures, w->level.ids[i]);
+            created += ovr_match_ancestor(gb, w, cls_dm_count, rule, w->level.ids[i]);
             if (!ovr_push_bases(gb, w->level.ids[i], &w->next)) {
                 return created;
             }
@@ -1174,13 +1252,30 @@ static int ovr_class_overrides(cbm_gbuf_t *gb, int64_t cls_id, ovr_walk_t *w, bo
     return created;
 }
 
+/* The class `cls_id`: its methods, and a walk that starts at its bases. */
+static int ovr_class_overrides(cbm_gbuf_t *gb, int64_t cls_id, ovr_walk_t *w, bool ts_js) {
+    const cbm_gbuf_edge_t **cls_dm = NULL;
+    int cls_dm_count = 0;
+    cbm_gbuf_find_edges_by_source_type(gb, cls_id, "DEFINES_METHOD", &cls_dm, &cls_dm_count);
+    if (cls_dm_count == 0 || !ovr_walk_set_members(gb, w, cls_dm, NULL, cls_dm_count)) {
+        return 0;
+    }
+    w->visited.count = 0;
+    w->next.count = 0;
+    if (!ovr_ids_push(&w->visited, cls_id) || !ovr_push_bases(gb, cls_id, &w->next)) {
+        return 0;
+    }
+    return ovr_walk_run(gb, w, cls_dm_count, ts_js ? OVR_TS_CLASS : OVR_CLASS);
+}
+
 /* An update holds the unchanged files' nodes as stand-ins without their edges
  * (pipeline_incremental.c), so a re-created class would find no methods on a
  * kept ancestor. Load the kept part of every chain before the walk, breadth
  * first and each stand-in once: its own bases and its methods, as read-only
- * stand-in edges. A no-op in a full build. Returns false on failure. */
-static bool ovr_load_kept_ancestors(cbm_pipeline_ctx_t *ctx, const ovr_id_list_t *classes) {
-    if (!ctx->load_standin_edges || classes->count == 0) {
+ * stand-in edges. `from` holds the first ancestors of all the walks. A no-op in
+ * a full build. Returns false on failure. */
+static bool ovr_load_kept_ancestors(cbm_pipeline_ctx_t *ctx, const ovr_id_list_t *from) {
+    if (!ctx->load_standin_edges || from->count == 0) {
         return true;
     }
     cbm_gbuf_t *gb = ctx->gbuf;
@@ -1189,8 +1284,8 @@ static bool ovr_load_kept_ancestors(cbm_pipeline_ctx_t *ctx, const ovr_id_list_t
     ovr_id_list_t fresh = {0};
     ovr_id_list_t kept = {0};
     bool ok = true;
-    for (int i = 0; i < classes->count && ok; i++) {
-        ok = ovr_push_bases(gb, classes->ids[i], &level);
+    for (int i = 0; i < from->count && ok; i++) {
+        ok = ovr_ids_push(&level, from->ids[i]);
     }
     while (ok && level.count > 0) {
         ovr_ids_normalize(&level);
@@ -1223,6 +1318,12 @@ static bool ovr_load_kept_ancestors(cbm_pipeline_ctx_t *ctx, const ovr_id_list_t
     return ok;
 }
 
+/* Overrides of kept bases would go missing: the repair declines. */
+static void ovr_note_standin_failure(cbm_pipeline_ctx_t *ctx, int count) {
+    ctx->standin_failed = true;
+    cbm_log_warn("pass.overrides.standin_failed", "classes", itoa_log(count));
+}
+
 int cbm_pipeline_override_explicit(cbm_pipeline_ctx_t *ctx) {
     if (!ctx || !ctx->gbuf) {
         return 0;
@@ -1245,11 +1346,15 @@ int cbm_pipeline_override_explicit(cbm_pipeline_ctx_t *ctx) {
         }
     }
     ovr_ids_normalize(&classes);
-    if (!ovr_load_kept_ancestors(ctx, &classes)) {
-        /* Overrides of kept bases would go missing: the repair declines. */
-        ctx->standin_failed = true;
-        cbm_log_warn("pass.overrides.standin_failed", "classes", itoa_log(classes.count));
+    ovr_id_list_t bases = {0};
+    bool loaded = true;
+    for (int i = 0; ctx->load_standin_edges && i < classes.count && loaded; i++) {
+        loaded = ovr_push_bases(ctx->gbuf, classes.ids[i], &bases);
     }
+    if (!loaded || !ovr_load_kept_ancestors(ctx, &bases)) {
+        ovr_note_standin_failure(ctx, classes.count);
+    }
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, bases.ids);
 
     int created = 0;
     ovr_walk_t walk = {0};
@@ -1266,5 +1371,45 @@ int cbm_pipeline_override_explicit(cbm_pipeline_ctx_t *ctx) {
     }
     ovr_walk_free(&walk);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, classes.ids);
+    return created;
+}
+
+static int ovr_cmp_literal(const void *a, const void *b) {
+    const cbm_literal_type_t *x = a;
+    const cbm_literal_type_t *y = b;
+    int by_type = (x->type > y->type) - (x->type < y->type);
+    return by_type ? by_type : (x->member > y->member) - (x->member < y->member);
+}
+
+/* All members of one type are looked up together, in one walk that starts at the type itself. */
+int cbm_pipeline_override_literals(cbm_pipeline_ctx_t *ctx, cbm_literal_types_t *literals) {
+    if (!ctx || !ctx->gbuf || literals->count == 0) {
+        return 0;
+    }
+    qsort(literals->items, (size_t)literals->count, sizeof(*literals->items), ovr_cmp_literal);
+    ovr_id_list_t types = {0};
+    bool loaded = true;
+    for (int i = 0; i < literals->count && loaded; i++) {
+        loaded = (i > 0 && literals->items[i].type == literals->items[i - SKIP_ONE].type) ||
+                 ovr_ids_push(&types, literals->items[i].type);
+    }
+    if (!loaded || !ovr_load_kept_ancestors(ctx, &types)) {
+        ovr_note_standin_failure(ctx, types.count);
+    }
+    int created = 0;
+    ovr_walk_t walk = {0};
+    for (int from = 0, to = 0, t = 0; t < types.count; t++, from = to) {
+        while (to < literals->count && literals->items[to].type == types.ids[t]) {
+            to++;
+        }
+        walk.visited.count = 0;
+        walk.next.count = 0;
+        if (ovr_walk_set_members(ctx->gbuf, &walk, NULL, &literals->items[from], to - from) &&
+            ovr_ids_push(&walk.next, types.ids[t])) {
+            created += ovr_walk_run(ctx->gbuf, &walk, to - from, OVR_LITERAL);
+        }
+    }
+    ovr_walk_free(&walk);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, types.ids);
     return created;
 }
