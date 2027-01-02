@@ -1946,8 +1946,9 @@ static cbm_type_scope_file_t *pxc_file_scope_begin(
 
 /* Python annotation text -> the one type name it declares, or NULL. Strips a
  * string-literal forward reference and unwraps `Optional[X]`, `X | None` and
- * `None | X`; anything else with brackets, commas or a real union (generics,
- * Callable, Union[A, B]) names no single receiver type and is dropped. */
+ * `None | X`. `Box[int]` gives Box, which the caller keeps if it is a class of
+ * the project (`list[int]` and `Union[A, B]` give no such class). Anything else
+ * with brackets, commas or a real union is dropped. */
 static const char *pxc_py_annotation_type_name(CBMArena *arena, const char *text) {
     if (!text) {
         return NULL;
@@ -1980,6 +1981,17 @@ static const char *pxc_py_annotation_type_name(CBMArena *arena, const char *text
     } else if (n > none_len && strncmp(text, none_head, none_len) == 0) {
         text += none_len;
         n -= none_len;
+    }
+    const char *args = n > 0 && text[n - 1] == ']' ? memchr(text, '[', n) : NULL;
+    if (args) {
+        int depth = 0;
+        for (const char *p = args; p < text + n - 1; p++) {
+            depth += (*p == '[') - (*p == ']');
+            if (depth == 0) {
+                return NULL; /* `Box[int] | list[int]` */
+            }
+        }
+        n = (size_t)(args - text);
     }
     if (n == 0) {
         return NULL;

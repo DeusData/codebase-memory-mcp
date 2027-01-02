@@ -1522,6 +1522,51 @@ static const char *py_grpc_stub_class(PyLSPContext *ctx, const char *qn) {
                : NULL;
 }
 
+/* Whether `qn` is a class of the project: the registry has the classes of the
+ * standard library too. */
+static bool py_is_project_class(PyLSPContext *ctx, const char *qn) {
+    const char *module = ctx->module_qn;
+    size_t project = module ? strcspn(module, ".") : 0;
+    return qn && project > 0 && strncmp(qn, module, project) == 0 && qn[project] == '.' &&
+           cbm_registry_lookup_type(ctx->registry, qn);
+}
+
+/* The project's class that `name` in `name[...]` is, or NULL. A variable with a
+ * value of a class has the type of the class too, so the name must be the
+ * class's own or an import of it. */
+static const char *py_generic_class(PyLSPContext *ctx, TSNode name) {
+    if (ts_node_is_null(name))
+        return NULL;
+    const char *kind = ts_node_type(name);
+    if (strcmp(kind, "attribute") == 0) {
+        TSNode object = ts_node_child_by_field_name(name, "object", 6);
+        TSNode attribute = ts_node_child_by_field_name(name, "attribute", 9);
+        const CBMType *module = ts_node_is_null(object) ? NULL : py_eval_expr_type(ctx, object);
+        const char *member = ts_node_is_null(attribute) ? NULL : py_node_text(ctx, attribute);
+        if (!member || !module || module->kind != CBM_TYPE_MODULE)
+            return NULL;
+        const CBMRegisteredType *cls =
+            py_module_member(ctx, module->data.module.module_qn, member).type;
+        return cls && py_is_project_class(ctx, cls->qualified_name) ? cls->qualified_name : NULL;
+    }
+    if (strcmp(kind, "identifier") != 0)
+        return NULL;
+    const char *text = py_node_text(ctx, name);
+    const CBMVarBinding *binding = text ? cbm_scope_lookup_binding(ctx->current_scope, text) : NULL;
+    if (!binding || !binding->type || binding->type->kind != CBM_TYPE_NAMED)
+        return NULL;
+    const char *qn = binding->type->data.named.qualified_name;
+    if (!py_is_project_class(ctx, qn))
+        return NULL;
+    if (strcmp(strrchr(qn, '.') + 1, text) == 0)
+        return qn;
+    for (int i = py_import_row_first(ctx, text); i >= 0; i = py_import_row_next(ctx, text, i)) {
+        if (ctx->import_module_qns[i] && strcmp(ctx->import_module_qns[i], qn) == 0)
+            return qn;
+    }
+    return NULL;
+}
+
 /* Whether `name`, the class of an annotation `name[...]`, is imported from
  * outside the project: from no module of it. A walk that does not know the
  * project's modules cannot tell. */
@@ -1824,9 +1869,7 @@ static const CBMType *py_type_argument_attribute(PyLSPContext *ctx, TSNode node,
         args[0]->kind != CBM_TYPE_NAMED)
         return NULL;
     const char *class_qn = args[0]->data.named.qualified_name;
-    size_t project = ctx->module_qn ? strcspn(ctx->module_qn, ".") : 0;
-    if (!class_qn || project == 0 || strncmp(class_qn, ctx->module_qn, project) != 0 ||
-        class_qn[project] != '.' || !cbm_registry_lookup_type(ctx->registry, class_qn))
+    if (!py_is_project_class(ctx, class_qn))
         return NULL;
     struct PyMemberUses *uses = py_member_uses(ctx, node);
     int row = uses ? cbm_name_rows_lookup(&uses->nodes, node.id, "") : -1;
@@ -3309,6 +3352,13 @@ static const CBMType *py_eval_expr_type_uncached(PyLSPContext *ctx, TSNode node)
                 return cbm_type_builtin(ctx->arena, fname);
         }
 
+        // Box[int]() makes a Box.
+        if (strcmp(fk, "subscript") == 0) {
+            const char *cls = py_generic_class(ctx, ts_node_child_by_field_name(fn, "value", 5));
+            if (cls)
+                return cbm_type_named(ctx->arena, cls);
+        }
+
         // factory()() / (lambda x: x)(...) / etc — evaluate the function
         // expression's type, and if it's a callable, return its return.
         if (strcmp(fk, "call") == 0 || strcmp(fk, "parenthesized_expression") == 0 ||
@@ -4312,6 +4362,22 @@ static void py_emit_call_for(PyLSPContext *ctx, TSNode call_node) {
         return;
     }
 
+    // Box[int](): the constructor of Box, as Box() calls it.
+    if (strcmp(fk, "subscript") == 0) {
+        TSNode name = ts_node_child_by_field_name(fn, "value", 5);
+        const char *cls = py_generic_class(ctx, name);
+        if (cls) {
+            if (strcmp(ts_node_type(name), "attribute") == 0)
+                name = ts_node_child_by_field_name(name, "attribute", 9);
+            const CBMRegisteredFunc *init =
+                cbm_registry_lookup_method(ctx->registry, cls, "__init__");
+            py_emit_resolved_call_reason(ctx, init ? init->qualified_name : cls,
+                                         init ? "lsp_constructor_init" : "lsp_import_alias", 0.85f,
+                                         py_node_text(ctx, name), call_node);
+            return;
+        }
+    }
+
     // Subscript-as-call: `funcs["a"]()` where funcs is a registered
     // dict-literal dispatch table.
     if (!ctx->class_body_outer_scope && strcmp(fk, "subscript") == 0) {
@@ -4478,7 +4544,7 @@ static void py_emit_call_for(PyLSPContext *ctx, TSNode call_node) {
             }
         }
         if (obj_type->kind == CBM_TYPE_UNION) {
-            // Try each non-None member; if exactly one matches, emit.
+            // Try each non-None member; if all that match have the same method, emit.
             int matches = 0;
             const CBMRegisteredFunc *hit = NULL;
             for (int i = 0; i < obj_type->data.union_type.count; i++) {
@@ -4492,7 +4558,8 @@ static void py_emit_call_for(PyLSPContext *ctx, TSNode call_node) {
                     continue;
                 const CBMRegisteredFunc *f =
                     py_lookup_attribute(ctx, m->data.named.qualified_name, attr_name);
-                if (f) {
+                /* A class and its base may share it: `Box[int] | Base`. */
+                if (f && (!hit || strcmp(f->qualified_name, hit->qualified_name) != 0)) {
                     matches++;
                     hit = f;
                 }
@@ -5554,6 +5621,11 @@ static const CBMType *py_parse_type_text_qn(CBMArena *arena, const char *ann,
                         return arg_types[0];
                     }
                 }
+                /* A generic class of the project: its members are what counts. */
+                const char *cls = cbm_type_scope_find(g_py_type_scope, btrim, strlen(btrim));
+                if (cls) {
+                    return cbm_type_named(arena, cls);
+                }
                 if (arg_types && arg_n > 0) {
                     return cbm_type_template(arena, btrim, arg_types, arg_n);
                 }
@@ -5819,6 +5891,12 @@ static const CBMType *py_resolve_annotation(PyLSPContext *ctx, const char *ann) 
                          py_is_dishka_wrapper(wrapper->data.named.qualified_name))) {
                         return arg_types[0];
                     }
+                }
+                // A generic class of the project: its members are what counts.
+                const CBMType *cls = py_resolve_annotation(ctx, btrim);
+                if (cls->kind == CBM_TYPE_NAMED &&
+                    py_is_project_class(ctx, cls->data.named.qualified_name)) {
+                    return cls;
                 }
                 // Generic containers -> TEMPLATE
                 if (arg_types && arg_n > 0) {

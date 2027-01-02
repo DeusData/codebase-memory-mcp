@@ -3051,8 +3051,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      member belongs to that member (extract_unified.c). An index built before
  *      names the last member of that name, or the file, as the caller, so it
  *      rebuilds once on upgrade.
+ *  106: Python: `Box[int]` is a value of the project's class Box, in an
+ *      annotation and as `Box[int]()` (py_lsp.c, py_generic_class), so the calls
+ *      of its methods and constructor have their CALLS edges. An index built
+ *      before lacks these edges for its unchanged files, so it rebuilds once on
+ *      upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 105 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 106 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

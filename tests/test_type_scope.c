@@ -1564,6 +1564,142 @@ TEST(type_scope_python_wrapper_imported_for_types_only) {
     return ts_twins("pywrap", py_wrapper_files, CBM_LANG_PYTHON, py_wrapper_check);
 }
 
+/* Python: `Box[int]` is a value of the project's class Box, as a parameter, a
+ * field and a result, and `Box[int]()` makes one. */
+static const ts_file_t py_generic_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/box.py", "class Box[T]:\n    def __init__(self, item):\n        self.item = item\n\n"
+                   "    def open(self):\n        return self.item\n"},
+    {"pkg/decoy.py", "class Box:\n    def open(self):\n        return 0\n"},
+    {"pkg/shop.py", "from pkg.box import Box\n\n\n"
+                    "class Shop:\n    box: Box[int]\n    other: Box[str] | None\n\n\n"
+                    "def find() -> Box[int]:\n    return Box(1)\n"},
+    {"pkg/app.py",
+     "from pkg import box\nfrom pkg.box import Box\nfrom pkg.box import Box as Crate\n"
+     "from pkg.shop import Shop, find\n\n\n"
+     "def by_param(b: 'Box[int]'):\n    return b.open()\n\n\n"
+     "def by_field(shop: Shop):\n    return shop.box.open()\n\n\n"
+     "def by_optional_field(shop: Shop):\n    return shop.other.open()\n\n\n"
+     "def by_result():\n    return find().open()\n\n\n"
+     "def by_made():\n    b = Box[int](1)\n    return b.open()\n\n\n"
+     "def by_alias():\n    return Crate[int](1).open()\n\n\n"
+     "def by_module():\n    return box.Box[int](1).open()\n"},
+    {NULL, NULL}};
+
+static int py_generic_check(cbm_store_t *s, const char *project, const char *label) {
+    static const char *const callers[] = {"by_param", "by_field", "by_optional_field", "by_result",
+                                          "by_made",  "by_alias", "by_module"};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(callers) / sizeof(callers[0]); i++) {
+        int hit = ts_calls_to(s, project, callers[i], "pkg.box.Box.open", TS_LSP);
+        bool makes = i >= 4;
+        int made = makes ? ts_calls_to(s, project, callers[i], "pkg.box.Box.__init__", TS_LSP) : 1;
+        if (hit != 1 || made != 1) {
+            printf("  python generic class (%s): %s open=%d __init__=%d\n", label, callers[i], hit,
+                   made);
+            bad++;
+        }
+    }
+    return bad;
+}
+
+TEST(type_scope_python_generic_class) {
+    return ts_twins("pygen", py_generic_files, CBM_LANG_PYTHON, py_generic_check);
+}
+
+/* A value that is a class or its base has the method that both share, and none
+ * when the class has its own. */
+static const ts_file_t py_union_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/box.py", "class Base:\n    def open(self):\n        return 0\n\n"
+                   "    def close(self):\n        return 0\n\n\n"
+                   "class Box[T](Base):\n    def close(self):\n        return 1\n\n\n"
+                   "class Plain(Base):\n    pass\n"},
+    {"pkg/app.py", "from pkg.box import Base, Box, Plain\n\n\n"
+                   "def by_generic(a: Box[int], b: Base, x):\n    c = a if x else b\n"
+                   "    c.open()\n\n\n"
+                   "def by_plain(a: Plain, b: Base, x):\n    c = a if x else b\n    c.open()\n\n\n"
+                   "def by_own(a: Box[int], b: Base, x):\n    c = a if x else b\n"
+                   "    c.close()\n"},
+    {NULL, NULL}};
+
+static int py_union_check(cbm_store_t *s, const char *project, const char *label) {
+    int generic = ts_calls_to(s, project, "by_generic", "pkg.box.Base.open", TS_LSP);
+    int plain = ts_calls_to(s, project, "by_plain", "pkg.box.Base.open", TS_LSP);
+    int own = ts_calls_to(s, project, "by_own", "pkg.box.Base.close", TS_LSP) +
+              ts_calls_to(s, project, "by_own", "pkg.box.Box.close", TS_LSP);
+    printf("  python class or its base (%s): generic=%d plain=%d own=%d\n", label, generic, plain,
+           own);
+    return !(generic == 1 && plain == 1 && own == 0);
+}
+
+TEST(type_scope_python_class_or_its_base) {
+    return ts_twins("pyunion", py_union_files, CBM_LANG_PYTHON, py_union_check);
+}
+
+/* `boxes[0]()` calls an element, whatever class the variable or the list has. */
+static const ts_file_t py_element_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/box.py", "class Box:\n    def __init__(self):\n        self.items = []\n\n"
+                   "    def open(self):\n        return 0\n"},
+    {"pkg/app.py", "from pkg.box import Box\n\n\n"
+                   "def by_value(box: Box):\n    return box[0]()\n\n\n"
+                   "def by_shelf(boxes: list[Box]):\n    return boxes.open()\n\n\n"
+                   "def by_table(BOX: Box):\n    return BOX[0]()\n"},
+    {NULL, NULL}};
+
+static int py_element_check(cbm_store_t *s, const char *project, const char *label) {
+    int value = ts_calls_to(s, project, "by_value", "pkg.box.Box.__init__", NULL);
+    int shelf = ts_calls_to(s, project, "by_shelf", "pkg.box.Box.open", TS_LSP);
+    int table = ts_calls_to(s, project, "by_table", "pkg.box.Box.__init__", NULL);
+    printf("  python element call (%s): value=%d shelf=%d table=%d\n", label, value, shelf, table);
+    return value + shelf + table;
+}
+
+TEST(type_scope_python_element_is_no_generic_class) {
+    return ts_twins("pyelem", py_element_files, CBM_LANG_PYTHON, py_element_check);
+}
+
+/* A list or a dict may be named like a class. Its element is called, not the
+ * list, and not a class of that name in a file that is not imported. */
+static const ts_file_t py_container_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/other.py", "class Handlers:\n    def __init__(self):\n        self.key = 0\n\n\n"
+                     "class Steps:\n    pass\n\n\nclass Plain:\n    pass\n"},
+    {"pkg/tables.py", "def one():\n    return 1\n\n\nHandlers = {'a': one}\nSteps = [one]\n"},
+    {"pkg/app.py", "from pkg import tables\nfrom pkg.tables import Steps\n\n\n"
+                   "def two():\n    return 2\n\n\nHandlers = {'a': two}\n\n\n"
+                   "def by_dict(key):\n    return Handlers[key]()\n\n\n"
+                   "def by_list():\n    return Steps[0]()\n\n\n"
+                   "def by_module(key):\n    return tables.Handlers[key]()\n\n\n"
+                   "def by_local(key):\n    Plain = {'a': two}\n    return Plain[key]()\n\n\n"
+                   "def by_param(Plain, key):\n    return Plain[key]()\n\n\n"
+                   "def by_object(thing, key):\n    return thing.Handlers[key]()\n"},
+    {NULL, NULL}};
+
+static int py_container_check(cbm_store_t *s, const char *project, const char *label) {
+    static const char *const callers[] = {"by_dict",  "by_list",  "by_module",
+                                          "by_local", "by_param", "by_object"};
+    static const char *const targets[] = {
+        "pkg.other.Handlers",  "pkg.other.Handlers.__init__", "pkg.other.Steps", "pkg.other.Plain",
+        "pkg.tables.Handlers", "pkg.tables.Steps",            "pkg.app.Handlers"};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(callers) / sizeof(callers[0]); i++) {
+        for (size_t j = 0; j < sizeof(targets) / sizeof(targets[0]); j++) {
+            int hit = ts_calls_to(s, project, callers[i], targets[j], NULL);
+            if (hit != 0) {
+                printf("  python container (%s): %s calls %s\n", label, callers[i], targets[j]);
+                bad++;
+            }
+        }
+    }
+    return bad;
+}
+
+TEST(type_scope_python_container_named_like_a_class) {
+    return ts_twins("pycont", py_container_files, CBM_LANG_PYTHON, py_container_check);
+}
+
 /* Finding 3: `def cfg(self) -> Config` in a class with a nested `Config`
  * names Model.Config, never the module-level Config. */
 static const ts_file_t py_nested_files[] = {
@@ -3490,6 +3626,10 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_python_rebound_module_variables);
     RUN_TEST(type_scope_python_library_type_argument);
     RUN_TEST(type_scope_python_wrapper_imported_for_types_only);
+    RUN_TEST(type_scope_python_generic_class);
+    RUN_TEST(type_scope_python_class_or_its_base);
+    RUN_TEST(type_scope_python_element_is_no_generic_class);
+    RUN_TEST(type_scope_python_container_named_like_a_class);
     RUN_TEST(type_scope_python_nested_class_is_not_the_module_class);
     RUN_TEST(type_scope_python_class_body_bindings_shadow_the_module);
     RUN_TEST(type_scope_python_class_and_module_of_one_qn);

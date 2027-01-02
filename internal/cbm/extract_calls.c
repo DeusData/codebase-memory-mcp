@@ -2557,6 +2557,49 @@ static TSNode objectscript_routine_callee_container(TSNode node) {
     return (TSNode){0};
 }
 
+/* Python: the class that `Box[int](...)` or `shop.Box[int](...)` makes, as
+ * written, or NULL. A name is taken for a class's when it is in CapWords:
+ * `handlers[i]()` and `HANDLERS[i]()` call an element of a container. */
+static char *py_generic_class_callee(CBMArena *a, TSNode subscripted, const char *source) {
+    TSNode name = subscripted;
+    TSNode head = subscripted;
+    if (strcmp(ts_node_type(head), "attribute") == 0) {
+        name = ts_node_child_by_field_name(head, TS_FIELD("attribute"));
+        while (!ts_node_is_null(head) && strcmp(ts_node_type(head), "attribute") == 0) {
+            head = ts_node_child_by_field_name(head, TS_FIELD("object"));
+        }
+    }
+    if (ts_node_is_null(head) || strcmp(ts_node_type(head), "identifier") != 0) {
+        return NULL;
+    }
+    const char *text = cbm_node_text(a, name, source);
+    while (text && *text == '_') {
+        text++;
+    }
+    bool cap_words = text && isupper((unsigned char)text[0]);
+    bool lower = false;
+    for (const char *p = text; cap_words && *p; p++) {
+        lower = lower || islower((unsigned char)*p);
+    }
+    return cap_words && lower ? cbm_node_text(a, subscripted, source) : NULL;
+}
+
+/* Python: whether the callee `fn` is subscripted and only the types of the file
+ * can say what it calls: `Steps[int]()` makes a Steps if that is a class, and
+ * calls an element if it is a list. The name alone would bind the list, or a
+ * class Steps of a file that is not imported. `funcs["a"]()` has its own rule
+ * (extract_callee_lang_specific). */
+static bool py_subscripted_callee_needs_type(TSNode fn) {
+    if (strcmp(ts_node_type(fn), "subscript") != 0) {
+        return false;
+    }
+    TSNode value = ts_node_child_by_field_name(fn, TS_FIELD("value"));
+    TSNode index = ts_node_child_by_field_name(fn, TS_FIELD("subscript"));
+    return ts_node_is_null(value) || ts_node_is_null(index) ||
+           strcmp(ts_node_type(value), "identifier") != 0 ||
+           strcmp(ts_node_type(index), "string") != 0;
+}
+
 static char *extract_callee_lang_specific(CBMArena *a, TSNode node, const char *source,
                                           CBMLanguage lang) {
     const char *nk = ts_node_type(node);
@@ -2583,6 +2626,10 @@ static char *extract_callee_lang_specific(CBMArena *a, TSNode node, const char *
                 strcmp(ts_node_type(val), "identifier") == 0 &&
                 strcmp(ts_node_type(idx), "string") == 0) {
                 return cbm_node_text(a, val, source);
+            }
+            char *made = ts_node_is_null(val) ? NULL : py_generic_class_callee(a, val, source);
+            if (made) {
+                return made;
             }
         }
     }
@@ -7175,6 +7222,8 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
                     call.receiver_is_self_attribute = python_receiver_rooted_at_self(ctx, obj);
                 } else if (!ts_node_is_null(fn) && strcmp(ts_node_type(fn), "identifier") == 0) {
                     call.callee_is_locally_bound = python_callee_is_bound_parameter(ctx, state, fn);
+                } else if (!ts_node_is_null(fn) && py_subscripted_callee_needs_type(fn)) {
+                    call.requires_lsp_resolution = true;
                 }
             }
             // TS/JS/TSX receiver-aware guard (#592/#606 direction; same intent
