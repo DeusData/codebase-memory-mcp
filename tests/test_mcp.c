@@ -28707,6 +28707,59 @@ TEST(tool_compare_graphs_validation_and_scan_cap_are_atomic_issue525) {
     PASS();
 }
 
+/* An error about what the caller sent names it: which argument is unknown, and
+ * which of the two projects is not indexed. */
+TEST(tool_compare_graphs_errors_name_the_argument_and_the_project) {
+    compare_graphs_fixture_t fixture;
+    ASSERT_TRUE(compare_graphs_fixture_open(&fixture));
+    cbm_mcp_server_t *server = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(server);
+    static const struct {
+        const char *args;
+        const char *code;
+        const char *named;
+    } cases[] = {
+        {"{\"base_project\":\"base525\",\"target_project\":\"target525\",\"limt\":5}",
+         "invalid_arguments", "unknown argument \"limt\""},
+        {"{\"base_project\":\"base525\",\"target_project\":\"ghost525\"}", "project_not_indexed",
+         "target_project \"ghost525\" is not indexed"},
+        {"{\"base_project\":\"ghost525\",\"target_project\":\"target525\"}", "project_not_indexed",
+         "base_project \"ghost525\" is not indexed"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char *response = cbm_mcp_handle_tool(server, "compare_graphs", cases[i].args);
+        ASSERT_NOT_NULL(response);
+        ASSERT_NOT_NULL(strstr(response, "\"isError\":true"));
+        char *inner = extract_text_content(response);
+        yyjson_doc *doc = inner ? yyjson_read(inner, strlen(inner), 0) : NULL;
+        ASSERT_NOT_NULL(doc);
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(root, "code")), cases[i].code);
+        const char *error = yyjson_get_str(yyjson_obj_get(root, "error"));
+        ASSERT_NOT_NULL(error);
+        ASSERT_NOT_NULL(strstr(error, cases[i].named));
+        yyjson_doc_free(doc);
+        free(inner);
+        free(response);
+    }
+
+    /* A long name is cut between characters, so the answer stays valid UTF-8. */
+    char args[CBM_SZ_256] = "{\"base_project\":\"base525\",\"target_project\":\"target525\",\"";
+    for (int i = 0; i < 40; i++) {
+        strcat(args, "\xd1\x8f");
+    }
+    strcat(args, "\":5}");
+    char *response = cbm_mcp_handle_tool(server, "compare_graphs", args);
+    char *inner = extract_text_content(response);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "\xd1\x8f\\\": compare_graphs takes base_project"));
+    free(inner);
+    free(response);
+    cbm_mcp_server_free(server);
+    ASSERT_TRUE(compare_graphs_fixture_close(&fixture));
+    PASS();
+}
+
 TEST(tool_compare_graphs_cancel_and_readonly_handles_release_issue525) {
     compare_graphs_fixture_t fixture;
     ASSERT_TRUE(compare_graphs_fixture_open(&fixture));
@@ -36808,6 +36861,7 @@ SUITE(mcp) {
     RUN_TEST(tool_compare_graphs_progress_cancel_clears_handler_issue525);
     RUN_TEST(tool_compare_graphs_enforces_encoded_budget_issue525);
     RUN_TEST(tool_compare_graphs_validation_and_scan_cap_are_atomic_issue525);
+    RUN_TEST(tool_compare_graphs_errors_name_the_argument_and_the_project);
     RUN_TEST(tool_compare_graphs_cancel_and_readonly_handles_release_issue525);
     RUN_TEST(tool_get_file_outline_returns_bounded_filtered_columnar_rows_issue469);
     RUN_TEST(tool_get_file_outline_shows_doc_candidates_of_file_and_folders);
