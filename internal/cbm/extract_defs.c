@@ -12003,11 +12003,20 @@ static void py_attrs_append_value(py_attrs_t *out, TSNode value) {
     py_attrs_append(out, call ? "(" : ".", SKIP_ONE);
 }
 
-/* One assignment: `x = ...` / `x: T` in the class body, `self.x = ...` in a
- * method. The first binding of a name counts. */
-static void py_attrs_assignment(py_attrs_t *out, TSNode node, bool in_method) {
-    TSNode left = ts_node_child_by_field_name(node, TS_FIELD("left"));
-    if (ts_node_is_null(left)) {
+/* One target of an assignment: `x = ...` / `x: T` in the class body, `self.x = ...`
+ * in a method, or each name of `self.x, self.y = ...`. The first binding of a name
+ * counts. */
+static void py_attrs_target(py_attrs_t *out, TSNode node, TSNode left, bool in_method, int depth) {
+    if (ts_node_is_null(left) || depth > PY_ATTRS_MAX_DEPTH) {
+        return;
+    }
+    const char *kind = ts_node_type(left);
+    bool several = strcmp(kind, "pattern_list") == 0 || strcmp(kind, "tuple_pattern") == 0 ||
+                   strcmp(kind, "list_pattern") == 0 || strcmp(kind, "list_splat_pattern") == 0;
+    if (several) {
+        for (uint32_t i = 0; i < ts_node_named_child_count(left); i++) {
+            py_attrs_target(out, left, ts_node_named_child(left, i), in_method, depth + SKIP_ONE);
+        }
         return;
     }
     TSNode name = left;
@@ -12063,7 +12072,8 @@ static void py_attrs_visit(py_attrs_t *out, TSNode node, bool methods, bool in_m
             continue;
         }
         if (strcmp(kind, "assignment") == 0 && in_method == methods) {
-            py_attrs_assignment(out, child, in_method);
+            py_attrs_target(out, child, ts_node_child_by_field_name(child, TS_FIELD("left")),
+                            in_method, 0);
         }
         py_attrs_visit(out, child, methods, in_method || method, depth + SKIP_ONE);
     }

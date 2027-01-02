@@ -2715,7 +2715,7 @@ static void predump_route(cbm_pipeline_ctx_t *ctx) {
     cbm_pipeline_create_route_nodes(ctx->gbuf);
 }
 static void predump_py_protocols(cbm_pipeline_ctx_t *ctx) {
-    (void)cbm_pipeline_link_py_protocols(ctx->gbuf);
+    (void)cbm_pipeline_link_py_protocols(ctx->gbuf, ctx->project_name);
 }
 static void predump_sim(cbm_pipeline_ctx_t *ctx) {
     cbm_pipeline_pass_similarity(ctx);

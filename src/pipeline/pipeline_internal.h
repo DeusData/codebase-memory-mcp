@@ -1826,7 +1826,7 @@ void cbm_pipeline_link_grpc_short_routes(cbm_gbuf_t *gb);
  * of (class, Protocol) pairs, or -1. */
 #define CBM_PY_PROTOCOL_EDGE_PROPS "{\"via\":\"protocol\"}"
 void cbm_pipeline_unlink_py_protocols(cbm_gbuf_t *gb);
-int cbm_pipeline_link_py_protocols(cbm_gbuf_t *gb);
+int cbm_pipeline_link_py_protocols(cbm_gbuf_t *gb, const char *project);
 
 /* The same step fed by hand, for a graph that is in a store: every Python class,
  * classes_done, then the methods and the INHERITS edges of the classes and the
@@ -1834,7 +1834,7 @@ int cbm_pipeline_link_py_protocols(cbm_gbuf_t *gb);
  * may come twice). */
 typedef struct cbm_py_protocols cbm_py_protocols_t;
 typedef void (*cbm_py_protocol_edge_fn)(int64_t from, int64_t to, const char *type, void *ud);
-cbm_py_protocols_t *cbm_py_protocols_new(void);
+cbm_py_protocols_t *cbm_py_protocols_new(const char *project);
 void cbm_py_protocols_free(cbm_py_protocols_t *pp);
 void cbm_py_protocols_add_class(cbm_py_protocols_t *pp, int64_t id, const char *qn,
                                 const char *name, const char *file, const char *props);

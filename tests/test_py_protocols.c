@@ -493,6 +493,275 @@ TEST(py_protocols_annotations_mean_what_the_file_imports) {
     PASS();
 }
 
+/* A call of an `async def` gives a coroutine. It stands for a plain def only where
+ * that one may hand out an awaitable, and the other way round; what is awaited
+ * has to fit too. An `async def` that yields hands out its iterator itself. A name
+ * that is not known (`Pending`) may stand for an awaitable, unless both give it. */
+TEST(py_protocols_async_against_a_plain_def) {
+    static const pyp_file_t files[] = {
+        {"ports.py",
+         "from collections.abc import AsyncIterator, Awaitable, Coroutine, Iterable\n"
+         "from typing import Any, Optional, Protocol\n\n"
+         "from weblib import Pending, Response\n\n\n"
+         "class IteratorConfig: ...\n\n\n"
+         "class Source(Protocol):\n    def rows(self) -> Iterable[int]: ...\n\n\n"
+         "class Setup(Protocol):\n    def config(self) -> IteratorConfig: ...\n\n\n"
+         "class Waits(Protocol):\n    def ready(self) -> Awaitable[int]: ...\n\n\n"
+         "class Runs(Protocol):\n    def start(self) -> Coroutine[Any, Any, int]: ...\n\n\n"
+         "class Maybe(Protocol):\n"
+         "    def fetch(self) -> Optional[int | Awaitable[int]]: ...\n\n\n"
+         "class Loose(Protocol):\n    def size(self) -> Any: ...\n\n\n"
+         "class Stream(Protocol):\n    def items(self) -> AsyncIterator[int]: ...\n\n\n"
+         "class Fetcher(Protocol):\n    def get(self) -> Response: ...\n\n\n"
+         "class Starter(Protocol):\n    def begin(self) -> Pending: ...\n\n\n"
+         "class Later(Protocol):\n    async def total(self) -> int: ...\n"},
+        {"jobs.py", "from collections.abc import AsyncIterator, Awaitable, Coroutine, Iterable\n"
+                    "from typing import Any\n\n"
+                    "from weblib import Response\n\n"
+                    "from pkg.ports import IteratorConfig\n\n\n"
+                    "class AsyncJob:\n"
+                    "    async def rows(self) -> Iterable[int]: ...\n\n"
+                    "    async def config(self) -> IteratorConfig: ...\n\n"
+                    "    async def ready(self) -> int: ...\n\n"
+                    "    async def start(self) -> int: ...\n\n"
+                    "    async def fetch(self) -> int: ...\n\n"
+                    "    async def size(self) -> int: ...\n\n"
+                    "    async def get(self) -> Response: ...\n\n"
+                    "    async def begin(self) -> int: ...\n\n"
+                    "    async def items(self) -> AsyncIterator[int]:\n        yield 1\n\n\n"
+                    "class TextJob:\n"
+                    "    async def ready(self) -> str: ...\n\n"
+                    "    async def start(self) -> str: ...\n\n\n"
+                    "class PlainRows:\n    def rows(self) -> Iterable[int]: ...\n\n\n"
+                    "class Handed:\n"
+                    "    def total(self) -> Coroutine[Any, Any, int]: ...\n\n\n"
+                    "class HandedText:\n    def total(self) -> Awaitable[str]: ...\n\n\n"
+                    "class Listed:\n    def total(self) -> Iterable[int]: ...\n"},
+    };
+    ASSERT_PYP_EDGES(files, "IMPLEMENTS jobs.AsyncJob>ports.Loose\n"
+                            "IMPLEMENTS jobs.AsyncJob>ports.Maybe\n"
+                            "IMPLEMENTS jobs.AsyncJob>ports.Runs\n"
+                            "IMPLEMENTS jobs.AsyncJob>ports.Starter\n"
+                            "IMPLEMENTS jobs.AsyncJob>ports.Stream\n"
+                            "IMPLEMENTS jobs.AsyncJob>ports.Waits\n"
+                            "IMPLEMENTS jobs.Handed>ports.Later\n"
+                            "IMPLEMENTS jobs.PlainRows>ports.Source\n"
+                            "OVERRIDE jobs.AsyncJob.begin>ports.Starter.begin\n"
+                            "OVERRIDE jobs.AsyncJob.fetch>ports.Maybe.fetch\n"
+                            "OVERRIDE jobs.AsyncJob.items>ports.Stream.items\n"
+                            "OVERRIDE jobs.AsyncJob.ready>ports.Waits.ready\n"
+                            "OVERRIDE jobs.AsyncJob.size>ports.Loose.size\n"
+                            "OVERRIDE jobs.AsyncJob.start>ports.Runs.start\n"
+                            "OVERRIDE jobs.Handed.total>ports.Later.total\n"
+                            "OVERRIDE jobs.PlainRows.rows>ports.Source.rows\n");
+    PASS();
+}
+
+/* The graph keeps one node for a property, its last definition. The result of a
+ * setter or a deleter is not the property's type. */
+TEST(py_protocols_a_setter_has_no_type) {
+    static const pyp_file_t files[] = {
+        {"ports.py", "from typing import Protocol\n\n\n"
+                     "class Titled(Protocol):\n    title: str\n\n"
+                     "    def describe(self) -> str: ...\n\n\n"
+                     "class Named(Protocol):\n"
+                     "    @property\n    def title(self) -> str: ...\n\n"
+                     "    @title.setter\n    def title(self, v: str) -> None: ...\n\n"
+                     "    def explain(self) -> str: ...\n"},
+        {"cards.py", "class Card:\n"
+                     "    @property\n    def title(self) -> str: ...\n\n"
+                     "    @title.setter\n    def title(self, v: str) -> None: ...\n\n"
+                     "    def describe(self) -> str: ...\n\n\n"
+                     "class Tag:\n"
+                     "    @property\n    def title(self) -> str: ...\n\n"
+                     "    @title.deleter\n    def title(self) -> None: ...\n\n"
+                     "    def describe(self) -> str: ...\n\n\n"
+                     "class Number:\n"
+                     "    @property\n    def title(self) -> int: ...\n\n"
+                     "    def describe(self) -> str: ...\n\n\n"
+                     "class Plain:\n    title: str\n\n    def explain(self) -> str: ...\n"},
+    };
+    ASSERT_PYP_EDGES(files, "IMPLEMENTS cards.Card>ports.Titled\n"
+                            "IMPLEMENTS cards.Plain>ports.Named\n"
+                            "IMPLEMENTS cards.Tag>ports.Titled\n"
+                            "OVERRIDE cards.Card.describe>ports.Titled.describe\n"
+                            "OVERRIDE cards.Plain.explain>ports.Named.explain\n"
+                            "OVERRIDE cards.Tag.describe>ports.Titled.describe\n");
+    PASS();
+}
+
+/* A name is looked up as Python does it: in the class it stands in, in the
+ * functions around it, in the module. A class inside another class is not seen
+ * from outside. */
+TEST(py_protocols_names_follow_the_scopes) {
+    static const pyp_file_t files[] = {
+        {"settings.py", "from typing import Protocol\n\n\n"
+                        "class Config:\n    pass\n\n\n"
+                        "class Closing(Protocol):\n    def shut(self) -> None: ...\n"},
+        {"ports.py", "from typing import Protocol\n\n"
+                     "from pkg.settings import Closing, Config\n\n\n"
+                     "class Other:\n    class Config: ...\n\n    class Closing: ...\n\n\n"
+                     "class Runner(Protocol):\n    def run(self, config: Config) -> None: ...\n\n\n"
+                     "class Door(Closing, Protocol):\n    def knock(self) -> None: ...\n"},
+        {"impl.py", "from pkg.ports import Other\n"
+                    "from pkg.settings import Config\n\n\n"
+                    "class Real:\n    def run(self, config: Config) -> None: ...\n\n\n"
+                    "class Wrong:\n    def run(self, config: Other.Config) -> None: ...\n\n\n"
+                    "class Own:\n    class Config: ...\n\n"
+                    "    def run(self, config: Config) -> None: ...\n\n\n"
+                    "def local():\n    class Config: ...\n\n"
+                    "    class Local:\n        def run(self, config: Config) -> None: ...\n\n"
+                    "    return Local\n\n\n"
+                    "class Gate:\n    def knock(self) -> None: ...\n\n"
+                    "    def shut(self) -> None: ...\n"},
+    };
+    ASSERT_PYP_EDGES(files, "IMPLEMENTS impl.Gate>ports.Door\n"
+                            "IMPLEMENTS impl.Gate>settings.Closing\n"
+                            "IMPLEMENTS impl.Real>ports.Runner\n"
+                            "OVERRIDE impl.Gate.knock>ports.Door.knock\n"
+                            "OVERRIDE impl.Gate.shut>settings.Closing.shut\n"
+                            "OVERRIDE impl.Real.run>ports.Runner.run\n");
+    PASS();
+}
+
+/* `Union[A, B]` is `A | B`: the order says nothing. */
+TEST(py_protocols_union_in_any_order) {
+    static const pyp_file_t files[] = {
+        {"ports.py",
+         "from typing import Protocol, Union\n\n\n"
+         "class Codec(Protocol):\n"
+         "    def turn(self, raw: Union[bytes, str]) -> Union[str, bytes, None]: ...\n"},
+        {"codecs.py",
+         "from typing import Optional, Union\n\n\n"
+         "class Swapped:\n"
+         "    def turn(self, raw: Union[str, bytes]) -> Union[bytes, str]: ...\n\n\n"
+         "class Piped:\n"
+         "    def turn(self, raw: str | bytes) -> Optional[Union[bytes, str]]: ...\n\n\n"
+         "class Narrow:\n    def turn(self, raw: str) -> str: ...\n\n\n"
+         "class Wider:\n"
+         "    def turn(self, raw: Union[str, bytes]) -> Union[bytes, int]: ...\n"},
+    };
+    ASSERT_PYP_EDGES(files, "IMPLEMENTS codecs.Piped>ports.Codec\n"
+                            "IMPLEMENTS codecs.Swapped>ports.Codec\n"
+                            "OVERRIDE codecs.Piped.turn>ports.Codec.turn\n"
+                            "OVERRIDE codecs.Swapped.turn>ports.Codec.turn\n");
+    PASS();
+}
+
+/* A class is what its bases outside the project are, however far up they stand.
+ * Bases like ABC make it neither a str nor an int. */
+TEST(py_protocols_an_outer_base_of_a_base) {
+    static const pyp_file_t files[] = {
+        {"ports.py", "from typing import Protocol\n\n\n"
+                     "class Painted(Protocol):\n    def colour(self) -> str: ...\n"},
+        {"walls.py", "from abc import ABC\n"
+                     "from enum import StrEnum\n\n\n"
+                     "class BaseEnum(StrEnum):\n    pass\n\n\n"
+                     "class Colour(BaseEnum):\n    RED = 'red'\n\n\n"
+                     "class Shade(ABC):\n    pass\n\n\n"
+                     "class Dark(Shade):\n    pass\n\n\n"
+                     "class Wall:\n    def colour(self) -> Colour: ...\n\n\n"
+                     "class Cave:\n    def colour(self) -> Dark: ...\n"},
+    };
+    ASSERT_PYP_EDGES(files, "IMPLEMENTS walls.Wall>ports.Painted\n"
+                            "OVERRIDE walls.Wall.colour>ports.Painted.colour\n");
+    PASS();
+}
+
+/* Every object has `__str__` and the like, written or not. A Protocol that asks
+ * for nothing else would be satisfied by every class and links none. */
+TEST(py_protocols_members_of_every_object) {
+    static const pyp_file_t files[] = {
+        {"ports.py", "from typing import Protocol\n\n\n"
+                     "class Shown(Protocol):\n"
+                     "    def __str__(self) -> str: ...\n\n"
+                     "    def __repr__(self) -> str: ...\n\n"
+                     "    def __eq__(self, other: object) -> bool: ...\n\n"
+                     "    def __hash__(self) -> int: ...\n\n"
+                     "    def show(self) -> None: ...\n\n\n"
+                     "class Ordered(Protocol):\n"
+                     "    def __lt__(self, other: object) -> bool: ...\n\n"
+                     "    def show(self) -> None: ...\n\n\n"
+                     "class Text(Protocol):\n    def __str__(self) -> str: ...\n"},
+        {"views.py", "class View:\n    def show(self) -> None: ...\n\n\n"
+                     "class Label:\n    def __str__(self) -> str: ...\n\n"
+                     "    def show(self) -> None: ...\n\n\n"
+                     "class Mutable:\n    __hash__ = None\n\n"
+                     "    def show(self) -> None: ...\n"},
+    };
+    ASSERT_PYP_EDGES(files, "IMPLEMENTS views.Label>ports.Shown\n"
+                            "IMPLEMENTS views.View>ports.Shown\n"
+                            "OVERRIDE views.Label.__str__>ports.Shown.__str__\n"
+                            "OVERRIDE views.Label.show>ports.Shown.show\n"
+                            "OVERRIDE views.View.show>ports.Shown.show\n");
+    PASS();
+}
+
+/* `self.a, self.b = a, b` assigns two attributes. */
+TEST(py_protocols_attributes_of_a_tuple) {
+    static const pyp_file_t files[] = {
+        {"ports.py", "from typing import Protocol\n\n\n"
+                     "class Pair(Protocol):\n    left: int\n    right: str\n\n"
+                     "    def swap(self) -> None: ...\n"},
+        {"pairs.py", "class Two:\n"
+                     "    def __init__(self, left: int, right: str) -> None:\n"
+                     "        self.left, self.right = left, right\n\n"
+                     "    def swap(self) -> None: ...\n\n\n"
+                     "class Deep:\n"
+                     "    def __init__(self, both) -> None:\n"
+                     "        (self.left, [self.right, *self.rest]) = both\n\n"
+                     "    def swap(self) -> None: ...\n\n\n"
+                     "class Body:\n    left, right = 1, 'x'\n\n"
+                     "    def swap(self) -> None: ...\n\n\n"
+                     "class One:\n"
+                     "    def __init__(self, other, left: int, right: str) -> None:\n"
+                     "        self.left, other.right = left, right\n\n"
+                     "    def swap(self) -> None: ...\n"},
+    };
+    ASSERT_PYP_EDGES(files, "IMPLEMENTS pairs.Body>ports.Pair\n"
+                            "IMPLEMENTS pairs.Deep>ports.Pair\n"
+                            "IMPLEMENTS pairs.Two>ports.Pair\n"
+                            "OVERRIDE pairs.Body.swap>ports.Pair.swap\n"
+                            "OVERRIDE pairs.Deep.swap>ports.Pair.swap\n"
+                            "OVERRIDE pairs.Two.swap>ports.Pair.swap\n");
+    PASS();
+}
+
+/* `*args: Any, **kwargs: Any` after named parameters leaves open what follows
+ * them. The named ones stay, and one of the two alone leaves nothing open. */
+TEST(py_protocols_any_parameters_after_named_ones) {
+    static const pyp_file_t files[] = {
+        {"ports.py", "import typing as t\n"
+                     "from typing import Any, Protocol\n\n\n"
+                     "class Hook(Protocol):\n"
+                     "    def hook(self, first: int, *args: Any, **kwargs: Any) -> None: ...\n\n\n"
+                     "class Bare(Protocol):\n"
+                     "    def hook(self, first: int, *args, **kwargs: t.Any) -> None: ...\n\n\n"
+                     "class Half(Protocol):\n"
+                     "    def hook(self, first: int, *args: Any) -> None: ...\n"},
+        {"hooks.py",
+         "class More:\n    def hook(self, first: int, second: str) -> None: ...\n\n\n"
+         "class Flag:\n    def hook(self, first: int, *, flag: bool) -> None: ...\n\n\n"
+         "class Exact:\n    def hook(self, first: int) -> None: ...\n\n\n"
+         "class Fewer:\n    def hook(self) -> None: ...\n\n\n"
+         "class OtherType:\n    def hook(self, first: str, second: str) -> None: ...\n\n\n"
+         "class OtherName:\n    def hook(self, other: int) -> None: ...\n"},
+    };
+    ASSERT_PYP_EDGES(files, "IMPLEMENTS hooks.Exact>ports.Bare\n"
+                            "IMPLEMENTS hooks.Exact>ports.Hook\n"
+                            "IMPLEMENTS hooks.Flag>ports.Bare\n"
+                            "IMPLEMENTS hooks.Flag>ports.Hook\n"
+                            "IMPLEMENTS hooks.More>ports.Bare\n"
+                            "IMPLEMENTS hooks.More>ports.Hook\n"
+                            "OVERRIDE hooks.Exact.hook>ports.Bare.hook\n"
+                            "OVERRIDE hooks.Exact.hook>ports.Hook.hook\n"
+                            "OVERRIDE hooks.Flag.hook>ports.Bare.hook\n"
+                            "OVERRIDE hooks.Flag.hook>ports.Hook.hook\n"
+                            "OVERRIDE hooks.More.hook>ports.Bare.hook\n"
+                            "OVERRIDE hooks.More.hook>ports.Hook.hook\n");
+    PASS();
+}
+
 /* Protocols in layers, two in each, and every one names both of the layer below;
  * one class fits all. Returns the steps the links took. */
 static uint64_t pyp_layer_steps(int layers) {
@@ -562,6 +831,14 @@ SUITE(py_protocols) {
     RUN_TEST(py_protocols_only_typings_protocol_counts);
     RUN_TEST(py_protocols_an_open_answer_is_not_kept);
     RUN_TEST(py_protocols_annotations_mean_what_the_file_imports);
+    RUN_TEST(py_protocols_async_against_a_plain_def);
+    RUN_TEST(py_protocols_a_setter_has_no_type);
+    RUN_TEST(py_protocols_names_follow_the_scopes);
+    RUN_TEST(py_protocols_union_in_any_order);
+    RUN_TEST(py_protocols_an_outer_base_of_a_base);
+    RUN_TEST(py_protocols_members_of_every_object);
+    RUN_TEST(py_protocols_attributes_of_a_tuple);
+    RUN_TEST(py_protocols_any_parameters_after_named_ones);
     RUN_TEST(py_protocols_shared_bases_are_visited_once);
     RUN_TEST(py_protocols_body_edit_equals_full);
 }

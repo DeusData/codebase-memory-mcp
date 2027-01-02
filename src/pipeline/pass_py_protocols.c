@@ -14,8 +14,9 @@
  * leads to the other. A type that cannot be read is no proof. A Protocol of
  * attributes and properties alone is left out: nothing calls through it.
  *
- * A name in an annotation is the file's own class, else what the file imports
- * under it, else not known.
+ * A name in an annotation is what Python finds under it: a class inside the one
+ * it stands in, of a function around it or of the module, else what the file
+ * imports, else not known.
  *
  * All inputs are node properties and the INHERITS, DEFINES_METHOD and IMPORTS
  * edges, so an update drops the inferred edges and makes them again from the whole graph
@@ -30,6 +31,7 @@
 #include "foundation/log.h"
 #include "foundation/mem.h"
 #include "cbm.h"
+#include "helpers.h"
 #include <yyjson/yyjson.h>
 
 #include <ctype.h>
@@ -75,6 +77,8 @@ typedef struct {
 typedef struct {
     int64_t id;
     const char *qn;
+    size_t qn_len;
+    size_t module_len; /* of the part of it that the file's top names share */
     const char *name;
     const char *file;
     const char **base_texts; /* as written, NULL-terminated */
@@ -105,7 +109,8 @@ typedef struct {
 /* What a name that a file imports leads to. */
 typedef struct {
     int64_t target;
-    const char *file; /* the target's; NULL when the file imports the name twice */
+    const char *file;  /* the target's; NULL when the file imports the name twice */
+    const char *scope; /* what the names of that file start with; NULL until asked */
 } pp_import_t;
 
 /* The answer for one (class, Protocol) pair. */
@@ -117,13 +122,14 @@ typedef struct {
 
 struct cbm_py_protocols {
     CBMArena arena;
+    const char *project;
     pp_class_t *classes;
     int count;
     int cap;
     pp_base_edge_t *base_edges;
     int base_edge_count;
     int base_edge_cap;
-    CBMHashTable *by_file; /* "file:name" -> index + 1 */
+    CBMHashTable *by_qn;   /* "file:qualified name" -> index + 1 */
     CBMHashTable *imports; /* "file:local name" -> pp_import_t */
     CBMHashTable *owners;  /* method name -> pp_owners_t */
     CBMHashTable *pairs;   /* "class:Protocol" -> pp_pair_t */
@@ -147,12 +153,13 @@ typedef struct {
 
 /* ── Loading ──────────────────────────────────────────────────────── */
 
-cbm_py_protocols_t *cbm_py_protocols_new(void) {
+cbm_py_protocols_t *cbm_py_protocols_new(const char *project) {
     cbm_py_protocols_t *pp = cbm_calloc(CBM_MEM_CLASS_SEMANTIC, sizeof(*pp));
     if (pp) {
         cbm_arena_init(&pp->arena);
         pp->imports = cbm_ht_create_in(CBM_MEM_CLASS_SEMANTIC, (uint32_t)CBM_SZ_1K);
-        pp->failed = !pp->imports;
+        pp->project = cbm_arena_strdup(&pp->arena, project);
+        pp->failed = !pp->imports || !pp->project;
     }
     return pp;
 }
@@ -161,7 +168,7 @@ void cbm_py_protocols_free(cbm_py_protocols_t *pp) {
     if (!pp) {
         return;
     }
-    cbm_ht_free(pp->by_file);
+    cbm_ht_free(pp->by_qn);
     cbm_ht_free(pp->imports);
     cbm_ht_free(pp->owners);
     cbm_ht_free(pp->pairs);
@@ -309,6 +316,7 @@ void cbm_py_protocols_add_class(cbm_py_protocols_t *pp, int64_t id, const char *
     memset(c, 0, sizeof(*c));
     c->id = id;
     c->qn = pp_dup(pp, qn, strlen(qn));
+    c->qn_len = strlen(c->qn);
     c->name = pp_dup(pp, name, strlen(name));
     c->file = pp_dup(pp, file, strlen(file));
     c->type_params = "";
@@ -362,7 +370,7 @@ void cbm_py_protocols_add_import(cbm_py_protocols_t *pp, const char *file, const
         pp->failed = true;
         return;
     }
-    *import = (pp_import_t){target, pp_dup(pp, target_file, strlen(target_file))};
+    *import = (pp_import_t){target, pp_dup(pp, target_file, strlen(target_file)), NULL};
     cbm_ht_set(pp->imports, key, import);
 }
 
@@ -536,6 +544,7 @@ void cbm_py_protocols_add_method(cbm_py_protocols_t *pp, int64_t cls, int64_t id
     yyjson_doc *doc = props ? yyjson_read(props, strlen(props), 0) : NULL;
     yyjson_val *root = yyjson_doc_get_root(doc);
     bool is_static = false;
+    bool has_result = true;
     size_t i;
     size_t max;
     yyjson_val *decorator;
@@ -545,12 +554,15 @@ void cbm_py_protocols_add_method(cbm_py_protocols_t *pp, int64_t cls, int64_t id
             continue;
         }
         is_static = is_static || pp_decorator_is(text, "staticmethod");
-        if (pp_decorator_is(text, "property") || pp_decorator_is(text, "cached_property") ||
-            pp_decorator_is(text, "setter") || pp_decorator_is(text, "deleter")) {
+        /* The last definition is the node: what a setter returns is not the type. */
+        if (pp_decorator_is(text, "setter") || pp_decorator_is(text, "deleter")) {
+            m->is_method = false;
+            has_result = false;
+        } else if (pp_decorator_is(text, "property") || pp_decorator_is(text, "cached_property")) {
             m->is_method = false;
         }
     }
-    const char *result = pp_json_str(root, "return_type");
+    const char *result = has_result ? pp_json_str(root, "return_type") : "";
     m->type = pp_normalize(pp, result, strlen(result));
     m->is_async = pp_json_str(root, CBM_PROP_PY_ASYNC)[0] != '\0';
     if (m->is_method) {
@@ -590,36 +602,84 @@ static void *pp_in_file(const CBMHashTable *table, const char *file, const char 
     return n && len > 0 && (size_t)len < sizeof(key) ? cbm_ht_get(table, key) : NULL;
 }
 
-/* The class that the dotted name at the start of `text` means in `file`: one of
- * the file, else what the file imports under the name. -1 when it is not known:
- * a class of the project that only has the same name says nothing. */
-static int pp_find_class(cbm_py_protocols_t *pp, const char *file, const char *text, size_t n) {
-    size_t first = 0; /* `first.last`, or the one name */
+/* The class `name` (`Inner`, `Outer.Inner`) directly in a scope of `file`, or -1. */
+static int pp_class_in(const cbm_py_protocols_t *pp, const char *file, const char *scope,
+                       size_t scope_len, const char *name, size_t n) {
+    char qn[CBM_SZ_1K];
+    int len = snprintf(qn, sizeof(qn), "%.*s.%.*s", (int)scope_len, scope, (int)n, name);
+    return n && len > 0 && (size_t)len < sizeof(qn)
+               ? pp_index(pp_in_file(pp->by_qn, file, qn, (size_t)len))
+               : -1;
+}
+
+/* What the names at the top of a file start with. */
+static const char *pp_module_scope(cbm_py_protocols_t *pp, const char *file) {
+    char *qn = cbm_fqn_module(&pp->arena, pp->project, file);
+    if (!qn) {
+        pp->failed = true;
+        return "";
+    }
+    qn[cbm_fqn_symbol_scope_len(qn)] = '\0';
+    return qn;
+}
+
+/* The class that the dotted name at the start of `text` means in class `at`, as
+ * Python looks it up: first in the scope that takes `from` bytes of the class's
+ * qualified name, then in those around it, where a class does not count, then
+ * among what the file imports. -1 when it is not known: a class of the project
+ * that only has the same name says nothing. */
+static int pp_find_class(cbm_py_protocols_t *pp, int at, size_t from, const char *text, size_t n) {
+    const pp_class_t *c = &pp->classes[at];
+    size_t first = 0; /* `first.rest`, or the one name */
     while (first < n && pp_in_name(text[first])) {
         first++;
     }
-    size_t last = 0;
-    size_t end = first;
-    while (end < n && text[end] == '.') {
-        last = end + SKIP_ONE;
-        end = last;
-        while (end < n && pp_in_name(text[end])) {
-            end++;
+    size_t whole = first;
+    while (whole < n && (text[whole] == '.' || pp_in_name(text[whole]))) {
+        whole++;
+    }
+    const char *rest = text + first + SKIP_ONE;
+    size_t rest_len = whole > first ? whole - first - SKIP_ONE : 0;
+    for (size_t scope = from; first;) {
+        bool counts = scope == from || !pp_in_file(pp->by_qn, c->file, c->qn, scope);
+        int own = counts ? pp_class_in(pp, c->file, c->qn, scope, text, first) : -1;
+        if (own >= 0) {
+            const pp_class_t *outer = &pp->classes[own];
+            return whole == first
+                       ? own
+                       : pp_class_in(pp, c->file, outer->qn, outer->qn_len, rest, rest_len);
         }
+        if (scope <= c->module_len) {
+            break;
+        }
+        do {
+            scope--;
+        } while (scope > c->module_len && c->qn[scope] != '.');
     }
-    void *own = pp_in_file(pp->by_file, file, text, first);
-    const pp_import_t *import = own ? NULL : pp_in_file(pp->imports, file, text, first);
-    if (!last) {
-        return own ? pp_index(own) : import && import->file ? pp_index_of(pp, import->target) : -1;
+    pp_import_t *import = pp_in_file(pp->imports, c->file, text, first);
+    if (!import || !import->file) {
+        return -1;
     }
-    /* `module.Name`, `Outer.Inner` */
-    const char *in = own ? file : import ? import->file : NULL;
-    return in ? pp_index(pp_in_file(pp->by_file, in, text + last, end - last)) : -1;
+    int target = pp_index_of(pp, import->target);
+    if (whole == first) {
+        return target;
+    }
+    if (target >= 0) {
+        const pp_class_t *outer = &pp->classes[target];
+        return pp_class_in(pp, outer->file, outer->qn, outer->qn_len, rest, rest_len);
+    }
+    if (!import->scope) {
+        import->scope = pp_module_scope(pp, import->file);
+    }
+    return pp_class_in(pp, import->file, import->scope, strlen(import->scope), rest, rest_len);
 }
 
-/* Whether a base text of class `at` names the class `base`. */
+/* Whether a base text of class `at` names the class `base`. The text stands
+ * outside of the class. */
 static bool pp_names(cbm_py_protocols_t *pp, int at, const char *text, int base) {
-    int found = pp_find_class(pp, pp->classes[at].file, text, strlen(text));
+    const pp_class_t *c = &pp->classes[at];
+    const char *dot = strrchr(c->qn, '.');
+    int found = pp_find_class(pp, at, dot ? (size_t)(dot - c->qn) : 0, text, strlen(text));
     size_t n = 0;
     const char *head = pp_head(text, &n);
     return found >= 0 ? found == base : pp_text_is(head, n, pp->classes[base].name);
@@ -681,10 +741,10 @@ static bool pp_build(cbm_py_protocols_t *pp) {
     pp->ids = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, n * sizeof(*pp->ids));
     pp->index = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, n * sizeof(*pp->index));
     pp->walk = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, 3 * n * sizeof(*pp->walk));
-    pp->by_file = cbm_ht_create_in(CBM_MEM_CLASS_SEMANTIC, (uint32_t)pp->count);
+    pp->by_qn = cbm_ht_create_in(CBM_MEM_CLASS_SEMANTIC, (uint32_t)pp->count);
     pp->owners = cbm_ht_create_in(CBM_MEM_CLASS_SEMANTIC, (uint32_t)CBM_SZ_1K);
     pp->pairs = cbm_ht_create_in(CBM_MEM_CLASS_SEMANTIC, (uint32_t)CBM_SZ_1K);
-    if (!pp->ids || !pp->index || !pp->walk || !pp->by_file || !pp->owners || !pp->pairs) {
+    if (!pp->ids || !pp->index || !pp->walk || !pp->by_qn || !pp->owners || !pp->pairs) {
         return false;
     }
     for (int i = 0; i < pp->count; i++) {
@@ -701,11 +761,12 @@ static bool pp_build(cbm_py_protocols_t *pp) {
                 pp_add_owner(pp, c->members[m].name, i);
             }
         }
-        char *key = cbm_arena_sprintf(&pp->arena, "%s:%s", c->file, c->name);
+        c->module_len = cbm_pipeline_fqn_symbol_prefix_len(pp->project, c->file);
+        char *key = cbm_arena_sprintf(&pp->arena, "%s:%s", c->file, c->qn);
         if (!key) {
             pp->failed = true;
-        } else if (!cbm_ht_has(pp->by_file, key)) {
-            cbm_ht_set(pp->by_file, key, (void *)(intptr_t)(i + SKIP_ONE));
+        } else {
+            cbm_ht_set(pp->by_qn, key, (void *)(intptr_t)(i + SKIP_ONE));
         }
     }
     for (int e = 0; e < pp->base_edge_count; e++) {
@@ -861,7 +922,7 @@ static bool pp_assignable(cbm_py_protocols_t *pp, pp_type_t a, pp_type_t b, int 
 
 /* The class a type names, -1 when it is not known. */
 static int pp_class_of(cbm_py_protocols_t *pp, pp_type_t t) {
-    return pp_find_class(pp, pp->classes[t.at].file, t.s, t.n);
+    return pp_find_class(pp, t.at, pp->classes[t.at].qn_len, t.s, t.n);
 }
 
 static pp_type_t pp_type_of(const char *type, const pp_member_t *in, int cls) {
@@ -951,12 +1012,11 @@ static pp_type_t pp_unwrap(pp_type_t t) {
     return t;
 }
 
-/* Whether a type text names a type variable: a type parameter of its class or
- * of a base, a name in the brackets of a base that is no class of the project
- * (`Protocol[T]`), or, inside brackets, an all-capital name that is none. */
+/* Whether a type text names a type variable: a type parameter of its class, or,
+ * inside brackets, an all-capital name that is no class of the project. */
 static bool pp_is_type_variable(cbm_py_protocols_t *pp, int at, const char *name, size_t n,
                                 bool bracketed) {
-    if (pp_find_class(pp, pp->classes[at].file, name, n) >= 0) {
+    if (pp_find_class(pp, at, pp->classes[at].qn_len, name, n) >= 0) {
         return false;
     }
     bool capital = bracketed;
@@ -971,18 +1031,6 @@ static bool pp_is_type_variable(cbm_py_protocols_t *pp, int at, const char *name
         p++;
         if (strncmp(p, name, n) == 0 && p[n] == '|') {
             return true;
-        }
-    }
-    for (int i = 0; c->base_texts && c->base_texts[i]; i++) {
-        const char *p = strchr(c->base_texts[i], '[');
-        while (p && *p) {
-            p += strcspn(p, "_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
-            size_t len = 0;
-            const char *word = pp_head(p, &len);
-            if (len == n && memcmp(word, name, n) == 0) {
-                return true;
-            }
-            p = word + len;
         }
     }
     return false;
@@ -1026,31 +1074,104 @@ static bool pp_builtin_assignable(int a, int b) {
            (strcmp(to, "float") == 0 && (strcmp(from, "int") == 0 || strcmp(from, "bool") == 0));
 }
 
-/* Whether a base of the class is not in the project. */
-static bool pp_has_outer_base(const cbm_py_protocols_t *pp, int cls) {
-    const pp_class_t *c = &pp->classes[cls];
-    int n = 0;
-    while (c->base_texts && c->base_texts[n]) {
-        n++;
+/* The members a Protocol gets from a base outside the project, by the name of
+ * the base; without methods it asks for nothing a class could lack. */
+static const char *const *pp_outer_members(const char *name, size_t n) {
+    static const char *const known[][5] = {
+        {"Generic", NULL},
+        {"ABC", NULL},
+        {"object", NULL},
+        {"Hashable", NULL},
+        {"Sized", "__len__", NULL},
+        {"Container", "__contains__", NULL},
+        {"Iterable", "__iter__", NULL},
+        {"Iterator", "__iter__", "__next__", NULL},
+        {"Reversible", "__iter__", "__reversed__", NULL},
+        {"Collection", "__len__", "__iter__", "__contains__", NULL},
+        {"Callable", "__call__", NULL},
+        {"Awaitable", "__await__", NULL},
+        {"AsyncIterable", "__aiter__", NULL},
+        {"AsyncIterator", "__aiter__", "__anext__", NULL},
+        {"AbstractContextManager", "__enter__", "__exit__", NULL},
+        {"ContextManager", "__enter__", "__exit__", NULL},
+        {"AbstractAsyncContextManager", "__aenter__", "__aexit__", NULL},
+        {"AsyncContextManager", "__aenter__", "__aexit__", NULL},
+        {"SupportsInt", "__int__", NULL},
+        {"SupportsFloat", "__float__", NULL},
+        {"SupportsIndex", "__index__", NULL},
+        {"SupportsAbs", "__abs__", NULL},
+        {"SupportsBytes", "__bytes__", NULL},
+    };
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+        if (pp_text_is(name, n, known[i][0])) {
+            return &known[i][SKIP_ONE];
+        }
     }
-    return n > c->base_count;
+    return NULL;
 }
 
-/* `A|B` and `Optional[A]` against `C|D`: every part of `a` needs one of `b`. */
-static bool pp_union_assignable(cbm_py_protocols_t *pp, pp_type_t a, pp_type_t b, int depth) {
-    pp_type_t part;
-    while (pp_next_part(&a, '|', &part)) {
-        pp_type_t rest = b;
-        pp_type_t want;
-        bool fits = false;
-        while (!fits && pp_next_part(&rest, '|', &want)) {
-            fits = pp_assignable(pp, part, want, depth + SKIP_ONE);
-        }
-        if (!fits) {
-            return false;
+/* Whether a base text of the class is typing's Protocol or names a class of the
+ * project. */
+static bool pp_base_is_known(cbm_py_protocols_t *pp, int cls, const char *text) {
+    const pp_class_t *c = &pp->classes[cls];
+    bool known = pp_text_is(text, strcspn(text, "["), c->protocol_base);
+    for (int b = 0; !known && b < c->base_count; b++) {
+        known = pp_names(pp, cls, text, c->bases[b]);
+    }
+    return known;
+}
+
+/* Whether the class gets what it is from outside the project, itself or through
+ * a base: `class Amount(int)`. ABC and the like add nothing to it. */
+static bool pp_has_outer_base(cbm_py_protocols_t *pp, int cls) {
+    pp_class_t *c = &pp->classes[cls];
+    pp_line(pp, c);
+    for (int l = 0; l < c->line_count; l++) {
+        const char **texts = pp->classes[c->line[l]].base_texts;
+        for (int i = 0; texts && texts[i]; i++) {
+            size_t n = 0;
+            const char *head = pp_head(texts[i], &n);
+            if (!pp_outer_members(head, n) && !pp_base_is_known(pp, c->line[l], texts[i])) {
+                return true;
+            }
         }
     }
-    return true;
+    return false;
+}
+
+/* The parts of a union that are still to be read. */
+typedef struct {
+    pp_type_t rest;
+    char sep;
+    bool none; /* None comes last */
+} pp_parts_t;
+
+/* Whether `t` is `A|B`, `Union[A,B]` or `Optional[A]`. */
+static bool pp_is_union(pp_type_t t, pp_parts_t *parts) {
+    pp_type_t rest = t;
+    pp_type_t part;
+    *parts = (pp_parts_t){t, '|', false};
+    if (pp_next_part(&rest, '|', &part) && part.n < t.n) {
+        return true;
+    }
+    const char *head = NULL;
+    size_t n = 0;
+    if (!pp_subscript(t, &parts->rest, &head, &n)) {
+        return false;
+    }
+    parts->sep = ',';
+    parts->none = pp_text_is(head, n, "Optional");
+    return parts->none || pp_text_is(head, n, "Union");
+}
+
+static bool pp_next_of_union(pp_parts_t *parts, pp_type_t *part) {
+    if (pp_next_part(&parts->rest, parts->sep, part)) {
+        return true;
+    }
+    *part = (pp_type_t){"None", sizeof("None") - SKIP_ONE, parts->rest.at, parts->rest.self};
+    bool none = parts->none;
+    parts->none = false;
+    return none;
 }
 
 static bool pp_args_assignable(cbm_py_protocols_t *pp, pp_type_t a, pp_type_t b, int depth) {
@@ -1090,19 +1211,6 @@ static pp_type_t pp_value_type(cbm_py_protocols_t *pp, pp_type_t t) {
     return known ? name : (pp_type_t){"", 0, t.at, t.self};
 }
 
-/* `Optional[X]` as the two parts of a union. */
-static bool pp_optional(pp_type_t t, pp_type_t *inner) {
-    const char *head = NULL;
-    size_t n = 0;
-    return pp_subscript(t, inner, &head, &n) && pp_text_is(head, n, "Optional");
-}
-
-static bool pp_is_union(pp_type_t t) {
-    pp_type_t rest = t;
-    pp_type_t part;
-    return pp_next_part(&rest, '|', &part) && part.n < t.n;
-}
-
 /* False only when it is proven that a value of type `a` is not taken where `b`
  * is asked. */
 static bool pp_assignable(cbm_py_protocols_t *pp, pp_type_t a, pp_type_t b, int depth) {
@@ -1125,18 +1233,23 @@ static bool pp_assignable(cbm_py_protocols_t *pp, pp_type_t a, pp_type_t b, int 
         pp_type_is(b, "object") || pp_has_type_variable(pp, a) || pp_has_type_variable(pp, b)) {
         return true;
     }
-    pp_type_t inner;
-    if (pp_optional(b, &inner)) {
-        return pp_type_is(a, "None") || pp_assignable(pp, a, inner, depth + SKIP_ONE) ||
-               (pp_is_union(a) && pp_union_assignable(pp, a, b, depth));
+    pp_parts_t parts;
+    pp_type_t part;
+    if (pp_is_union(a, &parts)) {
+        while (pp_next_of_union(&parts, &part)) {
+            if (!pp_assignable(pp, part, b, depth + SKIP_ONE)) {
+                return false;
+            }
+        }
+        return true;
     }
-    if (pp_optional(a, &inner)) {
-        pp_type_t none = {"None", sizeof("None") - SKIP_ONE, a.at, a.self};
-        return pp_assignable(pp, none, b, depth + SKIP_ONE) &&
-               pp_assignable(pp, inner, b, depth + SKIP_ONE);
-    }
-    if (pp_is_union(a) || pp_is_union(b)) {
-        return pp_union_assignable(pp, a, b, depth);
+    if (pp_is_union(b, &parts)) {
+        while (pp_next_of_union(&parts, &part)) {
+            if (pp_assignable(pp, a, part, depth + SKIP_ONE)) {
+                return true;
+            }
+        }
+        return false;
     }
     pp_type_t args_a;
     pp_type_t args_b;
@@ -1163,17 +1276,122 @@ static bool pp_assignable(cbm_py_protocols_t *pp, pp_type_t a, pp_type_t b, int 
         return pp->classes[class_b].is_protocol && pp_fits(pp, class_a, class_b, depth + SKIP_ONE);
     }
     if (class_a >= 0 && builtin_b >= 0) {
-        return pp_has_outer_base(pp, class_a); /* `class Amount(int)` */
+        return pp_has_outer_base(pp, class_a);
     }
     return !(class_b >= 0 && builtin_a >= 0 && !pp->classes[class_b].is_protocol);
 }
 
 /* ── A member against a member ────────────────────────────────────── */
 
-/* A plain def that hands out an awaitable or an iterator stands for `async def`. */
-static bool pp_result_is_async(const char *type) {
-    return strstr(type, "Awaitable") || strstr(type, "Coroutine") || strstr(type, "Iterator") ||
-           strstr(type, "Generator") || strstr(type, "Iterable");
+static bool pp_is_one_of(const char *name, size_t n, const char *const *names) {
+    for (; *names; names++) {
+        if (pp_text_is(name, n, *names)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* `Awaitable[X]` and `Coroutine[A, B, X]`; `result` is X, empty when not given. */
+static bool pp_is_awaitable(pp_type_t t, pp_type_t *result) {
+    size_t n = 0;
+    const char *head = pp_type_head(t, &n);
+    bool coroutine = pp_text_is(head, n, "Coroutine") || pp_text_is(head, n, "CoroutineType");
+    if (!coroutine && !pp_text_is(head, n, "Awaitable")) {
+        return false;
+    }
+    pp_type_t args = {"", 0, t.at, t.self};
+    (void)pp_subscript(t, &args, &head, &n);
+    *result = args;
+    int place = coroutine ? 2 : 0;
+    for (int i = 0; i <= place; i++) {
+        if (!pp_next_part(&args, ',', result)) {
+            *result = (pp_type_t){"", 0, t.at, t.self};
+        }
+    }
+    return true;
+}
+
+/* Whether the plain def's result may be an awaitable although it does not say so.
+ * A name that is not known may stand for one, but not the one that the
+ * `async def` gives too: then the two are twins, one of them blocking. */
+static bool pp_may_be_awaitable(cbm_py_protocols_t *pp, pp_type_t plain, pp_type_t awaited) {
+    static const char *const never[] = {"Self",
+                                        "Type",
+                                        "type",
+                                        "Literal",
+                                        "List",
+                                        "Dict",
+                                        "Set",
+                                        "Tuple",
+                                        "FrozenSet",
+                                        "frozenset",
+                                        "Generator",
+                                        "Sequence",
+                                        "MutableSequence",
+                                        "Mapping",
+                                        "MutableMapping",
+                                        "AsyncGenerator",
+                                        NULL};
+    size_t n = 0;
+    const char *head = pp_type_head(plain, &n);
+    if (!plain.n || pp_type_is(plain, "object")) {
+        return true;
+    }
+    int cls = pp_class_of(pp, plain);
+    if (cls >= 0) {
+        return pp_member(pp, cls, "__await__") != NULL;
+    }
+    size_t awaited_len = 0;
+    const char *awaited_head = pp_type_head(awaited, &awaited_len);
+    bool twin = n == awaited_len && memcmp(head, awaited_head, n) == 0;
+    const char *const *members = pp_outer_members(head, n); /* `Iterable`: no coroutine has them */
+    return !twin && pp_builtin(head, n) < 0 && !(members && *members) &&
+           !pp_is_one_of(head, n, never);
+}
+
+/* Whether a plain def with the result `plain` and an `async def` with the result
+ * `awaited` can be the same method; `asked`: the plain one is the Protocol's. */
+static bool pp_awaits(cbm_py_protocols_t *pp, pp_type_t plain, pp_type_t awaited, bool asked,
+                      int depth) {
+    plain = pp_unwrap(plain);
+    if (depth > PP_MAX_DEPTH) {
+        pp->rests_on = -1; /* not read to its end */
+        return true;
+    }
+    pp_parts_t parts;
+    pp_type_t part;
+    if (pp_is_union(plain, &parts)) {
+        /* The Protocol takes any part, the class may hand out each of them. */
+        while (pp_next_of_union(&parts, &part)) {
+            if (pp_awaits(pp, part, awaited, asked, depth + SKIP_ONE) == asked) {
+                return asked;
+            }
+        }
+        return !asked;
+    }
+    if (pp_is_awaitable(plain, &part)) {
+        return asked ? pp_assignable(pp, awaited, part, depth + SKIP_ONE)
+                     : pp_assignable(pp, part, awaited, depth + SKIP_ONE);
+    }
+    size_t n = 0;
+    const char *head = pp_type_head(plain, &n);
+    return pp_text_is(head, n, "Any") || (asked && pp_may_be_awaitable(pp, plain, awaited));
+}
+
+static bool pp_results_fit(cbm_py_protocols_t *pp, int cls, const pp_member_t *have,
+                           const pp_member_t *want, int depth) {
+    static const char *const yielded[] = {"AsyncIterator", "AsyncIterable", "AsyncGenerator", NULL};
+    pp_type_t from = pp_type_of(have->type, have, cls);
+    pp_type_t to = pp_type_of(want->type, want, cls);
+    size_t n = 0;
+    const char *head = pp_type_head(have->is_async ? from : to, &n);
+    /* An `async def` that yields is not awaited. */
+    if (have->is_async == want->is_async || pp_is_one_of(head, n, yielded)) {
+        return pp_assignable(pp, from, to, depth);
+    }
+    return have->is_async ? pp_awaits(pp, to, from, true, depth)
+                          : pp_awaits(pp, from, to, false, depth);
 }
 
 static pp_param_t *pp_param_named(const pp_member_t *m, const char *name) {
@@ -1218,24 +1436,24 @@ static bool pp_param_slot(const pp_member_t *have, const pp_param_t *want, int *
             pp_takes(have, PP_KWARGS));
 }
 
-/* `*args, **kwargs` without types stand for any parameters. */
-static bool pp_takes_anything(const pp_member_t *m) {
+/* `*args` and `**kwargs`, both without a type or Any, leave open what follows the
+ * other parameters. */
+static bool pp_is_open_ended(const pp_member_t *m) {
     int open = 0;
     for (int i = 0; i < m->param_count; i++) {
         const pp_param_t *p = &m->params[i];
+        size_t n = 0;
+        const char *head = pp_head(p->type, &n);
         open += (p->kind == PP_ARGS || p->kind == PP_KWARGS) &&
-                (p->type[0] == '\0' || strcmp(p->type, "Any") == 0);
+                (p->type[0] == '\0' || pp_text_is(head, n, "Any"));
     }
-    return open == PAIR_LEN && m->param_count == PAIR_LEN;
+    return open == PAIR_LEN;
 }
 
 static bool pp_method_fits(cbm_py_protocols_t *pp, int cls, const pp_member_t *have,
                            const pp_member_t *want, int depth) {
-    if (have->is_async != want->is_async && !pp_result_is_async(have->type) &&
-        !pp_result_is_async(want->type)) {
-        return false;
-    }
-    if (have->sig_read && want->sig_read && !pp_takes_anything(want)) {
+    if (have->sig_read && want->sig_read) {
+        bool open = pp_is_open_ended(want);
         for (int i = 0; i < have->param_count; i++) {
             have->params[i].used = false;
         }
@@ -1243,7 +1461,7 @@ static bool pp_method_fits(cbm_py_protocols_t *pp, int cls, const pp_member_t *h
         for (int i = 0; i < want->param_count; i++) {
             const pp_param_t *p = &want->params[i];
             pp_param_t *slot = NULL;
-            if (!pp_param_slot(have, p, &position, &slot)) {
+            if (!pp_param_slot(have, p, &position, &slot) && !(open && p->kind >= PP_ARGS)) {
                 return false;
             }
             if (slot) {
@@ -1255,7 +1473,7 @@ static bool pp_method_fits(cbm_py_protocols_t *pp, int cls, const pp_member_t *h
         }
         for (int i = 0; i < have->param_count; i++) {
             const pp_param_t *p = &have->params[i];
-            if (p->kind <= PP_KEYWORD && !p->used && !p->has_default) {
+            if (!open && p->kind <= PP_KEYWORD && !p->used && !p->has_default) {
                 return false; /* asked for in addition */
             }
         }
@@ -1272,8 +1490,7 @@ static bool pp_method_fits(cbm_py_protocols_t *pp, int cls, const pp_member_t *h
             }
         }
     }
-    return pp_assignable(pp, pp_type_of(have->type, have, cls), pp_type_of(want->type, want, cls),
-                         depth);
+    return pp_results_fit(pp, cls, have, want, depth);
 }
 
 /* ── A class against a Protocol ───────────────────────────────────── */
@@ -1300,13 +1517,28 @@ typedef struct {
     int depth;
 } pp_check_t;
 
+/* What a class has without writing it. */
+static bool pp_every_object_has(const char *name) {
+    static const char *const members[] = {
+        "__class__",        "__delattr__", "__dict__",          "__dir__",
+        "__doc__",          "__eq__",      "__format__",        "__getattribute__",
+        "__getstate__",     "__hash__",    "__init_subclass__", "__module__",
+        "__ne__",           "__new__",     "__reduce__",        "__reduce_ex__",
+        "__repr__",         "__setattr__", "__sizeof__",        "__str__",
+        "__subclasshook__", NULL};
+    return pp_is_one_of(name, strlen(name), members);
+}
+
 // pp_member_fn fixes the parameter types.
 // cppcheck-suppress constParameterCallback
 static bool pp_check_member(cbm_py_protocols_t *pp, const pp_member_t *want, void *ud) {
     const pp_check_t *check = ud;
     int cls = check->cls;
     const pp_member_t *have = pp_member(pp, cls, want->name);
-    if (!have || have->is_method != want->is_method) {
+    if (!have) {
+        return pp_every_object_has(want->name);
+    }
+    if (have->is_method != want->is_method) {
         return false;
     }
     if (want->is_method) {
@@ -1321,42 +1553,6 @@ static bool pp_check_member(cbm_py_protocols_t *pp, const pp_member_t *want, voi
            (!written || pp_assignable(pp, to, from, check->depth));
 }
 
-/* The members a Protocol gets from a base outside the project, by the name of
- * the base; without methods it asks for nothing a class could lack. */
-static const char *const *pp_outer_members(const char *name, size_t n) {
-    static const char *const known[][5] = {
-        {"Generic", NULL},
-        {"ABC", NULL},
-        {"object", NULL},
-        {"Hashable", NULL},
-        {"Sized", "__len__", NULL},
-        {"Container", "__contains__", NULL},
-        {"Iterable", "__iter__", NULL},
-        {"Iterator", "__iter__", "__next__", NULL},
-        {"Reversible", "__iter__", "__reversed__", NULL},
-        {"Collection", "__len__", "__iter__", "__contains__", NULL},
-        {"Callable", "__call__", NULL},
-        {"Awaitable", "__await__", NULL},
-        {"AsyncIterable", "__aiter__", NULL},
-        {"AsyncIterator", "__aiter__", "__anext__", NULL},
-        {"AbstractContextManager", "__enter__", "__exit__", NULL},
-        {"ContextManager", "__enter__", "__exit__", NULL},
-        {"AbstractAsyncContextManager", "__aenter__", "__aexit__", NULL},
-        {"AsyncContextManager", "__aenter__", "__aexit__", NULL},
-        {"SupportsInt", "__int__", NULL},
-        {"SupportsFloat", "__float__", NULL},
-        {"SupportsIndex", "__index__", NULL},
-        {"SupportsAbs", "__abs__", NULL},
-        {"SupportsBytes", "__bytes__", NULL},
-    };
-    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
-        if (pp_text_is(name, n, known[i][0])) {
-            return &known[i][SKIP_ONE];
-        }
-    }
-    return NULL;
-}
-
 /* Whether the class has what the Protocol takes from bases outside the project.
  * A base that is not known may ask for more: no class is said to fit. */
 static bool pp_outer_fits(cbm_py_protocols_t *pp, int cls, int protocol) {
@@ -1367,10 +1563,7 @@ static bool pp_outer_fits(cbm_py_protocols_t *pp, int cls, int protocol) {
         PP_STEPS(1);
         for (int i = 0; c->base_texts && c->base_texts[i]; i++) {
             const char *text = c->base_texts[i];
-            bool known = pp_text_is(text, strcspn(text, "["), c->protocol_base);
-            for (int b = 0; !known && b < c->base_count; b++) {
-                known = pp_names(pp, p->line[l], text, c->bases[b]);
-            }
+            bool known = pp_base_is_known(pp, p->line[l], text);
             size_t n = 0;
             const char *head = pp_head(text, &n);
             const char *const *members = known ? NULL : pp_outer_members(head, n);
@@ -1464,7 +1657,7 @@ static bool pp_fits(cbm_py_protocols_t *pp, int cls, int protocol, int depth) {
 // cppcheck-suppress constParameterCallback
 static bool pp_find_rarest(cbm_py_protocols_t *pp, const pp_member_t *want, void *ud) {
     const pp_owners_t **fewest = ud;
-    if (want->is_method) {
+    if (want->is_method && !pp_every_object_has(want->name)) {
         const pp_owners_t *owners = cbm_ht_get(pp->owners, want->name);
         if (owners && (!*fewest || owners->count < (*fewest)->count)) {
             *fewest = owners;
@@ -1647,13 +1840,13 @@ static void pp_read_imports(cbm_py_protocols_t *pp, const cbm_gbuf_t *gb) {
     }
 }
 
-int cbm_pipeline_link_py_protocols(cbm_gbuf_t *gb) {
+int cbm_pipeline_link_py_protocols(cbm_gbuf_t *gb, const char *project) {
     const cbm_gbuf_node_t **nodes = NULL;
     int count = 0;
     if (!gb || cbm_gbuf_find_by_label(gb, "Class", &nodes, &count) != 0) {
         return 0;
     }
-    cbm_py_protocols_t *pp = cbm_py_protocols_new();
+    cbm_py_protocols_t *pp = cbm_py_protocols_new(project);
     for (int i = 0; pp && i < count; i++) {
         const cbm_gbuf_node_t *n = nodes[i];
         if (cbm_py_protocols_is_python(n->file_path)) {

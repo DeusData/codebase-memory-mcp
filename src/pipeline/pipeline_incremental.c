@@ -6243,7 +6243,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         (void)cbm_gbuf_delete_edgeless(existing, "Route");
         phase_rc = run_postpasses(&ctx, changed_files, ci, project, true);
         cbm_pipeline_link_grpc_short_routes(existing);
-        if (cbm_pipeline_link_py_protocols(existing) < 0) {
+        if (cbm_pipeline_link_py_protocols(existing, project) < 0) {
             phase_rc = CBM_NOT_FOUND;
         }
     }

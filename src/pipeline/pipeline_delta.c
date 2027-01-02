@@ -2346,7 +2346,7 @@ static void delta_py_edge(int64_t from, int64_t to, const char *type, void *ud) 
 
 int cbm_delta_link_py_protocols(cbm_store_t *store, const char *project) {
     sqlite3 *db = cbm_store_get_db(store);
-    cbm_py_protocols_t *pp = db ? cbm_py_protocols_new() : NULL;
+    cbm_py_protocols_t *pp = db ? cbm_py_protocols_new(project) : NULL;
     bool ok = pp && delta_each_row(store, project,
                                    "SELECT c.id, c.qualified_name, c.name, c.file_path,"
                                    " c.properties FROM nodes c WHERE " DELTA_PY_CLASS,
@@ -2375,11 +2375,16 @@ int cbm_delta_link_py_protocols(cbm_store_t *store, const char *project) {
                  db,
                  "INSERT OR IGNORE INTO edges (project, source_id, target_id, type, properties)"
                  " VALUES (?1, ?2, ?3, ?4, '" CBM_PY_PROTOCOL_EDGE_PROPS "')",
-                 CBM_NOT_FOUND, &link.insert, NULL) == SQLITE_OK;
+                 CBM_NOT_FOUND, &link.insert, NULL) == SQLITE_OK &&
+             cbm_store_begin(store) == CBM_STORE_OK;
         if (ok) {
             sqlite3_bind_text(link.insert, 1, project, CBM_NOT_FOUND, SQLITE_TRANSIENT);
             link.ok = true;
-            ok = cbm_py_protocols_link(pp, delta_py_edge, &link) >= 0 && link.ok;
+            ok = cbm_py_protocols_link(pp, delta_py_edge, &link) >= 0 && link.ok &&
+                 cbm_store_commit(store) == CBM_STORE_OK;
+            if (!ok) {
+                (void)cbm_store_rollback(store);
+            }
         }
         sqlite3_finalize(link.insert);
     }
