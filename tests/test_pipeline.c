@@ -62893,7 +62893,8 @@ static int go_field_unowned_case(bool parallel) {
 
 /* A value that says nothing certain about a field: the values of a literal
  * without keys where the struct embeds a type or the registry lacks a field,
- * and a conversion, which copies what another struct holds. */
+ * and a conversion, which copies what another struct holds; that of nil gives
+ * no field a value. */
 static int go_field_unread_case(bool parallel) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_unread_XXXXXX");
@@ -62931,6 +62932,7 @@ static int go_field_unread_case(bool parallel) {
                     "var still = viaPointer{Done: nop}\n"
                     "var quiet = viaPackage{Done: nop}\n"
                     "var same = Same{Done: nop}\n"
+                    "var _ interface{} = (*Same)(nil)\n"
                     "var held = Hooks{}\n"
                     "var copied = viaPackage(held)\n\n"
                     "func nop() {}\n");
