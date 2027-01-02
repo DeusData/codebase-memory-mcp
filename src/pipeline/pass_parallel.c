@@ -4513,8 +4513,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * mint a route registration for `GuzzleClient::get('/x')` or
          * `client.get("/x")`. MUST match pass_calls.c. */
         cbm_svc_kind_t csvc;
-        const char *svc_name = cbm_pipeline_service_name(call, lsp_target ? NULL : lsp,
-                                                         !lsp_target && rust_external, &csvc);
+        const char *svc_name = cbm_pipeline_service_name(
+            call, lsp_target ? NULL : lsp, !lsp_target && rust_external, rc->project_name, &csvc);
         if (csvc == CBM_SVC_HTTP || csvc == CBM_SVC_ASYNC) {
             const char *cu = call->first_string_arg;
             bool chas_url = cu && cu[0] != '\0' &&
@@ -4619,6 +4619,11 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                                  CBM_SVC_HTTP, u);
                 }
             } else {
+                /* MUST match pass_calls.c. */
+                if (!lsp_target && cbm_pipeline_lsp_library_http_call(lsp, rc->project_name)) {
+                    cbm_pipeline_detect_url_in_args(ws->local_edge_buf, source_node, call,
+                                                    CBM_SVC_NONE, lang);
+                }
                 (void)emit_import_binding_edge(rc, ws, &ext_imports, result, rel, lang, source_node,
                                                call);
             }

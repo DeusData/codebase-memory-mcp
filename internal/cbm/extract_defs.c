@@ -169,6 +169,9 @@ static char *extract_body_ident_tokens(CBMExtractCtx *ctx, TSNode body) {
  * Sets def->fingerprint (arena-allocated) and def->fingerprint_k on success,
  * leaves them NULL/0 if the body is too short. */
 static void compute_fingerprint(CBMExtractCtx *ctx, CBMDefinition *def, TSNode func_node) {
+    if (cbm_declarations_only()) {
+        return;
+    }
     /* Find the function body child */
     TSNode body = ts_node_child_by_field_name(func_node, TS_FIELD("body"));
     if (ts_node_is_null(body)) {
@@ -7580,6 +7583,9 @@ static void resolve_cpp_trailing_return(CBMArena *a, TSNode func_node, const cha
 
 /* Compute and store the structural complexity metrics for a definition. */
 static void set_def_complexity(CBMDefinition *def, TSNode body, const CBMLangSpec *spec) {
+    if (cbm_declarations_only()) {
+        return;
+    }
     cbm_complexity_t cx;
     cbm_compute_complexity(body, spec->branching_node_types, &cx);
     def->complexity = cx.cyclomatic;
@@ -13804,6 +13810,41 @@ static void extract_fsharp_members(CBMExtractCtx *ctx, TSNode class_node, const 
     }
 }
 
+/* `if TYPE_CHECKING:` in a Python class: the overloads it declares, each a Method
+ * as it would be beside the implementation. */
+static void extract_py_conditional_overloads(CBMExtractCtx *ctx, TSNode node, TSNode class_node,
+                                             const char *class_qn, const CBMLangSpec *spec) {
+    uint32_t n = ts_node_named_child_count(node);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode child = ts_node_named_child(node, i);
+        const char *kind = ts_node_type(child);
+        if (strcmp(kind, "block") == 0 || strcmp(kind, "else_clause") == 0 ||
+            strcmp(kind, "elif_clause") == 0) {
+            extract_py_conditional_overloads(ctx, child, class_node, class_qn, spec);
+            continue;
+        }
+        if (strcmp(kind, "decorated_definition") != 0) {
+            continue;
+        }
+        bool overload = false;
+        uint32_t parts = ts_node_named_child_count(child);
+        for (uint32_t k = 0; k < parts && !overload; k++) {
+            TSNode part = ts_node_named_child(child, k);
+            char *text = strcmp(ts_node_type(part), "decorator") == 0
+                             ? cbm_node_text(ctx->arena, part, ctx->source)
+                             : NULL;
+            overload = text && strstr(text, "overload") != NULL;
+        }
+        TSNode def = ts_node_child_by_field_name(child, TS_FIELD("definition"));
+        if (overload && !ts_node_is_null(def) && cbm_kind_in_set(def, spec->function_node_types)) {
+            TSNode name = resolve_method_name(def, ctx->language);
+            if (!ts_node_is_null(name)) {
+                push_method_def(ctx, def, class_node, class_qn, spec, name);
+            }
+        }
+    }
+}
+
 // Extract methods inside a class body
 static void extract_class_methods(CBMExtractCtx *ctx, TSNode class_node, const char *class_qn,
                                   const CBMLangSpec *spec) {
@@ -13844,6 +13885,11 @@ static void extract_class_methods(CBMExtractCtx *ctx, TSNode class_node, const c
             if (!ts_node_is_null(inner)) {
                 child = inner;
             }
+        }
+
+        if (ctx->language == CBM_LANG_PYTHON && strcmp(ts_node_type(child), "if_statement") == 0) {
+            extract_py_conditional_overloads(ctx, child, class_node, class_qn, spec);
+            continue;
         }
 
         // Python wraps @classmethod / @staticmethod / @property methods in

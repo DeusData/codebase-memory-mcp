@@ -4638,6 +4638,95 @@ TEST(type_scope_python_every_change_that_importers_see_counts) {
     PASS();
 }
 
+/* One edit of a project with an environment, and the save() of use.py after it. */
+typedef struct {
+    const char *what;
+    const char *body; /* of use.py's run() after the edit */
+    const char *save; /* whose save() it calls then; NULL: none of the project */
+    bool newer;       /* another version of the library is installed too */
+} py_env_edit_t;
+
+static const py_env_edit_t *g_py_env_edit;
+
+static int py_env_edit_after(cbm_store_t *s, const char *project, const char *label) {
+    (void)label;
+    const char *save = g_py_env_edit->save;
+    return ts_calls_to(s, project, "run", "save", NULL) != (save ? 1 : 0) ||
+           (save && ts_calls_to(s, project, "run", save, NULL) != 1);
+}
+
+/* An update knows the library types of the files it does not read from their rows,
+ * and reads only the library modules these lead to. What the environment holds is
+ * an input of every file: another version is a full index. */
+TEST(type_scope_python_library_types_in_an_update) {
+#define PY_SITE ".venv/lib/python3.13/site-packages/"
+#define PY_USE(body)                                            \
+    "from orm import log\n\nfrom app.db import open_db, rows\n" \
+    "from app.models import Player, Team\n\n\ndef run(p: Player):\n    " body "\n"
+#define PY_ORM(member)                                                                  \
+    "from typing import Generic, TypeVar\n\nT = TypeVar('T')\n\n\n"                     \
+    "class Column(Generic[T]):\n    def __get__(self, instance, owner) -> T: ...\n\n\n" \
+    "class Rows(Generic[T]):\n    def first(self) -> T: ...\n\n\n"                      \
+    "class Session:\n    def " member "(self) -> None: ...\n"
+    static const py_env_edit_t edits[] = {
+        {"library field", "p.team.save()", "models.Team.save", false},
+        {"library base", "p.save()", NULL, false},
+        {"library base by another name", "p.me().team.save()", "models.Team.save", false},
+        {"library result", "open_db().save()", NULL, false},
+        {"library class with an argument", "rows().first().save()", "models.Team.save", false},
+        {"library class in an annotation of a variable",
+         "box: log.Box[Team] = p.name\n    box.first().save()", "models.Team.save", false},
+        {"same body, newer library", "p.name", NULL, true},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(edits) / sizeof(edits[0]); i++) {
+        const ts_file_t files[] = {
+            {".venv/pyvenv.cfg", "version = 3.13.1\n"},
+            {PY_SITE "orm/__init__.py", "from .base import Column, Rows, Session\n"},
+            {PY_SITE "orm/base.py", PY_ORM("save")},
+            {PY_SITE "orm/log.py", "from .box import Box\n"},
+            {PY_SITE "orm/box.py", "from typing import Generic, TypeVar\n\nT = TypeVar('T')\n\n\n"
+                                   "class Box(Generic[T]):\n    def first(self) -> T: ...\n"},
+            {PY_SITE "orm/row.py", "from typing import Self\n\nfrom .base import Session\n\n\n"
+                                   "class Row(Session):\n    def me(self) -> Self: ...\n"},
+            {PY_SITE "orm-1.0.dist-info/METADATA", "Name: orm\n"},
+            {"app/__init__.py", ""},
+            {"app/decoy.py", "class Decoy:\n    def save(self):\n        return 1\n"},
+            {"app/models.py", "from orm import Column\nfrom orm.row import Row as Base\n\n\n"
+                              "class Team:\n    def save(self):\n        return 1\n\n\n"
+                              "class Player(Base):\n    team: Column[Team]\n"
+                              "    name: Column[str]\n"},
+            {"app/db.py", "from orm import Rows, Session\n\nfrom app.models import Team\n\n\n"
+                          "def open_db() -> Session:\n    return Session()\n\n\n"
+                          "def rows() -> Rows[Team]:\n    return Rows()\n"},
+            {"app/use.py", PY_USE("p.name")},
+            {NULL, NULL}};
+        char text[512];
+        snprintf(text, sizeof(text), PY_USE("%s"), edits[i].body);
+        const ts_file_t edit[] = {{"app/use.py", text}, {NULL, NULL}};
+        const ts_file_t newer[] = {{PY_SITE "orm/base.py", PY_ORM("store")},
+                                   {PY_SITE "orm-2.0.dist-info/METADATA", "Name: orm\n"},
+                                   {NULL, NULL}};
+        g_py_env_edit = &edits[i];
+        ts_incr_result_t r =
+            ts_incremental_checked(files, CBM_LANG_PYTHON, 60, edits[i].newer ? newer : edit,
+                                   edits[i].what, NULL, py_env_edit_after);
+        bool full = r.plan.decline && strcmp(r.plan.decline, "semantic_input_changed") == 0;
+        if (!r.same_graph || r.after_bad || full != edits[i].newer ||
+            (!full && (r.plan.decline || r.plan.files != 1))) {
+            printf("  [py env] %s: %s, %d files read, graph %s, call %s\n", edits[i].what,
+                   r.plan.decline ? r.plan.decline : "repaired", r.plan.files,
+                   r.same_graph ? "as a full index" : "differs", r.after_bad ? "wrong" : "right");
+            wrong++;
+        }
+    }
+#undef PY_ORM
+#undef PY_USE
+#undef PY_SITE
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 SUITE(type_scope) {
     RUN_TEST(type_scope_import_binding_is_the_identity);
     RUN_TEST(type_scope_dotted_spelling_through_its_head);
@@ -4733,4 +4822,5 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_incremental_python_field_made_in_init);
     RUN_TEST(type_scope_incremental_python_declaring_change_matches_full);
     RUN_TEST(type_scope_python_every_change_that_importers_see_counts);
+    RUN_TEST(type_scope_python_library_types_in_an_update);
 }

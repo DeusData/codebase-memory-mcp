@@ -685,6 +685,7 @@ typedef struct {
                                * don't record; cbm_pipeline_add_file_error is
                                * NULL-safe. */
     int mode;                 /* cbm_index_mode_t (0=full, 1=moderate, 2=fast, 3=advanced) */
+    bool full_run;            /* every file of the project goes through the passes */
 
     /* Extraction result cache (sequential pipeline optimization).
      * When non-NULL, pass_definitions stores results here instead of freeing,
@@ -2325,6 +2326,9 @@ bool cbm_pipeline_incremental_generation_exact(cbm_pipeline_t *p, cbm_store_t *s
  * language is discovered. A changed set of such names, anywhere, routes the
  * run to a full index. */
 #define CBM_SEMANTIC_INPUT_INCLUDE_LISTING CBM_SEMANTIC_INPUT_PREFIX "include-listing-v1"
+/* What the Python environments inside the project hold (py_env.h); present only
+ * when there is one. Another version of a library may type any file. */
+#define CBM_SEMANTIC_INPUT_PYTHON_ENV CBM_SEMANTIC_INPUT_PREFIX "python-environment-v1"
 
 int cbm_pipeline_build_semantic_manifest(const cbm_pipeline_t *p, const char *project,
                                          const char *repo_path, const cbm_file_info_t *files,
@@ -3107,6 +3111,10 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      function of that name unless the file imports the function or its module
  *      (cbm_python_self_call_misses_function). An index built before keeps such edges
  *      until every file is resolved again, so it rebuilds once on upgrade.
+ *  106: Python: the types of the libraries in the project's virtual environment are
+ *      known (py_env.c), so a call on what a library returns has its edge and no
+ *      guessed one. An index built before lacks both the edges and the
+ *      environment's entry among its inputs, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
 enum { CBM_SEMANTIC_INDEX_VERSION = 106 };
 

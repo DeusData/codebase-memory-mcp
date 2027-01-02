@@ -2883,13 +2883,15 @@ static void py_settle_facts(PyNamespaceBuilder *b) {
     if (!py_settle_needed(&b->facts, &all_facts) || !b->ctx->result ||
         !py_ns_own_name(b->ctx->rel_path, &s.own, &s.package))
         return;
-    s.deep = py_settle_scan_words(b->ctx, &all_words) || all_words > all_facts;
+    /* of a file read for its declarations: as if no function changed them */
+    s.deep = !cbm_declarations_only() &&
+             (py_settle_scan_words(b->ctx, &all_words) || all_words > all_facts);
     s.index = cbm_ht_create(CBM_SZ_64);
     if (!s.index)
         return;
     py_settle_function_imports(&s);
     py_settle_walk(&s, py_settle_visit_names);
-    s.deep = s.deep || s.modules.count > 0;
+    s.deep = s.deep || (s.modules.count > 0 && !cbm_declarations_only());
     int before = CBM_NOT_FOUND;
     for (int round = 0;
          s.deep && !s.doubt && before != s.spaces.count + s.modules.count + s.tables.count;

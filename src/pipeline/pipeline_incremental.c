@@ -22,6 +22,7 @@ enum { INCR_RING_BUF = 4, INCR_RING_MASK = 3, INCR_TS_BUF = 24 };
 #include "sqlite3.h"
 #include "yyjson/yyjson.h"
 #include "pipeline/pipeline_internal.h"
+#include "pipeline/py_env.h"
 #include "cbm.h"
 #include "helpers.h" /* cbm_fqn_module */
 #include "pipeline/doc_links.h"
@@ -350,6 +351,19 @@ static int semantic_manifest_add_include_listing(semantic_manifest_builder_t *bu
     return 0;
 }
 
+static int semantic_manifest_add_python_env(semantic_manifest_builder_t *builder,
+                                            const char *project, const char *repo_path,
+                                            const cbm_file_info_t *files, int file_count) {
+    char digest[CBM_SHA256_HEX_LEN + 1];
+    if (cbm_pipeline_frozen_checkpoint(builder->frozen)) {
+        return CBM_NOT_FOUND;
+    }
+    return cbm_py_env_digest(repo_path, files, file_count, digest)
+               ? semantic_manifest_add_digest(builder, project, CBM_SEMANTIC_INPUT_PYTHON_ENV,
+                                              digest, 0, 0)
+               : 0;
+}
+
 static int semantic_manifest_add(semantic_manifest_builder_t *builder, const char *project,
                                  const char *rel_path, const char *abs_path) {
     if (cbm_pipeline_frozen_checkpoint(builder->frozen))
@@ -598,6 +612,9 @@ int cbm_pipeline_build_semantic_manifest(const cbm_pipeline_t *p, const char *pr
     }
     if (rc == 0) {
         rc = semantic_manifest_add_include_listing(&builder, project, files, file_count);
+    }
+    if (rc == 0) {
+        rc = semantic_manifest_add_python_env(&builder, project, repo_path, files, file_count);
     }
     struct timespec t_hash;
     cbm_clock_gettime(CLOCK_MONOTONIC, &t_hash);
@@ -1001,6 +1018,9 @@ int cbm_pipeline_build_frozen_manifest(cbm_pipeline_t *p, const cbm_file_info_t 
     if (rc == 0)
         rc = semantic_manifest_add_include_listing(&builder, cbm_pipeline_project_name(p), files,
                                                    file_count);
+    if (rc == 0)
+        rc = semantic_manifest_add_python_env(&builder, cbm_pipeline_project_name(p),
+                                              cbm_pipeline_repo_path(p), files, file_count);
     if (rc == 0 && file_count > 0)
         cbm_pipeline_frozen_manifest_dispatch(p);
     for (int i = 0; rc == 0 && i < file_count; i++) {
@@ -2432,6 +2452,12 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
                     rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
                 }
                 goto cross_resolve_cleanup;
+            }
+            if (fresh_defs && def_starts) {
+                const cbm_py_env_rest_t rest = {closure->all_files, closure->all_count,
+                                                closure->base_defs, closure->base_def_count};
+                cbm_py_env_add_defs(ctx, &closure->arena, cache, changed_files, ci, worker_count,
+                                    def_starts, &rest, &fresh_defs, &fresh_count);
             }
             if ((fresh_defs || fresh_count == 0) && def_starts &&
                 cbm_lsp_surface_build_rows(ctx, ctx->project_name, cache, changed_files, ci,
@@ -4455,6 +4481,10 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
     }
     for (int i = 0; i < stored_count; i++) {
         if (!cbm_ht_get(fresh_by_path, stored[i].rel_path)) {
+            if (semantic_manifest_is_virtual_path(stored[i].rel_path)) {
+                decline = "semantic_input_changed"; /* the environment is gone */
+                goto done;
+            }
             if (!cbm_ht_get(files_by_path, stored[i].rel_path) &&
                 closure_is_alias_config(plan_aliases, stored[i].rel_path)) {
                 /* Removed alias config: its governed files resolve without

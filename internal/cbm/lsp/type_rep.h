@@ -58,7 +58,10 @@ typedef struct {
 struct CBMType {
     CBMTypeKind kind;
     union {
-        struct { const char* qualified_name; } named;      // NAMED
+        struct {
+            const char* qualified_name;
+            const CBMType* const* args; // Python: `Box[Game]`, NULL-terminated; else NULL
+        } named;                        // NAMED
         struct { const CBMType* elem; } pointer;            // POINTER
         struct { const CBMType* elem; } slice;              // SLICE
         struct { const CBMType* key; const CBMType* value; } map;  // MAP
@@ -155,6 +158,9 @@ struct CBMType {
 // Constructors (arena-allocated)
 const CBMType* cbm_type_unknown(void);
 const CBMType* cbm_type_named(CBMArena* a, const char* qualified_name);
+/* A class with what its brackets have; args (borrowed): NULL-terminated, or NULL. */
+const CBMType* cbm_type_named_of(CBMArena* a, const char* qualified_name,
+                                 const CBMType* const* args);
 const CBMType* cbm_type_pointer(CBMArena* a, const CBMType* elem);
 const CBMType* cbm_type_slice(CBMArena* a, const CBMType* elem);
 const CBMType* cbm_type_map(CBMArena* a, const CBMType* key, const CBMType* value);

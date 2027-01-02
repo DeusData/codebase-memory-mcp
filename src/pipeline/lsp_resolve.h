@@ -357,13 +357,15 @@ static inline int cbm_pipeline_invocation_site_rank(const CBMResolvedCall *resol
 /* A resolver row that proves the call's receiver is a type OUTSIDE the project:
  * PHP `$r->m()` / `R::m()` where `R` is imported from a vendor namespace
  * (#1186), or a Python request on the client class of an HTTP library
- * (`self._client.post()` on an httpx.AsyncClient). When its target has no graph
+ * (`self._client.post()` on an httpx.AsyncClient), or a declaration read from the
+ * project's Python environment (py_env.h). When its target has no graph
  * node, it rules out every name-only fallback: the method of a vendor class is
  * not a same-named project method. */
 static inline bool cbm_pipeline_lsp_external_receiver(const CBMResolvedCall *resolved) {
-    return resolved && resolved->strategy &&
-           (strcmp(resolved->strategy, "php_external_receiver") == 0 ||
-            strcmp(resolved->strategy, "py_external_receiver") == 0);
+    return resolved &&
+           (resolved->external ||
+            (resolved->strategy && (strcmp(resolved->strategy, "php_external_receiver") == 0 ||
+                                    strcmp(resolved->strategy, "py_external_receiver") == 0)));
 }
 
 /* The service-pattern name of a call: its callee text, or, when that names no
@@ -372,24 +374,40 @@ static inline bool cbm_pipeline_lsp_external_receiver(const CBMResolvedCall *res
  * Python client class (`client.get` -> `httpx.AsyncClient.get`)
  * or Rust external crate client (`c.get` -> `reqwest.Client.get`, #3114) —
  * that external QN. For Rust external HTTP targets, require a known HTTP verb
- * suffix so non-request helpers (`reqwest.Url.parse`) do not mint HTTP_CALLS. */
+ * suffix so non-request helpers (`reqwest.Url.parse`) do not mint HTTP_CALLS. Of a
+ * library's declaration only such a request counts: `dramatiq.Broker.get_actor("x")`
+ * sends nothing. */
 static inline const char *cbm_pipeline_service_name(const CBMCall *call,
                                                     const CBMResolvedCall *external,
-                                                    bool rust_external, cbm_svc_kind_t *kind) {
+                                                    bool rust_external, const char *project,
+                                                    cbm_svc_kind_t *kind) {
     *kind = cbm_service_pattern_match(call->callee_name);
     if (*kind == CBM_SVC_NONE && external && external->callee_qn && external->callee_qn[0]) {
         bool vendor = cbm_pipeline_lsp_external_receiver(external);
         if (vendor || rust_external) {
-            cbm_svc_kind_t ext_kind = cbm_service_pattern_match(external->callee_qn);
-            if (ext_kind != CBM_SVC_NONE &&
-                (!rust_external || ext_kind != CBM_SVC_HTTP ||
-                 cbm_service_pattern_http_method(external->callee_qn) != NULL)) {
+            cbm_svc_kind_t ext_kind =
+                external->external
+                    ? cbm_service_pattern_match_in_project(external->callee_qn, NULL, project)
+                    : cbm_service_pattern_match(external->callee_qn);
+            bool request = ext_kind == CBM_SVC_HTTP &&
+                           cbm_service_pattern_http_method(external->callee_qn) != NULL;
+            if (external->external ? request
+                                   : ext_kind != CBM_SVC_NONE &&
+                                         (!rust_external || ext_kind != CBM_SVC_HTTP || request)) {
                 *kind = ext_kind;
                 return external->callee_qn;
             }
         }
     }
     return call->callee_name;
+}
+
+/* A call on a declaration of an HTTP client library whose name is no HTTP verb
+ * (`client.request("DELETE", "/x")`): the URL is in one of its arguments. */
+static inline bool cbm_pipeline_lsp_library_http_call(const CBMResolvedCall *lsp,
+                                                      const char *project) {
+    return lsp && lsp->external &&
+           cbm_service_pattern_match_in_project(lsp->callee_qn, NULL, project) == CBM_SVC_HTTP;
 }
 
 static inline bool cbm_pipeline_invocation_reason_join_strategy(const char *strategy) {

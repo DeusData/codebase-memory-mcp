@@ -24,6 +24,7 @@ enum { CBM_DIR_PERMS = 0755, PL_RING = 4, PL_RING_MASK = 3, PL_SEQ_PASSES = 7 };
 #include "pipeline/lsp_surface.h"
 #include "pipeline/lsp_resolve.h"
 #include "pipeline/pass_lsp_cross.h"
+#include "pipeline/py_env.h"
 #include "pipeline/pass_ensemble_routing.h"
 #include "pipeline/site_bind.h"
 #include "pipeline/rust_scope.h"
@@ -3372,6 +3373,10 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
         def_count = 0; /* keep metric counts valid; the fatal latch survives */
     }
     CBM_PROF_END_N("lsp_cross_prepare", "1_collect_all_defs", t_collect_defs, def_count);
+    if (all_defs && def_count > 0) { /* before the rows: an update takes the types from them */
+        cbm_py_env_add_defs(ctx, &cross_lsp_arena, cache, files, file_count, worker_count,
+                            def_starts, NULL, &all_defs, &def_count);
+    }
     /* Serialize per-file LSP surfaces NOW — the result cache dies with this
      * pass, and the rows are what lets an incremental run detect body-only
      * edits and rehydrate cross registries without re-parsing the world.
@@ -4889,6 +4894,7 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
         .registry = p->registry,
         .cancelled = p->cancelled,
         .pipeline = p, /* so passes can record per-file skips (Track B) */
+        .full_run = true,
         .test_declarations = p->test_declarations,
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
         .test_fault_mask = p->test_fault_mask,

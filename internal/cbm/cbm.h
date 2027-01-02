@@ -1182,6 +1182,10 @@ typedef struct {
     /* Go, an unresolved method call: the receiver is a pointer, so its type is
      * no interface (Go has no method call through a pointer to one). */
     bool pointer_receiver;
+    /* Python: callee_qn, "<project>.<module as imported>.<name>", is a library's
+     * declaration (py_env.h). It has no graph node, and no name of the project
+     * stands in for it. */
+    bool external;
 } CBMResolvedCall;
 
 typedef struct {
@@ -2097,6 +2101,14 @@ CBMFileResult *cbm_extract_file_ex(
     const CBMMacroTable *macro_table,           // ObjectScript macros, or NULL
     const CBMReturnTypeTable *return_type_table // OS return types, or NULL
 );
+
+/* Definitions, imports and namespace facts only: no calls, usages, metrics or
+ * types of what the functions do. For a file read for what it declares. */
+CBMFileResult *cbm_extract_declarations(const char *source, int source_len, CBMLanguage language,
+                                        const char *project, const char *rel_path,
+                                        int64_t timeout_micros);
+/* Whether this thread is in cbm_extract_declarations. */
+bool cbm_declarations_only(void);
 
 /* The indexed repository as the C-family preprocessed pass's #include lookup
  * sees it (#2993): `root` is the directory rel_path is relative to, and a

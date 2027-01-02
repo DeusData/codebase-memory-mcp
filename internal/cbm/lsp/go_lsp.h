@@ -171,6 +171,18 @@ typedef struct {
      * written, and the registrar binds them in that scope (#2876). One text for
      * all definitions of a file. */
     const char *usings;
+    /* Python only: the definition is of a library the project's environment
+     * holds (py_env.h); the name its module is imported by ("sqlalchemy.orm").
+     * NULL: a definition of the project. */
+    const char *external_module;
+    /* Python only, a function whose result depends on what it is called with: its
+     * overloads in source order, one line each, "<result>;<param>,<param>" without
+     * self. <result>: "T", the class that is given for a parameter of `type[T]`;
+     * "=QN", an instance of that class; "?" unknown. <param>: "name[=]:<kinds>",
+     * "=" with a default, "*" for `*args`, "/" where keyword-only ones start;
+     * <kinds>, what the annotation accepts: 'c' the class T, 'k' another class,
+     * 's' a string, 'n' another builtin value, '?' not known. */
+    const char *call_forms;
 } CBMLSPDef;
 
 // Parse source, build registry from defs + stdlib, run LSP.

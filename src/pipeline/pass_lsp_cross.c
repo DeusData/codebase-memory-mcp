@@ -14,6 +14,7 @@
  * multiple times if the pipeline gains a re-run path later.
  */
 #include "pipeline/pass_lsp_cross.h"
+#include "pipeline/py_env.h"
 
 #include "pipeline/lsp_surface.h"
 #include "foundation/mem_core.h"
@@ -696,9 +697,11 @@ static bool pxc_py_is_typevar(const CBMFileResult *fr, const char *name, size_t 
  * those of `Generic[T, U]` or `Protocol[T]`, else the type variables its bases'
  * brackets name, each at its first place. NULL: none, or not all of them are
  * plain type variables of the file. Reads the file alone: an update compares the
- * answer with the stored one before it knows the project. */
-static const char *pxc_py_class_params(CBMArena *arena, const CBMFileResult *fr,
-                                       const CBMDefinition *cls) {
+ * answer with the stored one before it knows the project. is_typevar (with ud), when
+ * given, knows the imported ones too. */
+const char *cbm_pxc_py_class_params(CBMArena *arena, const CBMFileResult *fr,
+                                    const CBMDefinition *cls, cbm_pxc_py_typevar_fn is_typevar,
+                                    const void *ud) {
     const CBMDefTypeFacts *f = cls->type_facts;
     if (!f || f->type_params) {
         return f && !f->variadic_params ? cbm_arena_strdup(arena, f->type_params) : NULL;
@@ -724,7 +727,7 @@ static const char *pxc_py_class_params(CBMArena *arena, const CBMFileResult *fr,
         while (isalnum((unsigned char)p[n]) || p[n] == '_' || p[n] == '.') {
             n++;
         }
-        bool variable = n > 0 && pxc_py_is_typevar(fr, p, n);
+        bool variable = n > 0 && (is_typevar ? is_typevar(ud, p, n) : pxc_py_is_typevar(fr, p, n));
         if (listed && !variable && *p != ',' && *p != ' ') {
             return NULL;
         }
@@ -740,6 +743,73 @@ static const char *pxc_py_class_params(CBMArena *arena, const CBMFileResult *fr,
         p += n > 0 ? n : 1;
     }
     return out;
+}
+
+/* Whether an overload of `__get__` is for instances: 0 no, 1 maybe, 2 yes. */
+static int pxc_py_get_takes_instance(const CBMDefinition *d) {
+    const char *sig = d->signature ? d->signature : "";
+    size_t self = strcspn(sig, ",)[");
+    const char *of = memchr(sig, ':', self);
+    const char *dot = d->parent_class ? strrchr(d->parent_class, '.') : NULL;
+    if (of && dot) { /* `self: Other[T]`: only for that class */
+        for (of++; *of == ' ';) {
+            of++;
+        }
+        size_t n = (size_t)(sig + self - of);
+        if (strlen(dot + 1) != n || strncmp(dot + 1, of, n) != 0) {
+            return 0;
+        }
+    }
+    const char *type = d->signature_param_count > 0 ? d->signature_param_types[0] : "?";
+    static const char *const any[] = {
+        "?", "object", "Any", "typing.Any", "Optional[object]", "object | None", NULL};
+    if (strcmp(type, "None") == 0 || strstr(type, "Literal[None]")) {
+        return 0;
+    }
+    for (int i = 0; any[i]; i++) {
+        if (strcmp(type, any[i]) == 0) {
+            return 2;
+        }
+    }
+    return 1;
+}
+
+/* Python: of an overloaded `__get__` the overload that reads the attribute of an
+ * instance says what all of them return: the first that takes any instance, or the
+ * only one that may. None: nothing is known. */
+static void pxc_py_choose_get(CBMArena *arena, const CBMFileResult *fr, CBMLSPDef *defs, int from,
+                              int to) {
+    for (int i = from; i < to; i++) {
+        if (!defs[i].short_name || strcmp(defs[i].short_name, "__get__") != 0 || !defs[i].label ||
+            strcmp(defs[i].label, "Method") != 0) {
+            continue;
+        }
+        const char *qn = defs[i].qualified_name;
+        const CBMDefinition *chosen = NULL;
+        int overloads = 0;
+        int maybe = 0;
+        for (int k = 0; k < fr->defs.count; k++) {
+            const CBMDefinition *d = &fr->defs.items[k];
+            bool overload = false;
+            for (int t = 0; d->qualified_name && strcmp(d->qualified_name, qn) == 0 &&
+                            d->decorators && d->decorators[t];
+                 t++) {
+                overload = overload || strstr(d->decorators[t], "overload") != NULL;
+            }
+            int takes = overload ? pxc_py_get_takes_instance(d) : 0;
+            overloads += overload;
+            if (takes == 2 && maybe == 0) {
+                chosen = d;
+                break;
+            }
+            maybe += takes > 0;
+            chosen = takes == 0 ? chosen : maybe == 1 ? d : NULL;
+        }
+        if (overloads > 0) {
+            defs[i].return_types =
+                chosen && chosen->return_type ? cbm_arena_strdup(arena, chosen->return_type) : "";
+        }
+    }
 }
 
 static bool pxc_is_jvm_lang(CBMLanguage lang);
@@ -2055,19 +2125,14 @@ static cbm_type_scope_file_t *pxc_file_scope_begin(
     return cbm_type_scope_file_begin(row, &scope);
 }
 
-/* Python annotation text -> the one type name it declares, or NULL. Strips a
- * string-literal forward reference and unwraps `Optional[X]`, `X | None` and
- * `None | X`. `Box[int]` gives Box, which the caller keeps if it is a class of
- * the project (`list[int]` and `Union[A, B]` give no such class). Anything else
- * with brackets, commas or a real union is dropped. */
-static const char *pxc_py_annotation_type_name(CBMArena *arena, const char *text) {
-    if (!text) {
-        return NULL;
-    }
+/* A Python annotation without the quotes of a forward reference and without its
+ * `Optional[X]`, `X | None` or `None | X`. */
+static void pxc_py_strip_optional(const char **annotation, size_t *length) {
+    const char *text = *annotation;
+    size_t n = *length;
     while (*text == ' ') {
         text++;
     }
-    size_t n = strlen(text);
     while (n > 0 && text[n - 1] == ' ') {
         n--;
     }
@@ -2093,6 +2158,21 @@ static const char *pxc_py_annotation_type_name(CBMArena *arena, const char *text
         text += none_len;
         n -= none_len;
     }
+    *annotation = text;
+    *length = n;
+}
+
+/* Python annotation text -> the one type name it declares, or NULL. Strips a
+ * string-literal forward reference and unwraps `Optional[X]`, `X | None` and
+ * `None | X`. `Box[int]` gives Box, which the caller keeps if it is a class of
+ * the project (`list[int]` and `Union[A, B]` give no such class). Anything else
+ * with brackets, commas or a real union is dropped. */
+const char *cbm_pxc_py_annotation_type_name(CBMArena *arena, const char *text) {
+    if (!text) {
+        return NULL;
+    }
+    size_t n = strlen(text);
+    pxc_py_strip_optional(&text, &n);
     const char *args = n > 0 && text[n - 1] == ']' ? memchr(text, '[', n) : NULL;
     if (args) {
         int depth = 0;
@@ -2789,7 +2869,7 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
                     pxc_rust_resolve_signature(arena, &defs[idx], &bs, def_modules[fi], rust_paths);
                 }
                 if (files[fi].language == CBM_LANG_PYTHON && cbm_label_is_type_like(src->label)) {
-                    defs[idx].type_params = pxc_py_class_params(arena, fr, src);
+                    defs[idx].type_params = cbm_pxc_py_class_params(arena, fr, src, NULL, NULL);
                 }
                 /* A Kotlin type whose declaration the parser broke (a class
                  * recovered from an ERROR region, or one around it) lists
@@ -2818,6 +2898,7 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
             if (need > 0 && idx + need <= capacity) {
                 idx += pxc_build_py_namespace_records(arena, fr, def_modules[fi], &defs[idx]);
             }
+            pxc_py_choose_get(arena, fr, defs, file_start, idx);
         }
         /* Go generic types and Python class bodies (CBMDefTypeFacts). */
         pxc_apply_type_facts(arena, fr, defs, file_start, idx, files[fi].language);
@@ -2875,11 +2956,25 @@ over_budget:
     cbm_log_error("mem.budget.exceeded", "phase", "lsp_cross_collect", "action", "fail_whole");
     *out_count = CBM_PXC_DEFS_OVER_BUDGET;
 collect_failure:
-    free(defs);
+    safe_free(defs);
     if (out_def_starts) {
         memset(out_def_starts, 0, ((size_t)file_count + 1) * sizeof(int));
     }
     return NULL;
+}
+
+bool cbm_pxc_append_defs(CBMLSPDef **defs, int *count, const CBMLSPDef *more, int more_count) {
+    if (more_count <= 0) {
+        return true;
+    }
+    CBMLSPDef *all = realloc(*defs, ((size_t)*count + (size_t)more_count) * sizeof(CBMLSPDef));
+    if (!all) {
+        return false;
+    }
+    memcpy(all + *count, more, (size_t)more_count * sizeof(CBMLSPDef));
+    *defs = all;
+    *count += more_count;
+    return true;
 }
 
 /* Return the one source import path bound to `local_name`, or NULL when the
@@ -4973,6 +5068,12 @@ static bool pxc_is_reexport(const CBMResolvedCall *rc) {
                             strcmp(rc->strategy, "lsp_use_refused") == 0);
 }
 
+/* A call on a library's declaration (py_env.h): the per-file pass, which knows no
+ * library, had a guess at most. */
+static bool pxc_is_library(const CBMResolvedCall *rc) {
+    return rc->external;
+}
+
 static bool pxc_is_any_row(const CBMResolvedCall *rc) {
     return rc != NULL;
 }
@@ -5089,6 +5190,7 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
     pxc_drop_superseded(&keys, dst_calls, src_out, pxc_is_kt_any_placeholder, pxc_is_not_kt_any);
     pxc_drop_superseded(&keys, dst_calls, src_out, pxc_is_any_row, pxc_is_reexport);
     pxc_drop_superseded(&keys, dst_calls, src_out, pxc_is_py_external, pxc_is_any_row);
+    pxc_drop_superseded(&keys, dst_calls, src_out, pxc_is_any_row, pxc_is_library);
 
     for (int i = 0; i < dst_calls->count; i++) {
         const CBMResolvedCall *rc = &dst_calls->items[i];
@@ -5128,6 +5230,7 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
                 dst->site_end_byte = src->site_end_byte;
                 dst->source_origin = src->source_origin;
                 dst->pointer_receiver = src->pointer_receiver;
+                dst->external = src->external;
             }
             continue;
         }
@@ -5142,6 +5245,7 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
         dst.site_end_byte = src->site_end_byte;
         dst.source_origin = src->source_origin;
         dst.pointer_receiver = src->pointer_receiver;
+        dst.external = src->external;
         cbm_resolvedcall_push(dst_calls, dst_arena, dst);
         if (k) {
             cbm_ht_set(seen, k, (void *)(uintptr_t)dst_calls->count);
@@ -5448,13 +5552,58 @@ static bool pxc_go_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
 
 /* ── Python ── */
 
+/* `import numpy as np`, `from lib import make as m`: the import map has no entry
+ * for another name of what the graph does not hold; of what was read from the
+ * project's environment (py_env.h) the registry knows it. Sets *keys and *vals to
+ * the file's map with these names added and returns its count. */
+static int pxc_py_library_aliases(const pxc_file_t *f, pxc_walk_t *w, const char ***keys,
+                                  const char ***vals) {
+    const CBMImportArray *imports = &f->result->imports;
+    const char *project = f->ctx ? f->ctx->project_name : NULL;
+    int count = f->imp_count;
+    for (int i = 0; project && i < imports->count; i++) {
+        const char *local = imports->items[i].local_name;
+        const char *path = imports->items[i].module_path;
+        if (!local || !path || path[0] == '.' || strcmp(pxc_import_leaf(path), local) == 0 ||
+            pxc_import_map_has_local(*keys, count, local) ||
+            !pxc_unique_import_path(f->result, local, NULL)) {
+            continue;
+        }
+        /* asked as of a member: the module itself counts too */
+        const char *member = cbm_arena_sprintf(w->scratch, "%s.%s._", project, path);
+        if (!member || !cbm_registry_is_external(w->reg, member)) {
+            continue;
+        }
+        if (*keys == f->imp_keys) {
+            size_t size = (size_t)(f->imp_count + imports->count) * sizeof(char *);
+            const char **more_keys = cbm_arena_alloc(w->scratch, size);
+            const char **more_vals = cbm_arena_alloc(w->scratch, size);
+            if (!more_keys || !more_vals) {
+                return count;
+            }
+            for (int k = 0; k < count; k++) {
+                more_keys[k] = f->imp_keys[k];
+                more_vals[k] = f->imp_vals[k];
+            }
+            *keys = more_keys;
+            *vals = more_vals;
+        }
+        (*keys)[count] = local;
+        (*vals)[count++] = cbm_arena_strndup(w->scratch, member, strlen(member) - 2);
+    }
+    return count;
+}
+
 /* f->rel_path decides the prefix the file's definitions carry (an index stem
  * left out, x.index kept); the cbm_pxc_run_one route has none, and the
  * module QN decides there. */
 static bool pxc_py_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
+    const char **keys = f->imp_keys;
+    const char **vals = f->imp_vals;
+    int count = pxc_py_library_aliases(f, w, &keys, &vals);
     CBMLSPStatus status = cbm_run_py_lsp_cross_with_registry_status(
-        w->scratch, f->source, f->source_len, f->module_qn, f->rel_path, w->reg, f->imp_keys,
-        f->imp_vals, f->imp_count, f->result->cached_tree, w->out, w->synthetic);
+        w->scratch, f->source, f->source_len, f->module_qn, f->rel_path, w->reg, keys, vals, count,
+        f->result->cached_tree, w->out, w->synthetic);
     if (status != CBM_LSP_COMPLETE)
         cbm_py_lsp_record_failure(f->result, status);
     return true;
@@ -6654,6 +6803,116 @@ static bool pxc_py_import_in_doubt(const pxc_base_scope_t *bs, const char *name,
     return node && dir > 0 && (!node->file_path || strncmp(node->file_path, bs->rel, dir) != 0);
 }
 
+/* One name of an annotation in the scope of its file: the QN of its class, `@name`
+ * for an import that the file alone cannot follow (py_ns_link_fields), a name of
+ * typing or of the language as it is, or `Any`. */
+static const char *pxc_py_type_word(CBMArena *arena, const pxc_base_scope_t *bs,
+                                    const char *module_qn, const char *word) {
+    static const char *const own[] = {"list",  "dict", "set",   "frozenset", "tuple", "type", "int",
+                                      "float", "str",  "bytes", "bool",      "None",  "...",  NULL};
+    size_t root = strcspn(word, ".");
+    const CBMImport *imp = NULL;
+    for (int i = 0; root > 0 && bs->imports && i < bs->imports->count && !imp; i++) {
+        const CBMImport *at = &bs->imports->items[i];
+        imp = at->local_name && at->module_path && strlen(at->local_name) == root &&
+                      strncmp(at->local_name, word, root) == 0
+                  ? at
+                  : NULL;
+    }
+    for (int i = 0; !imp && own[i]; i++) {
+        if (strcmp(own[i], word) == 0) {
+            return own[i];
+        }
+    }
+    static const char *const typing[] = {"typing", "typing_extensions", "collections", NULL};
+    for (int i = 0; imp && typing[i]; i++) {
+        size_t n = strlen(typing[i]);
+        if (strncmp(imp->module_path, typing[i], n) == 0 &&
+            (!imp->module_path[n] || imp->module_path[n] == '.')) {
+            const char *full = word[root] ? word : imp->module_path;
+            const char *dot = strrchr(full, '.');
+            return dot ? dot + 1 : full;
+        }
+    }
+    const char *qn = pxc_resolve_base_qn(bs, word, module_qn, NULL);
+    if (qn && !pxc_py_import_in_doubt(bs, word, qn)) {
+        return qn;
+    }
+    return imp ? cbm_arena_sprintf(arena, "@%s", word) : "Any";
+}
+
+/* The annotation [p, p + n) with its names read by pxc_py_type_word and without a
+ * `|`, which field_defs has for itself. `Any` for what is no plain type. */
+static const char *pxc_py_type_text(CBMArena *arena, const pxc_base_scope_t *bs,
+                                    const char *module_qn, const char *p, size_t n, int depth) {
+    enum { PXC_PY_MAX_TYPE_DEPTH = 8 };
+    while (n > 0 && isspace((unsigned char)*p)) {
+        p++;
+        n--;
+    }
+    while (n > 0 && isspace((unsigned char)p[n - 1])) {
+        n--;
+    }
+    if (n >= 2 && (p[0] == '"' || p[0] == '\'') && p[n - 1] == p[0]) {
+        return pxc_py_type_text(arena, bs, module_qn, p + 1, n - 2, depth + 1);
+    }
+    size_t word = 0;
+    while (word < n && (isalnum((unsigned char)p[word]) || p[word] == '_' || p[word] == '.')) {
+        word++;
+    }
+    int nesting = 0;
+    bool united = false;
+    size_t closed = 0; /* where the first bracket closes */
+    for (size_t i = 0; i < n; i++) {
+        nesting += (p[i] == '[' || p[i] == '(') - (p[i] == ']' || p[i] == ')');
+        united = united || (p[i] == '|' && nesting == 0);
+        closed = !closed && p[i] == ']' && nesting == 0 ? i : closed;
+    }
+    bool brackets = word < n && p[word] == '[' && closed == n - 1;
+    if (depth > PXC_PY_MAX_TYPE_DEPTH || nesting != 0 ||
+        (!united && (word == 0 || (word < n && !brackets)))) {
+        return "Any";
+    }
+    const char *out = "Union";
+    if (!united) {
+        out = pxc_py_type_word(arena, bs, module_qn, cbm_arena_strndup(arena, p, word));
+        if (!brackets) {
+            return out;
+        }
+        if (strcmp(out, "Any") == 0 || strcmp(out, "Literal") == 0) {
+            return "Any";
+        }
+        p += word + 1;
+        n -= word + 2;
+    }
+    char separator = united ? '|' : ',';
+    bool first = true;
+    for (size_t at = 0; at <= n && out; at++) {
+        size_t start = at;
+        for (nesting = 0; at < n && (nesting > 0 || p[at] != separator); at++) {
+            nesting += (p[at] == '[' || p[at] == '(') - (p[at] == ']' || p[at] == ')');
+        }
+        const char *arg = pxc_py_type_text(arena, bs, module_qn, p + start, at - start, depth + 1);
+        out = cbm_arena_sprintf(arena, "%s%s%s", out, first ? "[" : ", ", arg);
+        first = false;
+    }
+    return out ? cbm_arena_sprintf(arena, "%s]", out) : "Any";
+}
+
+/* The type of a Python field whose annotation is a class with brackets, `name[...]`,
+ * an `Optional` around it aside: `QN[...]`, `@name[...]`, or NULL. */
+static const char *pxc_py_generic_field(CBMArena *arena, const pxc_base_scope_t *bs,
+                                        const char *module_qn, const char *text) {
+    if (!strchr(text, '[') || !cbm_pxc_py_annotation_type_name(arena, text)) {
+        return NULL;
+    }
+    size_t n = strlen(text);
+    pxc_py_strip_optional(&text, &n);
+    const char *type = pxc_py_type_text(arena, bs, module_qn, text, n, 0);
+    const char *open = strchr(type, '[');
+    return open && (type[0] == '@' || memchr(type, '.', (size_t)(open - type))) ? type : NULL;
+}
+
 /* The fields of one file, whose owner is one of the file's owner definitions,
  * in source order; their count. */
 static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_engine_t *e,
@@ -6731,7 +6990,7 @@ static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_e
             made = true;
         }
         const char *name = e->field_type_name ? e->field_type_name(arena, text)
-                                              : pxc_py_annotation_type_name(arena, text);
+                                              : cbm_pxc_py_annotation_type_name(arena, text);
         const char *qn = name ? pxc_resolve_base_qn(bs, name, module_qn, NULL) : NULL;
         if (qn && made && pxc_py_import_in_doubt(bs, name, qn)) {
             qn = NULL;
@@ -6749,6 +7008,10 @@ static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_e
                 }
             }
         }
+        const char *generic = bs->lang == CBM_LANG_PYTHON && name && !made
+                                  ? pxc_py_generic_field(arena, bs, module_qn, text)
+                                  : NULL;
+        qn = generic ? generic : qn;
         if (qn && field && field[0]) {
             items[n++] = (pxc_field_item_t){ft->class_qn, field, qn, 0};
         }
@@ -7242,6 +7505,10 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
             cbm_arena_destroy(&cargo_arena);
         }
         return over_budget ? CBM_PIPELINE_ABORT_OVER_BUDGET : CBM_PIPELINE_ABORT_PRESERVE_DB;
+    }
+    if (ctx->full_run && all_defs && def_count > 0) {
+        cbm_py_env_add_defs(ctx, &ctx->seq_cross_arena, cache, files, file_count, 1, def_starts,
+                            NULL, &all_defs, &def_count);
     }
     /* Same seam as the parallel driver: serialize per-file surfaces while the
      * result cache is alive. Failure only degrades to a full rebuild on the

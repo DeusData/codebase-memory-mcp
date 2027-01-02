@@ -1550,7 +1550,8 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
     bool rust_external = cbm_pipeline_rust_call_external(lang, lsp, ctx->project_name,
                                                          call->callee_name, imp_keys, imp_count);
     cbm_svc_kind_t csvc;
-    const char *svc_name = cbm_pipeline_service_name(call, lsp, rust_external, &csvc);
+    const char *svc_name =
+        cbm_pipeline_service_name(call, lsp, rust_external, ctx->project_name, &csvc);
     cbm_resolution_t svc_res = {.qualified_name = svc_name,
                                 .confidence = PC_SVC_PATTERN_CONF,
                                 .strategy = "service_pattern",
@@ -1678,7 +1679,8 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
          * in an argument (`self.client.post(self.make_url("v2/users")?)` on an
          * external Rust client, #2848). MUST match the unresolved route-verb
          * branch of pass_parallel.c. */
-        if (cbm_service_pattern_route_method(call->callee_name) != NULL) {
+        if (cbm_service_pattern_route_method(call->callee_name) != NULL ||
+            cbm_pipeline_lsp_library_http_call(lsp, ctx->project_name)) {
             cbm_pipeline_detect_url_in_args(ctx->gbuf, source_node, call, CBM_SVC_NONE, lang);
         }
         return calls_emit_import_service(ctx, call, source_node, rel, lang, imports, ext_imports,

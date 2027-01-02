@@ -69,6 +69,12 @@ int cbm_macro_extraction_enabled(void) {
     return atomic_load_explicit(&g_extract_macros, memory_order_relaxed);
 }
 
+/* Set while cbm_extract_declarations runs on this thread. */
+static CBM_TLS bool tl_declarations_only = false;
+bool cbm_declarations_only(void) {
+    return tl_declarations_only;
+}
+
 #define NSEC_PER_SEC 1000000000ULL
 #define USEC_TO_NSEC 1000ULL
 /* Use compat.h's cbm_clock_gettime which accepts CLOCK_MONOTONIC (value
@@ -5812,7 +5818,8 @@ static CBMFileResult *extract_file_ex_body(
     // traversal of the tree for both. Begin reads the file's definitions and
     // imports here, before the unified walk: nothing the unified walk runs may
     // add or change a definition or an import.
-    CBMScopeWalk *scope = cbm_scope_begin(&ctx);
+    bool walk = !cbm_declarations_only();
+    CBMScopeWalk *scope = walk ? cbm_scope_begin(&ctx) : NULL;
     bool scope_alone = false;
 #ifdef CBM_ENABLE_TEST_SEAMS
     /* CBM_TEST_SCOPE_SOLO: the scope walk on its own after the unified walk,
@@ -5820,11 +5827,13 @@ static CBMFileResult *extract_file_ex_body(
     const char *scope_solo = getenv("CBM_TEST_SCOPE_SOLO");
     scope_alone = scope_solo && scope_solo[0];
 #endif
-    cbm_extract_unified_scoped(&ctx, scope_alone ? NULL : scope);
-    if (scope_alone) {
-        cbm_scope_walk_tree(scope);
+    if (walk) {
+        cbm_extract_unified_scoped(&ctx, scope_alone ? NULL : scope);
+        if (scope_alone) {
+            cbm_scope_walk_tree(scope);
+        }
+        cbm_scope_end(scope);
     }
-    cbm_scope_end(scope);
     cbm_swift_type_imports(result, language);
     cbm_go_grpc_types(result, source, source_len, language);
     cbm_py_grpc_types(result, source, source_len, language);
@@ -5840,8 +5849,14 @@ static CBMFileResult *extract_file_ex_body(
                      rel_path ? rel_path : "");
     }
 
+    if (!walk) {
+        result->lsp_skipped = true;
+    }
+
     // Channel detection (Socket.IO / EventEmitter) — JS/TS only.
-    cbm_extract_channels(&ctx);
+    if (walk) {
+        cbm_extract_channels(&ctx);
+    }
 
     // Diagrams: blocks of documents and diagram files (self-gated by language).
     cbm_extract_diagrams(&ctx);
@@ -6791,6 +6806,16 @@ CBMFileResult *cbm_extract_file_ex(const char *source, int source_len, CBMLangua
     return cbm_extract_file_ex_with_tests(source, source_len, language, project, rel_path,
                                           timeout_micros, extra_defines, include_paths, macro_table,
                                           return_type_table, NULL, NULL);
+}
+
+CBMFileResult *cbm_extract_declarations(const char *source, int source_len, CBMLanguage language,
+                                        const char *project, const char *rel_path,
+                                        int64_t timeout_micros) {
+    tl_declarations_only = true;
+    CBMFileResult *result = cbm_extract_file_ex(source, source_len, language, project, rel_path,
+                                                timeout_micros, NULL, NULL, NULL, NULL);
+    tl_declarations_only = false;
+    return result;
 }
 
 CBMFileResult *cbm_extract_file_ex_with_tests(
