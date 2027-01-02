@@ -5256,6 +5256,35 @@ TEST(cypher_with_distinct_nodes_keep_identity) {
     PASS();
 }
 
+/* A target that an OPTIONAL MATCH did not find is one value of its own, however many rows
+ * have it: ProjectionC has no caller, and none of the three calls anything. */
+TEST(cypher_with_distinct_counts_a_missing_target_once) {
+    cbm_store_t *s = setup_issue2208_store();
+    cbm_cypher_result_t r = {0};
+    ASSERT_EQ(cbm_cypher_execute(s,
+                                 "MATCH (t:Function {name: 'ProjectionTwin'}) "
+                                 "OPTIONAL MATCH (c)-[:CALLS]->(t) "
+                                 "WITH DISTINCT c RETURN c.name ORDER BY c.name",
+                                 "test", 0, &r),
+              0);
+    ASSERT_EQ(r.row_count, 3);
+    ASSERT_STR_EQ(r.rows[0][0], "");
+    ASSERT_STR_EQ(r.rows[1][0], "HandleOrder");
+    ASSERT_STR_EQ(r.rows[2][0], "ValidateOrder");
+    cbm_cypher_result_free(&r);
+    ASSERT_EQ(cbm_cypher_execute(s,
+                                 "MATCH (t:Function {name: 'ProjectionTwin'}) "
+                                 "OPTIONAL MATCH (t)-[:CALLS]->(g) "
+                                 "WITH DISTINCT g RETURN g.name",
+                                 "test", 0, &r),
+              0);
+    ASSERT_EQ(r.row_count, 1);
+    ASSERT_STR_EQ(r.rows[0][0], "");
+    cbm_cypher_result_free(&r);
+    cbm_store_close(s);
+    PASS();
+}
+
 TEST(cypher_with_distinct_scalar_boundaries) {
     cbm_store_t *s = setup_cypher_store();
     cbm_node_t n = {.project = "test", .label = "Tuple", .name = "a", .qualified_name = "x|Sy"};
@@ -7853,6 +7882,7 @@ SUITE(cypher) {
     RUN_TEST(cypher_issue2208_with_agg_groups_by_node_identity);
     RUN_TEST(cypher_issue2208_with_simple_carried_node_props);
     RUN_TEST(cypher_with_distinct_nodes_keep_identity);
+    RUN_TEST(cypher_with_distinct_counts_a_missing_target_once);
     RUN_TEST(cypher_with_distinct_scalar_boundaries);
     RUN_TEST(cypher_with_distinct_long_scalars);
     RUN_TEST(cypher_exec_with_count);
