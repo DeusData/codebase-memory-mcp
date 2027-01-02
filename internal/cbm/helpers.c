@@ -32,6 +32,8 @@ enum {
 #include <string.h>
 #include <ctype.h>
 #include <stdio.h>
+#include "foundation/hash_table.h"
+#include "lsp/lsp_work.h" // CBM_LSP_WORK: a counter in test builds only
 
 // --- Portable substring search ---
 
@@ -1203,6 +1205,43 @@ bool cbm_kind_in_set(TSNode node, const char **types) {
         }
     }
     return kind_in_set_strcmp(node, (const char *const *)types);
+}
+
+static bool cpp_namespace_name_byte(unsigned char c) {
+    enum { NON_ASCII = 0x80 };
+    return isalnum(c) || c == '_' || c == '$' || c >= NON_ASCII;
+}
+
+char *cbm_cpp_namespace_segments(CBMArena *a, char *name) {
+    if (!name || !strstr(name, "::")) {
+        return name;
+    }
+    char *out = cbm_arena_alloc(a, strlen(name) + 1); /* "::" shrinks to "." */
+    if (!out) {
+        return name;
+    }
+    size_t len = 0;
+    for (const char *at = name; *at;) {
+        if (!cpp_namespace_name_byte((unsigned char)*at)) {
+            at++;
+            continue;
+        }
+        const char *word = at;
+        while (cpp_namespace_name_byte((unsigned char)*at)) {
+            at++;
+        }
+        size_t word_len = (size_t)(at - word);
+        if (word_len == strlen("inline") && memcmp(word, "inline", word_len) == 0) {
+            continue;
+        }
+        if (len) {
+            out[len++] = '.';
+        }
+        memcpy(out + len, word, word_len);
+        len += word_len;
+    }
+    out[len] = '\0';
+    return len ? out : name;
 }
 
 size_t cbm_js_callback_base_len(const char *qn) {
@@ -3495,4 +3534,326 @@ const char *cbm_vb6_file_class_qn(CBMExtractCtx *ctx) {
     }
     return cbm_fqn_compute_source_lang(ctx->arena, ctx->project, ctx->rel_path, name,
                                        ctx->language);
+}
+
+/* ── FastAPI router prefixes (#678) ──────────────────────────────────────── */
+
+/* The methods APIRouter puts its prefix in front of. Those it takes unchanged
+ * from Starlette (route, websocket_route, mount) do not. */
+static bool py_router_method_takes_prefix(const char *name) {
+    static const char *const methods[] = {
+        "get",     "post",  "put",       "delete",    "patch",         "head",
+        "options", "trace", "api_route", "websocket", "add_api_route", "add_api_websocket_route"};
+    for (size_t i = 0; name && i < sizeof(methods) / sizeof(methods[0]); i++) {
+        if (strcmp(name, methods[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The text of a string literal without interpolation or escapes ("" for an
+ * empty one), or NULL. */
+static const char *py_plain_string(CBMArena *a, TSNode node, const char *source) {
+    if (ts_node_is_null(node) || strcmp(ts_node_type(node), "string") != 0) {
+        return NULL;
+    }
+    const char *text = "";
+    uint32_t nc = ts_node_named_child_count(node);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode part = ts_node_named_child(node, i);
+        const char *kind = ts_node_type(part);
+        if (strcmp(kind, "interpolation") == 0) {
+            return NULL;
+        }
+        if (strcmp(kind, "string_content") == 0) {
+            text = cbm_node_text(a, part, source);
+        }
+    }
+    return text && !strchr(text, '\\') ? text : NULL;
+}
+
+static bool py_node_is(TSNode node, const char *source, const char *name) {
+    size_t len = strlen(name);
+    uint32_t start = ts_node_is_null(node) ? 0 : ts_node_start_byte(node);
+    return !ts_node_is_null(node) && ts_node_end_byte(node) - start == len &&
+           memcmp(source + start, name, len) == 0;
+}
+
+/* The prefix `APIRouter(..., prefix="/users")` states, or NULL. */
+static const char *py_apirouter_prefix(CBMArena *a, TSNode value, const char *source) {
+    if (ts_node_is_null(value) || strcmp(ts_node_type(value), "call") != 0) {
+        return NULL;
+    }
+    TSNode fn = ts_node_child_by_field_name(value, TS_FIELD("function"));
+    if (!ts_node_is_null(fn) && strcmp(ts_node_type(fn), "attribute") == 0) {
+        fn = ts_node_child_by_field_name(fn, TS_FIELD("attribute"));
+    }
+    if (!py_node_is(fn, source, "APIRouter")) {
+        return NULL;
+    }
+    TSNode args = ts_node_child_by_field_name(value, TS_FIELD("arguments"));
+    uint32_t nc = ts_node_is_null(args) ? 0 : ts_node_named_child_count(args);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode arg = ts_node_named_child(args, i);
+        if (strcmp(ts_node_type(arg), "keyword_argument") == 0 &&
+            py_node_is(ts_node_child_by_field_name(arg, TS_FIELD("name")), source, "prefix")) {
+            return py_plain_string(a, ts_node_child_by_field_name(arg, TS_FIELD("value")), source);
+        }
+    }
+    return NULL;
+}
+
+/* A name that stands for a router with a prefix, or no longer does (NULL). */
+typedef struct py_binding {
+    const char *name;
+    const char *prefix;
+    struct py_binding *outer; /* what the name was before */
+    struct py_binding *last;  /* the binding made before this one */
+} py_binding_t;
+
+typedef struct {
+    uint32_t depth;     /* of the block, module or function in the tree */
+    py_binding_t *last; /* the last binding outside it */
+} py_scope_t;
+
+typedef struct {
+    uint32_t start; /* of a call `<router>.<method>(...)` */
+    const char *prefix;
+} py_router_call_t;
+
+/* The registering calls of a file on routers with a prefix, by position. */
+typedef struct {
+    const char *source;
+    py_router_call_t *calls;
+    int count;
+    int cap;
+} py_router_calls_t;
+
+typedef struct {
+    CBMArena *a;
+    const char *source;
+    CBMHashTable *names; /* name -> its innermost py_binding_t */
+    py_binding_t *last;
+    py_scope_t *scopes;
+    int scope_count;
+    int scope_cap;
+    py_router_calls_t *out;
+} py_router_walk_t;
+
+/* `items` with room for one more, or NULL. */
+static void *py_grow(CBMArena *a, void *items, int count, int *cap, size_t size) {
+    if (count < *cap) {
+        return items;
+    }
+    enum { FIRST_CAP = 16, GROWTH = 2 };
+    int more = *cap ? *cap * GROWTH : FIRST_CAP;
+    void *grown = cbm_arena_alloc(a, (size_t)more * size);
+    if (grown && count > 0) {
+        memcpy(grown, items, (size_t)count * size);
+    }
+    *cap = grown ? more : *cap;
+    return grown;
+}
+
+static void py_bind(py_router_walk_t *w, TSNode name, const char *prefix) {
+    if (ts_node_is_null(name) || strcmp(ts_node_type(name), "identifier") != 0 ||
+        (!prefix && cbm_ht_count(w->names) == 0)) {
+        return;
+    }
+    const char *text = cbm_node_text(w->a, name, w->source);
+    py_binding_t *outer = text ? cbm_ht_get(w->names, text) : NULL;
+    if (!text || (!prefix && !outer)) {
+        return; /* it stood for no router before either */
+    }
+    py_binding_t *b = cbm_arena_alloc(w->a, sizeof(*b));
+    if (b) {
+        *b = (py_binding_t){text, prefix, outer, w->last};
+        w->last = b;
+        cbm_ht_set(w->names, text, b);
+    }
+}
+
+static void py_bind_params(py_router_walk_t *w, TSNode func) {
+    TSNode params = ts_node_child_by_field_name(func, TS_FIELD("parameters"));
+    if (ts_node_is_null(params) || cbm_ht_count(w->names) == 0) {
+        return;
+    }
+    TSTreeCursor cur = ts_tree_cursor_new(params);
+    if (ts_tree_cursor_goto_first_child(&cur)) {
+        do {
+            TSNode param = ts_tree_cursor_current_node(&cur);
+            if (ts_node_is_named(param) && strcmp(ts_node_type(param), "identifier") != 0) {
+                TSNode inner = ts_node_child_by_field_name(param, TS_FIELD("name"));
+                param = ts_node_is_null(inner) ? ts_node_named_child(param, 0) : inner;
+            }
+            py_bind(w, param, NULL);
+        } while (ts_tree_cursor_goto_next_sibling(&cur));
+    }
+    ts_tree_cursor_delete(&cur);
+}
+
+static void py_leave_scope(py_router_walk_t *w) {
+    const py_binding_t *outside = w->scopes[--w->scope_count].last;
+    for (; w->last != outside; w->last = w->last->last) {
+        if (w->last->outer) {
+            cbm_ht_set(w->names, w->last->outer->name, w->last->outer);
+        } else {
+            cbm_ht_delete(w->names, w->last->name);
+        }
+    }
+}
+
+static void py_router_call(py_router_walk_t *w, TSNode call) {
+    TSNode fn = ts_node_child_by_field_name(call, TS_FIELD("function"));
+    if (cbm_ht_count(w->names) == 0 || ts_node_is_null(fn) ||
+        strcmp(ts_node_type(fn), "attribute") != 0) {
+        return;
+    }
+    TSNode router = ts_node_child_by_field_name(fn, TS_FIELD("object"));
+    TSNode method = ts_node_child_by_field_name(fn, TS_FIELD("attribute"));
+    if (ts_node_is_null(router) || strcmp(ts_node_type(router), "identifier") != 0 ||
+        ts_node_is_null(method) ||
+        !py_router_method_takes_prefix(cbm_node_text(w->a, method, w->source))) {
+        return;
+    }
+    const char *name = cbm_node_text(w->a, router, w->source);
+    const py_binding_t *b = name ? cbm_ht_get(w->names, name) : NULL;
+    py_router_calls_t *out = w->out;
+    py_router_call_t *calls =
+        b && b->prefix ? py_grow(w->a, out->calls, out->count, &out->cap, sizeof(*calls)) : NULL;
+    if (calls) {
+        out->calls = calls;
+        calls[out->count++] = (py_router_call_t){ts_node_start_byte(call), b->prefix};
+    }
+}
+
+/* False when a scope cannot be recorded: what is bound in it would leak out. */
+static bool py_enter_node(py_router_walk_t *w, TSNode node, uint32_t depth) {
+    const char *kind = ts_node_type(node);
+    bool function = strcmp(kind, "function_definition") == 0;
+    if (function || strcmp(kind, "block") == 0 || strcmp(kind, "module") == 0) {
+        py_scope_t *scopes =
+            py_grow(w->a, w->scopes, w->scope_count, &w->scope_cap, sizeof(*scopes));
+        if (!scopes) {
+            return false;
+        }
+        w->scopes = scopes;
+        scopes[w->scope_count++] = (py_scope_t){depth, w->last};
+        if (function) {
+            py_bind_params(w, node);
+        }
+    } else if (strcmp(kind, "call") == 0) {
+        py_router_call(w, node);
+    } else if (strcmp(kind, "expression_statement") == 0) {
+        TSNode assign = ts_node_named_child(node, 0);
+        TSNode right = {0};
+        if (!ts_node_is_null(assign) && strcmp(ts_node_type(assign), "assignment") == 0) {
+            right = ts_node_child_by_field_name(assign, TS_FIELD("right"));
+        }
+        if (!ts_node_is_null(right)) { /* `router: APIRouter` alone binds nothing */
+            const char *prefix = py_apirouter_prefix(w->a, right, w->source);
+            py_bind(w, ts_node_child_by_field_name(assign, TS_FIELD("left")),
+                    prefix && prefix[0] == '/' && prefix[1] ? prefix : NULL);
+        }
+    }
+    return true;
+}
+
+/* One walk in source order. A name has the value of the nearest assignment
+ * before the call, from the innermost block outwards; a parameter hides it. */
+static void py_read_router_calls(py_router_walk_t *w, TSNode root) {
+    TSTreeCursor cur = ts_tree_cursor_new(root);
+    uint32_t depth = 0;
+    bool more = true;
+    while (more && py_enter_node(w, ts_tree_cursor_current_node(&cur), depth)) {
+        CBM_LSP_WORK(1);
+        if (ts_tree_cursor_goto_first_child(&cur)) {
+            depth++;
+            continue;
+        }
+        while (more) {
+            if (w->scope_count > 0 && w->scopes[w->scope_count - 1].depth == depth) {
+                py_leave_scope(w);
+            }
+            if (ts_tree_cursor_goto_next_sibling(&cur)) {
+                break;
+            }
+            more = ts_tree_cursor_goto_parent(&cur);
+            depth--;
+        }
+    }
+    ts_tree_cursor_delete(&cur);
+}
+
+/* The file's registering calls, read once; NULL when it names no APIRouter. */
+static const py_router_calls_t *py_router_calls(CBMExtractCtx *ctx) {
+    static const char ROUTER[] = "APIRouter";
+    py_router_calls_t *t = ctx->py_router_calls;
+    if (!t || t->source != ctx->source) {
+        CBMArena *a = ctx->scratch ? ctx->scratch : ctx->arena;
+        t = cbm_arena_calloc(a, sizeof(*t));
+        if (!t) {
+            return NULL;
+        }
+        t->source = ctx->source;
+        ctx->py_router_calls = t;
+        if (ctx->source_len > 0 &&
+            cbm_memmem(ctx->source, (size_t)ctx->source_len, ROUTER, sizeof(ROUTER) - 1)) {
+            py_router_walk_t w = {.a = a, .source = ctx->source, .out = t};
+            w.names = cbm_ht_create(0);
+            if (w.names) {
+                py_read_router_calls(&w, ctx->root);
+                cbm_ht_free(w.names);
+            }
+        }
+    }
+    return t->count > 0 ? t : NULL;
+}
+
+/* The prefix of the router `call` registers on, or NULL. */
+static const char *py_router_call_prefix(CBMExtractCtx *ctx, TSNode call) {
+    const py_router_calls_t *t = py_router_calls(ctx);
+    uint32_t start = ts_node_start_byte(call);
+    int lo = 0;
+    int hi = t ? t->count : 0;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (t->calls[mid].start == start) {
+            /* A longer chain starts there too: `router.get("/a").b("/c")`. */
+            TSNode fn = ts_node_child_by_field_name(call, TS_FIELD("function"));
+            TSNode object =
+                ts_node_is_null(fn) ? fn : ts_node_child_by_field_name(fn, TS_FIELD("object"));
+            return !ts_node_is_null(object) && strcmp(ts_node_type(object), "identifier") == 0
+                       ? t->calls[mid].prefix
+                       : NULL;
+        }
+        if (t->calls[mid].start < start) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return NULL;
+}
+
+const char *cbm_py_router_route_path(CBMExtractCtx *ctx, TSNode call, const char *path) {
+    if (path && path[0] && path[0] != '/') {
+        return path;
+    }
+    const char *prefix = py_router_call_prefix(ctx, call);
+    if (!prefix) {
+        return path;
+    }
+    if (!path || !path[0]) {
+        TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+        const char *first =
+            ts_node_is_null(args) || ts_node_named_child_count(args) == 0
+                ? NULL
+                : py_plain_string(ctx->arena, ts_node_named_child(args, 0), ctx->source);
+        if (!first || first[0]) {
+            return path;
+        }
+    }
+    return cbm_arena_sprintf(ctx->arena, "%s%s", prefix, path ? path : "");
 }

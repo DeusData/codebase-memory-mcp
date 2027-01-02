@@ -66,6 +66,10 @@ typedef struct {
      * namespace's own members, but compilation-unit usings only after the
      * global namespace's members, so the two rank on opposite sides of it. */
     bool in_namespace;
+    /* The namespace whose body has it; NULL when several have it, or when the
+     * place is not known. */
+    const char *scope_qn;
+    bool of_file; /* seen outside of every namespace body (also) */
 } CBMCSUsing;
 
 /* A type the file declares: its bytes, the row of the type around it (-1: none)

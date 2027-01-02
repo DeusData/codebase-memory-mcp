@@ -736,16 +736,14 @@ static bool te_load_gaps(te_ctx_t *c, te_gaps_t *gaps) {
     return ok;
 }
 
-/* The short names (last QN segment) of the reached functions, variables and
+/* The names, as the source writes them, of the reached functions, variables and
  * macros a gap's text can name. */
 static bool te_reached_names(te_ctx_t *c, cbm_impact_walk_t *walk, CBMHashTable *names) {
     const cbm_impact_hit_t *hits = cbm_impact_walk_hits(walk);
     int n = cbm_impact_walk_count(walk);
     for (int i = 0; i < n; i++) {
-        const char *qn = hits[i].qualified_name;
-        const char *dot = qn ? strrchr(qn, '.') : NULL;
-        const char *name = dot ? dot + 1 : qn;
-        if (!name || strlen(name) < TE_GAP_NAME_MIN || !te_gap_name_kind(hits[i].label) ||
+        const char *name = hits[i].name;
+        if (strlen(name) < TE_GAP_NAME_MIN || !te_gap_name_kind(hits[i].label) ||
             cbm_ht_get(names, name)) {
             continue;
         }

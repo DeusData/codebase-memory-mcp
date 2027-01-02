@@ -11,6 +11,8 @@
  *     Rust `impl` away from its type's file;
  *   - edges a pass reads from kept files: OVERRIDE needs the DEFINES_METHOD
  *     edges of a kept base.
+ * A third kind rests on functions of files nobody touched: SIMILAR_TO (see the
+ * cases at the end).
  * Each case removes or re-types a definition that a file calls, which pulls
  * that file into the repair, compares the repaired graph with a fresh full
  * index edge by edge, and names the edge that used to vanish. Every case runs
@@ -46,7 +48,7 @@ typedef struct {
     int seq_pads; /* pad files on the sequential route too: the closure budget */
 } ur_case_t;
 
-enum { UR_PADS = 52, UR_SIG_CAP = 1 << 16 };
+enum { UR_PADS = 52, UR_SIG_CAP = 1 << 18 };
 
 static bool ur_write(const char *root, const char *name, const char *content) {
     char path[700];
@@ -80,19 +82,19 @@ static bool ur_run(const char *repo, const char *db, cbm_incremental_route_t *ro
     return ok;
 }
 
-/* Every edge as "TYPE source>target", sorted, then their number. The
- * similarity passes are left out: they rank nearest neighbours, not
- * references. */
+/* Every edge as "TYPE source>target", a SIMILAR_TO with its properties, sorted,
+ * then their number. SEMANTICALLY_RELATED is left out: only a full index weighs
+ * the words of the whole project (see update_repair_related_*). */
 static bool ur_signature(const char *db_path, char *out, size_t n) {
     sqlite3 *db = NULL;
     if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
         sqlite3_close(db);
         return false;
     }
-    const char *sql = "SELECT e.type || ' ' || s.qualified_name || '>' || t.qualified_name "
+    const char *sql = "SELECT e.type || ' ' || s.qualified_name || '>' || t.qualified_name || "
+                      "CASE e.type WHEN 'SIMILAR_TO' THEN ' ' || e.properties ELSE '' END "
                       "FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
-                      "t.id=e.target_id WHERE e.type NOT IN ('SIMILAR_TO','SEMANTICALLY_RELATED') "
-                      "ORDER BY 1";
+                      "t.id=e.target_id WHERE e.type <> 'SEMANTICALLY_RELATED' ORDER BY 1";
     sqlite3_stmt *stmt = NULL;
     bool ok = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK;
     out[0] = '\0';
@@ -500,6 +502,75 @@ TEST(update_repair_go_sibling_import) {
 
 TEST(update_repair_go_sibling_import_parallel) {
     ASSERT_TRUE(ur_case_run(&go_sib_case, true));
+    PASS();
+}
+
+/* ── C++: a re-resolved file reads an array member and calls a function
+ *    pointer of a kept header; only the declared types tell the two apart ── */
+
+static const ur_file_t cpp_field_files[] = {
+    {"grid.hpp", "#pragma once\ntemplate <class T> struct Grid { T& operator()(int i); };\n"
+                 "struct Plan { Grid<double> cells; void (*notify)(int); };\n"},
+    {"box.hpp", "#pragma once\n#include \"grid.hpp\"\nstruct Box { Plan plan; int rest; };\n"},
+    {"use.cpp", "#include \"box.hpp\"\ndouble read(Plan* p) { return p->cells(3); }\n"
+                "void tell(Plan& p) { p.notify(1); }\nint left(Box& b) { return b.rest; }\n"},
+};
+static const char *const cpp_field_wanted[] = {"USAGE urinc.use.read>urinc.grid.Plan.cells\n",
+                                               "CALLS urinc.use.tell>urinc.grid.Plan.notify\n",
+                                               NULL};
+static const ur_case_t cpp_field_case = {
+    cpp_field_files,
+    UR_COUNT(cpp_field_files),
+    "box.hpp",
+    "#pragma once\n#include \"grid.hpp\"\nstruct Box { Plan plan; long rest; };\n",
+    "pad%d.cpp",
+    "int pad%d() { return %d; }\n",
+    false,
+    cpp_field_wanted,
+    0};
+
+TEST(update_repair_cpp_member_types) {
+    ASSERT_TRUE(ur_case_run(&cpp_field_case, false));
+    PASS();
+}
+
+TEST(update_repair_cpp_member_types_parallel) {
+    ASSERT_TRUE(ur_case_run(&cpp_field_case, true));
+    PASS();
+}
+
+/* A re-resolved file that names the member of a kept base without an object: the
+ * first index of a small project and its update take different routes. */
+static const ur_file_t cpp_bare_files[] = {
+    {"base.hpp", "#pragma once\nstruct Base { int total; };\n"},
+    {"area.hpp", "#pragma once\nstruct Area { int total; };\n"},
+    {"sum.hpp", "#pragma once\n#include \"base.hpp\"\n"
+                "struct Sum : Base { int rest; int get() const; void put(); };\n"},
+    {"sum.cpp", "#include \"sum.hpp\"\nint Sum::get() const { return total; }\n"
+                "void Sum::put() { total = 1; }\n"},
+};
+static const char *const cpp_bare_wanted[] = {"USAGE urinc.sum.Sum.get>urinc.base.Base.total\n",
+                                              "WRITES urinc.sum.Sum.put>urinc.base.Base.total\n",
+                                              NULL};
+static const ur_case_t cpp_bare_case = {
+    cpp_bare_files,
+    UR_COUNT(cpp_bare_files),
+    "sum.hpp",
+    "#pragma once\n#include \"base.hpp\"\n"
+    "struct Sum : Base { long rest; int get() const; void put(); };\n",
+    "pad%d.cpp",
+    "int pad%d() { return %d; }\n",
+    false,
+    cpp_bare_wanted,
+    0};
+
+TEST(update_repair_cpp_bare_member) {
+    ASSERT_TRUE(ur_case_run(&cpp_bare_case, false));
+    PASS();
+}
+
+TEST(update_repair_cpp_bare_member_parallel) {
+    ASSERT_TRUE(ur_case_run(&cpp_bare_case, true));
     PASS();
 }
 
@@ -966,9 +1037,106 @@ TEST(update_repair_php_function_beside_variable_parallel) {
     PASS();
 }
 
-/* ── Python: no edit found that takes the repair route (removals,
- *    re-typed definitions and body edits rebuild in full), so the graph is
- *    compared whatever the route ─────────────────────────────────── */
+/* ── PHP: a call follows properties and parents through files its own file has no edge
+ *    to: Leaf -> Mid -> Root, where Root's parent and property decide where Leaf's
+ *    calls go, and $b->solo->conn, where Solo's property does. An edit of a type's
+ *    property types or bases rebuilds, whether or not something inherits from it; an
+ *    edit that leaves both is repaired ──────────────────────────── */
+
+#define UR_PHP(ns, body) "<?php\nnamespace " ns ";\n" body "\n"
+#define UR_PHP_CHAIN(root)                                                                     \
+    {"src/One.php", UR_PHP("Demo\\A", "class One { public function ask() { return 1; }\n"      \
+                                      "    public function up() { return 1; } }")},            \
+        {"src/Two.php", UR_PHP("Demo\\B", "class Two { public function ask() { return 2; }\n"  \
+                                          "    public function up() { return 2; } }")},        \
+        {"src/Root.php", root},                                                                \
+        {"src/Mid.php", UR_PHP("Demo\\D", "use Demo\\C\\Root;\nclass Mid extends Root {}")}, { \
+        "src/Leaf.php", UR_PHP("Demo\\E", "use Demo\\D\\Mid;\nclass Leaf extends Mid {\n"      \
+                                          "    public function viaProp() { return "            \
+                                          "$this->conn->ask(); }\n"                            \
+                                          "    public function viaParent() { return "          \
+                                          "$this->up(); }\n}")                                 \
+    }
+#define UR_PHP_ROOT(parent, type)                                                  \
+    UR_PHP("Demo\\C", "use Demo\\A\\One;\nuse Demo\\B\\Two;\nabstract class Root " \
+                      "extends " parent " {\n    protected " type " $conn;\n}")
+
+static const ur_file_t php_chain_files[] = {UR_PHP_CHAIN(UR_PHP_ROOT("One", "One"))};
+static const char *const php_prop_wanted[] = {
+    "CALLS urinc.src.Leaf.Leaf.viaProp>urinc.src.Two.Two.ask\n",
+    "CALLS urinc.src.Leaf.Leaf.viaParent>urinc.src.One.One.up\n", NULL};
+static const char *const php_parent_wanted[] = {
+    "CALLS urinc.src.Leaf.Leaf.viaProp>urinc.src.One.One.ask\n",
+    "CALLS urinc.src.Leaf.Leaf.viaParent>urinc.src.Two.Two.up\n", NULL};
+#define UR_PHP_SOLO(type, body)                                              \
+    UR_PHP("Demo\\F", "use Demo\\A\\One;\nuse Demo\\B\\Two;\nclass Solo {\n" \
+                      "    public " type " $conn;\n"                         \
+                      "    public function go() { " body "return $this->conn->ask(); }\n}")
+#define UR_PHP_UNDER(parent) \
+    UR_PHP("Demo\\F", "use Demo\\A\\One;\nuse Demo\\B\\Two;\nclass Under extends " parent " {}")
+/* Call reaches Solo and Under only through Box's properties; nothing inherits from
+ * either of the two. */
+static const ur_file_t php_solo_files[] = {
+    UR_PHP_CHAIN(UR_PHP_ROOT("One", "One")),
+    {"src/Solo.php", UR_PHP_SOLO("One", "")},
+    {"src/Under.php", UR_PHP_UNDER("One")},
+    {"src/Box.php", UR_PHP("Demo\\G", "use Demo\\F\\Solo;\nuse Demo\\F\\Under;\nclass Box {\n"
+                                      "    public Solo $solo;\n    public Under $under;\n}")},
+    {"src/Call.php",
+     UR_PHP("Demo\\H", "use Demo\\G\\Box;\nclass Call {\n"
+                       "    public function prop(Box $b) { return $b->solo->conn->ask(); }\n"
+                       "    public function base(Box $b) { return $b->under->up(); }\n}")}};
+static const char *const php_solo_wanted[] = {
+    "CALLS urinc.src.Solo.Solo.go>urinc.src.Two.Two.ask\n",
+    "CALLS urinc.src.Call.Call.prop>urinc.src.Two.Two.ask\n",
+    "CALLS urinc.src.Call.Call.base>urinc.src.One.One.up\n", NULL};
+static const char *const php_under_wanted[] = {
+    "CALLS urinc.src.Call.Call.prop>urinc.src.One.One.ask\n",
+    "CALLS urinc.src.Call.Call.base>urinc.src.Two.Two.up\n", NULL};
+static const char *const php_kept_wanted[] = {
+    "CALLS urinc.src.Call.Call.prop>urinc.src.One.One.ask\n",
+    "CALLS urinc.src.Call.Call.base>urinc.src.One.One.up\n", NULL};
+
+#define UR_PHP_CASE(files, name, text, any, wanted)                           \
+    {files,                                                                   \
+     UR_COUNT(files),                                                         \
+     name,                                                                    \
+     text,                                                                    \
+     "src/Pad%d.php",                                                         \
+     "<?php\nnamespace Demo;\nclass Pad%d { function p() { return %d; } }\n", \
+     any,                                                                     \
+     wanted,                                                                  \
+     0}
+
+static const ur_case_t php_chain_cases[] = {
+    UR_PHP_CASE(php_chain_files, "src/Root.php", UR_PHP_ROOT("One", "Two"), true, php_prop_wanted),
+    UR_PHP_CASE(php_chain_files, "src/Root.php", UR_PHP_ROOT("Two", "One"), true,
+                php_parent_wanted),
+    UR_PHP_CASE(php_solo_files, "src/Solo.php", UR_PHP_SOLO("Two", ""), true, php_solo_wanted),
+    UR_PHP_CASE(php_solo_files, "src/Under.php", UR_PHP_UNDER("Two"), true, php_under_wanted),
+    UR_PHP_CASE(php_solo_files, "src/Solo.php", UR_PHP_SOLO("One", "$n = 1; "), false,
+                php_kept_wanted)};
+
+static bool ur_php_chain_cases(bool parallel) {
+    bool ok = true;
+    for (int i = 0; i < UR_COUNT(php_chain_cases); i++) {
+        ok = ur_case_run(&php_chain_cases[i], parallel) && ok;
+    }
+    return ok;
+}
+
+TEST(update_repair_php_chain_of_parents) {
+    ASSERT_TRUE(ur_php_chain_cases(false));
+    PASS();
+}
+
+TEST(update_repair_php_chain_of_parents_parallel) {
+    ASSERT_TRUE(ur_php_chain_cases(true));
+    PASS();
+}
+
+/* ── Python: a changed signature rebuilds in full, so the graph is compared
+ *    whatever the route ─────────────────────────────────────────── */
 
 static const ur_file_t py_files[] = {
     {"pkg/__init__.py", ""},
@@ -997,6 +1165,93 @@ TEST(update_repair_python) {
 
 TEST(update_repair_python_parallel) {
     ASSERT_TRUE(ur_case_run(&py_case, true));
+    PASS();
+}
+
+/* ── Python and Rust: a comment and a statement in a body read one file again,
+ *    alone. Its bases, decorators and types come from other files or from the
+ *    file itself, under their own name or another ─────────────────── */
+
+#define UR_PY_OWN(tail)                                                                        \
+    "from .base import Base, deco\n\n\nclass Base:\n    def go(self):\n        return 9\n\n\n" \
+    "def deco(f):\n    return f\n\n\nclass Own(Base):\n    pass\n\n\n@deco\ndef by_own():\n"   \
+    "    return 1\n" tail
+#define UR_PY_RENAMED(body)                                                                       \
+    "from .base import Base as BB, deco as dd\nfrom . import base as b\n\n\nclass Renamed(BB):\n" \
+    "    part: b.Base\n\n    def run(self, other: b.Base):\n        " body                        \
+    "return other.go()\n\n\n@dd\ndef by_renamed():\n    return 1\n"
+static const ur_file_t py_body_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/base.py", "class Base:\n    def go(self):\n        return 1\n\n\ndef deco(f):\n"
+                    "    return f\n"},
+    {"pkg/own.py", UR_PY_OWN("")},
+    {"pkg/renamed.py", UR_PY_RENAMED("")},
+    {"pkg/app.py", "from .own import Own\nfrom .renamed import Renamed\n\n\n"
+                   "def run(o: Own, r: Renamed):\n    o.go()\n    return r.part.go()\n"},
+};
+static const char *const py_body_wanted[] = {
+    "CALLS urinc.pkg.app.run>urinc.pkg.base.Base.go\n",
+    "CALLS urinc.pkg.app.run>urinc.pkg.own.Base.go\n",
+    "DECORATES urinc.pkg.own.by_own>urinc.pkg.own.deco\n",
+    "DECORATES urinc.pkg.renamed.by_renamed>urinc.pkg.base.deco\n",
+    "INHERITS urinc.pkg.own.Own>urinc.pkg.own.Base\n",
+    "INHERITS urinc.pkg.renamed.Renamed>urinc.pkg.base.Base\n",
+    NULL};
+static const ur_case_t py_body_case = {py_body_files,
+                                       UR_COUNT(py_body_files),
+                                       "pkg/own.py",
+                                       UR_PY_OWN("# one more line\n"),
+                                       "pkg/pad%d.py",
+                                       "def pad%d():\n    return %d\n",
+                                       false,
+                                       py_body_wanted,
+                                       0};
+static const ur_file_t py_body_then = {"pkg/renamed.py", UR_PY_RENAMED("x = 1\n        ")};
+
+TEST(update_repair_python_body) {
+    ASSERT_TRUE(ur_case_run_ex(&py_body_case, &py_body_then, false, false));
+    PASS();
+}
+
+TEST(update_repair_python_body_parallel) {
+    ASSERT_TRUE(ur_case_run_ex(&py_body_case, &py_body_then, true, false));
+    PASS();
+}
+
+#define UR_RS_DEP(body)                                                                       \
+    "use crate::base::Shape as Sh;\nuse crate::base::Base;\n\npub struct Dep {\n"             \
+    "    pub part: Base,\n}\n\nimpl Sh for Dep {\n    fn area(&self) -> i32 {\n        " body \
+    "self.part.size()\n    }\n}\n"
+static const ur_file_t rust_body_files[] = {
+    {"Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"},
+    {"src/lib.rs", "pub mod app;\npub mod base;\npub mod dep;\n"},
+    {"src/base.rs", "pub trait Shape {\n    fn area(&self) -> i32;\n}\n\npub struct Base;\n"
+                    "impl Base {\n    pub fn size(&self) -> i32 {\n        1\n    }\n}\n"},
+    {"src/dep.rs", UR_RS_DEP("")},
+    {"src/app.rs", "use crate::dep::Dep;\n\npub fn run(d: &Dep) -> i32 {\n"
+                   "    d.part.size()\n}\n"},
+};
+static const char *const rust_body_wanted[] = {
+    "CALLS urinc.src.app.run>urinc.src.base.Base.size\n",
+    "IMPLEMENTS urinc.src.dep.Dep>urinc.src.base.Shape\n", NULL};
+static const ur_case_t rust_body_case = {rust_body_files,
+                                         UR_COUNT(rust_body_files),
+                                         "src/dep.rs",
+                                         UR_RS_DEP("// one more line\n        "),
+                                         "src/pad%d.rs",
+                                         "pub fn pad%d() -> i32 {\n    %d\n}\n",
+                                         false,
+                                         rust_body_wanted,
+                                         0};
+static const ur_file_t rust_body_then = {"src/dep.rs", UR_RS_DEP("let _x = 1;\n        ")};
+
+TEST(update_repair_rust_body) {
+    ASSERT_TRUE(ur_case_run_ex(&rust_body_case, &rust_body_then, false, false));
+    PASS();
+}
+
+TEST(update_repair_rust_body_parallel) {
+    ASSERT_TRUE(ur_case_run_ex(&rust_body_case, &rust_body_then, true, false));
     PASS();
 }
 
@@ -1234,6 +1489,271 @@ TEST(update_repair_dropped_standins_leave_real_edges) {
     PASS();
 }
 
+/* ── Edges between functions alike, whatever file was touched ───────
+ * Which pairs a full index writes depends on every fingerprint of the project:
+ * ten per function, none out of a bucket of more than 200. Only bodies change: a
+ * new name in a Python module makes the whole project anew. */
+
+#define UR_CLONE_BODY(name, v, extra)                                                              \
+    "def " name "(" v "):\n"                                                                       \
+    "    if " v ".name == '':\n        raise ValueError('name')\n"                                 \
+    "    if len(" v ".name) > 100:\n        raise ValueError('long')\n"                            \
+    "    if " v ".age < 0:\n        raise ValueError('age')\n"                                     \
+    "    if " v ".age > 200:\n        raise ValueError('old')\n"                                   \
+    "    for tag in " v ".tags:\n        if tag == '':\n            raise ValueError('t')\n" extra \
+    "    return None\n"
+
+#define UR_MORE_CHECKS                                                               \
+    "    while len(u.parts) > 3:\n        u.parts = [p * 2 for p in u.parts if p]\n" \
+    "    with open(u.path) as h:\n        u.text = h.read() + str(u.size - 4)\n"     \
+    "    u.total = {k: v + 1 for k, v in u.items()}\n"                               \
+    "    u.call = lambda a, b: (a and b) or not a\n"
+
+static const ur_file_t alike_files[] = {
+    {"a/users.py", UR_CLONE_BODY("check_user", "u", "") "\n\ndef other():\n    return 1\n"},
+    {"b/orders.py", UR_CLONE_BODY("check_order", "o", "")},
+    {"c/items.py", "def check_item(i):\n    return i\n"},
+};
+#define UR_ALIKE_PAD "def pad_%d():\n    return %d\n"
+
+/* The file of one function of the pair is re-parsed, the other is not. */
+static const char *const alike_kept_wanted[] = {
+    "SIMILAR_TO urinc.a.users.check_user>urinc.b.orders.check_order "
+    "{\"jaccard\":1.000,\"same_file\":false}\n",
+    NULL};
+static const ur_case_t alike_kept_case = {
+    alike_files,
+    UR_COUNT(alike_files),
+    "a/users.py",
+    UR_CLONE_BODY("check_user", "u", "") "\n\ndef other():\n    return 2\n",
+    "pads/p%d.py",
+    UR_ALIKE_PAD,
+    false,
+    alike_kept_wanted,
+    0};
+TEST(update_repair_similar_kept) {
+    ASSERT_TRUE(ur_case_run(&alike_kept_case, false));
+    PASS();
+}
+TEST(update_repair_similar_kept_parallel) {
+    ASSERT_TRUE(ur_case_run(&alike_kept_case, true));
+    PASS();
+}
+
+/* A definition only typed rules reach has no pair, with a fingerprint or not. */
+TEST(update_repair_similar_typed_only) {
+    static const char *const marked[] = {"check_order", NULL};
+    static const char *const none[] = {NULL};
+    ur_case_t c = alike_kept_case;
+    c.wanted = none;
+    cbm_extract_test_mark_typed_only(marked);
+    bool one = ur_case_run(&c, false);
+    bool four = ur_case_run(&c, true);
+    cbm_extract_test_mark_typed_only(NULL);
+    ASSERT_TRUE(one);
+    ASSERT_TRUE(four);
+    PASS();
+}
+
+/* A third function becomes like the two: pairs with unchanged functions. */
+static const char *const alike_new_wanted[] = {
+    "SIMILAR_TO urinc.a.users.check_user>urinc.c.items.check_item ",
+    "SIMILAR_TO urinc.b.orders.check_order>urinc.c.items.check_item ", NULL};
+static const ur_case_t alike_new_case = {alike_files,
+                                         UR_COUNT(alike_files),
+                                         "c/items.py",
+                                         UR_CLONE_BODY("check_item", "i", ""),
+                                         "pads/p%d.py",
+                                         UR_ALIKE_PAD,
+                                         false,
+                                         alike_new_wanted,
+                                         0};
+/* Then one of them becomes something else: its pairs go, the third stays. */
+static const ur_file_t alike_changed = {
+    "a/users.py",
+    UR_CLONE_BODY("check_user", "u", UR_MORE_CHECKS) "\n\ndef other():\n    return 1\n"};
+TEST(update_repair_similar_new) {
+    ASSERT_TRUE(ur_case_run(&alike_new_case, false));
+    PASS();
+}
+TEST(update_repair_similar_new_parallel) {
+    ASSERT_TRUE(ur_case_run(&alike_new_case, true));
+    PASS();
+}
+static const char *const alike_changed_wanted[] = {
+    "SIMILAR_TO urinc.b.orders.check_order>urinc.c.items.check_item ", NULL};
+static const ur_case_t alike_changed_case = {alike_files,
+                                             UR_COUNT(alike_files),
+                                             "c/items.py",
+                                             UR_CLONE_BODY("check_item", "i", ""),
+                                             "pads/p%d.py",
+                                             UR_ALIKE_PAD,
+                                             false,
+                                             alike_changed_wanted,
+                                             0};
+TEST(update_repair_similar_changed) {
+    ASSERT_TRUE(ur_case_run_ex(&alike_changed_case, &alike_changed, false, false));
+    PASS();
+}
+TEST(update_repair_similar_changed_parallel) {
+    ASSERT_TRUE(ur_case_run_ex(&alike_changed_case, &alike_changed, true, false));
+    PASS();
+}
+
+/* `count` functions alike, numbered, as one file's text. */
+static const char *ur_alike_text(int count) {
+    enum { TEXTS = 2, TEXT_CAP = 1 << 17 };
+    static char texts[TEXTS][TEXT_CAP];
+    static int turn;
+    char *text = texts[turn++ % TEXTS];
+    size_t used = 0;
+    text[0] = '\0';
+    for (int i = 0; i < count; i++) {
+        int w =
+            snprintf(text + used, TEXT_CAP - used, UR_CLONE_BODY("check_%03d", "u", "") "\n", i);
+        if (w <= 0 || used + (size_t)w >= TEXT_CAP) {
+            return NULL;
+        }
+        used += (size_t)w;
+    }
+    return text;
+}
+
+/* `before` functions alike in one file and `after` in another, by name; the edit
+ * makes one more between them. Neither file is re-parsed. */
+static bool ur_alike_many(int before, int after, const char *const *wanted, bool parallel) {
+    const ur_file_t files[] = {{"a/many.py", ur_alike_text(before)},
+                               {"b/one.py", "def check_one(u):\n    return u\n"},
+                               {"c/more.py", after ? ur_alike_text(after) : "MORE = 0\n"}};
+    const ur_case_t c = {files,
+                         UR_COUNT(files),
+                         "b/one.py",
+                         UR_CLONE_BODY("check_one", "u", ""),
+                         "pads/p%d.py",
+                         UR_ALIKE_PAD,
+                         false,
+                         wanted,
+                         0};
+    return files[0].content && files[2].content && ur_case_run(&c, parallel);
+}
+/* The new one takes the place of another among the ten of a function before it. */
+static const char *const alike_ten_wanted[] = {
+    "SIMILAR_TO urinc.a.many.check_025>urinc.b.one.check_one ",
+    "SIMILAR_TO urinc.a.many.check_025>urinc.c.more.check_004 ", NULL};
+TEST(update_repair_similar_ten_per_function) {
+    ASSERT_TRUE(ur_alike_many(30, 30, alike_ten_wanted, false));
+    PASS();
+}
+TEST(update_repair_similar_ten_per_function_parallel) {
+    ASSERT_TRUE(ur_alike_many(30, 30, alike_ten_wanted, true));
+    PASS();
+}
+/* The function 201 of a kind: none of them has a pair any more. */
+static const char *const alike_none_wanted[] = {"edges ", NULL};
+TEST(update_repair_similar_full_bucket) {
+    ASSERT_TRUE(ur_alike_many(200, 0, alike_none_wanted, false));
+    PASS();
+}
+TEST(update_repair_similar_full_bucket_parallel) {
+    ASSERT_TRUE(ur_alike_many(200, 0, alike_none_wanted, true));
+    PASS();
+}
+
+/* SEMANTICALLY_RELATED edges of unchanged functions outlive the repair of their
+ * files; those of a changed function go until the next full index. */
+#define UR_RECORD(kind, loop, leave)                                                              \
+    "def normalize_" kind "_record(record: dict, table: dict) -> dict:\n"                         \
+    "    \"\"\"Normalize a " kind " record by sanitizing fields and looking up defaults.\"\"\"\n" \
+    "    result = {}\n    name = sanitize(record.get('name', ''))\n"                              \
+    "    email = sanitize(record.get('email', ''))\n    role = lookup(table, name)\n"             \
+    "    " loop ":\n        result['name'] = name\n        result['email'] = email\n"             \
+    "        result['role'] = role\n        audit_log('normalized record')\n" leave               \
+    "    return result\n\n\n"
+#define UR_RECORD_TOOLS                                                              \
+    "def sanitize(value: str) -> str:\n    return value.strip().lower()\n\n\n"       \
+    "def lookup(table: dict, key: str) -> str:\n    return table.get(key, '')\n\n\n" \
+    "def audit_log(message: str) -> None:\n    print(message)\n\n\n"
+#define UR_RECORD_USES "from tools import sanitize, lookup, audit_log\n\n\n"
+#define UR_RECORD_EXTRA(value) "def extra():\n" value "\n\n\n"
+#define UR_RECORD_USER UR_RECORD("user", "if name and email", "")
+#define UR_RECORD_ACCOUNT UR_RECORD("account", "while name and email", "        break\n")
+#define UR_RECORD_MEMBER UR_RECORD("member", "for _ in range(1)", "        continue\n")
+
+static bool ur_related(const char *db_path, char *out, size_t n) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    bool ok = sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+              sqlite3_prepare_v2(db,
+                                 "SELECT coalesce(group_concat(line, '\n'), '') FROM (SELECT"
+                                 " s.name || '>' || t.name || ' ' || e.properties AS line"
+                                 " FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON"
+                                 " t.id=e.target_id WHERE e.type = 'SEMANTICALLY_RELATED'"
+                                 " ORDER BY 1)",
+                                 -1, &stmt, NULL) == SQLITE_OK &&
+              sqlite3_step(stmt) == SQLITE_ROW;
+    if (ok) {
+        int w = snprintf(out, n, "%s", (const char *)sqlite3_column_text(stmt, 0));
+        ok = w >= 0 && (size_t)w < n;
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return ok;
+}
+
+/* Index, write `name`, update: the related edges before and after. */
+static bool ur_related_run(const char *name, const char *content, char *before, char *after,
+                           size_t n) {
+    char repo[300];
+    char db[600];
+    snprintf(repo, sizeof(repo), "%s", th_mktempdir("cbm-urrel"));
+    snprintf(db, sizeof(db), "%s", th_mktempdir("cbm-urreldb"));
+    char db_file[700];
+    snprintf(db_file, sizeof(db_file), "%s/r.db", db);
+    cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
+    bool ok =
+        repo[0] && db[0] && ur_write(repo, "tools.py", UR_RECORD_TOOLS) &&
+        ur_write(repo, "one.py",
+                 UR_RECORD_USES UR_RECORD_EXTRA("    return 1") UR_RECORD_USER UR_RECORD_ACCOUNT) &&
+        ur_write(repo, "two.py", UR_RECORD_USES UR_RECORD_MEMBER) && ur_run(repo, db_file, NULL) &&
+        ur_related(db_file, before, n) && ur_write(repo, name, content) &&
+        ur_run(repo, db_file, &route) && route == CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR &&
+        ur_related(db_file, after, n);
+    th_rmtree(repo);
+    th_rmtree(db);
+    return ok;
+}
+
+enum { UR_RELATED_CAP = 4096 };
+
+TEST(update_repair_related_kept) {
+    char before[UR_RELATED_CAP];
+    char after[UR_RELATED_CAP];
+    /* The function above them grows: both others move, neither changes. */
+    ASSERT_TRUE(ur_related_run("one.py",
+                               UR_RECORD_USES UR_RECORD_EXTRA("    a = 1\n    return a")
+                                   UR_RECORD_USER UR_RECORD_ACCOUNT,
+                               before, after, sizeof(before)));
+    ASSERT_NOT_NULL(strstr(before, "normalize_account_record>normalize_user_record"));
+    ASSERT_NOT_NULL(strstr(before, "normalize_member_record"));
+    ASSERT_STR_EQ(before, after);
+    PASS();
+}
+
+TEST(update_repair_related_changed) {
+    char before[UR_RELATED_CAP];
+    char after[UR_RELATED_CAP];
+    ASSERT_TRUE(ur_related_run(
+        "one.py",
+        UR_RECORD_USES UR_RECORD_EXTRA(
+            "    return 1") "def normalize_user_record(record: dict, table: dict) -> dict:\n"
+                            "    return record\n\n\n" UR_RECORD_ACCOUNT,
+        before, after, sizeof(before)));
+    ASSERT_NOT_NULL(strstr(before, "normalize_user_record"));
+    ASSERT_NULL(strstr(after, "normalize_user_record"));
+    ASSERT_NOT_NULL(strstr(after, "normalize_account_record"));
+    PASS();
+}
+
 SUITE(update_repair) {
     RUN_TEST(update_repair_standin_edges_are_not_written);
     RUN_TEST(update_repair_real_edge_unmarks_standin);
@@ -1247,6 +1767,10 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_saved_edges_stand_in_by_type);
     RUN_TEST(update_repair_cpp);
     RUN_TEST(update_repair_cpp_parallel);
+    RUN_TEST(update_repair_cpp_member_types);
+    RUN_TEST(update_repair_cpp_member_types_parallel);
+    RUN_TEST(update_repair_cpp_bare_member);
+    RUN_TEST(update_repair_cpp_bare_member_parallel);
     RUN_TEST(update_repair_java);
     RUN_TEST(update_repair_java_parallel);
     RUN_TEST(update_repair_csharp);
@@ -1257,6 +1781,8 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_php_parallel);
     RUN_TEST(update_repair_php_function_beside_variable);
     RUN_TEST(update_repair_php_function_beside_variable_parallel);
+    RUN_TEST(update_repair_php_chain_of_parents);
+    RUN_TEST(update_repair_php_chain_of_parents_parallel);
     RUN_TEST(update_repair_go);
     RUN_TEST(update_repair_go_parallel);
     RUN_TEST(update_repair_go_sibling_import);
@@ -1285,4 +1811,21 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_csharp_parameters_parallel);
     RUN_TEST(update_repair_python);
     RUN_TEST(update_repair_python_parallel);
+    RUN_TEST(update_repair_python_body);
+    RUN_TEST(update_repair_python_body_parallel);
+    RUN_TEST(update_repair_rust_body);
+    RUN_TEST(update_repair_rust_body_parallel);
+    RUN_TEST(update_repair_similar_kept);
+    RUN_TEST(update_repair_similar_kept_parallel);
+    RUN_TEST(update_repair_similar_typed_only);
+    RUN_TEST(update_repair_similar_new);
+    RUN_TEST(update_repair_similar_new_parallel);
+    RUN_TEST(update_repair_similar_changed);
+    RUN_TEST(update_repair_similar_changed_parallel);
+    RUN_TEST(update_repair_similar_ten_per_function);
+    RUN_TEST(update_repair_similar_ten_per_function_parallel);
+    RUN_TEST(update_repair_similar_full_bucket);
+    RUN_TEST(update_repair_similar_full_bucket_parallel);
+    RUN_TEST(update_repair_related_kept);
+    RUN_TEST(update_repair_related_changed);
 }

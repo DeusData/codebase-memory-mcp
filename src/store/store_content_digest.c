@@ -59,8 +59,8 @@ static const sc_query_t sc_queries[] = {
 
 /* What test selection reads: node identity and every edge by its endpoints
  * and type, but no edge properties, and not the two corpus-statistical edge
- * types (similarity over the whole corpus, which the closure-repair route
- * recomputes only around the repaired files). */
+ * types: any function can change the similar pairs of others, and the related
+ * ones of a re-parsed file come back whole only with a full index. */
 static const sc_query_t sc_topology_queries[] = {
     {"nodes", "SELECT label,name,qualified_name,file_path,start_line,end_line "
               "FROM main.nodes WHERE project=?1 ORDER BY 3,1,4,5,6,2;"},
