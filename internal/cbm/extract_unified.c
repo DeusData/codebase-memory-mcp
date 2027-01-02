@@ -3175,7 +3175,7 @@ void cbm_dart_test_call_site_fail_after(int successful_allocations) {
 }
 #endif
 
-/* Dart: keep a bare call for the end of the walk (CBMDartCallSite). A failed
+/* Dart: keep a call for the end of the walk (CBMDartCallSite). A failed
  * allocation stops binding tracking, and the end of the walk then leaves no
  * class fact on any call of the file (dart_finalize_call_bindings), the call
  * that could not be kept among them: a failure can only cost an answer, never
@@ -3212,20 +3212,190 @@ static void dart_note_call_site(WalkState *state, int call_index, uint32_t posit
         (CBMDartCallSite){call_index, walk_active_lexical_scope_id(state), position, name};
 }
 
-/* Dart: the facts of the calls the walk just recorded for `node`
- * (CBMCall.callee_not_bare, CBMCall.enclosing_class), and each bare call kept
- * for its locally-bound flag. */
+/* Dart: the dotted name a call is written with. */
+typedef struct {
+    TSNode root;      /* its first name */
+    const char *text; /* "p.Foo.make", comments and type arguments left out */
+    const char *last; /* the last name in `text` */
+} dart_call_name_t;
+
+/* Append one name to `buf`; false when it does not fit. */
+static bool dart_name_append(const CBMExtractCtx *ctx, char *buf, size_t cap, size_t *used,
+                             TSNode id) {
+    size_t len = ts_node_end_byte(id) - ts_node_start_byte(id);
+    size_t dot = *used > 0;
+    if (*used + dot + len >= cap) {
+        return false;
+    }
+    if (dot) {
+        buf[(*used)++] = '.';
+    }
+    memcpy(buf + *used, ctx->source + ts_node_start_byte(id), len);
+    *used += len;
+    buf[*used] = '\0';
+    return true;
+}
+
+/* Dart: the name that the call at `node` is written with: `new` and `const`
+ * expressions, and the identifier `root` with the `.name` selectors from
+ * `node` (the first selector after it) to the argument part. False for
+ * anything else on the way (`?.`, an index, `!`, no arguments). The later
+ * selectors are read on the walk's spare cursor. */
+static bool dart_call_name(const CBMExtractCtx *ctx, TSNode node, TSNode root, WalkState *state,
+                           dart_call_name_t *out) {
+    char buf[CBM_SZ_512];
+    size_t used = 0;
+    bool invoked = false;
+    if (ts_node_is_null(root)) {
+        uint32_t count = ts_node_named_child_count(node);
+        for (uint32_t i = 0; i < count && !invoked; i++) {
+            TSNode part = ts_node_named_child(node, i);
+            const char *kind = ts_node_type(part);
+            if (strcmp(kind, "type_identifier") == 0 || strcmp(kind, "identifier") == 0) {
+                out->root = used ? out->root : part;
+                if (!dart_name_append(ctx, buf, sizeof(buf), &used, part)) {
+                    return false;
+                }
+            }
+            invoked = strcmp(kind, "arguments") == 0;
+        }
+    } else if (state->current_cursor && state->occurrence_cursor) {
+        TSTreeCursor *at = state->occurrence_cursor;
+        ts_tree_cursor_reset_to(at, state->current_cursor);
+        out->root = root;
+        bool more = dart_name_append(ctx, buf, sizeof(buf), &used, root);
+        while (more && !invoked) {
+            TSNode selector = ts_tree_cursor_current_node(at);
+            TSNode part = strcmp(ts_node_type(selector), "selector") == 0
+                              ? ts_node_named_child(selector, 0)
+                              : (TSNode){0};
+            const char *kind = ts_node_is_null(part) ? "" : ts_node_type(part);
+            invoked = strcmp(kind, "argument_part") == 0;
+            if (strcmp(kind, "unconditional_assignable_selector") == 0) {
+                TSNode id = ts_node_named_child(part, 0);
+                more = !ts_node_is_null(id) && strcmp(ts_node_type(id), "identifier") == 0 &&
+                       dart_name_append(ctx, buf, sizeof(buf), &used, id);
+            } else {
+                more = strcmp(kind, "type_arguments") == 0;
+            }
+            more = more && ts_tree_cursor_goto_next_sibling(at);
+        }
+    }
+    if (!invoked || used == 0) {
+        return false;
+    }
+    out->text = cbm_arena_strndup(ctx->arena, buf, used);
+    const char *dot = out->text ? strrchr(out->text, '.') : NULL;
+    out->last = dot ? dot + SKIP_ONE : out->text;
+    /* an identifier with its argument part is a bare call or none */
+    return out->text && (dot || ts_node_is_null(root));
+}
+
+static int dart_prefix_cmp(const void *left, const void *right) {
+    return strcmp(*(const char *const *)left, *(const char *const *)right);
+}
+
+/* Dart: has the file an import prefix? The prefixes (the INCLUDE facts') are
+ * sorted at the first question. */
+static bool dart_has_prefix(const CBMExtractCtx *ctx, WalkState *state) {
+    if (!state->dart_prefixes_built) {
+        state->dart_prefixes_built = true;
+        const CBMScopeEventArray *ev = &ctx->result->scope;
+        size_t count = (size_t)ctx->result->imports.count; /* an INCLUDE each, at most */
+        const char **v =
+            count ? (const char **)cbm_arena_alloc(state->arena, count * sizeof(*v)) : NULL;
+        int n = 0;
+        for (int i = 0; v && i < ev->count; i++) {
+            const char *name = ev->items[i].kind == CBM_SCOPE_INCLUDE ? ev->items[i].name : NULL;
+            size_t len = name ? strcspn(name, "+-") : 0;
+            if (len > 0 && (v[n] = cbm_arena_strndup(state->arena, name, len)) != NULL) {
+                n++;
+            }
+        }
+        if (n > SKIP_ONE) {
+            qsort(v, (size_t)n, sizeof(*v), dart_prefix_cmp);
+        }
+        state->dart_prefixes = v;
+        state->dart_prefix_count = n;
+    }
+    return state->dart_prefix_count > 0;
+}
+
+/* Dart: is the identifier `id` spelled like one of them? */
+static bool dart_is_prefix(const CBMExtractCtx *ctx, const WalkState *state, TSNode id) {
+    char text[CBM_SZ_256];
+    size_t len = ts_node_end_byte(id) - ts_node_start_byte(id);
+    if (len >= sizeof(text)) {
+        return false;
+    }
+    memcpy(text, ctx->source + ts_node_start_byte(id), len);
+    text[len] = '\0';
+    const char *key = text;
+    return bsearch(&key, state->dart_prefixes, (size_t)state->dart_prefix_count, sizeof(key),
+                   dart_prefix_cmp) != NULL;
+}
+
+/* Dart: a call that call_node_types gives no record: `const Foo()`, and
+ * `p.foo()` where `p` is an import prefix. Only the name the library's scope
+ * proves is its target (requires_lsp_resolution), so its names stay usages. */
+static void dart_scope_call(CBMExtractCtx *ctx, TSNode node, const WalkState *state,
+                            const dart_call_name_t *name) {
+    CBMCall call = {0};
+    call.callee_name = name->last;
+    call.enclosing_func_qn = state->enclosing_func_qn;
+    call.loop_depth = state->loop_depth;
+    call.branch_depth = state->branch_depth;
+    call.start_line = (int)ts_node_start_point(node).row + TS_LINE_OFFSET;
+    call.site_start_byte = ts_node_start_byte(node);
+    call.site_end_byte = ts_node_end_byte(node);
+    call.requires_lsp_resolution = true;
+    cbm_calls_push(&ctx->result->calls, ctx->arena, call);
+}
+
+/* Dart: the calls the walk just recorded for `node`, from the index `first`,
+ * and the one dart_scope_call adds: their facts (CBMCall.callee_not_bare,
+ * CBMCall.enclosing_class), the name a call that is not bare is written with
+ * (a QREF scope fact), and each call kept for the locally-bound flag of its
+ * first name. The callee of a call through a receiver of a declared type
+ * (CBMCall.typed_receiver) is no name of the source: not bare, and no QREF. */
 static void dart_call_facts(CBMExtractCtx *ctx, TSNode node, WalkState *state, int first) {
+    bool recorded = ctx->result->calls.count > first;
+    bool selector = strcmp(ts_node_type(node), "selector") == 0;
+    if (!recorded && (selector ? !dart_has_prefix(ctx, state)
+                               : strcmp(ts_node_type(node), "const_object_expression") != 0)) {
+        return;
+    }
+    TSNode before = selector ? ts_node_prev_named_sibling(node) : (TSNode){0};
+    bool after_name = !ts_node_is_null(before) && strcmp(ts_node_type(before), "identifier") == 0;
+    if (selector && !recorded && (!after_name || !dart_is_prefix(ctx, state, before))) {
+        return;
+    }
     TSNode callee = {0};
     bool bare = dart_bare_call(ctx, node, state, &callee);
+    dart_call_name_t name = {.text = NULL};
+    if (after_name) {
+        name.root = before;
+    }
+    bool named =
+        !bare && (after_name || !selector) && dart_call_name(ctx, node, name.root, state, &name);
+    if (!recorded && named) {
+        dart_scope_call(ctx, node, state, &name);
+    }
+    if (named && ctx->result->calls.count > first) {
+        CBMScopeEvent written = {.kind = CBM_SCOPE_QREF,
+                                 .name = name.text,
+                                 .index = (int32_t)ts_node_start_byte(node),
+                                 .pos = ts_node_end_byte(node)};
+        cbm_scope_events_push(&ctx->result->scope, ctx->arena, written);
+    }
     uint16_t enclosing = dart_class_fact(ctx, state);
-    uint32_t position = bare ? ts_node_start_byte(callee) : 0;
     for (int i = first; i < ctx->result->calls.count; i++) {
         CBMCall *call = &ctx->result->calls.items[i];
         call->callee_not_bare = !bare;
         call->enclosing_class = enclosing;
-        if (bare && call->callee_name) {
-            dart_note_call_site(state, i, position, call->callee_name);
+        if (!ts_node_is_null(name.root) && call->callee_name) {
+            dart_note_call_site(state, i, ts_node_start_byte(name.root),
+                                cbm_node_text(ctx->arena, name.root, ctx->source));
         }
     }
 }
@@ -3696,7 +3866,7 @@ void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope) {
             int calls_before = ctx->result->calls.count;
             CBMInvocationDescriptor invocation =
                 tf_module ? (CBMInvocationDescriptor){0} : handle_calls(ctx, node, spec, &state);
-            if (ctx->language == CBM_LANG_DART && ctx->result->calls.count > calls_before) {
+            if (ctx->language == CBM_LANG_DART) {
                 dart_call_facts(ctx, node, &state, calls_before);
             }
             if (!tf_module) {

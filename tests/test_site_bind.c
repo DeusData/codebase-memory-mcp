@@ -1326,28 +1326,32 @@ static const sb_src_t SB_DART_GETTER[] = {
                       "  void run() => helper();\n}\n\nvoid main() {\n  Job().run();\n}\n"},
     {"lib/tools.dart", SB_DART_TOOLS}};
 
-/* Shapes the row leaves to main: an inherited method, from the file and
- * from an import (the import wins), an `on` type's method, a top-level
- * caller, a local holding a tear-off, the file's own top-level function,
- * an unnamed extension, an extension type, a field and a getter of the
+/* An imported function stands before a member the class only inherits, from
+ * the file or from an import, and before one of an `on` type; a top-level
+ * caller sees no member of a class, nor of an unnamed extension. */
+static const sb_dart_case_t SB_DART_IMPORTED[] = {
+    {"inherited", SB_DART_INHERITED, SB_NFILES(SB_DART_INHERITED), "bin.main.Job.run",
+     "lib.tools.helper", "bin.main.Base.helper", NULL},
+    {"inherited_import", SB_DART_INHERITED_LIB, SB_NFILES(SB_DART_INHERITED_LIB),
+     "bin.main.Job.run", "lib.tools.helper", "lib.base.Base.helper", NULL},
+    {"on_type", SB_DART_ON_TYPE, SB_NFILES(SB_DART_ON_TYPE), "bin.main.E.run", "lib.tools.helper",
+     "bin.main.Box.helper", NULL},
+    {"top_caller", SB_DART_TOP_CALLER, SB_NFILES(SB_DART_TOP_CALLER), "bin.main.run",
+     "lib.tools.helper", "bin.main.Job.helper", NULL},
+    {"unnamed_extension", SB_DART_UNNAMED_EXT, SB_NFILES(SB_DART_UNNAMED_EXT), "bin.main.go",
+     "lib.tools.helper", "bin.main.helper", NULL},
+};
+
+/* Shapes the row leaves to main: a local holding a tear-off, the file's own
+ * top-level function, an extension type, a field and a getter of the
  * name, and field initialisers: class-level code, where the walk does not
  * model what a name binds, so the call carries no class fact (the SDK runs
  * Job.helper there; main's edge, which the row no longer replaces, does not).
  * Main's edge is asserted where it draws one. */
 static const sb_dart_case_t SB_DART_STAY[] = {
-    {"inherited", SB_DART_INHERITED, SB_NFILES(SB_DART_INHERITED), "bin.main.Job.run", NULL,
-     "lib.tools.helper", "suffix_match"},
-    {"inherited_import", SB_DART_INHERITED_LIB, SB_NFILES(SB_DART_INHERITED_LIB),
-     "bin.main.Job.run", NULL, "lib.base.Base.helper", "suffix_match"},
-    {"on_type", SB_DART_ON_TYPE, SB_NFILES(SB_DART_ON_TYPE), "bin.main.E.run", NULL,
-     "lib.tools.helper", "suffix_match"},
-    {"top_caller", SB_DART_TOP_CALLER, SB_NFILES(SB_DART_TOP_CALLER), "bin.main.run", NULL,
-     "lib.tools.helper", "suffix_match"},
     {"tear_off", SB_DART_TEAR_OFF, SB_NFILES(SB_DART_TEAR_OFF), "bin.main.Job.run", NULL, NULL,
      NULL},
     {"own_top_level", SB_DART_OWN_TOP, SB_NFILES(SB_DART_OWN_TOP), "bin.main.Job.run", NULL,
-     "bin.main.helper", "same_module"},
-    {"unnamed_extension", SB_DART_UNNAMED_EXT, SB_NFILES(SB_DART_UNNAMED_EXT), "bin.main.go", NULL,
      "bin.main.helper", "same_module"},
     {"extension_type", SB_DART_EXT_TYPE, SB_NFILES(SB_DART_EXT_TYPE), "bin.main.dart.__file__",
      NULL, "bin.main.helper", "same_module"},
@@ -1483,6 +1487,11 @@ static int sb_dart_none(const char *db, const char *venue) {
     return 0;
 }
 
+/* A class that nobody imports, with a method of each name the cases call: no
+ * name lookup has a single candidate. */
+static const sb_src_t SB_DART_NAMESAKE = {
+    "lib/namesake.dart", "class Namesake {\n  void helper() {}\n  int compute() => 1;\n}\n"};
+
 /* One case on both routes into a fresh temporary directory: 1 when every
  * expectation holds on both. */
 static int sb_dart_case(const sb_dart_case_t *c) {
@@ -1498,7 +1507,9 @@ static int sb_dart_case(const sb_dart_case_t *c) {
     snprintf(dir, sizeof(dir), "%s/app", tmp);
     snprintf(seq, sizeof(seq), "%s/seq.db", tmp);
     snprintf(par, sizeof(par), "%s/par.db", tmp);
-    int ok = sb_dart_write(dir, c->files, c->nfiles, 55) == 0 && sb_dart_both(dir, seq, par) == 0;
+    int ok = (!c->tgt ||
+              th_write_file(TH_PATH(dir, SB_DART_NAMESAKE.rel), SB_DART_NAMESAKE.text) == 0) &&
+             sb_dart_write(dir, c->files, c->nfiles, 55) == 0 && sb_dart_both(dir, seq, par) == 0;
     const char *dbs[2] = {seq, par};
     for (int r = 0; ok && r < 2; r++) {
         char venue[64];
@@ -1529,6 +1540,16 @@ TEST(site_bind_dart_own_method_is_proven) {
     int ok = 1;
     for (int i = 0; i < SB_NFILES(SB_DART_RIGHT); i++) {
         ok &= sb_dart_case(&SB_DART_RIGHT[i]);
+    }
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* The library's name is the call's where nothing nearer has it. */
+TEST(site_bind_dart_imported_name_is_proven) {
+    int ok = 1;
+    for (int i = 0; i < SB_NFILES(SB_DART_IMPORTED); i++) {
+        ok &= sb_dart_case(&SB_DART_IMPORTED[i]);
     }
     ASSERT_TRUE(ok);
     PASS();
@@ -1813,7 +1834,7 @@ TEST(site_bind_dart_failed_walk_keeps_what_main_keeps) {
         bool failed = levels > 16;
         char source[2048];
         sb_dart_overflow_source(source, sizeof(source), levels);
-        const sb_src_t files[] = {{"bin/main.dart", source}};
+        const sb_src_t files[] = {{"bin/main.dart", source}, SB_DART_NAMESAKE};
         char prefix[64];
         snprintf(prefix, sizeof(prefix), "sb_dart_overflow%d", levels);
         char *tmp = th_mktempdir(prefix);
@@ -1827,7 +1848,9 @@ TEST(site_bind_dart_failed_walk_keeps_what_main_keeps) {
         snprintf(dir, sizeof(dir), "%s/app", tmp);
         snprintf(seq, sizeof(seq), "%s/seq.db", tmp);
         snprintf(par, sizeof(par), "%s/par.db", tmp);
-        int indexed = sb_dart_write(dir, files, 1, 55) == 0 && sb_dart_both(dir, seq, par) == 0;
+        /* the name chain's own edge needs the single candidate */
+        int indexed =
+            sb_dart_write(dir, files, failed ? 1 : 2, 55) == 0 && sb_dart_both(dir, seq, par) == 0;
         ok &= indexed;
         const char *dbs[2] = {seq, par};
         for (int r = 0; indexed && r < 2; r++) {
@@ -2132,6 +2155,683 @@ TEST(site_bind_dart_reserved_class_values_withhold) {
     PASS();
 }
 
+/* ── Dart: a name of the library ─────────────────────────────────────── */
+
+/* One package for the shapes below. lib/decoy.dart declares every name again
+ * and nothing imports it, so a guess by name has two candidates at least. */
+static const sb_src_t SB_DART_LIBRARY[] = {
+    {"lib/decoy.dart",
+     "class Box {\n  Box();\n  Box.named();\n  factory Box.make() => Box();\n"
+     "  factory Box.other() = Box.named;\n  static Box build() => Box();\n}\nclass Piece {}\n"
+     "class Deep {\n  const Deep();\n  const Deep.at(int x);\n}\n"
+     "class Gen<T> {\n  Gen();\n  Gen.of(T t);\n}\nclass Hidden {}\nclass Twice {}\n"
+     "class Cond {}\nclass Lonely {}\nclass Whole {}\nvoid loose() {}\nvoid open() {}\n"
+     "void deepCall() {}\nvoid partCall() {}\n"},
+    {"lib/lonely.dart", "class Lonely {}\nclass Solo {}\nvoid soloCall() {}\n"},
+    {"lib/twice_a.dart", "class Twice {}\n"},
+    {"lib/broken.dart", "class Whole {}\nvoid loose() {}\nclass Broken {\n  void f( {\n}\n"},
+    {"lib/twice_b.dart", "class Twice {}\n"},
+    {"lib/cond_io.dart", "class Cond {}\n"},
+    {"lib/cond_web.dart", "class Cond {}\n"},
+    {"lib/src/deep.dart",
+     "export '../shapes.dart';\nclass Deep {\n  const Deep();\n  const Deep.at(int x);\n}\n"
+     "class Hidden {}\nvoid deepCall() {}\n"},
+    {"lib/shapes.dart",
+     "library shapes;\n\nimport 'src/deep.dart' as inner;\nexport 'src/deep.dart' hide Hidden;\n"
+     "part 'shapes_part.dart';\n\nclass Box {\n  Box();\n  Box.named();\n"
+     "  factory Box.make() => Box();\n  factory Box.other() = Box.named;\n"
+     "  static Box build() => Box();\n  static final Box Function() field = build;\n"
+     "  void named() {}\n}\n\nclass Gen<T> {\n  Gen();\n  Gen.of(T t);\n}\n\nvoid open() {}\n"},
+    {"lib/shapes_part.dart",
+     "part of 'shapes.dart';\n\nclass Piece {}\nvoid partCall() {\n  open();\n}\n"
+     "void partInner() {\n  Piece();\n  deepInner();\n}\nvoid partStatic() {\n  Box.build();\n}\n"},
+    {"lib/gen.dart", "import 'src/deep.dart';\npart 'gen.g.dart';\n\nvoid generated() {\n"
+                     "  print(const Deep());\n}\n"},
+    {"bin/main.dart",
+     "library;\n\nimport 'package:app/broken.dart';\nimport 'package:app/shapes.dart' as P;\n"
+     "import 'package:app/shapes.dart';\nimport 'package:app/shapes.dart' as s show Box, open;\n"
+     "import 'package:app/src/deep.dart' as d hide deepCall;\nimport 'dart:io' as io;\n\n"
+     "void ctor() {\n  Box();\n}\nvoid named() {\n  Box.named();\n}\nvoid factory_() {\n"
+     "  Box.make();\n}\nvoid redirecting() {\n  Box.other();\n}\nvoid static_() {\n"
+     "  Box.build();\n}\nvoid new_() {\n  new Box();\n}\nvoid newNamed() {\n  new Box.named();\n}\n"
+     "void const_() {\n  print(const Deep());\n}\nvoid constNamed() {\n  print(const "
+     "Deep.at(1));\n}\n"
+     "void generic() {\n  Gen<int>();\n}\nvoid genericNamed() {\n  Gen<int>.of(1);\n}\n"
+     "void callable() {\n  open();\n}\nvoid exported() {\n  deepCall();\n}\nvoid ofPart() {\n"
+     "  Piece();\n}\nvoid prefixed() {\n  s.open();\n}\nvoid prefixedCtor() {\n  s.Box();\n}\n"
+     "void prefixedStatic() {\n  s.Box.build();\n}\nvoid prefixedNamed() {\n  s.Box.named();\n}\n"
+     "void prefixedNew() {\n  new s.Box();\n}\nvoid prefixedConst() {\n  print(const "
+     "d.Deep());\n}\n"
+     "void upperPrefix() {\n  P.open();\n}\nvoid upperPrefixCtor() {\n  P.Box();\n}\n"
+     "void fromBroken() {\n  Whole();\n  loose();\n}\n"
+     "class Holder {\n  final Box box;\n  Holder() : box = Box();\n}\nfinal Box top = "
+     "Box.build();\n"},
+};
+
+static const char *const SB_DART_LIBRARY_RIGHT[][2] = {
+    {"bin.main.ctor", "lib.shapes.Box"},
+    {"bin.main.named", "lib.shapes.Box"},
+    {"bin.main.factory_", "lib.shapes.Box"},
+    {"bin.main.redirecting", "lib.shapes.Box"},
+    {"bin.main.static_", "lib.shapes.Box.build"},
+    {"bin.main.new_", "lib.shapes.Box"},
+    {"bin.main.newNamed", "lib.shapes.Box"},
+    {"bin.main.const_", "lib.src.deep.Deep"},
+    {"bin.main.constNamed", "lib.src.deep.Deep"},
+    {"bin.main.generic", "lib.shapes.Gen"},
+    {"bin.main.fromBroken", "lib.broken.Whole"},
+    {"bin.main.upperPrefix", "lib.shapes.open"},
+    {"bin.main.upperPrefixCtor", "lib.shapes.Box"},
+    {"bin.main.genericNamed", "lib.shapes.Gen"},
+    {"bin.main.callable", "lib.shapes.open"},
+    {"bin.main.exported", "lib.src.deep.deepCall"},
+    {"bin.main.ofPart", "lib.shapes_part.Piece"},
+    {"bin.main.prefixed", "lib.shapes.open"},
+    {"bin.main.prefixedCtor", "lib.shapes.Box"},
+    {"bin.main.prefixedStatic", "lib.shapes.Box.build"},
+    {"bin.main.prefixedNamed", "lib.shapes.Box"},
+    {"bin.main.prefixedNew", "lib.shapes.Box"},
+    {"bin.main.prefixedConst", "lib.src.deep.Deep"},
+    {"lib.shapes_part.partCall", "lib.shapes.open"},
+    {"lib.shapes_part.partStatic", "lib.shapes.Box.build"},
+    {"bin.main", "lib.shapes.Box"},
+    {"bin.main", "lib.shapes.Box.build"},
+};
+
+/* The shapes with no answer: each caller's CALLS edges are listed whole, ""
+ * for none. */
+static const sb_src_t SB_DART_LIBRARY_NOT[] = {
+    {"bin/main.dart",
+     "import 'package:app/shapes.dart';\nimport 'package:app/shapes.dart' as s show Box;\n"
+     "import 'package:app/twice_a.dart';\nimport 'package:app/twice_b.dart';\n"
+     "import 'package:test/test.dart';\n\n"
+     "void hidden() {\n  Hidden();\n}\nvoid notShown() {\n  s.open();\n}\n"
+     "void notImported() {\n  Solo();\n  soloCall();\n}\nvoid outside() {\n  expect(1, 1);\n}\n"
+     "void prefixLocal(dynamic s) {\n  s.Box();\n}\nvoid local(void Function() open) {\n"
+     "  open();\n}\nvoid localType(dynamic Box) {\n  Box.build();\n}\nvoid twice() {\n"
+     "  Twice();\n}\n"
+     "class Own {\n  void Function() get open => () {};\n  void viaGetter() {\n    open();\n  "
+     "}\n}\n"
+     "class Init {\n  final Object x;\n  Init(Object Function() open) : x = open();\n}\n"
+     "final List<Object> each = [for (final open in <Object Function()>[]) open()];\n"
+     "void caught() {\n  try {\n    print(1);\n  } catch (open) {\n    open();\n  }\n}\n"
+     "void matched(Object o) {\n  if (o case final void Function() open) {\n    open();\n  }\n}\n"
+     "extension type Rep(void Function() open) {\n  void viaRepresentation() {\n    open();\n  "
+     "}\n}\n"
+     "class Ext {\n  external void Function() open;\n  void viaExternal() {\n    open();\n  }\n}\n"
+     "class Late {\n  covariant late final Function open;\n  void viaLate() {\n    open();\n  "
+     "}\n}\n"
+     "class Sub extends Unknown {\n  void inherited() {\n    soloMember();\n  }\n}\n"},
+    {"lib/member.dart", "class Member {\n  void soloMember() {}\n}\n"},
+};
+
+static const char *const SB_DART_LIBRARY_NONE[][2] = {
+    {"bin.main.hidden", "lib.src.deep.Hidden"},      {"bin.main.hidden", "lib.decoy.Hidden"},
+    {"bin.main.notShown", "lib.shapes.open"},        {"bin.main.notImported", "lib.lonely.Solo"},
+    {"bin.main.notImported", "lib.lonely.soloCall"}, {"bin.main.prefixLocal", "lib.shapes.Box"},
+    {"bin.main.localType", "lib.shapes.Box.build"},
+};
+
+/* The library's files with `last` in place of its bin/main.dart. */
+static int sb_dart_library_index(const sb_src_t *last, int nlast, char **tmp, char *seq, char *par,
+                                 size_t cap) {
+    char dir[512];
+    sb_src_t files[16];
+    int nfiles = SB_NFILES(SB_DART_LIBRARY) - 1;
+    memcpy(files, SB_DART_LIBRARY, (size_t)nfiles * sizeof(*files));
+    for (int i = 0; i < nlast; i++) {
+        files[nfiles++] = last[i];
+    }
+    *tmp = th_mktempdir("sb_dart_library");
+    if (!*tmp) {
+        return 0;
+    }
+    snprintf(dir, sizeof(dir), "%s/app", *tmp);
+    snprintf(seq, cap, "%s/seq.db", *tmp);
+    snprintf(par, cap, "%s/par.db", *tmp);
+    return sb_dart_write(dir, files, nfiles, 55) == 0 && sb_dart_both(dir, seq, par) == 0;
+}
+
+/* Every way to write a call to a name the library sees, on both routes. */
+TEST(site_bind_dart_library_name_is_proven) {
+    char *tmp = NULL;
+    char dbs[2][512];
+    int ok = sb_dart_library_index(&SB_DART_LIBRARY[SB_NFILES(SB_DART_LIBRARY) - 1], 1, &tmp,
+                                   dbs[0], dbs[1], sizeof(dbs[0]));
+    for (int r = 0; tmp && r < 2; r++) {
+        for (int i = 0; i < SB_NFILES(SB_DART_LIBRARY_RIGHT); i++) {
+            ok &= sb_dart_proven(dbs[r], r ? "parallel" : "sequential", SB_DART_LIBRARY_RIGHT[i][0],
+                                 SB_DART_LIBRARY_RIGHT[i][1]);
+        }
+        /* a function of a file with a parse error is no proof */
+        ok &= sb_dart_row_answers(dbs[r], "bin.main.fromBroken", "lib.broken.loose") == 0;
+        /* the part that is not in the run may declare the imported name */
+        ok &= sb_expect(dbs[r], r ? "parallel" : "sequential", "CALLS", "lib.gen.generated",
+                        "lib.src.deep.Deep", "import_scope_may");
+    }
+    th_cleanup(tmp);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* A name the library does not see, and one that something nearer hides, on
+ * both routes: no answer, and no guess at a class or a function. The guess at
+ * a method stays where the class around the call may inherit it. */
+TEST(site_bind_dart_name_out_of_sight_has_no_edge) {
+    char *tmp = NULL;
+    char dbs[2][512];
+    int ok = sb_dart_library_index(SB_DART_LIBRARY_NOT, SB_NFILES(SB_DART_LIBRARY_NOT), &tmp,
+                                   dbs[0], dbs[1], sizeof(dbs[0]));
+    static const char *const callers[] = {
+        "bin.main.hidden",          "bin.main.notShown",      "bin.main.notImported",
+        "bin.main.outside",         "bin.main.prefixLocal",   "bin.main.local",
+        "bin.main.twice",           "bin.main.Own.viaGetter", "bin.main",
+        "bin.main.caught",          "bin.main.matched",       "bin.main.dart.__file__",
+        "bin.main.Ext.viaExternal", "bin.main.Late.viaLate",
+    };
+    for (int r = 0; tmp && r < 2; r++) {
+        const char *venue = r ? "parallel" : "sequential";
+        for (int i = 0; i < SB_NFILES(SB_DART_LIBRARY_NONE); i++) {
+            ok &= sb_expect(dbs[r], venue, "CALLS", SB_DART_LIBRARY_NONE[i][0],
+                            SB_DART_LIBRARY_NONE[i][1], NULL);
+        }
+        for (int i = 0; i < SB_NFILES(callers); i++) {
+            int n = sb_dart_row_answers(dbs[r], callers[i], "%");
+            if (n != 0) {
+                printf("\n  [%s] %s: %d import_scope edge(s), want none\n", venue, callers[i], n);
+                ok = 0;
+            }
+        }
+        ok &= sb_expect(dbs[r], venue, "CALLS", "bin.main.Sub.inherited",
+                        "lib.member.Member.soloMember", "unique_name");
+    }
+    th_cleanup(tmp);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* A member the named type does not declare itself: inherited, of a type
+ * parameter's bound, of an interface, or none at all. lib/other.dart declares
+ * a class with a member of each name and nothing imports it. */
+static const sb_src_t SB_DART_MEMBER_NOT_OWN[] = {
+    {"bin/main.dart",
+     "import 'package:app/types.dart';\nimport 'package:app/types.dart' as p;\n\n"
+     "void inherited(Square s) {\n  s.area();\n}\nvoid bounded<T extends Shape>(T t) {\n"
+     "  t.area();\n}\nvoid interface_(Repo r) {\n  r.load();\n}\n"
+     "void viaLocal() {\n  final s = Square();\n  s.area();\n}\n"
+     "void missing() {\n  Foo.make();\n}\nvoid missingPrefixed() {\n  p.Foo.make();\n}\n"
+     "void baseStatic() {\n  Sub.made();\n}\nvoid baseStaticPrefixed() {\n  p.Sub.made();\n}\n"
+     "class Own {}\nvoid missingOwn() {\n  Own.make();\n}\n"},
+    {"lib/other.dart", "class Circle {\n  int area() => 1;\n}\nclass Other {\n  void load() {}\n"
+                       "  static void make() {}\n  static void made() {}\n}\n"},
+    {"lib/types.dart",
+     "abstract class Shape {\n  int area();\n}\nclass Square extends Shape {\n  Square();\n}\n"
+     "abstract interface class Repo {\n  void load();\n}\nclass Foo {\n  void size() {}\n}\n"
+     "class Sub extends Base {}\nclass Base {\n  static void made() {}\n}\n"},
+};
+
+/* No CALLS edge of any strategy runs to the unrelated class, on both routes.
+ * `Foo.make()` has no answer: the name chain's edge to the class Foo stays as
+ * it is, and under a prefix, where there is no name chain, there is none. */
+TEST(site_bind_dart_member_of_another_class_has_no_edge) {
+    static const char *const callers[] = {
+        "bin.main.inherited",  "bin.main.bounded",    "bin.main.interface_",
+        "bin.main.viaLocal",   "bin.main.missing",    "bin.main.missingPrefixed",
+        "bin.main.baseStatic", "bin.main.missingOwn", "bin.main.baseStaticPrefixed",
+    };
+    static const char *const unrelated[] = {
+        "lib.other.Circle",     "lib.other.Circle.area", "lib.other.Other",
+        "lib.other.Other.load", "lib.other.Other.make",  "lib.other.Other.made",
+    };
+    char *tmp = th_mktempdir("sb_dart_not_own");
+    ASSERT_NOT_NULL(tmp);
+    char dir[512];
+    char dbs[2][512];
+    snprintf(dir, sizeof(dir), "%s/app", tmp);
+    snprintf(dbs[0], sizeof(dbs[0]), "%s/seq.db", tmp);
+    snprintf(dbs[1], sizeof(dbs[1]), "%s/par.db", tmp);
+    int ok =
+        sb_dart_write(dir, SB_DART_MEMBER_NOT_OWN, SB_NFILES(SB_DART_MEMBER_NOT_OWN), 55) == 0 &&
+        sb_dart_both(dir, dbs[0], dbs[1]) == 0;
+    for (int r = 0; ok && r < 2; r++) {
+        const char *venue = r ? "parallel" : "sequential";
+        for (int i = 0; i < SB_NFILES(callers); i++) {
+            for (int k = 0; k < SB_NFILES(unrelated); k++) {
+                ok &= sb_expect(dbs[r], venue, "CALLS", callers[i], unrelated[k], NULL);
+            }
+        }
+        ok &= sb_expect(dbs[r], venue, "CALLS", "bin.main.missing", "lib.types.Foo", "unique_name");
+        ok &= sb_expect(dbs[r], venue, "CALLS", "bin.main.missingPrefixed", "lib.types.Foo", NULL);
+        /* a static member is not inherited */
+        ok &= sb_expect(dbs[r], venue, "CALLS", "bin.main.baseStatic", "lib.types.Base.made", NULL);
+        ok &= sb_expect(dbs[r], venue, "CALLS", "bin.main.baseStaticPrefixed",
+                        "lib.types.Base.made", NULL);
+    }
+    th_cleanup(tmp);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* Calls through a receiver of a declared type. Box has a constructor and a
+ * method `named`, Tub the constructor alone and the method from its base, and
+ * the library a top-level `open` beside the method. lib/other.dart declares a
+ * class with each method, and nothing imports it. */
+static const sb_src_t SB_DART_TYPED[] = {
+    {"bin/main.dart",
+     "import 'package:app/shapes.dart';\nimport 'package:app/shapes.dart' as p;\n\n"
+     "void own(Box b) {\n  b.named();\n}\nvoid inherited(Tub t) {\n  t.named();\n}\n"
+     "void prefixed(p.Box b) {\n  b.open();\n}\n"
+     "void viaClass() {\n  Box.named();\n}\nvoid viaPrefix() {\n  p.open();\n}\n"},
+    {"lib/other.dart", "class Crate {\n  void named() {}\n  void open() {}\n}\n"},
+    {"lib/shapes.dart",
+     "class Base {\n  void named() {}\n}\nclass Tub extends Base {\n  Tub.named();\n}\n"
+     "class Box {\n  Box.named();\n  void named() {}\n  void open() {}\n}\nvoid open() {}\n"},
+};
+
+static int sb_dart_typed_holds(const char *db, const char *venue) {
+    static const char *const none[][2] = {
+        {"bin.main.own", "lib.shapes.Box"},       {"bin.main.own", "lib.other.Crate.named"},
+        {"bin.main.inherited", "lib.shapes.Tub"}, {"bin.main.inherited", "lib.other.Crate.named"},
+        {"bin.main.prefixed", "lib.shapes.open"}, {"bin.main.prefixed", "lib.other.Crate.open"},
+    };
+    int ok =
+        sb_expect(db, venue, "CALLS", "bin.main.own", "lib.shapes.Box.named", "qualified_suffix");
+    for (int i = 0; i < SB_NFILES(none); i++) {
+        ok &= sb_expect(db, venue, "CALLS", none[i][0], none[i][1], NULL);
+        ok &= sb_dart_row_answers(db, none[i][0], "%") == 0;
+    }
+    /* the same names where the source writes them */
+    ok &= sb_dart_proven(db, venue, "bin.main.viaClass", "lib.shapes.Box");
+    ok &= sb_dart_proven(db, venue, "bin.main.viaPrefix", "lib.shapes.open");
+    return ok;
+}
+
+/* `b.named()` is no call of the constructor `Box.named`, and `b.open()` with
+ * `p.Box b` none of the library's function `p.open`: the type of a receiver
+ * is not written at the call. On both routes, and after an update that parses
+ * the caller again and one that parses the library. */
+TEST(site_bind_dart_typed_receiver_is_no_written_name) {
+    char *tmp = th_mktempdir("sb_dart_typed");
+    ASSERT_NOT_NULL(tmp);
+    char dir[512];
+    char seq[512];
+    char par[512];
+    char full_db[512];
+    snprintf(dir, sizeof(dir), "%s/app", tmp);
+    snprintf(seq, sizeof(seq), "%s/seq.db", tmp);
+    snprintf(par, sizeof(par), "%s/par.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+    ASSERT_EQ(sb_dart_write(dir, SB_DART_TYPED, SB_NFILES(SB_DART_TYPED), 55), 0);
+    ASSERT_EQ(sb_dart_both(dir, seq, par), 0);
+    int ok = sb_dart_typed_holds(seq, "sequential") & sb_dart_typed_holds(par, "parallel");
+    for (int i = 0; i < SB_NFILES(SB_DART_TYPED); i += 2) {
+        char text[1024];
+        snprintf(text, sizeof(text), "%s// a second look\n", SB_DART_TYPED[i].text);
+        ASSERT_EQ(th_write_file(TH_PATH(dir, SB_DART_TYPED[i].rel), text), 0);
+        ok &= sb_step(dir, seq, full_db, SB_DART_TYPED[i].rel, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                      NULL) == 0;
+        ok &= sb_dart_typed_holds(seq, "incremental");
+    }
+    th_cleanup(tmp);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* A class whose name is written without a call of it: a value, a tear-off, a
+ * member of a static field, a callable static field, an extension override;
+ * of a clean file and of one with a parse error. */
+static const sb_src_t SB_DART_READS[] = {
+    {"bin/main.dart",
+     "import 'package:app/torn.dart';\nimport 'package:app/types.dart';\n\n"
+     "void enumValue() {\n  print(Status.active);\n}\nvoid enumValues() {\n  "
+     "print(Status.values);\n}\n"
+     "void constant() {\n  print(Colors.red);\n}\nvoid tearOff() {\n  print(Foo.paint);\n}\n"
+     "void chained() {\n  Foo.instance.run();\n}\nvoid callback() {\n  Foo.callback();\n}\n"
+     "void override_() {\n  Ext(1).m();\n}\nvoid tornConstant() {\n  print(Torn.red);\n}\n"
+     "void tornCallback() {\n  Torn.callback();\n}\n"
+     "void ctor() {\n  Foo();\n}\nvoid static_() {\n  Foo.paint();\n}\n"
+     "void extensionStatic() {\n  Ext.make();\n}\nvoid tornCtor() {\n  Torn();\n}\n"},
+    {"lib/torn.dart",
+     "class Torn {\n  static const red = 1;\n  static void Function() callback = () {};\n}\n"
+     "class Bad {\n  void f( {\n}\n"},
+    {"lib/types.dart",
+     "enum Status { active, idle }\nclass Colors {\n  static const red = 1;\n}\nclass Foo {\n"
+     "  static final Foo instance = Foo();\n  static void Function() callback = () {};\n"
+     "  static void paint() {}\n  void run() {}\n}\n"
+     "extension Ext on int {\n  void m() {}\n  static void make() {}\n}\n"},
+    {"lib/namesake.dart", "class Foo {\n  static void paint() {}\n}\nclass Torn {}\n"
+                          "extension Ext on String {\n  static void make() {}\n}\n"},
+};
+
+/* Such a name proves no call: the edge is the name chain's, on both routes. The
+ * controls call the class and its static members, also beside a namesake of
+ * each that nothing imports, where the name chain has two candidates. */
+TEST(site_bind_dart_name_that_is_read_is_no_call) {
+    static const char *const reads[][2] = {
+        {"bin.main.enumValue", "lib.types.Status"}, {"bin.main.enumValues", "lib.types.Status"},
+        {"bin.main.constant", "lib.types.Colors"},  {"bin.main.tearOff", "lib.types.Foo"},
+        {"bin.main.chained", "lib.types.Foo"},      {"bin.main.callback", "lib.types.Foo"},
+        {"bin.main.override_", "lib.types.Ext"},    {"bin.main.tornConstant", "lib.torn.Torn"},
+        {"bin.main.tornCallback", "lib.torn.Torn"},
+    };
+    static const char *const calls[][2] = {
+        {"bin.main.ctor", "lib.types.Foo"},
+        {"bin.main.static_", "lib.types.Foo.paint"},
+        {"bin.main.extensionStatic", "lib.types.Ext.make"},
+        {"bin.main.tornCtor", "lib.torn.Torn"},
+    };
+    int ok = 1;
+    for (int namesake = 0; namesake < 2; namesake++) {
+        char *tmp = th_mktempdir("sb_dart_reads");
+        ASSERT_NOT_NULL(tmp);
+        char dir[512];
+        char dbs[2][512];
+        snprintf(dir, sizeof(dir), "%s/app", tmp);
+        snprintf(dbs[0], sizeof(dbs[0]), "%s/seq.db", tmp);
+        snprintf(dbs[1], sizeof(dbs[1]), "%s/par.db", tmp);
+        int nfiles = SB_NFILES(SB_DART_READS) - 1 + namesake;
+        ok &= sb_dart_write(dir, SB_DART_READS, nfiles, 55) == 0 &&
+              sb_dart_both(dir, dbs[0], dbs[1]) == 0;
+        for (int r = 0; r < 2; r++) {
+            const char *venue = r ? "parallel" : "sequential";
+            for (int i = 0; i < SB_NFILES(reads); i++) {
+                ok &= namesake ? sb_dart_row_answers(dbs[r], reads[i][0], "%") == 0
+                               : sb_expect(dbs[r], venue, "CALLS", reads[i][0], reads[i][1],
+                                           "unique_name");
+            }
+            for (int i = 0; i < SB_NFILES(calls); i++) {
+                ok &= sb_dart_proven(dbs[r], venue, calls[i][0], calls[i][1]);
+            }
+        }
+        th_cleanup(tmp);
+    }
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* An exported alias becomes a class of its name: what a call of it reaches
+ * changes, so the edit is answered by a full index. */
+TEST(site_bind_dart_alias_becomes_a_class) {
+    static const sb_src_t files[] = {
+        {"bin/main.dart", "import 'package:app/all.dart';\n\nvoid run() {\n  Box();\n}\n"},
+        {"lib/all.dart", "export 'src/box.dart';\n"},
+        {"lib/far.dart", "class Box {}\n"},
+        {"lib/src/box.dart", "class Impl {}\ntypedef Box = Impl;\n"}};
+    char *tmp = th_mktempdir("sb_dart_alias");
+    ASSERT_NOT_NULL(tmp);
+    char dir[512];
+    char inc_db[512];
+    char full_db[512];
+    snprintf(dir, sizeof(dir), "%s/app", tmp);
+    snprintf(inc_db, sizeof(inc_db), "%s/inc.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+    ASSERT_EQ(sb_dart_write(dir, files, SB_NFILES(files), 0), 0);
+    ASSERT_EQ(sb_index(dir, inc_db, 0, NULL), 0);
+    ASSERT_EQ(sb_dart_answers(inc_db), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(dir, "lib/src/box.dart"), "class Impl {}\nclass Box {}\n"), 0);
+    ASSERT_EQ(sb_step(dir, inc_db, full_db, "alias became a class",
+                      CBM_INCREMENTAL_ROUTE_FORCED_FULL, "scope_library_changed"),
+              0);
+    ASSERT_TRUE(sb_dart_proven(inc_db, "incremental", "bin.main.run", "lib.src.box.Box"));
+    th_cleanup(tmp);
+    PASS();
+}
+
+/* What a file exports and which parts a library has reach files with no edge
+ * into it: such an edit is answered by a full index, a body edit is not, and
+ * both leave what a fresh index draws. */
+TEST(site_bind_dart_library_incremental_equals_full) {
+    static const sb_src_t files[] = {
+        {"bin/main.dart",
+         "import 'package:app/all.dart';\n\nvoid run() {\n  Box();\n  make();\n}\n"},
+        {"lib/all.dart", "export 'src/box.dart' show Box;\nexport 'src/make.dart';\n"},
+        {"lib/far.dart", "class Box {}\nvoid make() {}\n"},
+        {"lib/src/box.dart", "class Box {\n  void size() {\n    print(1);\n  }\n}\n"},
+        {"lib/src/make.dart", "void make() {\n  print(1);\n}\n"},
+        {"lib/whole.dart", "import 'all.dart';\npart 'piece.dart';\n"},
+        {"lib/piece.dart", "part of 'whole.dart';\n\nvoid piece() {\n  Box();\n}\n"}};
+    static const struct {
+        const char *rel;
+        const char *text;
+        const char *label;
+        cbm_incremental_route_t route;
+        const char *decline;
+        bool box;
+        bool make;
+        bool part;
+    } steps[] = {
+        {"lib/src/make.dart", "void make() {\n  print(2);\n  print(3);\n}\n", "body edited",
+         CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, NULL, true, true, true},
+        {"bin/main.dart",
+         "import 'package:app/all.dart';\n\nvoid run() {\n  print(0);\n  Box();\n  make();\n}\n",
+         "importer edited", CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, NULL, true, true, true},
+        {"lib/all.dart", "export 'src/box.dart' hide Box;\nexport 'src/make.dart';\n",
+         "combinator edited, a part's library imports it", CBM_INCREMENTAL_ROUTE_FORCED_FULL,
+         "scope_library_changed", false, true, false},
+        {"lib/src/make.dart", "void remade() {\n  print(2);\n}\n", "exported name gone",
+         CBM_INCREMENTAL_ROUTE_FORCED_FULL, "scope_library_changed", false, false, false},
+        {"lib/whole.dart", "import 'src/box.dart';\npart 'piece.dart';\n",
+         "a part's library edited", CBM_INCREMENTAL_ROUTE_FORCED_FULL, "scope_library_changed",
+         false, false, true},
+        {"lib/src/box.dart", "class Box {\n  static void size() {\n    print(1);\n  }\n}\n",
+         "exported member edited", CBM_INCREMENTAL_ROUTE_FORCED_FULL, "scope_library_changed",
+         false, false, true},
+        {"lib/whole.dart", "import 'src/box.dart';\n", "part dropped",
+         CBM_INCREMENTAL_ROUTE_FORCED_FULL, "scope_library_changed", false, false, false},
+        {"lib/all.dart", "export 'src/box.dart' show Box;\nexport 'src/make.dart';\n",
+         "combinator edited, importers have an edge", CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, NULL,
+         true, false, false},
+    };
+    char *tmp = th_mktempdir("sb_dart_lib_incr");
+    ASSERT_NOT_NULL(tmp);
+    char dir[512];
+    char inc_db[512];
+    char full_db[512];
+    snprintf(dir, sizeof(dir), "%s/app", tmp);
+    snprintf(inc_db, sizeof(inc_db), "%s/inc.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+    ASSERT_EQ(sb_dart_write(dir, files, SB_NFILES(files), 0), 0);
+    ASSERT_EQ(sb_index(dir, inc_db, 0, NULL), 0);
+    ASSERT_TRUE(sb_dart_proven(inc_db, "full", "bin.main.run", "lib.src.box.Box"));
+    for (int i = 0; i < SB_NFILES(steps); i++) {
+        ASSERT_EQ(th_write_file(TH_PATH(dir, steps[i].rel), steps[i].text), 0);
+        ASSERT_EQ(sb_step(dir, inc_db, full_db, steps[i].label, steps[i].route, steps[i].decline),
+                  0);
+        ASSERT_EQ(sb_dart_row_answers(inc_db, "bin.main.run", "lib.src.box.Box"), steps[i].box);
+        ASSERT_EQ(sb_dart_row_answers(inc_db, "bin.main.run", "lib.src.make.make"), steps[i].make);
+        ASSERT_EQ(sb_dart_row_answers(inc_db, "lib.piece.piece", "lib.src.box.Box"), steps[i].part);
+    }
+    th_cleanup(tmp);
+    PASS();
+}
+
+/* What a package's graph holds: the CALLS edge `src` -> `tgt` with the strategy
+ * ("*": any), or none (NULL), or none that the library proves (""). `alone`:
+ * only without a namesake. */
+typedef struct {
+    const char *src;
+    const char *tgt;
+    const char *strategy;
+    bool alone;
+} sb_dart_want_t;
+
+typedef struct {
+    const char *rel;
+    const char *text; /* NULL: the file is deleted */
+    cbm_incremental_route_t route;
+    const sb_dart_want_t *want;
+    int nwant;
+} sb_dart_edit_t;
+
+static int sb_dart_wants(const char *db, const char *venue, const sb_dart_want_t *w, int n,
+                         bool namesake) {
+    int ok = 1;
+    for (int i = 0; i < n; i++) {
+        if (w[i].strategy && !w[i].strategy[0]) {
+            int n_proven = sb_dart_row_answers(db, w[i].src, w[i].tgt);
+            ok &= n_proven == 0;
+            if (n_proven != 0) {
+                printf("\n  [%s] %s -> %s is proven, want no proof\n", venue, w[i].src, w[i].tgt);
+            }
+        } else if (!w[i].alone || !namesake) {
+            ok &= sb_expect(db, venue, "CALLS", w[i].src, w[i].tgt, w[i].strategy);
+        }
+    }
+    return ok;
+}
+
+/* The package `files` with no namesake, and with lib/aa.dart or lib/zz.dart of
+ * the text `namesake`, which nothing imports: `want` on both routes, then after
+ * each edit what it wants and the graph of a full index. */
+static int sb_dart_package(const char *name, const sb_src_t *files, int nfiles,
+                           const char *namesake, const sb_dart_want_t *want, int nwant,
+                           const sb_dart_edit_t *edits, int nedits) {
+    static const char *const beside[] = {NULL, "lib/aa.dart", "lib/zz.dart"};
+    int ok = 1;
+    for (int v = 0; v < SB_NFILES(beside); v++) {
+        char *tmp = th_mktempdir(name);
+        if (!tmp) {
+            return 0;
+        }
+        char dir[512];
+        char seq[512];
+        char par[512];
+        char full_db[512];
+        char venue[96];
+        snprintf(dir, sizeof(dir), "%s/app", tmp);
+        snprintf(seq, sizeof(seq), "%s/seq.db", tmp);
+        snprintf(par, sizeof(par), "%s/par.db", tmp);
+        snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+        ok &= (!beside[v] || th_write_file(TH_PATH(dir, beside[v]), namesake) == 0) &&
+              sb_dart_write(dir, files, nfiles, 55) == 0 && sb_dart_both(dir, seq, par) == 0;
+        for (int r = 0; r < 2; r++) {
+            snprintf(venue, sizeof(venue), "%s %s", beside[v] ? beside[v] : "alone",
+                     r ? "parallel" : "sequential");
+            ok &= sb_dart_wants(r ? par : seq, venue, want, nwant, v > 0);
+        }
+        for (int i = 0; i < nedits; i++) {
+            const sb_dart_edit_t *e = &edits[i];
+            snprintf(venue, sizeof(venue), "%s edit %d", beside[v] ? beside[v] : "alone", i);
+            ok &= (e->text ? th_write_file(TH_PATH(dir, e->rel), e->text)
+                           : cbm_unlink(TH_PATH(dir, e->rel))) == 0;
+            ok &= sb_step(dir, seq, full_db, venue, e->route, NULL) == 0;
+            ok &= sb_dart_wants(seq, venue, e->want, e->nwant, v > 0);
+        }
+        th_cleanup(tmp);
+    }
+    return ok;
+}
+
+/* A method of an extension without a name is called by its bare name in the
+ * extended class, in its subclasses and in a mixin on it, in the whole library.
+ * No scope of the library has that name, and the name chain's edge stays; one
+ * to a name that the library has nowhere (`gone`) does not. */
+TEST(site_bind_dart_unnamed_extension_member_is_not_absent) {
+    static const char home[] =
+        "part 'sections.dart';\n\nclass Screen {\n  void build() {\n    header();\n    body();\n"
+        "    gone();\n  }\n}\nmixin Tool on Screen {\n  void use() {\n    header();\n  }\n}\n"
+        "extension on Screen {\n  void header() {}\n}\n";
+    static const sb_src_t files[] = {
+        {"lib/far.dart", "void gone() {}\n"},
+        {"lib/home.dart", home},
+        {"lib/sections.dart", "part of 'home.dart';\n\nextension on Screen {\n  void body() {}\n}\n"
+                              "class Deep extends Screen {\n  void down() {\n    header();\n"
+                              "    body();\n  }\n}\n"}};
+    static const sb_dart_want_t want[] = {
+        {"lib.home.Screen.build", "lib.home.header", "same_module", false},
+        {"lib.home.Tool.use", "lib.home.header", "same_module", false},
+        {"lib.sections.Deep.down", "lib.sections.body", "same_module", false},
+        {"lib.home.Screen.build", "lib.sections.body", "unique_name", true},
+        {"lib.sections.Deep.down", "lib.home.header", "unique_name", true},
+        {"lib.home.Screen.build", "lib.far.gone", NULL, false},
+    };
+    static const sb_dart_want_t renamed[] = {
+        {"lib.home.Screen.build", "lib.home.header", "same_module", false},
+        {"lib.home.Screen.build", "lib.sections.content", NULL, false},
+    };
+    char edited[512];
+    snprintf(edited, sizeof(edited), "%s// a second look\n", home);
+    const sb_dart_edit_t edits[] = {
+        {"lib/home.dart", edited, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, want, SB_NFILES(want)},
+        {"lib/sections.dart",
+         "part of 'home.dart';\n\nextension on Screen {\n  void content() {}\n}\n",
+         CBM_INCREMENTAL_ROUTE_FORCED_FULL, renamed, SB_NFILES(renamed)}};
+    ASSERT_TRUE(sb_dart_package("sb_dart_unnamed", files, SB_NFILES(files),
+                                "class O {\n  void header() {}\n  void body() {}\n}\n", want,
+                                SB_NFILES(want), edits, SB_NFILES(edits)));
+    PASS();
+}
+
+/* An import or export of a file of the project that the run does not have (a
+ * generated one that is not committed) may show any name: the name chain
+ * decides in that library, and in one that imports such an export. A library
+ * that imports the importer sees nothing of it, a package outside the
+ * repository shows nothing of the project, and a missing part, which has no
+ * directives, can only declare a name itself. */
+TEST(site_bind_dart_missing_file_of_the_project) {
+    static const sb_src_t files[] = {
+        {"lib/barrel.dart", "export 'exports.g.dart';\n"},
+        {"lib/main.dart", "import 'exports.g.dart';\n\nvoid go() {\n  Box();\n  helper();\n}\n"},
+        {"lib/outside.dart", "import 'package:other/other.dart';\n\nvoid go() {\n  helper();\n}\n"},
+        {"lib/over.dart", "import 'pack.dart';\n\nvoid go() {\n  helper();\n}\n"},
+        {"lib/pack.dart", "import 'package:app/gen.g.dart';\n\nvoid go() {\n  helper();\n}\n"},
+        {"lib/src/real.dart", "class Box {}\nvoid helper() {}\n"},
+        {"lib/torn.dart", "part 'torn.g.dart';\n\nvoid go() {\n  helper();\n}\n"},
+        {"lib/user.dart", "import 'barrel.dart';\n\nvoid go() {\n  helper();\n}\n"}};
+    static const sb_dart_want_t want[] = {
+        {"lib.main.go", "lib.src.real.Box", "unique_name", true},
+        {"lib.main.go", "lib.src.real.helper", "unique_name", true},
+        {"lib.pack.go", "lib.src.real.helper", "unique_name", true},
+        {"lib.user.go", "lib.src.real.helper", "unique_name", true},
+        {"lib.outside.go", "lib.src.real.helper", NULL, false},
+        {"lib.over.go", "lib.src.real.helper", NULL, false},
+        {"lib.torn.go", "lib.src.real.helper", NULL, false},
+    };
+    static const sb_dart_want_t there[] = {
+        {"lib.main.go", "lib.src.real.Box", "import_scope", false},
+        {"lib.user.go", "lib.src.real.helper", "import_scope", false},
+        {"lib.over.go", "lib.src.real.helper", NULL, false},
+    };
+    const sb_dart_edit_t edits[] = {
+        {"lib/main.dart",
+         "import 'exports.g.dart';\n\nvoid go() {\n  print(1);\n  Box();\n  helper();\n}\n",
+         CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, want, SB_NFILES(want)},
+        {"lib/exports.g.dart", "export 'src/real.dart';\n", CBM_INCREMENTAL_ROUTE_FORCED_FULL,
+         there, SB_NFILES(there)},
+        {"lib/gen.g.dart", "export 'src/real.dart';\n", CBM_INCREMENTAL_ROUTE_FORCED_FULL, there,
+         SB_NFILES(there)},
+        {"lib/gen.g.dart", NULL, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, there, SB_NFILES(there)},
+        {"lib/exports.g.dart", NULL, CBM_INCREMENTAL_ROUTE_FORCED_FULL, want, SB_NFILES(want)}};
+    ASSERT_TRUE(sb_dart_package("sb_dart_missing", files, SB_NFILES(files),
+                                "class Box {}\nvoid helper() {}\n", want, SB_NFILES(want), edits,
+                                SB_NFILES(edits)));
+    PASS();
+}
+
+/* The parameter of a top-level setter hides an imported name in its body, and
+ * nowhere else: no proof there, and the name chain decides. */
+TEST(site_bind_dart_setter_parameter_hides_an_import) {
+    static const char text[] =
+        "import 'tools.dart';\n\nset onTap(void Function() helper) {\n  helper();\n}\n"
+        "set onHold(other) => other();\nvoid after() {\n  helper();\n}\n";
+    static const sb_src_t files[] = {{"lib/late.dart", text},
+                                     {"lib/tools.dart", "void helper() {}\nvoid other() {}\n"}};
+    static const sb_dart_want_t want[] = {
+        {"lib.late", "lib.tools.%", "", false},
+        {"lib.late.dart.__file__", "lib.tools.%", "", false},
+        {"lib.late", "lib.tools.helper", "unique_name", true},
+        {"lib.late.after", "lib.tools.helper", "import_scope", false},
+    };
+    char edited[512];
+    snprintf(edited, sizeof(edited), "%s// a second look\n", text);
+    const sb_dart_edit_t edits[] = {
+        {"lib/late.dart", edited, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, want, SB_NFILES(want)}};
+    ASSERT_TRUE(sb_dart_package("sb_dart_setter", files, SB_NFILES(files),
+                                "void helper() {}\nvoid other() {}\n", want, SB_NFILES(want), edits,
+                                SB_NFILES(edits)));
+    PASS();
+}
+
 /* ── Dart: incremental and growth ────────────────────────────────────── */
 
 /* An edit inside a method body answers incrementally as a fresh index
@@ -2142,6 +2842,7 @@ TEST(site_bind_dart_incremental_equals_full) {
                           "  void helper() => print('Job.helper');\n"
                           "  void other() => print('Job.other');\n  void run() => helper();\n}\n\n"
                           "void main() {\n  Job().run();\n}\n"},
+        {"lib/far.dart", "class Far {\n  void helper() {}\n  void other() {}\n}\n"},
         {"lib/tools.dart", SB_DART_TOOLS}};
     char *tmp = th_mktempdir("sb_dart_incr");
     ASSERT_NOT_NULL(tmp);
@@ -2167,6 +2868,46 @@ TEST(site_bind_dart_incremental_equals_full) {
               0);
     ASSERT_TRUE(sb_dart_proven(inc_db, "incremental", "bin.main.Job.run", "bin.main.Job.helper"));
     ASSERT_TRUE(sb_dart_proven(inc_db, "incremental", "bin.main.Job.run", "bin.main.Job.other"));
+    th_cleanup(tmp);
+    PASS();
+}
+
+/* The row of a file nobody edits, without its scope facts (as a binary without
+ * Dart's scope row writes it): the edited file's call into it is answered by a
+ * full index, which writes the facts again. The same kind of edit repairs
+ * before and after. */
+TEST(site_bind_dart_stored_row_without_facts_declines) {
+    static const sb_src_t files[] = {
+        {"bin/main.dart", "import 'package:app/tools.dart';\n\nvoid run() {\n  helper();\n}\n"},
+        {"lib/far.dart", "void helper() {}\n"},
+        {"lib/tools.dart", SB_DART_TOOLS}};
+    char *tmp = th_mktempdir("sb_dart_nofacts");
+    ASSERT_NOT_NULL(tmp);
+    char dir[512];
+    char inc_db[512];
+    char full_db[512];
+    snprintf(dir, sizeof(dir), "%s/app", tmp);
+    snprintf(inc_db, sizeof(inc_db), "%s/inc.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+    ASSERT_EQ(sb_dart_write(dir, files, SB_NFILES(files), 0), 0);
+    ASSERT_EQ(sb_index(dir, inc_db, 0, NULL), 0);
+    for (int i = 0; i < 3; i++) {
+        bool stripped = i == 1;
+        if (stripped) {
+            ASSERT_EQ(sb_strip_facts(inc_db, "lib/tools.dart"), 0);
+        }
+        char body[128];
+        snprintf(body, sizeof(body),
+                 "import 'package:app/tools.dart';\n\nvoid run() {\n  print(%d);\n  helper();\n}\n",
+                 i);
+        ASSERT_EQ(th_write_file(TH_PATH(dir, "bin/main.dart"), body), 0);
+        ASSERT_EQ(sb_step(dir, inc_db, full_db, stripped ? "row without facts" : "row with facts",
+                          stripped ? CBM_INCREMENTAL_ROUTE_FORCED_FULL
+                                   : CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                          stripped ? "scope_facts_missing" : NULL),
+                  0);
+        ASSERT_TRUE(sb_dart_proven(inc_db, "incremental", "bin.main.run", "lib.tools.helper"));
+    }
     th_cleanup(tmp);
     PASS();
 }
@@ -4304,12 +5045,24 @@ SUITE(site_bind_dart) {
     RUN_TEST(site_bind_dart_each_check_withholds);
     RUN_TEST(site_bind_dart_reserved_class_values_withhold);
     RUN_TEST(site_bind_dart_own_method_is_proven);
+    RUN_TEST(site_bind_dart_imported_name_is_proven);
     RUN_TEST(site_bind_dart_other_shapes_stay);
+    RUN_TEST(site_bind_dart_library_name_is_proven);
+    RUN_TEST(site_bind_dart_name_out_of_sight_has_no_edge);
+    RUN_TEST(site_bind_dart_member_of_another_class_has_no_edge);
+    RUN_TEST(site_bind_dart_typed_receiver_is_no_written_name);
+    RUN_TEST(site_bind_dart_name_that_is_read_is_no_call);
+    RUN_TEST(site_bind_dart_unnamed_extension_member_is_not_absent);
+    RUN_TEST(site_bind_dart_missing_file_of_the_project);
+    RUN_TEST(site_bind_dart_setter_parameter_hides_an_import);
+    RUN_TEST(site_bind_dart_alias_becomes_a_class);
+    RUN_TEST(site_bind_dart_library_incremental_equals_full);
     RUN_TEST(site_bind_dart_locally_bound_has_no_answer);
     RUN_TEST(site_bind_dart_class_level_code_has_no_answer);
     RUN_TEST(site_bind_dart_failed_walk_keeps_what_main_keeps);
     RUN_TEST(site_bind_dart_receiver_named_has_no_answer);
     RUN_TEST(site_bind_dart_parse_error_has_no_answer);
     RUN_TEST(site_bind_dart_incremental_equals_full);
+    RUN_TEST(site_bind_dart_stored_row_without_facts_declines);
     RUN_TEST(site_bind_dart_work_is_calls_plus_methods);
 }

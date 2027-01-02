@@ -3171,8 +3171,15 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      what the calling file sees first (registry.c, pass_calls.c). An index built
  *      without this holds the other targets for its unchanged files, so it
  *      rebuilds once on upgrade.
+ *  115: Dart: a call finds a constructor, function or static method through its
+ *      library's declarations, parts and imports, with their prefixes, show and
+ *      hide, and what the imported libraries export; `const Foo()` and
+ *      `prefix.foo()` are calls, and a name guess at a class or function that
+ *      no import shows is no edge (extract_scope.c, scope_closure.c,
+ *      site_bind.c). An index built before lacks these facts and edges for its
+ *      unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 114 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 115 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

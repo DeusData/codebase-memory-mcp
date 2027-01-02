@@ -2564,7 +2564,8 @@ static const CBMCall *dart_call_at(const CBMFileResult *r, const char *callee, i
 /* --- Dart: a record says whether its name is a callee written bare. The
  * selector right after the identifier is the argument part (also with type
  * arguments); a type name keeps its member selector (`Box.make()`, a static
- * call, not bare); a `new` expression is no bare call. A name that is only
+ * call, not bare); a `new` expression is no bare call, nor is one through a
+ * receiver of a declared type, whose callee (`Box.size`) is not written. A name that is only
  * read as a receiver (an import prefix, a variable, an indexed list) is no
  * callee at all, so it gets no record (#3074). --- */
 TEST(dart_call_bare_shape) {
@@ -2582,6 +2583,9 @@ TEST(dart_call_bare_shape) {
                                "  new Box();\n"
                                "  Box();\n"
                                "  Box.make();\n"
+                               "}\n"
+                               "void typed(Box b) {\n"
+                               "  b.size();\n"
                                "}\n",
                                CBM_LANG_DART, "t", "lib/shape.dart");
     ASSERT_NOT_NULL(r);
@@ -2590,8 +2594,8 @@ TEST(dart_call_bare_shape) {
         const char *callee;
         int line;
         bool not_bare;
-    } want[] = {{"Box", 3, false}, {"helper", 7, false}, {"helper", 8, false},
-                {"Box", 12, true}, {"Box", 13, false},   {"Box", 14, true}};
+    } want[] = {{"Box", 3, false},  {"helper", 7, false}, {"helper", 8, false},  {"Box", 12, true},
+                {"Box", 13, false}, {"Box", 14, true},    {"Box.size", 17, true}};
     for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
         const CBMCall *c = dart_call_at(r, want[i].callee, want[i].line);
         ASSERT_NOT_NULL(c);
@@ -3465,7 +3469,7 @@ static int dart_class_fact_count(const CBMFileResult *r) {
 /* --- Dart: a failed walk leaves no class fact on any call of its file, so a
  * reader proves nothing from it, whichever way the tracking failed: the
  * growth of the kept call sites fails before the first call is kept (that
- * call keeps no bound mark, and its class fact would otherwise stand), or a
+ * call is marked bound as the kept ones are), or a
  * member's body cannot take its signature's scope after another member's call
  * was recorded with its class (the walk's last re-entry of a scope made to
  * fail; a failed walk marks every kept call bound, which finds that count).
@@ -3490,10 +3494,10 @@ TEST(dart_call_tracking_failure_leaves_no_class_fact) {
     cbm_dart_test_call_site_fail_after(-1);
     ASSERT_NOT_NULL(r);
     c = dart_call_at(r, "helper", 4);
-    bool unkept = c && !c->callee_is_locally_bound;
+    bool bound = c && c->callee_is_locally_bound;
     int facts = dart_class_fact_count(r);
     cbm_free_result(r);
-    ASSERT_TRUE(unkept);
+    ASSERT_TRUE(bound);
     ASSERT_EQ(facts, 0);
 
     static const char pushed[] = "class K {\n"

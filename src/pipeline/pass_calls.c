@@ -1588,7 +1588,8 @@ static cbm_resolution_t calls_registry_resolution(
          * builtins.dict.get). The vetoed answer becomes EMPTY here, before
          * the fallbacks below, so the route/HTTP classification still runs.
          * MUST match pass_parallel.c. */
-        if (cbm_registry_name_guess_vetoed(ctx->registry, lang, &res)) {
+        if (cbm_registry_name_guess_vetoed(ctx->registry, lang, &res) ||
+            cbm_pipeline_site_bind_refuses(scoped, ctx->gbuf, &res)) {
             res = (cbm_resolution_t){0};
         }
         /* VB.NET member call with receiver-type evidence (the file
@@ -1725,7 +1726,8 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * invocation target. Textual registry/service fallbacks would bind an
      * unresolved primitive expression such as `int + int` to an unrelated
      * project `operator+`, fabricating a CALLS edge. */
-    if (call->requires_lsp_resolution) {
+    bool scope_only = cbm_pipeline_site_bind_only(lang, call);
+    if (call->requires_lsp_resolution && !scope_only) {
         return 0;
     }
 
@@ -1736,6 +1738,9 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
     cbm_site_answer_t scoped = {.verdict = CBM_SITE_NO_ANSWER};
     if (!lsp) {
         scoped = cbm_pipeline_site_bind_call(site, call, source_node);
+    }
+    if (scope_only && scoped.verdict != CBM_SITE_PROVEN) {
+        return 0;
     }
 
     /* Before the service patterns: a method named Get or Delete reads as a

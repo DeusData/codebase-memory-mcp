@@ -689,7 +689,8 @@ typedef struct {
                                          // module-level foo. Python, and Dart: there set at the end
                                          // of the walk when a local binding (a parameter, local,
                                          // loop, pattern or catch variable, local function) hides
-                                         // the name at the call. JS/TS/TSX/ArkTS: a parameter, or a
+                                         // the name at the call, or the first name of `Foo.bar()`.
+                                         // JS/TS/TSX/ArkTS: a parameter, or a
                                          // local whose initializer clearly makes a value (a call,
                                          // `new`, a literal; never an alias such as `const h = g`),
                                          // or an array-pattern element. Read by the
@@ -1312,6 +1313,11 @@ typedef enum {
      * full name of the package or template inside which it is visible, NULL
      * for a qualifier the facts cannot place; flags CBM_SCOPE_ACC_* */
     CBM_SCOPE_ACCESS = 15,
+    /* Dart: `name` is the URI of a part of this library (NULL: not read) */
+    CBM_SCOPE_PART = 16,
+    /* Dart: the file is a part; `name` is the URI of its library, NULL when
+     * the directive gives the library's name instead */
+    CBM_SCOPE_PART_OF = 17,
 } CBMScopeEventKind;
 
 /* ACCESS flags (Scala); bit 5 stays CBM_SCOPE_CONDITIONAL's. */
@@ -1352,6 +1358,18 @@ enum {
      * companion): no term, so no target of a call but a `new` one (Scala) */
     CBM_SCOPE_TYPE = 1u << 3,
 };
+
+/* Dart's events. INCLUDE: `name` is the prefix followed by the combinators,
+ * each `+` (show) or `-` (hide) and its names with a comma after each
+ * ("p+A,B,-C,"), NULL without either; CONDITIONAL marks a directive whose URI
+ * is not read (a configuration, an interpolation). DEF and ASSIGN: TYPE marks a
+ * name no call constructs (an alias, an extension). MEMBER: `qual` is the
+ * class's name, STATIC marks a static method, and one without a flag is a named
+ * constructor; a member of an extension without a name has the `qual`
+ * "extension", a word that names no class. SHADOW: a member's name in its class's body, and a name
+ * bound in a constructor's declaration or in the initialiser of a field or a top-level variable,
+ * there. QREF: the dotted name a call is written with; `index` is the call's
+ * CBMCall.site_start_byte. */
 
 typedef struct {
     const char *name; /* defined name, or QREF's text; NULL for INCLUDE and OPAQUE */

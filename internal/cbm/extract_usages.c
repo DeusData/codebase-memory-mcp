@@ -3786,19 +3786,19 @@ static const CBMLexicalScope *lexical_binding_scope_for_usage(const WalkState *s
                                     member_access);
 }
 
-/* Dart: a bare call whose name a local binding hides at the call is locally
+/* Dart: a call whose first name a local binding hides at the call is locally
  * bound (CBMCall.callee_is_locally_bound); a binding of the module is none.
  * When binding tracking failed (an allocation or a push failed, or too many
- * signatures nested), every kept call counts as bound, and no call of the file
- * keeps a class fact (CBMCall.enclosing_class), so the record says nothing a
- * reader could answer from: a call that could not be kept is not among the
- * kept ones, and its class fact would otherwise stand. Other languages record
- * no class fact, so the clearing changes nothing for them. */
+ * signatures nested), every call of the file counts as bound and none keeps a
+ * class fact (CBMCall.enclosing_class), so the record says nothing a reader
+ * could answer from: a call that could not be kept is not among the kept ones. */
 static void dart_finalize_call_bindings(CBMExtractCtx *ctx, WalkState *state) {
     if (state->lexical_binding_tracking_failed) {
-        for (int i = 0; i < ctx->result->calls.count; i++) {
+        for (int i = 0; ctx->language == CBM_LANG_DART && i < ctx->result->calls.count; i++) {
             ctx->result->calls.items[i].enclosing_class = CBM_CALL_CLASS_UNKNOWN;
+            ctx->result->calls.items[i].callee_is_locally_bound = true;
         }
+        return;
     }
     for (int i = 0; i < state->dart_call_site_count; i++) {
         const CBMDartCallSite *site = &state->dart_call_sites[i];
@@ -3806,10 +3806,6 @@ static void dart_finalize_call_bindings(CBMExtractCtx *ctx, WalkState *state) {
             continue;
         }
         CBMCall *call = &ctx->result->calls.items[site->call_index];
-        if (state->lexical_binding_tracking_failed) {
-            call->callee_is_locally_bound = true;
-            continue;
-        }
         const char *name = lexical_binding_key(ctx, state, site->name);
         const CBMLexicalScope *scope =
             name ? lexical_binding_scope_at(state, site->scope_id, name, site->position, false)

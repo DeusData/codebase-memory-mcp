@@ -153,9 +153,9 @@ typedef struct {
     const char *name;
 } CBMLexicalBinding;
 
-/* Dart: a bare call as the walk met it, for the end of the walk to set its
+/* Dart: a call as the walk met it, for the end of the walk to set its
  * locally-bound flag once every binding is known: the call's index in the
- * file's calls, the lexical scope and byte position of its name. */
+ * file's calls, the lexical scope and byte position of its first name. */
 typedef struct {
     int call_index;
     uint32_t scope_id;
@@ -293,9 +293,13 @@ typedef struct {
     int usage_start_index;
     int call_start_index;
     bool lexical_binding_tracking_failed;
-    /* Dart: the bare calls of this walk (CBMDartCallSite), and the file's
-     * class-like definitions sorted by QN with the last QN looked up and its
-     * fact (CBMCall.enclosing_class), built at the first call in a class. */
+    /* Dart: the calls of this walk (CBMDartCallSite), the file's import
+     * prefixes, sorted, and its class-like definitions sorted by QN with the
+     * last QN looked up and its fact (CBMCall.enclosing_class), built at the
+     * first call in a class. */
+    const char **dart_prefixes;
+    int dart_prefix_count;
+    bool dart_prefixes_built;
     CBMDartCallSite *dart_call_sites;
     int dart_call_site_count;
     int dart_call_site_capacity;

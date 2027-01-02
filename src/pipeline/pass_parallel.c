@@ -4338,11 +4338,14 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * engine row matched; a proven answer replaces the name chain. MUST
          * match pass_calls.c. */
         cbm_site_answer_t scoped = {.verdict = CBM_SITE_NO_ANSWER};
-        if (!lsp && !call->requires_lsp_resolution) {
+        bool scope_only = cbm_pipeline_site_bind_only(lang, call);
+        if (!lsp && (!call->requires_lsp_resolution || scope_only)) {
             scoped = cbm_pipeline_site_bind_call(&site, call, source_node);
         }
-        if ((!res.qualified_name || !res.qualified_name[0]) && !call->requires_lsp_resolution &&
-            !rust_external && !php_vendor_call && !java_external && count == 0) {
+        bool scope_proven = scope_only && scoped.verdict == CBM_SITE_PROVEN;
+        if ((!res.qualified_name || !res.qualified_name[0]) &&
+            (!call->requires_lsp_resolution || scope_proven) && !rust_external &&
+            !php_vendor_call && !java_external && count == 0) {
             if (scoped.verdict == CBM_SITE_PROVEN) {
                 res = scoped.res;
             } else {
@@ -4411,7 +4414,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         /* A synthetic semantic candidate is an invocation only when the LSP
          * resolved it to a concrete graph node. Never let registry, field-name,
          * route, or service heuristics manufacture a target for it. */
-        if (call->requires_lsp_resolution && !lsp_target) {
+        if (call->requires_lsp_resolution && !lsp_target && !scope_proven) {
             continue;
         }
 
@@ -4419,7 +4422,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         /* Cross-language veto — the same predicate as pass_calls.c, applied
          * BEFORE the empty-resolution fallbacks below so a vetoed call still
          * reaches route/HTTP classification. */
-        if (cbm_registry_name_guess_vetoed(rc->registry, lang, &res)) {
+        if (cbm_registry_name_guess_vetoed(rc->registry, lang, &res) ||
+            cbm_pipeline_site_bind_refuses(&scoped, rc->main_gbuf, &res)) {
             res = (cbm_resolution_t){0};
         }
         /* An LSP answer that named the caller itself stands unless the

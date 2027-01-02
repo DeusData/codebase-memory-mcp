@@ -1169,12 +1169,11 @@ const char *cbm_lsp_surface_identity_decline(const char *const *old_rows,
  * and so the surface hash. Per kind: DEF [.., name, qualified name, qual],
  * INCLUDE [.., index into "im", local name when it has one], ASSIGN [.., name,
  * qual when it has one], PACKAGE [.., name], PARENT, MEMBER and ACCESS [.., name
- * or null, qual], OPAQUE [..]. QREF, BODY and SHADOW events are not stored: they are read
- * where their own file is re-extracted (an older reader takes a row with
- * PACKAGE as malformed, so its repair declines to a full index).
- * Written only for a language with a scope row, so every other file's bytes
- * stay as they were. A row of such a language written by an older binary has
- * no "is": a reader must take its facts as unknown, never as empty. */
+ * or null, qual], PART and PART_OF [.., name or null], OPAQUE [..]. QREF, BODY and SHADOW events
+ * are not stored: they are read where their own file is re-extracted (an older reader takes a row
+ * with PACKAGE as malformed, so its repair declines to a full index). Written only for a language
+ * with a scope row, so every other file's bytes stay as they were. A row of such a language written
+ * by an older binary has no "is": a reader must take its facts as unknown, never as empty. */
 enum { SURFACE_SCOPE_V = 1 };
 
 static bool surface_scope_stored(const CBMFileResult *r, const CBMScopeEvent *e) {
@@ -1193,6 +1192,8 @@ static bool surface_scope_stored(const CBMFileResult *r, const CBMScopeEvent *e)
     case CBM_SCOPE_ACCESS:
         return e->qual != NULL;
     case CBM_SCOPE_OPAQUE:
+    case CBM_SCOPE_PART:
+    case CBM_SCOPE_PART_OF:
         return true;
     default:
         return false;
@@ -1214,7 +1215,7 @@ static bool surface_scope_event(yyjson_mut_doc *doc, yyjson_mut_val *ev, yyjson_
     case CBM_SCOPE_INCLUDE:
         ok = ok && yyjson_mut_arr_add_strcpy(doc, im, r->imports.items[e->index].module_path) &&
              yyjson_mut_arr_add_int(doc, a, (*nim)++);
-        if (e->name) { /* a named import's local name (symbol-import rows only) */
+        if (e->name) { /* a named import's local name (Scala), Dart's prefix and combinators */
             ok = ok && yyjson_mut_arr_add_strcpy(doc, a, e->name);
         }
         break;
@@ -1235,6 +1236,10 @@ static bool surface_scope_event(yyjson_mut_doc *doc, yyjson_mut_val *ev, yyjson_
         if (e->kind == CBM_SCOPE_ASSIGN && e->qual) { /* a full name (Scala) */
             ok = ok && yyjson_mut_arr_add_strcpy(doc, a, e->qual);
         }
+        break;
+    case CBM_SCOPE_PART:
+    case CBM_SCOPE_PART_OF:
+        ok = ok && surface_arr_add_str_or_null(doc, a, e->name);
         break;
     default:
         break;
@@ -1329,6 +1334,10 @@ static bool surface_scope_event_parse(CBMArena *a, yyjson_val *item, size_t nim,
             e->qual = surface_json_strdup(a, yyjson_arr_get(item, 4)); /* its full name */
         }
         return e->name != NULL;
+    case CBM_SCOPE_PART:
+    case CBM_SCOPE_PART_OF:
+        e->name = yyjson_is_str(x) ? surface_json_strdup(a, x) : NULL;
+        return yyjson_is_str(x) || yyjson_is_null(x);
     case CBM_SCOPE_OPAQUE:
         return true;
     default:

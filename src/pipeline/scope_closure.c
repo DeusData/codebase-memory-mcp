@@ -79,6 +79,8 @@ static const cbm_closure_lang_t SC_ROWS[] = {
      .symbol_imports = true,
      .prelude = SC_SCALA_PRELUDE,
      .nprelude = (int)(sizeof(SC_SCALA_PRELUDE) / sizeof(SC_SCALA_PRELUDE[0]))},
+    /* Dart: directives with prefixes and combinators, and parts. */
+    {.lang = CBM_LANG_DART, .libraries = true},
 };
 
 const cbm_closure_lang_t *cbm_closure_lang(CBMLanguage lang) {
@@ -109,6 +111,25 @@ typedef struct {
     const char *domain; /* where a non-public one is visible (NULL: unplaced) */
 } sc_def_t;
 
+/* A directive of a file of a row with libraries. */
+typedef struct sc_directive {
+    struct sc_directive *next;          /* of the same file */
+    struct sc_directive *next_exporter; /* sealed: the next export of the target */
+    const char *prefix;                 /* NULL: none */
+    const char *ops;                    /* its combinators: `+` (show) or `-` (hide) each */
+    int listed;                         /* the number of the first one (cbm_closure.listed) */
+    int target;                         /* a file, or CBM_CLOSURE_OUTSIDE or _UNREAD */
+    int file;                           /* the file it is in */
+    cbm_closure_directive_t kind;
+} sc_directive_t;
+
+/* A member of an extension without a name. */
+typedef struct sc_extension {
+    struct sc_extension *next;
+    const char *name;
+    int file;
+} sc_extension_t;
+
 typedef struct {
     const char *rel;
     const cbm_closure_lang_t *row;
@@ -120,6 +141,20 @@ typedef struct {
     const char **packages; /* symbol-import rows: the packages it makes visible */
     int npackages;
     int cap_packages;
+    /* rows with libraries; all but the directives are sealed */
+    sc_directive_t *directives;
+    sc_directive_t *exporters; /* the exports that name this file */
+    sc_directive_t **imports;  /* by target */
+    int nimports;
+    int library;   /* the library's file: itself or, of a part, its library; -1: none */
+    int part_of;   /* the file its own directive names, or CBM_CLOSURE_UNREAD */
+    bool part;     /* it is a part */
+    bool claimed;  /* a library names it as a part */
+    bool imported; /* a library imports it */
+    bool torn;     /* it, or a part of it, has a parse error or is not in the run: it may
+                    * declare a name that hides an imported or exported one */
+    bool open;     /* it may export a name the facts do not show */
+    bool whole;    /* every name its library sees is one the facts show */
 } sc_file_t;
 
 typedef struct {
@@ -194,6 +229,15 @@ struct cbm_closure {
     CBMHashTable *mnames;
     CBMHashTable *mpairs;
     CBMHashTable *pnames;
+    /* rows with libraries: "<file>\x1f<class>\x1f<member>" -> cbm_closure_member_t,
+     * an import prefix being a member of no class, and a member of an extension
+     * without a name one of the library's file (from `extensions`, at seal); and
+     * the names each combinator lists, "<combinator>\x1f<name>", with the number
+     * of combinators */
+    CBMHashTable *lib_members;
+    sc_extension_t *extensions;
+    CBMHashTable *listed;
+    int nlisted;
     bool ancestry_failed;
     bool ancestry_sealed;
     bool sealed;
@@ -224,8 +268,9 @@ struct cbm_closure_memo {
     uint32_t file_why;
     int ncomps;
     uint64_t work;
-    CBMHashTable *owners; /* name -> sc_owners_t*: the templates with a member of it */
-    CBMHashTable *inh;    /* "<template>\x1f<name>" -> cbm_closure_inherits_t + 1 */
+    CBMHashTable *owners;  /* name -> sc_owners_t*: the templates with a member of it */
+    CBMHashTable *inh;     /* "<template>\x1f<name>" -> cbm_closure_inherits_t + 1 */
+    CBMHashTable *exports; /* rows with libraries: name -> sc_exports_t* */
 };
 
 static bool sc_push(CBMArena *a, sc_ivec_t *x, int val) {
@@ -354,9 +399,11 @@ cbm_closure_t *cbm_closure_new(void) {
     s->mnames = cbm_ht_create(CBM_SZ_64);
     s->mpairs = cbm_ht_create(CBM_SZ_64);
     s->pnames = cbm_ht_create(CBM_SZ_64);
+    s->lib_members = cbm_ht_create(CBM_SZ_64);
+    s->listed = cbm_ht_create(CBM_SZ_64);
     if (!s->by_name || !s->packages || !s->by_rel || !s->fulls || !s->pkgs || !s->nested ||
         !s->members || !s->pkg_children || !s->owners || !s->tkeys || !s->mnames || !s->mpairs ||
-        !s->pnames) {
+        !s->pnames || !s->lib_members || !s->listed) {
         cbm_closure_free(s);
         return NULL;
     }
@@ -394,7 +441,7 @@ void cbm_closure_free(cbm_closure_t *s) {
     if (s->owners) {
         cbm_ht_free(s->owners);
     }
-    CBMHashTable *anc[] = {s->tkeys, s->mnames, s->mpairs, s->pnames};
+    CBMHashTable *anc[] = {s->tkeys, s->mnames, s->mpairs, s->pnames, s->lib_members, s->listed};
     for (size_t i = 0; i < sizeof(anc) / sizeof(anc[0]); i++) {
         if (anc[i]) {
             cbm_ht_free(anc[i]);
@@ -876,6 +923,211 @@ static void sc_export_complete(cbm_closure_t *s) {
     }
 }
 
+/* ── Libraries (rows with `libraries`: Dart) ─────────────────────────── */
+
+bool cbm_closure_add_library_member(cbm_closure_t *s, int file, const char *owner,
+                                    const char *member, cbm_closure_member_t kind) {
+    const char *key = s && !s->sealed && owner && member
+                          ? cbm_arena_sprintf(&s->arena, "%d\x1f%s\x1f%s", file, owner, member)
+                          : NULL;
+    if (key) {
+        cbm_ht_set(s->lib_members, key, (void *)(uintptr_t)kind);
+        s->work++;
+    }
+    return key != NULL;
+}
+
+bool cbm_closure_add_extension_member(cbm_closure_t *s, int file, const char *name) {
+    sc_extension_t *e = s && !s->sealed && file >= 0 && file < s->nfiles && name
+                            ? cbm_arena_alloc(&s->arena, sizeof(*e))
+                            : NULL;
+    if (e) {
+        *e = (sc_extension_t){s->extensions, cbm_arena_strdup(&s->arena, name), file};
+        s->extensions = e;
+        s->work++;
+    }
+    return e && e->name;
+}
+
+cbm_closure_member_t cbm_closure_library_member(const cbm_closure_t *s, int file, const char *owner,
+                                                const char *member) {
+    char key[SC_FULL_MAX];
+    int n = snprintf(key, sizeof(key), "%d\x1f%s\x1f%s", file, owner, member);
+    return n > 0 && (size_t)n < sizeof(key)
+               ? (cbm_closure_member_t)(uintptr_t)cbm_ht_get(s->lib_members, key)
+               : CBM_CLOSURE_MEMBER_NONE;
+}
+
+bool cbm_closure_add_directive(cbm_closure_t *s, int file, cbm_closure_directive_t kind, int target,
+                               const char *filter) {
+    if (!s || s->sealed || file < 0 || file >= s->nfiles || target >= s->nfiles) {
+        return false;
+    }
+    const char *at = filter ? filter : "";
+    size_t len = strcspn(at, "+-");
+    sc_directive_t *d = cbm_arena_alloc(&s->arena, sizeof(*d));
+    char *ops = cbm_arena_strdup(&s->arena, at); /* room for every operator */
+    if (!d || !ops) {
+        return false;
+    }
+    memset(d, 0, sizeof(*d));
+    d->kind = kind;
+    d->target = target;
+    d->file = file;
+    d->ops = ops;
+    d->listed = s->nlisted;
+    d->next = s->files[file].directives;
+    s->files[file].directives = d;
+    if (len > 0) {
+        d->prefix = cbm_arena_strndup(&s->arena, at, len);
+        if (!cbm_closure_add_library_member(s, file, "", d->prefix, CBM_CLOSURE_MEMBER_PREFIX)) {
+            return false;
+        }
+    }
+    for (at += len; *at; s->nlisted++) {
+        *ops++ = *at++;
+        for (; *at && *at != '+' && *at != '-'; s->work++) {
+            len = strcspn(at, ",");
+            const char *key = cbm_arena_sprintf(&s->arena, "%d\x1f%.*s", s->nlisted, (int)len, at);
+            if (!key) {
+                return false;
+            }
+            cbm_ht_set(s->listed, key, (void *)key);
+            at += len + (at[len] == ',');
+        }
+    }
+    *ops = '\0';
+    s->work++;
+    return true;
+}
+
+bool cbm_closure_library_prefix(const cbm_closure_t *s, int file, const char *name) {
+    int library = s && s->sealed && file >= 0 && file < s->nfiles ? s->files[file].library : -1;
+    return library >= 0 &&
+           cbm_closure_library_member(s, library, "", name) == CBM_CLOSURE_MEMBER_PREFIX;
+}
+
+/* Whether the directive's combinators let `name` through. */
+static bool sc_admits(const cbm_closure_t *s, cbm_closure_memo_t *m, const sc_directive_t *d,
+                      const char *name) {
+    for (int i = 0; d->ops[i]; i++) {
+        char key[SC_FULL_MAX];
+        m->work++;
+        bool listed =
+            sc_key_int(key, sizeof(key), d->listed + i, name) > 0 && cbm_ht_get(s->listed, key);
+        if (listed != (d->ops[i] == '+')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int sc_import_cmp(const void *a, const void *b) {
+    const sc_directive_t *x = *(const sc_directive_t *const *)a;
+    const sc_directive_t *y = *(const sc_directive_t *const *)b;
+    return (x->target > y->target) - (x->target < y->target);
+}
+
+/* Give every part its library: the one file that names it as a part and that
+ * its own directive, when it names a file, agrees with. A part nobody claims,
+ * or that two files claim, has none. */
+static void sc_library_parts(cbm_closure_t *s) {
+    for (int i = 0; i < s->nfiles; i++) {
+        sc_file_t *f = &s->files[i];
+        f->library = f->row->libraries ? i : CBM_NOT_FOUND;
+        for (const sc_directive_t *d = f->directives; d; d = d->next) {
+            if (d->kind == CBM_CLOSURE_PART_OF) {
+                f->library = CBM_NOT_FOUND;
+                f->part_of = d->target >= 0 ? d->target : CBM_CLOSURE_UNREAD;
+                f->part = true;
+            }
+        }
+    }
+    for (int i = 0; i < s->nfiles; i++) {
+        sc_file_t *f = &s->files[i];
+        for (const sc_directive_t *d = f->directives; d; d = d->next) {
+            s->work++;
+            if (d->kind != CBM_CLOSURE_PART) {
+                continue;
+            }
+            sc_file_t *p = d->target >= 0 ? &s->files[d->target] : NULL;
+            if (!p || !p->part || f->part || (p->part_of >= 0 && p->part_of != i)) {
+                f->torn = true;
+                continue;
+            }
+            p->library = p->claimed ? CBM_NOT_FOUND : i;
+            p->claimed = true;
+            f->torn = f->torn || p->opaque;
+            f->open = f->open || p->opaque;
+        }
+        f->torn = f->torn || f->opaque;
+        f->open = f->open || f->opaque;
+    }
+}
+
+/* Each library's imports by target, the way back along exports, and which
+ * libraries show every name they may export, and see every one they import. */
+static bool sc_seal_libraries(cbm_closure_t *s) {
+    sc_library_parts(s);
+    int *queue = cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)(s->nfiles ? s->nfiles : 1) * sizeof(int));
+    bool ok = queue != NULL;
+    int tail = 0;
+    for (const sc_extension_t *e = s->extensions; ok && e; e = e->next) {
+        int library = s->files[e->file].library;
+        ok = library < 0 || cbm_closure_add_library_member(s, library, "extension", e->name,
+                                                           CBM_CLOSURE_MEMBER_EXTENSION);
+    }
+    for (int i = 0; ok && i < s->nfiles; i++) {
+        sc_file_t *f = &s->files[i];
+        int n = 0;
+        for (sc_directive_t *d = f->directives; d; d = d->next) {
+            n += d->kind == CBM_CLOSURE_IMPORT;
+            f->open = f->open || (d->target == CBM_CLOSURE_UNREAD &&
+                                  (d->kind == CBM_CLOSURE_EXPORT || d->kind == CBM_CLOSURE_PART));
+            if (d->kind == CBM_CLOSURE_EXPORT && d->target >= 0) {
+                d->next_exporter = s->files[d->target].exporters;
+                s->files[d->target].exporters = d;
+            }
+        }
+        f->whole = !f->open;
+        if (f->open) {
+            queue[tail++] = i;
+        }
+        f->imports = n ? cbm_arena_alloc(&s->arena, (size_t)n * sizeof(*f->imports)) : NULL;
+        ok = !n || f->imports;
+        for (sc_directive_t *d = f->directives; f->imports && d; d = d->next) {
+            if (d->kind == CBM_CLOSURE_IMPORT) {
+                f->imports[f->nimports++] = d;
+            }
+        }
+        if (f->nimports > SKIP_ONE) {
+            qsort(f->imports, (size_t)f->nimports, sizeof(*f->imports), sc_import_cmp);
+        }
+    }
+    for (int head = 0; ok && head < tail; head++) {
+        for (const sc_directive_t *d = s->files[queue[head]].exporters; d; d = d->next_exporter) {
+            s->work++;
+            if (!s->files[d->file].open) {
+                s->files[d->file].open = true;
+                queue[tail++] = d->file;
+            }
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, queue);
+    for (int i = 0; ok && i < s->nfiles; i++) {
+        sc_file_t *f = &s->files[i];
+        for (int k = 0; k < f->nimports; k++) {
+            s->work++;
+            f->whole = f->whole && f->imports[k]->target != CBM_CLOSURE_UNREAD;
+            if (f->imports[k]->target >= 0) {
+                f->whole = f->whole && !s->files[f->imports[k]->target].open;
+                s->files[f->imports[k]->target].imported = true;
+            }
+        }
+    }
+    return ok;
+}
+
 int cbm_closure_seal(cbm_closure_t *s) {
     if (!s || s->sealed) {
         return CBM_NOT_FOUND;
@@ -909,6 +1161,7 @@ int cbm_closure_seal(cbm_closure_t *s) {
     if (ok) {
         sc_export_complete(s);
     }
+    ok = ok && sc_seal_libraries(s);
     /* the full-name index of the symbol-import rows */
     for (int i = 0; ok && i < s->ndefs; i++) {
         const sc_def_t *d = &s->defs[i];
@@ -1291,6 +1544,10 @@ static void sc_memo_clear(cbm_closure_memo_t *m) {
         cbm_ht_free(m->inh);
         m->inh = NULL;
     }
+    if (m->exports) {
+        cbm_ht_free(m->exports); /* its values are in the memo arena */
+        m->exports = NULL;
+    }
     cbm_free(CBM_MEM_CLASS_OTHER, m->stamp);
     cbm_free(CBM_MEM_CLASS_OTHER, m->queue);
     cbm_free(CBM_MEM_CLASS_OTHER, m->start);
@@ -1329,11 +1586,12 @@ static bool sc_memo_bind(cbm_closure_memo_t *m, const cbm_closure_t *s) {
     m->work = work;
     size_t n = (size_t)(s->ncomps ? s->ncomps : 1);
     m->reach = cbm_ht_create(CBM_SZ_256);
+    m->exports = cbm_ht_create(CBM_SZ_256);
     m->stamp = cbm_alloc(CBM_MEM_CLASS_OTHER, n * sizeof(*m->stamp));
     m->queue = cbm_alloc(CBM_MEM_CLASS_OTHER, n * sizeof(int));
     m->start = cbm_alloc(CBM_MEM_CLASS_OTHER, n * sizeof(*m->start));
     m->seen = cbm_alloc(CBM_MEM_CLASS_OTHER, n * sizeof(*m->seen));
-    if (!m->reach || !m->stamp || !m->queue || !m->start || !m->seen) {
+    if (!m->reach || !m->exports || !m->stamp || !m->queue || !m->start || !m->seen) {
         sc_memo_clear(m);
         return false;
     }
@@ -1812,6 +2070,224 @@ cbm_closure_answer_t cbm_closure_lookup(const cbm_closure_t *s, cbm_closure_memo
     cbm_closure_answer_t a = sc_lookup(s, m, file, ref);
     cbm_closure_memo_free(own);
     return a;
+}
+
+/* ── Lookup in a library ─────────────────────────────────────────────── */
+
+/* A library a name can be found in, in a memo: by library, its own declarations
+ * first. */
+typedef struct {
+    int library;
+    int def;
+    bool own;
+    bool torn; /* only past a library that may hide the name (sc_file_t.torn) */
+} sc_export_t;
+
+typedef struct {
+    sc_export_t *v;
+    int n;
+    int cap;
+} sc_exports_t;
+
+static int sc_export_cmp(const void *a, const void *b) {
+    const sc_export_t *x = a;
+    const sc_export_t *y = b;
+    if (x->library != y->library) {
+        return x->library < y->library ? -1 : 1;
+    }
+    return x->own != y->own ? y->own - x->own : (x->def > y->def) - (x->def < y->def);
+}
+
+/* The first export at `library` or past it. */
+static int sc_export_at(const sc_export_t *v, int n, int library) {
+    int lo = 0;
+    while (lo < n) {
+        int mid = lo + (n - lo) / PAIR_LEN;
+        if (v[mid].library < library) {
+            lo = mid + SKIP_ONE;
+        } else {
+            n = mid;
+        }
+    }
+    return lo;
+}
+
+/* The first import at `target` or past it. */
+static int sc_import_at(const sc_file_t *f, int target) {
+    int lo = 0;
+    int hi = f->nimports;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / PAIR_LEN;
+        if (f->imports[mid]->target < target) {
+            lo = mid + SKIP_ONE;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+static bool sc_export_push(cbm_closure_memo_t *m, sc_exports_t *x, sc_export_t e) {
+    if (x->n == x->cap) {
+        int cap = x->cap ? x->cap * PAIR_LEN : CBM_SZ_4;
+        sc_export_t *v = cbm_arena_alloc(&m->arena, (size_t)cap * sizeof(*v));
+        if (!v) {
+            return false;
+        }
+        if (x->n) {
+            memcpy(v, x->v, (size_t)x->n * sizeof(*v));
+        }
+        x->v = v;
+        x->cap = cap;
+    }
+    x->v[x->n++] = e;
+    return true;
+}
+
+/* Where `name` can be found, built once per memo: the libraries that declare
+ * it, and of those that export it the ones some library imports. The search
+ * goes backwards from each declaration along the exports that let the name
+ * through, each library once: first those with no torn one on the way, then the
+ * others. A library's own declaration stands before an exported one of the
+ * name, so the search ends there. */
+static const sc_exports_t *sc_name_exports(const cbm_closure_t *s, cbm_closure_memo_t *m,
+                                           const char *name) {
+    sc_exports_t *x = cbm_ht_get(m->exports, name);
+    if (x) {
+        return x;
+    }
+    x = cbm_arena_alloc(&m->arena, sizeof(*x));
+    const char *key = cbm_arena_strdup(&m->arena, name);
+    if (!x || !key) {
+        return NULL;
+    }
+    memset(x, 0, sizeof(*x));
+    const sc_ivec_t *named = cbm_ht_get(s->by_name, name);
+    for (int i = 0; named && i < named->n; i++) {
+        m->work++;
+        sc_export_t e = {s->files[s->defs[named->v[i]].file].library, named->v[i], true, false};
+        if (e.library >= 0 && !sc_export_push(m, x, e)) {
+            return NULL;
+        }
+    }
+    int own = x->n;
+    if (own > SKIP_ONE) {
+        qsort(x->v, (size_t)own, sizeof(*x->v), sc_export_cmp);
+    }
+    for (int i = 0; i < own && name[0] != '_'; i++) {
+        uint32_t mark = sc_memo_epoch(m);
+        sc_export_t e = {.def = x->v[i].def};
+        int tail = 0;
+        m->queue[tail++] = x->v[i].library;
+        for (int past_torn = 0; past_torn < 2; past_torn++) {
+            e.torn = past_torn;
+            for (int head = 0; head < tail; head++) {
+                for (const sc_directive_t *d = s->files[m->queue[head]].exporters; d;
+                     d = d->next_exporter) {
+                    m->work++;
+                    const sc_file_t *from = &s->files[d->file];
+                    int at = sc_export_at(x->v, own, d->file);
+                    if (m->stamp[from->comp] == mark || (from->torn && !past_torn) ||
+                        (at < own && x->v[at].library == d->file) || !sc_admits(s, m, d, name)) {
+                        continue;
+                    }
+                    m->stamp[from->comp] = mark;
+                    m->queue[tail++] = e.library = d->file;
+                    if (from->imported && !sc_export_push(m, x, e)) {
+                        return NULL;
+                    }
+                }
+            }
+        }
+    }
+    if (x->n > own) {
+        qsort(x->v, (size_t)x->n, sizeof(*x->v), sc_export_cmp);
+    }
+    cbm_ht_set(m->exports, key, x);
+    return x;
+}
+
+/* What `library` imports of `name` under `prefix`: each import that shows one
+ * of the libraries in `x`, walked from the shorter list. */
+static int sc_library_imports(const cbm_closure_t *s, cbm_closure_memo_t *m, int library,
+                              const char *prefix, const char *name, const sc_exports_t *x,
+                              bool *several, bool *torn) {
+    const sc_file_t *f = &s->files[library];
+    int def = CBM_NOT_FOUND;
+    bool by_name = x->n <= f->nimports;
+    for (int i = 0; i < (by_name ? x->n : f->nimports); i++) {
+        int k = by_name ? sc_import_at(f, x->v[i].library)
+                        : sc_export_at(x->v, x->n, f->imports[i]->target);
+        for (; k < (by_name ? f->nimports : x->n); k++) {
+            const sc_directive_t *d = f->imports[by_name ? k : i];
+            const sc_export_t *e = &x->v[by_name ? i : k];
+            m->work++;
+            if (d->target != e->library) {
+                break;
+            }
+            if ((prefix ? d->prefix && strcmp(d->prefix, prefix) == 0 : !d->prefix) &&
+                sc_admits(s, m, d, name)) {
+                *several = *several || (def >= 0 && def != e->def);
+                def = e->def;
+                *torn = *torn && e->torn;
+            }
+        }
+    }
+    return def;
+}
+
+cbm_closure_answer_t cbm_closure_library_lookup(const cbm_closure_t *s, cbm_closure_memo_t *m,
+                                                int file, const char *prefix, const char *name) {
+    cbm_closure_answer_t a = {.verdict = CBM_CLOSURE_NO_ANSWER, .file = -1};
+    if (!s || !s->sealed || !m || file < 0 || file >= s->nfiles || !name ||
+        s->files[file].library < 0 || !sc_memo_bind(m, s)) {
+        return a;
+    }
+    int library = s->files[file].library;
+    const sc_exports_t *x = sc_name_exports(s, m, name);
+    if (!x) {
+        return a;
+    }
+    int def = CBM_NOT_FOUND;
+    bool several = false;
+    bool torn = false; /* something may hide the declaration */
+    for (int at = prefix ? x->n : sc_export_at(x->v, x->n, library);
+         at < x->n && x->v[at].library == library && x->v[at].own; at++) {
+        several = several || def >= 0;
+        def = x->v[at].def;
+    }
+    if (def < 0 && name[0] != '_') {
+        torn = true;
+        def = sc_library_imports(s, m, library, prefix, name, x, &several, &torn);
+        torn = torn || s->files[library].torn;
+    }
+    if (several) {
+        return a;
+    }
+    if (def < 0) {
+        bool extension = !prefix && cbm_closure_library_member(s, library, "extension", name) !=
+                                        CBM_CLOSURE_MEMBER_NONE;
+        a.verdict = s->files[library].whole && !extension ? CBM_CLOSURE_PROVEN_ABSENT
+                                                          : CBM_CLOSURE_NO_ANSWER;
+        return a;
+    }
+    const sc_def_t *d = &s->defs[def];
+    a.file = d->file;
+    a.qn = d->qn;
+    a.via = d->file == file ? CBM_CLOSURE_VIA_OWN : CBM_CLOSURE_VIA_INCLUDE;
+    if (!d->qn) {
+        a.why = CBM_CLOSURE_WHY_NO_NODE;
+        return a;
+    }
+    a.why = (s->files[d->file].opaque ? CBM_CLOSURE_WHY_OPAQUE : 0) |
+            (torn ? CBM_CLOSURE_WHY_UNRESOLVED : 0);
+    a.verdict = a.why ? CBM_CLOSURE_POSSIBLE : CBM_CLOSURE_PROVEN;
+    a.why |= d->flags & CBM_SCOPE_TYPE ? CBM_CLOSURE_WHY_NO_CALL : 0;
+    return a;
+}
+
+const char *cbm_closure_file_path(const cbm_closure_t *s, int file) {
+    return s && file >= 0 && file < s->nfiles ? s->files[file].rel : NULL;
 }
 
 /* ── Inherited members ───────────────────────────────────────────────── */

@@ -6,6 +6,7 @@
 #include "../src/pipeline/scope_closure.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static const cbm_closure_lang_t ROW = {.lang = CBM_LANG_PROTOBUF};
@@ -577,7 +578,289 @@ TEST(scope_closure_work_grows_linearly) {
     PASS();
 }
 
+/* ── Libraries ───────────────────────────────────────────────────────── */
+
+static const cbm_closure_lang_t ROW_LIB = {.lang = CBM_LANG_DART, .libraries = true};
+
+static cbm_closure_answer_t sc_library(cbm_closure_t *s, int file, const char *prefix,
+                                       const char *name) {
+    cbm_closure_memo_t *m = cbm_closure_memo_new();
+    cbm_closure_answer_t a = cbm_closure_library_lookup(s, m, file, prefix, name);
+    cbm_closure_memo_free(m);
+    return a;
+}
+
+/* A library that no other names, with a declaration of each of `names`: no
+ * lookup of these tests may find one of its. */
+static bool sc_namesakes(cbm_closure_t *s, const char *const *names, int n) {
+    int file = cbm_closure_add_file(s, "namesake.dart", &ROW_LIB, NULL);
+    bool ok = file >= 0;
+    for (int i = 0; ok && i < n; i++) {
+        ok = cbm_closure_add_def(s, file, names[i], NULL, "q.namesake", false);
+    }
+    return ok;
+}
+
+/* app imports barrel plainly and leaf as `p` showing X only; barrel exports
+ * leaf without Y and other whole, which exports barrel back. */
+TEST(scope_closure_library_prefixes_combinators_and_export_cycle) {
+    cbm_closure_t *s = cbm_closure_new();
+    int app = cbm_closure_add_file(s, "app.dart", &ROW_LIB, NULL);
+    int barrel = cbm_closure_add_file(s, "barrel.dart", &ROW_LIB, NULL);
+    int leaf = cbm_closure_add_file(s, "leaf.dart", &ROW_LIB, NULL);
+    int other = cbm_closure_add_file(s, "other.dart", &ROW_LIB, NULL);
+    const char *const leaf_names[] = {"X", "Y", "XY", "Own", "_x"};
+    for (int i = 0; i < 5; i++) {
+        char qn[32];
+        snprintf(qn, sizeof(qn), "q.leaf.%s", leaf_names[i]);
+        ASSERT_TRUE(cbm_closure_add_def(s, leaf, leaf_names[i], NULL, qn, false));
+    }
+    ASSERT_TRUE(cbm_closure_add_def(s, other, "Z", NULL, "q.other.Z", false));
+    ASSERT_TRUE(cbm_closure_add_def(s, other, "XY", NULL, "q.other.XY", false));
+    ASSERT_TRUE(cbm_closure_add_def(s, app, "Own", NULL, "q.app.Own", false));
+    ASSERT_TRUE(cbm_closure_add_def(s, app, "bare", NULL, NULL, false));
+    static const char *const names[] = {"X", "Y", "Z", "XY", "Own", "_x"};
+    ASSERT_TRUE(sc_namesakes(s, names, 6));
+    ASSERT_TRUE(cbm_closure_add_directive(s, app, CBM_CLOSURE_IMPORT, barrel, NULL));
+    ASSERT_TRUE(cbm_closure_add_directive(s, app, CBM_CLOSURE_IMPORT, leaf, "p+X,W,-W,"));
+    ASSERT_TRUE(cbm_closure_add_directive(s, app, CBM_CLOSURE_IMPORT, CBM_CLOSURE_OUTSIDE, "o"));
+    ASSERT_TRUE(cbm_closure_add_directive(s, barrel, CBM_CLOSURE_EXPORT, leaf, "-Y,"));
+    ASSERT_TRUE(cbm_closure_add_directive(s, barrel, CBM_CLOSURE_EXPORT, other, NULL));
+    ASSERT_TRUE(cbm_closure_add_directive(s, other, CBM_CLOSURE_EXPORT, barrel, NULL));
+    ASSERT_EQ(cbm_closure_seal(s), 0);
+    static const struct {
+        const char *prefix;
+        const char *name;
+        cbm_closure_verdict_t verdict;
+        const char *qn;
+    } asks[] = {
+        {NULL, "X", CBM_CLOSURE_PROVEN, "q.leaf.X"},
+        {NULL, "Y", CBM_CLOSURE_PROVEN_ABSENT, NULL}, /* hidden */
+        {NULL, "Z", CBM_CLOSURE_PROVEN, "q.other.Z"},
+        {NULL, "XY", CBM_CLOSURE_NO_ANSWER, NULL},      /* two */
+        {NULL, "Own", CBM_CLOSURE_PROVEN, "q.app.Own"}, /* before the import's */
+        {NULL, "_x", CBM_CLOSURE_PROVEN_ABSENT, NULL},  /* private to leaf */
+        {NULL, "bare", CBM_CLOSURE_NO_ANSWER, NULL},    /* declared, no node */
+        {"p", "X", CBM_CLOSURE_PROVEN, "q.leaf.X"},
+        {"p", "Y", CBM_CLOSURE_PROVEN_ABSENT, NULL}, /* not shown */
+        {"p", "Own", CBM_CLOSURE_PROVEN_ABSENT, NULL},
+        {"o", "X", CBM_CLOSURE_PROVEN_ABSENT, NULL}, /* outside the run */
+    };
+    for (size_t i = 0; i < sizeof(asks) / sizeof(asks[0]); i++) {
+        cbm_closure_answer_t a = sc_library(s, app, asks[i].prefix, asks[i].name);
+        if (a.verdict != asks[i].verdict || (a.qn && !asks[i].qn) ||
+            (asks[i].qn && (!a.qn || strcmp(a.qn, asks[i].qn) != 0))) {
+            printf("\n  %s.%s: verdict %d, %s\n", asks[i].prefix ? asks[i].prefix : "",
+                   asks[i].name, (int)a.verdict, a.qn ? a.qn : "-");
+            FAIL("library lookup");
+        }
+    }
+    ASSERT_TRUE(cbm_closure_library_prefix(s, app, "p"));
+    ASSERT_TRUE(cbm_closure_library_prefix(s, app, "o"));
+    ASSERT_FALSE(cbm_closure_library_prefix(s, app, "X"));
+    ASSERT_FALSE(cbm_closure_library_prefix(s, barrel, "p"));
+    /* what a library exports is nothing it sees itself */
+    ASSERT_EQ(sc_library(s, barrel, NULL, "X").verdict, CBM_CLOSURE_PROVEN_ABSENT);
+    cbm_closure_free(s);
+    PASS();
+}
+
+/* A part sees its library's names and imports; one that no library claims has
+ * no answer; a part outside the run may hide an imported name. A directive
+ * that is not read keeps a name from being proven absent, along exports too,
+ * but an import that is not read only in its own library: what it shows is
+ * passed on to nobody. A member of an extension without a name is not absent
+ * in the library of its file, a part here, nor under a prefix anything. */
+TEST(scope_closure_library_parts_and_unread_directives) {
+    cbm_closure_t *s = cbm_closure_new();
+    int lib = cbm_closure_add_file(s, "lib.dart", &ROW_LIB, NULL);
+    int part = cbm_closure_add_file(s, "part.dart", &ROW_LIB, NULL);
+    int stray = cbm_closure_add_file(s, "stray.dart", &ROW_LIB, NULL);
+    int leaf = cbm_closure_add_file(s, "leaf.dart", &ROW_LIB, NULL);
+    int holed = cbm_closure_add_file(s, "holed.dart", &ROW_LIB, NULL);
+    int barrel = cbm_closure_add_file(s, "barrel.dart", &ROW_LIB, NULL);
+    int user = cbm_closure_add_file(s, "user.dart", &ROW_LIB, NULL);
+    ASSERT_TRUE(cbm_closure_add_def(s, lib, "L", NULL, "q.lib.L", false));
+    ASSERT_TRUE(cbm_closure_add_def(s, part, "_P", NULL, "q.part._P", false));
+    ASSERT_TRUE(cbm_closure_add_def(s, part, "P", NULL, "q.part.P", false));
+    ASSERT_TRUE(cbm_closure_add_def(s, leaf, "X", NULL, "q.leaf.X", false));
+    static const char *const names[] = {"L", "_P", "P", "X"};
+    ASSERT_TRUE(sc_namesakes(s, names, 4));
+    ASSERT_TRUE(cbm_closure_add_directive(s, lib, CBM_CLOSURE_IMPORT, leaf, "p"));
+    ASSERT_TRUE(cbm_closure_add_directive(s, lib, CBM_CLOSURE_PART, part, NULL));
+    ASSERT_TRUE(cbm_closure_add_directive(s, part, CBM_CLOSURE_PART_OF, CBM_CLOSURE_UNREAD, NULL));
+    ASSERT_TRUE(cbm_closure_add_directive(s, stray, CBM_CLOSURE_PART_OF, lib, NULL));
+    ASSERT_TRUE(cbm_closure_add_directive(s, holed, CBM_CLOSURE_IMPORT, leaf, NULL));
+    ASSERT_TRUE(cbm_closure_add_directive(s, holed, CBM_CLOSURE_PART, CBM_CLOSURE_OUTSIDE, NULL));
+    ASSERT_TRUE(cbm_closure_add_directive(s, barrel, CBM_CLOSURE_EXPORT, CBM_CLOSURE_UNREAD, NULL));
+    ASSERT_TRUE(cbm_closure_add_directive(s, user, CBM_CLOSURE_IMPORT, barrel, NULL));
+    ASSERT_TRUE(cbm_closure_add_directive(s, user, CBM_CLOSURE_IMPORT, lib, NULL));
+    int cond = cbm_closure_add_file(s, "cond.dart", &ROW_LIB, NULL);
+    int over = cbm_closure_add_file(s, "over.dart", &ROW_LIB, NULL);
+    ASSERT_TRUE(cbm_closure_add_directive(s, cond, CBM_CLOSURE_IMPORT, CBM_CLOSURE_UNREAD, NULL));
+    ASSERT_TRUE(cbm_closure_add_directive(s, over, CBM_CLOSURE_IMPORT, cond, NULL));
+    ASSERT_TRUE(cbm_closure_add_extension_member(s, part, "ext"));
+    ASSERT_TRUE(cbm_closure_add_extension_member(s, stray, "ext"));
+    ASSERT_EQ(cbm_closure_seal(s), 0);
+    ASSERT_EQ(sc_library(s, lib, NULL, "ext").verdict, CBM_CLOSURE_NO_ANSWER);
+    ASSERT_EQ(sc_library(s, part, NULL, "ext").verdict, CBM_CLOSURE_NO_ANSWER);
+    ASSERT_EQ(sc_library(s, lib, "p", "ext").verdict, CBM_CLOSURE_PROVEN_ABSENT);
+    ASSERT_EQ(sc_library(s, over, NULL, "ext").verdict, CBM_CLOSURE_PROVEN_ABSENT);
+    ASSERT_EQ(sc_library(s, cond, NULL, "X").verdict, CBM_CLOSURE_NO_ANSWER);
+    ASSERT_EQ(sc_library(s, over, NULL, "X").verdict, CBM_CLOSURE_PROVEN_ABSENT);
+    ASSERT_STR_EQ(sc_library(s, part, NULL, "L").qn, "q.lib.L");
+    ASSERT_STR_EQ(sc_library(s, part, "p", "X").qn, "q.leaf.X");
+    ASSERT_TRUE(cbm_closure_library_prefix(s, part, "p"));
+    ASSERT_STR_EQ(sc_library(s, lib, NULL, "_P").qn, "q.part._P");
+    ASSERT_STR_EQ(sc_library(s, user, NULL, "P").qn, "q.part.P");
+    ASSERT_EQ(sc_library(s, stray, NULL, "L").verdict, CBM_CLOSURE_NO_ANSWER);
+    ASSERT_EQ(sc_library(s, holed, NULL, "X").verdict, CBM_CLOSURE_POSSIBLE);
+    ASSERT_EQ(sc_library(s, user, NULL, "X").verdict, CBM_CLOSURE_NO_ANSWER);
+    ASSERT_EQ(sc_library(s, lib, NULL, "X").verdict, CBM_CLOSURE_PROVEN_ABSENT);
+    cbm_closure_free(s);
+    PASS();
+}
+
+/* A parse error may have lost a declaration that hides an imported or exported
+ * one: an answer past the library that has it is not proven, unless another way
+ * leads to the same declaration. */
+TEST(scope_closure_library_broken_on_the_way) {
+    cbm_closure_t *s = cbm_closure_new();
+    int leaf = cbm_closure_add_file(s, "leaf.dart", &ROW_LIB, NULL);
+    int torn = cbm_closure_add_file(s, "torn.dart", &ROW_LIB, NULL);
+    int barrel = cbm_closure_add_file(s, "barrel.dart", &ROW_LIB, NULL);
+    int lib = cbm_closure_add_file(s, "lib.dart", &ROW_LIB, NULL);
+    int part = cbm_closure_add_file(s, "part.dart", &ROW_LIB, NULL);
+    int past = cbm_closure_add_file(s, "past.dart", &ROW_LIB, NULL);
+    int both = cbm_closure_add_file(s, "both.dart", &ROW_LIB, NULL);
+    ASSERT_TRUE(cbm_closure_add_def(s, leaf, "helper", NULL, "q.leaf.helper", false));
+    ASSERT_TRUE(cbm_closure_add_def(s, lib, "mine", NULL, "q.lib.mine", false));
+    static const char *const names[] = {"helper", "mine"};
+    ASSERT_TRUE(sc_namesakes(s, names, 2));
+    ASSERT_TRUE(cbm_closure_add_directive(s, lib, CBM_CLOSURE_IMPORT, leaf, NULL));
+    ASSERT_TRUE(cbm_closure_add_directive(s, lib, CBM_CLOSURE_PART, part, NULL));
+    ASSERT_TRUE(cbm_closure_add_directive(s, part, CBM_CLOSURE_PART_OF, lib, NULL));
+    ASSERT_TRUE(cbm_closure_add_opaque(s, part));
+    ASSERT_TRUE(cbm_closure_add_opaque(s, torn));
+    ASSERT_TRUE(cbm_closure_add_directive(s, torn, CBM_CLOSURE_EXPORT, leaf, NULL));
+    ASSERT_TRUE(cbm_closure_add_directive(s, barrel, CBM_CLOSURE_EXPORT, torn, NULL));
+    ASSERT_TRUE(cbm_closure_add_directive(s, past, CBM_CLOSURE_IMPORT, barrel, NULL));
+    ASSERT_TRUE(cbm_closure_add_directive(s, both, CBM_CLOSURE_IMPORT, barrel, NULL));
+    ASSERT_TRUE(cbm_closure_add_directive(s, both, CBM_CLOSURE_IMPORT, leaf, NULL));
+    ASSERT_EQ(cbm_closure_seal(s), 0);
+    ASSERT_EQ(sc_library(s, lib, NULL, "helper").verdict, CBM_CLOSURE_POSSIBLE);
+    ASSERT_EQ(sc_library(s, lib, NULL, "mine").verdict, CBM_CLOSURE_PROVEN);
+    ASSERT_STR_EQ(sc_library(s, lib, NULL, "mine").qn, "q.lib.mine");
+    ASSERT_STR_EQ(sc_library(s, lib, NULL, "helper").qn, "q.leaf.helper");
+    ASSERT_EQ(sc_library(s, past, NULL, "helper").verdict, CBM_CLOSURE_POSSIBLE);
+    ASSERT_EQ(sc_library(s, both, NULL, "helper").verdict, CBM_CLOSURE_PROVEN);
+    ASSERT_STR_EQ(sc_library(s, both, NULL, "helper").qn, "q.leaf.helper");
+    cbm_closure_free(s);
+    PASS();
+}
+
+enum { SC_BARREL, SC_CHAIN, SC_PARTS, SC_SHOWN, SC_SHAPES };
+
+static int sc_add_named(cbm_closure_t *s, const char *kind, int i, const char *name) {
+    char rel[32];
+    snprintf(rel, sizeof(rel), "%s%d.dart", kind, i);
+    int file = cbm_closure_add_file(s, rel, &ROW_LIB, NULL);
+    if (name) {
+        (void)cbm_closure_add_def(s, file, name, NULL, name, false);
+    }
+    return file;
+}
+
+/* The work of building a scope of about `n` libraries and of its lookups with
+ * one memo; 0 when a lookup answers wrong.
+ * BARREL: n libraries behind one barrel, each with a name of its own and a
+ * `main`; n users, each importing the barrel and one library.
+ * CHAIN: n libraries, each exporting the next; a user of the first asks for the
+ * names of the last fifty.
+ * PARTS: two libraries with n imports and n parts; the parts ask in turn for a
+ * name nobody declares.
+ * SHOWN: one import that shows n names, all asked for. */
+static uint64_t sc_library_work(int shape, int n) {
+    cbm_closure_t *s = cbm_closure_new();
+    cbm_closure_memo_t *m = cbm_closure_memo_new();
+    int top = sc_add_named(s, "top", 0, NULL);
+    int other = sc_add_named(s, "top", 1, NULL);
+    int *asks = malloc((size_t)n * 2 * sizeof(int));
+    char *shown = calloc((size_t)n + 1, 8);
+    int last = top;
+    for (int i = 0; i < n; i++) {
+        char name[16];
+        snprintf(name, sizeof(name), "N%d", i);
+        int lib = shape == SC_SHOWN ? other : sc_add_named(s, "l", i, name);
+        if (shape == SC_BARREL) {
+            asks[i] = sc_add_named(s, "u", i, NULL);
+            (void)cbm_closure_add_def(s, lib, "main", NULL, name, false);
+            (void)cbm_closure_add_directive(s, top, CBM_CLOSURE_EXPORT, lib, "-main,");
+            (void)cbm_closure_add_directive(s, asks[i], CBM_CLOSURE_IMPORT, top, NULL);
+            (void)cbm_closure_add_directive(s, asks[i], CBM_CLOSURE_IMPORT, lib, "p");
+        } else if (shape == SC_CHAIN) {
+            (void)cbm_closure_add_directive(s, last, i ? CBM_CLOSURE_EXPORT : CBM_CLOSURE_IMPORT,
+                                            lib, NULL);
+            last = lib;
+        } else if (shape == SC_PARTS) {
+            for (int k = 0; k < 2; k++) {
+                int owner = k ? other : top;
+                asks[2 * i + k] = sc_add_named(s, k ? "q" : "p", i, NULL);
+                (void)cbm_closure_add_directive(s, owner, CBM_CLOSURE_IMPORT, lib, "x");
+                (void)cbm_closure_add_directive(s, owner, CBM_CLOSURE_PART, asks[2 * i + k], NULL);
+                (void)cbm_closure_add_directive(s, asks[2 * i + k], CBM_CLOSURE_PART_OF, owner,
+                                                NULL);
+            }
+        } else {
+            (void)cbm_closure_add_def(s, other, name, NULL, name, false);
+            size_t used = strlen(shown);
+            snprintf(shown + used, (size_t)n * 8 - used, "%s%d,", i ? "N" : "+N", i);
+        }
+    }
+    if (shape == SC_SHOWN) {
+        (void)cbm_closure_add_directive(s, top, CBM_CLOSURE_IMPORT, other, shown);
+    }
+    bool ok = cbm_closure_seal(s) == 0;
+    int questions = shape == SC_CHAIN ? 50 : shape == SC_PARTS ? 2 * n : n;
+    for (int i = 0; ok && i < questions; i++) {
+        char name[16];
+        snprintf(name, sizeof(name), "N%d", shape == SC_CHAIN ? n - 1 - i : i);
+        int from = shape == SC_CHAIN || shape == SC_SHOWN ? top : asks[i];
+        cbm_closure_verdict_t want =
+            shape == SC_PARTS ? CBM_CLOSURE_PROVEN_ABSENT : CBM_CLOSURE_PROVEN;
+        ok = cbm_closure_library_lookup(s, m, from, NULL, shape == SC_PARTS ? "nobody" : name)
+                     .verdict == want &&
+             (shape != SC_BARREL ||
+              cbm_closure_library_lookup(s, m, from, "p", "main").verdict == want);
+    }
+    uint64_t work = ok ? cbm_closure_work(s) + cbm_closure_memo_work(m) : 0;
+    free(asks);
+    free(shown);
+    cbm_closure_memo_free(m);
+    cbm_closure_free(s);
+    return work;
+}
+
+TEST(scope_closure_library_work_grows_linearly) {
+    static const char *const names[SC_SHAPES] = {"barrel", "chain", "parts", "shown"};
+    for (int shape = 0; shape < SC_SHAPES; shape++) {
+        uint64_t w1 = sc_library_work(shape, 200);
+        uint64_t w4 = sc_library_work(shape, 800);
+        printf("\n  %s: %llu / %llu at 1x / 4x", names[shape], (unsigned long long)w1,
+               (unsigned long long)w4);
+        ASSERT_GT(w1, 0);
+        ASSERT_GT(w4, 0);
+        ASSERT_TRUE(w4 * 2 <= w1 * 9);
+    }
+    printf("\n");
+    PASS();
+}
+
 SUITE(scope_closure) {
+    RUN_TEST(scope_closure_library_prefixes_combinators_and_export_cycle);
+    RUN_TEST(scope_closure_library_parts_and_unread_directives);
+    RUN_TEST(scope_closure_library_broken_on_the_way);
+    RUN_TEST(scope_closure_library_work_grows_linearly);
     RUN_TEST(scope_closure_review_shapes_grow_linearly);
     RUN_TEST(scope_closure_nested_name_in_every_file_grows_linearly);
     RUN_TEST(scope_closure_reference_scope_decides_innermost_first);
