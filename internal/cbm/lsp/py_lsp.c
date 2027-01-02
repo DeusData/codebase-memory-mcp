@@ -8353,6 +8353,21 @@ static bool py_register_def(CBMArena *arena, CBMTypeRegistry *reg, CBMDefinition
     return false;
 }
 
+/* Keeps with a class which of its bases is typing's Protocol
+ * (CBM_PROP_PY_PROTOCOL): only the imports of the file tell. */
+static void py_mark_protocol(CBMArena *arena, CBMDefinition *d, const CBMPyBaseIndex *ix) {
+    bool is_class = d->label && strcmp(d->label, "Class") == 0;
+    for (int i = 0; is_class && d->base_classes && d->base_classes[i]; i++) {
+        const char *base = d->base_classes[i];
+        const char *name = cbm_arena_strndup(arena, base, strcspn(base, "["));
+        const char *spelling = cbm_py_typing_spelling_ix(ix, name);
+        if (spelling && strcmp(spelling, "typing.Protocol") == 0) {
+            d->extra_props = cbm_props_with_pair(arena, d->extra_props, CBM_PROP_PY_PROTOCOL, name);
+            return;
+        }
+    }
+}
+
 /* ── cbm_run_py_lsp: single-file entry point ──────────────────── */
 
 void cbm_run_py_lsp(CBMArena *arena, CBMFileResult *result, const char *source, int source_len,
@@ -8390,6 +8405,7 @@ void cbm_run_py_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
     CBMPyBaseIndex *base_ix = cbm_py_base_index_new(result, result->module_qn, rel_path);
     for (int i = 0; i < result->defs.count; i++) {
         py_register_def(arena, &reg, &result->defs.items[i], module_qn, base_ix);
+        py_mark_protocol(arena, &result->defs.items[i], base_ix);
     }
     cbm_py_base_index_free(base_ix);
 
