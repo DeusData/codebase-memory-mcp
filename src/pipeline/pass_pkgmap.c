@@ -2175,6 +2175,277 @@ bool cbm_python_import_binding_contradicts(const CBMImportArray *imports, const 
     return bound;
 }
 
+/* Where a call through an import of the project can lead. The import gives a
+ * node; from a module the next name of the call is what the module defines or
+ * imports under it. Each step that the graph cannot answer leaves the target
+ * possible. */
+typedef struct {
+    const cbm_gbuf_t *gbuf;
+    const char *project;
+    const cbm_gbuf_node_t *target;
+} py_import_walk_t;
+
+enum { PY_IMPORT_WALK_MAX = 8 }; /* modules that hand a name on in a row */
+
+static bool python_node_is_module(const cbm_gbuf_node_t *node) {
+    return strcmp(node->label, "Module") == 0 || strcmp(node->label, "Folder") == 0;
+}
+
+static int python_file_imports(const py_import_walk_t *w, const char *rel_path,
+                               const cbm_gbuf_edge_t ***edges) {
+    char *qn = cbm_pipeline_fqn_compute(w->project, rel_path, "__file__");
+    const cbm_gbuf_node_t *file = qn ? cbm_gbuf_find_by_qn(w->gbuf, qn) : NULL;
+    safe_free(qn);
+    int count = 0;
+    return file && cbm_gbuf_find_edges_by_source_type(w->gbuf, file->id, "IMPORTS", edges,
+                                                      &count) == 0
+               ? count
+               : 0;
+}
+
+/* The node under which an import is stored in the file, when it is of `name`. */
+static const cbm_gbuf_node_t *python_import_of(const py_import_walk_t *w,
+                                               const cbm_gbuf_edge_t *edge, const char *name,
+                                               size_t len) {
+    static const char key[] = "\"local_name\":\"";
+    const char *at = edge->properties_json ? strstr(edge->properties_json, key) : NULL;
+    at = at ? at + sizeof(key) - SKIP_ONE : NULL;
+    return at && strncmp(at, name, len) == 0 && at[len] == '"'
+               ? cbm_gbuf_find_by_id(w->gbuf, edge->target_id)
+               : NULL;
+}
+
+/* The last name of a node's QN is `name` (a package: its directory). */
+static bool python_node_named(const cbm_gbuf_node_t *node, const char *name, size_t len) {
+    size_t end = cbm_fqn_symbol_scope_len(node->qualified_name);
+    return end > len && node->qualified_name[end - len - SKIP_ONE] == '.' &&
+           strncmp(node->qualified_name + end - len, name, len) == 0;
+}
+
+/* `rest` are the names called on the definition `node`, NULL for none. What a
+ * value has is its type's: a method may be anywhere. A function of a module is
+ * there only if the value's file put it there. */
+static bool python_definition_may_lead(const py_import_walk_t *w, const cbm_gbuf_node_t *node,
+                                       const char *rest) {
+    size_t len = strlen(node->qualified_name);
+    const char *target_qn = w->target->qualified_name;
+    if (strcmp(node->file_path, w->target->file_path) == 0 ||
+        (strncmp(target_qn, node->qualified_name, len) == 0 && target_qn[len] == '.')) {
+        return true;
+    }
+    if (!rest) {
+        return strcmp(node->label, "Function") != 0 && !cbm_label_is_type_like(node->label);
+    }
+    if (strcmp(w->target->label, "Function") != 0 && !cbm_label_is_type_like(w->target->label)) {
+        return true;
+    }
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = python_file_imports(w, node->file_path, &edges);
+    for (int i = 0; i < count; i++) {
+        const cbm_gbuf_node_t *to = cbm_gbuf_find_by_id(w->gbuf, edges[i]->target_id);
+        if (to && to->file_path && strcmp(to->file_path, w->target->file_path) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool python_import_may_lead(const py_import_walk_t *w, const cbm_gbuf_node_t *node,
+                                   const char *rest, int depth);
+
+/* A relative import of `module`, `path` with the names read through it: the same
+ * walk from the package that the dots name. `from` is the node whose `names` are
+ * looked up: a package asked for its own submodule again answers nothing new. */
+static bool python_relative_may_lead(const py_import_walk_t *w, const cbm_gbuf_node_t *module,
+                                     const cbm_gbuf_node_t *from, const char *names,
+                                     const char *path, int depth) {
+    char qn[CBM_SZ_1K];
+    snprintf(qn, sizeof(qn), "%s", module->qualified_name);
+    for (; *path == '.'; path++) {
+        char *cut = strrchr(qn, '.');
+        if (!cut) {
+            return true;
+        }
+        *cut = '\0';
+    }
+    const cbm_gbuf_node_t *package = cbm_gbuf_find_by_qn(w->gbuf, qn);
+    if (!package) {
+        return true;
+    }
+    if (package == from && strcmp(path, names) == 0) {
+        return false;
+    }
+    /* no such module, and no __init__.py that could bind the name: not here */
+    snprintf(qn, sizeof(qn), "%s.%.*s", package->qualified_name, (int)strcspn(path, "."), path);
+    bool held = cbm_gbuf_find_by_qn(w->gbuf, qn) != NULL;
+    snprintf(qn, sizeof(qn), "%s.__init__", package->qualified_name);
+    return (held || cbm_gbuf_find_by_qn(w->gbuf, qn)) &&
+           python_import_may_lead(w, package, path, depth + SKIP_ONE);
+}
+
+/* The module's imports that it holds as paths (CBM_PROP_IMPORT_PATHS): true when
+ * one binds the first name of `names`, `*may` when the target can be what the
+ * names read through it. */
+static bool python_path_import(const py_import_walk_t *w, const cbm_gbuf_node_t *module,
+                               const cbm_gbuf_node_t *from, const char *names, int depth,
+                               bool *may) {
+    static const char key[] = "\"" CBM_PROP_IMPORT_PATHS "\":\"";
+    const char *at = module->properties_json ? strstr(module->properties_json, key) : NULL;
+    at = at ? at + sizeof(key) - SKIP_ONE : "";
+    *may = strncmp(at, "*|", 2) == 0;
+    size_t len = strcspn(names, ".");
+    bool method = strcmp(w->target->label, "Method") == 0;
+    bool found = false;
+    while (!*may && *at && *at != '"') {
+        size_t item = strcspn(at, "|\"");
+        if (item > len && strncmp(at, names, len) == 0 && at[len] == '=') {
+            const char *source = at + len + SKIP_ONE;
+            int source_len = (int)(item - len - SKIP_ONE);
+            char path[CBM_SZ_1K];
+            snprintf(path, sizeof(path), "%.*s%s", source_len, source, names + len);
+            if (path[0] == '.') {
+                *may = python_relative_may_lead(w, module, from, names, path, depth);
+            } else {
+                const char *leaf = strrchr(path, '.');
+                /* a value from elsewhere can have any method, a library module none */
+                bool value = names[len] && method && memchr(source, '.', (size_t)source_len);
+                *may = value || cbm_python_import_path_matches_qn(
+                                    path, leaf ? leaf + SKIP_ONE : path, w->target->qualified_name);
+            }
+            found = true;
+        }
+        at += item + (at[item] == '|');
+    }
+    return found;
+}
+
+static bool python_import_may_lead(const py_import_walk_t *w, const cbm_gbuf_node_t *node,
+                                   const char *rest, int depth) {
+    if (!node->label || !node->qualified_name || !node->file_path || depth > PY_IMPORT_WALK_MAX) {
+        return true;
+    }
+    if (!python_node_is_module(node)) {
+        return !ends_with(node->file_path, ".py") || python_definition_may_lead(w, node, rest);
+    }
+    if (!rest) {
+        return true;
+    }
+    char qn[CBM_SZ_1K];
+    int scope = (int)cbm_fqn_symbol_scope_len(node->qualified_name);
+    size_t len = strcspn(rest, ".");
+    const char *next = rest[len] ? rest + len + SKIP_ONE : NULL;
+    snprintf(qn, sizeof(qn), "%.*s.%.*s", scope, node->qualified_name, (int)len, rest);
+    const cbm_gbuf_node_t *own = cbm_gbuf_find_by_qn(w->gbuf, qn);
+    if (own && python_import_may_lead(w, own, next, depth + SKIP_ONE)) {
+        return true;
+    }
+    const cbm_gbuf_node_t *module = node;
+    if (strcmp(node->label, "Folder") == 0) {
+        snprintf(qn, sizeof(qn), "%s.__init__", node->qualified_name);
+        module = cbm_gbuf_find_by_qn(w->gbuf, qn);
+        if (!module) {
+            return !own; /* no __init__.py, or an empty one: it has its modules only */
+        }
+    }
+    if (!module->file_path || !ends_with(module->file_path, ".py") ||
+        strcmp(module->file_path, w->target->file_path) == 0) {
+        return true;
+    }
+    bool found = own != NULL;
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = python_file_imports(w, module->file_path, &edges);
+    for (int i = 0; i < count; i++) {
+        const cbm_gbuf_node_t *to = python_import_of(w, edges[i], rest, len);
+        if (!to) {
+            continue;
+        }
+        /* an edge to another name: a module under an alias, or the one that
+         * hands the name on */
+        bool other = !python_node_named(to, rest, len);
+        if ((other && (!to->label || !python_node_is_module(to) ||
+                       python_import_may_lead(w, to, rest, depth + SKIP_ONE))) ||
+            python_import_may_lead(w, to, next, depth + SKIP_ONE)) {
+            return true;
+        }
+        found = true;
+    }
+    bool may = false;
+    found = python_path_import(w, module, node, rest, depth, &may) || found;
+    if (may || found) {
+        return may;
+    }
+    /* The module takes the name from outside the project, or in a way the graph
+     * does not know: a module `__getattr__`, a value it has no node for. */
+    snprintf(qn, sizeof(qn), "%.*s.__getattr__", scope, node->qualified_name);
+    return cbm_gbuf_find_by_qn(w->gbuf, qn) || (next && strcmp(w->target->label, "Method") == 0);
+}
+
+bool cbm_python_import_leads_elsewhere(const CBMImportArray *imports, const char *callee_name,
+                                       const cbm_resolution_t *res, const cbm_gbuf_t *gbuf,
+                                       const char *project_name, const char *rel_path) {
+    bool guess = cbm_suppress_weak_import_bound_call(true, true, res->strategy) ||
+                 (res->strategy && strcmp(res->strategy, "import_map_suffix") == 0);
+    if (!guess) {
+        return false;
+    }
+    py_import_walk_t w = {.gbuf = gbuf, .project = project_name};
+    w.target = gbuf && res->qualified_name ? cbm_gbuf_find_by_qn(gbuf, res->qualified_name) : NULL;
+    if (!imports || !callee_name || !rel_path || !w.target || !w.target->label ||
+        !w.target->file_path) {
+        return false;
+    }
+    size_t root_len = strcspn(callee_name, ".");
+    const char *rest = callee_name[root_len] ? callee_name + root_len + SKIP_ONE : NULL;
+    const cbm_gbuf_edge_t **edges = NULL;
+    int edge_count = -1;
+    bool judged = false;
+    for (int i = 0; i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (!imp->local_name || !imp->module_path || strlen(imp->local_name) != root_len ||
+            strncmp(imp->local_name, callee_name, root_len) != 0) {
+            continue;
+        }
+        if (strncmp(imp->module_path, callee_name, root_len) == 0 &&
+            imp->module_path[root_len] == '.') {
+            return false; /* `import a.b` binds a, and the edge leads to a.b */
+        }
+        /* `m.x`: x is the imported name, m the module that hands it on */
+        const char *name = strrchr(imp->module_path, '.');
+        name = name ? name + SKIP_ONE : imp->module_path;
+        const char *from_end = name > imp->module_path ? name - SKIP_ONE : name;
+        const char *from = from_end;
+        while (from > imp->module_path && from[-1] != '.') {
+            from--;
+        }
+        size_t name_len = strlen(name);
+        if (edge_count < 0) {
+            edge_count = python_file_imports(&w, rel_path, &edges);
+        }
+        for (int e = 0; e < edge_count; e++) {
+            const cbm_gbuf_node_t *to = python_import_of(&w, edges[e], callee_name, root_len);
+            if (!to || !to->label || !to->qualified_name) {
+                continue;
+            }
+            char names[CBM_SZ_1K];
+            const char *called = rest;
+            if (!python_node_named(to, name, name_len)) {
+                /* the edge leads to m, and x is a name in it */
+                if (!python_node_is_module(to) || from == from_end ||
+                    !python_node_named(to, from, (size_t)(from_end - from))) {
+                    return false;
+                }
+                snprintf(names, sizeof(names), "%s%s%s", name, rest ? "." : "", rest ? rest : "");
+                called = names;
+            }
+            if (python_import_may_lead(&w, to, called, 0)) {
+                return false;
+            }
+            judged = true;
+        }
+    }
+    return judged;
+}
+
 /* Base-class twin of the #2127 call gate. `class SimpleTestCase(
  * unittest.TestCase)` under `import unittest` names the STDLIB base; the
  * registry's same-module suffix fallback (`unittest.TestCase` -> module's

@@ -1630,6 +1630,19 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         yyjson_mut_obj_add_val(doc, root, "grpc", grpc);
     }
 
+    /* The imports of a Python module that may have no edge: whether a guess through
+     * the module stands follows them (cbm_python_import_leads_elsewhere), in any
+     * file that reaches the module by a chain of imports, so their change is a
+     * change of the namespace (cbm_lsp_surface_python_change). Written only when
+     * a file has one; they are on the module's own definition, the first. */
+    const CBMDefinition *module =
+        python && result && result->defs.count > 0 ? result->defs.items : NULL;
+    for (const char **kv = module ? module->extra_props : NULL; kv && kv[0] && kv[1]; kv += 2) {
+        if (strcmp(kv[0], CBM_PROP_IMPORT_PATHS) == 0) {
+            yyjson_mut_obj_add_str(doc, root, "ip", kv[1]);
+        }
+    }
+
     /* The doc-link scope (doclink.h): what other files' doc-comment
      * references resolve against -- namespaces, usings, type and member
      * declarations -- without line numbers, so a body edit keeps it. A

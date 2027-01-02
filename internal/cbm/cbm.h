@@ -486,6 +486,11 @@ bool cbm_py_grpc_server_base(const char *qn);
  * class, and carries none. */
 #define CBM_PROP_TEST_FIXTURE "test_fixture"
 
+/* extra_props key of a Python module: the names it binds by imports that may have
+ * no IMPORTS edge (extract_imports.c, py_note_import_paths), "name=path|" for
+ * each, and "*|" first for a star import. */
+#define CBM_PROP_IMPORT_PATHS "import_paths"
+
 /* extra_props key of a C++/CUDA class with a base clause of which no base
  * could be read (a macro, decltype, a dependent `typename`, a parse error),
  * value "true". Without it, a class that records no bases has none. */

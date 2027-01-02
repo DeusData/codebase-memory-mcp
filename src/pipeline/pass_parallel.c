@@ -4449,6 +4449,10 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                                    rc->project_name, rel)) ||
             /* MUST match pass_calls.c exactly. */
             (lang == CBM_LANG_PYTHON &&
+             cbm_python_import_leads_elsewhere(&result->imports, call->callee_name, &res,
+                                               rc->main_gbuf, rc->project_name, rel)) ||
+            /* MUST match pass_calls.c exactly. */
+            (lang == CBM_LANG_PYTHON &&
              cbm_pipeline_python_module_has_no_method(&lsp_index, &result->resolved_calls, call,
                                                       &res, rc->registry)) ||
             cbm_suppress_external_import_shadow(call->callee_name, res.strategy, &result->imports,

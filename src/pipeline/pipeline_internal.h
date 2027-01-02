@@ -1458,6 +1458,18 @@ bool cbm_python_import_binding_contradicts(const CBMImportArray *imports, const 
                                            const char *resolved_qn, const cbm_gbuf_t *gbuf,
                                            const char *project_name, const char *rel_path);
 
+/* True when `res` is a guess by the call's last name, the callee's first name is
+ * bound by a Python import that the project holds (its IMPORTS edges), and what
+ * the call reads through it is known and is another place: `sql.select()` with
+ * `sql` a module of the project that takes `select` from a library, or
+ * `settings.KEY.strip()` onto a module's function. False where the graph cannot
+ * tell, and for a method called on a value, which the value's type decides.
+ * cbm_python_import_binding_contradicts judges the imports the project does not
+ * hold. */
+bool cbm_python_import_leads_elsewhere(const CBMImportArray *imports, const char *callee_name,
+                                       const cbm_resolution_t *res, const cbm_gbuf_t *gbuf,
+                                       const char *project_name, const char *rel_path);
+
 /* #1128: true when a JS/TS-family member call resolved by `same_module` only
  * through the lookup that drops its receiver (`resolved_qn` does not end in the
  * whole callee), while that receiver is bound to an import of the file
@@ -3051,8 +3063,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      member belongs to that member (extract_unified.c). An index built before
  *      names the last member of that name, or the file, as the caller, so it
  *      rebuilds once on upgrade.
+ *  106: Python: a call through a name imported from the project no longer leads to
+ *      a definition that the import does not reach
+ *      (cbm_python_import_leads_elsewhere), and the Module node lists the imports
+ *      that may have no edge (import_paths). An index built before keeps such edges
+ *      and lacks the list until every file is resolved again, so it rebuilds once
+ *      on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 105 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 106 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
