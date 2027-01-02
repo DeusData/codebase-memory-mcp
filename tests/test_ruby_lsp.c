@@ -1163,6 +1163,93 @@ TEST(rubylsp_rescue_and_for_rebind_local) {
     PASS();
 }
 
+/* Pattern matching binds locals too: `=> name`, the `{name:}` shorthand,
+ * array, find and splat patterns, and the one-line `=>` / `in` forms. A
+ * pinned `^a` only reads `a`, so it keeps its type. */
+TEST(rubylsp_pattern_match_rebinds_local) {
+    const char *src = "class Foo\n"
+                      "  def bar\n"
+                      "    1\n"
+                      "  end\n"
+                      "end\n"
+                      "class Worker\n"
+                      "  def as_name(v)\n"
+                      "    a = Foo.new\n"
+                      "    case v\n"
+                      "    in Integer => a\n"
+                      "      a.bar\n"
+                      "    end\n"
+                      "  end\n"
+                      "  def hash_short(v)\n"
+                      "    name = Foo.new\n"
+                      "    case v\n"
+                      "    in {name:}\n"
+                      "      name.bar\n"
+                      "    end\n"
+                      "  end\n"
+                      "  def hash_value(v)\n"
+                      "    a = Foo.new\n"
+                      "    opts = Foo.new\n"
+                      "    case v\n"
+                      "    in {k: a, **opts}\n"
+                      "      a.bar\n"
+                      "      opts.bar\n"
+                      "    end\n"
+                      "  end\n"
+                      "  def array(v)\n"
+                      "    a = Foo.new\n"
+                      "    rest = Foo.new\n"
+                      "    case v\n"
+                      "    in [a, *rest]\n"
+                      "      a.bar\n"
+                      "      rest.bar\n"
+                      "    end\n"
+                      "  end\n"
+                      "  def find(v)\n"
+                      "    a = Foo.new\n"
+                      "    case v\n"
+                      "    in [*, a, *]\n"
+                      "      a.bar\n"
+                      "    end\n"
+                      "  end\n"
+                      "  def one_line(v)\n"
+                      "    a = Foo.new\n"
+                      "    b = Foo.new\n"
+                      "    v => [a]\n"
+                      "    a.bar\n"
+                      "    v in {b:}\n"
+                      "    b.bar\n"
+                      "  end\n"
+                      "  def pinned(v)\n"
+                      "    a = Foo.new\n"
+                      "    case v\n"
+                      "    in ^a\n"
+                      "      a.bar\n"
+                      "    end\n"
+                      "  end\n"
+                      "end\n";
+    CBMFileResult *r = extract_ruby(src);
+    ASSERT(r);
+    static const char *const rebound[] = {"as_name", "hash_short", "hash_value",
+                                          "array",   "find",       "one_line"};
+    bool bad = count_resolved_exact(r, "test.main.Worker.pinned", "test.main.Foo.bar") != 1;
+    char caller[64];
+    for (size_t i = 0; i < sizeof(rebound) / sizeof(rebound[0]); i++) {
+        snprintf(caller, sizeof(caller), "test.main.Worker.%s", rebound[i]);
+        if (count_resolved_exact(r, caller, "test.main.Foo.bar") != 0)
+            bad = true;
+    }
+    if (bad)
+        dump_resolved(r);
+    for (size_t i = 0; i < sizeof(rebound) / sizeof(rebound[0]); i++) {
+        snprintf(caller, sizeof(caller), "test.main.Worker.%s", rebound[i]);
+        ASSERT(count_resolved_exact(r, caller, "test.main.Foo.bar") == 0);
+    }
+    ASSERT(count_resolved_exact(r, "test.main.Worker.pinned", "test.main.Foo.bar") == 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Reassigning a typed local to anything the resolver cannot type must drop
  * the old type. `a = Foo.new; a = x; a.bar` is NOT a call on Foo. Covers
  * plain reassignment, multiple assignment, `||=` and other compound forms. */
@@ -2570,6 +2657,7 @@ void suite_ruby_lsp(void) {
     RUN_TEST(rubylsp_block_param_shadows_local);
     RUN_TEST(rubylsp_untyped_reassignment_drops_type);
     RUN_TEST(rubylsp_rescue_and_for_rebind_local);
+    RUN_TEST(rubylsp_pattern_match_rebinds_local);
     RUN_TEST(rubylsp_send_no_edge);
     RUN_TEST(rubylsp_dynamic_dispatch_family_no_edge);
     RUN_TEST(rubylsp_self_rebinding_blocks_no_edge);
