@@ -496,13 +496,15 @@ TEST(py_protocols_annotations_mean_what_the_file_imports) {
 /* A call of an `async def` gives a coroutine. It stands for a plain def only where
  * that one may hand out an awaitable, and the other way round; what is awaited
  * has to fit too. An `async def` that yields hands out its iterator itself. A name
- * that is not known (`Pending`) may stand for an awaitable, unless both give it. */
+ * that is not known (`Pending`) may stand for an awaitable, unless both give it or
+ * it is a type variable. */
 TEST(py_protocols_async_against_a_plain_def) {
     static const pyp_file_t files[] = {
         {"ports.py",
          "from collections.abc import AsyncIterator, Awaitable, Coroutine, Iterable\n"
-         "from typing import Any, Optional, Protocol\n\n"
-         "from weblib import Pending, Response\n\n\n"
+         "from typing import Any, Optional, Protocol, TypeVar\n\n"
+         "from weblib import Pending, Response\n\n"
+         "T = TypeVar('T')\n_T_co = TypeVar('_T_co', covariant=True)\n\n\n"
          "class IteratorConfig: ...\n\n\n"
          "class Source(Protocol):\n    def rows(self) -> Iterable[int]: ...\n\n\n"
          "class Setup(Protocol):\n    def config(self) -> IteratorConfig: ...\n\n\n"
@@ -514,6 +516,9 @@ TEST(py_protocols_async_against_a_plain_def) {
          "class Stream(Protocol):\n    def items(self) -> AsyncIterator[int]: ...\n\n\n"
          "class Fetcher(Protocol):\n    def get(self) -> Response: ...\n\n\n"
          "class Starter(Protocol):\n    def begin(self) -> Pending: ...\n\n\n"
+         "class Keeps(Protocol[T]):\n    def keep(self) -> T: ...\n\n\n"
+         "class Pulls(Protocol[_T_co]):\n    def pull(self) -> _T_co: ...\n\n\n"
+         "class Makes[Made](Protocol):\n    def make(self) -> Made: ...\n\n\n"
          "class Later(Protocol):\n    async def total(self) -> int: ...\n"},
         {"jobs.py", "from collections.abc import AsyncIterator, Awaitable, Coroutine, Iterable\n"
                     "from typing import Any\n\n"
@@ -528,11 +533,17 @@ TEST(py_protocols_async_against_a_plain_def) {
                     "    async def size(self) -> int: ...\n\n"
                     "    async def get(self) -> Response: ...\n\n"
                     "    async def begin(self) -> int: ...\n\n"
+                    "    async def keep(self) -> int: ...\n\n"
+                    "    async def pull(self) -> int: ...\n\n"
+                    "    async def make(self) -> int: ...\n\n"
                     "    async def items(self) -> AsyncIterator[int]:\n        yield 1\n\n\n"
                     "class TextJob:\n"
                     "    async def ready(self) -> str: ...\n\n"
                     "    async def start(self) -> str: ...\n\n\n"
-                    "class PlainRows:\n    def rows(self) -> Iterable[int]: ...\n\n\n"
+                    "class PlainRows:\n    def rows(self) -> Iterable[int]: ...\n\n"
+                    "    def keep(self) -> int: ...\n\n"
+                    "    def pull(self) -> int: ...\n\n"
+                    "    def make(self) -> int: ...\n\n\n"
                     "class Handed:\n"
                     "    def total(self) -> Coroutine[Any, Any, int]: ...\n\n\n"
                     "class HandedText:\n    def total(self) -> Awaitable[str]: ...\n\n\n"
@@ -545,6 +556,9 @@ TEST(py_protocols_async_against_a_plain_def) {
                             "IMPLEMENTS jobs.AsyncJob>ports.Stream\n"
                             "IMPLEMENTS jobs.AsyncJob>ports.Waits\n"
                             "IMPLEMENTS jobs.Handed>ports.Later\n"
+                            "IMPLEMENTS jobs.PlainRows>ports.Keeps\n"
+                            "IMPLEMENTS jobs.PlainRows>ports.Makes\n"
+                            "IMPLEMENTS jobs.PlainRows>ports.Pulls\n"
                             "IMPLEMENTS jobs.PlainRows>ports.Source\n"
                             "OVERRIDE jobs.AsyncJob.begin>ports.Starter.begin\n"
                             "OVERRIDE jobs.AsyncJob.fetch>ports.Maybe.fetch\n"
@@ -553,6 +567,9 @@ TEST(py_protocols_async_against_a_plain_def) {
                             "OVERRIDE jobs.AsyncJob.size>ports.Loose.size\n"
                             "OVERRIDE jobs.AsyncJob.start>ports.Runs.start\n"
                             "OVERRIDE jobs.Handed.total>ports.Later.total\n"
+                            "OVERRIDE jobs.PlainRows.keep>ports.Keeps.keep\n"
+                            "OVERRIDE jobs.PlainRows.make>ports.Makes.make\n"
+                            "OVERRIDE jobs.PlainRows.pull>ports.Pulls.pull\n"
                             "OVERRIDE jobs.PlainRows.rows>ports.Source.rows\n");
     PASS();
 }

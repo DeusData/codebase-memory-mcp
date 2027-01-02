@@ -1013,14 +1013,23 @@ static pp_type_t pp_unwrap(pp_type_t t) {
 }
 
 /* Whether a type text names a type variable: a type parameter of its class, or,
- * inside brackets, an all-capital name that is no class of the project. */
+ * inside brackets, an all-capital name (`KT`, `T_co`) that is no class of the
+ * project. */
 static bool pp_is_type_variable(cbm_py_protocols_t *pp, int at, const char *name, size_t n,
                                 bool bracketed) {
     if (pp_find_class(pp, at, pp->classes[at].qn_len, name, n) >= 0) {
         return false;
     }
+    static const char *const variance[] = {"_co", "_contra"};
+    size_t stem = n;
+    for (size_t i = 0; i < sizeof(variance) / sizeof(variance[0]); i++) {
+        size_t len = strlen(variance[i]);
+        if (n > len && memcmp(name + n - len, variance[i], len) == 0) {
+            stem = n - len;
+        }
+    }
     bool capital = bracketed;
-    for (size_t i = 0; capital && i < n; i++) {
+    for (size_t i = 0; capital && i < stem; i++) {
         capital = name[i] == '_' || (name[i] >= 'A' && name[i] <= 'Z');
     }
     if (capital) {
@@ -1313,8 +1322,9 @@ static bool pp_is_awaitable(pp_type_t t, pp_type_t *result) {
 }
 
 /* Whether the plain def's result may be an awaitable although it does not say so.
- * A name that is not known may stand for one, but not the one that the
- * `async def` gives too: then the two are twins, one of them blocking. */
+ * A name that is not known may stand for one, but not a type variable, and not the
+ * name that the `async def` gives too: then the two are twins, one of them
+ * blocking. */
 static bool pp_may_be_awaitable(cbm_py_protocols_t *pp, pp_type_t plain, pp_type_t awaited) {
     static const char *const never[] = {"Self",
                                         "Type",
@@ -1347,7 +1357,7 @@ static bool pp_may_be_awaitable(cbm_py_protocols_t *pp, pp_type_t plain, pp_type
     bool twin = n == awaited_len && memcmp(head, awaited_head, n) == 0;
     const char *const *members = pp_outer_members(head, n); /* `Iterable`: no coroutine has them */
     return !twin && pp_builtin(head, n) < 0 && !(members && *members) &&
-           !pp_is_one_of(head, n, never);
+           !pp_is_one_of(head, n, never) && !pp_is_type_variable(pp, plain.at, head, n, true);
 }
 
 /* Whether a plain def with the result `plain` and an `async def` with the result
