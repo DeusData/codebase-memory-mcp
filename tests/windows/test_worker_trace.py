@@ -11,7 +11,8 @@ from test_daemon_stability import SetupFailure, read_cleanup_trace, trace_deadli
 
 class WorkerTraceTest(unittest.TestCase):
     def test_worker_cleanup_race_preserves_trace_and_retries(self):
-        for winerror in (5, 32):
+        # None: open() goes through the C runtime, which passes on only errno 13.
+        for winerror in (None, 5, 32):
             with self.subTest(winerror=winerror), tempfile.TemporaryDirectory() as cache:
                 Path(cache, "logs").mkdir()
                 worker = str(Path(cache, "logs", ".worker-log-fixture"))
@@ -54,7 +55,9 @@ class WorkerTraceTest(unittest.TestCase):
 
             def read(path, *args, **kwargs):
                 if path == worker:
-                    raise PermissionError(13, "Permission denied", worker)
+                    refused = PermissionError(13, "A required privilege is not held", worker)
+                    refused.winerror = 1314
+                    raise refused
                 return real_open(path, *args, **kwargs)
 
             with mock.patch("builtins.open", side_effect=read):
@@ -62,7 +65,7 @@ class WorkerTraceTest(unittest.TestCase):
                     read_cleanup_trace(stderr, cache, {})
 
     def test_worker_log_still_unreadable_at_deadline_is_red(self):
-        for winerror in (5, 32):
+        for winerror in (None, 5, 32):
             with self.subTest(winerror=winerror), tempfile.TemporaryDirectory() as cache:
                 Path(cache, "logs").mkdir()
                 worker = str(Path(cache, "logs", ".worker-log-fixture"))
