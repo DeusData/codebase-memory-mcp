@@ -1109,8 +1109,8 @@ typedef struct {
     unsigned kind : 8;          // CBMUsageKind: ordinary USAGE or explicit callable reference
     unsigned source_origin : 8; // CBMSourceOrigin: raw source or C-family preprocessed buffer
     unsigned may_be_call_reference : 1; // syntactic candidate; exact LSP proof may upgrade its edge
-    unsigned semantic_reference_blocked
-        : 1; // lexical evidence blocks only unproven textual fallback
+    unsigned
+        semantic_reference_blocked : 1; // lexical evidence blocks only unproven textual fallback
     unsigned semantic_reference_local_shadow : 1; // blocker belongs to a non-module lexical scope
     unsigned is_member_access : 1; // token is the member half of a selector/attribute
                                    // (Go x.f — field_identifier). The extractor strips
