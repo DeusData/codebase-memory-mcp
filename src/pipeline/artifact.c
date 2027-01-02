@@ -458,7 +458,8 @@ static bool git_commit_exists(const char *repo_path, const char *commit) {
  * never written on Windows.) */
 static bool tree_clean_for_reconcile(const char *repo_path) {
     /* Tracked (staged + unstaged) changes vs HEAD, excluding .codebase-memory. */
-    if (!git_run_ok(repo_path, "diff --quiet HEAD -- . \":(exclude).codebase-memory\"")) {
+    if (!git_run_ok(repo_path,
+                    "diff --no-ext-diff --quiet HEAD -- . \":(exclude).codebase-memory\"")) {
         return false;
     }
     /* Untracked (non-ignored) files outside .codebase-memory. */

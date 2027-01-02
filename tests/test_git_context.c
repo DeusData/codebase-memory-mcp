@@ -1090,6 +1090,93 @@ TEST(git_snapshot_reports_head_and_dirty_state_read_only) {
 #endif
 }
 
+/* A project can hold the inside of a git folder as ordinary files, for example
+ * the fixtures of a git tool. Such a folder is content of the project, and its
+ * HEAD and branch must not be reported as if it were a checkout, also when its
+ * config names a working tree, as the git folder of a submodule does. */
+TEST(copied_git_folder_is_not_a_checkout) {
+#ifdef _WIN32
+    SKIP_PLATFORM("needs system(git) to build the fixture");
+#else
+    char *tmp = th_mktempdir("cbm_gitctx_bare");
+    ASSERT_NOT_NULL(tmp);
+    if (make_git_repo(tmp) != 0 || git_run(tmp, "clone -q --bare . fixture") != 0 ||
+        git_run(tmp, "--git-dir=fixture config core.bare false") != 0 ||
+        git_run(tmp, "--git-dir=fixture config core.worktree ..") != 0) {
+        th_rmtree(tmp);
+        SKIP_PLATFORM("git not available");
+    }
+    cbm_git_context_t repo = {0};
+    cbm_git_context_t fixture = {0};
+    int repo_rc = cbm_git_context_resolve(tmp, &repo);
+    int fixture_rc = cbm_git_context_resolve(TH_PATH(tmp, "fixture"), &fixture);
+    bool repo_is_git = repo.is_git;
+    bool fixture_is_git = fixture.is_git;
+    cbm_git_context_free(&repo);
+    cbm_git_context_free(&fixture);
+    th_rmtree(tmp);
+
+    ASSERT_EQ(repo_rc, 0);
+    ASSERT_EQ(fixture_rc, 0);
+    ASSERT_TRUE(repo_is_git);
+    ASSERT_FALSE(fixture_is_git);
+    PASS();
+#endif
+}
+
+#ifndef _WIN32
+/* First output line of `git -C dir config --get key` as a cbm git child. */
+static bool child_config_is(const char *dir, const char *key, const char *expected) {
+    char cmd[CBM_SZ_1K];
+    char line[CBM_SZ_256] = "";
+    snprintf(cmd, sizeof(cmd), "git -C \"%s\" config --get %s", dir, key);
+    FILE *fp = cbm_popen_git(cmd);
+    if (!fp) {
+        return false;
+    }
+    if (!fgets(line, sizeof(line), fp)) {
+        line[0] = '\0';
+    }
+    (void)cbm_pclose(fp);
+    line[strcspn(line, "\r\n")] = '\0';
+    return strcmp(line, expected) == 0;
+}
+#endif
+
+/* cbm reads what git prints, so its children run with fixed settings: with
+ * log.showSignature, for example, `git log` prints extra lines between the
+ * commits. Neither the repository nor an inherited GIT_CONFIG_KEY_<n> may
+ * replace them, and every other setting stays as configured. */
+TEST(git_child_settings_do_not_depend_on_the_repository) {
+#ifdef _WIN32
+    SKIP_PLATFORM("needs system(git) to build the fixture");
+#else
+    char *tmp = th_mktempdir("cbm_gitctx_settings");
+    ASSERT_NOT_NULL(tmp);
+    if (make_git_repo(tmp) != 0 || git_run(tmp, "config log.showSignature true") != 0 ||
+        git_run(tmp, "config core.fsmonitor true") != 0 ||
+        git_run(tmp, "config diff.autoRefreshIndex true") != 0) {
+        th_rmtree(tmp);
+        SKIP_PLATFORM("git not available");
+    }
+    (void)cbm_setenv("GIT_CONFIG_KEY_0", "user.name", 1);
+    (void)cbm_setenv("GIT_CONFIG_VALUE_0", "Inherited", 1);
+    bool signature = child_config_is(tmp, "log.showSignature", "false");
+    bool monitor = child_config_is(tmp, "core.fsmonitor", "false");
+    bool refresh = child_config_is(tmp, "diff.autoRefreshIndex", "false");
+    bool name = child_config_is(tmp, "user.name", "Test");
+    (void)cbm_unsetenv("GIT_CONFIG_KEY_0");
+    (void)cbm_unsetenv("GIT_CONFIG_VALUE_0");
+    th_rmtree(tmp);
+
+    ASSERT_TRUE(signature);
+    ASSERT_TRUE(monitor);
+    ASSERT_TRUE(refresh);
+    ASSERT_TRUE(name);
+    PASS();
+#endif
+}
+
 /* ── Suite ──────────────────────────────────────────────────────── */
 
 SUITE(git_context) {
@@ -1112,4 +1199,6 @@ SUITE(git_context) {
     RUN_TEST(worktree_status_unavailable_non_repo);
     RUN_TEST(worktree_status_never_writes_the_index);
     RUN_TEST(git_snapshot_reports_head_and_dirty_state_read_only);
+    RUN_TEST(copied_git_folder_is_not_a_checkout);
+    RUN_TEST(git_child_settings_do_not_depend_on_the_repository);
 }

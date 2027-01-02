@@ -2118,13 +2118,17 @@ static void gitenv_leave(gitenv_snapshot_t *snap) {
     unsetenv("CBM_GITENV_KEEP");
 }
 
-/* exit 0: no git repo-local var is set and CBM_GITENV_KEEP=kept; exit 3: a git
- * var leaked; exit 4: the unrelated variable was lost. */
+/* exit 0: no git repo-local var of the parent arrives and CBM_GITENV_KEEP=kept;
+ * exit 3: a git var leaked; exit 4: the unrelated variable was lost.
+ * GIT_CONFIG_COUNT is the one a git child does have: it announces the settings
+ * every git child runs with, so it must be set, but not to the parent's value. */
 static void gitenv_probe_script(char *buf, size_t cap) {
     size_t n = (size_t)snprintf(buf, cap, "[ \"$CBM_GITENV_KEEP\" = kept ] || exit 4;");
     for (int i = 0; i < CBM_GIT_REPO_ENV_VAR_COUNT && n < cap; i++) {
-        n += (size_t)snprintf(buf + n, cap - n, " [ -z \"${%s+x}\" ] || exit 3;",
-                              cbm_git_repo_env_vars[i]);
+        const char *absent = " [ -z \"${%s+x}\" ] || exit 3;";
+        const char *replaced = " [ \"${%s:-/cbm-decoy-repo}\" != /cbm-decoy-repo ] || exit 3;";
+        bool own = strcmp(cbm_git_repo_env_vars[i], "GIT_CONFIG_COUNT") == 0;
+        n += (size_t)snprintf(buf + n, cap - n, own ? replaced : absent, cbm_git_repo_env_vars[i]);
     }
     if (n < cap) {
         (void)snprintf(buf + n, cap - n, " exit 0");
