@@ -4856,6 +4856,15 @@ static bool pxc_is_py_external(const CBMResolvedCall *rc) {
     return rc->strategy && strcmp(rc->strategy, "py_external_receiver") == 0;
 }
 
+/* A PHP static call on a class the resolver found no method for (php_lsp.c). */
+static bool pxc_is_php_static_unindexed(const CBMResolvedCall *rc) {
+    return rc->strategy && strcmp(rc->strategy, "php_static_unindexed") == 0;
+}
+
+static bool pxc_is_not_php_static_unindexed(const CBMResolvedCall *rc) {
+    return !pxc_is_php_static_unindexed(rc);
+}
+
 static char *pxc_occurrence_key(CBMArena *keys, const CBMResolvedCall *rc) {
     return cbm_arena_sprintf(keys, "%u\x1f%s\x1f%u:%u\x1f%u", (unsigned)rc->kind, rc->caller_qn,
                              rc->site_start_byte, rc->site_end_byte, (unsigned)rc->source_origin);
@@ -4881,6 +4890,10 @@ static char *pxc_occurrence_key(CBMArena *keys, const CBMResolvedCall *rc) {
  * `httpx.Client()` for the installed library's, as it does not see the package.
  * The cross pass sees it and answers `client.get(url)` with the project's method;
  * that row, or the external one again, is then the only evidence.
+ *
+ * #1186: the per-file pass does not see the class of `User::findBySlug()` in
+ * another file and reports its method as unindexed. Where the cross pass finds
+ * the method, on a trait of the class for one, that report no longer holds.
  *
  * Drops the rows of `dst_calls` that `stale` accepts at an occurrence where
  * `src_out` has a row that `evidence` accepts. One hash pass per side keeps this
@@ -4963,6 +4976,8 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
     pxc_drop_superseded(&keys, dst_calls, src_out, pxc_is_kt_any_placeholder, pxc_is_not_kt_any);
     pxc_drop_superseded(&keys, dst_calls, src_out, pxc_is_any_row, pxc_is_reexport);
     pxc_drop_superseded(&keys, dst_calls, src_out, pxc_is_py_external, pxc_is_any_row);
+    pxc_drop_superseded(&keys, dst_calls, src_out, pxc_is_php_static_unindexed,
+                        pxc_is_not_php_static_unindexed);
 
     for (int i = 0; i < dst_calls->count; i++) {
         const CBMResolvedCall *rc = &dst_calls->items[i];

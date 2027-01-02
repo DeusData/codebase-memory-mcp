@@ -37,6 +37,7 @@ enum { REG_MAX_CANDIDATES = 256 };
 #include "foundation/mem_core.h"
 #include "foundation/platform.h"
 #include "helpers.h"      /* cbm_is_test_file */
+#include "lsp/lsp_work.h" /* CBM_LSP_WORK: a counter in test builds only */
 #include "callable_sig.h" /* cbm_qn_callable_base_len_named: overloads share the name key */
 #include "yyjson/yyjson.h"
 
@@ -7226,6 +7227,90 @@ static const char *member_named(const cbm_registry_t *r, const char *owner, cons
     bool value = !registry_label_is_callable(label) ||
                  (!call && strcmp(cbm_registry_value_target(r, key), key) != 0);
     return value != call ? key : NULL;
+}
+
+/* A type without a graph node counts: nothing says it is another language's. */
+static bool is_php_or_unknown(const cbm_gbuf_node_t *node) {
+    return !node || !node->file_path ||
+           cbm_language_for_filename(path_basename(node->file_path)) == CBM_LANG_PHP;
+}
+
+/* The next PHP type named `name`; *at walks the name's definitions. */
+static const char *next_php_type(const cbm_registry_t *r, const cbm_gbuf_t *gb, const char *name,
+                                 int *at, const cbm_gbuf_node_t **node) {
+    const char **qns = NULL;
+    int count = 0;
+    cbm_registry_find_by_name(r, name, &qns, &count);
+    while (*at < count) {
+        const char *qn = qns[(*at)++];
+        if (!cbm_label_is_type_like(cbm_registry_label_of(r, qn))) {
+            continue;
+        }
+        CBM_LSP_WORK(1);
+        *node = gb ? cbm_gbuf_find_by_qn(gb, qn) : NULL;
+        if (is_php_or_unknown(*node)) {
+            return qn;
+        }
+    }
+    return NULL;
+}
+
+bool cbm_registry_php_class_outside(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                    const char *class_name) {
+    if (!r || !class_name || !class_name[0]) {
+        return false;
+    }
+    const cbm_gbuf_node_t *node = NULL;
+    int at = 0;
+    bool known = false;
+    while (next_php_type(r, gb, class_name, &at, &node) != NULL) {
+        known = true;
+        /* The parent is the first of the bases; its name may be qualified. */
+        const char *bases = node && node->properties_json
+                                ? strstr(node->properties_json, "\"base_classes\":[")
+                                : NULL;
+        bases = bases ? strchr(bases, '[') : NULL;
+        char base[CBM_SZ_256];
+        if (!next_base_class(&bases, base, sizeof(base)) || !base[0]) {
+            return false;
+        }
+        const char *parent = strrchr(base, '\\');
+        const cbm_gbuf_node_t *parent_node = NULL;
+        int parent_at = 0;
+        if (next_php_type(r, gb, parent ? parent + SKIP_ONE : base, &parent_at, &parent_node)) {
+            return false;
+        }
+    }
+    /* PHP reads class names without case: one in lower case that no class has
+     * may be a class of the project, written that way. */
+    return known || !islower((unsigned char)class_name[0]);
+}
+
+bool cbm_registry_php_class_declares(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                     const char *class_name, const char *method) {
+    const char **qns = NULL;
+    int count = 0;
+    cbm_registry_find_by_name(r, method, &qns, &count);
+    size_t name_len = strlen(class_name);
+    for (int i = 0; i < count; i++) {
+        CBM_LSP_WORK(1);
+        const char *dot = strrchr(qns[i], '.');
+        size_t len = dot ? (size_t)(dot - qns[i]) : 0;
+        char owner[CBM_SZ_512];
+        if (len <= name_len || len >= sizeof(owner) ||
+            dot[-(ptrdiff_t)name_len - SKIP_ONE] != '.' ||
+            strncmp(dot - name_len, class_name, name_len) != 0) {
+            continue;
+        }
+        memcpy(owner, qns[i], len);
+        owner[len] = '\0';
+        const cbm_gbuf_node_t *node = gb ? cbm_gbuf_find_by_qn(gb, owner) : NULL;
+        if (cbm_label_is_type_like(cbm_registry_label_of(r, owner)) && is_php_or_unknown(node) &&
+            member_named(r, owner, method, true)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 cbm_resolution_t cbm_registry_resolve_own_member(const cbm_registry_t *r, const cbm_gbuf_t *gb,

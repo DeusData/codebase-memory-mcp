@@ -3800,6 +3800,31 @@ static void vb6_flag_local_bindings(CBMExtractCtx *ctx, WalkState *state) {
     }
 }
 
+/* A parameter or a local that hides an imported constant is not that constant
+ * (#1147): the URL that names it is dropped. */
+static void drop_hidden_url_refs(CBMExtractCtx *ctx, const WalkState *state) {
+    for (int i = 0; i < ctx->result->call_url_refs.count; i++) {
+        CBMCallUrlRef *ref = &ctx->result->call_url_refs.items[i];
+        if (ref->call_index < (uint32_t)state->call_start_index) {
+            continue;
+        }
+        uint32_t pos = ctx->result->calls.items[ref->call_index].site_start_byte;
+        const char *p = ref->url;
+        while (p && (p = strstr(p, "{@")) != NULL) {
+            p += PAIR_LEN;
+            const char *name = cbm_arena_strndup(ctx->arena, p, strcspn(p, ".}"));
+            const CBMLexicalScope *scope =
+                name ? lexical_binding_scope_at(state, lexical_scope_at(state, pos), name, pos,
+                                                false)
+                     : NULL;
+            if (scope && scope->kind != CBM_LEXICAL_SCOPE_MODULE) {
+                ref->url = NULL;
+                break;
+            }
+        }
+    }
+}
+
 /* `Part` of `<Ns.Part />` is no name of the file, so none that the file binds is meant. Only
  * such a use is marked before the bindings are looked up (handle_usages). */
 static bool usage_is_element_part(const CBMUsage *usage) {
@@ -3822,6 +3847,7 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
             }
         } else {
             flag_js_locally_bound_callees(ctx, state);
+            drop_hidden_url_refs(ctx, state);
         }
     }
     for (int i = state->usage_start_index; i < ctx->result->usages.count; i++) {

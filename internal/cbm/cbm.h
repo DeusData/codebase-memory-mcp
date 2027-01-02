@@ -497,6 +497,13 @@ bool cbm_py_grpc_server_base(const char *qn);
  * (cbm_cpp_suppress_bare_method_call keeps every edge it touches). */
 #define CBM_PROP_PARSE_UNCERTAIN "parse_uncertain"
 
+/* extra_props key of a module-level JS/TS constant that holds a URL or path, or
+ * an object literal of them: "<member>=<url>" entries, one space apart, the
+ * member empty for a plain string ("=/api/orders"; "USER=/api/users/me
+ * NESTED.DEEP=/api/deep"). A call in a file that imports the constant takes
+ * its URL from here (#1147). */
+#define CBM_PROP_URL_CONSTANTS "url_constants"
+
 /* `props` (a NULL-terminated key, value list, or NULL) with the pair `key`,
  * `value` added at its end, in `a`; `props` itself when the arena is full. */
 const char **cbm_props_with_pair(CBMArena *a, const char **props, const char *key,
@@ -609,8 +616,8 @@ typedef struct {
     const char *callee_name;       // raw callee text ("pkg.Func", "foo")
     const char *enclosing_func_qn; // QN of enclosing function (or module QN)
     const char *first_string_arg;  // first string literal argument (URL, topic, key) or NULL
-    const char *http_method;       // literal HTTP verb from JS/TS options object, or NULL; of a
-                                   // mux_route call its methods, comma-separated, NULL for any
+    const char *http_method;       // HTTP verb from JS/TS options or a Java request, or NULL;
+                                   // for mux_route, comma-separated methods, NULL for any
     const char *second_arg_name;   // second argument identifier (handler ref) or NULL
     /* First arg_count captured arguments, arena-allocated on first capture;
      * NULL when arg_count == 0. Was an inline args[CBM_MAX_CALL_ARGS] (256 of
@@ -770,6 +777,21 @@ typedef struct {
     int count;
     int cap;
 } CBMVbCallReceiverArray;
+
+/* JS/TS: the folded URL of a call that names an imported constant, each such
+ * constant as "{@NAME}" or "{@NAME.KEY}": `${base()}/${API.USER}` is
+ * "{}/{@API.USER}" (#1147). The resolve passes fill it in once every file's
+ * constants are known (cbm_url_fold_resolve_refs). In call-index order. */
+typedef struct {
+    uint32_t call_index; // index into the file result's calls
+    const char *url;     // NULL when a local binding hides an imported name
+} CBMCallUrlRef;
+
+typedef struct {
+    CBMCallUrlRef *items;
+    int count;
+    int cap;
+} CBMCallUrlRefArray;
 
 // Syntax-specific import kinds. PHP's `use function` / `use const` name
 // namespace members and must never be mapped to a class file (#1186).
@@ -1525,6 +1547,7 @@ typedef struct CBMFileResult {
     CBMDefArray defs;
     CBMCallArray calls;
     CBMVbCallReceiverArray vb_call_receivers; // VB.NET only; keyed by calls index
+    CBMCallUrlRefArray call_url_refs;         // JS/TS only; keyed by calls index
     CBMVbUsageMemberArray vb_usage_members;   // VB.NET only; keyed by usages index
     CBMVbRwMemberArray vb_rw_members;         // VB.NET only; keyed by rw index
     CBMImportArray imports;
@@ -1777,6 +1800,10 @@ typedef struct {
     EFCache ef_cache;                            // enclosing function cache
     const char *enclosing_class_qn;              // for nested class QN computation
     CBMStringConstantMap string_constants;       // module-level NAME = "value" pairs
+    bool fold_import_refs;                       // cbm_url_fold_import_ref is folding
+    bool fold_import_ref_seen;                   // ... and met an imported name
+    void *fold_import_names;                     // the import names by name (extract_url_fold.c),
+                                                 // NULL until a URL asks; in `scratch`
     const CBMMacroTable *macro_table;            // ObjectScript $$$macro table (NULL if none)
     const CBMReturnTypeTable *return_type_table; // ObjectScript method return types (NULL if none)
     /* Set by extract_class_variables around its extract_var_names calls, so a
@@ -1859,6 +1886,10 @@ typedef struct {
      * (extract_defs.c php_names_at); NULL until a class uses a trait;
      * allocated in `scratch`. */
     void *php_names;
+    /* Python: the calls that register on a router with a prefix (helpers.c
+     * cbm_py_router_route_path), NULL until a route call asks; allocated in
+     * `scratch` and tied to the `source` it was built for. */
+    void *py_router_calls;
     /* JS/TS: the file's top-level constants as base URLs (extract_defs.c
      * js_base_consts), NULL until the first axios client asks. */
     struct CBMHashTable *js_base_consts;
@@ -2238,6 +2269,14 @@ void cbm_calls_push(CBMCallArray *arr, CBMArena *a, CBMCall call);
 void cbm_vb_call_receiver_push(CBMVbCallReceiverArray *arr, CBMArena *a, uint32_t call_index,
                                const char *receiver_type);
 const char *cbm_vb_call_receiver_type(const CBMFileResult *result, int call_index);
+/* The same for the URL of a JS/TS call over imported constants (CBMCallUrlRef). */
+void cbm_call_url_ref_push(CBMCallUrlRefArray *arr, CBMArena *a, uint32_t call_index,
+                           const char *url);
+const char *cbm_call_url_ref(const CBMFileResult *result, int call_index);
+/* Whether a URL is a secret itself: a webhook address, or one that carries a
+ * token or a key in its path. The caller leaves the query out. Next to the
+ * other checks for secrets, in pass_infrascan.c. */
+bool cbm_is_secret_url(const char *url);
 /* VB.NET member-evidence side arrays (CBMVbUsageMember / CBMVbRwMember):
  * record the receiver pair for the usage/rw record about to occupy the given
  * index, and read it back. Entries are pushed in increasing record-index

@@ -4593,6 +4593,142 @@ TEST(parallel_cuda_preprocessed_coordinate_collision_preserves_hidden_target) {
     return assert_cpp_like_preprocessed_collision_graph(CBM_LANG_CUDA, "cu", "cbm_cuda_origin");
 }
 
+/* #2668: none of these imports has a definition in the project. Check the
+ * exact caller and route in both passes, including two callers of one route. */
+TEST(parallel_java_http_calls_issue2668) {
+    static const char client[] =
+        "package shop;\n"
+        "import org.springframework.web.client.RestTemplate;\n"
+        "import com.acme.http.AcmeHttpClientBuilder;\n"
+        "import com.acme.cache.Lookup;\n"
+        "import com.acme.net.AcmeHttpClient;\n"
+        "import com.acme.net.HttpClientCache;\n"
+        "import com.acme.net.RestTemplateRegistry;\n"
+        "import org.springframework.boot.test.web.client.TestRestTemplate;\n"
+        "import org.springframework.security.oauth2.client.OAuth2RestTemplate;\n"
+        "import okhttp3.OkHttpClient;\n"
+        "import okhttp3.Request;\n"
+        "import okhttp3.RequestBody;\n"
+        "import okhttp3.Callback;\n"
+        "class Client {\n"
+        "  RestTemplate restTemplate;\n"
+        "  AcmeHttpClientBuilder builder;\n"
+        "  TestRestTemplate testRestTemplate;\n"
+        "  OAuth2RestTemplate oauthRestTemplate;\n"
+        "  void ofSpringTest() { testRestTemplate.getForObject(\"/v1/orders\", String.class); }\n"
+        "  void ofSpringSecurity() { oauthRestTemplate.getForObject(\"/v1/orders\", "
+        "String.class); }\n"
+        "  void ofOtherName(TestRestTemplate rest, AcmeHttpClient api) {\n"
+        "    rest.getForObject(\"/v1/rest\", String.class);\n"
+        "    api.postForObject(\"/v1/api\", null, String.class); }\n"
+        "  void ofVendor(AcmeHttpClient httpClient) {\n"
+        "    httpClient.getForObject(\"/v1/orders\", String.class); }\n"
+        "  void literal() { new RestTemplate().getForObject(\"/v1/orders\", String.class); }\n"
+        "  void concat(String b) { new RestTemplate().getForObject(b + \"/state\", String.class); "
+        "}\n"
+        "  void field() { restTemplate.getForObject(\"/v1/orders\", String.class); }\n"
+        "  void param(RestTemplate rt) { rt.getForObject(\"/v1/orders\", String.class); }\n"
+        "  void local(RestTemplate rt) { var t = rt;\n"
+        "    t.getForObject(\"/v1/orders/{id}\", String.class, \"42\"); }\n"
+        "  void wrapper() { builder.build().getForObject(\"/v1/orders\", String.class); }\n"
+        "  void inlineFormat(String b, String id) { new RestTemplate().getForObject(\n"
+        "    \"%s/orders/%s\".formatted(b, id), String.class); }\n"
+        "  void verified(String b, String id, String t) { restTemplate.getForObject(\n"
+        "    \"%s/challenges/%s/verified/%s\".formatted(b, id, t), String.class); }\n"
+        "  void formattedPost(String b, int id) { restTemplate.postForEntity(\n"
+        "    String.format(\"%s/orders/%d\", b, id), \"/payload\", String.class); }\n"
+        "  void order() throws Exception {\n"
+        "    Request r = new Request.Builder().url(\"/v1/orders\").get().build();\n"
+        "    new OkHttpClient().newCall(r).execute(); }\n"
+        "  void submit(OkHttpClient c, RequestBody body, Callback cb) {\n"
+        "    Request r = new Request.Builder().url(\"/send\").post(body).build();\n"
+        "    Request unused = new Request.Builder().url(\"/unused\").build();\n"
+        "    c.newCall(r).enqueue(cb); }\n"
+        "  void direct(OkHttpClient c) throws Exception {\n"
+        "    c.newCall(new Request.Builder().url(\"/direct\").build()).execute(); }\n"
+        "  void qualified(OkHttpClient c, RequestBody b) throws Exception {\n"
+        "    var r = new okhttp3.Request.Builder().url(\"/qualified\").method(\"PATCH\", "
+        "b).build();\n"
+        "    c.newCall(r).execute(); }\n"
+        "  void pending(OkHttpClient c) {\n"
+        "    Request r = new okhttp3.Request.Builder().url(\"/pending\").build(); c.newCall(r); }\n"
+        "  void reassigned(OkHttpClient c, Request other) throws Exception {\n"
+        "    Request r = new Request.Builder().url(\"/stale\").build();\n"
+        "    r = other; c.newCall(r).execute(); }\n"
+        "  void nestedWrite(OkHttpClient c, Request other) throws Exception {\n"
+        "    var r = new Request.Builder().url(\"/stale\").build();\n"
+        "    var copy = (r = other); c.newCall(r).execute(); }\n"
+        "  void cached(HttpClientCache httpClient, RestTemplateRegistry restTemplate) {\n"
+        "    httpClient.getForObject(\"/cached\", String.class);\n"
+        "    restTemplate.getForObject(\"/registered\", String.class); }\n"
+        "  void shadow(Lookup restTemplate, Lookup builder) {\n"
+        "    restTemplate.getForObject(\"/local\", String.class);\n"
+        "    builder.build().getForObject(\"/not-http\", String.class); }\n"
+        "  void misleading(Lookup httpClient, String id) throws Exception {\n"
+        "    var r = new Request.Builder().url(\"/wrong-client\").build();\n"
+        "    httpClient.newCall(r).execute();\n"
+        "    httpClient.getForObject(\"/cache/%s\".formatted(id), String.class); }\n"
+        "  void dynamic(String format, String id) {\n"
+        "    restTemplate.getForObject(format.formatted(id), String.class);\n"
+        "    restTemplate.getForObject(\"%s/%s\".formatted(format, id), String.class);\n"
+        "    restTemplate.getForObject(\"%s/%s?x=1\".formatted(format, id), String.class);\n"
+        "    restTemplate.getForObject(\"/bad/%s/%s\".formatted(id), String.class);\n"
+        "    restTemplate.postForObject(format, \"/body\", String.class); }\n"
+        "}\n";
+    static const struct {
+        const char *caller;
+        const char *route;
+    } expected[] = {
+        {"Client.literal", "__route__GET__/v1/orders"},
+        {"Client.concat", "__route__GET__/state"},
+        {"Client.field", "__route__GET__/v1/orders"},
+        {"Client.ofSpringTest", "__route__GET__/v1/orders"},
+        {"Client.ofSpringSecurity", "__route__GET__/v1/orders"},
+        {"Client.ofVendor", "__route__GET__/v1/orders"},
+        {"Client.ofOtherName", "__route__GET__/v1/rest"},
+        {"Client.ofOtherName", "__route__POST__/v1/api"},
+        {"Client.param", "__route__GET__/v1/orders"},
+        {"Client.local", "__route__GET__/v1/orders/{}"},
+        {"Client.wrapper", "__route__GET__/v1/orders"},
+        {"Client.inlineFormat", "__route__GET__/orders/{}"},
+        {"Client.verified", "__route__GET__/challenges/{}/verified/{}"},
+        {"Client.formattedPost", "__route__POST__/orders/{}"},
+        {"Client.order", "__route__GET__/v1/orders"},
+        {"Client.submit", "__route__POST__/send"},
+        {"Client.direct", "__route__GET__/direct"},
+        {"Client.qualified", "__route__PATCH__/qualified"},
+    };
+    char *tmp = th_mktempdir("cbm_java_http");
+    ASSERT_NOT_NULL(tmp);
+    char path[512];
+    snprintf(path, sizeof(path), "%s/Client.java", tmp);
+    ASSERT_EQ(th_write_file(path, client), 0);
+    cbm_file_info_t file = {.path = path, .rel_path = "Client.java", .language = CBM_LANG_JAVA};
+    cbm_gbuf_t *graphs[] = {run_sequential_with_lsp_cross("shop", tmp, &file, 1),
+                            run_parallel("shop", tmp, &file, 1, 1)};
+    bool ok = true;
+    for (int g = 0; g < 2; g++) {
+        cbm_gbuf_t *graph = graphs[g];
+        int total = graph ? cbm_gbuf_edge_count_by_type(graph, "HTTP_CALLS") : -1;
+        if (total != (int)(sizeof(expected) / sizeof(expected[0]))) {
+            printf("  %s: %d HTTP_CALLS\n", g ? "parallel" : "sequential", total);
+            ok = false;
+        }
+        for (size_t i = 0; graph && i < sizeof(expected) / sizeof(expected[0]); i++) {
+            if (!has_edge_from_callable_to_qn(graph, expected[i].caller, expected[i].route,
+                                              "HTTP_CALLS")) {
+                printf("  %s: missing %s -> %s\n", g ? "parallel" : "sequential",
+                       expected[i].caller, expected[i].route);
+                ok = false;
+            }
+        }
+        cbm_gbuf_free(graph);
+    }
+    th_rmtree(tmp);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 /* Exercise the fused resolver directly, independent of the file-count threshold. */
 TEST(parallel_java_nested_interface_import) {
     char *tmp = th_mktempdir("cbm_par_jnested");
@@ -7806,6 +7942,7 @@ SUITE(parallel) {
     RUN_TEST(parallel_go_cross_package_field_chain_resolves);
     RUN_TEST(parallel_cross_file_reread_preserves_unretained_edges);
     RUN_TEST(cross_file_cpp_lsp_after_crlf_string_splice_issue1546);
+    RUN_TEST(parallel_java_http_calls_issue2668);
     RUN_TEST(parallel_java_nested_interface_import);
     RUN_TEST(parallel_java_kotlin_lsp_override_cross_file_emits_lsp_strategy_edges);
     RUN_TEST(parallel_rust_external_target_contract);
