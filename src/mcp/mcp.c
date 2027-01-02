@@ -3594,6 +3594,22 @@ static char *compare_graphs_error(const char *code, const char *message) {
     return result;
 }
 
+/* A name the caller sent, short enough for a message and cut between characters. */
+static void compare_shown_name(const char *name, char *out, size_t out_size) {
+    (void)snprintf(out, out_size, "%s", name ? name : "");
+    (void)cbm_utf8_trim_partial(out);
+}
+
+static char *compare_project_not_indexed(const char *param, const char *project) {
+    char shown[CBM_SZ_128];
+    char message[CBM_SZ_256];
+    compare_shown_name(project, shown, sizeof(shown));
+    (void)snprintf(message, sizeof(message),
+                   "%s \"%s\" is not indexed: list_projects has the names of the indexed projects",
+                   param, shown);
+    return compare_graphs_error("project_not_indexed", message);
+}
+
 static bool compare_arg_name_allowed(const char *name) {
     return strcmp(name, "base_project") == 0 || strcmp(name, "target_project") == 0 ||
            strcmp(name, "limit") == 0 || strcmp(name, "scan_limit") == 0;
@@ -3620,9 +3636,11 @@ static bool compare_parse_bounded_integer(yyjson_val *root, const char *key, int
     return true;
 }
 
+/* error_message points at a literal, or at the text written into detail when
+ * the message names what the caller sent. */
 static bool compare_parse_arguments(const char *args, char **base_project, char **target_project,
                                     uint64_t *limit, uint64_t *scan_limit,
-                                    const char **error_message) {
+                                    const char **error_message, char *detail, size_t detail_size) {
     *base_project = NULL;
     *target_project = NULL;
     yyjson_doc *doc = yyjson_read(args ? args : "{}", args ? strlen(args) : SLEN("{}"), 0);
@@ -3642,7 +3660,13 @@ static bool compare_parse_arguments(const char *args, char **base_project, char 
     while ((key = yyjson_obj_iter_next(&iterator)) != NULL) {
         const char *name = yyjson_get_str(key);
         if (!name || !compare_arg_name_allowed(name)) {
-            *error_message = "unknown argument";
+            char shown[CBM_SZ_64];
+            compare_shown_name(name, shown, sizeof(shown));
+            (void)snprintf(detail, detail_size,
+                           "unknown argument \"%s\": compare_graphs takes base_project, "
+                           "target_project, limit and scan_limit",
+                           shown);
+            *error_message = detail;
             yyjson_doc_free(doc);
             return false;
         }
@@ -3826,8 +3850,9 @@ static char *handle_compare_graphs(cbm_mcp_server_t *server, const char *args) {
     uint64_t limit = 0;
     uint64_t scan_limit = 0;
     const char *argument_error = NULL;
+    char argument_detail[CBM_SZ_512];
     if (!compare_parse_arguments(args, &base_project, &target_project, &limit, &scan_limit,
-                                 &argument_error)) {
+                                 &argument_error, argument_detail, sizeof(argument_detail))) {
         return compare_graphs_error("invalid_arguments", argument_error);
     }
     if (mcp_request_cancelled(server)) {
@@ -3838,16 +3863,18 @@ static char *handle_compare_graphs(cbm_mcp_server_t *server, const char *args) {
 
     cbm_store_t *base_store = compare_open_project_store(server, base_project);
     if (!base_store) {
+        char *not_indexed = compare_project_not_indexed("base_project", base_project);
         free(base_project);
         free(target_project);
-        return compare_graphs_error("project_not_indexed", "base project is not indexed");
+        return not_indexed;
     }
     cbm_store_t *target_store = compare_open_project_store(server, target_project);
     if (!target_store) {
+        char *not_indexed = compare_project_not_indexed("target_project", target_project);
         cbm_store_close(base_store);
         free(base_project);
         free(target_project);
-        return compare_graphs_error("project_not_indexed", "target project is not indexed");
+        return not_indexed;
     }
 
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
