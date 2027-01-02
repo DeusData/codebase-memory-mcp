@@ -3051,8 +3051,15 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      member belongs to that member (extract_unified.c). An index built before
  *      names the last member of that name, or the file, as the caller, so it
  *      rebuilds once on upgrade.
+ *  106: Python: an absolute import finds its package below a source root (src/,
+ *      a service's directory) as at the repository root (pass_pkgmap.c,
+ *      python_package_module_qn), so the calls through a name that a package
+ *      hands on have their edges there. So do the calls through a result, a
+ *      module's variable or a field of such a class (py_lsp.c, py_ns_link_types
+ *      and py_ns_link_fields). An index built before lacks them for its
+ *      unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 105 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 106 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
