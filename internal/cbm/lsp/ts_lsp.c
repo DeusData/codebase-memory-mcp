@@ -3904,6 +3904,15 @@ static const char *ts_nested_def_qn(TSLSPContext *ctx, TSNode nm) {
     return cbm_registry_lookup_func(ctx->registry, qn) ? qn : NULL;
 }
 
+/* A function without a name of its own, so a variable it is assigned to names
+ * it: `() => {}`, `function () {}`, `function* () {}` (#3774). */
+static bool ts_is_unnamed_function(TSNode value) {
+    return node_kind_is(value, "arrow_function") ||
+           ((node_kind_is(value, "function_expression") ||
+             node_kind_is(value, "generator_function")) &&
+            ts_node_is_null(ts_node_child_by_field_name(value, "name", TS_LSP_FIELD_LEN("name"))));
+}
+
 static const char *ts_nested_function_qn(TSLSPContext *ctx, TSNode holder, TSNode fn) {
     TSNode nm = ts_node_child_by_field_name(holder, "name", TS_LSP_FIELD_LEN("name"));
     if (ts_node_is_null(fn) || !node_kind_is(nm, "identifier"))
@@ -3984,7 +3993,7 @@ static void process_node(TSLSPContext *ctx, TSNode node) {
                 TSNode d = ts_node_named_child(node, i);
                 TSNode fn = ts_node_child_by_field_name(d, "value", TS_LSP_FIELD_LEN("value"));
                 const char *qn =
-                    node_kind_is(fn, "arrow_function") ? ts_nested_function_qn(ctx, d, fn) : NULL;
+                    ts_is_unnamed_function(fn) ? ts_nested_function_qn(ctx, d, fn) : NULL;
                 if (qn)
                     process_function_body(ctx, fn, qn, NULL);
                 else
@@ -4618,7 +4627,7 @@ static void process_top_level_variable_arrows(TSLSPContext *ctx, TSNode declarat
 
         TSNode name = ts_node_child_by_field_name(declarator, "name", TS_LSP_FIELD_LEN("name"));
         TSNode value = ts_node_child_by_field_name(declarator, "value", TS_LSP_FIELD_LEN("value"));
-        if (!node_kind_is(name, "identifier") || !node_kind_is(value, "arrow_function"))
+        if (!node_kind_is(name, "identifier") || !ts_is_unnamed_function(value))
             continue;
 
         char *function_name = node_text(ctx, name);

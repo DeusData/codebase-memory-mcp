@@ -1173,6 +1173,17 @@ TEST(java_class) {
     PASS();
 }
 
+/* #3774: a generator in a class field is a Method, like the other functions there. */
+TEST(ts_class_field_generator_function_is_method) {
+    CBMFileResult *r = extract("class K { plain = function () {}; gen = function* () {}; }\n",
+                               CBM_LANG_TYPESCRIPT, "app", "k.ts");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(has_def(r, "Method", "plain"));
+    ASSERT_TRUE(has_def(r, "Method", "gen"));
+    cbm_free_result(r);
+    PASS();
+}
+
 /* A class field is one Field. Java, C# and Solidity list the field
  * declaration as a variable kind too, and the class-body variable pass minted
  * a second node: a Variable with the module's qualified name (Query.filters
@@ -26127,6 +26138,7 @@ SUITE(extraction) {
     /* OOP */
     RUN_TEST(java_class);
     RUN_TEST(java_method);
+    RUN_TEST(ts_class_field_generator_function_is_method);
     RUN_TEST(class_field_is_one_field_not_also_a_variable);
     RUN_TEST(field_named_like_method_is_fenced);
     RUN_TEST(java_interface);

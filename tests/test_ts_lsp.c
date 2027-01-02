@@ -254,6 +254,32 @@ TEST(tslsp_scope_nested_function_owns_calls) {
     PASS();
 }
 
+/* #3774: so is an anonymous function assigned to a variable, nested or top-level. */
+TEST(tslsp_scope_function_value_owns_calls) {
+    CBMFileResult *r =
+        extract_ts("class Opts { parentNode(n: string): string { return n; } }\n"
+                   "var topValue = function (o: Opts) { return o.parentNode('t'); };\n"
+                   "const gen = function* (o: Opts) { yield o.parentNode('g'); };\n"
+                   "const alias = function own(o: Opts) { return o.parentNode('a'); };\n"
+                   "const galias = function* ownGen(o: Opts) { yield o.parentNode('b'); };\n"
+                   "function outer(o: Opts) {\n"
+                   "  var innerValue = function (n: string) { return o.parentNode(n); };\n"
+                   "  const innerGen = function* (n: string) { yield o.parentNode(n); };\n"
+                   "  return [innerValue, innerGen];\n"
+                   "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "main.topValue", "Opts.parentNode"), 0);
+    ASSERT_GTE(require_resolved(r, "main.gen", "Opts.parentNode"), 0);
+    ASSERT_GTE(require_resolved(r, "main.innerValue", "Opts.parentNode"), 0);
+    ASSERT_GTE(require_resolved(r, "main.innerGen", "Opts.parentNode"), 0);
+    ASSERT_LT(find_resolved(r, "main.outer", "Opts.parentNode"), 0);
+    /* One with a name of its own is no definition under the variable's name. */
+    ASSERT_LT(find_resolved(r, "main.alias", "Opts.parentNode"), 0);
+    ASSERT_LT(find_resolved(r, "main.galias", "Opts.parentNode"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* An object literal's method or arrow-valued member is a definition of its own too,
  * inside a function and at the top level. */
 TEST(tslsp_scope_object_literal_methods_own_calls) {
@@ -7249,6 +7275,7 @@ SUITE(ts_lsp) {
     RUN_TEST(tslsp_param_simple);
     RUN_TEST(tslsp_scope_import_beats_same_named_member);
     RUN_TEST(tslsp_scope_nested_function_owns_calls);
+    RUN_TEST(tslsp_scope_function_value_owns_calls);
     RUN_TEST(tslsp_scope_object_literal_methods_own_calls);
     RUN_TEST(tslsp_param_receiver_in_unannotated_return);
     RUN_TEST(tslsp_param_multi);
