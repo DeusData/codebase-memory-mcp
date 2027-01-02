@@ -14385,6 +14385,11 @@ render_trace_output:;
                     &sb, "hint",
                     "Traversal reached the 5000-node safety ceiling; narrow depth/edge_types "
                     "or use query_graph for a differently bounded traversal.");
+            } else if (output_budget_hit) {
+                /* Every row is here: what yielded to the byte ceiling is optional. */
+                cbm_tree_scalar_str(&sb, "hint",
+                                    "all rows are shown, optional output was left out to fit "
+                                    "max_output_bytes; raise max_output_tokens to get it");
             } else {
                 cbm_tree_scalar_str(&sb, "hint",
                                     "Optional edge evidence reached its 5000-edge ceiling; narrow "
