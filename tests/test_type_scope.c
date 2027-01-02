@@ -1630,6 +1630,46 @@ TEST(type_scope_python_element_is_no_generic_class) {
     return ts_twins("pyelem", py_element_files, CBM_LANG_PYTHON, py_element_check);
 }
 
+/* A list or a dict may be named like a class. Its element is called, not the
+ * list, and not a class of that name in a file that is not imported. */
+static const ts_file_t py_container_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/other.py", "class Handlers:\n    def __init__(self):\n        self.key = 0\n\n\n"
+                     "class Steps:\n    pass\n\n\nclass Plain:\n    pass\n"},
+    {"pkg/tables.py", "def one():\n    return 1\n\n\nHandlers = {'a': one}\nSteps = [one]\n"},
+    {"pkg/app.py", "from pkg import tables\nfrom pkg.tables import Steps\n\n\n"
+                   "def two():\n    return 2\n\n\nHandlers = {'a': two}\n\n\n"
+                   "def by_dict(key):\n    return Handlers[key]()\n\n\n"
+                   "def by_list():\n    return Steps[0]()\n\n\n"
+                   "def by_module(key):\n    return tables.Handlers[key]()\n\n\n"
+                   "def by_local(key):\n    Plain = {'a': two}\n    return Plain[key]()\n\n\n"
+                   "def by_param(Plain, key):\n    return Plain[key]()\n\n\n"
+                   "def by_object(thing, key):\n    return thing.Handlers[key]()\n"},
+    {NULL, NULL}};
+
+static int py_container_check(cbm_store_t *s, const char *project, const char *label) {
+    static const char *const callers[] = {"by_dict",  "by_list",  "by_module",
+                                          "by_local", "by_param", "by_object"};
+    static const char *const targets[] = {
+        "pkg.other.Handlers",  "pkg.other.Handlers.__init__", "pkg.other.Steps", "pkg.other.Plain",
+        "pkg.tables.Handlers", "pkg.tables.Steps",            "pkg.app.Handlers"};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(callers) / sizeof(callers[0]); i++) {
+        for (size_t j = 0; j < sizeof(targets) / sizeof(targets[0]); j++) {
+            int hit = ts_calls_to(s, project, callers[i], targets[j], NULL);
+            if (hit != 0) {
+                printf("  python container (%s): %s calls %s\n", label, callers[i], targets[j]);
+                bad++;
+            }
+        }
+    }
+    return bad;
+}
+
+TEST(type_scope_python_container_named_like_a_class) {
+    return ts_twins("pycont", py_container_files, CBM_LANG_PYTHON, py_container_check);
+}
+
 /* Finding 3: `def cfg(self) -> Config` in a class with a nested `Config`
  * names Model.Config, never the module-level Config. */
 static const ts_file_t py_nested_files[] = {
@@ -3558,6 +3598,7 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_python_wrapper_imported_for_types_only);
     RUN_TEST(type_scope_python_generic_class);
     RUN_TEST(type_scope_python_element_is_no_generic_class);
+    RUN_TEST(type_scope_python_container_named_like_a_class);
     RUN_TEST(type_scope_python_nested_class_is_not_the_module_class);
     RUN_TEST(type_scope_python_class_body_bindings_shadow_the_module);
     RUN_TEST(type_scope_python_class_and_module_of_one_qn);
