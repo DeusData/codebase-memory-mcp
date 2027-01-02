@@ -2991,17 +2991,24 @@ static bool fortran_declares_array(CBMExtractCtx *ctx, TSNode node) {
         strcmp(ts_node_type(declaration), "variable_declaration") != 0) {
         return false;
     }
-    uint32_t count = ts_node_named_child_count(declaration);
-    for (uint32_t i = 0; i < count; i++) {
-        TSNode child = ts_node_named_child(declaration, i);
+    /* The qualifiers stand before the names: stop at the first declarator,
+     * so `integer :: a, b, c` does not cost names times names. */
+    bool dimension = false;
+    TSTreeCursor cursor = ts_tree_cursor_new(declaration);
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more && !dimension;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        const char *field = ts_tree_cursor_current_field_name(&cursor);
+        if (field && strcmp(field, "declarator") == 0) {
+            break;
+        }
+        TSNode child = ts_tree_cursor_current_node(&cursor);
         if (strcmp(ts_node_type(child), "type_qualifier") == 0) {
             const char *text = cbm_node_text(ctx->arena, child, ctx->source);
-            if (text && strncasecmp(text, "dimension", sizeof("dimension") - 1) == 0) {
-                return true;
-            }
+            dimension = text && strncasecmp(text, "dimension", sizeof("dimension") - 1) == 0;
         }
     }
-    return false;
+    ts_tree_cursor_delete(&cursor);
+    return dimension;
 }
 
 static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode node,
@@ -4420,12 +4427,6 @@ static bool java_inherits_no(CBMExtractCtx *ctx, WalkState *state, const char *n
                                      true);
 }
 
-/* VB6: a bare call whose name a local or a parameter binds (`Dim DayState()
- * As Long` ... `DayState(1)`) indexes or reads that local and calls nothing
- * (CBMCall.callee_is_locally_bound). A procedure's own name on the left of its
- * body (`Load = x` in Function Load) is its return value: no local binds it, so
- * that write is left as it was (flag_local_writes). When binding tracking failed nothing is
- * flagged: the resolver then answers as before. */
 /* Whether a call's occurrence starts with its bare callee: `level(i)`. A
  * constructor (`New Level()`) and a member call on the own object
  * (`Me.Level()`) carry the bare word as their callee too, but their
@@ -4442,6 +4443,12 @@ static bool paren_index_site_is_bare_name(const CBMExtractCtx *ctx, const CBMCal
     return !isalnum((unsigned char)next) && next != '_';
 }
 
+/* VB6: a bare call whose name a local or a parameter binds (`Dim DayState()
+ * As Long` ... `DayState(1)`) indexes or reads that local and calls nothing
+ * (CBMCall.callee_is_locally_bound). A procedure's own name on the left of its
+ * body (`Load = x` in Function Load) is its return value: no local binds it, so
+ * that write is left as it was (flag_local_writes). When binding tracking failed nothing is
+ * flagged: the resolver then answers as before. */
 static void flag_paren_index_bindings(CBMExtractCtx *ctx, WalkState *state) {
     if (!cbm_lang_indexes_with_parens(ctx->language) || state->lexical_binding_tracking_failed) {
         return;

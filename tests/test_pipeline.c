@@ -62609,6 +62609,92 @@ static int inc_method_calls(const char *db, const char *from, const char *to) {
     return k8s_inc_count(db, sql);
 }
 
+/* CALLS from a node named `from` to a Function named `to`. */
+static int inc_function_calls(const char *db, const char *from, const char *to) {
+    char sql[512];
+    snprintf(sql, sizeof(sql),
+             "SELECT COUNT(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+             "t.id=e.target_id WHERE e.type='CALLS' AND s.name='%s' AND t.name='%s' AND "
+             "t.label='Function'",
+             from, to);
+    return k8s_inc_count(db, sql);
+}
+
+/* A member's Cargo.toml gains a registry dependency `utils`: the member's call
+ * `utils::f()` no longer goes to another crate's `mod utils`, and the update
+ * gives what a full index gives. */
+static int inc_rust_member_manifest_case(const char *workers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_rust_member_toml_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    char root[512];
+    snprintf(root, sizeof(root), "%s/repo", tmp);
+    write_temp_file(root, "Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n");
+    write_temp_file(root, "a/Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\n");
+    write_temp_file(root, "a/src/lib.rs", "pub fn run() {\n    utils::f();\n}\n");
+    write_temp_file(root, "b/Cargo.toml", "[package]\nname = \"b\"\nversion = \"0.1.0\"\n");
+    write_temp_file(root, "b/src/lib.rs", "pub mod utils;\npub mod fill;\n");
+    write_temp_file(root, "b/src/utils.rs", "pub fn f() {}\n");
+    char fill[CBM_SZ_4K] = "";
+    for (int i = 0; i < 60; i++) {
+        char name[64];
+        char body[96];
+        snprintf(name, sizeof(name), "b/src/fill/f%02d.rs", i);
+        snprintf(body, sizeof(body), "pub fn fill_%02d() -> i32 {\n    %d\n}\n", i, i);
+        write_temp_file(root, name, body);
+        size_t used = strlen(fill);
+        snprintf(fill + used, sizeof(fill) - used, "pub mod f%02d;\n", i);
+    }
+    write_temp_file(root, "b/src/fill/mod.rs", fill);
+    char db[512];
+    char fresh_db[512];
+    snprintf(db, sizeof(db), "%s/graph.db", tmp);
+    snprintf(fresh_db, sizeof(fresh_db), "%s/fresh.db", tmp);
+    const char *old = getenv("CBM_WORKERS");
+    char *saved = old ? strdup(old) : NULL;
+    cbm_setenv("CBM_WORKERS", workers, 1);
+    int rc_full = inc_root_index_from(root, db, root);
+    int before = inc_function_calls(db, "run", "f");
+    write_temp_file(
+        root, "a/Cargo.toml",
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[dependencies]\nutils = \"1\"\n");
+    cbm_pipeline_incremental_test_reset_faults();
+    int rc_incr = inc_root_index_from(root, db, root);
+    int rc_fresh = inc_root_index_from(root, fresh_db, root);
+    inc_restore_workers(saved);
+    int after = inc_function_calls(db, "run", "f");
+    int fresh_after = inc_function_calls(fresh_db, "run", "f");
+    int incr_rows = 0;
+    int fresh_rows = 0;
+    uint64_t incr_digest = inc_root_graph_digest(db, &incr_rows);
+    uint64_t fresh_digest = inc_root_graph_digest(fresh_db, &fresh_rows);
+    th_rmtree(tmp);
+    if (before != 1 || after != 0 || fresh_after != 0 || incr_digest != fresh_digest) {
+        printf("  rust member manifest update (workers %s): before=%d after=%d fresh=%d rows "
+               "%d/%d\n",
+               workers, before, after, fresh_after, incr_rows, fresh_rows);
+    }
+    ASSERT_EQ(rc_full, 0);
+    ASSERT_EQ(rc_incr, 0);
+    ASSERT_EQ(rc_fresh, 0);
+    ASSERT_EQ(before, 1);
+    ASSERT_EQ(after, 0);
+    ASSERT_EQ(fresh_after, 0);
+    ASSERT_EQ(incr_rows, fresh_rows);
+    ASSERT(incr_digest == fresh_digest);
+    PASS();
+}
+
+TEST(pipeline_rust_member_manifest_update_matches_full) {
+    return inc_rust_member_manifest_case("1");
+}
+
+TEST(pipeline_rust_member_manifest_update_matches_full_parallel) {
+    return inc_rust_member_manifest_case("4");
+}
+
 /* Only the calling file changes. The class it calls into was read with a parse
  * error, so a full index keeps the call (#3475): the class's stand-in must carry
  * that mark too. The class read clean is the control. */
@@ -65677,6 +65763,8 @@ TEST(pipeline_cpp_namespace_includers_over_budget_decline_to_full) {
 
 SUITE(pipeline) {
     RUN_TEST(pipeline_cpp_update_keeps_calls_onto_unclear_class);
+    RUN_TEST(pipeline_rust_member_manifest_update_matches_full);
+    RUN_TEST(pipeline_rust_member_manifest_update_matches_full_parallel);
     RUN_TEST(pipeline_c_header_edit_refreshes_includers_incrementally);
     RUN_TEST(pipeline_sequential_and_parallel_route_build_one_graph_issue2848);
     RUN_TEST(pipeline_small_project_update_matches_full_index_issue2848);

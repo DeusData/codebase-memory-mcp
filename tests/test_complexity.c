@@ -53,6 +53,7 @@
 #include "lang_specs.h"
 #include "lsp/lsp_name_rows.h"
 #include "lsp/lsp_work.h"
+#include "lsp/rust_cargo.h"
 #include "lsp/py_lsp.h"
 #include "tree_sitter/api.h"
 #include "pipeline/pass_lsp_cross.h"
@@ -2278,6 +2279,160 @@ TEST(complexity_struct_field_fold_is_linear) {
     PASS();
 }
 
+/* Calls through variables of a declared type: each call asks for its receiver's
+ * type among the variables of its function. */
+static const char *cx_line_dart_typed_call(char *out, size_t cap, int i) {
+    snprintf(out, cap, "  C v%d = C(); v%d.m();\n", i, i);
+    return out;
+}
+TEST(complexity_receiver_type_lookup_is_linear) {
+    uint64_t base = 0;
+    double ratio = cx_extract_ratio(
+        CBM_LANG_DART, "calls.dart", "class C {\n  void m() {}\n}\nvoid f() {\n",
+        cx_line_dart_typed_call, "}\n", CBM_RESOLVE_STAT_RECEIVER_LOOKUP_STEPS, &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+/* The work of a text built in a buffer of `room` bytes by `build`, counted as `stat`. */
+typedef size_t (*CxBuildFn)(char *out, size_t room, int n);
+static uint64_t cx_built_work(CBMLanguage language, const char *path, CxBuildFn build, int n,
+                              size_t room, cbm_resolve_stat_t stat) {
+    char *source = malloc(room);
+    if (!source)
+        return 0;
+    size_t length = build(source, room, n);
+    cbm_resolve_stats_t stats;
+    cbm_resolve_stats_reset(&stats);
+    cbm_resolve_stats_t *previous = cbm_resolve_stats_bind(&stats);
+    CBMFileResult *result =
+        cbm_extract_file(source, (int)length, language, "test", path, 0, NULL, NULL);
+    cbm_resolve_stats_bind(previous);
+    uint64_t work = result ? cbm_resolve_stats_snapshot(&stats).values[stat] : 0;
+    if (result)
+        cbm_free_result(result);
+    free(source);
+    return work;
+}
+
+/* Nested local functions, each with a typed call: each body's table of declared types
+ * is built from that body alone. */
+enum { CX_NEST_FUNCTIONS = 300, CX_NEST_ROW = 96 };
+static size_t cx_build_dart_nested(char *out, size_t room, int n) {
+    size_t at = (size_t)snprintf(out, room, "class C {\n  void m() {}\n}\nvoid f() {\n");
+    for (int i = 0; i < n; i++)
+        at += (size_t)snprintf(out + at, room - at, "void g%d() {\n  C v%d = C(); v%d.m();\n", i, i,
+                               i);
+    for (int i = 0; i < n; i++)
+        at += (size_t)snprintf(out + at, room - at, "}\n");
+    at += (size_t)snprintf(out + at, room - at, "}\n");
+    return at;
+}
+TEST(complexity_receiver_tables_of_nested_functions_are_linear) {
+    size_t room = (size_t)CX_NEST_FUNCTIONS * 2 * CX_NEST_ROW + CX_NEST_ROW;
+    uint64_t first = cx_built_work(CBM_LANG_DART, "nested.dart", cx_build_dart_nested,
+                                   CX_NEST_FUNCTIONS, room, CBM_RESOLVE_STAT_RECEIVER_TABLE_STEPS);
+    uint64_t second =
+        cx_built_work(CBM_LANG_DART, "nested.dart", cx_build_dart_nested, CX_NEST_FUNCTIONS * 2,
+                      room, CBM_RESOLVE_STAT_RECEIVER_TABLE_STEPS);
+    double ratio = cx_ratio((double)second, (double)first);
+    printf("    nested receiver tables %llu -> %llu (ratio %.2f)\n", (unsigned long long)first,
+           (unsigned long long)second, ratio);
+    ASSERT_GTE(first, (uint64_t)CX_NEST_FUNCTIONS);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+/* Fortran `x%run()` of many types: the procedure a type binds is found without
+ * walking the file's types again for every call. */
+enum { CX_FORTRAN_TYPES = 400, CX_FORTRAN_ROW = 160 };
+static size_t cx_build_fortran_bindings(char *out, size_t room, int n) {
+    size_t at = (size_t)snprintf(out, room, "module m\n");
+    for (int i = 0; i < n; i++)
+        at += (size_t)snprintf(out + at, room - at,
+                               "type :: t%d\ncontains\nprocedure :: run => run_%d\nend type t%d\n",
+                               i, i, i);
+    at += (size_t)snprintf(out + at, room - at, "contains\nsubroutine use_all()\n");
+    for (int i = 0; i < n; i++)
+        at += (size_t)snprintf(out + at, room - at, "type(t%d) :: x%d\n", i, i);
+    for (int i = 0; i < n; i++)
+        at += (size_t)snprintf(out + at, room - at, "call x%d%%run()\n", i);
+    at += (size_t)snprintf(out + at, room - at, "end subroutine use_all\n");
+    for (int i = 0; i < n; i++)
+        at +=
+            (size_t)snprintf(out + at, room - at,
+                             "subroutine run_%d(self)\nclass(t%d) :: self\nend subroutine\n", i, i);
+    at += (size_t)snprintf(out + at, room - at, "end module m\n");
+    return at;
+}
+TEST(complexity_fortran_bound_procedure_lookup_is_linear) {
+    size_t room = (size_t)CX_FORTRAN_TYPES * 2 * CX_FORTRAN_ROW + CX_FORTRAN_ROW;
+    uint64_t first = cx_built_work(CBM_LANG_FORTRAN, "types.f90", cx_build_fortran_bindings,
+                                   CX_FORTRAN_TYPES, room, CBM_RESOLVE_STAT_FORTRAN_BINDING_STEPS);
+    uint64_t second =
+        cx_built_work(CBM_LANG_FORTRAN, "types.f90", cx_build_fortran_bindings,
+                      CX_FORTRAN_TYPES * 2, room, CBM_RESOLVE_STAT_FORTRAN_BINDING_STEPS);
+    double ratio = cx_ratio((double)second, (double)first);
+    printf("    fortran bindings %llu -> %llu (ratio %.2f)\n", (unsigned long long)first,
+           (unsigned long long)second, ratio);
+    ASSERT_GTE(first, (uint64_t)CX_FORTRAN_TYPES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
+/* Rust: whether a path root is a registry dependency of the caller's member, asked
+ * once per member over the dependencies of all members. */
+enum { CX_CARGO_MEMBERS = 2000, CX_CARGO_NAME = 32 };
+static uint64_t cx_cargo_dep_work(int n) {
+    CBMCargoManifest *m = calloc(1, sizeof(*m));
+    CBMCargoDep *deps = calloc((size_t)n, sizeof(*deps));
+    char *names = calloc((size_t)n * 3, CX_CARGO_NAME);
+    if (!m || !deps || !names) {
+        free(m);
+        free(deps);
+        free(names);
+        return 0;
+    }
+    for (int i = 0; i < n; i++) {
+        char *name = names + (size_t)i * 3 * CX_CARGO_NAME;
+        snprintf(name, CX_CARGO_NAME, "dep-%d", (i * 7919) % n);
+        snprintf(name + CX_CARGO_NAME, CX_CARGO_NAME, "p.m%d", i);
+        deps[i] = (CBMCargoDep){name, name + CX_CARGO_NAME};
+    }
+    m->member_deps = deps;
+    m->member_dep_count = n;
+    m->member_dep_cap = n;
+    cbm_cargo_index_member_deps(m);
+    cbm_resolve_stats_t stats;
+    cbm_resolve_stats_reset(&stats);
+    cbm_resolve_stats_t *previous = cbm_resolve_stats_bind(&stats);
+    int found = 0;
+    for (int i = 0; i < n; i++) {
+        char *caller = names + (size_t)i * 3 * CX_CARGO_NAME + 2 * CX_CARGO_NAME;
+        char head[CX_CARGO_NAME];
+        snprintf(caller, CX_CARGO_NAME, "p.m%d.src.lib", i);
+        snprintf(head, sizeof(head), "dep_%d", (i * 7919) % n);
+        found += cbm_cargo_is_known_dep_in(m, head, caller);
+    }
+    cbm_resolve_stats_bind(previous);
+    uint64_t work = cbm_resolve_stats_snapshot(&stats).values[CBM_RESOLVE_STAT_CARGO_DEP_STEPS];
+    free(m);
+    free(deps);
+    free(names);
+    return found == n ? work : 0;
+}
+TEST(complexity_cargo_member_dependency_lookup_is_linear) {
+    uint64_t first = cx_cargo_dep_work(CX_CARGO_MEMBERS);
+    uint64_t second = cx_cargo_dep_work(CX_CARGO_MEMBERS * 2);
+    double ratio = cx_ratio((double)second, (double)first);
+    printf("    cargo member dependencies %llu -> %llu (ratio %.2f)\n", (unsigned long long)first,
+           (unsigned long long)second, ratio);
+    ASSERT_GTE(first, (uint64_t)CX_CARGO_MEMBERS);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
+
 /* Flat assembly and routines: each statement looks back over its earlier siblings for the
  * label above it. */
 static const char *cx_line_nasm_instruction(char *out, size_t cap, int i) {
@@ -3602,6 +3757,10 @@ SUITE(complexity) {
     RUN_TEST(complexity_doc_lookup_keeps_a_wide_root_cached);
     RUN_TEST(complexity_json_toplevel_object_lookup_is_linear);
     RUN_TEST(complexity_struct_field_fold_is_linear);
+    RUN_TEST(complexity_receiver_type_lookup_is_linear);
+    RUN_TEST(complexity_receiver_tables_of_nested_functions_are_linear);
+    RUN_TEST(complexity_fortran_bound_procedure_lookup_is_linear);
+    RUN_TEST(complexity_cargo_member_dependency_lookup_is_linear);
     RUN_TEST(complexity_flat_preceding_label_is_linear);
     RUN_TEST(complexity_usage_classifiers_on_deep_nesting_are_linear);
     RUN_TEST(complexity_java_can_complete_is_asked_once);

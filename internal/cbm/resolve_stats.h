@@ -17,6 +17,10 @@
 typedef enum {
     CBM_RESOLVE_STAT_LOOKUP_PROBES,
     CBM_RESOLVE_STAT_SYNTAX_CHILD_STEPS,
+    CBM_RESOLVE_STAT_RECEIVER_LOOKUP_STEPS, /* declared types looked at for a receiver */
+    CBM_RESOLVE_STAT_RECEIVER_TABLE_STEPS,  /* nodes walked to build receiver tables */
+    CBM_RESOLVE_STAT_FORTRAN_BINDING_STEPS, /* type and binding nodes looked at for `%` calls */
+    CBM_RESOLVE_STAT_CARGO_DEP_STEPS,       /* member dependencies looked at for a root */
     CBM_RESOLVE_STAT_COUNT
 } cbm_resolve_stat_t;
 

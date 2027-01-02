@@ -76,6 +76,10 @@ bool cbm_cargo_qn_root_is_external(const CBMCargoManifest* m, const char* qn);
 bool cbm_cargo_qn_root_is_external_in(const CBMCargoManifest *m, const char *qn,
                                       const char *caller);
 
+/* Sort the member dependencies for the two lookups below; after they are all
+ * added, before the first lookup. */
+void cbm_cargo_index_member_deps(CBMCargoManifest *m);
+
 /* cbm_cargo_is_known_dep, and a registry dependency of the caller's member. */
 bool cbm_cargo_is_known_dep_in(const CBMCargoManifest *m, const char *head, const char *caller);
 
