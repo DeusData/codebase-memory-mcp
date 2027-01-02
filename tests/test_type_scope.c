@@ -1784,7 +1784,7 @@ static int py_made_check(cbm_store_t *s, const char *project, const char *label)
         bad += edge != 1 || wrong != 0;
     }
     for (size_t i = 0; i < sizeof(none) / sizeof(none[0]); i++) {
-        int wrong = ts_calls_to(s, project, none[i], ".get", NULL);
+        int wrong = ts_calls_to(s, project, none[i], "get", NULL);
         printf("  py made field (%s): %s wrong=%d\n", label, none[i], wrong);
         bad += wrong != 0;
     }
@@ -4267,7 +4267,7 @@ static int py_made_team(cbm_store_t *s, const char *project, const char *label) 
 }
 
 static int py_made_none(cbm_store_t *s, const char *project, const char *label) {
-    int edge = ts_calls_to(s, project, "run", ".get", NULL);
+    int edge = ts_calls_to(s, project, "run", "get", NULL);
     printf("  py made field edit (%s): any=%d\n", label, edge);
     return edge != 0;
 }
@@ -4287,19 +4287,42 @@ TEST(type_scope_incremental_python_field_made_in_init) {
                               {NULL, NULL}};
     const ts_file_t given[] = {{"dao/holder.py", PY_MADE_HOLDER("        self.game = given\n")},
                                {NULL, NULL}};
+    const ts_file_t beside[] = {
+        {"dao/holder.py",
+         PY_MADE_HOLDER("        self.one = GameDao()\n        self.game = given\n")},
+        {NULL, NULL}};
+    const ts_file_t both[] = {
+        {"dao/holder.py",
+         PY_MADE_HOLDER("        self.one = GameDao()\n        self.game = TeamDao()\n")},
+        {NULL, NULL}};
 #undef PY_MADE_HOLDER
-    for (int pad = 0; pad <= 60; pad += 60) {
-        ts_incr_result_t r = ts_incremental_checked(files, CBM_LANG_PYTHON, pad, team,
-                                                    "py made other", py_made_game, py_made_team);
-        ASSERT_TRUE(r.same_graph);
-        ASSERT_EQ(r.before_bad, 0);
-        ASSERT_EQ(r.after_bad, 0);
-        r = ts_incremental_checked(files, CBM_LANG_PYTHON, pad, given, "py made unknown",
-                                   py_made_game, py_made_none);
-        ASSERT_TRUE(r.same_graph);
-        ASSERT_EQ(r.before_bad, 0);
-        ASSERT_EQ(r.after_bad, 0);
+    /* "first": the class had no typed field before. Read alone, as an update reads
+     * it, its file shows no type of a field then or now. */
+    const struct {
+        const char *tag;
+        const ts_file_t *from;
+        const ts_file_t *to;
+        ts_check_fn before;
+        ts_check_fn after;
+    } edits[] = {{"py made other", NULL, team, py_made_game, py_made_team},
+                 {"py made unknown", NULL, given, py_made_game, py_made_none},
+                 {"py made first", given, team, py_made_none, py_made_team},
+                 {"py made last", team, given, py_made_team, py_made_none},
+                 {"py made beside", beside, both, py_made_none, py_made_team}};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(edits) / sizeof(edits[0]); i++) {
+        ts_file_t start[] = {files[0], files[1], files[2], files[3], {NULL, NULL}};
+        if (edits[i].from) {
+            start[2] = edits[i].from[0];
+        }
+        for (int pad = 0; pad <= 60; pad += 60) {
+            ts_incr_result_t r =
+                ts_incremental_checked(start, CBM_LANG_PYTHON, pad, edits[i].to, edits[i].tag,
+                                       edits[i].before, edits[i].after);
+            bad += !r.same_graph || r.before_bad || r.after_bad;
+        }
     }
+    ASSERT_EQ(bad, 0);
     PASS();
 }
 

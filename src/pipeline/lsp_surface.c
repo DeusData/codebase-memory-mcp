@@ -862,7 +862,7 @@ const char *cbm_lsp_surface_go_handler_field_decline(const char *old_json, const
     return why;
 }
 
-/* A JS/TS row's key for the type names its file writes (surface_declared). */
+/* A JS/TS or Python row's key for the type names its file writes (surface_declared). */
 #define SURFACE_DECLARED "see"
 
 /* Whether the definitions of two rows are equal in everything but the two values
@@ -1350,7 +1350,7 @@ static uint64_t surface_declared_text(uint64_t hash, const char *text) {
     return XXH3_64bits_withSeed(text, strlen(text) + SKIP_ONE, hash);
 }
 
-/* What stands behind the two values of a JS/TS row that other files decide
+/* What stands behind the two values of a JS/TS or Python row that other files decide
  * (surface_same_defs), as the source text has it: the bases of the definitions,
  * and for each field the name that the fold of the fields looks up
  * (pxc_field_items). Whether the name can be found is not asked here: a full index
@@ -1358,8 +1358,8 @@ static uint64_t surface_declared_text(uint64_t hash, const char *text) {
  * is no name to look up (`string`, a union) is in no row and counts for nothing.
  * The number is hashed with the row: a field that gets a class of another file for
  * its type is missing from the row of the file read alone, just as it was from the
- * stored one. */
-static uint64_t surface_declared(const CBMFileResult *result) {
+ * stored one. In Python every field counts, as written. */
+static uint64_t surface_declared(const CBMFileResult *result, CBMLanguage language) {
     uint64_t hash = 0;
     for (int i = 0; i < result->defs.count; i++) {
         const CBMDefinition *d = &result->defs.items[i];
@@ -1375,7 +1375,9 @@ static uint64_t surface_declared(const CBMFileResult *result) {
     cbm_arena_init(&names);
     for (int i = 0; i < result->field_types.count; i++) {
         const CBMFieldType *field = &result->field_types.items[i];
-        const char *type = cbm_pxc_ts_annotation_type_name(&names, field->type_text);
+        const char *type = language == CBM_LANG_PYTHON
+                               ? field->type_text
+                               : cbm_pxc_ts_annotation_type_name(&names, field->type_text);
         if (type) {
             hash = surface_declared_text(hash, field->class_qn);
             hash = surface_declared_text(hash, field->field_name);
@@ -1492,8 +1494,8 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
     yyjson_mut_obj_add_val(doc, root, "reg", reg);
 
     if (result && (language == CBM_LANG_JAVASCRIPT || language == CBM_LANG_TYPESCRIPT ||
-                   language == CBM_LANG_TSX)) {
-        yyjson_mut_obj_add_uint(doc, root, SURFACE_DECLARED, surface_declared(result));
+                   language == CBM_LANG_TSX || language == CBM_LANG_PYTHON)) {
+        yyjson_mut_obj_add_uint(doc, root, SURFACE_DECLARED, surface_declared(result, language));
     }
 
     /* VB.NET declared types the cross-file receiver resolution reads
