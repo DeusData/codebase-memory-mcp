@@ -1599,6 +1599,59 @@ TEST(phplsp_anonymous_class) {
     PASS();
 }
 
+/* A file that returns an anonymous class, as a Laravel migration does: its
+ * methods have their parameter types, and so has a closure inside. The same
+ * below both forms of a namespace. A returned list or call changes nothing. */
+TEST(phplsp_class_returned_by_the_file) {
+#define RETURNED_CLASS                                                             \
+    "class Form { public function text() { return 1; }\n"                          \
+    "             public function wide() { return 2; } }\n"                        \
+    "return new class extends Migration {\n"                                       \
+    "    public function up(Blueprint $plain) {\n"                                 \
+    "        $plain->text();\n"                                                    \
+    "        Schema::create('t', static function (Blueprint $table): void {\n"     \
+    "            $table->wide();\n"                                                \
+    "        });\n"                                                                \
+    "    }\n"                                                                      \
+    "    public function down(Form $form) { return $form->wide(); }\n"             \
+    "};\n"
+    static const char *const files[] = {
+        "<?php\nuse Vendor\\Blueprint;\n" RETURNED_CLASS,
+        "<?php\nnamespace App;\nuse Vendor\\Blueprint;\n" RETURNED_CLASS,
+        "<?php\nnamespace App {\nuse Vendor\\Blueprint;\n" RETURNED_CLASS "}\n",
+    };
+#undef RETURNED_CLASS
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        CBMFileResult *r = extract_php(files[i]);
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        ASSERT_NOT_NULL(find_resolved_with_strategy(r, "main.up", "Blueprint.text",
+                                                    "php_method_typed_unindexed"));
+        ASSERT_NOT_NULL(find_resolved_with_strategy(r, "main.up", "Blueprint.wide",
+                                                    "php_method_typed_unindexed"));
+        ASSERT_NOT_NULL(
+            find_resolved_with_strategy(r, "main.down", "Form.wide", "php_method_typed"));
+        ASSERT_LT(find_resolved(r, "main.up", "Form."), 0);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
+TEST(phplsp_plain_value_returned_by_the_file) {
+    CBMFileResult *r = extract_php("<?php\n"
+                                   "class Form { public static function make() { return new Form(); }\n"
+                                   "             public function wide() { return 2; } }\n"
+                                   "function build(Form $form) { return $form->wide(); }\n"
+                                   "return ['form' => Form::make()->wide()];\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_NOT_NULL(find_resolved_with_strategy(r, "main.build", "Form.wide", "php_method_typed"));
+    /* a call outside every function has no caller to be drawn from */
+    ASSERT_EQ(r->resolved_calls.count, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── 50. Enum with methods ────────────────────────────────────── */
 
 TEST(phplsp_enum_method_dispatch) {
@@ -6411,6 +6464,8 @@ SUITE(php_lsp) {
     RUN_TEST(phplsp_static_field_access);
     RUN_TEST(phplsp_class_constant_access);
     RUN_TEST(phplsp_anonymous_class);
+    RUN_TEST(phplsp_class_returned_by_the_file);
+    RUN_TEST(phplsp_plain_value_returned_by_the_file);
     RUN_TEST(phplsp_enum_method_dispatch);
     RUN_TEST(phplsp_readonly_property);
     RUN_TEST(phplsp_static_factory_chain);

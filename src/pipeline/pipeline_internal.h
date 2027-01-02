@@ -1339,7 +1339,8 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
  * its local name, and for `export ... from` how it re-exports and the name it
  * takes from the module. A name is written whole, whatever its length. A JS/TS
  * named import also records its request in `barrels` (pass_lsp_cross.h;
- * nullable). */
+ * nullable). `copies` is what cbm_pipeline_resolve_import_target counted; above
+ * one the edge says so (`candidates`). */
 struct CBMTsBarrels;
 /* In the properties of an IMPORTS edge: the import binds no name
  * (`import './x'`), its local_name is the path's last segment
@@ -1348,8 +1349,16 @@ struct CBMTsBarrels;
  * the graph buffer keeps the greater text (edge_props_should_replace). */
 #define CBM_IMPORT_PROP_STAND_IN "\"binds\":false"
 void cbm_pipeline_insert_import_edge(const cbm_pipeline_ctx_t *ctx, const char *rel,
-                                     const CBMImport *imp, const cbm_gbuf_node_t *source,
-                                     const cbm_gbuf_node_t *target, struct CBMTsBarrels *barrels);
+                                     const CBMImport *imp, int copies,
+                                     const cbm_gbuf_node_t *source, const cbm_gbuf_node_t *target,
+                                     struct CBMTsBarrels *barrels);
+/* The same, and in *copies how many files the import may equally well name: more
+ * than one for a C include that several headers of that name match, none of them
+ * nearer than another (include_target_outranks). The node is the first by path. */
+const cbm_gbuf_node_t *cbm_pipeline_resolve_import_target(
+    const cbm_pipeline_ctx_t *ctx, const char *source_rel, const char *source_file_qn,
+    CBMLanguage language, const CBMImport *imp, CBMHashTable *namespace_map,
+    const cbm_scala_index_t *scala_index, int *copies);
 const cbm_gbuf_node_t *cbm_pipeline_resolve_rust_type_import(const cbm_pipeline_ctx_t *ctx,
                                                              const char *source_rel,
                                                              const char *path);

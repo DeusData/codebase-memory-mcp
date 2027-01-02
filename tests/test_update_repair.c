@@ -574,6 +574,36 @@ TEST(update_repair_cpp_bare_member_parallel) {
     PASS();
 }
 
+/* A data member gets another type in its header alone: the calls through it in the
+ * unchanged source file follow. */
+static const ur_file_t cpp_retype_files[] = {
+    {"node.hpp", "#pragma once\nstruct Node { void run() {} };\nstruct Knot { void run() {} };\n"},
+    {"list.hpp", "#pragma once\n#include \"node.hpp\"\nclass List { Node head; public: void go(); };\n"},
+    {"list.cpp", "#include \"list.hpp\"\nvoid List::go() { head.run(); }\n"},
+};
+static const char *const cpp_retype_wanted[] = {
+    "CALLS urinc.list.List.go>urinc.node.Knot.run\n", NULL};
+static const ur_case_t cpp_retype_case = {
+    cpp_retype_files,
+    UR_COUNT(cpp_retype_files),
+    "list.hpp",
+    "#pragma once\n#include \"node.hpp\"\nclass List { Knot head; public: void go(); };\n",
+    "pad%d.cpp",
+    "int pad%d() { return %d; }\n",
+    false,
+    cpp_retype_wanted,
+    0};
+
+TEST(update_repair_cpp_member_retyped) {
+    ASSERT_TRUE(ur_case_run(&cpp_retype_case, false));
+    PASS();
+}
+
+TEST(update_repair_cpp_member_retyped_parallel) {
+    ASSERT_TRUE(ur_case_run(&cpp_retype_case, true));
+    PASS();
+}
+
 /* ── Rust: a trait implementation over a kept default (a removal falls
  *    back to a full rebuild in Rust, a re-typed definition repairs) ── */
 
@@ -1535,6 +1565,147 @@ TEST(update_repair_real_edge_unmarks_standin) {
     PASS();
 }
 
+/* ── C++: two equally near classes, the edited file has one of them ── */
+
+static const ur_file_t tie_files[] = {
+    {"a/node.h", "#pragma once\nstruct Node { void run() {} int left; };\n"},
+    {"b/node.h", "#pragma once\nstruct Node { void run() {} int left; };\n"},
+    {"c/x.h", "#pragma once\n#include \"b/node.h\"\n"},
+    {"c/y.cpp", "#include \"x.h\"\nvoid g(Node& n) { n.run(); }\n"},
+};
+static const char *const tie_wanted[] = {"CALLS urinc.c.y.g>urinc.b.node.Node.run\n", NULL};
+static const ur_case_t tie_case = {tie_files,
+                                   UR_COUNT(tie_files),
+                                   "a/node.h",
+                                   "#pragma once\nstruct Node { void run() {} };\n",
+                                   "pad/pad_%d.cc",
+                                   "int pad%d(int x) { return x + %d; }\n",
+                                   false,
+                                   tie_wanted,
+                                   24};
+
+TEST(update_repair_cpp_equally_near_classes) {
+    ASSERT_TRUE(ur_case_run(&tie_case, false));
+    PASS();
+}
+
+TEST(update_repair_cpp_equally_near_classes_parallel) {
+    ASSERT_TRUE(ur_case_run(&tie_case, true));
+    PASS();
+}
+
+/* ── C++: a class private to an unchanged source file ───────────── */
+
+static const ur_file_t private_files[] = {
+    {"aa/entry.h", "#pragma once\nclass Entry { public: void store() {} };\n"},
+    {"all.h", "#pragma once\n#include \"aa/entry.h\"\n"},
+    {"cache.h", "#pragma once\nclass Cache { public: void put(int k); };\n"},
+    {"cache.cpp", "#include \"cache.h\"\nnamespace { struct Entry { void store() {} }; }\n"
+                  "void Cache::put(int k) { Entry e; e.store(); }\n"},
+    {"use.cpp", "#include \"all.h\"\n#include \"cache.h\"\n"
+                "void UseEntry(Entry& e) { e.store(); }\n"},
+};
+static const char *const private_wanted[] = {"CALLS urinc.use.UseEntry>urinc.aa.entry.Entry.store\n",
+                                             NULL};
+static const ur_case_t private_case = {private_files,
+                                       UR_COUNT(private_files),
+                                       "use.cpp",
+                                       "#include \"all.h\"\n#include \"cache.h\"\n"
+                                       "void UseEntry(Entry& e) { e.store(); /* again */ }\n",
+                                       "pad/pad_%d.cc",
+                                       "int pad%d(int x) { return x + %d; }\n",
+                                       false,
+                                       private_wanted,
+                                       24};
+
+TEST(update_repair_cpp_private_class) {
+    ASSERT_TRUE(ur_case_run(&private_case, false));
+    PASS();
+}
+
+TEST(update_repair_cpp_private_class_parallel) {
+    ASSERT_TRUE(ur_case_run(&private_case, true));
+    PASS();
+}
+
+/* ── C: a nearer copy of an included header goes and comes back ─── */
+
+/* The include, and the call through it, follow the nearer copy. After each step
+ * the updated graph is the one of a full index. */
+static bool ur_nearer_header(bool parallel) {
+    char repo[300];
+    char dbdir[300];
+    char inc_db[600];
+    char full_db[600];
+    char near_path[700];
+    snprintf(repo, sizeof(repo), "%s", th_mktempdir("cbm-urinc"));
+    snprintf(dbdir, sizeof(dbdir), "%s", th_mktempdir("cbm-urdb"));
+    snprintf(inc_db, sizeof(inc_db), "%s/inc.db", dbdir);
+    snprintf(near_path, sizeof(near_path), "%s/src/app/include/cfg.h", repo);
+    static const char header[] = "struct cfg { int (*load)(int); };\n";
+    bool ok =
+        repo[0] && dbdir[0] && ur_write(repo, "include/cfg.h", header) &&
+        ur_write(repo, "src/app/include/cfg.h", header) &&
+        ur_write(repo, "src/app/core/main.c",
+                 "#include <cfg.h>\nint start(struct cfg *c) { return c->load(1); }\n") &&
+        ur_write(repo, "src/other/use.c",
+                 "#include <cfg.h>\nint other(struct cfg *c) { return c->load(2); }\n");
+    for (int i = 0; ok && i < UR_PADS; i++) {
+        char name[64];
+        char body[64];
+        snprintf(name, sizeof(name), "pad/pad_%d.c", i);
+        snprintf(body, sizeof(body), "int pad%d(void) { return %d; }\n", i, i);
+        ok = ur_write(repo, name, body);
+    }
+    const char *old = getenv("CBM_WORKERS");
+    char *saved = old ? strdup(old) : NULL;
+    cbm_setenv("CBM_WORKERS", parallel ? "4" : "1", 1);
+    static char inc_sig[UR_SIG_CAP];
+    static char full_sig[UR_SIG_CAP];
+    for (int step = 0; ok && step < 3; step++) {
+        ok = step == 0 || (step == 1 ? cbm_unlink(near_path) == 0
+                                     : ur_write(repo, "src/app/include/cfg.h", header));
+        snprintf(full_db, sizeof(full_db), "%s/full%d.db", dbdir, step);
+        ok = ok && ur_run(repo, inc_db, NULL) && ur_run(repo, full_db, NULL) &&
+             ur_signature(inc_db, inc_sig, sizeof(inc_sig)) &&
+             ur_signature(full_db, full_sig, sizeof(full_sig));
+        const char *import = step == 1
+                                 ? "IMPORTS urinc.src.app.core.main.c.__file__>"
+                                   "urinc.include.cfg.h.__file__\n"
+                                 : "IMPORTS urinc.src.app.core.main.c.__file__>"
+                                   "urinc.src.app.include.cfg.h.__file__\n";
+        const char *call = step == 1 ? "CALLS urinc.src.app.core.main.start>"
+                                       "urinc.include.cfg.cfg.load\n"
+                                     : "CALLS urinc.src.app.core.main.start>"
+                                       "urinc.src.app.include.cfg.cfg.load\n";
+        if (ok && (strcmp(inc_sig, full_sig) != 0 || !strstr(full_sig, import) ||
+                   !strstr(full_sig, call))) {
+            fprintf(stderr, "  [nearer header, step %d%s] updated:\n%s  full:\n%s", step,
+                    parallel ? " parallel" : "", inc_sig, full_sig);
+            ok = false;
+        }
+    }
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    th_rmtree(repo);
+    th_rmtree(dbdir);
+    return ok;
+}
+
+TEST(update_repair_nearer_header) {
+    ASSERT_TRUE(ur_nearer_header(false));
+    PASS();
+}
+
+TEST(update_repair_nearer_header_parallel) {
+    ASSERT_TRUE(ur_nearer_header(true));
+    PASS();
+}
+
 /* The search behind the imports takes its stand-ins out when it is done: every one of
  * them and nothing else, and the same edge can stand in again, with its properties. */
 TEST(update_repair_dropped_standins_leave_real_edges) {
@@ -1832,6 +2003,12 @@ TEST(update_repair_related_changed) {
 }
 
 SUITE(update_repair) {
+    RUN_TEST(update_repair_cpp_equally_near_classes);
+    RUN_TEST(update_repair_cpp_equally_near_classes_parallel);
+    RUN_TEST(update_repair_cpp_private_class);
+    RUN_TEST(update_repair_cpp_private_class_parallel);
+    RUN_TEST(update_repair_nearer_header);
+    RUN_TEST(update_repair_nearer_header_parallel);
     RUN_TEST(update_repair_standin_edges_are_not_written);
     RUN_TEST(update_repair_real_edge_unmarks_standin);
     RUN_TEST(update_repair_dropped_standins_leave_real_edges);
@@ -1852,6 +2029,8 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_cpp_member_types_parallel);
     RUN_TEST(update_repair_cpp_bare_member);
     RUN_TEST(update_repair_cpp_bare_member_parallel);
+    RUN_TEST(update_repair_cpp_member_retyped);
+    RUN_TEST(update_repair_cpp_member_retyped_parallel);
     RUN_TEST(update_repair_java);
     RUN_TEST(update_repair_java_parallel);
     RUN_TEST(update_repair_csharp);
