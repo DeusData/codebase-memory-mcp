@@ -1868,7 +1868,7 @@ static char *python_package_module_qn(const cbm_pipeline_ctx_t *ctx, const char 
     char *root_qn = cbm_pipeline_fqn_folder(ctx->project_name, root);
     const cbm_gbuf_node_t *at_root =
         ctx->gbuf && root_qn ? cbm_gbuf_find_named_by_qn(ctx->gbuf, root_qn) : NULL;
-    free(root_qn);
+    safe_free(root_qn);
     if (at_root && at_root->label && strcmp(at_root->label, "Module") == 0) {
         return NULL;
     }
