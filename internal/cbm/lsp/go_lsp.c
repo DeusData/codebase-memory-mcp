@@ -2048,6 +2048,86 @@ static void go_note_field_set(GoLSPContext *ctx, const char *field_qn, const CBM
                        ts_node_is_null(value) ? NULL : go_func_value(ctx, value), site);
 }
 
+/* The registered struct `type` names, also through an alias; NULL for another. */
+static const CBMRegisteredType *go_struct_of(GoLSPContext *ctx, const CBMType *type) {
+    const CBMRegisteredType *rt =
+        type && type->kind == CBM_TYPE_NAMED
+            ? cbm_registry_lookup_type(ctx->registry, type->data.named.qualified_name)
+            : NULL;
+    for (int depth = 0; rt && rt->alias_of && depth < GO_FIELD_LOOKUP_DEPTH; depth++) {
+        rt = cbm_registry_lookup_type(ctx->registry, rt->alias_of);
+    }
+    return rt;
+}
+
+/* Record at `site` that every field of `type` that can hold a function is given
+ * a value that cannot be read. */
+static void go_note_unread_fields(GoLSPContext *ctx, const CBMType *type, TSNode site) {
+    const CBMRegisteredType *rt = go_struct_of(ctx, type);
+    for (int i = 0; rt && rt->field_names && rt->field_names[i]; i++) {
+        const CBMType *field_type = NULL;
+        const char *field_qn = go_selected_field(ctx, type, rt->field_names[i], &field_type);
+        if (field_qn && go_may_hold_func(ctx, field_type)) {
+            go_emit_field_func(ctx, CBM_RESOLVED_FIELD_FUNC_SET, CBM_GO_UNREAD_FIELD, field_qn,
+                               NULL, site);
+        }
+    }
+}
+
+/* `T(h)` and `(*T)(h)`: the fields of T hold what h holds, whatever that is. */
+static void go_note_conversion(GoLSPContext *ctx, TSNode call) {
+    TSNode target = ts_node_child_by_field_name(call, "function", 8);
+    TSNode args = ts_node_child_by_field_name(call, "arguments", 9);
+    if (ts_node_is_null(target) || ts_node_is_null(args) || ts_node_named_child_count(args) != 1) {
+        return;
+    }
+    while (strcmp(ts_node_type(target), "parenthesized_expression") == 0 ||
+           strcmp(ts_node_type(target), "unary_expression") == 0) {
+        target = ts_node_named_child(target, 0); /* `(*T)` */
+        if (ts_node_is_null(target)) {
+            return;
+        }
+    }
+    if (strcmp(ts_node_type(target), "selector_expression") == 0) {
+        TSNode package = ts_node_child_by_field_name(target, "operand", 7);
+        if (ts_node_is_null(package) || strcmp(ts_node_type(package), "identifier") != 0) {
+            return;
+        }
+    } else if (strcmp(ts_node_type(target), "identifier") != 0) {
+        return;
+    }
+    const CBMType *type = go_eval_expr_type(ctx, target);
+    const CBMRegisteredType *to = go_struct_of(ctx, type);
+    if (!to || !to->field_names) {
+        return; /* no value of a struct type can be called: with fields it is a conversion */
+    }
+    const CBMType *given = go_eval_expr_type(ctx, ts_node_named_child(args, 0));
+    if (given && given->kind == CBM_TYPE_POINTER) {
+        given = cbm_type_deref(given);
+    }
+    if (go_struct_of(ctx, given) != to) {
+        go_note_unread_fields(ctx, type, call);
+    }
+}
+
+/* Whether the values of the literal `items` of `rt` without keys can be told
+ * apart by their place: the registry has every field, in the struct's order. */
+static bool go_fields_in_place(const CBMRegisteredType *rt, const TSNode *items, uint32_t count) {
+    uint32_t values = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const char *kind = ts_node_type(items[i]);
+        if (strcmp(kind, "keyed_element") == 0) {
+            return true;
+        }
+        values += strcmp(kind, "comment") != 0;
+    }
+    uint32_t fields = 0;
+    while (rt->field_names && rt->field_names[fields]) {
+        fields++;
+    }
+    return values == 0 || (values == fields && !rt->fields_unordered);
+}
+
 /* `{Create: f}` or `{f, g}` of a literal of `type`. An element that leaves its
  * type out (`[]T{{Create: f}}`) is read here too; one that names it is a
  * composite literal the walk reaches itself. */
@@ -2062,13 +2142,14 @@ static void go_note_literal_sets(GoLSPContext *ctx, const CBMType *type, TSNode 
     const CBMType *elem = type_kind == CBM_TYPE_SLICE ? type->data.slice.elem
                           : type_kind == CBM_TYPE_MAP ? type->data.map.value
                                                       : NULL;
-    const CBMRegisteredType *rt =
-        type_kind == CBM_TYPE_NAMED
-            ? cbm_registry_lookup_type(ctx->registry, type->data.named.qualified_name)
-            : NULL;
-    const char **next_field = rt ? rt->field_names : NULL; /* of an element without a key */
+    const CBMRegisteredType *rt = go_struct_of(ctx, type);
     uint32_t count = 0;
     TSNode *items = cbm_lsp_collect_named_children(ctx->arena, body, &count);
+    const char **next_field = rt ? rt->field_names : NULL; /* of an element without a key */
+    if (next_field && !go_fields_in_place(rt, items, count)) {
+        next_field = NULL;
+        go_note_unread_fields(ctx, type, body);
+    }
     for (uint32_t i = 0; i < count; i++) {
         TSNode item = items[i];
         const char *kind = ts_node_type(item);
@@ -2141,13 +2222,15 @@ static void go_note_selector_set(GoLSPContext *ctx, TSNode lhs, TSNode value, bo
     go_note_unowned_set(ctx, lsp_node_text(ctx, field), value, lhs);
 }
 
-/* The fields a statement or expression sets: a struct literal, `x.f = v`,
- * `for _, x.f = range v`, `case x.f = <-v`, or `&x.f`, through which any
- * function may be stored. */
+/* The fields a statement or expression sets: a struct literal, a conversion to a
+ * struct, `x.f = v`, `for _, x.f = range v`, `case x.f = <-v`, or `&x.f`, through
+ * which any function may be stored. */
 static void go_note_field_sets_at(GoLSPContext *ctx, TSNode node, const char *kind, bool blind) {
     if (strcmp(kind, "composite_literal") == 0) {
         go_note_literal_sets(ctx, go_eval_expr_type(ctx, node),
                              ts_node_child_by_field_name(node, "body", 4), 0);
+    } else if (strcmp(kind, "call_expression") == 0) {
+        go_note_conversion(ctx, node);
     } else if (strcmp(kind, "assignment_statement") == 0 || strcmp(kind, "range_clause") == 0 ||
                strcmp(kind, "receive_statement") == 0) {
         TSNode left = ts_node_child_by_field_name(node, "left", 4);
@@ -3779,6 +3862,7 @@ static void go_append_fields(CBMArena *a, CBMRegisteredType *rt, const char *con
     out_types[count] = NULL;
     rt->field_names = out_names;
     rt->field_types = out_types;
+    rt->fields_unordered = rt->fields_unordered || count > had;
 }
 
 /* Go's selector rule names an embedded field by its unqualified type name, at
@@ -4996,6 +5080,7 @@ CBMTypeRegistry *cbm_go_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, i
             if (rt.field_names && at && (int)at - 1 != reg->type_count - 1) {
                 reg->types[at - 1].field_names = rt.field_names;
                 reg->types[at - 1].field_types = rt.field_types;
+                reg->types[at - 1].fields_unordered = rt.fields_unordered;
             }
         }
 

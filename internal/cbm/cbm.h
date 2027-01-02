@@ -1153,13 +1153,17 @@ typedef enum {
     /* Go: a struct field is given a value at this site. callee_qn is the field
      * (`<struct>.<field>`), reason the function the value is or is made by, NULL
      * when the value names none. The name of the field alone when its struct is
-     * not known (strategy "lsp_unowned_field"): it may be any field so named. */
+     * not known (strategy "lsp_unowned_field"): it may be any field so named.
+     * Strategy CBM_GO_UNREAD_FIELD: a literal or a conversion gives the field a
+     * value that the registry at hand cannot tell. */
     CBM_RESOLVED_FIELD_FUNC_SET,
     /* Go: the function held in the field callee_qn is called at this site
      * (strategy "lsp_field_call") or passed on as an argument
      * ("lsp_field_argument"). */
     CBM_RESOLVED_FIELD_FUNC_USE,
 } CBMResolvedKind;
+
+#define CBM_GO_UNREAD_FIELD "lsp_unread_field"
 
 /* Strategy of a row whose callee_qn is a method of a Python gRPC client,
  * "...cart_pb2_grpc.CartServiceStub.GetCart". No node has that QN: the row

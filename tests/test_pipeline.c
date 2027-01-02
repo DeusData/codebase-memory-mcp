@@ -62860,6 +62860,111 @@ static int go_field_unowned_case(bool parallel) {
     PASS();
 }
 
+/* A value that says nothing certain about a field: the values of a literal
+ * without keys where the struct embeds a type or the registry lacks a field,
+ * and a conversion, which copies what another struct holds. */
+static int go_field_unread_case(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_unread_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "go.mod", "module example.com/shop\n\ngo 1.22\n");
+    write_temp_file(tmp, "cart/set.go",
+                    "package cart\n\n"
+                    "type Handler func()\n\n"
+                    "type Base struct{ Name string }\n\n"
+                    "type Set struct {\n\tBase\n\tList  Handler\n\tOther Handler\n}\n\n"
+                    "type Plain struct {\n\tName  string\n\tList  Handler\n\tOther Handler\n}\n\n"
+                    "type Pair struct {\n\tFirst, Second Handler\n\tThird Handler\n}\n\n"
+                    "type Target struct{ Run Handler }\n\n"
+                    "type Renamed = Target\n\n"
+                    "func NewPair() Pair { return Pair{makeList(), makeOther(), makeThird()} }\n\n"
+                    "func makeList() Handler { return func() {} }\n"
+                    "func makeOther() Handler { return func() {} }\n"
+                    "func makeThird() Handler { return func() {} }\n");
+    write_temp_file(tmp, "cart/new.go",
+                    "package cart\n\n"
+                    "func New() Set { return Set{Base{}, makeList(), makeOther()} }\n"
+                    "func NewTarget() Target { return Target{makeList()} }\n"
+                    "func NewRenamed() Renamed { return Renamed{makeOther()} }\n"
+                    "func NewPlain() Plain { return Plain{\"\", makeList(), makeOther()} }\n");
+    write_temp_file(tmp, "jobs/hooks.go",
+                    "package jobs\n\n"
+                    "type Hooks struct{ Done func() }\n\n"
+                    "type jobHooks struct{ Done func() }\n\n"
+                    "type viaPointer struct{ Done func() }\n\n"
+                    "type viaPackage struct{ Done func() }\n\n"
+                    "type Same struct{ Done func() }\n\n"
+                    "var idle = jobHooks{Done: nop}\n"
+                    "var still = viaPointer{Done: nop}\n"
+                    "var quiet = viaPackage{Done: nop}\n"
+                    "var same = Same{Done: nop}\n"
+                    "var held = Hooks{}\n"
+                    "var copied = viaPackage(held)\n\n"
+                    "func nop() {}\n");
+    write_temp_file(tmp, "jobs/run.go",
+                    "package jobs\n\n"
+                    "func run(h Hooks) {\n\tj := jobHooks(h)\n\tj.Done()\n}\n\n"
+                    "func runPointer(h *Hooks) {\n\tj := (*viaPointer)(h)\n\tj.Done()\n}\n\n"
+                    "func runPackage(j viaPackage) { j.Done() }\n\n"
+                    "func runSame(s Same) {\n\tj := Same(s)\n\tj.Done()\n}\n");
+    write_temp_file(tmp, "web/use.go",
+                    "package web\n\n"
+                    "import \"example.com/shop/cart\"\n\n"
+                    "func UseList(s cart.Set) { s.List() }\n"
+                    "func UseOther(s cart.Set) { s.Other() }\n"
+                    "func PlainOther(s cart.Plain) { s.Other() }\n"
+                    "func UseFirst(p cart.Pair) { p.First() }\n"
+                    "func UseSecond(p cart.Pair) { p.Second() }\n"
+                    "func UseThird(p cart.Pair) { p.Third() }\n"
+                    "func UseTarget(t cart.Target) { t.Run() }\n");
+    for (int i = 0; i < (parallel ? 52 : 12); i++) {
+        char rel[64];
+        char body[128];
+        snprintf(rel, sizeof(rel), "pad/pad_%02d.go", i);
+        snprintf(body, sizeof(body), "package pad\nfunc Pad%02d() int { return %d }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+    char db_path[512];
+    char project[256];
+    snprintf(db_path, sizeof(db_path), "%s/unread.db", tmp);
+    ASSERT_EQ(go_field_func_run(tmp, db_path, project, sizeof(project)), 0);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    static const char *const funcs[] = {".makeList", ".makeOther", ".makeThird", ".nop"};
+    static const struct {
+        const char *caller;
+        const char *func; /* NULL: none of them */
+    } wanted[] = {{".UseList", NULL},    {".UseOther", NULL},   {".PlainOther", ".makeOther"},
+                  {".UseFirst", NULL},   {".UseSecond", NULL}, /* the graph has no node for it */
+                  {".UseThird", NULL},   {".UseTarget", NULL},  {".run", NULL},
+                  {".runPointer", NULL}, {".runPackage", NULL}, {".runSame", ".nop"}};
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
+        for (size_t f = 0; f < sizeof(funcs) / sizeof(funcs[0]); f++) {
+            int links = go_calls_between(s, project, wanted[i].caller, funcs[f], "go_field_func");
+            int want = wanted[i].func && strcmp(wanted[i].func, funcs[f]) == 0;
+            if (links != want) {
+                printf("  %s -> %s: %d links\n", wanted[i].caller, funcs[f], links);
+                wrong++;
+            }
+        }
+    }
+    cbm_store_close(s);
+    th_rmtree(tmp);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+TEST(pipeline_go_field_func_unread_value) {
+    return go_field_unread_case(false);
+}
+
+TEST(pipeline_go_field_func_unread_value_parallel) {
+    return go_field_unread_case(true);
+}
+
 TEST(pipeline_go_field_func_unowned_set) {
     return go_field_unowned_case(false);
 }
@@ -64544,6 +64649,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_go_field_func_parallel);
     RUN_TEST(pipeline_go_field_func_unowned_set);
     RUN_TEST(pipeline_go_field_func_unowned_set_parallel);
+    RUN_TEST(pipeline_go_field_func_unread_value);
+    RUN_TEST(pipeline_go_field_func_unread_value_parallel);
     RUN_TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound);
     RUN_TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound_parallel);
 }
