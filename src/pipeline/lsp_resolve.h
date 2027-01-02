@@ -1315,6 +1315,27 @@ static inline const cbm_gbuf_node_t *cbm_pipeline_c_member_call_field(
     return best;
 }
 
+/* cbm_cpp_field_type_callable for the declared type that a Field node carries;
+ * true when it carries none. */
+static inline bool cbm_cpp_field_node_callable(const cbm_gbuf_node_t *field) {
+    static const char key[] = "\"return_type\":\"";
+    const char *p = field && field->properties_json ? strstr(field->properties_json, key) : NULL;
+    if (!p) {
+        return true;
+    }
+    p += sizeof(key) - 1;
+    char type_text[CBM_SZ_256];
+    size_t n = 0;
+    while (*p && *p != '"' && n + 1 < sizeof(type_text)) {
+        if (*p == '\\' && p[1]) {
+            p++; /* an escaped line break between two words reads as a letter; only shape counts */
+        }
+        type_text[n++] = *p++;
+    }
+    type_text[n] = '\0';
+    return cbm_cpp_field_type_callable(type_text);
+}
+
 /* Confidence of a member call bound by the type of its object, and of one
  * bound because the project holds exactly one Field of that name. */
 #define CBM_CONF_MEMBER_TYPED 0.95
