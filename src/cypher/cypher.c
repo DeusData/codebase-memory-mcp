@@ -4556,7 +4556,7 @@ static const char *eval_string_slice(binding_t *b, const cbm_return_item_t *item
     const char *begin = cyp_string_advance(s, start, utf8);
     const char *end;
     if (right) {
-        end = cyp_string_advance(begin, take, utf8);
+        end = begin + strlen(begin);
         while ((size_t)(end - begin) >= bufsz) {
             begin = cyp_string_next(begin, utf8);
         }
