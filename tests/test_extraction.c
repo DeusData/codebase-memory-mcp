@@ -12214,6 +12214,92 @@ TEST(extract_python_mock_patch_is_not_route) {
     PASS();
 }
 
+/* #678, #523: FastAPI serves a route at the router's own prefix plus the path of
+ * the decorator. Only a prefix the code states counts, read from the assignment
+ * that is in effect where the route is registered. */
+TEST(extract_python_apirouter_prefix_issue678) {
+    CBMFileResult *r = extract("import fastapi\n"
+                               "from fastapi import APIRouter, FastAPI\n\n"
+                               "app = FastAPI()\n"
+                               "plain = APIRouter()\n"
+                               "computed = APIRouter(prefix=f\"/{app.title}\")\n"
+                               "router = APIRouter(tags=[\"u\"], prefix=\"/users\")\n"
+                               "typed: APIRouter = fastapi.APIRouter(prefix='/typed')\n\n"
+                               "@router.get(\"/{user_id}\")\n"
+                               "def get_user(user_id: int):\n"
+                               "    pass\n\n"
+                               "@router.post(\"\")\n"
+                               "def create_user():\n"
+                               "    pass\n\n"
+                               "@router.get(\"/\")\n"
+                               "def list_users():\n"
+                               "    pass\n\n"
+                               "@typed.put(\"/a\", status_code=204)\n"
+                               "async def put_typed():\n"
+                               "    pass\n\n"
+                               "@app.get(\"/health\")\n"
+                               "def health():\n"
+                               "    pass\n\n"
+                               "@plain.get(\"/plain\")\n"
+                               "def get_plain():\n"
+                               "    pass\n\n"
+                               "@computed.get(\"/computed\")\n"
+                               "def get_computed():\n"
+                               "    pass\n\n"
+                               "def build(router):\n"
+                               "    @router.get(\"/param\")\n"
+                               "    def on_param():\n"
+                               "        pass\n\n"
+                               "def make():\n"
+                               "    router = APIRouter(prefix=\"/local\")\n"
+                               "    @router.get(\"/x\")\n"
+                               "    def on_local():\n"
+                               "        pass\n"
+                               "    return router\n\n"
+                               "router = APIRouter(prefix=\"/teams\")\n\n"
+                               "@router.websocket(\"/ws\")\n"
+                               "async def team_socket(ws):\n"
+                               "    pass\n\n"
+                               "@router.delete(\"/{team_id}\")\n"
+                               "def delete_team(team_id: int):\n"
+                               "    pass\n",
+                               CBM_LANG_PYTHON, "t", "users.py");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+
+    static const struct {
+        const char *name;
+        const char *path;
+    } want[] = {
+        {"get_user", "/users/{user_id}"},    {"create_user", "/users"}, {"list_users", "/users/"},
+        {"put_typed", "/typed/a"},           {"health", "/health"},     {"get_plain", "/plain"},
+        {"get_computed", "/computed"},       {"on_param", "/param"},    {"on_local", "/local/x"},
+        {"delete_team", "/teams/{team_id}"},
+    };
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        const CBMDefinition *d = find_def_by_name(r, want[i].name);
+        ASSERT_NOT_NULL(d);
+        ASSERT_NOT_NULL(d->route_path);
+        ASSERT_STR_EQ(d->route_path, want[i].path);
+    }
+
+    /* The decorator is also a call, which registers the same Route: every call
+     * names the same path, and the WebSocket route has only its call. */
+    bool socket = false;
+    for (int i = 0; i < r->calls.count; i++) {
+        const char *path = r->calls.items[i].first_string_arg;
+        if (path) {
+            ASSERT_STR_NEQ(path, "/{user_id}");
+            ASSERT_STR_NEQ(path, "/{team_id}");
+            socket = socket || strcmp(path, "/teams/ws") == 0;
+        }
+    }
+    ASSERT_TRUE(socket);
+
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Companion to the mock-patch case: the narrowing must not cost real routes.
  * A receiver-less framework decorator with a path-shaped argument (Litestar /
  * BlackSheep `@get("/x")`) stays a route, `@mock.patch("x")` (receiver, but
@@ -26533,6 +26619,7 @@ SUITE(extraction) {
     RUN_TEST(extract_java_method_annotations_issue382);
     RUN_TEST(extract_python_mock_patch_is_not_route);
     RUN_TEST(extract_python_bare_decorator_route_rules);
+    RUN_TEST(extract_python_apirouter_prefix_issue678);
     RUN_TEST(extract_proto_http_route_issue3118);
     RUN_TEST(extract_proto_http_route_no_fabrication_issue3118);
     RUN_TEST(solidity_modifier_decorator);
