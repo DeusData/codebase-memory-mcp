@@ -1250,8 +1250,8 @@ TEST(gbuf_handlers_travel_through_worker_merge) {
             int64_t route = cbm_gbuf_upsert_node(gb, "Route", "/x", "__route__GET__/x", "", 0, 0,
                                                  "{}");
             cbm_gbuf_insert_edge(gb, setup, route, "CALLS", call);
-            cbm_gbuf_note_handler(gb, setup, route, w ? "p.A" : "p.C\"");
-            cbm_gbuf_note_handler(gb, setup, route, "p.B");
+            cbm_gbuf_note_handler(gb, setup, route, 1, w ? "p.A" : "p.C\"");
+            cbm_gbuf_note_handler(gb, setup, route, 1, "p.B");
         }
         ASSERT_EQ(cbm_gbuf_merge(main_gb, workers[order]), 0);
         ASSERT_EQ(cbm_gbuf_merge(main_gb, workers[1 - order]), 0);
@@ -1299,7 +1299,7 @@ TEST(gbuf_dump_registered_handlers_make_dependent_files) {
         int64_t id = cbm_gbuf_upsert_node(gb, "Function", registrars[i].name, qn,
                                           registrars[i].file, 1, 2, "{}");
         cbm_gbuf_insert_edge(gb, id, route, "CALLS", registrars[i].props);
-        cbm_gbuf_note_handler(gb, id, route, registrars[i].handler);
+        cbm_gbuf_note_handler(gb, id, route, 1, registrars[i].handler);
     }
     ASSERT_EQ(cbm_gbuf_dump_to_sqlite(gb, path), 0);
     cbm_gbuf_free(gb);

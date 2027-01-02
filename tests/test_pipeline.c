@@ -53558,7 +53558,7 @@ static size_t rti_registration_bytes(int count) {
         char qn[64];
         snprintf(qn, sizeof(qn), "a_project.a_folder.a_file.handler_%05d", i);
         int64_t id = cbm_gbuf_upsert_node(gb, "Function", qn, qn, "h.js", i + 1, i + 1, "{}");
-        cbm_pipeline_emit_route_registration(gb, source, route, "app.get", "/x",
+        cbm_pipeline_emit_route_registration(gb, source, route, 1, "app.get", "/x",
                                              cbm_gbuf_find_by_id(gb, id));
     }
     cbm_gbuf_settle_variants(gb);

@@ -694,7 +694,8 @@ static bool handle_route_registration(cbm_pipeline_ctx_t *ctx, const CBMCall *ca
         ctx->registry, ctx->gbuf, ctx->project_name, source_node, call, handler_ref, module_qn,
         result, imp_keys, imp_vals, imp_count, lang);
     return cbm_pipeline_emit_route_registration(ctx->gbuf, source_node->id, route_id,
-                                                call->callee_name, path, handler);
+                                                call->site_start_byte, call->callee_name, path,
+                                                handler);
 }
 
 /* Emit an HTTP/async route edge for a service call. */

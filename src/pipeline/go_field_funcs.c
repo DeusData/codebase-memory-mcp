@@ -601,7 +601,7 @@ static void go_field_drop_handlers(cbm_pipeline_ctx_t *ctx, const cbm_go_field_f
     cbm_free(CBM_MEM_CLASS_RESOLVE, (void *)drop);
 }
 
-/* The registrations that name a handler of their own, as "<source> <route>". */
+/* The registrations that name a handler of their own, as "<source> <route> <site>". */
 typedef struct {
     CBMArena arena;
     CBMHashTable *set;
@@ -609,14 +609,14 @@ typedef struct {
     bool failed;
 } go_field_named_t;
 
-static void go_field_note_named(int64_t source_id, int64_t route_id, const char *handler,
-                                void *ud) {
+static void go_field_note_named(int64_t source_id, int64_t route_id, uint32_t site,
+                                const char *handler, void *ud) {
     go_field_named_t *named = ud;
     if (cbm_ht_get(named->answers, handler)) {
         return; /* a field whose function takes its place */
     }
-    const char *key =
-        cbm_arena_sprintf(&named->arena, "%lld %lld", (long long)source_id, (long long)route_id);
+    const char *key = cbm_arena_sprintf(&named->arena, "%lld %lld %u", (long long)source_id,
+                                        (long long)route_id, (unsigned)site);
     named->failed = named->failed || !key;
     if (key) {
         cbm_ht_set(named->set, key, (void *)key);
@@ -631,7 +631,8 @@ static int go_field_link_route(cbm_pipeline_ctx_t *ctx, const go_field_row_t *us
         return 0;
     }
     char key[CBM_SZ_64];
-    snprintf(key, sizeof(key), "%lld %lld", (long long)source->id, (long long)route->id);
+    snprintf(key, sizeof(key), "%lld %lld %u", (long long)source->id, (long long)route->id,
+             (unsigned)use->site);
     if (cbm_ht_get(named->set, key)) {
         return 0;
     }
@@ -639,7 +640,7 @@ static int go_field_link_route(cbm_pipeline_ctx_t *ctx, const go_field_row_t *us
     char props[CBM_SZ_1K];
     cbm_json_escape(esc, sizeof(esc), func->qualified_name);
     snprintf(props, sizeof(props), "{\"handler\":\"%s\"}", esc);
-    cbm_gbuf_note_handler(ctx->gbuf, source->id, route->id, func->qualified_name);
+    cbm_gbuf_note_handler(ctx->gbuf, source->id, route->id, use->site, func->qualified_name);
     return cbm_gbuf_insert_edge(ctx->gbuf, func->id, route->id, "HANDLES", props) > 0;
 }
 
