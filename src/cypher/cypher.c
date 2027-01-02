@@ -498,12 +498,64 @@ static bool match(parser_t *p, cbm_token_type_t type) {
     return false;
 }
 
+/* How an error names a token type: the quoted spelling of a symbol or keyword,
+ * or a word for the types that have no single spelling. */
+static const char *token_type_text(cbm_token_type_t type) {
+    switch (type) {
+    case TOK_IDENT:
+        return "a name";
+    case TOK_STRING:
+        return "a string";
+    case TOK_NUMBER:
+        return "a number";
+    case TOK_LPAREN:
+        return "\"(\"";
+    case TOK_RPAREN:
+        return "\")\"";
+    case TOK_LBRACKET:
+        return "\"[\"";
+    case TOK_RBRACKET:
+        return "\"]\"";
+    case TOK_RBRACE:
+        return "\"}\"";
+    case TOK_COLON:
+        return "\":\"";
+    case TOK_DASH:
+        return "\"-\"";
+    case TOK_BY:
+        return "\"BY\"";
+    case TOK_END:
+        return "\"END\"";
+    case TOK_MATCH:
+        return "\"MATCH\"";
+    case TOK_NULL_KW:
+        return "\"NULL\"";
+    case TOK_THEN:
+        return "\"THEN\"";
+    case TOK_WITH:
+        return "\"WITH\"";
+    default:
+        return "another token";
+    }
+}
+
 static const cbm_token_t *expect(parser_t *p, cbm_token_type_t type) {
     if (check(p, type)) {
         return advance(p);
     }
-    snprintf(p->error, sizeof(p->error), "expected token type %d, got %d at pos %d", type,
-             peek(p)->type, peek(p)->pos);
+    const cbm_token_t *got = peek(p);
+    /* The token as the query spells it, cut between characters when it is long. */
+    char text[CBM_SZ_64];
+    snprintf(text, sizeof(text), "%s", got->text ? got->text : "");
+    (void)cbm_utf8_trim_partial(text);
+    const char *kind = got->type == TOK_STRING ? "string " : "";
+    if (got->type == TOK_EOF) {
+        snprintf(p->error, sizeof(p->error), "expected %s, got end of query at pos %d",
+                 token_type_text(type), got->pos);
+    } else {
+        snprintf(p->error, sizeof(p->error), "expected %s, got %s\"%s\" at pos %d",
+                 token_type_text(type), kind, text, got->pos);
+    }
     return NULL;
 }
 

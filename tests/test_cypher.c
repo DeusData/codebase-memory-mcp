@@ -515,6 +515,47 @@ TEST(cypher_parse_word_limit_operand_rejected_issue1994) {
     PASS();
 }
 
+/* A syntax error names what the query should have had and what it has, not the
+ * numbers of the parser's token types. */
+TEST(cypher_parse_error_spells_out_tokens) {
+    static const struct {
+        const char *query;
+        const char *error;
+    } cases[] = {
+        {"MATCH (f:Function RETURN f.name", "expected \")\", got \"RETURN\" at pos 18"},
+        {"MATCH (f:Function) RETURN f.name LIMIT ten", "expected a number, got \"ten\" at pos 39"},
+        {"MATCH (f {name: 5}) RETURN f.name", "expected a string, got \"5\" at pos 16"},
+        {"MATCH (f:\"Function\") RETURN f.name",
+         "expected a name, got string \"Function\" at pos 9"},
+        {"MATCH (f)-[:CALLS]>(g) RETURN g.name", "expected \"-\", got \">\" at pos 18"},
+        {"MATCH (f:Function", "expected \")\", got end of query at pos 17"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cbm_query_t *q = NULL;
+        char *err = NULL;
+        ASSERT_NEQ(cbm_cypher_parse(cases[i].query, &q, &err), 0);
+        ASSERT_NOT_NULL(err);
+        ASSERT_STR_EQ(err, cases[i].error);
+        free(err);
+    }
+
+    /* A long text is cut between characters: half a character would make the
+     * whole message invalid UTF-8. */
+    char query[256] = "MATCH (f:Function) RETURN f.name LIMIT \"";
+    for (int i = 0; i < 40; i++) {
+        strcat(query, "\xd1\x8f");
+    }
+    strcat(query, "\"");
+    cbm_query_t *q = NULL;
+    char *err = NULL;
+    ASSERT_NEQ(cbm_cypher_parse(query, &q, &err), 0);
+    ASSERT_NOT_NULL(err);
+    ASSERT_NOT_NULL(strstr(err, "expected a number, got string \"\xd1\x8f"));
+    ASSERT_NOT_NULL(strstr(err, "\xd1\x8f\" at pos 39"));
+    free(err);
+    PASS();
+}
+
 /* Control: a well-formed SKIP/LIMIT still parses and still carries its values. */
 TEST(cypher_parse_numeric_skip_limit_still_accepted) {
     cbm_query_t *q = NULL;
@@ -7182,6 +7223,7 @@ SUITE(cypher) {
     RUN_TEST(cypher_parse_nonnumeric_limit_rejected_issue1994);
     RUN_TEST(cypher_parse_nonnumeric_skip_rejected_issue1994);
     RUN_TEST(cypher_parse_word_limit_operand_rejected_issue1994);
+    RUN_TEST(cypher_parse_error_spells_out_tokens);
     RUN_TEST(cypher_parse_numeric_skip_limit_still_accepted);
     RUN_TEST(cypher_parse_return_distinct);
     RUN_TEST(cypher_parse_inline_props);
