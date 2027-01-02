@@ -415,9 +415,14 @@ bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const
  * from the file `target`, not through another one that passes it on. `local` is borrowed
  * until that file ends: the IMPORTS edges are looked through once for each name. */
 bool cbm_js_imports_straight_from(const char *project, const char *local, const char *target);
+/* Whether `res` found an object member by a name that does not say which object is meant
+ * (CBM_PROP_SHARED_MEMBER). */
+bool cbm_registry_shared_member_by_name(const cbm_registry_t *r, const cbm_gbuf_t *graph,
+                                        const cbm_resolution_t *res);
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
 /* Imports, IMPORTS edges and questions looked at by these two rules. */
 uint64_t cbm_registry_test_js_module_name_work(void);
+uint64_t cbm_registry_test_shared_member_work(void);
 #endif
 /* JS/TS #3406: a bare callee a flat `const { m: c } = require('./x')` binds (in
  * `imports`) is member `m` of `x` or nothing. True when it claims the call, with
@@ -1107,6 +1112,27 @@ bool cbm_pipeline_emit_route_registration(cbm_gbuf_t *gb, int64_t source_id, int
  * properties makes the Route `route_qn` by itself. */
 bool cbm_pipeline_decorates_route(const char *properties_json, const char *route_qn);
 
+/* -- The file of a Route (#1366) --
+ *
+ * A Route is one node for all who register, handle or call its path, so the
+ * passes make it without a file. Its file is read from the finished edges: the
+ * file that declares it, by a registration call or by the decorator or place of
+ * its handler. Of several the first by path, one outside the tests before a
+ * test. A Route that is only called has none, and one that comes from a
+ * configuration or .proto file keeps the file its pass gave it.
+ *
+ * declares: whether the edge (type, properties) from a node with
+ * `source_props` declares the Route `route_qn`. pick: the one of two files that
+ * goes first; either may be NULL or empty. */
+bool cbm_pipeline_declares_route(const char *edge_type, const char *edge_props,
+                                 const char *source_props, const char *route_qn);
+const char *cbm_pipeline_pick_route_file(const char *a, const char *b);
+void cbm_pipeline_attribute_routes(cbm_gbuf_t *gb);
+/* Before an update purges `paths`: take the file from every Route that another
+ * file declares or calls, so that it stays and meets the passes as a full build
+ * makes it. */
+void cbm_pipeline_release_routes(cbm_gbuf_t *gb, const char *const *paths, int path_count);
+
 /* Where composer's PSR-4 autoloader places a PHP class member. Tri-state, so
  * "no prefix covers the class" (another strategy may answer) is never
  * confused with "a prefix covers it but places nothing" (final). */
@@ -1159,6 +1185,20 @@ bool cbm_pipeline_http_client_call_url(const cbm_gbuf_t *gbuf, const char *proje
                                        const char **imp_vals, int imp_count, const CBMCall *call,
                                        char *out, size_t out_sz);
 
+/* #1147: the URL of a JS/TS client call that names constants of other modules
+ * (CBMCallUrlRef), read from those constants' nodes through the file's
+ * imports. Only for an HTTP client, a global fetch or an axios instance: any
+ * other call keeps the arguments the extractor read. Both call resolvers ask
+ * before their service patterns and then see the call with this URL as its
+ * first argument. False when no constant is known. `known` keeps what the
+ * calls of the file have read so far. */
+struct cbm_external_import_index;
+bool cbm_pipeline_imported_call_url(const cbm_gbuf_t *gbuf, const char *project, const char *rel,
+                                    const CBMFileResult *result, int call_index,
+                                    const char **imp_keys, const char **imp_vals, int imp_count,
+                                    struct cbm_external_import_index *known, char *out,
+                                    size_t out_sz);
+
 /* Finish a call edge's props: `props` is a CBM_SZ_2K buffer holding `n` bytes
  * of an unclosed JSON object. Appends the call's ,"args":[...] (and, when
  * `with_line`, its ,"line":N), then the closing brace. The one formatter
@@ -1206,9 +1246,10 @@ void cbm_pipeline_mux_route_next(CBMCall *one, const char **rest, char *buf, siz
  * lookup per call after that. Zero-initialize, pass to
  * cbm_pipeline_external_import_service for every call of ONE file, then
  * release with cbm_pipeline_external_import_index_free. */
-typedef struct {
+typedef struct cbm_external_import_index {
     CBMHashTable *by_local;
     bool built;
+    struct pc_url_constants *constants; /* cbm_pipeline_imported_call_url's, on its first URL */
 } cbm_external_import_index_t;
 
 void cbm_pipeline_external_import_index_free(cbm_external_import_index_t *index);
@@ -1759,7 +1800,7 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
 /* Post-merge: create Route nodes for HTTP_CALLS/ASYNC_CALLS edges that
  * have url_path in properties but point to library functions instead of routes.
  * Re-targets these edges to Route nodes for cross-service traversal. Ends with
- * cbm_pipeline_post_resolve_routes_all. */
+ * cbm_pipeline_post_resolve_routes_all and cbm_pipeline_attribute_routes. */
 void cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb);
 
 /* -- Post-resolve file step --
@@ -3051,8 +3092,42 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      member belongs to that member (extract_unified.c). An index built before
  *      names the last member of that name, or the file, as the caller, so it
  *      rebuilds once on upgrade.
+ *  106: Routes name the file that declares them (pass_route_nodes.c, #1366), carry
+ *      the prefix of their FastAPI router (helpers.c, #678) and none comes from
+ *      the label of a log line or an event (service_patterns.c, #1248); two
+ *      parameters in one segment are both parameters (route_path.c, #3672).
+ *      HTTP calls follow imported URL constants (extract_url_fold.c,
+ *      pass_calls.c, #1147) and injected Java clients, formatted URLs and OkHttp
+ *      builders (extract_calls.c, #2668). PHP: a static call is no guess when the
+ *      method comes from outside the project (registry.c, #1186), and a property
+ *      has the type that its `@var` or its constructor names (php_lsp.c, #953).
+ *      An index built before holds the old routes and calls for its unchanged
+ *      files, so it rebuilds once on upgrade.
+ *  107: Rust: a definition found by its name alone is no target where the syntax of
+ *      the call contradicts it: `x.f()` and `T::f()` have no edge to a free function
+ *      or a field, `f()` and `m::f()` none to a method or a field (extract_calls.c,
+ *      registry.c). An index built without this holds such edges for its unchanged
+ *      files, so it rebuilds once on upgrade.
+ *  108: JS and TS: a call, use or write found by name alone has no edge to an
+ *      object member whose name members of several objects of its file share and
+ *      nothing else in the file has (cbm.h CBM_PROP_SHARED_MEMBER). A call so
+ *      refused is in the unresolved calls of its file. An index built before has an
+ *      edge to the last of those members from its unchanged files, so it rebuilds
+ *      once on upgrade.
+ *  109: Rust: the engine walks the bodies that a trait gives its methods, so their calls
+ *      go by the types of their receivers (rust_lsp.c). An index built without this
+ *      holds name guesses for the trait bodies of its unchanged files, so it rebuilds
+ *      once on upgrade.
+ *  110: PHP: a class import names its class although another `use` of the file
+ *      cannot be placed; a parent is the class its own file names, also behind
+ *      a parent of a third file; and a property another type declares for its
+ *      readers has its declared type (php_lsp.c, extract_defs.c,
+ *      pass_lsp_cross.c). The stored surface of a PHP type holds the full names
+ *      of its bases and those property types. An index built without this lacks
+ *      the calls and these facts for its unchanged files, so it rebuilds once
+ *      on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 105 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 110 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -3159,6 +3234,12 @@ int cbm_delta_drop_edgeless(cbm_store_t *store, const char *project, const char 
  * over the patched staging graph, which alone holds every service of the
  * project. 0, or CBM_NOT_FOUND on a store failure. */
 int cbm_delta_unlink_grpc_short_routes(cbm_store_t *store, const char *project);
+/* cbm_pipeline_release_routes and cbm_pipeline_attribute_routes over the
+ * staging graph, which alone holds the edges of the unchanged files. 0, or
+ * CBM_NOT_FOUND on a store failure. */
+int cbm_delta_release_routes(cbm_store_t *store, const char *project, const char *const *paths,
+                             int path_count);
+int cbm_delta_attribute_routes(cbm_store_t *store, const char *project);
 int cbm_delta_link_grpc_short_routes(cbm_store_t *store, const char *project);
 /* The HANDLES edges of route registrations that an update of `paths` (parsed
  * again or deleted) touches. Before the snapshot and the purge, unlink deletes
@@ -3290,7 +3371,11 @@ void cbm_pipeline_set_lsp_surfaces(cbm_pipeline_t *p, cbm_lsp_surface_row_t *row
 typedef struct {
     const char *candidate_qn;
     bool calls_emitted;
+    bool shared_member; /* refused: the name of several objects' members */
 } CBMCallEvidence;
+/* Add a row for every refused call (CBMCallEvidence.shared_member), which the engine has
+ * none for where the call stands outside of a function or in a file it does not read. */
+void cbm_pipeline_note_shared_member_calls(CBMFileResult *result, const CBMCallEvidence *evidence);
 void cbm_pipeline_record_unresolved_calls(cbm_pipeline_t *p, const char *rel_path,
                                           const CBMFileResult *result,
                                           const CBMCallEvidence *evidence);
@@ -3450,6 +3535,12 @@ typedef struct {
     CBMHashTable *php_legacy; /* caller|leaf|origin, rows without a span */
     int php_rows;             /* such rows in the file */
     bool php_complete;
+    /* The answers given for `X::m()` rows, by their callee, and for the classes
+     * they name, by the class: one class may have many namesakes, and a file
+     * may call many of its methods many times. The index serves one file on one
+     * thread against one registry. */
+    CBMHashTable *php_static_answers;
+    CBMHashTable *php_class_answers;
 } cbm_pipeline_lsp_index_t;
 
 void cbm_pipeline_lsp_index_build(cbm_pipeline_lsp_index_t *idx, const CBMResolvedCallArray *arr,
@@ -3460,12 +3551,21 @@ const CBMResolvedCall *cbm_pipeline_lsp_index_find(const cbm_pipeline_lsp_index_
                                                    const CBMCall *call, bool allow_tail,
                                                    const cbm_gbuf_t *gbuf,
                                                    const char *project_name);
+/* Refine the service classification with the Java receiver at this exact
+ * call site. Leave the spelling-based classification for untyped calls. */
+cbm_svc_kind_t cbm_pipeline_java_http_kind(CBMLanguage lang, const CBMCall *call,
+                                           const CBMResolvedCall *lsp,
+                                           const cbm_gbuf_node_t *target,
+                                           const cbm_pipeline_lsp_index_t *idx,
+                                           const CBMResolvedCallArray *arr, const cbm_gbuf_t *gbuf,
+                                           const char *project, cbm_svc_kind_t fallback);
 /* cbm_pipeline_php_receiver_type_unindexed's answer, from the index where the
  * index holds it and from that scan where it may not. */
 bool cbm_pipeline_lsp_index_php_receiver_unindexed(const cbm_pipeline_lsp_index_t *idx,
                                                    const CBMResolvedCallArray *arr,
                                                    const CBMCall *call,
-                                                   const cbm_registry_t *registry);
+                                                   const cbm_registry_t *registry,
+                                                   const cbm_gbuf_t *gbuf);
 /* Emit the GRPC_CALLS edge of a Go call on a generated gRPC client of another
  * module: there is no definition to bind, but the client's type names the
  * service. False when the call is none. Both call passes ask here. */

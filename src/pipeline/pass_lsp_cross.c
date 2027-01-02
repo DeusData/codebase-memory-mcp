@@ -1781,7 +1781,9 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
         char *kinds = kinds_ok ? (char *)cbm_arena_alloc(arena, (size_t)(nb + nm + 2)) : NULL;
         if (all && kinds) {
             for (int i = 0; i < nb; i++) {
-                all[i] = src->base_classes[i];
+                /* A PHP base by its full name (`\A\B`): the namespace and the
+                 * `use` aliases that give the spelling its meaning stay behind. */
+                all[i] = facts->base_fqns ? facts->base_fqns[i] : src->base_classes[i];
                 kinds[i] = facts->base_kinds[i];
             }
             for (int i = 0; i < nm; i++) {
@@ -1861,6 +1863,8 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
         /* A method without a body: a trait's is a requirement to the member
          * lookup (member_walk.h). */
         dst->is_abstract = src->is_abstract;
+        dst->field_defs =
+            facts && facts->php_fields ? cbm_arena_strdup(arena, facts->php_fields) : NULL;
     }
     if (lang == CBM_LANG_RUBY) {
         dst->is_singleton = src->is_singleton;
@@ -1872,6 +1876,7 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
     if (lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX) {
         dst->is_getter = src->is_getter;
         dst->is_setter = src->is_setter;
+        dst->shared_member = cbm_props_have(src->extra_props, CBM_PROP_SHARED_MEMBER);
         /* A member declared without a body: the TS resolver reaches it through
          * a receiver of its owner's type only (CBM_FUNC_FLAG_SIGNATURE). */
         dst->is_abstract = src->is_abstract;
@@ -4856,6 +4861,15 @@ static bool pxc_is_py_external(const CBMResolvedCall *rc) {
     return rc->strategy && strcmp(rc->strategy, "py_external_receiver") == 0;
 }
 
+/* A PHP static call on a class the resolver found no method for (php_lsp.c). */
+static bool pxc_is_php_static_unindexed(const CBMResolvedCall *rc) {
+    return rc->strategy && strcmp(rc->strategy, "php_static_unindexed") == 0;
+}
+
+static bool pxc_is_not_php_static_unindexed(const CBMResolvedCall *rc) {
+    return !pxc_is_php_static_unindexed(rc);
+}
+
 static char *pxc_occurrence_key(CBMArena *keys, const CBMResolvedCall *rc) {
     return cbm_arena_sprintf(keys, "%u\x1f%s\x1f%u:%u\x1f%u", (unsigned)rc->kind, rc->caller_qn,
                              rc->site_start_byte, rc->site_end_byte, (unsigned)rc->source_origin);
@@ -4881,6 +4895,10 @@ static char *pxc_occurrence_key(CBMArena *keys, const CBMResolvedCall *rc) {
  * `httpx.Client()` for the installed library's, as it does not see the package.
  * The cross pass sees it and answers `client.get(url)` with the project's method;
  * that row, or the external one again, is then the only evidence.
+ *
+ * #1186: the per-file pass does not see the class of `User::findBySlug()` in
+ * another file and reports its method as unindexed. Where the cross pass finds
+ * the method, on a trait of the class for one, that report no longer holds.
  *
  * Drops the rows of `dst_calls` that `stale` accepts at an occurrence where
  * `src_out` has a row that `evidence` accepts. One hash pass per side keeps this
@@ -4963,6 +4981,8 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
     pxc_drop_superseded(&keys, dst_calls, src_out, pxc_is_kt_any_placeholder, pxc_is_not_kt_any);
     pxc_drop_superseded(&keys, dst_calls, src_out, pxc_is_any_row, pxc_is_reexport);
     pxc_drop_superseded(&keys, dst_calls, src_out, pxc_is_py_external, pxc_is_any_row);
+    pxc_drop_superseded(&keys, dst_calls, src_out, pxc_is_php_static_unindexed,
+                        pxc_is_not_php_static_unindexed);
 
     for (int i = 0; i < dst_calls->count; i++) {
         const CBMResolvedCall *rc = &dst_calls->items[i];
