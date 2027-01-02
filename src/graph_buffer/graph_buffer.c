@@ -2804,6 +2804,13 @@ void cbm_gbuf_note_handler(cbm_gbuf_t *gb, int64_t source_id, int64_t route_id,
     cbm_da_push(&gb->handlers, one);
 }
 
+void cbm_gbuf_foreach_handler(const cbm_gbuf_t *gb, cbm_gbuf_handler_fn fn, void *ud) {
+    for (int i = 0; gb && i < gb->handlers.count; i++) {
+        const gb_handler_t *h = &gb->handlers.items[i];
+        fn(h->source_id, h->route_id, h->handler, ud);
+    }
+}
+
 int64_t cbm_gbuf_insert_standin_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
                                      const char *type, const char *properties_json) {
     if (!gb) {

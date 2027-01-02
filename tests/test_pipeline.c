@@ -52943,6 +52943,11 @@ TEST(incremental_routes_go_mux_field_handler) {
     "\ts := di.Load[*Set]()\n\ts.Boot()\n" more "}\n"
 #define RTI_FIELD_MORE(more)                                                 \
     "package cart\n\nfunc More(s *Set) {\n\ts.Boot()\n" more "}\n"
+#define RTI_FIELD_ROUTES(more)                            \
+    "package web\n\nimport (\n\t\"example.com/m/cart\"\n" \
+    "\t\"github.com/gorilla/mux\"\n)\n\n"                 \
+    "func Routes(r *mux.Router, set *cart.Set) {\n" more  \
+    "\tr.HandleFunc(\"/list\", set.List).Methods(\"GET\")\n}\n"
 TEST(incremental_routes_go_field_func) {
     static const char field[] = "HANDLES fdinc.cart.Set.List -> __route__GET__/list ";
     static const char func[] = "HANDLES fdinc.cart.list -> __route__GET__/list ";
@@ -52953,6 +52958,14 @@ TEST(incremental_routes_go_field_func) {
     static const rti_edit_t again = {"cart/more.go", RTI_FIELD_MORE("\ts.List = list\n")};
     static const rti_edit_t once = {"cart/more.go", RTI_FIELD_MORE("")};
     static const rti_edit_t two = {"cart/more.go", RTI_FIELD_MORE("\ts.List = other\n")};
+    /* another file registers the path too, and names its own handler */
+    static const char direct_row[] = "HANDLES fdinc.web.Direct -> __route__GET__/list ";
+    static const rti_edit_t direct = {
+        "web/direct.go",
+        "package web\n\nimport (\n\t\"net/http\"\n\n\t\"github.com/gorilla/mux\"\n)\n\n"
+        "func Direct(w http.ResponseWriter, r *http.Request) {}\n\n"
+        "func More(r *mux.Router) { r.HandleFunc(\"/list\", Direct).Methods(\"GET\") }\n"};
+    static const rti_edit_t routes = {"web/routes.go", RTI_FIELD_ROUTES("\tr.StrictSlash(true)\n")};
     static const struct {
         const char *name;
         const rti_edit_t *setup;
@@ -52969,6 +52982,8 @@ TEST(incremental_routes_go_field_func) {
         {"the same value goes", &plain, &again, &once, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, func,
          func},
         {"a second value comes", &plain, &again, &two, RTI_ANY_ROUTE, func, field},
+        {"one of two registrations is read", &plain, &direct, &routes,
+         CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, direct_row, func},
     };
     int wrong = 0;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -52982,10 +52997,7 @@ TEST(incremental_routes_go_field_func) {
             {"cart/list.go", "package cart\n\nimport \"net/http\"\n\n"
                              "func list(w http.ResponseWriter, r *http.Request) {}\n\n"
                              "func other(w http.ResponseWriter, r *http.Request) {}\n"},
-            {"web/routes.go", "package web\n\nimport (\n\t\"example.com/m/cart\"\n"
-                              "\t\"github.com/gorilla/mux\"\n)\n\n"
-                              "func Routes(r *mux.Router, set *cart.Set) {\n"
-                              "\tr.HandleFunc(\"/list\", set.List).Methods(\"GET\")\n}\n"},
+            {"web/routes.go", RTI_FIELD_ROUTES("")},
             *cases[i].setup,
             *cases[i].more};
         const rti_case_t c = {.name = cases[i].name,
@@ -53005,6 +53017,7 @@ TEST(incremental_routes_go_field_func) {
     ASSERT_EQ(wrong, 0);
     PASS();
 }
+#undef RTI_FIELD_ROUTES
 #undef RTI_FIELD_MORE
 #undef RTI_FIELD_SETUP
 
@@ -53044,6 +53057,15 @@ typedef struct {
     "package web\n\nimport \"github.com/gorilla/mux\"\n\n"                  \
     "func Routes(r *mux.Router, s *Set) {\n\tr.HandleFunc(\"" path          \
     "\", s." handler ").Methods(\"GET\")\n}\n"
+/* The fields hold functions, which take their place at the Route: set beside the
+ * functions, or beside the registration. */
+#define RTI_GO_FILLED                                                            \
+    "type Set struct {\n\tList http.HandlerFunc\n\tShow http.HandlerFunc\n}\n\n" \
+    "func New() *Set { return &Set{List: List, Show: Show} }\n\n"
+#define RTI_GO_FIELD_BESIDE(path, handler)                                                         \
+    "package web\n\nimport (\n\t\"net/http\"\n\n\t\"github.com/gorilla/mux\"\n)\n\n" RTI_GO_FILLED \
+    "func Routes(r *mux.Router, s *Set) {\n\tr.HandleFunc(\"" path "\", s." handler                \
+    ").Methods(\"GET\")\n}\n"
 #define RTI_JS_LIST(body)                                                           \
     "function list(req, res) { res.send(" body "); }\n"                             \
     "function show(req, res) { res.send('y'); }\nmodule.exports = { list, show };\n"
@@ -53070,10 +53092,17 @@ static const rti_web_t RTI_WEB[] = {
     {"gorilla/mux", "web/list.go", RTI_GO_LIST(""), RTI_GO_LIST(" _ = 1 "), "web/routes.go",
      RTI_GO_MUX("/things", "List"), RTI_GO_MUX("/goods", "List"), RTI_GO_MUX("/things", "Show"),
      "fdinc.web.List", "fdinc.web.Show", "GET", true},
-    {"gorilla/mux, a field", "web/list.go", RTI_GO_FIELDS("1"),
-     RTI_GO_FIELDS("2"), "web/routes.go",
+    {"gorilla/mux, a field", "web/list.go", RTI_GO_FIELDS("1"), RTI_GO_FIELDS("2"), "web/routes.go",
      RTI_GO_FIELD("/things", "List"), RTI_GO_FIELD("/goods", "List"),
      RTI_GO_FIELD("/things", "Show"), "fdinc.web.Set.List", "fdinc.web.Set.Show", "GET", true},
+    {"gorilla/mux, a function in a field", "web/list.go", RTI_GO_LIST("") RTI_GO_FILLED,
+     RTI_GO_LIST(" _ = 1 ") RTI_GO_FILLED, "web/routes.go", RTI_GO_FIELD("/things", "List"),
+     RTI_GO_FIELD("/goods", "List"), RTI_GO_FIELD("/things", "Show"), "fdinc.web.List",
+     "fdinc.web.Show", "GET", true},
+    {"gorilla/mux, a field set beside the route", "web/list.go", RTI_GO_LIST(""),
+     RTI_GO_LIST(" _ = 1 "), "web/routes.go", RTI_GO_FIELD_BESIDE("/things", "List"),
+     RTI_GO_FIELD_BESIDE("/goods", "List"), RTI_GO_FIELD_BESIDE("/things", "Show"),
+     "fdinc.web.List", "fdinc.web.Show", "GET", true},
     {"express", "web/list.js", RTI_JS_LIST("'x'"), RTI_JS_LIST("'xx'"), "web/routes.js",
      RTI_JS_ROUTES("app.get('/things', list);"), RTI_JS_ROUTES("app.get('/goods', list);"),
      RTI_JS_ROUTES("app.get('/things', show);"), "fdinc.web.list.list", "fdinc.web.list.show",
@@ -53669,6 +53698,8 @@ TEST(incremental_routes_keep_the_links_of_other_projects) {
 #undef RTI_PHP_LIST
 #undef RTI_JS_ROUTES
 #undef RTI_JS_LIST
+#undef RTI_GO_FIELD_BESIDE
+#undef RTI_GO_FILLED
 #undef RTI_GO_FIELD
 #undef RTI_GO_FIELDS
 #undef RTI_GO_MUX

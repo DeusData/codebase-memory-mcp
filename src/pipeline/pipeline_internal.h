@@ -3249,22 +3249,12 @@ typedef struct {
     bool reread;
 } cbm_go_field_unowned_row_t;
 
-typedef struct {
-    const char *func;
-    const char *route;
-    const char *properties;
-} cbm_go_field_handler_row_t;
-
 typedef struct cbm_go_field_base {
     CBMArena arena;
     cbm_go_field_value_row_t *values;
     int value_count;
     cbm_go_field_unowned_row_t *unowned;
     int unowned_count;
-    /* HANDLES the purge drops with their function while the file that registers
-     * the route stays */
-    cbm_go_field_handler_row_t *handlers;
-    int handler_count;
 } cbm_go_field_base_t;
 
 cbm_go_field_funcs_t *cbm_go_field_funcs_new(void);

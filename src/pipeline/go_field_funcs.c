@@ -42,7 +42,7 @@ typedef enum { GO_FIELD_SET, GO_FIELD_UNOWNED, GO_FIELD_USE } go_field_row_kind_
 typedef struct {
     const char *field;  /* unowned: its name alone */
     const char *func;   /* a set: the function, NULL when it names none */
-    const char *caller; /* a set or a call: the function it stands in */
+    const char *caller; /* the function it stands in */
     const char *route;  /* a route's handler: the Route */
     const char *rel;
     uint32_t site;
@@ -230,6 +230,7 @@ static void go_field_gather(go_field_file_t *file, const char *rel, const CBMFil
             const char *route = cbm_arena_strdup(&file->arena, qn);
             file->failed = file->failed || !route;
             go_field_push(file, (go_field_row_t){.field = field->callee_qn,
+                                                 .caller = call->enclosing_func_qn,
                                                  .route = route,
                                                  .rel = rel,
                                                  .site = call->site_start_byte,
@@ -344,6 +345,13 @@ static const cbm_gbuf_node_t *go_project_func(const cbm_pipeline_ctx_t *ctx, con
                : NULL;
 }
 
+/* The function a row stands in, or its File. */
+static const cbm_gbuf_node_t *go_field_source(const cbm_pipeline_ctx_t *ctx,
+                                              const go_field_row_t *row) {
+    const cbm_gbuf_node_t *func = go_project_func(ctx, row->caller);
+    return func ? func : cbm_pipeline_file_node(ctx->gbuf, ctx->project_name, row->rel);
+}
+
 /* What the graph holds of one field given values by one function: the function
  * every value names, "" when they do not agree on one. */
 typedef struct {
@@ -398,10 +406,7 @@ static int go_field_values(const cbm_pipeline_ctx_t *ctx, cbm_go_field_funcs_t *
                 continue; /* the same place, read again */
             }
             const cbm_gbuf_node_t *func = go_project_func(ctx, row->func);
-            const cbm_gbuf_node_t *caller = go_project_func(ctx, row->caller);
-            if (!caller) {
-                caller = cbm_pipeline_file_node(ctx->gbuf, ctx->project_name, row->rel);
-            }
+            const cbm_gbuf_node_t *caller = go_field_source(ctx, row);
             if (!caller) {
                 f->failed = true;
                 continue;
@@ -577,35 +582,63 @@ static void go_field_drop_handlers(cbm_pipeline_ctx_t *ctx, const cbm_go_field_f
     cbm_free(CBM_MEM_CLASS_RESOLVE, (void *)drop);
 }
 
-static int go_field_link_use(cbm_pipeline_ctx_t *ctx, const go_field_row_t *use,
-                             const char *func_qn) {
-    const cbm_gbuf_node_t *func = cbm_gbuf_find_by_qn(ctx->gbuf, func_qn);
-    if (!func) {
+/* The registrations that name a handler of their own, as "<source> <route>". */
+typedef struct {
+    CBMArena arena;
+    CBMHashTable *set;
+    const CBMHashTable *answers;
+    bool failed;
+} go_field_named_t;
+
+static void go_field_note_named(int64_t source_id, int64_t route_id, const char *handler,
+                                void *ud) {
+    go_field_named_t *named = ud;
+    if (cbm_ht_get(named->answers, handler)) {
+        return; /* a field whose function takes its place */
+    }
+    const char *key =
+        cbm_arena_sprintf(&named->arena, "%lld %lld", (long long)source_id, (long long)route_id);
+    named->failed = named->failed || !key;
+    if (key) {
+        cbm_ht_set(named->set, key, (void *)key);
+    }
+}
+
+static int go_field_link_route(cbm_pipeline_ctx_t *ctx, const go_field_row_t *use,
+                               const cbm_gbuf_node_t *func, const go_field_named_t *named) {
+    const cbm_gbuf_node_t *route = cbm_gbuf_find_by_qn(ctx->gbuf, use->route);
+    const cbm_gbuf_node_t *source = go_field_source(ctx, use);
+    if (!route || !source) {
+        return 0;
+    }
+    char key[CBM_SZ_64];
+    snprintf(key, sizeof(key), "%lld %lld", (long long)source->id, (long long)route->id);
+    if (cbm_ht_get(named->set, key)) {
         return 0;
     }
     char esc[CBM_SZ_512];
     char props[CBM_SZ_1K];
+    cbm_json_escape(esc, sizeof(esc), func->qualified_name);
+    snprintf(props, sizeof(props), "{\"handler\":\"%s\"}", esc);
+    cbm_gbuf_note_handler(ctx->gbuf, source->id, route->id, func->qualified_name);
+    return cbm_gbuf_insert_edge(ctx->gbuf, func->id, route->id, "HANDLES", props) > 0;
+}
+
+static int go_field_link_use(cbm_pipeline_ctx_t *ctx, const go_field_row_t *use,
+                             const char *func_qn, const go_field_named_t *named) {
+    const cbm_gbuf_node_t *func = cbm_gbuf_find_by_qn(ctx->gbuf, func_qn);
+    if (!func) {
+        return 0;
+    }
     if (use->route) {
-        const cbm_gbuf_node_t *route = cbm_gbuf_find_by_qn(ctx->gbuf, use->route);
-        const cbm_gbuf_edge_t **known = NULL;
-        int known_count = 0;
-        if (!route || (cbm_gbuf_find_edges_by_target_type(ctx->gbuf, route->id, "HANDLES", &known,
-                                                          &known_count) == 0 &&
-                       known_count > 0 && known[0]->source_id != func->id)) {
-            return 0; /* the registration names its handler itself */
-        }
-        char esc_rel[CBM_SZ_512];
-        cbm_json_escape(esc, sizeof(esc), func_qn);
-        cbm_json_escape(esc_rel, sizeof(esc_rel), use->rel);
-        snprintf(props, sizeof(props),
-                 "{\"handler\":\"%s\",\"strategy\":\"%s\",\"registered_in\":\"%s\"}", esc,
-                 GO_FIELD_STRATEGY, esc_rel);
-        return cbm_gbuf_insert_edge(ctx->gbuf, func->id, route->id, "HANDLES", props) > 0;
+        return go_field_link_route(ctx, use, func, named);
     }
     const cbm_gbuf_node_t *caller = go_project_func(ctx, use->caller);
     if (!caller || caller->id == func->id) {
         return 0;
     }
+    char esc[CBM_SZ_512];
+    char props[CBM_SZ_1K];
     cbm_json_escape(esc, sizeof(esc), go_field_name(use->field));
     snprintf(props, sizeof(props),
              "{\"callee\":\"%s\",\"confidence\":0.90,\"strategy\":\"%s\",\"candidates\":1}", esc,
@@ -613,17 +646,23 @@ static int go_field_link_use(cbm_pipeline_ctx_t *ctx, const go_field_row_t *use,
     return cbm_gbuf_insert_edge(ctx->gbuf, caller->id, func->id, "CALLS", props) > 0;
 }
 
-/* The HANDLES of routes registered in files the repair leaves alone: it dropped
- * them with the function they come from. */
-static void go_field_restore_handles(cbm_pipeline_ctx_t *ctx, const cbm_go_field_base_t *base) {
-    for (int i = 0; i < base->handler_count; i++) {
-        const cbm_go_field_handler_row_t *row = &base->handlers[i];
-        const cbm_gbuf_node_t *func = cbm_gbuf_find_by_qn(ctx->gbuf, row->func);
-        const cbm_gbuf_node_t *route = cbm_gbuf_find_by_qn(ctx->gbuf, row->route);
-        if (func && route) {
-            cbm_gbuf_insert_edge(ctx->gbuf, func->id, route->id, "HANDLES", row->properties);
-        }
+/* Lead every use of a field in `answers` to its function; the number of links. */
+static int go_field_link_uses(cbm_pipeline_ctx_t *ctx, const cbm_go_field_funcs_t *f,
+                              const CBMHashTable *answers) {
+    go_field_named_t named = {.set = cbm_ht_create(CBM_SZ_64), .answers = answers};
+    cbm_arena_init_lazy(&named.arena, CBM_SZ_4K);
+    if (named.set) {
+        cbm_gbuf_foreach_handler(ctx->gbuf, go_field_note_named, &named);
     }
+    int linked = 0;
+    for (int i = 0; named.set && !named.failed && i < f->count; i++) {
+        const char *func =
+            f->rows[i].kind == GO_FIELD_USE ? cbm_ht_get(answers, f->rows[i].field) : NULL;
+        linked += func ? go_field_link_use(ctx, &f->rows[i], func, &named) : 0;
+    }
+    cbm_ht_free(named.set);
+    cbm_arena_destroy(&named.arena);
+    return linked;
 }
 
 /* The values a repair leaves the project with, and the unowned names. */
@@ -714,14 +753,7 @@ void cbm_pipeline_go_field_funcs_link(cbm_pipeline_ctx_t *ctx) {
         go_field_answers(answers, now.values, now.count, now.unowned);
         go_field_write_values(ctx, fresh.values, fresh.count);
         go_field_drop_handlers(ctx, f, answers);
-        for (int i = 0; i < f->count; i++) {
-            const char *func =
-                f->rows[i].kind == GO_FIELD_USE ? cbm_ht_get(answers, f->rows[i].field) : NULL;
-            linked += func ? go_field_link_use(ctx, &f->rows[i], func) : 0;
-        }
-        if (base) {
-            go_field_restore_handles(ctx, base);
-        }
+        linked = go_field_link_uses(ctx, f, answers);
     } else {
         cbm_ht_free(answers);
         answers = NULL;
