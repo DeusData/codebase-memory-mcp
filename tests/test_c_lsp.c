@@ -18460,6 +18460,7 @@ TEST(clsp_types_one_step_further) {
         "Gear g(1, Gear::kSmall); g.run();",
         "Gear g(Other::kOne); g.run();",
         "made(1).run();",
+        "found(1)->run();",
     };
     enum { CALLS = sizeof(calls) / sizeof(calls[0]), CAP = 8192 };
     char *src = malloc(CAP);
@@ -18474,7 +18475,7 @@ TEST(clsp_types_one_step_further) {
         "struct Gear {\n  enum Size { kSmall };\n  void run() const {}\n};\n"
         "struct Other {\n  enum Size { kOne };\n  struct Inner {};\n  typedef int Kind;\n"
         "  void run() const {}\n};\n"
-        "Gear made(Other::Kind);\n"
+        "Gear made(Other::Kind);\nGear *found(Other::Kind);\n"
         "const std::vector<const Gear *> &kept();\n"
         "struct Box {\n  using Ptr = std::unique_ptr<Gear>;\n  unique_ptr<Gear> gear_;\n"
         "  Ptr named_;\n  void proto() { Gear other(Other::Inner); other.run(); }\n");
