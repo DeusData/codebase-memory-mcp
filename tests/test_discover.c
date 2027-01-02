@@ -2010,6 +2010,59 @@ TEST(discover_cbmignore_negates_only_nested_skip_dir) {
     PASS();
 }
 
+/* #1219: below a Next.js API route tree a directory is a URL segment, so a
+ * fast-mode skip name there ("assets", "docs") holds live handlers. */
+TEST(discover_keeps_api_routes_named_like_fast_skip_dirs_issue1219) {
+    static const char *const kept[] = {
+        "pages/api/assets/[assetId].ts",
+        "pages/api/things/[thingId].ts",
+        "src/pages/api/v1/media/index.ts",
+        "app/api/docs/route.ts",
+        "apps/web/app/api/assets/static/[id]/route.ts",
+    };
+    static const char *const skipped[] = {
+        "assets/top.ts",
+        "pages/assets/logo.ts",
+        "app/assets/logo.ts",
+        "mypages/api/assets/a.ts",
+        "pages/apis/assets/a.ts",
+        /* Private folders are no URL segment. */
+        "app/api/__tests__/assets/a.ts",
+        /* The always-skip list holds in a route tree too. */
+        "pages/api/node_modules/m.ts",
+        "pages/api/dist/d.ts",
+        /* The user's own rule wins. */
+        "pages/api/public/p.ts",
+    };
+    enum { KEPT = sizeof(kept) / sizeof(kept[0]), SKIPPED = sizeof(skipped) / sizeof(skipped[0]) };
+    char *base = th_mktempdir("cbm_disc_api_routes");
+    ASSERT(base != NULL);
+    th_write_file(TH_PATH(base, ".cbmignore"), "pages/api/public/\n");
+    for (int i = 0; i < KEPT; i++) {
+        th_write_file(TH_PATH(base, kept[i]), "export default function handler() {}\n");
+    }
+    for (int i = 0; i < SKIPPED; i++) {
+        th_write_file(TH_PATH(base, skipped[i]), "export default function handler() {}\n");
+    }
+
+    static const cbm_index_mode_t modes[] = {CBM_MODE_MODERATE, CBM_MODE_FAST};
+    for (size_t m = 0; m < sizeof(modes) / sizeof(modes[0]); m++) {
+        cbm_discover_opts_t opts = {.mode = modes[m]};
+        cbm_file_info_t *files = NULL;
+        int count = 0;
+        ASSERT_EQ(cbm_discover(base, &opts, &files, &count), 0);
+        for (int i = 0; i < KEPT; i++) {
+            ASSERT_TRUE(discover_has_rel_path(files, count, kept[i]));
+        }
+        for (int i = 0; i < SKIPPED; i++) {
+            ASSERT_FALSE(discover_has_rel_path(files, count, skipped[i]));
+        }
+        cbm_discover_free(files, count);
+    }
+    th_cleanup(base);
+    PASS();
+}
+
 /* Negation also un-skips FAST-mode skip dirs ("docs" is in FAST_SKIP_DIRS). */
 TEST(discover_cbmignore_negates_fast_skip_dir) {
     char *base = th_mktempdir("cbm_disc_cbmi_neg_fast");
@@ -3164,6 +3217,7 @@ SUITE(discover) {
     /* .cbmignore negation vs built-in skip dirs (issue #500) */
     RUN_TEST(discover_cbmignore_negates_always_skip_dir);
     RUN_TEST(discover_cbmignore_negates_only_nested_skip_dir);
+    RUN_TEST(discover_keeps_api_routes_named_like_fast_skip_dirs_issue1219);
     RUN_TEST(discover_cbmignore_negates_fast_skip_dir);
     RUN_TEST(discover_cbmignore_negation_last_match_wins);
     RUN_TEST(discover_cbmignore_negation_cannot_unskip_safety_core);

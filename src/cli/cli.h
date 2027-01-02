@@ -333,6 +333,11 @@ int cbm_upsert_qwen_lifecycle_hooks_for_testing(const char *settings_path, const
                                                 bool windows);
 int cbm_upsert_qoder_context_hooks_for_testing(const char *settings_path, const char *binary_path);
 int cbm_remove_qoder_context_hooks_for_testing(const char *settings_path, const char *binary_path);
+int cbm_build_kimi_hook_command_for_testing(const char *binary_path, bool windows, char *command,
+                                            size_t command_size);
+int cbm_upsert_kimi_context_hooks_for_testing(const char *config_path, const char *binary_path,
+                                              bool windows);
+int cbm_remove_kimi_context_hooks_for_testing(const char *config_path);
 /* Explicit lifecycle adapter seam for hook protocols whose output envelope is
  * not Claude/Gemini-compatible. Returns allocated JSON or NULL to fail open. */
 char *cbm_hook_augment_lifecycle_json_for_dialect(const char *input, const char *forced_event,

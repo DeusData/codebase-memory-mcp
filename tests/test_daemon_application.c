@@ -20,10 +20,12 @@
 #include "mcp/mcp.h"
 #include "mcp/mcp_internal.h"
 #include "pipeline/pipeline.h"
+#include "pipeline/pipeline_internal.h"
 #include "store/graph_mem.h"
 #include "store/store.h"
 #include "ui/config.h"
 #include "watcher/watcher.h"
+#include "sqlite3.h"
 
 #include <stdint.h>
 #include <stdatomic.h>
@@ -5273,6 +5275,285 @@ TEST(daemon_application_watcher_job_follows_exact_live_watch_owners) {
     PASS();
 }
 
+typedef struct {
+    const char *db_path;
+    int attempts;
+    bool busy;
+} app_reconnect_index_t;
+
+static int app_reconnect_index(const char *project, const char *root, void *opaque) {
+    app_reconnect_index_t *index = opaque;
+    index->attempts++;
+    if (index->busy) {
+        index->busy = false;
+        return 1;
+    }
+    cbm_pipeline_t *pipeline = cbm_pipeline_new(root, index->db_path, CBM_MODE_FAST);
+    int result = pipeline && cbm_pipeline_set_project_name(pipeline, project)
+                     ? cbm_pipeline_run(pipeline)
+                     : -1;
+    cbm_pipeline_free(pipeline);
+    return result;
+}
+
+static bool app_reconnect_has_symbol(const cbm_daemon_runtime_application_callbacks_t *callbacks,
+                                     cbm_daemon_runtime_application_session_t *session,
+                                     const char *expected, const char *absent) {
+    uint8_t *request = NULL;
+    uint32_t request_length = 0;
+    uint8_t *response = NULL;
+    uint32_t response_length = 0;
+    bool found = app_test_tool_request(
+                     "search_graph",
+                     "{\"name_pattern\":\"^(before_edit|after_edit|local_edit|recovered_edit)$\","
+                     "\"format\":\"json\"}",
+                     &request, &request_length) &&
+                 app_test_request(callbacks, session, request, request_length, &response,
+                                  &response_length) == CBM_DAEMON_RUNTIME_APPLICATION_OK &&
+                 response && strstr((char *)response, expected) &&
+                 !strstr((char *)response, absent);
+    free(request);
+    free(response);
+    return found;
+}
+
+TEST(daemon_application_reconnect_catches_missed_git_commit) {
+    char *cache = cbm_strdup(th_mktempdir("cbm_reconnect_cache"));
+    char *root = cbm_strdup(th_mktempdir("cbm_reconnect_root"));
+    char *other = cbm_strdup(th_mktempdir("cbm_reconnect_other"));
+    ASSERT_NOT_NULL(cache);
+    ASSERT_NOT_NULL(root);
+    ASSERT_NOT_NULL(other);
+    const char *old_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache = old_cache ? cbm_strdup(old_cache) : NULL;
+    ASSERT_EQ(cbm_setenv("CBM_CACHE_DIR", cache, 1), 0);
+
+    char file[APP_TEST_PATH_CAP];
+    snprintf(file, sizeof(file), "%s/example.py", root);
+    ASSERT_EQ(app_test_git(root, "init", "-q", NULL), 0);
+    ASSERT_EQ(app_test_git(root, "config", "user.name", "Test"), 0);
+    ASSERT_EQ(app_test_git(root, "config", "user.email", "test@example.com"), 0);
+    ASSERT_EQ(app_test_git(root, "config", "commit.gpgsign", "false"), 0);
+    ASSERT_EQ(th_write_file(file, "def before_edit(): return 1\n"), 0);
+    ASSERT_EQ(app_test_git(root, "add", "--", "example.py"), 0);
+    ASSERT_EQ(app_test_git(root, "commit", "-qm", "initial"), 0);
+
+    char canonical_root[CBM_SZ_4K];
+    ASSERT_TRUE(cbm_canonical_path(root, canonical_root, sizeof(canonical_root)));
+    char *project = cbm_project_name_from_path(canonical_root);
+    ASSERT_NOT_NULL(project);
+    char db_path[APP_TEST_PATH_CAP];
+    snprintf(db_path, sizeof(db_path), "%s/%s.db", cache, project);
+    app_reconnect_index_t index = {.db_path = db_path};
+    cbm_store_t *store = cbm_store_open_memory();
+    cbm_watcher_t *watcher = cbm_watcher_new(store, app_reconnect_index, &index);
+    cbm_daemon_application_config_t config = {.watcher = watcher};
+    cbm_daemon_application_t *application = cbm_daemon_application_new(&config);
+    cbm_daemon_runtime_application_callbacks_t callbacks =
+        cbm_daemon_application_runtime_callbacks(application);
+    const int64_t poll_ns = INT64_C(5000000000);
+    cbm_watcher_test_set_clock_ns(poll_ns);
+
+    cbm_daemon_runtime_application_session_t *keeper = app_test_open(&callbacks, 1);
+    ASSERT_TRUE(app_test_initialize_profile(&callbacks, keeper, other, CBM_MCP_TOOL_PROFILE_ALL,
+                                            NULL, NULL));
+    cbm_daemon_runtime_application_session_t *session = app_test_open(&callbacks, 2);
+    ASSERT_EQ(app_reconnect_index(project, canonical_root, &index), 0);
+    index.attempts = 0;
+    ASSERT_TRUE(app_test_initialize_profile(&callbacks, session, root, CBM_MCP_TOOL_PROFILE_ALL,
+                                            NULL, NULL));
+    int matching_baseline = cbm_watcher_poll_once(watcher);
+    cbm_watcher_test_set_clock_ns(2 * poll_ns);
+    int matching_poll = cbm_watcher_poll_once(watcher);
+    int matching_attempts = index.attempts;
+
+    callbacks.session_cancel(callbacks.context, session);
+    callbacks.session_close(callbacks.context, session);
+    char *status = app_test_index_status(&callbacks, keeper, project);
+    bool unwatched =
+        app_test_response_has(status, "watched", "false") && cbm_watcher_watch_count(watcher) == 0;
+    free(status);
+    ASSERT_EQ(th_write_file(file, "def after_edit(): return 1\n"), 0);
+    ASSERT_EQ(app_test_git(root, "commit", "-qam", "rename"), 0);
+
+    session = app_test_open(&callbacks, 3);
+    ASSERT_TRUE(app_test_initialize_profile(&callbacks, session, root, CBM_MCP_TOOL_PROFILE_ALL,
+                                            NULL, NULL));
+    index.busy = true;
+    int catchup[3];
+    bool symbols[3];
+    for (int i = 0; i < 3; i++) {
+        cbm_watcher_test_set_clock_ns((3 + i) * poll_ns);
+        catchup[i] = cbm_watcher_poll_once(watcher);
+        symbols[i] =
+            app_reconnect_has_symbol(&callbacks, session, i == 0 ? "before_edit" : "after_edit",
+                                     i == 0 ? "after_edit" : "before_edit");
+    }
+    int catchup_attempts = index.attempts;
+
+    /* Re-register with a matching commit and an already-dirty worktree. */
+    callbacks.session_cancel(callbacks.context, session);
+    callbacks.session_close(callbacks.context, session);
+    ASSERT_EQ(th_write_file(file, "def local_edit(): return 1\n"), 0);
+    session = app_test_open(&callbacks, 4);
+    ASSERT_TRUE(app_test_initialize_profile(&callbacks, session, root, CBM_MCP_TOOL_PROFILE_ALL,
+                                            NULL, NULL));
+    cbm_watcher_test_set_clock_ns(6 * poll_ns);
+    int dirty_baseline = cbm_watcher_poll_once(watcher);
+    cbm_watcher_test_set_clock_ns(7 * poll_ns);
+    int dirty_poll = cbm_watcher_poll_once(watcher);
+    bool dirty_visible = app_reconnect_has_symbol(&callbacks, session, "local_edit", "after_edit");
+
+    callbacks.session_cancel(callbacks.context, session);
+    callbacks.session_close(callbacks.context, session);
+    ASSERT_EQ(th_write_file(file, "def recovered_edit(): return 1\n"), 0);
+    ASSERT_EQ(app_test_git(root, "commit", "-qam", "rename again"), 0);
+    session = app_test_open(&callbacks, 5);
+    ASSERT_TRUE(app_test_initialize_profile(&callbacks, session, root, CBM_MCP_TOOL_PROFILE_ALL,
+                                            NULL, NULL));
+
+    /* A failed initial metadata read must not adopt HEAD permanently. */
+    sqlite3 *writer = NULL;
+    ASSERT_EQ(sqlite3_open(db_path, &writer), SQLITE_OK);
+    ASSERT_EQ(
+        sqlite3_exec(writer, "PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE;", NULL, NULL, NULL),
+        SQLITE_OK);
+    cbm_watcher_test_set_clock_ns(8 * poll_ns);
+    int locked_poll = cbm_watcher_poll_once(watcher);
+    ASSERT_EQ(sqlite3_exec(writer, "COMMIT;", NULL, NULL, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_close(writer), SQLITE_OK);
+    cbm_watcher_test_set_clock_ns(9 * poll_ns);
+    int recovered_poll = cbm_watcher_poll_once(watcher);
+    bool recovered_visible =
+        app_reconnect_has_symbol(&callbacks, session, "recovered_edit", "local_edit");
+
+    callbacks.session_cancel(callbacks.context, session);
+    callbacks.session_close(callbacks.context, session);
+    callbacks.session_cancel(callbacks.context, keeper);
+    callbacks.session_close(callbacks.context, keeper);
+    cbm_watcher_test_set_clock_ns(0);
+    cbm_daemon_application_free(application);
+    cbm_watcher_stop(watcher);
+    cbm_watcher_free(watcher);
+    cbm_store_close(store);
+    if (saved_cache) {
+        (void)cbm_setenv("CBM_CACHE_DIR", saved_cache, 1);
+    } else {
+        (void)cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    free(saved_cache);
+    free(project);
+    th_cleanup(cache);
+    th_cleanup(root);
+    th_cleanup(other);
+    free(cache);
+    free(root);
+    free(other);
+
+    ASSERT_EQ(matching_baseline, 0);
+    ASSERT_EQ(matching_poll, 0);
+    ASSERT_EQ(matching_attempts, 0);
+    ASSERT_TRUE(unwatched);
+    ASSERT_EQ(catchup[0], 0);
+    ASSERT_EQ(catchup[1], 1);
+    ASSERT_EQ(catchup[2], 0);
+    ASSERT_EQ(catchup_attempts, 2);
+    ASSERT_TRUE(symbols[0] && symbols[1] && symbols[2]);
+    ASSERT_EQ(dirty_baseline, 0);
+    ASSERT_EQ(dirty_poll, 1);
+    ASSERT_TRUE(dirty_visible);
+    ASSERT_EQ(locked_poll, 0);
+    ASSERT_EQ(recovered_poll, 1);
+    ASSERT_TRUE(recovered_visible);
+    PASS();
+}
+
+/* A commit that changes no file, made while no session watched the project: the
+ * next session finds the index at the old commit and refreshes it without a
+ * rebuild; the session after it finds nothing to do. */
+TEST(daemon_application_reconnect_refreshes_an_empty_commit_once) {
+    char *cache = cbm_strdup(th_mktempdir("cbm_empty_commit_cache"));
+    char *root = cbm_strdup(th_mktempdir("cbm_empty_commit_root"));
+    char *other = cbm_strdup(th_mktempdir("cbm_empty_commit_other"));
+    ASSERT_NOT_NULL(cache);
+    ASSERT_NOT_NULL(root);
+    ASSERT_NOT_NULL(other);
+    const char *old_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache = old_cache ? cbm_strdup(old_cache) : NULL;
+    ASSERT_EQ(cbm_setenv("CBM_CACHE_DIR", cache, 1), 0);
+    char file[APP_TEST_PATH_CAP];
+    snprintf(file, sizeof(file), "%s/example.py", root);
+    ASSERT_EQ(app_test_git(root, "init", "-q", NULL), 0);
+    ASSERT_EQ(app_test_git(root, "config", "user.name", "Test"), 0);
+    ASSERT_EQ(app_test_git(root, "config", "user.email", "test@example.com"), 0);
+    ASSERT_EQ(app_test_git(root, "config", "commit.gpgsign", "false"), 0);
+    ASSERT_EQ(th_write_file(file, "def before_edit(): return 1\n"), 0);
+    ASSERT_EQ(app_test_git(root, "add", "--", "example.py"), 0);
+    ASSERT_EQ(app_test_git(root, "commit", "-qm", "initial"), 0);
+    char canonical_root[CBM_SZ_4K];
+    ASSERT_TRUE(cbm_canonical_path(root, canonical_root, sizeof(canonical_root)));
+    char *project = cbm_project_name_from_path(canonical_root);
+    ASSERT_NOT_NULL(project);
+    char db_path[APP_TEST_PATH_CAP];
+    snprintf(db_path, sizeof(db_path), "%s/%s.db", cache, project);
+    app_reconnect_index_t index = {.db_path = db_path};
+    cbm_store_t *store = cbm_store_open_memory();
+    cbm_watcher_t *watcher = cbm_watcher_new(store, app_reconnect_index, &index);
+    cbm_daemon_application_config_t config = {.watcher = watcher};
+    cbm_daemon_application_t *application = cbm_daemon_application_new(&config);
+    cbm_daemon_runtime_application_callbacks_t callbacks =
+        cbm_daemon_application_runtime_callbacks(application);
+    cbm_daemon_runtime_application_session_t *keeper = app_test_open(&callbacks, 1);
+    ASSERT_TRUE(app_test_initialize_profile(&callbacks, keeper, other, CBM_MCP_TOOL_PROFILE_ALL,
+                                            NULL, NULL));
+    ASSERT_EQ(app_reconnect_index(project, canonical_root, &index), 0);
+    ASSERT_EQ(app_test_git(root, "commit", "--allow-empty", "-qmempty"), 0);
+    index.attempts = 0;
+
+    const int64_t poll_ns = INT64_C(5000000000);
+    int attempts[2];
+    cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
+    for (int i = 0; i < 2; i++) {
+        cbm_daemon_runtime_application_session_t *session = app_test_open(&callbacks, 2 + i);
+        ASSERT_TRUE(app_test_initialize_profile(&callbacks, session, root, CBM_MCP_TOOL_PROFILE_ALL,
+                                                NULL, NULL));
+        for (int poll = 0; poll < 3; poll++) {
+            cbm_watcher_test_set_clock_ns((1 + 3 * i + poll) * poll_ns);
+            (void)cbm_watcher_poll_once(watcher);
+        }
+        attempts[i] = index.attempts;
+        if (i == 0) {
+            route = cbm_pipeline_incremental_test_last_route();
+        }
+        callbacks.session_cancel(callbacks.context, session);
+        callbacks.session_close(callbacks.context, session);
+    }
+
+    callbacks.session_cancel(callbacks.context, keeper);
+    callbacks.session_close(callbacks.context, keeper);
+    cbm_watcher_test_set_clock_ns(0);
+    cbm_daemon_application_free(application);
+    cbm_watcher_stop(watcher);
+    cbm_watcher_free(watcher);
+    cbm_store_close(store);
+    if (saved_cache) {
+        (void)cbm_setenv("CBM_CACHE_DIR", saved_cache, 1);
+    } else {
+        (void)cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    free(saved_cache);
+    free(project);
+    th_cleanup(cache);
+    th_cleanup(root);
+    th_cleanup(other);
+    free(cache);
+    free(root);
+    free(other);
+    ASSERT_EQ(attempts[0], 1);
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_NOOP);
+    ASSERT_EQ(attempts[1], 1);
+    PASS();
+}
 
 TEST(daemon_application_permanent_watch_survives_disconnect_and_indexes_without_session) {
     app_watch_race_fixture_t fixture;
@@ -8740,6 +9021,8 @@ SUITE(daemon_application) {
     RUN_TEST(daemon_application_stale_watcher_callback_is_rejected_at_job_admission);
     RUN_TEST(daemon_application_final_cancel_drains_admitted_watcher_job);
     RUN_TEST(daemon_application_watcher_job_follows_exact_live_watch_owners);
+    RUN_TEST(daemon_application_reconnect_catches_missed_git_commit);
+    RUN_TEST(daemon_application_reconnect_refreshes_an_empty_commit_once);
     RUN_TEST(daemon_application_permanent_watch_survives_disconnect_and_indexes_without_session);
     RUN_TEST(daemon_application_permanent_watch_ends_when_project_db_is_deleted);
     RUN_TEST(daemon_application_permanent_watch_kept_while_its_reindex_runs);

@@ -31,6 +31,7 @@ enum { CBM_DIR_PERMS = 0755, PL_RING = 4, PL_RING_MASK = 3, PL_SEQ_PASSES = 7 };
 #include "graph_buffer/graph_buffer.h"
 #include "git/git_context.h"
 #include "store/store.h"
+#include "store/coverage_detail.h"
 #include "macro_table.h"
 #include "arena.h"
 #include "helpers.h" /* cbm_fqn_module_source_lang */
@@ -290,6 +291,9 @@ struct cbm_pipeline {
     bool stage_backup_pending;
     bool backup_succeeded;
     bool live_noop;
+    /* This run updated the previous generation instead of rebuilding it. */
+    bool updated_in_place;
+    int64_t started;          /* when the run began, seconds since 1970 */
     const char *live_db_path; /* borrowed from cbm_pipeline_run */
 
     /* Per-file LSP surfaces serialized at the collect_all_defs seam (the only
@@ -1056,28 +1060,14 @@ void cbm_pipeline_set_lsp_surfaces(cbm_pipeline_t *p, cbm_lsp_surface_row_t *row
     p->surface_row_count = count;
 }
 
-static void *unresolved_json_alloc(void *ctx, size_t size) {
-    (void)ctx;
-    return cbm_alloc(CBM_MEM_CLASS_RESOLVE, size);
-}
-
-static void *unresolved_json_realloc(void *ctx, void *ptr, size_t old_size, size_t size) {
-    (void)ctx;
-    (void)old_size;
-    return cbm_realloc(CBM_MEM_CLASS_RESOLVE, ptr, size);
-}
-
-static void unresolved_json_free(void *ctx, void *ptr) {
-    (void)ctx;
-    cbm_free(CBM_MEM_CLASS_RESOLVE, ptr);
-}
-
 enum {
     UNRESOLVED_KEY_OVERHEAD = 128,
     UNRESOLVED_INITIAL_ROWS = 64,
     UNRESOLVED_ROW_GROWTH = 2,
     UNRESOLVED_MAX_SITES = 1000,
     UNRESOLVED_MAX_JSON_BYTES = 128 * 1024,
+    /* The header's names of the sites past a row's limit: a budget of their own. */
+    UNRESOLVED_MAX_UNLISTED_NAME_BYTES = UNRESOLVED_MAX_JSON_BYTES,
     UNRESOLVED_SITE_OVERHEAD = 256,
     UNRESOLVED_TRUNCATION_RESERVE = 32,
     UNRESOLVED_JSON_ARRAY_BYTES = 2,
@@ -1103,28 +1093,129 @@ static char *unresolved_site_key(const char *caller, const char *leaf, uint32_t 
     return key;
 }
 
+/* A site key formatted once into the caller's buffer when it fits, else
+ * allocated (*heap, which the caller releases). The capture looks one up per
+ * call of a file with a diagnostic; allocating and releasing each of those
+ * keys was most of its cost. A key that is stored is copied from the buffer
+ * (unresolved_keep_key), never formatted twice. */
+enum { UNRESOLVED_PROBE_KEY = 512 };
+
+static const char *unresolved_probe_key(char *buf, const char *caller, const char *leaf,
+                                        uint32_t start, uint32_t end, CBMSourceOrigin origin,
+                                        char **heap) {
+    *heap = NULL;
+    int n = snprintf(buf, UNRESOLVED_PROBE_KEY, "%zu:%s|%zu:%s|%u:%u:%u", strlen(caller), caller,
+                     strlen(leaf), leaf, start, end, (unsigned)origin);
+    if (n >= 0 && n < UNRESOLVED_PROBE_KEY) {
+        return buf;
+    }
+    *heap = unresolved_site_key(caller, leaf, start, end, origin);
+    return *heap;
+}
+
+/* A stored copy of a probed key: the heap one itself, or a copy of the buffer. */
+static char *unresolved_keep_key(const char *probed, char **heap) {
+    if (*heap) {
+        char *kept = *heap;
+        *heap = NULL;
+        return kept;
+    }
+    return cbm_mem_strdup(CBM_MEM_CLASS_RESOLVE, probed);
+}
+
+/* The carrier of one unresolved site: the call of the file at that site
+ * (span, origin, callee leaf). An open-addressing table compared field by
+ * field, sized once per file from its unresolved sites: joining the file's
+ * calls to it formats no key (it did, one snprintf per call of every file with
+ * an unresolved site). `leaf` borrows the record's callee text. */
 typedef struct {
+    const char *leaf; /* NULL: an empty slot */
+    uint32_t start;
+    uint32_t end;
+    uint32_t origin;
     int call_index;
 } unresolved_carrier_t;
 
 typedef struct {
-    yyjson_mut_doc *doc;
-    yyjson_mut_val *sites;
-    CBMHashTable *carriers;
+    unresolved_carrier_t *slots;
+    uint32_t cap; /* a power of two, at least twice the sites */
+} unresolved_carriers_t;
+
+/* The leaf is part of the hash: the sites of one macro expansion share a span. */
+static uint32_t unresolved_site_hash(const char *leaf, uint32_t start, uint32_t end,
+                                     uint32_t origin) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (const unsigned char *c = (const unsigned char *)leaf; *c; c++) {
+        h = (h ^ *c) * 0x100000001B3ULL;
+    }
+    h ^= (uint64_t)start * 0x9E3779B97F4A7C15ULL;
+    h ^= (uint64_t)end * 0xC2B2AE3D27D4EB4FULL;
+    h ^= (uint64_t)origin * 0x165667B19E3779F9ULL;
+    h ^= h >> 31;
+    return (uint32_t)h;
+}
+
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+static _Thread_local uint64_t g_unresolved_carrier_probes;
+uint64_t cbm_pipeline_test_unresolved_carrier_probes(void) {
+    return g_unresolved_carrier_probes;
+}
+#define UNRESOLVED_CARRIER_PROBE() (g_unresolved_carrier_probes++)
+#else
+#define UNRESOLVED_CARRIER_PROBE() ((void)0)
+#endif
+
+/* The slot of (leaf, span, origin): its entry, or the empty slot it would take.
+ * NULL for a site without a span (C and C++ sites, for example): only a call's
+ * span can join it, so it has no carrier and takes no slot. */
+static unresolved_carrier_t *unresolved_carrier_slot(const unresolved_carriers_t *t,
+                                                     const char *leaf, uint32_t start, uint32_t end,
+                                                     uint32_t origin) {
+    if (!t->cap || end <= start) {
+        return NULL;
+    }
+    uint32_t mask = t->cap - SKIP_ONE;
+    for (uint32_t i = unresolved_site_hash(leaf, start, end, origin) & mask;;
+         i = (i + SKIP_ONE) & mask) {
+        UNRESOLVED_CARRIER_PROBE();
+        unresolved_carrier_t *s = &t->slots[i];
+        if (!s->leaf || (s->start == start && s->end == end && s->origin == origin &&
+                         strcmp(s->leaf, leaf) == 0)) {
+            return s;
+        }
+    }
+}
+
+/* The carrier of a site, or NULL when the site has none. */
+static unresolved_carrier_t *unresolved_carrier_find(const unresolved_carriers_t *t,
+                                                     const char *leaf, uint32_t start, uint32_t end,
+                                                     uint32_t origin) {
+    unresolved_carrier_t *s = unresolved_carrier_slot(t, leaf, start, end, origin);
+    return s && s->leaf ? s : NULL;
+}
+
+typedef struct {
+    cbm_unresolved_detail_t *detail; /* the row, in its stored form (store/coverage_detail.h) */
+    unresolved_carriers_t carriers;
     CBMHashTable *seen;
     const CBMFileResult *result;
     const CBMCallEvidence *evidence;
     const CBMResolvedCall *selected[UNRESOLVED_MAX_SITES];
     int selected_count;
+    /* The sites past the row's limit: not listed, but their callee leaves and
+     * candidates still join the row's header (cbm_unresolved_detail_add_unlisted),
+     * so a truncated row still names every function its file may call. */
+    const CBMResolvedCall **unlisted;
+    int unlisted_count;
+    int unlisted_cap;
     size_t json_bytes;
     bool truncated;
+    /* One of those sites has no name the header can hold. */
+    bool names_unusable;
+    /* That, or the names outgrew their budget: the row is collected again
+     * without them (unresolved_collect_capped). */
+    bool names_capped;
 } unresolved_capture_t;
-
-static void unresolved_carrier_free(const char *key, void *value, void *ctx) {
-    (void)ctx;
-    cbm_free(CBM_MEM_CLASS_RESOLVE, (void *)key);
-    cbm_free(CBM_MEM_CLASS_RESOLVE, value);
-}
 
 static void unresolved_key_free(const char *key, void *value, void *ctx) {
     (void)value;
@@ -1132,18 +1223,76 @@ static void unresolved_key_free(const char *key, void *value, void *ctx) {
     cbm_free(CBM_MEM_CLASS_RESOLVE, (void *)key);
 }
 
+static void unresolved_seen_free(CBMHashTable *seen) {
+    if (seen) {
+        cbm_ht_foreach(seen, unresolved_key_free, NULL);
+        cbm_ht_free(seen);
+    }
+}
+
 static void unresolved_capture_free(unresolved_capture_t *capture) {
-    if (capture->carriers) {
-        cbm_ht_foreach(capture->carriers, unresolved_carrier_free, NULL);
-        cbm_ht_free(capture->carriers);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, capture->carriers.slots);
+    unresolved_seen_free(capture->seen);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, capture->unlisted);
+    cbm_unresolved_detail_free(capture->detail);
+}
+
+/* The leaf and candidate of a site the row does not list join its header,
+ * unless the row is being collected without them. */
+static bool unresolved_add_unlisted(unresolved_capture_t *capture, const char *leaf,
+                                    const char *candidate) {
+    if (!capture->names_capped && !cbm_unresolved_detail_can_name(leaf, candidate)) {
+        capture->names_unusable = true;
     }
-    if (capture->seen) {
-        cbm_ht_foreach(capture->seen, unresolved_key_free, NULL);
-        cbm_ht_free(capture->seen);
+    return capture->names_capped || capture->names_unusable ||
+           cbm_unresolved_detail_add_unlisted(capture->detail, leaf, candidate);
+}
+
+static bool unresolved_names_over_budget(const unresolved_capture_t *capture) {
+    return cbm_unresolved_detail_unlisted_bytes(capture->detail) >
+           UNRESOLVED_MAX_UNLISTED_NAME_BYTES;
+}
+
+static bool unresolved_note_unlisted(unresolved_capture_t *capture, const CBMResolvedCall *rc) {
+    if (capture->unlisted_count == capture->unlisted_cap) {
+        int cap = capture->unlisted_cap ? capture->unlisted_cap * UNRESOLVED_ROW_GROWTH
+                                        : UNRESOLVED_INITIAL_ROWS;
+        const CBMResolvedCall **grown =
+            cbm_realloc(CBM_MEM_CLASS_RESOLVE, capture->unlisted, (size_t)cap * sizeof(*grown));
+        if (!grown) {
+            return false;
+        }
+        capture->unlisted = grown;
+        capture->unlisted_cap = cap;
     }
-    if (capture->doc) {
-        yyjson_mut_doc_free(capture->doc);
+    capture->unlisted[capture->unlisted_count++] = rc;
+    return true;
+}
+
+/* A carrier entry for the site of `rc` (leaf, span, origin), so the call that
+ * carries it, and its evidence, can be found. The table has room for every
+ * site of the file (unresolved_carriers_init). */
+static void unresolved_add_carrier(unresolved_capture_t *capture, const CBMResolvedCall *rc,
+                                   const char *leaf) {
+    unresolved_carrier_t *s =
+        unresolved_carrier_slot(&capture->carriers, leaf, rc->site_start_byte, rc->site_end_byte,
+                                (uint32_t)rc->source_origin);
+    if (s && !s->leaf) {
+        *s = (unresolved_carrier_t){leaf, rc->site_start_byte, rc->site_end_byte,
+                                    (uint32_t)rc->source_origin, UNRESOLVED_NO_CARRIER};
     }
+}
+
+/* Room for `sites` carriers at no more than half load. */
+static bool unresolved_carriers_init(unresolved_carriers_t *t, int sites) {
+    uint32_t cap = CBM_SZ_16;
+    while (cap < (uint32_t)sites * PAIR_LEN) {
+        cap *= PAIR_LEN;
+    }
+    t->slots =
+        (unresolved_carrier_t *)cbm_calloc(CBM_MEM_CLASS_RESOLVE, (size_t)cap * sizeof(*t->slots));
+    t->cap = t->slots ? cap : 0;
+    return t->slots != NULL;
 }
 
 static bool unresolved_call_is_missing(const CBMResolvedCall *rc) {
@@ -1151,13 +1300,12 @@ static bool unresolved_call_is_missing(const CBMResolvedCall *rc) {
            strcmp(rc->strategy, "lsp_unresolved") == 0 && rc->caller_qn && rc->callee_qn;
 }
 
-static bool unresolved_has_missing_calls(const CBMFileResult *result) {
+static int unresolved_missing_count(const CBMFileResult *result) {
+    int n = 0;
     for (int i = 0; i < result->resolved_calls.count; i++) {
-        if (unresolved_call_is_missing(&result->resolved_calls.items[i])) {
-            return true;
-        }
+        n += unresolved_call_is_missing(&result->resolved_calls.items[i]);
     }
-    return false;
+    return n;
 }
 
 static size_t unresolved_json_char_bytes(unsigned char ch) {
@@ -1198,8 +1346,11 @@ static size_t unresolved_site_json_bytes(const CBMResolvedCall *rc, const char *
     return bytes;
 }
 
-/* Hash only the bounded diagnostic subset. Hashing every extracted call
- * would retain unbounded side state. */
+/* The sites the row lists: the first ones that fit its bounds. Every later one
+ * is noted as unlisted, and all of them get a carrier entry: the row cannot
+ * hold every site of a file, but it names every leaf and candidate within a
+ * budget of their own (a truncated row with only a marker made every inbound
+ * trace of the project "unknown"; a test file walked whole is such a file). */
 static bool unresolved_select_diagnostics(unresolved_capture_t *capture) {
     size_t selected_bytes = UNRESOLVED_JSON_ARRAY_BYTES + UNRESOLVED_TRUNCATION_RESERVE;
     const CBMFileResult *result = capture->result;
@@ -1209,35 +1360,20 @@ static bool unresolved_select_diagnostics(unresolved_capture_t *capture) {
             continue;
         }
         const char *leaf = cbm_lsp_bare_segment(rc->callee_qn);
-        size_t site_bytes = unresolved_site_json_bytes(rc, rc->caller_qn, leaf, NULL);
-        if (capture->selected_count == UNRESOLVED_MAX_SITES ||
-            site_bytes > UNRESOLVED_MAX_JSON_BYTES - selected_bytes) {
-            capture->truncated = true;
-            break;
+        if (!capture->truncated) {
+            size_t site_bytes = unresolved_site_json_bytes(rc, rc->caller_qn, leaf, NULL);
+            if (capture->selected_count == UNRESOLVED_MAX_SITES ||
+                site_bytes > UNRESOLVED_MAX_JSON_BYTES - selected_bytes) {
+                capture->truncated = true;
+            } else {
+                selected_bytes += site_bytes;
+                capture->selected[capture->selected_count++] = rc;
+            }
         }
-        selected_bytes += site_bytes;
-        capture->selected[capture->selected_count++] = rc;
-        char *key = unresolved_site_key("", leaf, rc->site_start_byte, rc->site_end_byte,
-                                        rc->source_origin);
-        if (!key) {
+        if (capture->truncated && !unresolved_note_unlisted(capture, rc)) {
             return false;
         }
-        if (cbm_ht_has(capture->carriers, key)) {
-            cbm_free(CBM_MEM_CLASS_RESOLVE, key);
-            continue;
-        }
-        unresolved_carrier_t *carrier = cbm_alloc(CBM_MEM_CLASS_RESOLVE, sizeof(*carrier));
-        if (!carrier) {
-            cbm_free(CBM_MEM_CLASS_RESOLVE, key);
-            return false;
-        }
-        carrier->call_index = UNRESOLVED_NO_CARRIER;
-        cbm_ht_set(capture->carriers, key, carrier);
-        if (!cbm_ht_has(capture->carriers, key)) {
-            cbm_free(CBM_MEM_CLASS_RESOLVE, key);
-            cbm_free(CBM_MEM_CLASS_RESOLVE, carrier);
-            return false;
-        }
+        unresolved_add_carrier(capture, rc, leaf);
     }
     return true;
 }
@@ -1249,7 +1385,8 @@ static bool unresolved_build_carriers(unresolved_capture_t *capture) {
     const CBMFileResult *result = capture->result;
     /* Caller names in the TS LSP walk can denote an outer factory. Join on
      * span, leaf and origin; the extractor owns the enclosing function name. */
-    for (int i = 0; i < result->calls.count && capture->selected_count > 0; i++) {
+    bool any = capture->selected_count > 0 || capture->unlisted_count > 0;
+    for (int i = 0; i < result->calls.count && any; i++) {
         const CBMCall *call = &result->calls.items[i];
         if (!call->callee_name || call->site_end_byte <= call->site_start_byte) {
             continue;
@@ -1258,13 +1395,9 @@ static bool unresolved_build_carriers(unresolved_capture_t *capture) {
         if (unresolved_string_json_bytes(leaf) > UNRESOLVED_MAX_JSON_BYTES) {
             continue; /* No bounded diagnostic key can match this leaf. */
         }
-        char *key = unresolved_site_key("", leaf, call->site_start_byte, call->site_end_byte,
-                                        call->source_origin);
-        if (!key) {
-            return false;
-        }
-        unresolved_carrier_t *carrier = cbm_ht_get(capture->carriers, key);
-        cbm_free(CBM_MEM_CLASS_RESOLVE, key);
+        unresolved_carrier_t *carrier =
+            unresolved_carrier_find(&capture->carriers, leaf, call->site_start_byte,
+                                    call->site_end_byte, (uint32_t)call->source_origin);
         if (carrier) {
             /* An ambiguous occurrence must never erase a diagnostic. */
             carrier->call_index =
@@ -1281,40 +1414,26 @@ static bool unresolved_append_site(unresolved_capture_t *capture, const CBMResol
     size_t site_bytes = unresolved_site_json_bytes(rc, caller, leaf, candidate);
     if (site_bytes > UNRESOLVED_MAX_JSON_BYTES - capture->json_bytes) {
         capture->truncated = true;
-        return true;
-    }
-    yyjson_mut_doc *doc = capture->doc;
-    yyjson_mut_val *site = yyjson_mut_obj(doc);
-    bool ok =
-        site && yyjson_mut_obj_add_strcpy(doc, site, "caller", caller) &&
-        yyjson_mut_obj_add_strcpy(doc, site, "leaf", leaf) &&
-        yyjson_mut_obj_add_uint(doc, site, "start_byte", rc->site_start_byte) &&
-        yyjson_mut_obj_add_uint(doc, site, "end_byte", rc->site_end_byte) &&
-        yyjson_mut_obj_add_uint(doc, site, "source_origin", rc->source_origin) &&
-        yyjson_mut_obj_add_strcpy(doc, site, "reason", rc->reason ? rc->reason : "unresolved");
-    if (ok && call && call->start_line > 0) {
-        ok = yyjson_mut_obj_add_int(doc, site, "line", call->start_line);
-    }
-    if (ok && candidate) {
-        ok = yyjson_mut_obj_add_strcpy(doc, site, "candidate", candidate);
+        return unresolved_add_unlisted(capture, leaf, candidate);
     }
     capture->json_bytes += site_bytes;
-    return ok && yyjson_mut_arr_add_val(capture->sites, site);
+    return cbm_unresolved_detail_add_site(
+        capture->detail, caller, leaf, rc->site_start_byte, rc->site_end_byte,
+        (uint32_t)rc->source_origin, rc->reason ? rc->reason : "unresolved",
+        call && call->start_line > 0 ? call->start_line : 0, candidate);
 }
 
 static bool unresolved_collect_site(unresolved_capture_t *capture, const CBMResolvedCall *rc) {
     const char *leaf = cbm_lsp_bare_segment(rc->callee_qn);
-    char *lookup =
-        unresolved_site_key("", leaf, rc->site_start_byte, rc->site_end_byte, rc->source_origin);
-    if (!lookup) {
-        return false;
-    }
-    const unresolved_carrier_t *carrier = cbm_ht_get(capture->carriers, lookup);
+    char probe[UNRESOLVED_PROBE_KEY];
+    char *probe_heap = NULL;
+    const unresolved_carrier_t *carrier =
+        unresolved_carrier_find(&capture->carriers, leaf, rc->site_start_byte, rc->site_end_byte,
+                                (uint32_t)rc->source_origin);
     int call_index = carrier ? carrier->call_index : UNRESOLVED_NO_CARRIER;
     const CBMCall *call = call_index >= 0 ? &capture->result->calls.items[call_index] : NULL;
     const CBMCallEvidence *evidence =
         call_index >= 0 && capture->evidence ? &capture->evidence[call_index] : NULL;
-    cbm_free(CBM_MEM_CLASS_RESOLVE, lookup);
     /* Suppress only this exact occurrence's real CALLS edge, including dedup.
      * HTTP/ASYNC/CONFIGURES/SPAWNS and a candidate alone never suppress it. */
     if (evidence && evidence->calls_emitted) {
@@ -1322,20 +1441,24 @@ static bool unresolved_collect_site(unresolved_capture_t *capture, const CBMReso
     }
     const char *caller = call && call->enclosing_func_qn ? call->enclosing_func_qn : rc->caller_qn;
     /* Bound both the retained dedup key and copied JSON strings. */
-    size_t site_bytes =
-        unresolved_site_json_bytes(rc, caller, leaf, evidence ? evidence->candidate_qn : NULL);
+    const char *candidate = evidence ? evidence->candidate_qn : NULL;
+    size_t site_bytes = unresolved_site_json_bytes(rc, caller, leaf, candidate);
     if (site_bytes > UNRESOLVED_MAX_JSON_BYTES - capture->json_bytes) {
         capture->truncated = true;
-        return true;
+        return unresolved_add_unlisted(capture, leaf, candidate);
     }
-    char *key = unresolved_site_key(caller, leaf, rc->site_start_byte, rc->site_end_byte,
-                                    rc->source_origin);
-    if (!key) {
+    const char *probed = unresolved_probe_key(probe, caller, leaf, rc->site_start_byte,
+                                              rc->site_end_byte, rc->source_origin, &probe_heap);
+    if (!probed) {
         return false;
     }
-    if (cbm_ht_has(capture->seen, key)) {
-        cbm_free(CBM_MEM_CLASS_RESOLVE, key);
+    if (cbm_ht_has(capture->seen, probed)) {
+        cbm_free(CBM_MEM_CLASS_RESOLVE, probe_heap);
         return true;
+    }
+    char *key = unresolved_keep_key(probed, &probe_heap);
+    if (!key) {
+        return false;
     }
     cbm_ht_set(capture->seen, key, key);
     if (!cbm_ht_has(capture->seen, key)) {
@@ -1345,18 +1468,62 @@ static bool unresolved_collect_site(unresolved_capture_t *capture, const CBMReso
     return unresolved_append_site(capture, rc, call, evidence, caller, leaf);
 }
 
+/* An unlisted site's leaf and candidate, unless its call has a CALLS edge (a
+ * listed site would be dropped for that too). */
+static bool unresolved_collect_unlisted(unresolved_capture_t *capture, const CBMResolvedCall *rc) {
+    const char *leaf = cbm_lsp_bare_segment(rc->callee_qn);
+    const unresolved_carrier_t *carrier =
+        unresolved_carrier_find(&capture->carriers, leaf, rc->site_start_byte, rc->site_end_byte,
+                                (uint32_t)rc->source_origin);
+    int call_index = carrier ? carrier->call_index : UNRESOLVED_NO_CARRIER;
+    const CBMCallEvidence *evidence =
+        call_index >= 0 && capture->evidence ? &capture->evidence[call_index] : NULL;
+    if (evidence && evidence->calls_emitted) {
+        return true;
+    }
+    return unresolved_add_unlisted(capture, leaf, evidence ? evidence->candidate_qn : NULL);
+}
+
+static bool unresolved_collect_sites(unresolved_capture_t *capture);
+
+/* The names of a file's dropped sites cannot stand for them: they outgrew their
+ * budget (a generated file calling thousands of distinct unresolved functions,
+ * say), or a site has none the header can hold. The row is collected again as
+ * an older build wrote it, the listed sites and the marker without those names
+ * and without "all", so the candidate side table keeps the empty "may be any"
+ * candidate for this file. */
+static bool unresolved_collect_capped(unresolved_capture_t *capture) {
+    cbm_unresolved_detail_free(capture->detail);
+    unresolved_seen_free(capture->seen);
+    capture->detail = cbm_unresolved_detail_new(CBM_MEM_CLASS_RESOLVE);
+    capture->seen = cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0);
+    capture->json_bytes = UNRESOLVED_JSON_ARRAY_BYTES + UNRESOLVED_TRUNCATION_RESERVE;
+    capture->names_capped = true;
+    return capture->detail && capture->seen && unresolved_collect_sites(capture);
+}
+
 static bool unresolved_collect_sites(unresolved_capture_t *capture) {
     for (int i = 0; i < capture->selected_count; i++) {
         if (!unresolved_collect_site(capture, capture->selected[i])) {
             return false;
         }
     }
-    if (capture->truncated) {
-        yyjson_mut_val *marker = yyjson_mut_obj(capture->doc);
-        return marker && yyjson_mut_obj_add_bool(capture->doc, marker, "truncated", true) &&
-               yyjson_mut_arr_add_val(capture->sites, marker);
+    if (!capture->truncated) {
+        return true;
     }
-    return true;
+    for (int i = 0; !capture->names_capped && !capture->names_unusable &&
+                    i < capture->unlisted_count && !unresolved_names_over_budget(capture);
+         i++) {
+        if (!unresolved_collect_unlisted(capture, capture->unlisted[i])) {
+            return false;
+        }
+    }
+    if (!capture->names_capped &&
+        (capture->names_unusable || unresolved_names_over_budget(capture))) {
+        return unresolved_collect_capped(capture);
+    }
+    return cbm_unresolved_detail_add_truncated(capture->detail) &&
+           (capture->names_capped || cbm_unresolved_detail_mark_complete(capture->detail));
 }
 
 /* Caller holds unresolved_mutex. Ownership transfers only on success. */
@@ -1386,31 +1553,36 @@ void cbm_pipeline_record_unresolved_calls(cbm_pipeline_t *p, const char *rel_pat
     if (!p || !rel_path || !result || p->unresolved_capture_failed) {
         return;
     }
-    if (!unresolved_has_missing_calls(result)) {
+    int missing = unresolved_missing_count(result);
+    if (missing == 0) {
         return;
     }
-    yyjson_alc allocator = {.malloc = unresolved_json_alloc,
-                            .realloc = unresolved_json_realloc,
-                            .free = unresolved_json_free};
-    unresolved_capture_t capture = {.doc = yyjson_mut_doc_new(&allocator),
-                                    .carriers = cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0),
+    unresolved_capture_t capture = {.detail = cbm_unresolved_detail_new(CBM_MEM_CLASS_RESOLVE),
                                     .seen = cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0),
                                     .result = result,
                                     .evidence = evidence,
                                     .json_bytes = UNRESOLVED_JSON_ARRAY_BYTES +
                                                   UNRESOLVED_TRUNCATION_RESERVE};
-    capture.sites = capture.doc ? yyjson_mut_arr(capture.doc) : NULL;
-    bool ok = capture.doc && capture.carriers && capture.seen && capture.sites;
-    if (capture.doc) {
-        yyjson_mut_doc_set_root(capture.doc, capture.sites);
-    }
+    bool ok =
+        capture.detail && capture.seen && unresolved_carriers_init(&capture.carriers, missing);
     ok = ok && unresolved_build_carriers(&capture) && unresolved_collect_sites(&capture);
-    if (ok && yyjson_mut_arr_size(capture.sites) > 0) {
-        char *detail = cbm_json_write_text(capture.doc, &allocator, NULL);
+    if (ok && cbm_unresolved_detail_count(capture.detail) > 0) {
+        bool escaped = false;
+        char *detail = cbm_unresolved_detail_write(capture.detail, NULL, &escaped);
         char *path = cbm_mem_strdup(CBM_MEM_CLASS_RESOLVE, rel_path);
-        /* The estimate reserves overhead and escaping. Enforce the serialized
-         * limit as well, before any detail is transferred to persistence. */
-        ok = detail && strlen(detail) <= UNRESOLVED_MAX_JSON_BYTES;
+        /* The limit is on the documented text, the one readers are shown. The
+         * estimate bounds it (keys and numbers fit the per-site overhead,
+         * strings are counted with their escapes) unless a string that is not
+         * valid UTF-8 made the writer escape every non-ASCII character: only
+         * then is the text rebuilt to measure it. */
+        ok = detail != NULL;
+        if (ok && escaped) {
+            size_t documented_len = 0;
+            char *documented =
+                cbm_unresolved_detail_text(detail, CBM_MEM_CLASS_RESOLVE, &documented_len);
+            ok = documented && documented_len <= UNRESOLVED_MAX_JSON_BYTES;
+            cbm_free(CBM_MEM_CLASS_RESOLVE, documented);
+        }
         if (ok) {
             cbm_mutex_lock(&p->unresolved_mutex);
             ok = unresolved_append_row(p, path, detail);
@@ -1685,6 +1857,32 @@ cbm_index_resource_violation_t *cbm_pipeline_resource_violation(cbm_pipeline_t *
 
 const char *cbm_pipeline_indexed_checkout_sha(const cbm_pipeline_t *p) {
     return p ? p->git_ctx.head_sha : NULL;
+}
+
+const char *cbm_pipeline_branch_git_qn(const cbm_pipeline_t *p) {
+    return p ? p->branch_qn : NULL;
+}
+
+const char *cbm_pipeline_branch_git_name(const cbm_pipeline_t *p) {
+    return p && p->git_ctx.branch ? p->git_ctx.branch : "working-tree";
+}
+
+int cbm_pipeline_branch_git_props_json(const cbm_pipeline_t *p, char *buf, int buf_size) {
+    return (p && buf) ? cbm_git_context_props_json(&p->git_ctx, buf, buf_size) : 0;
+}
+
+int cbm_pipeline_upsert_branch_git_node(cbm_pipeline_t *p, cbm_gbuf_t *gbuf) {
+    if (!p || !gbuf || !p->branch_qn) {
+        return 0;
+    }
+    char branch_props[CBM_SZ_2K];
+    if (cbm_git_context_props_json(&p->git_ctx, branch_props, sizeof(branch_props)) <= 0) {
+        return 0;
+    }
+    return cbm_gbuf_upsert_node(gbuf, "Branch", cbm_pipeline_branch_git_name(p), p->branch_qn, NULL,
+                                0, 0, branch_props) > 0
+               ? 1
+               : 0;
 }
 
 atomic_int *cbm_pipeline_cancelled_ptr(cbm_pipeline_t *p) {
@@ -3189,15 +3387,6 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
     }
     CBM_PROF_END_N("lsp_cross_prepare", "2_surface_rows", t_surfaces, file_count);
     cbm_pxc_reconcile_cpp_namespace_defs(ctx->gbuf, all_defs, def_count);
-    /* Build inverted index: module_qn → defs. The fused resolve_worker
-     * uses this to filter the global all_defs[] down to just the defs
-     * each file actually needs (own_module + imported modules) — the
-     * gopls "package summary" pattern. Drops per-file registry build
-     * cost from O(all_defs) to O(relevant_defs), typically 50-100×
-     * smaller per file. */
-    CBM_PROF_START(t_module_index);
-    module_def_index = all_defs ? cbm_pxc_build_module_def_index(all_defs, def_count) : NULL;
-    CBM_PROF_END_N("lsp_cross_prepare", "3_module_def_index", t_module_index, def_count);
     /* Tier 2 full: pre-build each engine's shared cross-LSP registry (the
      * engine table, pass_lsp_cross.c). Built ONCE here; shared READ-ONLY
      * across all files of that engine's languages during resolve. Per-file
@@ -3225,6 +3414,13 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
             }
         }
     }
+    /* Build inverted index: module_qn → defs after shared registries finish so
+     * project-wide annotations set during registry build (such as C++ out-of-line
+     * cpp_decl_owner_qn from cbm_c_resolve_out_of_line_methods, #3476) are
+     * visible to the filter, matching pipeline_incremental.c. */
+    CBM_PROF_START(t_module_index);
+    module_def_index = all_defs ? cbm_pxc_build_module_def_index(all_defs, def_count) : NULL;
+    CBM_PROF_END_N("lsp_cross_prepare", "3_module_def_index", t_module_index, def_count);
     cbm_log_info("pass.timing", "pass", "lsp_cross_prepare", "elapsed_ms",
                  itoa_buf((int)elapsed_ms(*t)));
     pipeline_phase_mark("lsp_cross_prepare");
@@ -3379,6 +3575,7 @@ static int try_incremental_or_delete_db(cbm_pipeline_t *p, cbm_file_info_t *file
         if (live_generation_current(p, baseline_manifest, baseline_count)) {
             p->stage_backup_pending = false;
             p->live_noop = true;
+            p->updated_in_place = true;
             cbm_log_info("pipeline.route", "path", "incremental_manifest", "generation", "live");
             cbm_log_info("incremental.noop", "reason", "semantic_manifest_equal", "generation",
                          "live");
@@ -3444,6 +3641,7 @@ static int try_incremental_or_delete_db(cbm_pipeline_t *p, cbm_file_info_t *file
     cbm_log_info("pipeline.route", "path", "incremental_manifest");
     int rc = cbm_pipeline_run_incremental(p, db_path, files, file_count, baseline_manifest,
                                           baseline_count, force_full_on_mismatch);
+    p->updated_in_place = rc == 0;
     /* Delete the existing generation ONLY when we are about to rebuild it.
      * On main this was guarded by an early `return rc` for the incremental
      * path; this function has no such early return, so the delete must be
@@ -4221,7 +4419,22 @@ static int dump_and_persist_hashes(cbm_pipeline_t *p, const cbm_file_hash_t *bas
                                                         manifest, manifest_count)
                   : cbm_pipeline_semantic_manifests_equal(baseline_manifest, baseline_count,
                                                           manifest, manifest_count);
+    if (!manifests_equal && !p->frozen &&
+        cbm_pipeline_manifests_equal_ignoring_git_context(baseline_manifest, baseline_count,
+                                                          manifest, manifest_count) &&
+        cbm_pipeline_align_manifest_git_context(manifest, manifest_count, baseline_manifest,
+                                                baseline_count) == 0) {
+        /* Only HEAD/git metadata moved mid-build while every file/config byte
+         * stayed identical: publish the consistent run-start git snapshot
+         * (#1213) instead of discarding the completed graph build. */
+        cbm_log_info("pipeline.git_context_drift_accepted", "detail", "publishing_run_start_git");
+        manifests_equal = true;
+    }
     if (!manifests_equal) {
+        if (!p->frozen) {
+            cbm_pipeline_log_manifest_diff("semantic_inputs_changed", baseline_manifest,
+                                           baseline_count, manifest, manifest_count);
+        }
         if (p->frozen)
             p->frozen->failure = CBM_PIPELINE_FROZEN_INPUT_CHANGED;
         cbm_log_warn("pipeline.abort", "reason", "semantic_inputs_changed");
@@ -5260,7 +5473,8 @@ static int seal_staging_db(const char *staging_path) {
 static int export_after_publish(cbm_pipeline_t *p, const char *final_path) {
     if (p->persistence) {
         CBM_PROF_START(t_art);
-        int rc = cbm_artifact_export(final_path, p->repo_path, p->project_name, CBM_ARTIFACT_BEST);
+        int rc = cbm_artifact_export_since(final_path, p->repo_path, p->project_name,
+                                           CBM_ARTIFACT_BEST, p->started);
         CBM_PROF_END("persist", "6_artifact_export", t_art);
         if (rc != 0) {
             const char *err = cbm_artifact_export_last_error();
@@ -5274,8 +5488,13 @@ static int export_after_publish(cbm_pipeline_t *p, const char *final_path) {
         }
         return rc;
     }
-    if (p->repo_path && cbm_artifact_exists(p->repo_path)) {
-        (void)cbm_artifact_export(final_path, p->repo_path, p->project_name, CBM_ARTIFACT_FAST);
+    /* An update that changed little leaves a fresh artifact alone (#1884); a full
+     * rebuild always refreshes it. */
+    if (p->repo_path && cbm_artifact_exists(p->repo_path) &&
+        (!p->updated_in_place ||
+         cbm_artifact_refresh_due(final_path, p->repo_path, p->project_name))) {
+        (void)cbm_artifact_export_since(final_path, p->repo_path, p->project_name,
+                                        CBM_ARTIFACT_FAST, p->started);
     }
     return 0;
 }
@@ -5530,6 +5749,7 @@ int cbm_pipeline_run(cbm_pipeline_t *p) {
      * that stops before it is named by the last step printed. */
     cbm_log_debug("pipeline.setup", "step", "stage");
     pipeline_release_test_config(p);
+    p->started = (int64_t)time(NULL);
     p->export_error[0] = '\0';
     p->resource_violation = (cbm_index_resource_violation_t){0};
     char *final_path = resolve_db_path(p);

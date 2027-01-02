@@ -14,6 +14,8 @@
  */
 #include "test_framework.h"
 #include "repro_harness.h" /* RProj, rh_to_fwd_slashes, rh_count_label, rh_cleanup */
+#include <foundation/log.h>
+#include <sqlite3.h>
 #include <yyjson/yyjson.h>
 
 #include <stdio.h>
@@ -383,6 +385,90 @@ TEST(index_long_log_override_writes_no_cut_path) {
     yyjson_doc_free(doc);
     free(resp);
     rh_cleanup(&lp, store);
+    PASS();
+}
+
+/* Log sink for the test below. The unopenable CBM_INDEX_LOG is reported after the
+ * graph is published and before the response counts its rows: delete one node
+ * of the published graph there. */
+static const RProj *ri_lose_node_project;
+static int ri_lose_node_deleted;
+
+static void ri_lose_node_sink(const char *line) {
+    if (!strstr(line, "index.logfile_open_fail")) {
+        return;
+    }
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(ri_lose_node_project->dbpath, &db, SQLITE_OPEN_READWRITE, NULL) ==
+            SQLITE_OK &&
+        sqlite3_exec(db, "DELETE FROM nodes WHERE label = 'Function' AND name = 'alpha';", NULL,
+                     NULL, NULL) == SQLITE_OK) {
+        ri_lose_node_deleted += sqlite3_changes(db);
+    }
+    sqlite3_close(db);
+}
+
+/* INV(count-mismatch-reported, #1174): a graph that lost a few nodes stays
+ * above CBM_DUMP_VERIFY_MIN_RATIO, so the run answered a plain "indexed" and
+ * left it to the caller to compare nodes with expected_nodes. The difference
+ * must be stated, a complete graph must carry no warning, and a ratio of 0
+ * must still switch the comparison off. */
+TEST(index_small_node_count_mismatch_warns) {
+    static const struct {
+        bool lose_node;
+        const char *ratio;
+        bool warns;
+    } cases[] = {{false, NULL, false}, {true, NULL, true}, {true, "0", false}};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        RProj lp;
+        memset(&lp, 0, sizeof(lp));
+        snprintf(lp.tmpdir, sizeof(lp.tmpdir), "/tmp/cbm_resil_XXXXXX");
+        if (!cbm_mkdtemp(lp.tmpdir)) {
+            FAIL("mkdtemp failed");
+        }
+        rh_to_fwd_slashes(lp.tmpdir);
+        ri_write_text(lp.tmpdir, "good.py", "def alpha():\n    return 1\n");
+        ri_write_big(lp.tmpdir, "big.py", (size_t)2 * 1024 * 1024); /* ~2 MiB > 1 MiB cap */
+
+        char logpath[700];
+        snprintf(logpath, sizeof(logpath), "%s/no-such-dir/skip.log", lp.tmpdir);
+        cbm_setenv("CBM_MAX_FILE_BYTES", "1048576", 1); /* 1 MiB cap */
+        cbm_setenv("CBM_INDEX_LOG", logpath, 1);
+        if (cases[i].ratio) {
+            cbm_setenv("CBM_DUMP_VERIFY_MIN_RATIO", cases[i].ratio, 1);
+        }
+        ri_lose_node_project = &lp;
+        ri_lose_node_deleted = 0;
+        if (cases[i].lose_node) {
+            cbm_log_set_sink_ex(ri_lose_node_sink, CBM_LOG_SINK_TEE);
+        }
+        char *resp = NULL;
+        cbm_store_t *store = ri_index_capture(&lp, &resp);
+        cbm_log_set_sink(NULL);
+        ri_lose_node_project = NULL;
+        cbm_unsetenv("CBM_MAX_FILE_BYTES");
+        cbm_unsetenv("CBM_INDEX_LOG");
+        cbm_unsetenv("CBM_DUMP_VERIFY_MIN_RATIO");
+
+        ASSERT_EQ(ri_lose_node_deleted, cases[i].lose_node ? 1 : 0);
+        ASSERT_NOT_NULL(resp);
+        yyjson_doc *d = yyjson_read(resp, strlen(resp), 0);
+        ASSERT_NOT_NULL(d);
+        yyjson_val *sc = yyjson_obj_get(yyjson_doc_get_root(d), "structuredContent");
+        ASSERT_NOT_NULL(sc);
+        ASSERT_STR_EQ("indexed", yyjson_get_str(yyjson_obj_get(sc, "status")));
+        ASSERT_EQ(yyjson_get_int(yyjson_obj_get(sc, "expected_nodes")) -
+                      yyjson_get_int(yyjson_obj_get(sc, "nodes")),
+                  ri_lose_node_deleted);
+        const char *warning = yyjson_get_str(yyjson_obj_get(sc, "warning"));
+        ASSERT_EQ(warning != NULL, cases[i].warns);
+        if (warning) {
+            ASSERT_NOT_NULL(strstr(warning, "Node count mismatch"));
+        }
+        yyjson_doc_free(d);
+        free(resp);
+        rh_cleanup(&lp, store);
+    }
     PASS();
 }
 
@@ -1012,6 +1098,7 @@ SUITE(index_resilience) {
     RUN_TEST(index_oversized_file_reported);
     RUN_TEST(index_clean_run_no_logfile);
     RUN_TEST(index_long_log_override_writes_no_cut_path);
+    RUN_TEST(index_small_node_count_mismatch_warns);
     RUN_TEST(index_parse_partial_reported);
     RUN_TEST(index_parse_partial_clears_on_fix);
     RUN_TEST(index_parse_unusable_names_the_range_end);

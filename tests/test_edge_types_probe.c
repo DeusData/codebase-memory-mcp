@@ -543,6 +543,215 @@ TEST(calls_jsx_from_nested_index_tsx_parallel_issue3407) {
     PASS();
 }
 
+/* #3434: Compound JSX components rendered through namespace imports (`<Ns.Part />`,
+ * `<low.Panel />`) and aliased named barrel imports (`import { Panel as Popover }`).
+ * Each resolved tag must emit a CALLS edge to the target component (following
+ * barrel re-exports and `as` renames) with zero stray USAGE edges onto decoys
+ * or closing tags (`</List.Root>`). Missing members and shadowed locals must
+ * fail closed with neither CALLS nor USAGE. */
+static const EtFile et_tsx_ns_member[] = {
+    {"tooltip/Tooltip.tsx", "export function Root() { return <div />; }\n"},
+    {"tooltip/index.ts", "export { Root } from './Tooltip';\n"},
+    {"list/List.tsx", "export function ListRoot() { return <section />; }\n"},
+    {"list/index.ts", "export { ListRoot as Root } from './List';\n"},
+    {"menu/MenuPanel.tsx", "export function MenuPanel() { return <aside />; }\n"},
+    {"menu/index.ts", "export { MenuPanel as Panel } from './MenuPanel';\n"},
+    {"decoy/Panel.tsx", "export function Panel() { return <span />; }\n"},
+    {"UsesTooltip.tsx", "import * as Tooltip from './tooltip';\n"
+                        "export function UsesTooltip() { return <Tooltip.Root />; }\n"},
+    {"UsesList.tsx", "import * as List from './list';\n"
+                     "export function UsesList() {\n"
+                     "  return <List.Root><span>item</span></List.Root>;\n"
+                     "}\n"},
+    {"UsesDirect.tsx", "import * as Parts from './menu/MenuPanel';\n"
+                       "export function UsesDirect() { return <Parts.MenuPanel />; }\n"},
+    {"UsesLower.tsx", "import * as low from './menu';\n"
+                      "export function UsesLower() { return <low.Panel />; }\n"},
+    {"UsesAlias.tsx", "import { Panel as Popover } from './menu';\n"
+                      "export function UsesAlias() { return <Popover />; }\n"},
+    {"UsesMissing.tsx", "import * as List from './list';\n"
+                        "export function UsesMissing() { return <List.Panel />; }\n"},
+    {"UsesShadow.tsx", "import * as List from './list';\n"
+                       "export function UsesShadow(List: any) { return <List.Root />; }\n"},
+};
+
+static const EtLink et_tsx_ns_member_calls[] = {
+    {"UsesTooltip.tsx", "UsesTooltip", "tooltip/Tooltip.tsx", "Root"},
+    {"UsesList.tsx", "UsesList", "list/List.tsx", "ListRoot"},
+    {"UsesDirect.tsx", "UsesDirect", "menu/MenuPanel.tsx", "MenuPanel"},
+    {"UsesLower.tsx", "UsesLower", "menu/MenuPanel.tsx", "MenuPanel"},
+    {"UsesAlias.tsx", "UsesAlias", "menu/MenuPanel.tsx", "MenuPanel"},
+};
+
+static int et_tsx_ns_member_run(int parallel) {
+    const int nf = (int)(sizeof(et_tsx_ns_member) / sizeof(et_tsx_ns_member[0]));
+    EtProj lp;
+    cbm_store_t *store = parallel ? et_index_parallel(&lp, et_tsx_ns_member, nf)
+                                  : et_index_files(&lp, et_tsx_ns_member, nf);
+    int ok = store != NULL &&
+             et_links_exact(store, lp.project, "CALLS", "Function", et_tsx_ns_member_calls, 5) &&
+             et_links_exact(store, lp.project, "USAGE", NULL, NULL, 0);
+    et_cleanup(&lp, store);
+    return ok;
+}
+
+TEST(calls_jsx_namespace_member_sequential_issue3434) {
+    ASSERT_TRUE(et_tsx_ns_member_run(0));
+    PASS();
+}
+
+TEST(calls_jsx_namespace_member_parallel_issue3434) {
+    ASSERT_TRUE(et_tsx_ns_member_run(1));
+    PASS();
+}
+
+/* `<Dialog.Root />` with an object Root: the element uses the definition that the
+ * namespace names, directly, through an index and renamed by one, and never another
+ * Root. A name that is not there, a package and a parameter have no use. */
+static int et_tsx_part_run(int parallel) {
+    static const EtFile files[] = {
+        {"dialog.tsx", "import { forwardRef } from 'react';\n"
+                       "export const Root = forwardRef(() => <b />);\n"
+                       "export function Plain() { return <i />; }\n"},
+        {"tabs.tsx", "import { forwardRef } from 'react';\n"
+                     "export const Root = forwardRef(() => <b />);\n"
+                     "export const Only = forwardRef(() => <b />);\n"},
+        {"kit/index.ts", "export { Root as Frame, Only } from '../tabs';\n"},
+        {"Direct.tsx", "import * as Dialog from './dialog';\n"
+                       "export function Direct() { return <Dialog.Root><i /></Dialog.Root>; }\n"},
+        {"Calls.tsx", "import * as Dialog from './dialog';\n"
+                      "export function Calls() { return <Dialog.Plain />; }\n"},
+        {"Through.tsx", "import * as Kit from './kit';\n"
+                        "export function Through() { return <Kit.Only />; }\n"},
+        {"Renamed.tsx", "import * as Kit from './kit';\n"
+                        "export function Renamed() { return <Kit.Frame />; }\n"},
+        {"Gone.tsx", "import * as Dialog from './dialog';\n"
+                     "export function Gone() { return <Dialog.Only />; }\n"},
+        {"Package.tsx", "import * as Dialog from '@radix-ui/react-dialog';\n"
+                        "export function Package() { return <Dialog.Only />; }\n"},
+        {"Hidden.tsx", "import * as Kit from './kit';\n"
+                       "export function Hidden(Kit: any) { return <Kit.Only />; }\n"},
+    };
+    static const EtLink uses[] = {
+        {"Direct.tsx", "Direct", "dialog.tsx", "Root"},
+        {"Through.tsx", "Through", "tabs.tsx", "Only"},
+        {"Renamed.tsx", "Renamed", "tabs.tsx", "Root"},
+    };
+    static const EtLink calls[] = {{"Calls.tsx", "Calls", "dialog.tsx", "Plain"}};
+    const int n = (int)(sizeof(files) / sizeof(files[0]));
+    EtProj lp;
+    cbm_store_t *store =
+        parallel ? et_index_parallel(&lp, files, n) : et_index_files(&lp, files, n);
+    int ok = et_links_exact(store, lp.project, "USAGE", NULL, uses, 3);
+    ok = et_links_exact(store, lp.project, "CALLS", NULL, calls, 1) && ok;
+    et_cleanup(&lp, store);
+    return ok;
+}
+
+TEST(usage_jsx_part_of_a_namespace_sequential) {
+    ASSERT_TRUE(et_tsx_part_run(0));
+    PASS();
+}
+
+TEST(usage_jsx_part_of_a_namespace_parallel) {
+    ASSERT_TRUE(et_tsx_part_run(1));
+    PASS();
+}
+
+/* An element with a dot outside of every function: in a route table, in a call, as a default,
+ * in a wrapped component and in an index file the module uses it. In a member of an object
+ * (`render`) the source is that member, and in a class's field the field, as the extractor
+ * recorded them. A parameter hides the namespace, and a package has no part here; no other
+ * Info is meant. */
+static int et_tsx_outside_run(int parallel) {
+#define ET_NS "import * as Pages from './pages';\n"
+    static const EtFile files[] = {
+        {"pages/Home.tsx", "export function Home() { return <i />; }\n"},
+        {"pages/About.tsx", "import { memo } from 'react';\n"
+                            "export const About = memo(() => <b />);\n"},
+        {"pages/index.ts", "export { Home } from './Home';\n"
+                           "export { About as Info } from './About';\n"},
+        {"other.tsx", "export function Info() { return <u />; }\n"
+                      "export function Home() { return <u />; }\n"},
+        {"Routes.tsx", ET_NS "export const router = make([{ element: <Pages.Home /> },\n"
+                             "  { element: <Pages.Info /> }]);\n"},
+        {"Render.tsx", ET_NS "mount(<Pages.Info />, document.body);\n"},
+        {"Default.tsx", ET_NS "export default () => <Pages.Info />;\n"},
+        {"Wrapped.tsx", ET_NS "export const App = wrap(() => <Pages.Info />);\n"},
+        {"site/index.tsx", "import * as Pages from '../pages';\n"
+                           "const el = <Pages.Info />;\n"},
+        {"Member.tsx",
+         ET_NS "export const page = { body: { render() { return <Pages.Info />; } } };\n"},
+        {"Field.tsx", ET_NS "export class Panel { field = () => <Pages.Info />; }\n"},
+        /* the file has the part's name itself: another component's, its wrapper's */
+        {"Named.tsx", ET_NS "import { Info, Home } from './other';\n"
+                            "const el = [<Pages.Info />, <Pages.Home />];\n"},
+        {"Wrapper.tsx", ET_NS "export const Info = wrap(() => <Pages.Info />);\n"},
+        {"NamedPackage.tsx", "import * as Pages from '@x/pages';\n"
+                             "import { Info } from './other';\nconst el = <Pages.Info />;\n"},
+        {"Hidden.tsx", ET_NS "export const App = wrap((Pages: any) => <Pages.Info />);\n"},
+        {"Package.tsx", "import * as Pages from '@x/pages';\nconst el = <Pages.Info />;\n"},
+    };
+#undef ET_NS
+    static const EtLink uses[] = {
+        {"Routes.tsx", "Routes.tsx", "pages/About.tsx", "About"},
+        {"Render.tsx", "Render.tsx", "pages/About.tsx", "About"},
+        {"Default.tsx", "Default.tsx", "pages/About.tsx", "About"},
+        {"Wrapped.tsx", "Wrapped.tsx", "pages/About.tsx", "About"},
+        {"site/index.tsx", "site/index.tsx", "pages/About.tsx", "About"},
+        {"Named.tsx", "Named.tsx", "pages/About.tsx", "About"},
+        {"Wrapper.tsx", "Wrapper.tsx", "pages/About.tsx", "About"},
+        {"Member.tsx", "render", "pages/About.tsx", "About"},
+        {"Field.tsx", "field", "pages/About.tsx", "About"},
+        {"Field.tsx", "Field.tsx", "Field.tsx", "field"},
+    };
+    static const EtLink calls[] = {{"Routes.tsx", "Routes.tsx", "pages/Home.tsx", "Home"},
+                                   {"Named.tsx", "Named.tsx", "pages/Home.tsx", "Home"}};
+    const int n = (int)(sizeof(files) / sizeof(files[0]));
+    EtProj lp;
+    cbm_store_t *store =
+        parallel ? et_index_parallel(&lp, files, n) : et_index_files(&lp, files, n);
+    int ok = et_links_exact(store, lp.project, "USAGE", NULL, uses,
+                            (int)(sizeof(uses) / sizeof(uses[0])));
+    ok = et_links_exact(store, lp.project, "CALLS", NULL, calls, 2) && ok;
+    et_cleanup(&lp, store);
+    return ok;
+}
+
+TEST(usage_jsx_part_outside_of_functions_sequential) {
+    ASSERT_TRUE(et_tsx_outside_run(0));
+    PASS();
+}
+
+TEST(usage_jsx_part_outside_of_functions_parallel) {
+    ASSERT_TRUE(et_tsx_outside_run(1));
+    PASS();
+}
+
+/* A bare element names what it uses. Where that is an object, as wrappers give one, no
+ * call can be drawn, and the use stays. */
+TEST(usage_jsx_bare_element_without_a_call) {
+    static const EtFile files[] = {
+        {"app.tsx", "import { wrap } from 'lib';\nexport const App = wrap(() => <b />);\n"},
+        {"main.tsx", "import { App } from './app';\nimport { render } from 'preact';\n"
+                     "render(<App />, document.body);\n"},
+        {"Keep.ts", "export const Keep = { name: 'keep' };\n"},
+        {"Uses.tsx", "import { Keep } from './Keep';\n"
+                     "export function Uses() { return <Keep><i /></Keep>; }\n"},
+    };
+    static const EtLink uses[] = {
+        {"main.tsx", "main.tsx", "app.tsx", "App"},
+        {"Uses.tsx", "Uses", "Keep.ts", "Keep"},
+    };
+    EtProj lp;
+    cbm_store_t *store = et_index_files(&lp, files, 4);
+    int ok = et_links_exact(store, lp.project, "USAGE", NULL, uses, 2) &&
+             et_links_exact(store, lp.project, "CALLS", NULL, NULL, 0);
+    et_cleanup(&lp, store);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 /* ══════════════════════════════════════════════════════════════════
  *  HANDLES — route→handler across web frameworks
  *
@@ -3287,6 +3496,13 @@ SUITE(edge_types_probe) {
     RUN_TEST(calls_jsx_component_via_tsconfig_alias_parallel_issue1085);
     RUN_TEST(calls_jsx_from_nested_index_tsx_sequential_issue3407);
     RUN_TEST(calls_jsx_from_nested_index_tsx_parallel_issue3407);
+    RUN_TEST(calls_jsx_namespace_member_sequential_issue3434);
+    RUN_TEST(calls_jsx_namespace_member_parallel_issue3434);
+    RUN_TEST(usage_jsx_part_of_a_namespace_sequential);
+    RUN_TEST(usage_jsx_part_of_a_namespace_parallel);
+    RUN_TEST(usage_jsx_part_outside_of_functions_sequential);
+    RUN_TEST(usage_jsx_part_outside_of_functions_parallel);
+    RUN_TEST(usage_jsx_bare_element_without_a_call);
     RUN_TEST(graphql_route_keyed_by_operation_name_issue598);
     RUN_TEST(graphql_operation_identity_parser_issue598);
     RUN_TEST(handles_flask_python);
