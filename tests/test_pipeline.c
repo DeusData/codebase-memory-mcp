@@ -63026,13 +63026,16 @@ static int go_kit_server_check(const char *db_path, const char *project, bool sw
     ASSERT_EQ(go_calls_between(s, project, ".server.Ping", ".MakePing", "go_field_func"), 1);
     ASSERT_EQ(go_calls_between(s, project, ".server.Traced", ".MakePing", "go_field_func"), 1);
     ASSERT_EQ(go_calls_between(s, project, ".server.Page", make, "go_field_func"), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".plain.List", ".makeList", "go_field_func"), 1);
     /* two functions, none, one behind unknown code, two servers, another
      * package's server, a name that is not go-kit's there, a parameter, three
-     * servers of the project's own, a method the server does not have */
+     * servers of the project's own, a method the server does not have; and the
+     * three of a literal without keys whose struct embeds a type */
     static const char *const silent[] = {".server.Two",     ".server.Bare",   ".server.Wrapped",
                                          ".server.Twice",   ".server.Foreign", ".server.Shadow",
                                          ".server.Given",   ".server.Logged",  ".server.Own",
-                                         ".server.Crossed", ".server.Plain"};
+                                         ".server.Crossed", ".server.Plain",
+                                         ".carts.Create",   ".carts.List",    ".carts.Page"};
     static const char *const makers[] = {".makeList", ".makeCreate", ".MakePing",
                                          ".newLogged", ".newOwn",     ".newPlain"};
     for (size_t i = 0; i < sizeof(silent) / sizeof(silent[0]); i++) {
@@ -63146,6 +63149,51 @@ static int go_kit_server_case(bool parallel) {
                     "\n"
                     "func decode(ctx, r interface{}) (interface{}, error) { return r, nil }\n"
                     "\n"
+                    "func encode(ctx, r interface{}) (interface{}, error) { return r, nil }\n");
+    write_temp_file(tmp, "place/server.go",
+                    "package place\n\n"
+                    "import (\n"
+                    "\t\"net/http\"\n\n"
+                    "\tgrpctransport \"github.com/go-kit/kit/transport/grpc\"\n\n"
+                    "\t\"example.com/shop/pb\"\n"
+                    ")\n\n"
+                    "type carts struct {\n"
+                    "\tpb.UnimplementedCartServer\n"
+                    "\tcreate grpctransport.Handler\n"
+                    "\tlist   grpctransport.Handler\n"
+                    "\tpage   http.Handler\n"
+                    "}\n\n"
+                    "type plain struct {\n"
+                    "\tcreate grpctransport.Handler\n"
+                    "\tlist   grpctransport.Handler\n"
+                    "}\n\n"
+                    "func (s *carts) Create(ctx, req interface{}) { s.create.ServeGRPC(ctx, req) }\n\n"
+                    "func (s *carts) List(ctx, req interface{}) { s.list.ServeGRPC(ctx, req) }\n\n"
+                    "func (s *carts) Page(w, r interface{}) { s.page.ServeHTTP(w, r) }\n\n"
+                    "func (s *plain) List(ctx, req interface{}) { s.list.ServeGRPC(ctx, req) }\n");
+    write_temp_file(tmp, "place/new.go",
+                    "package place\n\n"
+                    "import (\n"
+                    "\tgrpctransport \"github.com/go-kit/kit/transport/grpc\"\n"
+                    "\thttptransport \"github.com/go-kit/kit/transport/http\"\n\n"
+                    "\t\"example.com/shop/cart\"\n"
+                    "\t\"example.com/shop/pb\"\n"
+                    ")\n\n"
+                    "func newCarts(e *cart.Endpoints) *carts {\n"
+                    "\treturn &carts{\n"
+                    "\t\tpb.UnimplementedCartServer{},\n"
+                    "\t\tgrpctransport.NewServer(e.Create, decode, encode),\n"
+                    "\t\tgrpctransport.NewServer(e.List, decode, encode),\n"
+                    "\t\thttptransport.NewServer(e.List, decode, encode),\n"
+                    "\t}\n"
+                    "}\n\n"
+                    "func newPlain(e *cart.Endpoints) *plain {\n"
+                    "\treturn &plain{\n"
+                    "\t\tgrpctransport.NewServer(e.Create, decode, encode),\n"
+                    "\t\tgrpctransport.NewServer(e.List, decode, encode),\n"
+                    "\t}\n"
+                    "}\n\n"
+                    "func decode(ctx, r interface{}) (interface{}, error) { return r, nil }\n\n"
                     "func encode(ctx, r interface{}) (interface{}, error) { return r, nil }\n");
     static const char methods[] =
                     "package rpc\n"
