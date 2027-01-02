@@ -47867,12 +47867,24 @@ static void java_probe_inherited_this(cbm_store_t *s, const char *proj, bool *ou
         {"q.A.F.none", "q.A.only", false},  /* nor has what the library gives F */
         {"q.A.java.__file__", "q.A.M.price", false},
         {"q.D.java.__file__", "q.D.dear", false},
-        {"q.S5.up", "q.B2.rare", true},    /* two classes up */
+        {"q.S5.up", "q.B2.rare", true},  /* two classes up */
+        {"q.G.near", "q.B.worth", true}, /* `G.super.x` */
+        {"q.G.near", "q.G.worth", false},
+        {"q.G.In.far", "q.G.worth", false},
+        {"q.H.deep", "q.H.sole", false}, /* a member class of a local one */
+        {"q.H.java.__file__", "q.H.sole", false},
+        {"q.P.java.__file__", "q.P.first", false}, /* the file makes the reference */
+        {"q.P.java.__file__", "q.P.second", false},
+        {"q.P.java.__file__", "q.P.third", false},
+        {"q.P.java.__file__", "q.P.later", false},
+        {"q.P.java.__file__", "q.P.own", true}, /* `this` is the P there */
+        {"q.R.java.__file__", "q.B2.rare", true},
         {"q.A.object", "q.B.worth", true}, /* a parameter is no member of a class */
     };
     out[0] = true;
     for (size_t i = 0; i < sizeof(uses) / sizeof(uses[0]); i++) {
-        if (cs_arity_edge(s, proj, uses[i].source, uses[i].field, "USAGE") != uses[i].want) {
+        if ((cs_arity_edge(s, proj, uses[i].source, uses[i].field, "USAGE") ||
+             cs_arity_edge(s, proj, uses[i].source, uses[i].field, "WRITES")) != uses[i].want) {
             printf("  %s -> %s should be %d\n", uses[i].source, uses[i].field, uses[i].want);
             out[0] = false;
         }
@@ -47881,7 +47893,8 @@ static void java_probe_inherited_this(cbm_store_t *s, const char *proj, bool *ou
 
 TEST(pipeline_java_inherited_this_in_a_class_without_a_node) {
     const char *files[] = {"q/Tool.java", "q/B.java",  "q/B2.java", "q/S6.java",
-                           "q/S5.java",   "q/E2.java", "q/D.java",  "q/A.java"};
+                           "q/S5.java",   "q/E2.java", "q/D.java",  "q/G.java",
+                           "q/H.java",    "q/P.java",  "q/R.java",  "q/A.java"};
     const char *contents[] = {
         "package q;\n\npublic class Tool {\n}\n",
         "package q;\n\npublic class B {\n    Tool worth;\n}\n",
@@ -47892,6 +47905,20 @@ TEST(pipeline_java_inherited_this_in_a_class_without_a_node) {
         "package q;\n\npublic class E2 {\n    Tool dear;\n}\n",
         "package q;\n\npublic class D {\n    Tool dear;\n    void use(Object o) { }\n"
         "    void m() { new E2() { void z() { use(this.dear); } }; }\n}\n",
+        "package q;\n\npublic class G extends B {\n    Tool worth;\n    void use(Object o) { }\n"
+        "    void near() { use(G.super.worth); }\n"
+        "    class In {\n        void far() { use(G.super.worth); }\n    }\n}\n",
+        "package q;\n\npublic class H {\n    Tool sole;\n    void use(Object o) { }\n"
+        "    void deep() {\n        class L {\n            class N extends lib.Missing {\n"
+        "                { use(this.sole); }\n                void g() { use(this.sole); }\n"
+        "            }\n        }\n    }\n}\n",
+        "package q;\n\npublic class P {\n    Tool first;\n    Tool second;\n    Tool third;\n"
+        "    Tool own;\n    Object copy = this.own;\n"
+        "    Object f = new lib.Missing() { { use(this.first); } };\n"
+        "    { new lib.Missing() { { this.second = null; } }; }\n"
+        "    enum M { ONE { { use(this.third); } }; }\n"
+        "    Object g = new lib.Missing() { { use(this.later); } };\n    Tool later;\n}\n",
+        "package q;\n\npublic class R {\n    Object f = new B2() { { use(this.rare); } };\n}\n",
         "package q;\n\npublic class A {\n    Tool only;\n    Tool lone;\n    void use(Object o) { "
         "}\n"
         "    class F extends lib.Missing {\n        void none() { use(this.only); }\n    }\n"

@@ -4197,7 +4197,7 @@ static bool java_inherits_no(CBMExtractCtx *ctx, WalkState *state, const char *n
     bool of_file = enclosing_qn && ctx->module_qn && strcmp(enclosing_qn, ctx->module_qn) == 0;
     return key && of_file && file && file->end_byte > 0 &&
            lexical_binding_active_at(state, state->root_lexical_scope_id, key, file->end_byte - 1,
-                                     true);
+                                     false);
 }
 
 /* VB6: a bare call whose name a local or a parameter binds (`Dim DayState()
