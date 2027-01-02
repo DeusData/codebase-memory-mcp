@@ -2233,6 +2233,16 @@ const CBMType *rust_eval_expr_type(RustLSPContext *ctx, TSNode node) {
                     while (base && base->kind == CBM_TYPE_REFERENCE) {
                         base = base->data.reference.elem;
                     }
+                    /* Slices and arrays produce the same Iterator chain type as Vec. */
+                    if (base && base->kind == CBM_TYPE_SLICE &&
+                        (strcmp(mname, "iter") == 0 || strcmp(mname, "iter_mut") == 0 ||
+                         strcmp(mname, "into_iter") == 0)) {
+                        const CBMType *elem = base->data.slice.elem;
+                        if (elem) {
+                            return cbm_type_template(ctx->arena, "core.iter.Iterator", &elem, 1);
+                        }
+                        return cbm_type_template(ctx->arena, "core.iter.Iterator", NULL, 0);
+                    }
                     /* Template Vec<T> method handling */
                     if (base && base->kind == CBM_TYPE_TEMPLATE) {
                         const char *tname = base->data.template_type.template_name;
@@ -2355,12 +2365,16 @@ const CBMType *rust_eval_expr_type(RustLSPContext *ctx, TSNode node) {
                                                              1);
                                 }
                             }
-                            if (strcmp(mname, "filter") == 0 || strcmp(mname, "take") == 0 ||
-                                strcmp(mname, "skip") == 0 || strcmp(mname, "rev") == 0 ||
-                                strcmp(mname, "cloned") == 0 || strcmp(mname, "copied") == 0 ||
-                                strcmp(mname, "step_by") == 0 || strcmp(mname, "fuse") == 0 ||
-                                strcmp(mname, "peekable") == 0 || strcmp(mname, "by_ref") == 0 ||
-                                strcmp(mname, "take_while") == 0 ||
+                            if (strcmp(mname, "map") == 0) {
+                                /* The closure makes another item; its type is not known here. */
+                                return cbm_type_template(ctx->arena, "core.iter.Iterator", NULL, 0);
+                            }
+                            if (strcmp(mname, "filter") == 0 ||
+                                strcmp(mname, "take") == 0 || strcmp(mname, "skip") == 0 ||
+                                strcmp(mname, "rev") == 0 || strcmp(mname, "cloned") == 0 ||
+                                strcmp(mname, "copied") == 0 || strcmp(mname, "step_by") == 0 ||
+                                strcmp(mname, "fuse") == 0 || strcmp(mname, "peekable") == 0 ||
+                                strcmp(mname, "by_ref") == 0 || strcmp(mname, "take_while") == 0 ||
                                 strcmp(mname, "skip_while") == 0 || strcmp(mname, "inspect") == 0) {
                                 return base; /* preserves Iterator<Item> */
                             }

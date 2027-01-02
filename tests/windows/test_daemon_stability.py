@@ -538,9 +538,11 @@ def read_cleanup_trace(err_path, cache, traces):
         except FileNotFoundError:
             pass
         except PermissionError as error:
-            # Windows also refuses opens during deletion/sharing contention.
-            # Keep the last trace and retry on the next poll; retain diagnostics.
-            if path == err_path or getattr(error, "winerror", None) not in (5, 32):
+            # Windows also refuses opens during deletion/sharing contention. open()
+            # goes through the C runtime, which turns both into errno 13 and leaves
+            # winerror empty. Keep the last trace and retry on the next poll; a log
+            # that stays unreadable is RED at the deadline.
+            if path == err_path or getattr(error, "winerror", None) not in (None, 5, 32):
                 raise
             unavailable.append(UNREADABLE_TRACE + (": " + str(error)).encode())
     return b"\n".join(list(traces.values()) + unavailable)

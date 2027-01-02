@@ -24,8 +24,11 @@
 #          --base REV: compare Makefile.cbm and tests/test_main.c at REV and
 #          HEAD (git, this checkout). An edit that only adds or removes
 #          entries of a source list, or plain suite registrations, then counts
-#          as a change to the listed files, or to a test. Any other edit, and
-#          a comparison that cannot be made, still runs everything.
+#          as a change to the listed files, or to a test; a newly listed file
+#          also keeps license-gate. An entry must fit its list (tests/ in a
+#          TEST_* list, src/ or internal/cbm/ elsewhere), and a list with a
+#          function call cannot change this way. Any other edit, and a
+#          comparison that cannot be made, still runs everything.
 #          json (default): {"full","lanes","reasons","tier"} on one line.
 #          github-output: tier=, full=, lanes=, reasons= lines ($GITHUB_OUTPUT).
 #        scripts/ci/select-lanes.sh --batch FILE
@@ -42,7 +45,7 @@
 # Exit: 0 = decided · 2 = usage error.
 set -euo pipefail
 
-usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'; }
 
 FORMAT=json
 MODE="select"
@@ -341,7 +344,7 @@ def tier_of(cats):
 # lane, by any full run: an undeterminable diff scans every language.
 CODEQL_LANES = {"c-cpp": "codeql-cpp", "javascript-typescript": "codeql-js",
                 "python": "codeql-py", "actions": "codeql-actions"}
-FULL = {"diag", "license-gate", "lint", "lint-mem", "lsan-macos",
+FULL = {"diag", "glibc-floor", "license-gate", "lint", "lint-mem", "lsan-macos",
         "memwaste", "msan", "pkg-wrappers", "security-static", "shard-completeness",
         "smoke-mac", "smoke-ubuntu", "smoke-win", "tsan-arm", "tsan-mac", "tsan-x86",
         "unix-arm64", "unix-macos-intel", "unix-macos14", "unix-x86", "windows",
@@ -351,6 +354,11 @@ LINT = {"lint", "lint-mem"}
 CORE_LEGS = {"unix-x86", "unix-macos14", "windows", "shard-completeness"}
 TEST_LEGS = {"unix-x86", "unix-arm64", "unix-macos14", "unix-macos-intel", "windows"}
 ALWAYS = {"security-static"}
+# Lanes that ride with another lane, whatever selected it: glibc-floor (pr.yml:
+# the production binary built in the pinned ubuntu:22.04 release container and
+# held to the release glibc floor) runs whenever smoke-ubuntu does, i.e.
+# whenever the production Linux binary can change.
+FOLLOWS = {"smoke-ubuntu": "glibc-floor"}
 R1 = {
     "T0a-docs": {"contracts"},
     # The contract steps police test-infrastructure/ and lint config too.
@@ -469,6 +477,7 @@ def triggers(path, cat):
 SOURCE_LIST = re.compile(r"([A-Z][A-Z0-9_]*_SRCS)[ \t]*=(.*)", re.S)
 SOURCE_ENTRY = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)+\.c")
 SUITE_LINE = re.compile(r"extern void suite_\w+\(void\);|    RUN_SELECTED_SUITE\(\w+\);", re.A)
+VARIABLE = re.compile(r"\$\([A-Za-z0-9_]+\)")
 COMMENT_LINE = re.compile(r"\s*(?:/\*(?:(?!\*/).)*\*/)?\s*")
 
 
@@ -490,41 +499,57 @@ def entry_changes(old, new):
     return before ^ after
 
 
+def fits_list(name, entry):
+    """A listed file is judged by its path alone, so the path has to be one the
+    list is for: tests/ in a TEST_* list, product code in every other."""
+    roots = ("tests/",) if name.startswith("TEST_") else ("src/", "internal/cbm/")
+    return SOURCE_ENTRY.fullmatch(entry) is not None and ".." not in entry.split("/") \
+        and entry.startswith(roots)
+
+
+def calls_function(entries):
+    """Anything but a plain $(NAME) reference, such as $(filter-out ...): an
+    entry added to such a list can take a file out of the build."""
+    return "$" in VARIABLE.sub("", " ".join(entries))
+
+
 def source_lists(text):
-    """(every logical line, a source list reduced to its name; the entries of
-    each list)."""
+    """(every logical line, a source list reduced to its name; the name and the
+    entries of each list)."""
     lines, lists = [], []
     for line in re.sub(r"\\\n", " ", text).split("\n"):
         m = SOURCE_LIST.fullmatch(line)
         if m and "#" not in line:
             lines.append(("list", m.group(1)))
-            lists.append([e for e in re.split(r"[ \t]+", m.group(2)) if e])
+            lists.append((m.group(1), [e for e in re.split(r"[ \t]+", m.group(2)) if e]))
         else:
             lines.append(line)
     return lines, lists
 
 
 def listed_sources(old, new):
-    """The files Makefile.cbm's source lists gained or lost."""
+    """(the files Makefile.cbm's source lists gained or lost, those gained)."""
     (old_lines, old_lists), (new_lines, new_lists) = source_lists(old), source_lists(new)
     if old_lines != new_lines:
         return None
-    changed = set()
-    for before, after in zip(old_lists, new_lists):
+    changed, added = set(), set()
+    for (name, before), (_, after) in zip(old_lists, new_lists):
         if before == after:
             continue
         entries = entry_changes(before, after)
-        if entries is None or not all(SOURCE_ENTRY.fullmatch(e) for e in entries):
+        if entries is None or calls_function(before) or calls_function(after) \
+                or not all(fits_list(name, e) for e in entries):
             return None
         changed |= entries
-    return changed
+        added |= entries & set(after)
+    return changed, added
 
 
 def suite_lines(text):
-    """(the other lines, the registrations, those that directly follow another
-    one). A registration after anything else may be guarded, or be the first
-    suite, whose place is part of the harness."""
-    rest, suites, follows, after_suite = [], [], set(), False
+    """(the registrations, those that directly follow another one). A
+    registration after anything else may be guarded, or be the first suite,
+    whose place is part of the harness."""
+    suites, follows, after_suite = [], set(), False
     for line in text.split("\n"):
         if SUITE_LINE.fullmatch(line):
             suites.append(line)
@@ -532,30 +557,37 @@ def suite_lines(text):
                 follows.add(line)
             after_suite = True
         else:
-            rest.append(line)
             after_suite = after_suite and COMMENT_LINE.fullmatch(line) is not None
-    return rest, suites, follows
+    return suites, follows
 
 
 def registered_suites(old, new):
-    """The registrations tests/test_main.c gained or lost."""
-    (old_rest, before, old_follows), (new_rest, after, new_follows) = suite_lines(old), suite_lines(new)
+    """(the registrations tests/test_main.c gained or lost, no new files)."""
+    (before, old_follows), (after, new_follows) = suite_lines(old), suite_lines(new)
     changed = entry_changes(before, after)
-    if old_rest != new_rest or changed is None or not changed <= old_follows | new_follows:
+    if changed is None or not changed <= old_follows | new_follows:
         return None
-    return changed
+    # Without the gained and lost lines both versions must be the same text, so
+    # every unchanged suite stays where it was: inside or outside an #if, and
+    # before or behind the end of the list.
+    if [line for line in old.split("\n") if line not in changed] != \
+            [line for line in new.split("\n") if line not in changed]:
+        return None
+    return changed, set()
 
 
 def registration(path):
-    """The files a registration in `path` stands for; empty for any other change."""
+    """(the files a registration in `path` stands for, the newly listed ones);
+    None for any other change."""
     compare = {"Makefile.cbm": listed_sources, "tests/test_main.c": registered_suites}.get(path)
     if not base_rev or not compare:
-        return set()
+        return None
     old, new = file_at(base_rev, path), file_at("HEAD", path)
-    changed = compare(old, new) if old is not None and new is not None else None
-    if not changed:
-        return set()
-    return changed if path == "Makefile.cbm" else {path}
+    found = compare(old, new) if old is not None and new is not None else None
+    if not found or not found[0]:
+        return None
+    changed, added = found
+    return (changed if path == "Makefile.cbm" else {path}), added
 
 
 LIST_CAP = 3000   # the pulls/files API lists at most this many files
@@ -577,7 +609,9 @@ def truncated(paths, expect):
 def select(paths, expect=None):
     paths = sorted({p for p in paths if p})
     short = truncated(paths, expect)
-    registered = {path: files for path in paths if (files := registration(path))}
+    found = {path: result for path in paths if (result := registration(path))}
+    registered = {path: files for path, (files, _) in found.items()}
+    newly_listed = sorted({f for _, added in found.values() for f in added})
     paths = sorted({p for path in paths for p in registered.get(path, {path})})
     by_cat, by_trigger = {}, {}
     for path in paths:
@@ -596,8 +630,15 @@ def select(paths, expect=None):
         if hit and tier != "T0a-docs" and not extra <= lanes:
             reasons.append(f"add-on {'/'.join(hit)}: +{' +'.join(sorted(extra - lanes))}")
             lanes = lanes | extra
+    # A new file is where foreign code arrives.
+    if newly_listed and "license-gate" not in lanes:
+        reasons.append(f"newly listed: {newly_listed[0]}: +license-gate")
+        lanes = lanes | {"license-gate"}
     if lanes & TEST_LEGS:
         lanes = lanes | {"shard-completeness"}
+    for leader, follower in sorted(FOLLOWS.items()):
+        if leader in lanes:
+            lanes = lanes | {follower}
     for language, lane in sorted(CODEQL_LANES.items()):
         hits = [p for p in paths if codeql_scope(language, p)]
         if hits and lane not in lanes:

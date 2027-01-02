@@ -94,8 +94,9 @@ typedef struct {
     const char* method_names_str; // "|"-separated method names for interfaces (e.g. "Get|Put|Delete")
     const char **signature_param_types; // borrowed ordered parameter type texts; "?" means unknown
     int signature_param_count;          // number of positional entries above
-    /* Kotlin: borrowed marks, one per entry above ('p' plain, 'd' default,
-     * 'v' vararg; CBMDefinition.signature_param_marks); NULL: all plain. */
+    /* Kotlin, C#: borrowed marks, one per entry above ('p' plain, 'd' default,
+     * 'v' vararg, '?' unknown; CBMDefinition.signature_param_marks); NULL: all
+     * plain. */
     const char *signature_param_marks;
     bool is_interface;
     CBMLanguage lang;           // language of the file that defined this — used by Tier 2 per-language registry build to filter all_defs
@@ -158,6 +159,12 @@ typedef struct {
      * declares it and no other module defines this method name on that class.
      * Decided once project-wide by cbm_c_resolve_out_of_line_methods(). */
     const char *cpp_decl_owner_qn;
+    /* C# only: what the declaring file's using directives give, '|'-joined: a
+     * namespace "N" or an alias "A=N.T", with a "+" in front inside a namespace
+     * declaration. On a definition with bases or fields: both are held as
+     * written, and the registrar binds them in that scope (#2876). One text for
+     * all definitions of a file. */
+    const char *usings;
 } CBMLSPDef;
 
 // Parse source, build registry from defs + stdlib, run LSP.

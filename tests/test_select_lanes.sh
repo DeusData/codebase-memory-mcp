@@ -13,7 +13,9 @@
 #   - a truncated file list (the pulls/files API stops at 3000) selects FULL;
 #   - with --base, an edit of Makefile.cbm or tests/test_main.c that only
 #     registers files or suites is not a build or harness change; every other
-#     edit of them still selects FULL.
+#     edit of them still selects FULL;
+#   - glibc-floor (the gating release-container build, pr.yml) is selected
+#     exactly when smoke-ubuntu is, in every case.
 # The history replay (every September PR push + the real failures) is
 # scripts/test-impact/replay-selector.sh, a separate step.
 #
@@ -30,6 +32,12 @@ for f in "$SELECTOR" "$CASES"; do
         exit 1
     fi
 done
+
+# Git exports repository-local variables to hooks. The --base cases make their
+# own repository, so keep the caller's index and object paths out of it.
+while IFS= read -r variable; do
+    unset "$variable"
+done < <(git rev-parse --local-env-vars)
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/cbm-select-lanes.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
@@ -51,7 +59,7 @@ failures = []
 # Every lane of the full PR pipeline, spelled out here rather than read from
 # the selector, so a lane silently dropped from the selector's universe fails.
 FULL = {
-    "diag", "license-gate", "lint", "lint-mem", "lsan-macos",
+    "diag", "glibc-floor", "license-gate", "lint", "lint-mem", "lsan-macos",
     "memwaste", "msan", "pkg-wrappers", "security-static",
     "shard-completeness", "smoke-mac", "smoke-ubuntu", "smoke-win",
     "tsan-arm", "tsan-mac", "tsan-x86", "unix-arm64", "unix-macos-intel",
@@ -109,6 +117,12 @@ for name, files, tier, full, lanes in cases:
         failures.append(f"{name}: lanes/reasons are not sorted")
     if full and not any(r.startswith("full:") for r in got["reasons"]):
         failures.append(f"{name}: full=true without a 'full:' reason")
+    # The release-container build gates whenever the production Linux binary
+    # can change -- the same condition that selects the Ubuntu smoke leg.
+    if ("glibc-floor" in got["lanes"]) != ("smoke-ubuntu" in got["lanes"]):
+        failures.append(f"{name}: glibc-floor must be selected exactly when smoke-ubuntu is, "
+                        f"got glibc-floor={'glibc-floor' in got['lanes']} "
+                        f"smoke-ubuntu={'smoke-ubuntu' in got['lanes']}")
 
 # 2. Determinism: shuffled, duplicated, CRLF-terminated input with blank lines
 #    is byte-identical to the canonical run.
@@ -336,6 +350,7 @@ TEST_A_SRCS = \\
     tests/test_a.c \\
     tests/test_b.c
 TEST_ONE_SRCS = tests/test_one.c tests/test_two.c
+FILTERED_SRCS = $(filter-out src/foundation/f.c,$(PIPELINE_SRCS))
 OVERRIDE_SRCS := src/foundation/x.c
 ALL_TEST_SRCS = $(TEST_A_SRCS) $(TEST_ONE_SRCS)
 test:
@@ -383,6 +398,7 @@ def edited(text, edits):
 
 
 def with_base(files, base, fmt="json"):
+    """The selector run on `files` with --base."""
     proc = subprocess.run([bash, str(reg_selector), "--format", fmt, "--expect-files",
                            str(len(files)), "--base", base],
                           input="".join(f + "\n" for f in files), capture_output=True, text=True)
@@ -419,6 +435,9 @@ for label, mk, mc, others, same_as in (
     files = ([MK] if mk else []) + ([MC] if mc else []) + others
     rc, out, err = with_base(files, reg_base)
     want = json.loads(run([], "".join(f + "\n" for f in same_as))[1])
+    # A newly listed file keeps license-gate on top of what its path selects.
+    if mk and label != "a removed test and suite":
+        want["lanes"] = sorted(set(want["lanes"]) | {"license-gate"})
     got = json.loads(out) if rc == 0 else {}
     if [got.get(k) for k in ("tier", "full", "lanes")] != [want["tier"], False, want["lanes"]]:
         failures.append(f"registration: {label} must select what {same_as} selects, "
@@ -462,6 +481,20 @@ for label, mk, mc in (
            "    RUN_SELECTED_SUITE(b);\n    RUN_SELECTED_SUITE(a);\n")]),
         ("a suite registered twice", [],
          [("    RUN_SELECTED_SUITE(b);\n", "    RUN_SELECTED_SUITE(b);\n    RUN_SELECTED_SUITE(b);\n")]),
+        ("a production source listed under docs/",
+         [("src/pipeline/b.c\n", "src/pipeline/b.c docs/x.c\n")], []),
+        ("a production source listed under tests/",
+         [("src/pipeline/b.c\n", "src/pipeline/b.c tests/x.c\n")], []),
+        ("a test list entry under src/", [("tests/test_two.c", "tests/test_two.c src/pipeline/c.c")], []),
+        ("a suite moved into an #if block while one is added", [],
+         [("    RUN_SELECTED_SUITE(b);\n", "    RUN_SELECTED_SUITE(z);\n"),
+          ("#ifdef _WIN32\n", "#ifdef _WIN32\n    RUN_SELECTED_SUITE(b);\n")]),
+        ("a suite moved behind the end of the list while one is added", [],
+         [("SUITE(a);\n", "SUITE(a);\n    RUN_SELECTED_SUITE(z);\n"),
+          ("    RUN_SELECTED_SUITE(win);\n", ""),
+          ("    return 0;\n", "    return 0;\n    RUN_SELECTED_SUITE(win);\n")]),
+        ("an entry added to a $(filter-out ...) list",
+         [("$(filter-out src/foundation/f.c,", "$(filter-out src/pipeline/a.c src/foundation/f.c,")], []),
         ("no difference at all", [], [])):
     commit(edited(MAKEFILE, mk), edited(MAIN_C, mc))
     files = ([MK] if mk else []) + ([MC] if mc else []) or [MK, MC]

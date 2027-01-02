@@ -28,6 +28,8 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include "lsp/lsp_work.h"
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
 
@@ -280,6 +282,38 @@ TEST(jlsp_local_field_method) {
     PASS();
 }
 
+TEST(jlsp_this_field_shadowed_by_local) {
+    /* #3709: `this.out` names the field even when a parameter, a for-each
+     * variable or a local of the same name is in scope. */
+    const char *src =
+        "import java.util.List;\n"
+        "public class Main {\n"
+        "  static class Json { String write() { return \"\"; } }\n"
+        "  static class Sink { String write() { return \"\"; } }\n"
+        "  private final Json out = new Json();\n"
+        "  String save(Sink out) { return this.out.write(); }\n"
+        "  String each(List<Sink> sinks) {\n"
+        "    for (Sink out : sinks) { return this.out.write(); }\n"
+        "    return \"\";\n"
+        "  }\n"
+        "  String shadowLocal() { Sink out = new Sink(); return this.out.write(); }\n"
+        "  String bare(Sink out) { return out.write(); }\n"
+        "}\n";
+    CBMFileResult *r = extract_java(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "save", "Json.write"), 0);
+    ASSERT_EQ(find_resolved(r, "save", "Sink.write"), -1);
+    ASSERT_GTE(require_resolved(r, "each", "Json.write"), 0);
+    ASSERT_EQ(find_resolved(r, "each", "Sink.write"), -1);
+    ASSERT_GTE(require_resolved(r, "shadowLocal", "Json.write"), 0);
+    ASSERT_EQ(find_resolved(r, "shadowLocal", "Sink.write"), -1);
+    /* Without `this.`, the parameter still wins. */
+    ASSERT_GTE(require_resolved(r, "bare", "Sink.write"), 0);
+    ASSERT_EQ(find_resolved(r, "bare", "Json.write"), -1);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(jlsp_field_no_this_method) {
     const char *src =
         "public class Main {\n"
@@ -440,6 +474,301 @@ TEST(jlsp_inherited_method) {
     CBMFileResult *r = extract_java(src);
     ASSERT_NOT_NULL(r);
     ASSERT_GTE(require_resolved(r, "bark", "name"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(jlsp_inherited_overload_arity) {
+    const char *src = "class Base { void text() {} void other() {} void send(String s) {} }\n"
+                      "class Doc extends Base {\n"
+                      "  void text(String s) {}\n"
+                      "  void send() {}\n"
+                      "  void bare() { text(); }\n"
+                      "  void explicitThis() { this.text(); }\n"
+                      "}\n"
+                      "class GrandChild extends Doc {}\n"
+                      "class Main {\n"
+                      "  void empty(Doc d) { d.text(); }\n"
+                      "  void single(Doc d) { d.text(\"x\"); }\n"
+                      "  void sibling(Doc d) { d.other(); }\n"
+                      "  void reverse(Doc d) { d.send(\"x\"); }\n"
+                      "  void deep(GrandChild d) { d.text(); }\n"
+                      "  void noFit(Doc d) { d.text(1, 2); }\n"
+                      "}\n";
+    CBMFileResult *r = extract_java(src);
+    ASSERT_NOT_NULL(r);
+    const struct {
+        const char *caller;
+        const char *target;
+        const char *strategy;
+    } cases[] = {
+        {"empty", "Base.text", "lsp_inherited_dispatch"},
+        {"single", "Doc.text", "lsp_type_dispatch"},
+        {"sibling", "Base.other", "lsp_inherited_dispatch"},
+        {"reverse", "Base.send", "lsp_inherited_dispatch"},
+        {"bare", "Base.text", "lsp_inherited_dispatch"},
+        {"explicitThis", "Base.text", "lsp_this_dispatch"},
+        {"deep", "Base.text", "lsp_inherited_dispatch"},
+        {"noFit", "Doc.text", "lsp_type_dispatch"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int idx = require_resolved(r, cases[i].caller, cases[i].target);
+        ASSERT_GTE(idx, 0);
+        ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, cases[i].strategy);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* A class chain of JLSP_HOP_LEVELS levels, each with JLSP_HOP_OVERLOADS
+ * one-parameter overloads of m, and `calls` zero-argument calls d.m() on the
+ * deepest class: no overload takes the count, so the lookup looks at every
+ * level (#3714). Returns the work of one extraction. */
+enum { JLSP_HOP_LEVELS = 8, JLSP_HOP_OVERLOADS = 40 };
+static uint64_t jlsp_hop_work(int calls) {
+    size_t cap = 64 * 1024;
+    char *src = malloc(cap);
+    size_t at = 0;
+    for (int i = 0; i < JLSP_HOP_OVERLOADS; i++)
+        at += (size_t)snprintf(src + at, cap - at, "class T%d {}\n", i);
+    for (int lv = 0; lv < JLSP_HOP_LEVELS; lv++) {
+        at += (size_t)snprintf(src + at, cap - at,
+                               lv ? "class L%d extends L%d {\n" : "class L%d {\n", lv, lv - 1);
+        for (int i = 0; i < JLSP_HOP_OVERLOADS; i++)
+            at += (size_t)snprintf(src + at, cap - at, "  void m(T%d a) {}\n", i);
+        at += (size_t)snprintf(src + at, cap - at, "}\n");
+    }
+    at += (size_t)snprintf(src + at, cap - at, "class Use {\n  void use(L%d d) {\n",
+                           JLSP_HOP_LEVELS - 1);
+    for (int i = 0; i < calls; i++)
+        at += (size_t)snprintf(src + at, cap - at, "    d.m();\n");
+    snprintf(src + at, cap - at, "  }\n}\n");
+    (void)cbm_lsp_work_take();
+    CBMFileResult *r = extract_java(src);
+    uint64_t work = cbm_lsp_work_take();
+    if (r)
+        cbm_free_result(r);
+    free(src);
+    return work;
+}
+#endif
+
+/* The lookup of #3714 may look at every overload of every level; a file pays
+ * that once per (class, name, count), not once per call. */
+TEST(jlsp_inherited_lookup_once_per_file) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    uint64_t few = jlsp_hop_work(20);
+    uint64_t many = jlsp_hop_work(40);
+    uint64_t per_call = (many - few) / 20;
+    printf("  [hop work] 20 calls %llu, 40 calls %llu, per call %llu, hierarchy %d\n",
+           (unsigned long long)few, (unsigned long long)many, (unsigned long long)per_call,
+           JLSP_HOP_LEVELS * JLSP_HOP_OVERLOADS);
+    ASSERT_TRUE(many >= few);
+    ASSERT_TRUE(per_call < (uint64_t)(JLSP_HOP_LEVELS * JLSP_HOP_OVERLOADS / 2));
+#endif
+    PASS();
+}
+
+/* With arguments the count alone does not decide between a nearer varargs
+ * method and a farther fixed one: ("a", "b") cannot go to add(int, int)
+ * (javac: no phase 1 method applies, phase 3 takes Doc.add). With no
+ * arguments it does (phase 1: Base.add()). */
+TEST(jlsp_inherited_fixed_needs_the_count_alone) {
+    const char *src = "class Base { void add(int a, int b) {} void add() {} }\n"
+                      "class Doc extends Base { void add(String... s) {} }\n"
+                      "class Main {\n"
+                      "  void two(Doc d) { d.add(\"a\", \"b\"); }\n"
+                      "  void none(Doc d) { d.add(); }\n"
+                      "}\n";
+    CBMFileResult *r = extract_java(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(find_resolved(r, "two", "Base.add"), -1);
+    ASSERT_GTE(require_resolved(r, "none", "Base.add"), 0);
+    ASSERT_EQ(find_resolved(r, "none", "Doc.add"), -1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A comment among the arguments is no argument. */
+TEST(jlsp_comment_is_no_argument) {
+    const char *src = "class L extends java.util.ArrayList<String> {\n"
+                      "  void add(String a, String b) {}\n"
+                      "}\n"
+                      "class Main { void c(L l) { l.add(\"a\", /* why */ \"b\"); } }\n";
+    CBMFileResult *r = extract_java(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "Main.c", "L.add"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* `this.out` in an explicit record constructor is the record's component,
+ * not a field of the class around it. */
+TEST(jlsp_this_record_component) {
+    const char *src = "class Json { String write() { return \"\"; } }\n"
+                      "class Sink { String write() { return \"\"; } }\n"
+                      "public class Main {\n"
+                      "  Sink out = new Sink();\n"
+                      "  record R(Json out) {\n"
+                      "    R(Json out) { this.out = out; this.out.write(); }\n"
+                      "  }\n"
+                      "}\n";
+    CBMFileResult *r = extract_java(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "Main.R.R", "Json.write"), 0);
+    ASSERT_EQ(find_resolved(r, "Main.R.R", "Sink.write"), -1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A local declared in one group of a `switch` is in scope in the later
+ * groups (JLS 6.3: the rest of the switch block), a pattern variable is not. */
+TEST(jlsp_switch_group_local_reaches_later_groups) {
+    const char *src = "class Foo { void go() {} }\n"
+                      "class Dog { void bark() {} }\n"
+                      "class Cat {}\n"
+                      "class Main {\n"
+                      "  void s(Object o) {\n"
+                      "    switch (o) {\n"
+                      "      case Dog d: Foo x = new Foo(); d.bark(); break;\n"
+                      "      case Cat c: x = new Foo(); x.go(); break;\n"
+                      "      default: break;\n"
+                      "    }\n"
+                      "  }\n"
+                      "}\n";
+    CBMFileResult *r = extract_java(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "Main.s", "Foo.go"), 0);
+    ASSERT_GTE(require_resolved(r, "Main.s", "Dog.bark"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* The work of one extraction of `n` guard statements, each handing a pattern
+ * variable to the rest of the block, with a call after each. */
+static uint64_t jlsp_guard_work(int n) {
+    size_t cap = 256 * 1024;
+    char *src = malloc(cap);
+    size_t at = (size_t)snprintf(src, cap,
+                                 "class F {}\nclass G { void h() {} }\nclass Main {\n"
+                                 "  void use(Object o, G g) {\n");
+    for (int i = 0; i < n; i++)
+        at += (size_t)snprintf(src + at, cap - at,
+                               "    if (!(o instanceof F f%d)) return;\n    g.h();\n", i);
+    snprintf(src + at, cap - at, "  }\n}\n");
+    (void)cbm_lsp_work_take();
+    CBMFileResult *r = extract_java(src);
+    uint64_t work = cbm_lsp_work_take();
+    if (r)
+        cbm_free_result(r);
+    free(src);
+    return work;
+}
+
+/* The work of one extraction of a chain of `n` terms `x + x + ... + x` of an
+ * int, whose type a `var` takes. */
+static uint64_t jlsp_plus_work(int n) {
+    size_t cap = 64 * 1024;
+    char *src = malloc(cap);
+    size_t at = (size_t)snprintf(src, cap, "class Main {\n  void use(int x) {\n    var s = x");
+    for (int i = 1; i < n; i++)
+        at += (size_t)snprintf(src + at, cap - at, " + x");
+    snprintf(src + at, cap - at, ";\n  }\n}\n");
+    (void)cbm_lsp_work_take();
+    CBMFileResult *r = extract_java(src);
+    uint64_t work = cbm_lsp_work_take();
+    if (r)
+        cbm_free_result(r);
+    free(src);
+    return work;
+}
+#endif
+
+/* Pattern variables of many guard statements do not make each lookup walk
+ * one scope frame per variable: twice the guards, about twice the work. */
+TEST(jlsp_pattern_frames_grow_linearly) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    uint64_t few = jlsp_guard_work(200);
+    uint64_t many = jlsp_guard_work(400);
+    printf("  [guard work] 200 guards %llu, 400 guards %llu\n", (unsigned long long)few,
+           (unsigned long long)many);
+    ASSERT_TRUE(many < 3 * few);
+#endif
+    PASS();
+}
+
+/* Each operand of a chain of `+` is evaluated once: twice the terms, about
+ * twice the work. */
+TEST(jlsp_plus_chain_grows_linearly) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    uint64_t few = jlsp_plus_work(12);
+    uint64_t many = jlsp_plus_work(24);
+    printf("  [plus work] 12 terms %llu, 24 terms %llu\n", (unsigned long long)few,
+           (unsigned long long)many);
+    ASSERT_TRUE(many < 3 * few);
+#endif
+    PASS();
+}
+
+TEST(jlsp_inherited_fixed_before_array) {
+    const char *src = "class Base { void text() {} }\n"
+                      "class Doc extends Base { void text(String[] args) {} }\n"
+                      "class Main { void arrayCall(Doc d) { d.text(); } }\n";
+    CBMFileResult *r = extract_java(src);
+    ASSERT_NOT_NULL(r);
+    int idx = require_resolved(r, "arrayCall", "Base.text");
+    ASSERT_GTE(idx, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, "lsp_inherited_dispatch");
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(jlsp_local_override_and_varargs) {
+    const char *src = "class Base { void text() {} void format(int n, int m) {} }\n"
+                      "class Doc extends Base { @Override void text() {} }\n"
+                      "class Spread extends Base {\n"
+                      "  void text(String... args) {}\n"
+                      "  void format(int n) {}\n"
+                      "  void format(String... args) {}\n"
+                      "}\n"
+                      "class Child extends Spread { void format(int n, int m, int k) {} }\n"
+                      "class Main {\n"
+                      "  void overridden(Doc d) { d.text(); }\n"
+                      "  void variadic(Spread d) { d.text(); }\n"
+                      "  void formatCall(Spread d) { d.format(); }\n"
+                      "  void inheritedFormat(Child d) { d.format(); }\n"
+                      "}\n";
+    CBMFileResult *r = extract_java(src);
+    ASSERT_NOT_NULL(r);
+    int idx = require_resolved(r, "overridden", "Doc.text");
+    ASSERT_GTE(idx, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, "lsp_type_dispatch");
+    idx = require_resolved(r, "variadic", "Base.text");
+    ASSERT_GTE(idx, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, "lsp_inherited_dispatch");
+    idx = require_resolved(r, "formatCall", "Spread.format");
+    ASSERT_GTE(idx, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, "lsp_type_dispatch");
+    idx = require_resolved(r, "inheritedFormat", "Spread.format");
+    ASSERT_GTE(idx, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, "lsp_inherited_dispatch");
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(jlsp_project_varargs_before_seed) {
+    const char *src = "class VarargList extends java.util.ArrayList<String> {\n"
+                      "  void add(String... items) {}\n"
+                      "}\n"
+                      "class Main { void append(VarargList l) { l.add(\"a\", \"b\", \"c\"); } }\n";
+    CBMFileResult *r = extract_java(src);
+    ASSERT_NOT_NULL(r);
+    int idx = require_resolved(r, "append", "VarargList.add");
+    ASSERT_GTE(idx, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, "lsp_type_dispatch");
+    ASSERT_EQ(find_resolved(r, "append", "ArrayList.add"), -1);
     cbm_free_result(r);
     PASS();
 }
@@ -621,6 +950,125 @@ TEST(jlsp_array_length_field) {
     ASSERT_NOT_NULL(r);
     /* `xs.length` is a field access, no method call. Just confirms parse
      * doesn't break and no spurious diagnostics fired. */
+    cbm_free_result(r);
+    PASS();
+}
+
+/* ── Pattern variables (JLS 6.3) ─────────────────────────────────── */
+
+/* The field is also called d: a call that must not see the pattern variable
+ * reaches Cat, one that must see it reaches Dog. */
+#define JLSP_PATTERN_SRC(methods)                                                      \
+    "class Dog { boolean ok() { return true; } String speak() { return \"Dog\"; } }\n" \
+    "class Cat { boolean ok() { return true; } String speak() { return \"Cat\"; } }\n" \
+    "record Pair(Object a, Object b) {}\n"                                             \
+    "public class Main {\n"                                                            \
+    "  Cat d = new Cat();\n" methods "}\n"
+
+/* Number of `speak` calls in `caller` if all of them reach `cls`, else -1. */
+static int jlsp_speaks(const CBMFileResult *r, const char *caller, const char *cls) {
+    int hits = 0;
+    size_t n = strlen(cls);
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        const char *from = rc->caller_qn ? strrchr(rc->caller_qn, '.') : NULL;
+        const char *to = rc->callee_qn ? strstr(rc->callee_qn, ".speak") : NULL;
+        if (!from || strcmp(from + 1, caller) != 0 || !to || rc->confidence < 0.5f)
+            continue;
+        if ((size_t)(to - rc->callee_qn) < n || strncmp(to - n, cls, n) != 0) {
+            printf("\n  %s: %s\n", caller, rc->callee_qn);
+            return -1;
+        }
+        hits++;
+    }
+    return hits;
+}
+
+TEST(jlsp_pattern_in_scope) {
+    CBMFileResult *r = extract_java(JLSP_PATTERN_SRC(
+        "  String then(Object o) { if (o instanceof Dog d) return d.speak(); return null; }\n"
+        "  String els(Object o) { if (!(o instanceof final Dog d)) return null;\n"
+        "    else return d.speak(); }\n"
+        "  boolean and(Object o) { return o instanceof Dog d && d.ok() && d.speak() != null; }\n"
+        "  boolean or(Object o) { return !(o instanceof Dog d) || d.speak() == null; }\n"
+        "  String cond(Object o) { return o instanceof Dog d ? d.speak() : null; }\n"
+        "  int infer(Object o) { var s = o instanceof Dog d ? d.speak() : null;\n"
+        "    return s.length(); }\n"
+        "  void loop(Object o) { while (o instanceof Dog d) o = d.speak(); }\n"
+        "  void step(Object o) { for (; o instanceof Dog d; d.speak()) o = d.speak(); }\n"
+        "  void rec(Object o) { if (o instanceof Pair(Cat c, Pair(Dog d, var x))) d.speak(); }\n"));
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(jlsp_speaks(r, "then", "Dog"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "els", "Dog"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "and", "Dog"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "or", "Dog"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "cond", "Dog"), 1);
+    ASSERT_GTE(require_resolved(r, "infer", "String.length"), 0);
+    ASSERT_EQ(jlsp_speaks(r, "loop", "Dog"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "step", "Dog"), 2);
+    ASSERT_EQ(jlsp_speaks(r, "rec", "Dog"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(jlsp_pattern_after_guard) {
+    CBMFileResult *r = extract_java(JLSP_PATTERN_SRC(
+        "  String ret(Object o) { if (!(o instanceof Dog d)) { return null; /* no */ }\n"
+        "    return d.speak(); }\n"
+        "  String thrown(Object o) { if (o == null || !(o instanceof Dog d)) {\n"
+        "    if (o == null) return null; else throw new RuntimeException(); }\n"
+        "    return d.speak(); }\n"
+        "  void next(Object[] a) { for (Object o : a) {\n"
+        "    if (!(o instanceof Dog d)) continue;\n"
+        "    d.speak(); } }\n"
+        "  String other(Object o) { if (o instanceof Dog d) d.ok(); else return null;\n"
+        "    return d.speak(); }\n"));
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(jlsp_speaks(r, "ret", "Dog"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "thrown", "Dog"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "next", "Dog"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "other", "Dog"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(jlsp_pattern_switch) {
+    CBMFileResult *r = extract_java(
+        JLSP_PATTERN_SRC("  String rule(Object o) { return switch (o) {\n"
+                         "    case Dog d when d.speak() != null -> d.speak();\n"
+                         "    case Pair(Dog d, _) -> { yield d.speak(); }\n"
+                         "    default -> null; }; }\n"
+                         "  void group(Object o) { switch (o) {\n"
+                         "    case Dog d: d.speak(); break;\n"
+                         "    case Pair p: if (!(p.a() instanceof Dog d)) break; d.speak();\n"
+                         "    default: } }\n"
+                         "  String rest(Object o) { return switch (o) {\n"
+                         "    case Dog d -> null;\n"
+                         "    default -> d.speak(); }; }\n"));
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(jlsp_speaks(r, "rule", "Dog"), 3);
+    ASSERT_EQ(jlsp_speaks(r, "group", "Dog"), 2);
+    ASSERT_EQ(jlsp_speaks(r, "rest", "Cat"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(jlsp_pattern_out_of_scope) {
+    CBMFileResult *r = extract_java(JLSP_PATTERN_SRC(
+        "  String after(Object o) { if (o instanceof Dog d) d.ok(); return d.speak(); }\n"
+        "  void els(Object o) { if (o instanceof Dog d) return; else d.speak(); }\n"
+        "  void expr(Object o) { boolean b = o instanceof Dog d && d.ok(); d.speak(); }\n"
+        "  void or(Object o) { if (o instanceof Dog d || d.speak() == null) d.speak(); }\n"
+        "  void loop(Object o) { while (o instanceof Dog d) o = null; d.speak(); }\n"
+        "  void bare(Object[] a) { for (Object o : a) if (!(o instanceof Dog d)) continue;\n"
+        "    d.speak(); }\n"));
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(jlsp_speaks(r, "after", "Cat"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "els", "Cat"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "expr", "Cat"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "or", "Cat"), 2);
+    ASSERT_EQ(jlsp_speaks(r, "loop", "Cat"), 1);
+    ASSERT_EQ(jlsp_speaks(r, "bare", "Cat"), 1);
     cbm_free_result(r);
     PASS();
 }
@@ -1403,6 +1851,23 @@ TEST(jlsp_deeply_nested_block) {
     PASS();
 }
 
+TEST(jlsp_nested_blocks_walked_once) {
+    CBMFileResult *r = extract_java("class Main {\n"
+                                    "  void run(String s) {\n"
+                                    "    { { { { String t = s; { { t.trim(); } } } } } }\n"
+                                    "  }\n"
+                                    "}\n");
+    ASSERT_NOT_NULL(r);
+    int n = 0;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        n += rc->callee_qn && strstr(rc->callee_qn, "String.trim") != NULL;
+    }
+    ASSERT_EQ(n, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(jlsp_method_reference_no_crash) {
     const char *src =
         "import java.util.ArrayList;\n"
@@ -1930,6 +2395,7 @@ void suite_java_lsp(void) {
     RUN_TEST(jlsp_super_method_call);
     RUN_TEST(jlsp_local_field_method);
     RUN_TEST(jlsp_field_no_this_method);
+    RUN_TEST(jlsp_this_field_shadowed_by_local);
 
     /* Constructors */
     RUN_TEST(jlsp_object_creation);
@@ -1945,6 +2411,17 @@ void suite_java_lsp(void) {
 
     /* Inheritance */
     RUN_TEST(jlsp_inherited_method);
+    RUN_TEST(jlsp_inherited_overload_arity);
+    RUN_TEST(jlsp_inherited_fixed_before_array);
+    RUN_TEST(jlsp_inherited_lookup_once_per_file);
+    RUN_TEST(jlsp_inherited_fixed_needs_the_count_alone);
+    RUN_TEST(jlsp_comment_is_no_argument);
+    RUN_TEST(jlsp_this_record_component);
+    RUN_TEST(jlsp_switch_group_local_reaches_later_groups);
+    RUN_TEST(jlsp_pattern_frames_grow_linearly);
+    RUN_TEST(jlsp_plus_chain_grows_linearly);
+    RUN_TEST(jlsp_local_override_and_varargs);
+    RUN_TEST(jlsp_project_varargs_before_seed);
     RUN_TEST(jlsp_inherited_through_chain);
     RUN_TEST(jlsp_super_chain_object_toString);
 
@@ -1962,6 +2439,12 @@ void suite_java_lsp(void) {
     RUN_TEST(jlsp_ternary);
     RUN_TEST(jlsp_array_index);
     RUN_TEST(jlsp_array_length_field);
+
+    /* Pattern variables */
+    RUN_TEST(jlsp_pattern_in_scope);
+    RUN_TEST(jlsp_pattern_after_guard);
+    RUN_TEST(jlsp_pattern_switch);
+    RUN_TEST(jlsp_pattern_out_of_scope);
 
     /* Optional / Streams / lambdas */
     RUN_TEST(jlsp_optional_chain);
@@ -2035,6 +2518,7 @@ void suite_java_lsp(void) {
     RUN_TEST(jlsp_arrays_aslist);
     RUN_TEST(jlsp_collections_sort);
     RUN_TEST(jlsp_deeply_nested_block);
+    RUN_TEST(jlsp_nested_blocks_walked_once);
     RUN_TEST(jlsp_method_reference_no_crash);
     RUN_TEST(jlsp_lambda_no_crash);
     RUN_TEST(jlsp_record_call);

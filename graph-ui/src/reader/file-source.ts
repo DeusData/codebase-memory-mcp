@@ -209,6 +209,7 @@ export async function loadFileDocument(
     let next = snippet.next_start_line;
     let pages = 1;
     let pageFailed = false;
+    let generation = snippet.store_generation;
     while (next !== undefined && pages < MAX_SOURCE_PAGES) {
         let page: CodeSnippetResult;
         try {
@@ -220,11 +221,17 @@ export async function loadFileDocument(
             pageFailed = true;
             break;
         }
+        if (generation !== undefined && page.store_generation !== undefined
+            && generation !== page.store_generation) {
+            pageFailed = true;
+            break;
+        }
         if (page.source.length === 0 || page.source === SOURCE_UNAVAILABLE
             || (page.start_line !== undefined && page.start_line !== next)) {
             pageFailed = true;
             break;
         }
+        generation ??= page.store_generation;
         if (!source.endsWith('\n')) {
             source += '\n';
         }

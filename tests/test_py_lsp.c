@@ -2406,6 +2406,20 @@ TEST(pylsp_later_plain_import_rebinding_same_local_fails_closed) {
     PASS();
 }
 
+/* `import path.tools` binds the package path, not the os.path another function
+ * imports under that name. */
+TEST(pylsp_plain_import_is_not_its_namesake_in_another_function) {
+    CBMFileResult *r = extract_py("def ours():\n    from os import path\n\n"
+                                  "    return path.join('a', 'b')\n\n\n"
+                                  "def theirs():\n    import path.tools\n\n"
+                                  "    return path.join('a', 'b')\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(find_resolved(r, "ours", "os.path.join"), 0);
+    ASSERT_EQ(find_resolved(r, "theirs", "os.path.join"), -1);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(pylsp_top_level_function_shadows_imported_callable) {
     static const char source[] = "from target import handler as callback\n"
                                  "def callback():\n"
@@ -2987,6 +3001,100 @@ TEST(pylsp_round2_is_not_none_narrow) {
     PASS();
 }
 
+/* A union written with bars as the declared result: `x` is the class once None is
+ * ruled out, wherever None stands and whatever the members are. */
+TEST(pylsp_union_result) {
+    CBMFileResult *r = extract_py("class Cart:\n"
+                                  "    def pay(self):\n"
+                                  "        return 1\n"
+                                  "def first() -> None | Cart: ...\n"
+                                  "def last() -> \"int | str | bytes | float | None | Cart\": ...\n"
+                                  "def many() -> list[Cart] | None: ...\n"
+                                  "def either() -> list[int] | list[Cart]: ...\n"
+                                  "def use_first():\n"
+                                  "    cart = first()\n"
+                                  "    if cart is None:\n"
+                                  "        return\n"
+                                  "    cart.pay()\n"
+                                  "def use_last():\n"
+                                  "    cart = last()\n"
+                                  "    cart.pay()\n"
+                                  "def use_many():\n"
+                                  "    carts = many()\n"
+                                  "    if carts is not None:\n"
+                                  "        for cart in carts:\n"
+                                  "            cart.pay()\n"
+                                  "def use_either():\n"
+                                  "    for cart in either():\n"
+                                  "        cart.pay()\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "use_first", "Cart.pay"), 0);
+    ASSERT_GTE(require_resolved(r, "use_last", "Cart.pay"), 0);
+    ASSERT_GTE(require_resolved(r, "use_many", "Cart.pay"), 0);
+    /* Which of the two lists it is stays open: no guess. */
+    ASSERT_LT(find_resolved(r, "use_either", "Cart.pay"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Two classes of the union have the method: neither is taken, although one of
+ * them stands behind the fourth bar. */
+TEST(pylsp_union_result_with_two_candidates) {
+    CBMFileResult *r = extract_py("class Cart:\n"
+                                  "    def pay(self):\n"
+                                  "        return 1\n"
+                                  "class Order:\n"
+                                  "    def pay(self):\n"
+                                  "        return 1\n"
+                                  "def pick() -> Cart | int | str | bytes | Order: ...\n"
+                                  "def use_result():\n"
+                                  "    pick().pay()\n"
+                                  "def use_param(x: Cart | int | str | bytes | Order):\n"
+                                  "    x.pay()\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_LT(find_resolved(r, "use_result", "pay"), 0);
+    ASSERT_LT(find_resolved(r, "use_param", "pay"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The function is in another file, its class in a third one. */
+TEST(pylsp_crossfile_union_result) {
+    const char *source = "from repo import find\n"
+                         "def use():\n"
+                         "    cart = find()\n"
+                         "    if cart is None:\n"
+                         "        return\n"
+                         "    cart.pay()\n";
+    CBMLSPDef defs[3];
+    memset(defs, 0, sizeof(defs));
+    defs[0].qualified_name = "shop.Cart";
+    defs[0].short_name = "Cart";
+    defs[0].label = "Class";
+    defs[0].def_module_qn = "shop";
+    defs[1].qualified_name = "shop.Cart.pay";
+    defs[1].short_name = "pay";
+    defs[1].label = "Method";
+    defs[1].receiver_type = "shop.Cart";
+    defs[1].def_module_qn = "shop";
+    defs[2].qualified_name = "repo.find";
+    defs[2].short_name = "find";
+    defs[2].label = "Function";
+    defs[2].def_module_qn = "repo";
+    defs[2].return_types = "Cart | None";
+    defs[2].type_scope = "Cart=shop.Cart";
+    const char *imp_names[] = {"find"};
+    const char *imp_qns[] = {"repo.find"};
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMResolvedCallArray out = {0};
+    cbm_run_py_lsp_cross(&arena, source, (int)strlen(source), "test.main", defs, 3, imp_names,
+                         imp_qns, 1, NULL, &out, NULL);
+    ASSERT_GTE(find_resolved_arr(&out, "use", "shop.Cart.pay"), 0);
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
 TEST(pylsp_round2_isinstance_no_false_positive_in_else) {
     /* In the else branch, narrowing must NOT apply. */
     CBMFileResult *r = extract_py(
@@ -3007,6 +3115,114 @@ TEST(pylsp_round2_isinstance_no_false_positive_in_else) {
         ASSERT(rc->confidence < 0.6f);
     }
     cbm_free_result(r);
+    PASS();
+}
+
+/* Every elif / else clause is walked with types, not only the first one. */
+TEST(pylsp_if_later_alternatives) {
+    CBMFileResult *r = extract_py(
+        "class Cart:\n"
+        "    def first(self):\n"
+        "        return 1\n"
+        "    def second(self):\n"
+        "        return 1\n"
+        "    def third(self):\n"
+        "        return 1\n"
+        "    def last(self):\n"
+        "        return 1\n"
+        "def use(cart: Cart, n):\n"
+        "    if n == 1:\n"
+        "        pass\n"
+        "    elif n == 2:\n"
+        "        cart.first()\n"
+        "    elif cart.second():\n"
+        "        cart.third()\n"
+        "    else:\n"
+        "        cart.last()\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "use", "Cart.first"), 0);
+    ASSERT_GTE(require_resolved(r, "use", "Cart.second"), 0);
+    ASSERT_GTE(require_resolved(r, "use", "Cart.third"), 0);
+    ASSERT_GTE(require_resolved(r, "use", "Cart.last"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* One clause runs: what another clause binds is not seen in it. A walrus in an
+ * earlier condition did run, so its name is. */
+TEST(pylsp_if_later_alternatives_scope) {
+    CBMFileResult *r = extract_py(
+        "class Cart:\n"
+        "    def pay(self):\n"
+        "        return 1\n"
+        "class Order:\n"
+        "    def pay(self):\n"
+        "        return 1\n"
+        "    def ship(self):\n"
+        "        return 1\n"
+        "def leak(x: Order, n):\n"
+        "    if n == 1:\n"
+        "        pass\n"
+        "    elif n == 2:\n"
+        "        x = Cart()\n"
+        "    elif n == 3:\n"
+        "        x = Cart()\n"
+        "    else:\n"
+        "        x.pay()\n"
+        "def walrus(n):\n"
+        "    if n == 1:\n"
+        "        pass\n"
+        "    elif (o := Order()) and n == 2:\n"
+        "        pass\n"
+        "    else:\n"
+        "        o.ship()\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_LT(find_resolved(r, "leak", "Cart.pay"), 0);
+    ASSERT_GTE(require_resolved(r, "walrus", "Order.ship"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* dishka's `FromDishka[X]` is an X (for a type checker an alias of Union[T, T]).
+ * The library is outside the index, so the import tells it. */
+static int from_dishka_resolved(const char *import_line, const char *annotation) {
+    char source[1024];
+    snprintf(source, sizeof(source),
+             "%s\n"
+             "class Cart:\n"
+             "    def pay(self):\n"
+             "        return 1\n"
+             "async def handler(cart: %s):\n"
+             "    cart.pay()\n",
+             import_line, annotation);
+    CBMFileResult *r = extract_py(source);
+    if (!r)
+        return -2;
+    int found = find_resolved(r, "handler", "Cart.pay");
+    cbm_free_result(r);
+    return found;
+}
+
+TEST(pylsp_from_dishka_param) {
+    ASSERT_GTE(from_dishka_resolved("from dishka import FromDishka", "FromDishka[Cart]"), 0);
+    ASSERT_GTE(from_dishka_resolved("from dishka import FromDishka", "FromDishka[\"Cart\"]"), 0);
+    ASSERT_GTE(from_dishka_resolved("from dishka.integrations.fastapi import FromDishka",
+                                    "FromDishka[Cart]"),
+               0);
+    ASSERT_GTE(from_dishka_resolved("import dishka", "dishka.FromDishka[Cart]"), 0);
+    ASSERT_GTE(from_dishka_resolved("from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n"
+                                    "    from dishka import FromDishka\n",
+                                    "\"FromDishka[Cart]\""),
+               0);
+    PASS();
+}
+
+/* The name alone proves nothing, and neither does another name of the library. */
+TEST(pylsp_from_dishka_other_names) {
+    ASSERT_EQ(from_dishka_resolved("from box import FromDishka", "FromDishka[Cart]"), -1);
+    ASSERT_EQ(from_dishka_resolved("from mydishka import FromDishka", "FromDishka[Cart]"), -1);
+    ASSERT_EQ(from_dishka_resolved("class FromDishka: ...", "FromDishka[Cart]"), -1);
+    ASSERT_EQ(from_dishka_resolved("from dishka import Provider", "Provider[Cart]"), -1);
     PASS();
 }
 
@@ -3331,6 +3547,68 @@ TEST(pylsp_dunder_same_leaf_occurrences_join_by_exact_site) {
     ASSERT_EQ(beta_resolution->site_start_byte, beta_call->site_start_byte);
     ASSERT_EQ(beta_resolution->site_end_byte, beta_call->site_end_byte);
 
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A lambda handed on where it stands: its calls belong to the function around it. */
+TEST(pylsp_lambda_body) {
+    CBMFileResult *r = extract_py("class Cart:\n"
+                                  "    def pay(self):\n"
+                                  "        return 1\n"
+                                  "class Shop:\n"
+                                  "    def __init__(self, cart: Cart):\n"
+                                  "        self._cart = cart\n"
+                                  "    def by_field(self):\n"
+                                  "        return run(lambda: self._cart.pay())\n"
+                                  "def by_name(cart: Cart):\n"
+                                  "    return run(key=lambda x, *rest: cart.pay())\n"
+                                  "def by_default(carts: list[Cart]):\n"
+                                  "    return [lambda c=c: c.pay() for c in carts]\n"
+                                  "def by_nested(cart: Cart):\n"
+                                  "    return run(lambda: run(lambda: cart.pay()))\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "Shop.by_field", "Cart.pay"), 0);
+    ASSERT_GTE(require_resolved(r, "by_name", "Cart.pay"), 0);
+    ASSERT_GTE(require_resolved(r, "by_default", "Cart.pay"), 0);
+    ASSERT_GTE(require_resolved(r, "by_nested", "Cart.pay"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A parameter hides the name outside, also in a comprehension of a lambda in a
+ * class body. That body's own names are not seen in the lambda. After it the
+ * name outside is back. */
+TEST(pylsp_lambda_body_scope) {
+    CBMFileResult *r = extract_py("class Cart:\n"
+                                  "    def pay(self):\n"
+                                  "        return 1\n"
+                                  "class Order:\n"
+                                  "    def pay(self):\n"
+                                  "        return 1\n"
+                                  "def hidden(cart: Cart):\n"
+                                  "    return run(lambda cart: cart.pay())\n"
+                                  "def hidden_rest(cart: Cart):\n"
+                                  "    return run(lambda *cart: cart.pay())\n"
+                                  "def after(cart: Cart):\n"
+                                  "    run(lambda cart: 1)\n"
+                                  "    cart.pay()\n"
+                                  "def in_class(item: Order):\n"
+                                  "    class Local:\n"
+                                  "        item = Cart()\n"
+                                  "        go = run(lambda: item.pay())\n"
+                                  "    return Local\n"
+                                  "def in_class_hidden(item: Order):\n"
+                                  "    class Local:\n"
+                                  "        go = run(lambda item: [item.pay() for _ in range(3)])\n"
+                                  "    return Local\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_LT(find_resolved(r, "hidden", "pay"), 0);
+    ASSERT_LT(find_resolved(r, "hidden_rest", "pay"), 0);
+    ASSERT_GTE(require_resolved(r, "after", "Cart.pay"), 0);
+    ASSERT_GTE(require_resolved(r, "in_class", "Order.pay"), 0);
+    ASSERT_LT(find_resolved(r, "in_class", "Cart.pay"), 0);
+    ASSERT_LT(find_resolved(r, "in_class_hidden", "pay"), 0);
     cbm_free_result(r);
     PASS();
 }
@@ -6389,6 +6667,7 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_from_import_alias_equal_module_leaf_targets_imported_member);
     RUN_TEST(pylsp_project_prefixed_direct_alias_same_tail_is_not_from_import_reference);
     RUN_TEST(pylsp_competing_import_forms_for_same_local_fail_closed);
+    RUN_TEST(pylsp_plain_import_is_not_its_namesake_in_another_function);
     RUN_TEST(pylsp_later_plain_import_rebinding_same_local_fails_closed);
     RUN_TEST(pylsp_top_level_function_shadows_imported_callable);
     RUN_TEST(pylsp_decorated_top_level_function_shadows_imported_callable);
@@ -6413,6 +6692,10 @@ SUITE(py_lsp) {
     /* Round 2 — narrowing */
     RUN_TEST(pylsp_round2_isinstance_narrow);
     RUN_TEST(pylsp_round2_is_not_none_narrow);
+    RUN_TEST(pylsp_if_later_alternatives);
+    RUN_TEST(pylsp_if_later_alternatives_scope);
+    RUN_TEST(pylsp_from_dishka_param);
+    RUN_TEST(pylsp_from_dishka_other_names);
     RUN_TEST(pylsp_round2_isinstance_no_false_positive_in_else);
     /* Round 2/3 — walrus, comprehension, optional-narrow */
     RUN_TEST(pylsp_round2_narrow_after_call);
@@ -6420,6 +6703,9 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_round3_listcomp_element_method);
     RUN_TEST(pylsp_round3_for_loop_element_method);
     RUN_TEST(pylsp_round3_optional_narrow_with_union);
+    RUN_TEST(pylsp_union_result);
+    RUN_TEST(pylsp_union_result_with_two_candidates);
+    RUN_TEST(pylsp_crossfile_union_result);
     /* Round 3 — match/case + async */
     RUN_TEST(pylsp_round3_match_case_class_pattern);
     RUN_TEST(pylsp_round3_async_await_pass_through);
@@ -6431,6 +6717,8 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_round5_list_subscript_value_type);
     RUN_TEST(pylsp_round5_super_init);
     RUN_TEST(pylsp_dunder_same_leaf_occurrences_join_by_exact_site);
+    RUN_TEST(pylsp_lambda_body);
+    RUN_TEST(pylsp_lambda_body_scope);
     RUN_TEST(pylsp_lambda_rewalk_dedupes_dunder_occurrence);
     RUN_TEST(pylsp_recursive_lambda_rewalk_is_bounded);
     RUN_TEST(pylsp_lambda_rewalk_guard_released_between_calls);

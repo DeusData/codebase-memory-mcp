@@ -1248,6 +1248,98 @@ static const char *imp_local_at(const CBMFileResult *r, const char *module_path)
     return "";
 }
 
+/* `import a, b` and `import a as x, b as y` bind every module, not only the
+ * first one (each module is a `name` field of the same import_statement). */
+TEST(python_import_list_binds_every_module) {
+    CBMFileResult *r =
+        do_extract("import a, b\nimport c as x, d.e as y, f\n", CBM_LANG_PYTHON, "main.py");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->imports.count, 5);
+    ASSERT_STR_EQ(imp_local_at(r, "a"), "a");
+    ASSERT_STR_EQ(imp_local_at(r, "b"), "b");
+    ASSERT_STR_EQ(imp_local_at(r, "c"), "x");
+    ASSERT_STR_EQ(imp_local_at(r, "d.e"), "y");
+    ASSERT_STR_EQ(imp_local_at(r, "f"), "f");
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Go semantic-import versions are not the package identifier.  For example,
+ * `m/store/v2` conventionally binds `store`, while an explicit name remains
+ * authoritative and the full module path must still drive dependency lookup. */
+TEST(go_major_module_import_uses_package_segment) {
+    CBMFileResult *r = do_extract(
+        "package main\nimport \"m/store/v2\"\nfunc f() { store.Open() }\n",
+        CBM_LANG_GO, "a.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->imports.count, 1);
+    ASSERT_STR_EQ(imp_local_at(r, "m/store/v2"), "store");
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A package can be named `v2` itself: the file then writes `v2.X`. A folder's
+ * name that is a variable, or stands in a comment or a string, changes nothing;
+ * a variable v3 beside a used `store` does not either, nor a second import that
+ * is named v2, in any order. */
+TEST(go_major_module_import_named_by_its_version) {
+    static const struct {
+        const char *imports;
+        const char *body;
+        const char *path;
+        const char *local;
+    } cases[] = {
+        {"\"m/api/v2\"", "func f() { v2.Open() }", "m/api/v2", "v2"},
+        {"\"m/api/v2\"", "func f() { api := v2.New(); api.Run() }", "m/api/v2", "v2"},
+        {"\"m/api/v2\"", "func f(api *v2.API) { api.Run() }", "m/api/v2", "v2"},
+        {"\"m/api/v2\"", "// see api.Open\nfunc f() { v2.Log(\"api.Open\") }", "m/api/v2", "v2"},
+        {"\"m/store/v3\"", "func f(v3 T) { v3.Close(); store.Open() }", "m/store/v3", "store"},
+        {"\"m/store/v3\"", "func f() { v3 := store.Open(); v3.Close() }", "m/store/v3", "store"},
+        {"\"m/store/v3\"", "// not v3.Open\nfunc f() { store.Open() }", "m/store/v3", "store"},
+        {"\"m/store/v2\"; \"m/api/v2\"", "func f() { v2.Go(); store.Open() }", "m/store/v2",
+         "store"},
+        {"\"m/api/v2\"; \"m/store/v2\"", "func f() { v2.Go(); store.Open() }", "m/store/v2",
+         "store"},
+        {"\"m/api/v2\"; \"m/store/v2\"", "func f() { v2.Go(); store.Open() }", "m/api/v2", "v2"},
+        {"\"m/store/v2\"; v2 \"m/api\"", "func f() { v2.Go(); store.Open() }", "m/store/v2",
+         "store"}};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char source[512];
+        snprintf(source, sizeof(source), "package main\nimport (%s)\n%s\n", cases[i].imports,
+                 cases[i].body);
+        CBMFileResult *r = do_extract(source, CBM_LANG_GO, "a.go");
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        ASSERT_STR_EQ(imp_local_at(r, cases[i].path), cases[i].local);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
+/* Explicit names, blank/dot imports, and non-version suffixes must not be
+ * rewritten by the semantic-import fallback. */
+TEST(go_major_module_import_preserves_explicit_names) {
+    CBMFileResult *r = do_extract(
+        "package main\nimport (\n"
+        "    alias \"m/store/v2\"\n"
+        "    _ \"m/log/v3\"\n"
+        "    . \"m/dot/v4\"\n"
+        "    \"m/store/v2beta\"\n"
+        ")\nfunc f() {}\n",
+        CBM_LANG_GO, "a.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->imports.count, 4);
+    ASSERT_STR_EQ(imp_local_at(r, "m/store/v2"), "alias");
+    ASSERT_STR_EQ(imp_local_at(r, "m/log/v3"), "_");
+    ASSERT_STR_EQ(imp_local_at(r, "m/dot/v4"), ".");
+    ASSERT_STR_EQ(imp_local_at(r, "m/store/v2beta"), "v2beta");
+    cbm_free_result(r);
+    PASS();
+}
+
 /* An on-demand import (`import a.b.*;`, `import static a.B.*;`) binds no name:
  * it is an open import, local "*" with the package or type as its path (the
  * declared-type step's open-import key). A single-type import beside it keeps
@@ -1266,6 +1358,20 @@ TEST(java_on_demand_import_is_open) {
     PASS();
 }
 
+/* `import a.b.D as E` binds E to a.b.D: the alias is the local name and is
+ * not part of the path. A plain import beside it keeps its last segment. */
+TEST(kotlin_import_alias_is_local_name) {
+    CBMFileResult *r =
+        do_extract("import a.b.D as E\nimport a.b.C\nfun main() {}\n", CBM_LANG_KOTLIN, "A.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->imports.count, 2);
+    ASSERT_STR_EQ(imp_local_at(r, "a.b.D"), "E");
+    ASSERT_STR_EQ(imp_local_at(r, "a.b.C"), "C");
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * C#: local_name field spot-check
  * ═══════════════════════════════════════════════════════════════════════════ */
@@ -1279,6 +1385,46 @@ TEST(csharp_local_name_last_segment) {
     ASSERT_GT(r->imports.count, 0);
     /* local_name should be "Generic" (last dot-segment) */
     ASSERT(imp_local(r, "Generic"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* `using X = A.B.C;` binds the alias X, not the last segment C, and a using
+ * directive inside a block-scoped namespace (nested too) is recorded like a
+ * top-level one. */
+TEST(csharp_using_alias_and_namespace_scope) {
+    CBMFileResult *r = do_extract("using A.B;\nusing X = A.B.C;\nusing Y = Foo;\n"
+                                  "namespace N {\n  using H.I;\n"
+                                  "  namespace M { using Z = J.K; }\n  class K {}\n}\n",
+                                  CBM_LANG_CSHARP, "A.cs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->imports.count, 5);
+    ASSERT_STR_EQ(imp_local_at(r, "A.B"), "B");
+    ASSERT_STR_EQ(imp_local_at(r, "A.B.C"), "X");
+    ASSERT_STR_EQ(imp_local_at(r, "Foo"), "Y");
+    ASSERT_STR_EQ(imp_local_at(r, "H.I"), "I");
+    ASSERT_STR_EQ(imp_local_at(r, "J.K"), "Z");
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Julia lists several names in one statement: `using A, B` binds A and B,
+ * `import C: d, e` binds d and e from C, and `using A2: B2 as C2` binds C2. */
+TEST(julia_import_list_binds_every_name) {
+    CBMFileResult *r = do_extract("using A, B\nimport C: d, e\nusing F.G\nimport H as I\n"
+                                  "using A2: B2 as C2\n",
+                                  CBM_LANG_JULIA, "main.jl");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->imports.count, 7);
+    ASSERT_STR_EQ(imp_local_at(r, "A"), "A");
+    ASSERT_STR_EQ(imp_local_at(r, "B"), "B");
+    ASSERT_STR_EQ(imp_local_at(r, "C.d"), "d");
+    ASSERT_STR_EQ(imp_local_at(r, "C.e"), "e");
+    ASSERT_STR_EQ(imp_local_at(r, "F.G"), "G");
+    ASSERT_STR_EQ(imp_local_at(r, "H"), "I");
+    ASSERT_STR_EQ(imp_local_at(r, "A2.B2"), "C2");
     cbm_free_result(r);
     PASS();
 }
@@ -1539,6 +1685,25 @@ TEST(js_amd_dependency_receiver_flag) {
     PASS();
 }
 
+/* `import qualified Data.Map as M` (and `import Data.Set as S`) binds the
+ * alias, not the module's last segment; an import without one keeps it. */
+TEST(haskell_import_alias_is_local_name) {
+    CBMFileResult *r = do_extract("module Main where\n"
+                                  "import qualified Data.Map as M\n"
+                                  "import Data.Set as S\n"
+                                  "import Data.List (sort)\n"
+                                  "main = pure ()\n",
+                                  CBM_LANG_HASKELL, "Main.hs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->imports.count, 3);
+    ASSERT_STR_EQ(imp_local_at(r, "Data.Map"), "M");
+    ASSERT_STR_EQ(imp_local_at(r, "Data.Set"), "S");
+    ASSERT_STR_EQ(imp_local_at(r, "Data.List"), "List");
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * SUITE declaration — do NOT register in test_main.c; the main workstream will
  * ═══════════════════════════════════════════════════════════════════════════ */
@@ -1569,6 +1734,7 @@ SUITE(extraction_imports) {
     RUN_TEST(import_count_rust_exact);
     RUN_TEST(import_count_java_exact);
     RUN_TEST(import_count_kotlin_exact);
+    RUN_TEST(kotlin_import_alias_is_local_name);
     RUN_TEST(import_count_csharp_exact);
 
     /* PHP diagnostic tests */
@@ -1576,10 +1742,16 @@ SUITE(extraction_imports) {
     RUN_TEST(php_namespace_use_zero);
 
     /* Local-name field spot-checks */
+    RUN_TEST(go_major_module_import_uses_package_segment);
+    RUN_TEST(go_major_module_import_named_by_its_version);
+    RUN_TEST(go_major_module_import_preserves_explicit_names);
     RUN_TEST(rust_local_name_last_segment);
     RUN_TEST(java_local_name_last_segment);
     RUN_TEST(java_on_demand_import_is_open);
+    RUN_TEST(python_import_list_binds_every_module);
     RUN_TEST(csharp_local_name_last_segment);
+    RUN_TEST(csharp_using_alias_and_namespace_scope);
+    RUN_TEST(julia_import_list_binds_every_name);
 
     /* ES named-import member (call resolution spells calls through it) */
     RUN_TEST(es_named_import_member_survives_compaction);
@@ -1590,4 +1762,5 @@ SUITE(extraction_imports) {
     RUN_TEST(js_import_local_name_synthesized);
     RUN_TEST(js_require_pattern_refused_shapes_bind_no_members);
     RUN_TEST(js_amd_dependency_receiver_flag);
+    RUN_TEST(haskell_import_alias_is_local_name);
 }
