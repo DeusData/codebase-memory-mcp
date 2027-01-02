@@ -10,6 +10,7 @@
 #define CBM_ARTIFACT_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 /* Schema version — increment when DB schema changes (new tables/indexes).
  * Import refuses artifacts with schema_version > current.
@@ -34,6 +35,11 @@ enum {
  * Returns 0 on success, -1 on error. */
 int cbm_artifact_export(const char *db_path, const char *repo_path, const char *project_name,
                         int quality);
+
+/* The same for a run that began at `started` (seconds since 1970): what is saved after that moment
+ * may not be in the graph, so cbm_artifact_refresh_due counts changes from there. */
+int cbm_artifact_export_since(const char *db_path, const char *repo_path, const char *project_name,
+                              int quality, int64_t started);
 
 /* Get details for the most recent export failure on this thread.
  * Returns NULL if no export error is recorded. */
@@ -60,6 +66,15 @@ int cbm_artifact_import(const char *repo_path, const char *cache_db_path);
  * Returns true only if both graph.db.zst and artifact.json exist
  * and schema_version is compatible. */
 bool cbm_artifact_exists(const char *repo_path);
+
+/* Whether an update run should export the artifact again (#1884). True when at
+ * least CBM_ARTIFACT_EXPORT_MIN_CHANGES files (default 10; 0 exports on every
+ * run) changed or disappeared since the last export, when that export is
+ * CBM_ARTIFACT_EXPORT_MAX_AGE_S seconds old (default 3600), or when either cannot
+ * be told. True as well when the project's ADR is not the exported one, and when
+ * graph.db.zst is not the file that artifact.json describes. A skip is logged as
+ * artifact.export_skipped with both limits. */
+bool cbm_artifact_refresh_due(const char *db_path, const char *repo_path, const char *project_name);
 
 /* Get the git commit hash from artifact metadata. Caller must free().
  * Returns NULL if artifact doesn't exist or has no commit field. */

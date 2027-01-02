@@ -1051,6 +1051,119 @@ TEST(phpmw_use_const_beside_project_constant) {
     PASS();
 }
 
+/* PHP's own rule on names: `f()` calls a function and `$x->m()` / `X::m()` a
+ * method, so a namesake of the other kind is never the target. The project
+ * holds one namesake of each kind; the calls that name a real function of the
+ * project keep their edge. */
+TEST(phpmw_function_call_never_names_a_method) {
+    static const PmwFile f[] = {
+        {"src/Bag.php", "<?php\nnamespace App;\n"
+                        "class Bag { public function count(): int { return 0; }\n"
+                        "    public static function trim(string $s): string { return $s; } }\n"},
+        {"src/config.php", "<?php\n$header = ['x' => 1];\n"},
+        {"src/helpers.php", "<?php\nfunction render(): string { return ''; }\n"
+                            "function draw(): string { return ''; }\n"},
+        {"src/Http/Page.php",
+         "<?php\nnamespace App\\Http;\nuse function trim;\n"
+         "class Page {\n"
+         "    public function builtin(array $xs, string $s): int { return count($xs); }\n"
+         "    public function imported(string $s): string { return trim($s); }\n"
+         "    public function qualified(array $xs): int { return \\count($xs); }\n"
+         "    public function variable(): void { header('X: 1'); }\n"
+         "    public function member($view): string { return $view->render(); }\n"
+         "    public function nullsafe($view): ?string { return $view?->render(); }\n"
+         "    public function scoped($view): string { return $view::render(); }\n"
+         "    public function helper(): string { return draw(); }\n"
+         "    public function unknown($bag): int { return $bag->count(); }\n"
+         "}\n"},
+    };
+    static const PmwExpect want[] = {
+        {"Page.builtin", "Bag.count", false, false},
+        {"Page.imported", "Bag.trim", false, false},
+        {"Page.qualified", "Bag.count", false, false},
+        /* A variable proves nothing: a function of its name may share its QN. */
+        {"Page.variable", "config.header", true, false},
+        {"Page.member", "helpers.render", false, false},
+        {"Page.nullsafe", "helpers.render", false, false},
+        {"Page.scoped", "helpers.render", false, false},
+        {"Page.helper", "helpers.draw", true, false},
+        /* An untyped receiver: the kinds agree, the guess stays. */
+        {"Page.unknown", "Bag.count", true, false},
+    };
+    ASSERT_EQ(pmw_check(f, 4, want, 9), 0);
+    PASS();
+}
+
+/* PHP lets a function share its name with a class or a global variable, and the three
+ * share one QN when one file declares them at its top level. Such a name is no proof
+ * against the function: the call keeps its edge, whether the engine draws it (one
+ * namespace) or a name guess does (no namespace). php: the function runs. */
+TEST(phpmw_function_beside_a_class_or_variable_of_its_name) {
+    static const PmwFile f[] = {
+        {"src/dump.php", "<?php\nnamespace App;\nclass dump { public $x; }\n"
+                         "function dump($x) { return $x; }\n"},
+        {"src/Use.php", "<?php\nnamespace App;\n"
+                        "class User { public function go() { return dump(1); } }\n"},
+        {"src/pick.php", "<?php\nclass pick { public $x; }\n"
+                         "function pick($x) { return $x; }\n"},
+        {"src/menu.php", "<?php\nfunction menu() { return [1]; }\n$menu = menu();\n"},
+        {"src/show.php", "<?php\nfunction choose() { return pick(1); }\n"
+                         "function show() { return menu(); }\n"},
+    };
+    static const PmwExpect want[] = {
+        {"User.go", "dump.dump", true, true},
+        {"show.choose", "pick.pick", true, false},
+        {"show.show", "menu.menu", true, false},
+    };
+    ASSERT_EQ(pmw_check(f, 5, want, 3), 0);
+    PASS();
+}
+
+/* src/a.php and src/a/X.php: the method X::m of the one and the function m of the
+ * other share the QN src.a.X.m, and the registry holds the method's label. The engine
+ * reads the function from its namespace; its answer is no guess and stands on both
+ * routes. */
+TEST(phpmw_engine_answer_stands_on_a_shared_qn) {
+    static const PmwFile f[] = {
+        {"src/a.php", "<?php\nnamespace App\\Other;\n"
+                      "class X { public static function m($x) { return $x; } }\n"},
+        {"src/a/X.php", "<?php\nnamespace App;\nfunction m($x) { return $x; }\n"},
+        {"src/Use.php", "<?php\nnamespace App;\n"
+                        "class User { public function go() { return m(1); } }\n"},
+    };
+    static const PmwExpect want[] = {{"User.go", "a.X.m", true, true}};
+    ASSERT_EQ(pmw_check(f, 3, want, 1), 0);
+    PASS();
+}
+
+/* The form is read from the syntax: a name that is computed fixes nothing. */
+TEST(phpmw_call_form_follows_the_syntax) {
+    const char *src = "<?php\nfunction t($x, $f, $m) {\n"
+                      "    plain(); \\A\\full(); $f();\n"
+                      "    $x->member(); $x?->nullsafe(); $x->$m();\n"
+                      "    X::scoped(); new Made();\n}\n";
+    CBMFileResult *r =
+        cbm_extract_file(src, (int)strlen(src), CBM_LANG_PHP, "test", "t.php", 0, NULL, NULL);
+    ASSERT_NOT_NULL(r);
+    int functions = 0;
+    int methods = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        bool function = strstr(c->callee_name, "plain") || strstr(c->callee_name, "full");
+        bool method = strstr(c->callee_name, "member") || strstr(c->callee_name, "nullsafe") ||
+                      strstr(c->callee_name, "scoped");
+        ASSERT_EQ((int)c->call_form, function ? CBM_CALL_FORM_FUNCTION
+                                     : method ? CBM_CALL_FORM_METHOD
+                                              : CBM_CALL_FORM_OTHER);
+        functions += function;
+        methods += method;
+    }
+    ASSERT_EQ(functions, 2);
+    ASSERT_EQ(methods, 3);
+    cbm_free_result(r);
+    PASS();
+}
+
 SUITE(php_member_walk) {
     RUN_TEST(phpmw_extractor_records_kinds_traits_rules);
     RUN_TEST(phpmw_extractor_qualifies_trait_names);
@@ -1075,4 +1188,8 @@ SUITE(php_member_walk) {
     RUN_TEST(phpmw_use_const_keeps_class_imports);
     RUN_TEST(phpmw_aliased_global_use_function_keeps_the_file_unknown);
     RUN_TEST(phpmw_use_const_beside_project_constant);
+    RUN_TEST(phpmw_function_call_never_names_a_method);
+    RUN_TEST(phpmw_function_beside_a_class_or_variable_of_its_name);
+    RUN_TEST(phpmw_engine_answer_stands_on_a_shared_qn);
+    RUN_TEST(phpmw_call_form_follows_the_syntax);
 }

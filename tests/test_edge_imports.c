@@ -1444,7 +1444,7 @@ TEST(ei_py_src_layout_reexport_never_binds_method_issue3549) {
  * root (src/, lib/), at the repository root or be declared by a manifest, and
  * the name may come through several re-exports. `pad` above
  * MIN_FILES_FOR_PARALLEL(50) runs the same files through the parallel route. */
-enum { EI_PKGCALL_PAD = 60, EI_PKGCALL_FILES = EI_PKGCALL_PAD + 24 };
+enum { EI_PKGCALL_PAD = 60, EI_PKGCALL_FILES = EI_PKGCALL_PAD + 32 };
 
 /* A calling function of the fixture and the end of the QN its one CALLS edge
  * has; NULL: it has none. */
@@ -1453,10 +1453,10 @@ typedef struct {
     const char *target;
 } EIPkgCall;
 
-/* CALLS edges out of the Function `caller`; how many of them end on a node whose
+/* `type` edges out of the Function or Method `caller`; how many of them end on a node whose
  * QN ends with `suffix` in *to_suffix. -1 when the function is missing. */
-static int ei_pkgcall_edges(cbm_store_t *store, const char *project, const char *caller,
-                            const char *suffix, int *to_suffix) {
+static int ei_pkgcall_edges(cbm_store_t *store, const char *project, const char *type,
+                            const char *caller, const char *suffix, int *to_suffix) {
     *to_suffix = 0;
     cbm_node_t *nodes = NULL;
     int count = 0;
@@ -1465,7 +1465,8 @@ static int ei_pkgcall_edges(cbm_store_t *store, const char *project, const char 
     }
     int64_t id = 0;
     for (int i = 0; i < count; i++) {
-        if (nodes[i].label && strcmp(nodes[i].label, "Function") == 0) {
+        if (nodes[i].label && (strcmp(nodes[i].label, "Function") == 0 ||
+                               (id == 0 && strcmp(nodes[i].label, "Method") == 0))) {
             id = nodes[i].id;
         }
     }
@@ -1473,7 +1474,7 @@ static int ei_pkgcall_edges(cbm_store_t *store, const char *project, const char 
     cbm_edge_t *edges = NULL;
     int n = 0;
     if (id == 0 ||
-        cbm_store_find_edges_by_source_type(store, id, "CALLS", &edges, &n) != CBM_STORE_OK) {
+        cbm_store_find_edges_by_source_type(store, id, type, &edges, &n) != CBM_STORE_OK) {
         return -1;
     }
     for (int i = 0; i < n; i++) {
@@ -1496,7 +1497,8 @@ static bool ei_pkgcall_right(cbm_store_t *store, const char *project, const char
     bool ok = store != NULL;
     for (int i = 0; store && i < want_count; i++) {
         int hits = 0;
-        int calls = ei_pkgcall_edges(store, project, want[i].caller, want[i].target, &hits);
+        int calls =
+            ei_pkgcall_edges(store, project, "CALLS", want[i].caller, want[i].target, &hits);
         bool right = want[i].target ? calls >= 1 && hits == calls : calls == 0;
         if (!right) {
             fprintf(stderr, "  [%s pad=%d] %s(): %d CALLS, %d onto %s\n", title, pad,
@@ -1507,8 +1509,7 @@ static bool ei_pkgcall_right(cbm_store_t *store, const char *project, const char
     return ok;
 }
 
-static bool ei_pkgcall_case(const char *title, const EILangFile *files, int nfiles,
-                            const EIPkgCall *want, int want_count, int pad) {
+static cbm_store_t *ei_pkgcall_index(EILangProj *lp, const EILangFile *files, int nfiles, int pad) {
     static char names[EI_PKGCALL_PAD][32];
     EILangFile f[EI_PKGCALL_FILES];
     int n = 0;
@@ -1519,8 +1520,13 @@ static bool ei_pkgcall_case(const char *title, const EILangFile *files, int nfil
         snprintf(names[i], sizeof(names[i]), "pad/mod_%02d.py", i);
         f[n++] = (EILangFile){names[i], "def filler():\n    return 0\n"};
     }
+    return ei_index_files(lp, f, n);
+}
+
+static bool ei_pkgcall_case(const char *title, const EILangFile *files, int nfiles,
+                            const EIPkgCall *want, int want_count, int pad) {
     EILangProj lp;
-    cbm_store_t *store = ei_index_files(&lp, f, n);
+    cbm_store_t *store = ei_pkgcall_index(&lp, files, nfiles, pad);
     bool ok = ei_pkgcall_right(store, lp.project, title, pad, want, want_count);
     ei_cleanup(&lp, store);
     return ok;
@@ -1686,7 +1692,7 @@ enum { EI_SETTLED_WANTS = sizeof(EI_SETTLED_WANT) / sizeof(EI_SETTLED_WANT[0]) }
 static bool ei_settled_typed(cbm_store_t *store, const char *project, const char *caller,
                              const char *method) {
     int hits = 0;
-    (void)ei_pkgcall_edges(store, project, caller, method, &hits);
+    (void)ei_pkgcall_edges(store, project, "CALLS", caller, method, &hits);
     return hits == 1;
 }
 
@@ -1947,6 +1953,100 @@ static int ei_py_external_base_case(int pad) {
     }
     ei_cleanup(&lp, store);
     return ok;
+}
+
+/* Import aliases and lists outside Python, on both routes: a Kotlin alias leads
+ * to the class or function it renames; a Julia name imported from a package
+ * outside the project is no function that adds to that package; a Haskell
+ * module alias is no constructor of the same letter, though the module holds a
+ * type of its own name. */
+TEST(ei_import_aliases_and_lists_lead_where_they_say) {
+    static const EILangFile files[] = {
+        {"D.kt", "package a.b\n\nclass D { fun run() {} }\nfun help() {}\n"},
+        {"E.kt", "package c.d\n\nclass D { fun run() {} }\nfun help() {}\n"},
+        {"U.kt", "package u\n\nimport c.d.D as E\nimport c.d.help as h2\n\n"
+                 "fun kt_class(e: E) { e.run() }\nfun kt_constructor() { E() }\n"
+                 "fun kt_function() { h2() }\n"},
+        {"adds.jl", "function MLUtils.getobs(x)\n    x\nend\n"},
+        {"tools.jl", "module Tools\nfunction polish(x)\n    x\nend\nend\n"},
+        {"use.jl", "using MLUtils: mapobs\nusing Tools: polish, other\n\n"
+                   "function jl_outside(x)\n    mapobs(x)\nend\n\n"
+                   "function jl_inside(x)\n    polish(x)\nend\n"},
+        {"lib/src/Data/Tool.hs", "module Data.Tool where\n\nnewtype Tool = Tool Int\n"},
+        {"Main.hs", "module Main where\n\nimport qualified Data.Tool as S\n\n"
+                    "hs_constructor x = S x\n"}};
+    static const EIPkgCall want[] = {{"kt_class", ".E.D.run"},
+                                     {"kt_constructor", ".E.D"},
+                                     {"kt_function", ".E.help"},
+                                     {"jl_outside", NULL},
+                                     {"jl_inside", ".polish"},
+                                     {"hs_constructor", NULL}};
+    enum { FILES = sizeof(files) / sizeof(files[0]), WANTS = sizeof(want) / sizeof(want[0]) };
+    bool seq = ei_pkgcall_case("import aliases", files, FILES, want, WANTS, 0);
+    bool par = ei_pkgcall_case("import aliases", files, FILES, want, WANTS, EI_PKGCALL_PAD);
+    ASSERT_TRUE(seq);
+    ASSERT_TRUE(par);
+    PASS();
+}
+
+/* A guess by name alone from production code never means a test: `sessions()` is
+ * a local variable, `self.clock` some object with the fake's method name. A test
+ * may still be bound that way, an import of test code is no guess, and a guess
+ * onto production code stays. */
+TEST(ei_py_name_guess_does_not_lead_into_tests) {
+    static const EILangFile files[] = {
+        {"shop/db.py", "from vendor import make_sessions\n\n\n"
+                       "def open_session(engine):\n    sessions = make_sessions(engine)\n"
+                       "    return sessions()\n"},
+        {"shop/monitor.py", "class Monitor:\n    def __init__(self, clock, codec):\n"
+                            "        self.clock = clock\n        self.codec = codec\n\n"
+                            "    def tick(self):\n        return self.clock.current_tick()\n\n"
+                            "    def pack(self):\n        return self.codec.encode_order()\n"},
+        {"shop/codec.py", "class Codec:\n    def encode_order(self):\n        return b''\n"},
+        {"scripts/seed.py", "from tests.factories import make_order\n\n\n"
+                            "def seed():\n    return make_order()\n"},
+        {"tests/__init__.py", ""},
+        {"tests/factories.py", "def make_order():\n    return {}\n"},
+        {"tests/test_db.py", "def sessions():\n    return None\n"},
+        {"tests/test_clock.py",
+         "class FakeClock:\n    def current_tick(self):\n        return 1\n"},
+        {"tests/test_other.py", "class Case:\n    def check_tick(self):\n"
+                                "        return self.clock.current_tick()\n"}};
+    static const EIPkgCall want[] = {{"open_session", NULL},
+                                     {"tick", NULL},
+                                     {"pack", ".Codec.encode_order"},
+                                     {"seed", ".tests.factories.make_order"},
+                                     {"check_tick", ".FakeClock.current_tick"}};
+    enum { FILES = sizeof(files) / sizeof(files[0]), WANTS = sizeof(want) / sizeof(want[0]) };
+    bool seq = ei_pkgcall_case("into tests", files, FILES, want, WANTS, 0);
+    bool par = ei_pkgcall_case("into tests", files, FILES, want, WANTS, EI_PKGCALL_PAD);
+    ASSERT_TRUE(seq);
+    ASSERT_TRUE(par);
+    PASS();
+}
+
+/* The refused guess takes only its CALLS edge: a request built by an outside
+ * library still names its Route. The parallel route alone reads a URL that is
+ * not the first argument. */
+TEST(ei_py_name_guess_into_tests_keeps_the_route) {
+    static char names[EI_PKGCALL_PAD][32];
+    static const EIPkgCall want[] = {{"build_request", NULL}};
+    EILangFile f[EI_PKGCALL_PAD + 2] = {
+        {"sdk/auth.py",
+         "import httpx2\n\n\nclass Exchange:\n    def build_request(self):\n"
+         "        return httpx2.Request(\"POST\", f\"{self.base_url}/v1/oauth2/token\")\n"},
+        {"tests/test_catalog.py", "class Request:\n    pass\n"}};
+    for (int i = 0; i < EI_PKGCALL_PAD; i++) {
+        snprintf(names[i], sizeof(names[i]), "pad/mod_%02d.py", i);
+        f[i + 2] = (EILangFile){names[i], "def filler():\n    return 0\n"};
+    }
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, EI_PKGCALL_PAD + 2);
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ(cbm_store_count_edges_by_type(store, lp.project, "HTTP_CALLS"), 1);
+    ASSERT_TRUE(ei_pkgcall_right(store, lp.project, "route", EI_PKGCALL_PAD, want, 1));
+    ei_cleanup(&lp, store);
+    PASS();
 }
 
 TEST(ei_py_external_base_never_inherits_project_class) {
@@ -2939,6 +3039,180 @@ TEST(ei_py_installed_http_client_is_no_project_class) {
     PASS();
 }
 
+/* A type written through the module that holds it: `def f(x: models.User)`. The
+ * package has two classes of that name with that method, so an answer by name is
+ * no answer. */
+#define EI_DOTTED_USER                                                     \
+    "class User:\n    def save(self):\n        return 1\n\n"               \
+    "    class Meta:\n        def save(self):\n            return 2\n\n\n" \
+    "def save():\n    return 3\n"
+#define EI_DOTTED_FN(name, type) "\n\ndef " name "(x: " type "):\n    x.save()\n"
+#define EI_DOTTED_PATHS                                                                   \
+    "import shop.models\nimport shop.other\n\n\nclass Below(shop.other.User):\n    "      \
+    "pass\n" EI_DOTTED_FN("path_first", "shop.models.User")                               \
+        EI_DOTTED_FN("path_second", "shop.other.User") EI_DOTTED_FN("path_base", "Below") \
+            EI_DOTTED_FN("a_module", "shop.models")
+
+#define EI_DOTTED_ONE_LINE                                                             \
+    "import shop.models, shop.other\n" EI_DOTTED_FN("paths_first", "shop.models.User") \
+        EI_DOTTED_FN("paths_second", "shop.other.User")
+
+TEST(ei_py_type_named_through_its_module) {
+    static const EILangFile files[] = {
+        {"plain.py", EI_DOTTED_USER},
+        {"tools/__init__.py", ""},
+        {"tools/kit.py", EI_DOTTED_USER},
+        {"use_kit.py",
+         "def ours():\n    from tools import kit\n\n    return kit\n\n\n"
+         "def library(y):\n    import kit.sub\n\n    x: kit.User = y\n    x.save()\n"},
+        {"use_tool.py", "import tools.kit as tool\n" EI_DOTTED_FN("short_alias", "tool.User")},
+        /* The base is the standard library's, not the class itself. */
+        {"shop/collections.py",
+         "from collections import OrderedDict as _OrderedDict\n\n\n"
+         "class OrderedDict(_OrderedDict):\n    pass\n\n\n"
+         "class Buffer(OrderedDict):\n    def __init__(self, size):\n        self.size = size\n\n"
+         "    def put(self):\n        return 1\n"},
+        {"use_buffer.py", "from shop.collections import Buffer\n\nBUFFER = Buffer(1)\n\n\n"
+                          "def own_name():\n    BUFFER.put()\n"},
+        {"use_renamed.py",
+         "import shop.models as shop\n" EI_DOTTED_FN("renamed", "shop.other.User")},
+        {"bare/models.py", EI_DOTTED_USER},
+        {"bare/other.py", EI_DOTTED_USER},
+        {"use_bare.py",
+         "import bare.models\nimport bare.other\n" EI_DOTTED_FN("no_init", "bare.other.User")},
+        {"shop/for_types.py",
+         "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n"
+         "    from shop import models\n" EI_DOTTED_FN("for_types", "'models.User'")},
+        {"shop/__init__.py", ""},
+        {"shop/models.py", EI_DOTTED_USER},
+        {"shop/other.py", EI_DOTTED_USER},
+        {"shop/api/__init__.py", "from ..models import User\n"},
+        {"shop/api/deep/__init__.py", ""},
+        {"shop/api/deep/kinds.py", EI_DOTTED_USER},
+        {"shop/by_name.py",
+         "from shop import api, models\nfrom shop.api import deep\n"
+         "from shop.models import User\n" EI_DOTTED_FN("name", "models.User") EI_DOTTED_FN(
+             "empty_package", "deep.kinds.User") EI_DOTTED_FN("quoted", "'models.User'")
+             EI_DOTTED_FN("nested", "models.User.Meta") EI_DOTTED_FN("of_class", "User.Meta")
+                 EI_DOTTED_FN("exported", "api.User") EI_DOTTED_FN("no_class", "models.Usr")
+                     EI_DOTTED_FN("no_inner", "models.User.Nope")},
+        {"shop/by_path.py", EI_DOTTED_PATHS},
+        {"shop/by_paths.py", EI_DOTTED_ONE_LINE},
+        {"shop/by_deep_path.py",
+         "import shop.api.deep.kinds\n"
+         "\n\nclass Deep(shop.api.deep.kinds.User):\n    pass\n" EI_DOTTED_FN(
+             "deep_path", "shop.api.deep.kinds.User") EI_DOTTED_FN("deep_base", "Deep")},
+        {"shop/by_alias.py",
+         "import shop.models as m\nimport shop.api.deep.kinds as k\n\n\n"
+         "class Own(m.User):\n    pass\n" EI_DOTTED_FN("alias", "m.User")
+             EI_DOTTED_FN("deep_alias", "k.User") EI_DOTTED_FN("inherited", "Own")},
+        {"shop/in_function.py",
+         "def in_function(y):\n    import shop.models\n    import shop.other\n\n"
+         "    x: shop.other.User = y\n    x.save()\n"},
+        {"shop/two_roots.py", "import shop.models\nimport plain as shop\n" EI_DOTTED_FN(
+                                  "two_roots", "shop.models.User")},
+        {"shop/rebound.py",
+         "from shop import models\n\nmodels = object()\n" EI_DOTTED_FN("rebound", "models.User")},
+        {"shop/unimported.py", EI_DOTTED_FN("unimported", "models.User")},
+        {"shop/installed.py", "import numpy\n" EI_DOTTED_FN("installed", "numpy.User")}};
+    static const EIPkgCall want[] = {{"name", ".shop.models.User.save"},
+                                     {"quoted", ".shop.models.User.save"},
+                                     {"nested", ".shop.models.User.Meta.save"},
+                                     {"of_class", ".shop.models.User.Meta.save"},
+                                     {"exported", ".shop.models.User.save"},
+                                     {"path_first", ".shop.models.User.save"},
+                                     {"path_second", ".shop.other.User.save"},
+                                     {"path_base", ".shop.other.User.save"},
+                                     {"no_init", ".bare.other.User.save"},
+                                     {"a_module", NULL},
+                                     {"renamed", NULL},
+                                     {"paths_first", ".shop.models.User.save"},
+                                     {"paths_second", ".shop.other.User.save"},
+                                     {"deep_path", ".shop.api.deep.kinds.User.save"},
+                                     {"alias", ".shop.models.User.save"},
+                                     {"deep_alias", ".shop.api.deep.kinds.User.save"},
+                                     {"inherited", ".shop.models.User.save"},
+                                     {"in_function", ".shop.other.User.save"},
+                                     {"empty_package", ".shop.api.deep.kinds.User.save"},
+                                     {"short_alias", ".tools.kit.User.save"},
+                                     {"own_name", ".shop.collections.Buffer.put"},
+                                     {"for_types", ".shop.models.User.save"},
+                                     {"no_class", NULL},
+                                     {"no_inner", NULL},
+                                     {"deep_base", ".shop.api.deep.kinds.User.save"},
+                                     {"two_roots", NULL},
+                                     {"rebound", NULL},
+                                     {"unimported", NULL},
+                                     {"installed", NULL},
+                                     {"library", NULL}};
+    static const EILangFile edit = {"shop/by_paths.py", EI_DOTTED_ONE_LINE "    x = None\n"};
+    enum { FILES = sizeof(files) / sizeof(files[0]), WANTS = sizeof(want) / sizeof(want[0]) };
+    bool seq = ei_pkgcall_case("dotted", files, FILES, want, WANTS, 0);
+    bool par = ei_pkgcall_case("dotted", files, FILES, want, WANTS, EI_PKGCALL_PAD);
+    ASSERT_TRUE(seq);
+    ASSERT_TRUE(par);
+
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, FILES);
+    ASSERT_NOT_NULL(store);
+    store = ei_rewrite_and_reindex(&lp, store, &edit);
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ((int)cbm_pipeline_incremental_test_last_route(),
+              (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_TRUE(ei_pkgcall_right(store, lp.project, "dotted, repair", 0, want, WANTS));
+    ei_cleanup(&lp, store);
+    PASS();
+}
+
+/* The same in a package a manifest declares: its import leads to the package's
+ * own file. */
+TEST(ei_py_type_named_through_a_declared_package) {
+    static const EILangFile files[] = {
+        {"pyproject.toml", "[project]\nname = \"shop\"\nversion = \"1\"\n"},
+        {"src/shop/__init__.py", "VERSION = 1\n"},
+        {"src/shop/models.py", EI_DOTTED_USER},
+        {"src/shop/other.py", EI_DOTTED_USER},
+        {"tests/paths.py", EI_DOTTED_PATHS},
+        {"tests/alias.py", "import shop.models as m\n" EI_DOTTED_FN("alias", "m.User")}};
+    static const EIPkgCall want[] = {{"path_first", ".shop.models.User.save"},
+                                     {"path_second", ".shop.other.User.save"},
+                                     {"path_base", ".shop.other.User.save"},
+                                     {"alias", ".shop.models.User.save"}};
+    enum { FILES = sizeof(files) / sizeof(files[0]), WANTS = sizeof(want) / sizeof(want[0]) };
+    bool seq = ei_pkgcall_case("dotted, declared", files, FILES, want, WANTS, 0);
+    bool par = ei_pkgcall_case("dotted, declared", files, FILES, want, WANTS, EI_PKGCALL_PAD);
+    ASSERT_TRUE(seq);
+    ASSERT_TRUE(par);
+    PASS();
+}
+
+/* `capi` is all of geo.raw for a type written through it. The search by name for an
+ * untyped value keeps the package geo as its reach: its own file is in it. */
+TEST(ei_py_renamed_module_leaves_the_search_by_name_alone) {
+    static const EILangFile files[] = {
+        {"geo/__init__.py", ""},
+        {"geo/shapes.py", "from geo import raw as capi\n\n\n"
+                          "class Shape:\n    @property\n    def srid(self):\n"
+                          "        return capi.get_srid(self)\n\n\n"
+                          "def same_place(a, b):\n    return a.srid == b.srid\n"},
+        {"geo/raw/__init__.py", "from geo.raw.writer import get_srid\n"},
+        {"geo/raw/writer.py", "def get_srid(x):\n    return x\n\n\n"
+                              "class Writer:\n    @property\n    def srid(self):\n"
+                              "        return 1\n"}};
+    for (int pad = 0; pad <= EI_PKGCALL_PAD; pad += EI_PKGCALL_PAD) {
+        EILangProj lp;
+        cbm_store_t *store = ei_pkgcall_index(&lp, files, sizeof(files) / sizeof(files[0]), pad);
+        int own = 0;
+        int all = store ? ei_pkgcall_edges(store, lp.project, "USAGE", "same_place",
+                                           ".geo.shapes.Shape.srid", &own)
+                        : -1;
+        ei_cleanup(&lp, store);
+        ASSERT_EQ(all, 1);
+        ASSERT_EQ(own, 1);
+    }
+    PASS();
+}
+
 /* Rewrite every file of `files` and index the same repository again, closing
  * `store` first: one update holds all of them. Returns the reopened store. */
 static cbm_store_t *ei_rewrite_files_and_reindex(EILangProj *lp, cbm_store_t *store,
@@ -3093,13 +3367,15 @@ TEST(ei_typescript_long_reexport_names_keep_whole_properties) {
  * repair resolves a re-parsed importer against proxies of the unchanged
  * files' nodes, which carry no edges, so its barrel walk found no re-export of
  * an unchanged barrel, and the import fell to the name fallback: onto a decoy
- * of the same public name here. It reads those edges from the store now
- * (cbm_delta_barrel_store_new): a named re-export; a named one into a star
+ * of the same public name here. It loads those edges as stand-ins now
+ * (cbm_delta_load_standin_edges): a named re-export; a named one into a star
  * barrel over a plain module, whose definitions are stored too; and a named
  * one into a file the same update re-parses, whose edge the purge removed and
- * the inbound snapshot keeps. Every call must reach the same definition with
- * the same strategy as in the full index, on the closure route and on the
- * legacy route, each proven by the route probe. Every re-export renames, so
+ * the inbound snapshot keeps. Every call must reach the same definition as in
+ * the full index, on the closure route and on the legacy route, each proven by
+ * the route probe, and on the closure route with the same strategy. The legacy
+ * route, which only a test takes, runs no engine across files: the import map
+ * answers there, for the direct import of `useDirect` too. Every re-export renames, so
  * the TypeScript resolver's own `export *` chase cannot bind a call, and no
  * barrel sits in a folder above its definitions. */
 TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
@@ -3115,6 +3391,8 @@ TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
                                "export function apiStar(): number { return 8; }\n"
                                "export function apiLate(): number { return 9; }\n"},
         {"src/app/main.ts", "import { apiHelper, apiStar, apiLate } from '../api';\n"
+                            "import { helper } from '../lib/impl';\n"
+                            "export function useDirect(): number { return helper(); }\n"
                             "export function useHelper(): number { return apiHelper(); }\n"
                             "export function useStar(): number { return apiStar(); }\n"
                             "export function useLate(): number { return apiLate(); }\n"},
@@ -3123,6 +3401,8 @@ TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
      * re-export (a new definition name would decline the closure route). */
     static const EILangFile edit1[] = {
         {"src/app/main.ts", "import { apiHelper, apiStar, apiLate } from '../api';\n"
+                            "import { helper } from '../lib/impl';\n"
+                            "export function useDirect(): number { return helper(); }\n"
                             "export function useHelper(): number { return apiHelper() * 1; }\n"
                             "export function useStar(): number { return apiStar() * 1; }\n"
                             "export function useLate(): number { return apiLate() * 1; }\n"},
@@ -3130,6 +3410,8 @@ TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
     };
     static const EILangFile edit2[] = {
         {"src/app/main.ts", "import { apiHelper, apiStar, apiLate } from '../api';\n"
+                            "import { helper } from '../lib/impl';\n"
+                            "export function useDirect(): number { return helper(); }\n"
                             "export function useHelper(): number { return apiHelper() * 2; }\n"
                             "export function useStar(): number { return apiStar() * 2; }\n"
                             "export function useLate(): number { return apiLate() * 2; }\n"},
@@ -3139,6 +3421,7 @@ TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
         {"useHelper", "lib.impl.helper", "other.decoy.apiHelper"},
         {"useStar", "lib.stars.viaStar", "other.decoy.apiStar"},
         {"useLate", "lib.late.lateFn", "other.decoy.apiLate"},
+        {"useDirect", "lib.impl.helper", "other.decoy.apiHelper"},
     };
     enum { EI_BARREL_CALLS = (int)(sizeof(calls) / sizeof(calls[0])) };
     char full[EI_BARREL_CALLS][64];
@@ -3157,7 +3440,7 @@ TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
                decoy, full[i]);
         ASSERT_EQ(right, 1);
         ASSERT_EQ(decoy, 0);
-        ASSERT_TRUE(full[i][0] != '\0');
+        ASSERT_TRUE(strncmp(full[i], "lsp_", 4) == 0);
     }
 
     for (int round = 0; round < 2; round++) {
@@ -3180,7 +3463,7 @@ TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
                    legacy ? "legacy" : "closure", calls[i].caller, right, decoy, strategy);
             ASSERT_EQ(right, 1);
             ASSERT_EQ(decoy, 0);
-            ASSERT_STR_EQ(strategy, full[i]);
+            ASSERT_STR_EQ(strategy, legacy ? "import_map" : full[i]);
         }
     }
 
@@ -3300,6 +3583,50 @@ TEST(ei_ts_export_under_another_name_full_equals_update) {
     PASS();
 }
 
+enum { EI_RUNS = 7 };
+/* An edit of a project, and what holds after it: how many files the update reads again,
+ * and the definition that each run<i> calls (NULL: none that is known). */
+typedef struct {
+    EILangFile file;
+    int read;
+    const char *def[EI_RUNS];
+} ei_follow_t;
+
+/* Whether each edit, one after the other, is repaired with these results. */
+static bool ei_updates_follow(const char *what, const EILangFile *files, int nfiles,
+                              const ei_follow_t *edits, int count) {
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, nfiles);
+    bool ok = store != NULL;
+    for (int i = 0; ok && i < count; i++) {
+        store = ei_rewrite_and_reindex(&lp, store, &edits[i].file);
+        ok = store != NULL;
+        int route = (int)cbm_pipeline_incremental_test_last_route();
+        int read = cbm_pipeline_incremental_test_last_closure_plan().files;
+        printf("  [%s] edit %d of %s: route %d, %d files read\n", what, i, edits[i].file.name,
+               route, read);
+        for (int c = 0; ok && c < EI_RUNS; c++) {
+            char caller[8];
+            char strategy[64];
+            int right = 0;
+            int decoy = 0;
+            const char *def = edits[i].def[c];
+            snprintf(caller, sizeof(caller), "run%d", c + 1);
+            ei_barrel_call_t call = {caller, def ? def : "none", "none"};
+            ok = ei_barrel_call_read(store, lp.project, &call, &right, &decoy, strategy,
+                                     sizeof(strategy)) &&
+                 right == (def ? 1 : 0) && !(def && strcmp(strategy, "suffix_match") == 0);
+            if (!ok) {
+                printf("  %s: %d calls to %s, strategy %s\n", caller, right, def ? def : "none",
+                       strategy);
+            }
+        }
+        ok = ok && route == (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR && read == edits[i].read;
+    }
+    ei_cleanup(&lp, store);
+    return ok;
+}
+
 /* A file that imports through an index has its edge into the index, not into the
  * file that defines the name. When that file's declarations change, an update
  * reads it again all the same, as if it had imported the file directly: a class
@@ -3346,12 +3673,7 @@ TEST(ei_ts_importers_through_an_index_follow_an_update) {
         {"src/app7.ts", "import { ring } from './lib';\n"
                         "export function run7(): number { return ring(); }\n"},
     };
-    enum { EI_RUNS = 7 };
-    static const struct {
-        EILangFile file;
-        int read; /* files read again */
-        const char *def[EI_RUNS];
-    } edits[] = {
+    static const ei_follow_t edits[] = {
         {{"src/one.ts", "export function dup(): number { return 7; }\n"
                         "export function bare(): number { return 1; }\n"},
          1,
@@ -3381,35 +3703,80 @@ TEST(ei_ts_importers_through_an_index_follow_an_update) {
           "src.two.rest", "src.one.dup"}},
     };
 #undef EI_BASE
-    EILangProj lp;
-    cbm_store_t *store = ei_index_files(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
-    for (int i = 0; i < (int)(sizeof(edits) / sizeof(edits[0])); i++) {
-        store = ei_rewrite_and_reindex(&lp, store, &edits[i].file);
-        ASSERT_NOT_NULL(store);
-        cbm_incremental_closure_plan_t plan = cbm_pipeline_incremental_test_last_closure_plan();
-        printf("  [ts/index-importers] edit %d of %s: route %d, %d files read\n", i,
-               edits[i].file.name, (int)cbm_pipeline_incremental_test_last_route(), plan.files);
-        for (int c = 0; c < EI_RUNS; c++) {
-            char caller[8];
-            char strategy[64];
-            int right = 0;
-            int decoy = 0;
-            snprintf(caller, sizeof(caller), "run%d", c + 1);
-            const char *def = edits[i].def[c];
-            ei_barrel_call_t call = {caller, def ? def : "none", "none"};
-            ASSERT_TRUE(ei_barrel_call_read(store, lp.project, &call, &right, &decoy, strategy,
-                                            sizeof(strategy)));
-            if (def && (right != 1 || strcmp(strategy, "suffix_match") == 0)) {
-                printf("  %s: %d calls to %s, strategy %s\n", caller, right, def, strategy);
-                right = 0;
-            }
-            ASSERT_EQ(right, def ? 1 : 0);
-        }
-        ASSERT_EQ((int)cbm_pipeline_incremental_test_last_route(),
-                  (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
-        ASSERT_EQ(plan.files, edits[i].read);
-    }
-    ei_cleanup(&lp, store);
+    ASSERT_TRUE(ei_updates_follow("ts/index-importers", f, (int)(sizeof(f) / sizeof(f[0])), edits,
+                                  (int)(sizeof(edits) / sizeof(edits[0]))));
+    PASS();
+}
+
+/* The same through a default export, under whatever name it is imported: as a type (`run1`
+ * through an index, `run3` directly), called (`run2`, through two files), and under a
+ * string name, which has its quotes in the source and none in what it is compared with
+ * (`run4`, `run5`). An edit of a default function reads what imports it, not what imports
+ * the index's other names. `run6` has the whole index as `U`, whose names can be any of
+ * them: it is read with each. `run7` has a type by the default import of a second index. */
+TEST(ei_ts_default_exports_follow_an_update) {
+#define EI_BASE "import { Base, Other } from './base';\n"
+    static const EILangFile f[] = {
+        {"src/base.ts", "export class Base { go(): number { return 1; } }\n"
+                        "export class Other { go(): number { return 2; } }\n"},
+        {"src/Pill.ts", EI_BASE "export default class Pill extends Base {}\n"},
+        {"src/fab.ts", "function make(): number { return 1; }\nexport default make;\n"},
+        {"src/ui/index.ts", "export { default as Pill } from '../Pill';\n"
+                            "export { default as build } from '../fab';\n"
+                            "export { default as \"a b\" } from '../Pill';\n"},
+        {"src/top/index.ts", "export { build as default } from '../ui';\n"},
+        {"src/app1.ts", "import { Pill } from './ui';\n"
+                        "export function run1(p: Pill): number { return p.go(); }\n"},
+        {"src/app2.ts", "import make from './top';\n"
+                        "export function run2(): number { return make(); }\n"},
+        {"src/app3.ts", "import Any from './Pill';\n"
+                        "export function run3(p: Any): number { return p.go(); }\n"},
+        {"src/app4.ts", "import { \"a b\" as P } from './ui';\n"
+                        "export function run4(p: P): number { return p.go(); }\n"},
+        {"src/app5.ts", "import { \"Pill\" as Q } from './ui';\n"
+                        "export function run5(p: Q): number { return p.go(); }\n"},
+        {"src/app6.tsx", "import * as U from './ui';\n"
+                         "export function run6() { return <U.build />; }\n"},
+        {"src/kit/index.ts", "export { Pill as default } from '../ui';\n"},
+        {"src/app7.ts", "import Kit from './kit';\n"
+                        "export function run7(p: Kit): number { return p.go(); }\n"},
+    };
+    static const ei_follow_t edits[] = {
+        /* Pill.ts, its index, app1.ts, app3.ts, app4.ts, app5.ts, app6.tsx, app7.ts */
+        {{"src/Pill.ts", EI_BASE "export default class Pill extends Other {}\n"},
+         8,
+         {"src.base.Other.go", "src.fab.make", "src.base.Other.go", "src.base.Other.go",
+          "src.base.Other.go", "src.fab.make", "src.base.Other.go"}},
+        /* fab.ts, the index, app2.ts, app6.tsx */
+        {{"src/fab.ts", "function make(n: string): number { return 1; }\nexport default make;\n"},
+         4,
+         {"src.base.Other.go", "src.fab.make", "src.base.Other.go", "src.base.Other.go",
+          "src.base.Other.go", "src.fab.make", "src.base.Other.go"}},
+    };
+#undef EI_BASE
+    ASSERT_TRUE(ei_updates_follow("ts/default-importers", f, (int)(sizeof(f) / sizeof(f[0])), edits,
+                                  (int)(sizeof(edits) / sizeof(edits[0]))));
+    PASS();
+}
+
+/* `lib.foo()` after `const lib = require('./lib')`, where two files behind the index have a
+ * foo: when the first loses it, an update calls the second, as a full index does. */
+TEST(ei_js_require_of_an_index_follows_an_update) {
+    static const EILangFile f[] = {
+        {"src/lib/index.ts", "export * from './a';\nexport * from './b';\n"},
+        {"src/lib/a.ts", "export function foo() { return 1; }\n"
+                         "export function rest() { return 1; }\n"},
+        {"src/lib/b.ts", "export function foo() { return 2; }\n"},
+        {"src/app.js", "const lib = require('./lib');\n"
+                       "function run1() { return lib.foo(); }\n"
+                       "module.exports = run1;\n"},
+    };
+    static const ei_follow_t edits[] = {
+        /* a.ts, the index, app.js */
+        {{"src/lib/a.ts", "export function rest() { return 1; }\n"}, 3, {"src.lib.b.foo"}},
+    };
+    ASSERT_TRUE(
+        ei_updates_follow("js/require-index", f, (int)(sizeof(f) / sizeof(f[0])), edits, 1));
     PASS();
 }
 
@@ -5524,7 +5891,13 @@ SUITE(edge_imports) {
     RUN_TEST(ei_py_package_call_after_an_update);
     RUN_TEST(ei_py_http_library_calls_its_own_client);
     RUN_TEST(ei_py_installed_http_client_is_no_project_class);
+    RUN_TEST(ei_py_type_named_through_its_module);
+    RUN_TEST(ei_py_type_named_through_a_declared_package);
+    RUN_TEST(ei_py_renamed_module_leaves_the_search_by_name_alone);
     RUN_TEST(ei_py_external_base_never_inherits_project_class);
+    RUN_TEST(ei_import_aliases_and_lists_lead_where_they_say);
+    RUN_TEST(ei_py_name_guess_does_not_lead_into_tests);
+    RUN_TEST(ei_py_name_guess_into_tests_keeps_the_route);
     RUN_TEST(ei_cpp_header_include_targets_header_file);
 
     /* ── GREEN GUARDS — Scala package-aware resolution ── */
@@ -5551,6 +5924,8 @@ SUITE(edge_imports) {
     RUN_TEST(ei_ts_explicit_export_update_keeps_targets);
     RUN_TEST(ei_ts_export_under_another_name_full_equals_update);
     RUN_TEST(ei_ts_importers_through_an_index_follow_an_update);
+    RUN_TEST(ei_ts_default_exports_follow_an_update);
+    RUN_TEST(ei_js_require_of_an_index_follows_an_update);
     RUN_TEST(ei_ts_every_value_of_a_row_counts);
     RUN_TEST(ei_ts_field_types_follow_an_update_however_they_are_found);
     RUN_TEST(ei_ts_every_change_that_importers_see_counts);

@@ -137,8 +137,18 @@
  * re-extracted.
  * 19: the "py" facts mark the imports that keep their name (facts version 3,
  * CBM_PY_NS_SETTLED). A version-18 row has no mark: a package of an unchanged
- * file would forget names a full index keeps; it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 19 };
+ * file would forget names a full index keeps; it must be re-extracted.
+ * 20: C# type definitions carry their fields and properties in "fd" (#3457). A
+ * version-19 C# row has no "fd", so cross-file member chains like
+ * `Registry.Instance.Get<Widget>(true)` would stay untyped after an update;
+ * it must be re-extracted.
+ * 21: a C# row whose types have bases or fields carries in "us" the namespaces
+ * its file's using directives name (#2876), and a C# method in "spm" which of
+ * its parameters a call may leave out. A version-20 row has neither: a call in
+ * an edited file to a member that an unchanged file's type inherits through a
+ * using would lose the target a full index gives, and one that a default value
+ * completes would too; it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 21 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
@@ -1400,6 +1410,7 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
     }
 
     yyjson_mut_val *lsp = yyjson_mut_arr(doc);
+    const char *usings = NULL;
     for (int i = 0; i < def_count; i++) {
         const CBMLSPDef *d = &defs[i];
         yyjson_mut_val *o = yyjson_mut_obj(doc);
@@ -1413,7 +1424,7 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         add_str_or_null(doc, o, "fd", d->field_defs);
         add_str_or_null(doc, o, "mn", d->method_names_str);
         add_str_array_or_null(doc, o, "spt", d->signature_param_types, d->signature_param_count);
-        /* Kotlin's parameter marks, only where a definition has one: every
+        /* Kotlin's and C#'s parameter marks, only where a definition has one: every
          * other row stays as before. */
         if (d->signature_param_marks) {
             yyjson_mut_obj_add_str(doc, o, "spm", d->signature_param_marks);
@@ -1442,6 +1453,10 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         yyjson_mut_obj_add_bool(doc, o, "st", d->is_setter);
         if (d->type_params) {
             yyjson_mut_obj_add_str(doc, o, "tp", d->type_params);
+        }
+        if (d->usings && d->usings != usings) { /* one text for the whole file */
+            usings = d->usings;
+            yyjson_mut_obj_add_str(doc, root, "us", usings);
         }
         /* Stored for the routes that resolve against this row without
          * re-extracting it; never hashed (see SURFACE_CODEC_VERSION). */
@@ -1989,6 +2004,7 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
     yyjson_arr_iter iter = yyjson_arr_iter_with(lsp);
     int i = 0;
     yyjson_val *o;
+    const char *usings = arena_str_or_null(arena, yyjson_obj_get(root, "us"));
     while ((o = yyjson_arr_iter_next(&iter))) {
         CBMLSPDef *d = &defs[i++];
         d->qualified_name = arena_str_or_null(arena, yyjson_obj_get(o, "qn"));
@@ -2019,6 +2035,7 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->is_override = yyjson_get_bool(yyjson_obj_get(o, "ov"));
         d->mixin_refs = arena_str_or_null(arena, yyjson_obj_get(o, "mx"));
         d->type_params = arena_str_or_null(arena, yyjson_obj_get(o, "tp"));
+        d->usings = d->embedded_types || d->field_defs ? usings : NULL;
         d->type_scope = arena_str_or_null(arena, yyjson_obj_get(o, "ty"));
         d->supertype_kinds = arena_str_or_null(arena, yyjson_obj_get(o, "sk"));
         d->member_rules = arena_str_or_null(arena, yyjson_obj_get(o, "mr"));

@@ -1390,14 +1390,21 @@ static bool pkgmap_parse_walk_manifest(const char *name, const char *rel_path, c
     return true;
 }
 
+typedef struct {
+    char *const *excluded_dirs; /* discovery's exclusions; NULL: no discovery ran */
+    int excluded_count;
+    const cbm_gitignore_t *cbmignore; /* NULL: the repository has none */
+    bool swift_only;
+} pkgmap_walk_opts_t;
+
 /* Recursive filesystem walker that finds and parses package manifest
  * files independently of the main discovery filter. The main discovery
  * filter intentionally hides package.json / composer.json etc. from
  * code indexing (they're config, not source), but pass_pkgmap still
- * needs to read them to resolve workspace imports. Skips directories
- * matched by the shared cbm_should_skip_dir helper so we don't walk
- * node_modules, .git, build, etc. Returns the number of manifests
- * parsed, accumulated across the whole walk.
+ * needs to read them to resolve workspace imports. Skips the
+ * directories discovery left out (cbm_pipeline_walk_skips_dir), so we
+ * don't walk node_modules, .git, dist, etc. Returns the number of
+ * manifests parsed, accumulated across the whole walk.
  *
  * Cross-platform: uses the portable cbm_opendir/cbm_readdir/cbm_closedir
  * API (same as src/discover/discover.c) and the symlink-skipping
@@ -1419,7 +1426,7 @@ static bool pkgmap_walk_paths(const char *abs_dir, const char *rel_dir, const ch
 }
 
 static int pkgmap_walk_dir(const char *abs_dir, const char *rel_dir, cbm_pkg_entries_t *entries,
-                           int depth, char **excluded_dirs, int excluded_count, bool swift_only) {
+                           int depth, const pkgmap_walk_opts_t *opts) {
     if (depth >= PKGMAP_WALK_MAX_DEPTH) {
         cbm_log_info("pkgmap.walk", "depth_cap", rel_dir[0] ? rel_dir : ".");
         return 0;
@@ -1447,9 +1454,10 @@ static int pkgmap_walk_dir(const char *abs_dir, const char *rel_dir, cbm_pkg_ent
         if (S_ISDIR(st.st_mode)) {
             /* deploy/ and deployed/ hold no indexed program source (their
              * configuration files only), so a package manifest there names
-             * no package of the graph: skipped, as before. */
-            if (cbm_should_skip_dir(name, CBM_MODE_FULL) || cbm_discover_config_only_dir(name) ||
-                cbm_pipeline_relpath_is_excluded(rel_path, excluded_dirs, excluded_count)) {
+             * no package of the graph: skipped, as discovery skips it. */
+            if (cbm_discover_config_only_path(rel_path, opts->cbmignore) ||
+                cbm_pipeline_walk_skips_dir(name, rel_path, opts->excluded_dirs,
+                                            opts->excluded_count)) {
                 continue;
             }
 #ifdef _WIN32
@@ -1461,14 +1469,13 @@ static int pkgmap_walk_dir(const char *abs_dir, const char *rel_dir, cbm_pkg_ent
                 continue;
             }
 #endif
-            parsed += pkgmap_walk_dir(abs_path, rel_path, entries, depth + 1, excluded_dirs,
-                                      excluded_count, swift_only);
+            parsed += pkgmap_walk_dir(abs_path, rel_path, entries, depth + 1, opts);
             continue;
         }
         if (!S_ISREG(st.st_mode)) {
             continue;
         }
-        if (!pkgmap_wants_manifest(name, swift_only)) {
+        if (!pkgmap_wants_manifest(name, opts->swift_only)) {
             continue;
         }
         int source_len = 0;
@@ -1476,12 +1483,28 @@ static int pkgmap_walk_dir(const char *abs_dir, const char *rel_dir, cbm_pkg_ent
         if (!source) {
             continue;
         }
-        if (pkgmap_parse_walk_manifest(name, rel_path, source, source_len, entries, swift_only)) {
+        if (pkgmap_parse_walk_manifest(name, rel_path, source, source_len, entries,
+                                       opts->swift_only)) {
             parsed++;
         }
         cbm_free(CBM_MEM_CLASS_EXTRACT, source);
     }
     cbm_closedir(dir);
+    return parsed;
+}
+
+static int pkgmap_walk_repo(const char *repo_path, cbm_pkg_entries_t *entries, char **excluded_dirs,
+                            int excluded_count, bool swift_only) {
+    char ignore_path[PKGMAP_PATH_BUF];
+    int n = snprintf(ignore_path, sizeof(ignore_path), "%s/.cbmignore", repo_path);
+    cbm_gitignore_t *cbmignore =
+        n > 0 && (size_t)n < sizeof(ignore_path) ? cbm_gitignore_load(ignore_path) : NULL;
+    const pkgmap_walk_opts_t opts = {.excluded_dirs = excluded_dirs,
+                                     .excluded_count = excluded_count,
+                                     .cbmignore = cbmignore,
+                                     .swift_only = swift_only};
+    int parsed = pkgmap_walk_dir(repo_path, "", entries, 0, &opts);
+    cbm_gitignore_free(cbmignore);
     return parsed;
 }
 
@@ -1501,7 +1524,7 @@ int cbm_pkgmap_scan_repo(const char *repo_path, cbm_pkg_entries_t *entries, char
     if (!repo_path || !entries) {
         return 0;
     }
-    int parsed = pkgmap_walk_dir(repo_path, "", entries, 0, excluded_dirs, excluded_count, false);
+    int parsed = pkgmap_walk_repo(repo_path, entries, excluded_dirs, excluded_count, false);
     cbm_log_info("pkgmap.scan_repo", "manifests", pkgmap_itoa(parsed));
     return parsed;
 }
@@ -1509,7 +1532,7 @@ int cbm_pkgmap_scan_repo(const char *repo_path, cbm_pkg_entries_t *entries, char
 int cbm_pkgmap_scan_swift_targets(const char *repo_path, cbm_pkg_entries_t *entries,
                                   char **excluded_dirs, int excluded_count) {
     return repo_path && entries
-               ? pkgmap_walk_dir(repo_path, "", entries, 0, excluded_dirs, excluded_count, true)
+               ? pkgmap_walk_repo(repo_path, entries, excluded_dirs, excluded_count, true)
                : 0;
 }
 
@@ -4353,6 +4376,13 @@ static const cbm_gbuf_node_t *resolve_import_after_path(
                     if (language == CBM_LANG_VB6 && !cbm_label_is_type_like(cand->label)) {
                         continue;
                     }
+                    /* Julia: `using MLUtils: mapobs` names a module's member. A
+                     * function that spells the module (`function
+                     * MLUtils.getobs(...)`, which adds to a package) holds none. */
+                    if (language == CBM_LANG_JULIA && ci > 0 && cand->label &&
+                        strcmp(cand->label, "Function") == 0) {
+                        continue;
+                    }
                     /* A Python def-local (#1548) is no importable name. */
                     if (import_candidate_is_python_local(ctx->gbuf, cand)) {
                         continue;
@@ -4594,7 +4624,10 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
             src_base = pb + SKIP_ONE;
         }
     }
-    const CBMLanguage src_lang = cbm_language_for_filename(src_base);
+    CBMLanguage src_lang = cbm_language_for_filename(src_base);
+    if (language == CBM_LANG_PERL) {
+        src_lang = language; /* a script without a suffix is Perl by its first line */
+    }
     if (src_lang == CBM_LANG_KUSTOMIZE) {
         return resolve_kustomize_entry(ctx, source_rel, imp->module_path);
     }

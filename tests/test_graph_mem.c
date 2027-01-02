@@ -52,8 +52,12 @@ static int64_t gmt_node(cbm_store_t *s, const char *project, int i, const char *
                     .name = name,
                     .qualified_name = qn,
                     .file_path = file,
+                    .properties_json = i == 0 ? "{\"is_test\":true}" : NULL,
                     .start_line = i,
                     .end_line = i + 3};
+    if (i == 11) {
+        n.properties_json = "{\"test_role\":\"helper\"}";
+    }
     return cbm_store_upsert_node(s, &n);
 }
 
@@ -353,12 +357,30 @@ static int gmt_search_all_shapes(cbm_store_t *sql, cbm_store_t *mem) {
                                          .limit = page == 2 ? 100 : 4,
                                          .offset = page == 1 ? 3 : 0};
                 diverged += !gmt_search_same(sql, mem, p);
+                p.has_in_degree_filter = true;
+                p.min_in_degree = p.min_degree;
+                p.max_in_degree = p.max_degree;
+                p.min_degree = -1;
+                p.max_degree = -1;
+                diverged += !gmt_search_same(sql, mem, p);
             }
         }
     }
     cbm_search_params_t named = {
         .project = "p", .name_pattern = "dup", .min_degree = 1, .max_degree = -1, .limit = 10};
     diverged += !gmt_search_same(sql, mem, named);
+    cbm_search_params_t filtered = {.project = "p",
+                                    .min_degree = 0,
+                                    .max_degree = -1,
+                                    .exclude_test_callers = true,
+                                    .limit = 100};
+    diverged += !gmt_search_same(sql, mem, filtered);
+    filtered.max_degree = 2;
+    filtered.offset = 1;
+    diverged += !gmt_search_same(sql, mem, filtered);
+    /* The source mask must not affect a subsequent ordinary query. */
+    filtered.exclude_test_callers = false;
+    diverged += !gmt_search_same(sql, mem, filtered);
     return diverged;
 }
 

@@ -6076,6 +6076,11 @@ TEST(cli_skill_files_content) {
     ASSERT(strstr(sk[0].content, "15 MCP Tools") == NULL);
     ASSERT(strstr(sk[0].content, "WHERE NOT EXISTS { (f)<-[:CALLS]-() } AND NOT EXISTS { "
                                  "(f)<-[:CALL_REFERENCE]-() }") != NULL);
+    /* The numbers of a loop, and the query for N+1 candidates. */
+    ASSERT(strstr(sk[0].content, "`linear_scan_in_loop`") != NULL);
+    ASSERT(strstr(sk[0].content, "`alloc_in_loop`") != NULL);
+    ASSERT(strstr(sk[0].content,
+                  "MATCH (f) WHERE f.orm_call_in_loop > 0 AND f.is_test = false RETURN ") != NULL);
     ASSERT(strstr(sk[0].content, "not natural-language sentences") != NULL);
     /* Every tool the server registers is named in the installed skill, so the
      * list cannot drift from the server again (it missed get_file_outline and
@@ -20723,6 +20728,75 @@ TEST(cli_windows_optional_hooks_require_a_documented_shell) {
     PASS();
 }
 
+TEST(cli_kimi_windows_hook_command_uses_double_quotes) {
+    const char *bin = "C:\\Program Files\\codebase-memory-mcp\\codebase-memory-mcp.exe";
+    char command[1024];
+    ASSERT_EQ(cbm_build_kimi_hook_command_for_testing(bin, true, command, sizeof(command)), 0);
+    ASSERT_STR_EQ(command, "\"C:\\Program Files\\codebase-memory-mcp\\codebase-memory-mcp.exe\" "
+                           "hook-augment --dialect kimi");
+    ASSERT(strchr(command, '\'') == NULL);
+
+    ASSERT_EQ(cbm_build_kimi_hook_command_for_testing(
+                  "C:\\Users\\O'Brien\\cbm & tools\\codebase-memory-mcp.exe", true, command,
+                  sizeof(command)),
+              0);
+    ASSERT_STR_EQ(command,
+                  "\"C:\\Users\\O'Brien\\cbm & tools\\codebase-memory-mcp.exe\" hook-augment "
+                  "--dialect kimi");
+
+    ASSERT_EQ(cbm_build_kimi_hook_command_for_testing(bin, false, command, sizeof(command)), 0);
+    ASSERT(strstr(command, "'") != NULL);
+
+    ASSERT_NEQ(cbm_build_kimi_hook_command_for_testing("C:\\bad\npath\\cbm.exe", true, command,
+                                                       sizeof(command)),
+               0);
+    ASSERT_NEQ(cbm_build_kimi_hook_command_for_testing("C:\\bad\"path\\cbm.exe", true, command,
+                                                       sizeof(command)),
+               0);
+
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-kimi-windows-hook-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("cbm_mkdtemp failed");
+    }
+    char config[512];
+    snprintf(config, sizeof(config), "%s/config.toml", tmpdir);
+    write_test_file(config,
+                    "theme = \"dark\"\n"
+                    "# >>> codebase-memory-mcp Kimi UserPromptSubmit >>>\n"
+                    "[[hooks]]\n"
+                    "event = \"UserPromptSubmit\"\n"
+                    "command = \"'C:/old/codebase-memory-mcp.exe' hook-augment --dialect kimi\"\n"
+                    "timeout = 5\n"
+                    "# <<< codebase-memory-mcp Kimi UserPromptSubmit <<<\n");
+
+    ASSERT_EQ(cbm_upsert_kimi_context_hooks_for_testing(config, bin, true), 0);
+    char *once = read_test_file_alloc(config);
+    ASSERT_NOT_NULL(once);
+    ASSERT(strstr(once, "theme = \"dark\"") != NULL);
+    ASSERT(strstr(once, "--dialect kimi") != NULL);
+    ASSERT(strstr(once, "'C:/old/") == NULL);
+    ASSERT(strstr(once, "shell =") == NULL);
+    ASSERT(test_count_substring(once, "[[hooks]]") == 1U);
+
+    ASSERT_EQ(cbm_upsert_kimi_context_hooks_for_testing(config, bin, true), 0);
+    char *twice = read_test_file_alloc(config);
+    ASSERT_NOT_NULL(twice);
+    ASSERT_STR_EQ(once, twice);
+    free(once);
+    free(twice);
+
+    ASSERT_EQ(cbm_remove_kimi_context_hooks_for_testing(config), 0);
+    char *after_remove = read_test_file_alloc(config);
+    ASSERT_NOT_NULL(after_remove);
+    ASSERT(strstr(after_remove, "theme = \"dark\"") != NULL);
+    ASSERT(strstr(after_remove, "--dialect kimi") == NULL);
+    ASSERT(strstr(after_remove, "[[hooks]]") == NULL);
+    free(after_remove);
+    test_rmdir_r(tmpdir);
+    PASS();
+}
+
 TEST(cli_installed_skill_limits_match_server_contract) {
     const cbm_skill_t *installed = cbm_get_skills();
     ASSERT_NOT_NULL(installed);
@@ -23567,6 +23641,58 @@ TEST(cli_clients_selector_filters_registry_installs_issue1798) {
     PASS();
 }
 
+/* #1182: `update --help` and `install --help` answered "unknown option" and
+ * failed. Both must print their usage, succeed and change nothing, wherever the
+ * flag stands on the line. */
+TEST(cli_update_and_install_help_print_usage_issue1182) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-command-help-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+    char *old_home = NULL;
+    char *old_cache = NULL;
+    cli_activation_save_env(&old_home, &old_cache);
+    cbm_setenv("HOME", tmpdir, 1);
+    char cache_dir[512];
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", tmpdir);
+    cbm_setenv("CBM_CACHE_DIR", cache_dir, 1);
+    char bin_dir[512];
+    snprintf(bin_dir, sizeof(bin_dir), "%s/.local/bin", tmpdir);
+
+    char *long_argv[] = {"--yes", "--help"};
+    char *short_argv[] = {"-h", "--yes"};
+    int update_long = cbm_cmd_update(2, long_argv);
+    int update_short = cbm_cmd_update(2, short_argv);
+    int install_long = cbm_cmd_install(2, long_argv);
+    int install_short = cbm_cmd_install(2, short_argv);
+    bool untouched = access(bin_dir, F_OK) != 0 && access(cache_dir, F_OK) != 0;
+
+    bool usage_shown = true;
+#ifndef _WIN32
+    cli_fd_capture_t capture;
+    cli_fd_capture_begin(&capture, stdout, STDOUT_FILENO);
+    (void)cbm_cmd_update(2, long_argv);
+    char *update_text = cli_fd_capture_end(&capture);
+    cli_fd_capture_begin(&capture, stdout, STDOUT_FILENO);
+    (void)cbm_cmd_install(2, long_argv);
+    char *install_text = cli_fd_capture_end(&capture);
+    usage_shown = update_text && strstr(update_text, "Usage: codebase-memory-mcp update") &&
+                  install_text && strstr(install_text, "Usage: codebase-memory-mcp install");
+    free(update_text);
+    free(install_text);
+#endif
+    cli_activation_restore_env(old_home, old_cache);
+    test_rmdir_r(tmpdir);
+
+    ASSERT_EQ(update_long, 0);
+    ASSERT_EQ(update_short, 0);
+    ASSERT_EQ(install_long, 0);
+    ASSERT_EQ(install_short, 0);
+    ASSERT_TRUE(untouched);
+    ASSERT_TRUE(usage_shown);
+    PASS();
+}
+
 TEST(cli_update_accepts_retired_variant_flags_issue1544) {
     char *ui_argv[] = {"--dry-run", "--ui", "--yes"};
     char *standard_argv[] = {"--dry-run", "--standard", "--yes"};
@@ -24264,6 +24390,7 @@ SUITE(cli) {
     RUN_TEST(cli_install_managed_binary_keeps_a_different_existing_binary_issue2722);
     RUN_TEST(cli_clients_selector_vocabulary_is_complete_and_strict_issue1558);
     RUN_TEST(cli_clients_selector_filters_registry_installs_issue1798);
+    RUN_TEST(cli_update_and_install_help_print_usage_issue1182);
     RUN_TEST(cli_update_accepts_retired_variant_flags_issue1544);
     RUN_TEST(cli_update_agent_configs_finish_before_guard_release);
     RUN_TEST(cli_update_names_the_failing_staging_step_and_os_error);
@@ -24665,6 +24792,7 @@ SUITE(cli_b) {
     RUN_TEST(cli_guidance_resolves_project_by_root_path_issue1690);
     RUN_TEST(cli_qwen_windows_hook_command_uses_powershell_schema);
     RUN_TEST(cli_windows_optional_hooks_require_a_documented_shell);
+    RUN_TEST(cli_kimi_windows_hook_command_uses_double_quotes);
     RUN_TEST(cli_installed_skill_limits_match_server_contract);
 
     /* Claude Code hooks (5 tests — group D) */
