@@ -57,6 +57,7 @@ typedef struct {
 // CBMType is a tagged union representing Go types.
 struct CBMType {
     CBMTypeKind kind;
+    bool learned; // PHP: known only through another file's parents, traits or properties
     union {
         struct { const char* qualified_name; } named;      // NAMED
         struct { const CBMType* elem; } pointer;            // POINTER

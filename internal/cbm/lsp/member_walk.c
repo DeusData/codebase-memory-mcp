@@ -782,7 +782,15 @@ static uint8_t mw_own(mw_walk_t *k, const char *type, const char *name, const ch
             }
         }
     }
-    if (kind & CBM_MW_MEMBER_FIELD) {
+    if ((kind & CBM_MW_MEMBER_FIELD) && k->w->field && !k->collect) {
+        k->w->work++;
+        CBM_LSP_WORK(1);
+        const CBMType *own = k->w->field(k->w->field_ctx, type, name);
+        if (own) {
+            mw_fill(out, NULL, own, type, via, name, place, complete);
+            return MW_HIT;
+        }
+    } else if (kind & CBM_MW_MEMBER_FIELD) {
         const CBMRegisteredType *t = cbm_registry_lookup_type(q->reg, type);
         for (int i = 0; t && t->field_names && t->field_names[i]; i++) {
             k->w->work++;
@@ -1035,7 +1043,9 @@ static bool mw_gindex_name(mw_state_t *s, mw_gindex_t *gi, const char *name, int
  * NULL to ask every member. */
 static const mw_gindex_t *mw_group_index(mw_walk_t *k, const CBMMemberStep *g) {
     mw_state_t *s = k->s;
-    if (g->count < MW_GROUP_INDEXED || !mw_receivers(k)) {
+    /* A lookup of fields alone needs no method's name. */
+    const bool methods = (s->member_kind & CBM_MW_MEMBER_METHOD) != 0;
+    if (g->count < MW_GROUP_INDEXED || (methods && !mw_receivers(k))) {
         return NULL;
     }
     if (!s->gindex) {
@@ -1074,7 +1084,8 @@ static const mw_gindex_t *mw_group_index(mw_walk_t *k, const CBMMemberStep *g) {
             always[gi->always_count++] = j;
             continue;
         }
-        const mw_names_t *n = (const mw_names_t *)cbm_ht_get(s->receivers, m->type_id);
+        const mw_names_t *n =
+            methods ? (const mw_names_t *)cbm_ht_get(s->receivers, m->type_id) : NULL;
         for (int i = 0; n && i < n->count; i++) {
             k->w->work++;
             if (!mw_gindex_name(s, gi, n->items[i], j)) {

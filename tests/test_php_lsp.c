@@ -511,7 +511,231 @@ TEST(phplsp_constructor_body_inference) {
     PASS();
 }
 
+/* A property without a type whose constructor creates the object (#953). */
+TEST(phplsp_constructor_new_types_property_issue953) {
+    const char *src = "<?php\n"
+                      "class W { public function ping(): string { return 'w'; } }\n"
+                      "class C {\n"
+                      "    private $w;\n"
+                      "    public function __construct() { $this->w = new W(); }\n"
+                      "    public function run(): void { $this->w->ping(); }\n"
+                      "}\n";
+    CBMFileResult *r = extract_php(src);
+    ASSERT(r);
+    ASSERT(require_resolved(r, "C.run", "W.ping") >= 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* What the constructor creates is no proof when it may hold something else: a
+ * parameter's type goes first, two classes or an unknown value give no type, and
+ * the object of a nested anonymous class is another `$this`. */
+TEST(phplsp_constructor_new_needs_one_class_issue953) {
+    const char *src = "<?php\n"
+                      "interface L { public function log(): void; }\n"
+                      "class NullL implements L { public function log(): void {} }\n"
+                      "class A { public function go(): void {} }\n"
+                      "class B { public function go(): void {} }\n"
+                      "class Fallback {\n"
+                      "    private $l;\n"
+                      "    public function __construct(?L $l = null) {\n"
+                      "        $this->l = $l;\n"
+                      "        if (!$l) { $this->l = new NullL(); }\n"
+                      "    }\n"
+                      "    public function run(): void { $this->l->log(); }\n"
+                      "}\n"
+                      "class Unknown {\n"
+                      "    private $l;\n"
+                      "    public function __construct($l = null) {\n"
+                      "        $this->l = $l;\n"
+                      "        if (!$l) { $this->l = new NullL(); }\n"
+                      "    }\n"
+                      "    public function run(): void { $this->l->log(); }\n"
+                      "}\n"
+                      "class Either {\n"
+                      "    private $x;\n"
+                      "    public function __construct(bool $b) {\n"
+                      "        if ($b) { $this->x = new A(); } else { $this->x = new B(); }\n"
+                      "    }\n"
+                      "    public function run(): void { $this->x->go(); }\n"
+                      "}\n"
+                      "class Outer {\n"
+                      "    private $y;\n"
+                      "    public function __construct() {\n"
+                      "        $o = new class { private $y;\n"
+                      "            public function __construct() { $this->y = new A(); } };\n"
+                      "    }\n"
+                      "    public function run(): void { $this->y->go(); }\n"
+                      "}\n";
+    CBMFileResult *r = extract_php(src);
+    ASSERT(r);
+    ASSERT(require_resolved(r, "Fallback.run", "L.log") >= 0);
+    ASSERT(find_resolved(r, "Fallback.run", "NullL.log") < 0);
+    ASSERT(find_resolved(r, "Unknown.run", "NullL.log") < 0);
+    ASSERT(find_resolved(r, "Either.run", "A.go") < 0);
+    ASSERT(find_resolved(r, "Either.run", "B.go") < 0);
+    ASSERT(find_resolved(r, "Outer.run", "A.go") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── 19. Type narrowing — instanceof ───────────────────────────── */
+
+/* The constructor is not the only place that sets a property. Any other method
+ * that puts something else there takes the type away; `null` and the same class
+ * do not. The `@var` of the property names its type better than the constructor
+ * does, and a property the class does not declare itself has none from there. */
+TEST(phplsp_constructor_new_yields_to_other_assignments_issue953) {
+    const char *src =
+        "<?php\n"
+        "interface L { public function log(): void; }\n"
+        "class NullL implements L { public function log(): void {} }\n"
+        "class FileL implements L { public function log(): void {} }\n"
+        "class Setter {\n    private $l;\n"
+        "    public function __construct() { $this->l = new NullL(); }\n"
+        "    public function setLogger($l) { $this->l = $l; }\n"
+        "    public function run(): void { $this->l->log(); }\n}\n"
+        "class Other {\n    private $l;\n"
+        "    public function __construct() { $this->l = new NullL(); }\n"
+        "    public function toFile() { if (1) { $this->l = new FileL(); } }\n"
+        "    public function run(): void { $this->l->log(); }\n}\n"
+        "class Listed {\n    private $l; private $m;\n"
+        "    public function __construct() { $this->l = new NullL(); $this->m = new NullL(); }\n"
+        "    public function both($p) { [$this->l, 'm' => $this->m] = $p; }\n"
+        "    public function run(): void { $this->l->log(); }\n"
+        "    public function runM(): void { $this->m->log(); }\n}\n"
+        "class Keeps {\n    private $l;\n"
+        "    public function __construct() { $this->l = new NullL(); }\n"
+        "    public function reset() { $this->l = null; $this->l ?\?= new NullL(); }\n"
+        "    public function nested() { return new class { private $l;\n"
+        "        public function set($l) { $this->l = $l; } }; }\n"
+        "    public function run(): void { $this->l->log(); }\n}\n"
+        "class Doc {\n    /** @var L|null the target */\n    private $l;\n"
+        "    /** @var FileL[] */\n    private $many;\n"
+        "    /**\n     * @var\n     * NullL\n     */\n    private $empty;\n"
+        "    /** @var L */\n    private $param;\n"
+        "    public function __construct(FileL $f) { $this->l = new NullL(); $this->many = [];\n"
+        "        $this->param = $f; }\n"
+        "    public function runEmpty(): void { $this->empty->log(); }\n"
+        "    public function runParam(): void { $this->param->log(); }\n"
+        "    public function run(): void { $this->l->log(); }\n"
+        "    public function runMany(): void { $this->many->log(); }\n}\n"
+        "class FromTrait {\n    use SomeTrait;\n"
+        "    public function __construct() { $this->l = new NullL(); }\n"
+        "    public function run(): void { $this->l->log(); }\n}\n"
+        "trait SetL { public function setL($l) { $this->l = $l; } }\n"
+        "class WithTrait {\n    use SetL;\n    private $l;\n"
+        "    public function __construct() { $this->l = new NullL(); }\n"
+        "    public function run(): void { $this->l->log(); }\n}\n"
+        "class Immutable {\n    private $l;\n"
+        "    public function __construct() { $this->l = new NullL(); }\n"
+        "    public function withL($a) { $new = clone $this; $new->l = $a; return $new; }\n"
+        "    public function run(): void { $this->l->log(); }\n}\n"
+        "class Made {\n    private $l;\n"
+        "    public function __construct() { $this->l = new NullL(); }\n"
+        "    public static function make($a) { $self = new self(); $self->l = $a; return $self; }\n"
+        "    public function run(): void { $this->l->log(); }\n}\n"
+        "class Referred {\n    private $l;\n"
+        "    public function __construct() { $this->l = new NullL(); }\n"
+        "    public function set($a) { $p = &$this->l; $p = $a; }\n"
+        "    public function run(): void { $this->l->log(); }\n}\n"
+        "class Ranges {\n    private $a; private $b; private $c;\n"
+        "    public function __construct() { $this->a = new NullL(); $this->b = new NullL();\n"
+        "        $this->c = new NullL(); }\n"
+        "    public function one($v) { foreach (array_map(function ($p) { [$m, $n] = $p;\n"
+        "        return $m; }, $v) as $this->a) { $x = 1; } }\n"
+        "    public function two($v, $q) { [$q[([$z] = $v)[0]], $this->b] = $v; }\n"
+        "    public function three($v) { foreach (/* all */ $v as $this->c) { $x = 1; } }\n"
+        "    public function callA(): void { $this->a->log(); }\n"
+        "    public function callB(): void { $this->b->log(); }\n"
+        "    public function callC(): void { $this->c->log(); }\n}\n"
+        "class Shared {\n    protected $l; public $p;\n"
+        "    public function __construct() { $this->l = new NullL(); $this->p = new NullL(); }\n"
+        "    public function run(): void { $this->l->log(); }\n"
+        "    public function runP(): void { $this->p->log(); }\n}\n"
+        "class Each {\n    private $l; private $m; private $values;\n"
+        "    public function __construct() { $this->l = new NullL(); $this->m = new NullL();\n"
+        "        $this->values = new NullL(); }\n"
+        "    public function all() { foreach ($this->values as $this->l) { $x = 1; }\n"
+        "        foreach ($this->values as $k => $this->m) { $x = 1; } }\n"
+        "    public function run(): void { $this->l->log(); }\n"
+        "    public function runM(): void { $this->m->log(); }\n"
+        "    public function ofValues(): void { $this->values->log(); }\n}\n";
+    CBMFileResult *r = extract_php(src);
+    ASSERT(r);
+    static const char *const untyped[] = {"Setter.run",   "Other.run",   "Listed.run",
+                                          "Listed.runM",  "Doc.runMany", "Doc.runEmpty",
+                                          "FromTrait.run", "WithTrait.run", "Shared.run",
+                                          "Shared.runP",  "Each.run",     "Each.runM",
+                                          "Immutable.run", "Made.run",    "Referred.run",
+                                          "Ranges.callA", "Ranges.callB", "Ranges.callC"};
+    for (size_t i = 0; i < sizeof(untyped) / sizeof(untyped[0]); i++) {
+        ASSERT(find_resolved(r, untyped[i], "NullL.log") < 0);
+        ASSERT(find_resolved(r, untyped[i], "FileL.log") < 0);
+    }
+    ASSERT(find_resolved(r, "Doc.runMany", "log") < 0); /* a list is no class */
+    ASSERT(require_resolved(r, "Keeps.run", "NullL.log") >= 0);
+    ASSERT(require_resolved(r, "Each.ofValues", "NullL.log") >= 0);
+    ASSERT(find_resolved(r, "Doc.run", "NullL.log") < 0);
+    ASSERT(require_resolved(r, "Doc.run", "L.log") >= 0);
+    ASSERT(require_resolved(r, "Doc.runParam", "FileL.log") >= 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A `@var` is believed only when it names one class that the project has or the
+ * file imports. Anything else leaves the call without an engine row, so that the
+ * lookup by name stays. */
+TEST(phplsp_property_var_comment_names_one_known_class_issue953) {
+    static const struct {
+        const char *comment;
+        const char *want; /* NULL: no row for the call */
+    } cases[] = {
+        {"/** @var Repo */", "Repo.find"},
+        {"/** @var ?Repo the store */", "Repo.find"},
+        {"/** @var null|Repo */", "Repo.find"},
+        {"/**\n     * The store.\n     * @var\tRepo\n     */", "Repo.find"},
+        {"/** See @variant Other, @var Repo */", "Repo.find"},
+        {"/** @var Imported */", "Vendor.Imported.find"},
+        {"/** @var \\Vendor\\Thing */", "Vendor.Thing.find"},
+        {"/** @var MockObject|Repo */", NULL},
+        {"/** @var Repo|Other */", NULL},
+        {"/** @var Repo[] */", NULL},
+        {"/** @var Imported\\Row[] */", NULL},
+        {"/** @var T */", NULL},
+        {"/** @var $r Repo */", NULL},
+        {"/** See @variant Repo */", NULL},
+        {"/** @var Unknown */", NULL},
+        {"/** @var The store */", NULL},
+        {"/* @var Repo */", NULL},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char src[1024];
+        snprintf(src, sizeof(src),
+                 "<?php\nnamespace App;\nuse Vendor\\Imported;\n"
+                 "class Repo { public function find($id) { return $id; } }\n"
+                 "class Other { public function find($id) { return $id; } }\n"
+                 "/** @template T of Repo */\n"
+                 "class C {\n    %s\n    private $r;\n"
+                 "    public function run() { return $this->r->find(1); }\n}\n",
+                 cases[i].comment);
+        CBMFileResult *r = extract_php(src);
+        ASSERT(r);
+        int row = find_resolved(r, "C.run", "find");
+        bool right = cases[i].want ? row >= 0 && strstr(r->resolved_calls.items[row].callee_qn,
+                                                        cases[i].want) != NULL
+                                   : row < 0;
+        if (!right) {
+            printf("  %s: %s\n", cases[i].comment,
+                   row >= 0 ? r->resolved_calls.items[row].callee_qn : "no row");
+            wrong++;
+        }
+        cbm_free_result(r);
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
 
 TEST(phplsp_narrow_instanceof) {
     const char *src =
@@ -805,6 +1029,39 @@ static char *phplsp_trait_users_source(int n) {
  * per-trait method index: 3.22 at 150 -> 300). Both sizes stay below the 256
  * top-level declarations the class-field walk visits (#2388), so every class
  * is flattened. */
+/* One class with many properties, each named by a comment and set in the
+ * constructor: twice as many cost about twice the steps. */
+TEST(phplsp_many_properties_work_is_linear) {
+    uint64_t work[2] = {0, 0};
+    for (int k = 0; k < 2; k++) {
+        int n = 500 << k;
+        size_t size = (size_t)n * 160 + 256;
+        char *src = malloc(size);
+        ASSERT_NOT_NULL(src);
+        size_t at = (size_t)snprintf(src, size, "<?php\nclass N { function m() {} }\nclass C {\n");
+        for (int i = 0; i < n; i++) {
+            at += (size_t)snprintf(src + at, size - at,
+                                   "    /** @var N */\n    private $p%d;\n    private N $t%d;\n"
+                                   "    private $c%d;\n",
+                                   i, i, i);
+        }
+        at += (size_t)snprintf(src + at, size - at, "    function __construct() {\n");
+        for (int i = 0; i < n; i++) {
+            at += (size_t)snprintf(src + at, size - at, "        $this->c%d = new N();\n", i);
+        }
+        snprintf(src + at, size - at, "    }\n}\n");
+        int hit = 0;
+        work[k] = phplsp_counted_work(src, &hit, NULL);
+        free(src);
+        ASSERT_FALSE(hit);
+    }
+    printf("    properties 1500 -> 3000: work %llu -> %llu\n", (unsigned long long)work[0],
+           (unsigned long long)work[1]);
+    ASSERT(work[0] > 0);
+    ASSERT(work[1] * 10 <= work[0] * 25); /* ratio <= 2.5 */
+    PASS();
+}
+
 TEST(phplsp_trait_flatten_work_is_linear_issue1265) {
     enum { N1 = 100, N2 = 200 };
     char *s1 = phplsp_trait_users_source(N1);
@@ -6112,6 +6369,11 @@ SUITE(php_lsp) {
     RUN_TEST(phplsp_constructor_property_promotion);
     RUN_TEST(phplsp_typed_property_declaration);
     RUN_TEST(phplsp_constructor_body_inference);
+    RUN_TEST(phplsp_constructor_new_types_property_issue953);
+    RUN_TEST(phplsp_constructor_new_needs_one_class_issue953);
+    RUN_TEST(phplsp_constructor_new_yields_to_other_assignments_issue953);
+    RUN_TEST(phplsp_property_var_comment_names_one_known_class_issue953);
+    RUN_TEST(phplsp_many_properties_work_is_linear);
     RUN_TEST(phplsp_narrow_instanceof);
     RUN_TEST(phplsp_narrow_assert_instanceof);
     RUN_TEST(phplsp_phpdoc_property_class_tag);

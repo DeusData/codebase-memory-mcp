@@ -299,6 +299,7 @@ static void cr_walk_def(cr_ctx_t *c, CBMDefinition *d) {
         cr_list(c, &facts->mixins);
         cr_str(c, &facts->mixin_kinds);
         cr_str(c, &facts->member_rules);
+        cr_str(c, &facts->php_fields);
     }
 }
 
@@ -394,6 +395,10 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
              sizeof(CBMVbCallReceiver));
     for (int i = 0; i < r->vb_call_receivers.count && r->vb_call_receivers.items; i++) {
         cr_str(c, &r->vb_call_receivers.items[i].receiver_type);
+    }
+    cr_array(c, (void **)&r->call_url_refs.items, r->call_url_refs.count, sizeof(CBMCallUrlRef));
+    for (int i = 0; i < r->call_url_refs.count && r->call_url_refs.items; i++) {
+        cr_str(c, &r->call_url_refs.items[i].url);
     }
     cr_array(c, (void **)&r->vb_usage_members.items, r->vb_usage_members.count,
              sizeof(CBMVbUsageMember));
@@ -518,6 +523,7 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
     cr_str(c, &r->error_msg);
     cr_str(c, &r->error_ranges);
     cr_str(c, &r->module_doc);
+    cr_str(c, &r->open_type_names);
     cr_array(c, (void **)&r->doc_links.items, r->doc_links.count, sizeof(CBMDocLink));
     for (int i = 0; i < r->doc_links.count && r->doc_links.items; i++) {
         cr_str(c, &r->doc_links.items[i].source_qn);
