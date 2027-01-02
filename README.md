@@ -1093,10 +1093,14 @@ shop-carts
   is first the code beside the way to other services.
 - `direction="inbound"` follows the callers the same way, back to the first one.
 - `callees_path_stops` names where the path could not go on: `not_indexed`,
-  `old_index` (built by an older version), `declared_only` (only the `.proto` of
-  the call is indexed), `function_not_found` (the link is older than the index) or
+  `old_index` (built by an older version), `busy` (its index is in use, try
+  again), `declared_only` (only the `.proto` of the call is indexed),
+  `function_not_found` (the link is older than the index), `ambiguous` (several
+  functions of that name in the file, and the link does not tell which) or
   `direction_unknown` (two proxies of one route). A call no project serves ends at
-  its route.
+  its route or channel.
+- At most 5,000 rows are walked. `callees_path_total_relation: gte` says that
+  there are more.
 - `cursor`, `edge_types`, `parameter_name`, `risk_labels`, `include_evidence` and
   `include_unresolved` do not go with this option.
 

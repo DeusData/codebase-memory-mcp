@@ -15,8 +15,11 @@ char *cbm_mcp_payload_to_str(yyjson_mut_doc *doc);
 /* The client gave the running request up. */
 bool cbm_mcp_request_cancelled(const cbm_mcp_server_t *srv);
 /* A read handle on the project's store that the caller closes; NULL when the
- * project is not indexed. */
-cbm_store_t *cbm_mcp_open_project_store(cbm_mcp_server_t *srv, const char *project);
+ * project is not indexed, or, with `*busy` (may be NULL) set, when its store is
+ * locked. */
+cbm_store_t *cbm_mcp_open_project_store(cbm_mcp_server_t *srv, const char *project, bool *busy);
+/* The store's last statement failed on a lock. */
+bool cbm_mcp_store_is_busy(cbm_store_t *store);
 /* The rule for test code that trace_path's include_tests and semantic_query's
  * order share. */
 bool cbm_mcp_node_is_test(const cbm_node_t *node);

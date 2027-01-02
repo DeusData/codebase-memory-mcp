@@ -3550,19 +3550,31 @@ static char *verify_project_indexed(cbm_store_t *store, const char *project) {
  * independently-owned request-scoped read handles, while resolve_store caches
  * one handle on the server. Direct-name lookup stays the fast path; the
  * existing internal-name fallback preserves legacy renamed databases. */
-cbm_store_t *cbm_mcp_open_project_store(cbm_mcp_server_t *srv, const char *project) {
+bool cbm_mcp_store_is_busy(cbm_store_t *store) {
+    int rc = sqlite3_errcode(cbm_store_get_db(store)) & 0xFF;
+    return rc == SQLITE_BUSY || rc == SQLITE_LOCKED;
+}
+
+cbm_store_t *cbm_mcp_open_project_store(cbm_mcp_server_t *srv, const char *project, bool *busy) {
     char path[CBM_SZ_1K];
     project_db_path(project, path, sizeof(path));
     cbm_store_t *store = path[0] ? cbm_store_open_path_query(path) : NULL;
+    /* A damaged file opens all the same (#3464): one that does not is locked. */
+    bool locked = !store && path[0] && cbm_file_exists(path);
     if (store) {
         cbm_project_t row = {0};
         if (cbm_store_get_project(store, project, &row) == CBM_STORE_OK) {
             cbm_project_free_fields(&row);
             return store;
         }
+        locked = cbm_mcp_store_is_busy(store);
         cbm_store_close(store);
     }
-    return resolve_store_fallback_scan(srv, project);
+    store = resolve_store_fallback_scan(srv, project);
+    if (busy) {
+        *busy = !store && locked;
+    }
+    return store;
 }
 
 typedef struct {
@@ -3847,13 +3859,13 @@ static char *handle_compare_graphs(cbm_mcp_server_t *server, const char *args) {
         return compare_graphs_error("cancelled", "compare_graphs cancelled for this request");
     }
 
-    cbm_store_t *base_store = cbm_mcp_open_project_store(server, base_project);
+    cbm_store_t *base_store = cbm_mcp_open_project_store(server, base_project, NULL);
     if (!base_store) {
         free(base_project);
         free(target_project);
         return compare_graphs_error("project_not_indexed", "base project is not indexed");
     }
-    cbm_store_t *target_store = cbm_mcp_open_project_store(server, target_project);
+    cbm_store_t *target_store = cbm_mcp_open_project_store(server, target_project, NULL);
     if (!target_store) {
         cbm_store_close(base_store);
         free(base_project);
@@ -13845,14 +13857,17 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
         return _res;
     }
 
-    char *not_indexed = verify_project_indexed(store, project);
-    if (not_indexed) {
+    bool follow = cbm_mcp_get_bool_arg(args, "follow_projects");
+    const char *refusal = follow ? cbm_trace_follow_refuses(args, mode) : NULL;
+    char *refused =
+        refusal ? cbm_mcp_text_result(refusal, true) : verify_project_indexed(store, project);
+    if (refused) {
         free(func_name);
         free(project);
         free(direction);
         free(mode);
         free(param_name);
-        return not_indexed;
+        return refused;
     }
 
     /* Pagination: decode + validate the resume cursor (if any) against the
@@ -14011,9 +14026,7 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
     bool trace_legacy_json = trace_format && strcmp(trace_format, "json") == 0;
     free(trace_format);
 
-    bool follow = cbm_mcp_get_bool_arg(args, "follow_projects");
     if (trace_ambiguous || follow) {
-        const char *refusal = follow ? cbm_trace_follow_refuses(args, mode) : NULL;
         const cbm_trace_follow_request_t request = {
             .function = func_name,
             .direction = direction,
@@ -14024,8 +14037,7 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
             .budget = output_budget_bytes,
             .include_tests = include_tests,
             .json = trace_legacy_json};
-        char *result = refusal ? cbm_mcp_text_result(refusal, true)
-                       : trace_ambiguous
+        char *result = trace_ambiguous
                            ? snippet_suggestions(func_name, nodes, node_count)
                            : cbm_trace_follow_answer(srv, store, nodes, node_count, &request);
         free(func_name);

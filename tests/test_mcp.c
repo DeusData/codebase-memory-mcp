@@ -13017,8 +13017,8 @@ TEST(tool_trace_follow_projects_goes_through_three_services) {
                                  "carts\n"
                                  "  6 4 5 CROSS_GRPC_CALLS .Add CartService/Add\n"
                                  "  7 5 6 CALLS .save\n"
-                                 "  8 6 7 HTTP_CALLS __route__/audit\n"
-                                 "  9 6 7 CALLS .writeRow\n"));
+                                 "  8 6 7 CALLS .writeRow\n"
+                                 "  9 6 7 HTTP_CALLS __route__/audit\n"));
     ASSERT_NULL(strstr(text, "fakeCart")); /* a test's implementation */
     ASSERT_NULL(strstr(text, "apis"));     /* the .proto beside the server */
     ASSERT_NULL(strstr(text, "_stops"));   /* so nothing is missing */
@@ -13264,20 +13264,411 @@ TEST(tool_trace_follow_projects_keeps_the_output_budget) {
     PASS();
 }
 
+/* Run SQL on one of the follow_projects stores: more nodes and edges. */
+static bool follow_sql(const mcp_search_cache_t *cache, const char *project, const char *sql) {
+    cbm_store_t *st = follow_open(cache, project);
+    bool ok = st && sqlite3_exec(cbm_store_get_db(st), sql, NULL, NULL, NULL) == SQLITE_OK;
+    if (st && !ok) {
+        printf("    %s: %s\n", project, sqlite3_errmsg(cbm_store_get_db(st)));
+    }
+    cbm_store_close(st);
+    return ok;
+}
+
+#define FOLLOW_NODE(project, label, name, qn, file)                                              \
+    "INSERT INTO nodes(project,label,name,qualified_name,file_path,properties) VALUES('" project \
+    "','" label "','" name "','" qn "','" file "','{}');"
+#define FOLLOW_EDGE(project, source, target, type, properties)                        \
+    "INSERT INTO edges(project,source_id,target_id,type,properties) SELECT '" project \
+    "',a.id,b.id,'" type "','" properties "' FROM nodes a, nodes b WHERE "            \
+    "a.qualified_name='" source "' AND b.qualified_name='" target "';"
+#define FOLLOW_LINK(project, function, file, path)                        \
+    "{\"target_project\":\"" project "\",\"target_function\":\"" function \
+    "\",\"target_file\":\"" file "\",\"url_path\":\"" path "\",\"transport\":\"GET\"}"
+
+/* Two functions of one name in one file: the route tells which one a call goes
+ * to and comes from. Without the edge back nothing does, and the path stops. */
+TEST(tool_trace_follow_projects_tells_same_names_apart_by_route) {
+    mcp_search_cache_t cache;
+    ASSERT_TRUE(follow_fixture(&cache));
+    ASSERT_TRUE(follow_sql(
+        &cache, "web",
+        FOLLOW_NODE("web", "Method", "get", "web.OrdersApi.get", "api.ts") FOLLOW_NODE(
+            "web", "Method", "get", "web.UsersApi.get",
+            "api.ts") FOLLOW_NODE("web", "Route", "/orders", "__route__GET__/orders", "")
+            FOLLOW_NODE("web", "Route", "/users", "__route__GET__/users", "") FOLLOW_EDGE(
+                "web", "web.OrdersApi.get", "__route__GET__/orders", "HTTP_CALLS", "{}")
+                FOLLOW_EDGE("web", "web.UsersApi.get", "__route__GET__/users", "HTTP_CALLS", "{}")
+                    FOLLOW_EDGE("web", "web.OrdersApi.get", "__route__GET__/orders",
+                                "CROSS_HTTP_CALLS",
+                                FOLLOW_LINK("carts", "get", "views.py", "/orders"))
+                        FOLLOW_EDGE("web", "web.UsersApi.get", "__route__GET__/users",
+                                    "CROSS_HTTP_CALLS",
+                                    FOLLOW_LINK("carts", "get", "views.py", "/users"))));
+    ASSERT_TRUE(follow_sql(
+        &cache, "carts",
+        FOLLOW_NODE("carts", "Method", "get", "carts.OrdersView.get", "views.py") FOLLOW_NODE(
+            "carts", "Method", "get", "carts.UsersView.get",
+            "views.py") FOLLOW_NODE("carts", "Route", "/orders", "__route__ANY__/orders", "")
+            FOLLOW_NODE("carts", "Route", "/users", "__route__ANY__/users", "") FOLLOW_EDGE(
+                "carts", "carts.OrdersView.get", "__route__ANY__/orders", "HANDLES", "{}")
+                FOLLOW_EDGE("carts", "carts.UsersView.get", "__route__ANY__/users", "HANDLES", "{}")
+                    FOLLOW_EDGE("carts", "carts.OrdersView.get", "__route__ANY__/orders",
+                                "CROSS_HTTP_CALLS", FOLLOW_LINK("web", "get", "api.ts", "/orders"))
+                        FOLLOW_EDGE("carts", "carts.UsersView.get", "__route__ANY__/users",
+                                    "CROSS_HTTP_CALLS",
+                                    FOLLOW_LINK("web", "get", "api.ts", "/users"))));
+    char *text = follow_trace("web", "web.OrdersApi.get", FOLLOW_OUT);
+    ASSERT_NOT_NULL(text);
+    ASSERT_NOT_NULL(strstr(text, " CROSS_HTTP_CALLS .OrdersView.get /orders\n"));
+    ASSERT_NULL(strstr(text, "UsersView"));
+    free(text);
+    text = follow_trace("carts", "carts.UsersView.get", ",\"direction\":\"inbound\"");
+    ASSERT_NOT_NULL(text);
+    ASSERT_NOT_NULL(strstr(text, " CROSS_HTTP_CALLS .UsersApi.get /users\n"));
+    ASSERT_NULL(strstr(text, "OrdersApi"));
+    free(text);
+
+    ASSERT_TRUE(follow_sql(&cache, "carts",
+                           "DELETE FROM edges WHERE type = 'CROSS_HTTP_CALLS' AND source_id IN "
+                           "(SELECT id FROM nodes WHERE name = 'get');"));
+    text = follow_trace("web", "web.OrdersApi.get", FOLLOW_OUT);
+    ASSERT_NOT_NULL(text);
+    ASSERT_NOT_NULL(strstr(text, "callees_path_total: 0\n"));
+    ASSERT_NOT_NULL(strstr(text, "  0 carts get ambiguous\n"));
+    free(text);
+    ASSERT_TRUE(mcp_search_cache_close(&cache));
+    PASS();
+}
+
+/* Every call has a row or a stop, also one that DATA_FLOWS does not lead on:
+ * gRPC, GraphQL and tRPC, a channel, and a route only a test serves. */
+TEST(tool_trace_follow_projects_no_call_ends_unseen) {
+    mcp_search_cache_t cache;
+    ASSERT_TRUE(follow_fixture(&cache));
+    ASSERT_TRUE(follow_sql(
+        &cache, "web",
+        FOLLOW_NODE("web", "Function", "order", "web.order", "order.go")
+            FOLLOW_NODE("web", "Function", "Create", "web.proto.Create", "order.proto") FOLLOW_NODE(
+                "web", "Route", "OrderService/Create", "__route__grpc__OrderService/Create", "")
+                FOLLOW_EDGE("web", "web.order", "__route__grpc__OrderService/Create", "GRPC_CALLS",
+                            "{}")
+                    FOLLOW_EDGE("web", "web.proto.Create", "__route__grpc__OrderService/Create",
+                                "HANDLES", "{}")));
+    char *text = follow_trace("web", "order", FOLLOW_OUT);
+    ASSERT_NOT_NULL(text);
+    ASSERT_NOT_NULL(strstr(text, "  0 web Create declared_only\n"));
+    free(text);
+
+    ASSERT_TRUE(follow_sql(&cache, "web",
+                           FOLLOW_NODE("web", "Method", "Create", "web.Server.Create", "server.go")
+                               FOLLOW_EDGE("web", "web.Server.Create",
+                                           "__route__grpc__OrderService/Create", "HANDLES", "{}")));
+    text = follow_trace("web", "order", FOLLOW_OUT);
+    ASSERT_NOT_NULL(text);
+    ASSERT_NOT_NULL(strstr(text, "callees_path_total: 1\n"));
+    ASSERT_NOT_NULL(strstr(text, "  1 1 0 GRPC_CALLS .Server.Create OrderService/Create\n"));
+    ASSERT_NULL(strstr(text, "declared_only"));
+    free(text);
+    text = follow_trace("web", "web.Server.Create", ",\"direction\":\"inbound\"");
+    ASSERT_NOT_NULL(text);
+    ASSERT_NOT_NULL(strstr(text, "callers_path_total: 1\n"));
+    ASSERT_NOT_NULL(strstr(text, "  1 1 0 GRPC_CALLS .order OrderService/Create\n"));
+    free(text);
+
+    ASSERT_TRUE(follow_sql(
+        &cache, "web",
+        FOLLOW_NODE("web", "Function", "publish", "web.publish",
+                    "bus.py") FOLLOW_NODE("web", "Function", "heard", "web.heard", "bus.py")
+            FOLLOW_NODE("web", "Channel", "paid", "__channel__paid",
+                        "") FOLLOW_NODE("web", "Channel", "lost", "__channel__lost", "")
+                FOLLOW_NODE("web", "Function", "fake", "web.fake", "test_bus.py") FOLLOW_NODE(
+                    "web", "Route", "/mocked", "__route__GET__/mocked",
+                    "") FOLLOW_EDGE("web", "web.publish", "__channel__paid", "EMITS", "{}")
+                    FOLLOW_EDGE("web", "web.publish", "__channel__lost", "EMITS", "{}") FOLLOW_EDGE(
+                        "web", "web.publish", "__route__GET__/mocked", "HTTP_CALLS",
+                        "{}") FOLLOW_EDGE("web", "web.heard", "__channel__paid", "LISTENS_ON", "{}")
+                        FOLLOW_EDGE("web", "web.fake", "__route__GET__/mocked", "HANDLES", "{}")));
+    text = follow_trace("web", "publish", FOLLOW_OUT);
+    ASSERT_NOT_NULL(text);
+    ASSERT_NOT_NULL(strstr(text, "callees_path_total: 3\n"));
+    ASSERT_NOT_NULL(strstr(text, " EMITS .heard paid\n"));
+    ASSERT_NOT_NULL(strstr(text, " EMITS __channel__lost\n"));
+    ASSERT_NOT_NULL(strstr(text, " HTTP_CALLS __route__GET__/mocked\n"));
+    free(text);
+    ASSERT_TRUE(mcp_search_cache_close(&cache));
+    PASS();
+}
+
+/* The walk ends at 5,000 rows. The total says that there are more, and the hint
+ * does not promise that a higher limit shows them. */
+TEST(tool_trace_follow_projects_says_when_the_walk_is_cut) {
+    mcp_search_cache_t cache;
+    ASSERT_TRUE(follow_fixture(&cache));
+    ASSERT_TRUE(follow_sql(
+        &cache, "carts",
+        "WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 6000) "
+        "INSERT INTO nodes(project,label,name,qualified_name,file_path,properties) "
+        "SELECT 'carts','Function','c' || n,'carts.c' || n,'many.go','{}' FROM i;"
+        "INSERT INTO edges(project,source_id,target_id,type,properties) SELECT 'carts',a.id,b.id,"
+        "'CALLS','{}' FROM nodes a, nodes b WHERE a.file_path = 'many.go' AND b.name = "
+        "'writeRow';"));
+    static const char *const limits[] = {"", ",\"limit\":5000", ",\"format\":\"json\""};
+    for (int i = 0; i < 3; i++) {
+        char extra[128];
+        snprintf(extra, sizeof(extra), ",\"direction\":\"inbound\",\"max_output_tokens\":200000%s",
+                 limits[i]);
+        char *text = follow_trace("carts", "writeRow", extra);
+        ASSERT_NOT_NULL(text);
+        ASSERT_NOT_NULL(strstr(text, i == 2 ? "\"callers_path_total_relation\":\"gte\""
+                                            : "callers_path_total: 5000\n"
+                                              "callers_path_total_relation: gte\n"));
+        ASSERT_NOT_NULL(strstr(text, "truncated"));
+        ASSERT_NULL(strstr(text, "to see the whole path"));
+        ASSERT_NOT_NULL(strstr(text, "5000 rows"));
+        free(text);
+    }
+    char *text = follow_trace("web", "add_item", FOLLOW_OUT);
+    ASSERT_NOT_NULL(text);
+    ASSERT_NULL(strstr(text, "_total_relation"));
+    free(text);
+    ASSERT_TRUE(mcp_search_cache_close(&cache));
+    PASS();
+}
+
+/* A method reached as the declaration of an override, and later as a caller of
+ * its own, has all its callers in the path: which of the two comes first is the
+ * order of names. */
+TEST(tool_trace_follow_projects_inbound_does_not_depend_on_names) {
+    static const char *const helpers[] = {"web.b.helper", "web.A.helper"};
+    for (int i = 0; i < 2; i++) {
+        mcp_search_cache_t cache;
+        ASSERT_TRUE(follow_fixture(&cache));
+        char sql[4096];
+        snprintf(sql, sizeof(sql),
+                 FOLLOW_NODE("web", "Function", "T", "web.T",
+                             "t.py") FOLLOW_NODE("web", "Method", "save", "web.a.Impl.save", "a.py")
+                     FOLLOW_NODE("web", "Function", "helper", "%s", "b.py")
+                         FOLLOW_NODE("web", "Method", "save", "web.c.Base.save", "c.py")
+                             FOLLOW_NODE("web", "Method", "save", "web.d.Impl2.save", "d.py")
+                                 FOLLOW_EDGE("web", "web.a.Impl.save", "web.T", "CALLS", "{}")
+                                     FOLLOW_EDGE("web", "%s", "web.T", "CALLS", "{}")
+                                         FOLLOW_EDGE("web", "web.c.Base.save", "%s", "CALLS", "{}")
+                                             FOLLOW_EDGE("web", "web.a.Impl.save",
+                                                         "web.c.Base.save", "OVERRIDE", "{}")
+                                                 FOLLOW_EDGE("web", "web.d.Impl2.save",
+                                                             "web.c.Base.save", "CALLS",
+                                                             "{\"callee\":\"super().save\"}"),
+                 helpers[i], helpers[i], helpers[i]);
+        ASSERT_TRUE(follow_sql(&cache, "web", sql));
+        char *text = follow_trace("web", "T", ",\"direction\":\"inbound\"");
+        ASSERT_NOT_NULL(text);
+        ASSERT_NOT_NULL(strstr(text, "callers_path_total: 4\n"));
+        /* and the row shows the way that makes it a caller */
+        ASSERT_NOT_NULL(strstr(text, " CALLS .c.Base.save\n"));
+        ASSERT_NOT_NULL(strstr(text, " CALLS .d.Impl2.save\n"));
+        free(text);
+        ASSERT_TRUE(mcp_search_cache_close(&cache));
+    }
+    PASS();
+}
+
+typedef struct {
+    cbm_mcp_server_t *srv;
+    int opens;
+    int cancel_at; /* 0: never */
+} follow_opens_t;
+
+static void follow_count_open(void *ctx) {
+    follow_opens_t *opens = ctx;
+    if (++opens->opens == opens->cancel_at) {
+        (void)cbm_mcp_server_cancel_active(opens->srv);
+    }
+}
+
+/* How many stores one trace opens. */
+static int follow_opens(const char *project, const char *function, const char *extra,
+                        int cancel_at) {
+    char request[768];
+    snprintf(request, sizeof(request),
+             "{\"jsonrpc\":\"2.0\",\"id\":64,\"method\":\"tools/call\",\"params\":{\"name\":"
+             "\"trace_path\",\"arguments\":{\"function_name\":\"%s\",\"project\":\"%s\","
+             "\"follow_projects\":true%s}}}",
+             function, project, extra);
+    follow_opens_t opens = {.srv = cbm_mcp_server_new(NULL), .cancel_at = cancel_at};
+    cbm_store_query_first_access_hook_for_testing(follow_count_open, &opens);
+    char *resp = opens.srv ? cbm_mcp_server_handle(opens.srv, request) : NULL;
+    cbm_store_query_first_access_hook_for_testing(NULL, NULL);
+    free(resp);
+    cbm_mcp_server_free(opens.srv);
+    return opens.opens;
+}
+
+/* Both directions share the open stores, and a cancelled request opens no more
+ * of them for the other far ends of a row. */
+TEST(tool_trace_follow_projects_opens_each_store_once) {
+    mcp_search_cache_t cache;
+    ASSERT_TRUE(follow_fixture(&cache));
+    int out = follow_opens("edge", "GetCart", FOLLOW_OUT, 0);
+    int in = follow_opens("edge", "GetCart", ",\"direction\":\"inbound\"", 0);
+    int both = follow_opens("edge", "GetCart", ",\"direction\":\"both\"", 0);
+    ASSERT_GT(out, 1);
+    ASSERT_GT(in, 1);
+    ASSERT_LTE(both, 4); /* there are four */
+
+    const follow_edge_t calls = {"web", "format", "/cart/add", "HTTP_CALLS", NULL};
+    const follow_edge_t links = {
+        "web", "format", "/cart/add", "CROSS_HTTP_CALLS",
+        "gateway AddItem api.go;carts Add server.go;edge GetCart proxy.go"};
+    cbm_store_t *st = follow_open(&cache, "web");
+    ASSERT_NOT_NULL(st);
+    ASSERT_TRUE(follow_add_edge(st, &calls));
+    ASSERT_TRUE(follow_add_edge(st, &links));
+    cbm_store_close(st);
+    int all = follow_opens("web", "format", FOLLOW_OUT, 0);
+    ASSERT_EQ(all, 4);
+    ASSERT_EQ(follow_opens("web", "format", FOLLOW_OUT, 2), 2);
+    ASSERT_TRUE(mcp_search_cache_close(&cache));
+    PASS();
+}
+
+/* The rows the traces' statements read by going through a whole table, and how
+ * often a far end was looked up. */
+static struct {
+    int scanned;
+    int lookups;
+} g_follow_reads;
+
+static int follow_trace_reads(unsigned int type, void *ctx, void *stmt, void *unused) {
+    (void)ctx;
+    (void)unused;
+    if (type == SQLITE_TRACE_PROFILE) {
+        g_follow_reads.scanned +=
+            sqlite3_stmt_status((sqlite3_stmt *)stmt, SQLITE_STMTSTATUS_FULLSCAN_STEP, 1);
+        const char *sql = sqlite3_sql((sqlite3_stmt *)stmt);
+        g_follow_reads.lookups += sql && strstr(sql, "n.file_path = ") ? 1 : 0;
+    }
+    return 0;
+}
+
+static int follow_install_reads(sqlite3 *db, const char **error, const void *api) {
+    (void)error;
+    (void)api;
+    return sqlite3_trace_v2(db, SQLITE_TRACE_PROFILE, follow_trace_reads, NULL);
+}
+
+/* A far end is looked up once and by an index, however large its project is. */
+TEST(tool_trace_follow_projects_looks_far_ends_up_by_index) {
+    mcp_search_cache_t cache;
+    ASSERT_TRUE(follow_fixture(&cache));
+    ASSERT_TRUE(follow_sql(
+        &cache, "gateway",
+        "WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 3000) "
+        "INSERT INTO nodes(project,label,name,qualified_name,file_path,properties) "
+        "SELECT 'gateway','Function','c' || n,'gateway.c' || n,'f' || n || '.go','{}' FROM i;"));
+    g_follow_reads.scanned = 0;
+    g_follow_reads.lookups = 0;
+    ASSERT_EQ(sqlite3_auto_extension((void (*)(void))follow_install_reads), SQLITE_OK);
+    char *text = follow_trace("web", "add_item", FOLLOW_OUT ",\"depth\":1");
+    (void)sqlite3_cancel_auto_extension((void (*)(void))follow_install_reads);
+    ASSERT_NOT_NULL(text);
+    ASSERT_NOT_NULL(strstr(text, " CROSS_HTTP_CALLS .AddItem "));
+    free(text);
+    printf("    scanned %d, lookups %d\n", g_follow_reads.scanned, g_follow_reads.lookups);
+    ASSERT_LT(g_follow_reads.scanned, 100);
+    ASSERT_EQ(g_follow_reads.lookups, 1);
+    ASSERT_TRUE(mcp_search_cache_close(&cache));
+    PASS();
+}
+
+/* A store that another process holds is there: trying again helps, indexing it
+ * does not. */
+TEST(tool_trace_follow_projects_tells_a_busy_store_from_a_missing_one) {
+    mcp_search_cache_t cache;
+    ASSERT_TRUE(follow_fixture(&cache));
+    cbm_store_t *st = follow_open(&cache, "gateway");
+    ASSERT_NOT_NULL(st);
+    ASSERT_EQ(sqlite3_exec(cbm_store_get_db(st), "PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE;",
+                           NULL, NULL, NULL),
+              SQLITE_OK);
+    char *text = follow_trace("web", "add_item", FOLLOW_OUT);
+    (void)sqlite3_exec(cbm_store_get_db(st), "ROLLBACK", NULL, NULL, NULL);
+    cbm_store_close(st);
+    ASSERT_NOT_NULL(text);
+    ASSERT_NOT_NULL(strstr(text, "  0 gateway AddItem busy\n"));
+    ASSERT_NOT_NULL(strstr(text, "try again"));
+    ASSERT_NULL(strstr(text, "index_repository"));
+    free(text);
+    ASSERT_TRUE(mcp_search_cache_close(&cache));
+    PASS();
+}
+
+/* Many stops give way before the first row does. */
+TEST(tool_trace_follow_projects_cuts_stops_before_rows) {
+    mcp_search_cache_t cache;
+    ASSERT_TRUE(follow_fixture(&cache));
+    ASSERT_TRUE(follow_sql(
+        &cache, "carts",
+        "WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 300) "
+        "UPDATE edges SET properties = (SELECT json_object('targets', json_group_array("
+        "json_object('target_project', 'gone' || n, 'target_function', 'caller' || n, "
+        "'target_file', 'a.go'))) FROM i) WHERE type = 'CROSS_GRPC_CALLS' AND source_id = "
+        "(SELECT id FROM nodes WHERE name = 'Add');"
+        "WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 5) "
+        "INSERT INTO nodes(project,label,name,qualified_name,file_path,properties) "
+        "SELECT 'carts','Function','local' || n,'carts.local' || n,'near.go','{}' FROM i;"
+        "INSERT INTO edges(project,source_id,target_id,type,properties) SELECT 'carts',a.id,b.id,"
+        "'CALLS','{}' FROM nodes a, nodes b WHERE a.file_path = 'near.go' AND b.name = 'Add' "
+        "AND b.label = 'Method';"));
+    static const char *const formats[] = {"", ",\"format\":\"json\""};
+    for (int f = 0; f < 2; f++) {
+        char extra[128];
+        snprintf(extra, sizeof(extra), ",\"direction\":\"inbound\",\"max_output_tokens\":1000%s",
+                 formats[f]);
+        char *text = follow_trace("carts", "Add", extra);
+        ASSERT_NOT_NULL(text);
+        ASSERT_LTE((int)strlen(text), 4000);
+        for (int n = 1; n <= 5; n++) {
+            char name[32];
+            snprintf(name, sizeof(name), ".local%d", n);
+            ASSERT_NOT_NULL(strstr(text, name));
+        }
+        ASSERT_NOT_NULL(strstr(text, "not_indexed"));
+        ASSERT_NOT_NULL(strstr(text, f ? "\"callers_path_stops_total\":300"
+                                       : "callers_path_stops_total: 300\n"));
+        ASSERT_NOT_NULL(strstr(text, "output_budget"));
+        free(text);
+    }
+    ASSERT_TRUE(mcp_search_cache_close(&cache));
+    PASS();
+}
+
 /* Options that belong to a trace of one project are refused, not ignored; the
  * option switched off is the trace without it. */
 TEST(tool_trace_follow_projects_refuses_what_it_does_not_do) {
-    static const char *const refused[] = {
-        ",\"mode\":\"calls\"",   ",\"edge_types\":[\"CALLS\"]",
-        ",\"cursor\":\"c1\"",    ",\"include_evidence\":true",
-        ",\"risk_labels\":true", ",\"include_unresolved\":true",
-        ",\"mode\":\"cross_service\",\"parameter_name\":\"id\""};
+    static const char mode[] =
+        "follow_projects follows calls between services: use it with mode=cross_service";
+    static const char option[] =
+        "follow_projects does not take cursor, edge_types, parameter_name, risk_labels, "
+        "include_evidence or include_unresolved: raise limit for more rows, or leave "
+        "follow_projects out";
+    static const struct {
+        const char *extra;
+        const char *text;
+    } refused[] = {{",\"mode\":\"calls\"", mode},
+                   {",\"mode\":\"data_flow\",\"parameter_name\":\"id\"", mode},
+                   {",\"edge_types\":[\"CALLS\"]", option},
+                   {",\"cursor\":\"c1\"", option},
+                   {",\"include_evidence\":true", option},
+                   {",\"risk_labels\":true", option},
+                   {",\"include_unresolved\":true", option},
+                   {",\"mode\":\"cross_service\",\"parameter_name\":\"id\"", option}};
     mcp_search_cache_t cache;
     ASSERT_TRUE(follow_fixture(&cache));
     for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
-        char *text = follow_trace("web", "add_item", refused[i]);
+        char *text = follow_trace("web", "add_item", refused[i].extra);
         ASSERT_NOT_NULL(text);
-        ASSERT_NULL(strstr(text, "callees_path"));
+        ASSERT_STR_EQ(text, refused[i].text);
         free(text);
     }
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
@@ -37256,6 +37647,14 @@ SUITE(mcp) {
     RUN_TEST(tool_trace_follow_projects_names_where_it_stops);
     RUN_TEST(tool_trace_follow_projects_counts_depth_and_limit_over_the_path);
     RUN_TEST(tool_trace_follow_projects_keeps_the_output_budget);
+    RUN_TEST(tool_trace_follow_projects_tells_same_names_apart_by_route);
+    RUN_TEST(tool_trace_follow_projects_no_call_ends_unseen);
+    RUN_TEST(tool_trace_follow_projects_says_when_the_walk_is_cut);
+    RUN_TEST(tool_trace_follow_projects_inbound_does_not_depend_on_names);
+    RUN_TEST(tool_trace_follow_projects_opens_each_store_once);
+    RUN_TEST(tool_trace_follow_projects_looks_far_ends_up_by_index);
+    RUN_TEST(tool_trace_follow_projects_tells_a_busy_store_from_a_missing_one);
+    RUN_TEST(tool_trace_follow_projects_cuts_stops_before_rows);
     RUN_TEST(tool_trace_follow_projects_refuses_what_it_does_not_do);
     RUN_TEST(tool_trace_path_possible_callees_stay_apart_from_calls);
     RUN_TEST(tool_trace_path_possible_callees_follow_the_hierarchy);
