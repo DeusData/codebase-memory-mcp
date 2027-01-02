@@ -756,8 +756,12 @@ static bool julia_call_is_definition_head(TSNode node) {
         const char *kind = ts_node_type(parent);
         if (strcmp(kind, "assignment") == 0 || strcmp(kind, "function_definition") == 0 ||
             strcmp(kind, "short_function_definition") == 0) {
-            return ts_node_named_child_count(parent) > 0 &&
-                   call_node_contains(ts_node_named_child(parent, 0), node);
+            TSNode head = ts_node_named_child(parent, 0);
+            if (strcmp(kind, "assignment") == 0 && !ts_node_is_null(head) &&
+                strcmp(ts_node_type(head), "index_expression") == 0) {
+                return false;
+            }
+            return call_node_contains(head, node);
         }
     }
     return false;

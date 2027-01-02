@@ -44865,6 +44865,43 @@ TEST(pipeline_imports_multi_symbol_edges) {
     PASS();
 }
 
+TEST(pipeline_julia_indexed_assignment_calls) {
+    const char *files[] = {"update.jl"};
+    const char *contents[] = {"pick() = 1\n"
+                              "replacement() = 2\n"
+                              "function update(cells)\n"
+                              "    cells[pick()] = replacement()\n"
+                              "end\n"};
+    ASSERT_EQ(setup_lang_repo(files, contents, 1), 0);
+    char db[512];
+    snprintf(db, sizeof(db), "%s/test.db", g_lang_tmpdir);
+    cbm_pipeline_t *p = cbm_pipeline_new(g_lang_tmpdir, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+
+    cbm_store_t *s = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(s);
+    const char *names[] = {"update", "pick", "replacement"};
+    int64_t ids[3];
+    for (int i = 0; i < 3; i++) {
+        cbm_node_t *nodes = NULL;
+        int count = 0;
+        ASSERT_EQ(cbm_store_find_nodes_by_name(s, cbm_pipeline_project_name(p), names[i], &nodes,
+                                               &count), CBM_STORE_OK);
+        ASSERT_EQ(count, 1);
+        ids[i] = nodes[0].id;
+        cbm_store_free_nodes(nodes, count);
+    }
+    ASSERT_EQ(pipeline_has_calls_edge(s, ids[0], ids[1]), 1);
+    ASSERT_EQ(pipeline_has_calls_edge(s, ids[0], ids[2]), 1);
+    ASSERT_EQ(pipeline_has_calls_edge(s, ids[1], ids[1]), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    teardown_lang_repo();
+    PASS();
+}
+
 TEST(pipeline_go_cross_package_call) {
     /* Port of TestGoCrossPackageCallViaImport */
     const char *files[] = {"main.go", "svc/handler.go"};
@@ -66554,6 +66591,7 @@ SUITE(pipeline_b) {
 /* Third slice of the pipeline suite, split at the ~50%-runtime boundary of
  * pipeline_b so each slice stays well under ~200s on Windows ASan shards. */
 SUITE(pipeline_c) {
+    RUN_TEST(pipeline_julia_indexed_assignment_calls);
     RUN_TEST(pipeline_python_base_type_checking_reimport_is_matched_by_position);
     RUN_TEST(pipeline_python_base_type_checking_reimport_is_matched_by_position_parallel);
     RUN_TEST(pipeline_python_base_type_checking_import_dropped_from_the_list);
