@@ -50,6 +50,10 @@ typedef struct {
     const char *enclosing_func_qn;
     const char *enclosing_class_qn; /* NULL outside class body */
     const char *enclosing_parent_qn; /* parent class QN (for parent::), or NULL */
+    bool found_elsewhere; /* the last php_find_method() needed another file's parents or
+                             traits (php_hit_elsewhere) */
+    bool this_untyped; /* in a method of a class inside a method, where `$this` is an
+                          object of a class without a name here */
     const char *module_qn;
 
     /* Output: resolved calls accumulate here. */
@@ -183,6 +187,11 @@ typedef struct CBMPHPCrossRegistry {
     const char **func_fqn_keys;
     const char **func_fqn_qns;
     uint32_t func_fqn_mask;
+    /* "<type QN>\n<property>" -> the property's type as CBMDefTypeFacts.php_fields spells
+     * it: what a type declares for its readers in other types. */
+    const char **field_keys;
+    const char **field_types;
+    uint32_t field_mask;
 } CBMPHPCrossRegistry;
 
 /* Build the shared PHP cross-registry from all project defs (filtering to

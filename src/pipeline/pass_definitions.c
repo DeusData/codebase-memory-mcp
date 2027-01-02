@@ -549,6 +549,9 @@ static void process_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def, const
                                             def->label, lang, module_prefix_len, is_test);
             cbm_registry_note_stem_owner(ctx->registry, def->qualified_name, ctx->project_name,
                                          def_rel, lang);
+            if (def->extra_props && cbm_props_have(def->extra_props, CBM_PROP_SHARED_MEMBER)) {
+                cbm_registry_note_shared_member(ctx->registry, def->qualified_name);
+            }
         }
         if (def->qn_sig_off) {
             cbm_registry_set_swift_signature(ctx->registry, def->qualified_name,

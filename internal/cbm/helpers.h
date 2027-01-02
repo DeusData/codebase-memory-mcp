@@ -372,6 +372,10 @@ bool cbm_is_call_site(CBMLanguage lang, TSNode node, const char **call_types);
  * turning their children into class methods. Shared by definition and unified
  * walks so TS/TSX scope attribution cannot drift. */
 bool cbm_is_namespace_scope_kind(CBMLanguage lang, const char *kind);
+/* The QN segments a C++ namespace_definition's `name` text opens: `a::b` and
+ * `a::inline b` are `a.b`, as `namespace a { namespace b {} }` spells it. A
+ * name without "::" is returned as it is. */
+char *cbm_cpp_namespace_segments(CBMArena *a, char *name);
 /* OCaml module_binding: its module_name child (null node otherwise). */
 TSNode cbm_ocaml_module_binding_name(CBMLanguage lang, TSNode node);
 
@@ -506,5 +510,13 @@ char *cbm_fqn_folder(CBMArena *a, const char *project, const char *rel_dir);
  * client-side URLs built from template literals share the canonical parameter
  * shape that server-side route paths already use. NULL when empty/oversized. */
 const char *cbm_template_string_text(CBMArena *a, TSNode node, const char *source);
+
+/* The path FastAPI serves for a registration on a router with its own prefix:
+ * `router = APIRouter(prefix="/users")` and `@router.get("/{id}")` give
+ * "/users/{id}" (#678). `call` is the registering call, `path` the path it
+ * names, or NULL when no path was read from it; an empty string argument then
+ * stands for the prefix itself. Returns `path` when the router has no prefix or
+ * the source does not state it as a plain string. */
+const char *cbm_py_router_route_path(CBMExtractCtx *ctx, TSNode call, const char *path);
 
 #endif // CBM_HELPERS_H

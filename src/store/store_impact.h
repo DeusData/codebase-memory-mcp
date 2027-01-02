@@ -58,6 +58,8 @@ typedef struct {
     const char *via_edge;       /* edge type from the parent; NULL for a seed */
     const char *qualified_name; /* owned by the walk */
     const char *label;          /* owned by the walk */
+    const char *name;           /* as the source writes it, owned by the walk; a qualified name
+                                 * can end in more: `LIMIT#macro`, `init#a.go:1` */
 } cbm_impact_hit_t;
 
 /* Open a walk. The policy is copied. CBM_STORE_ERR on a missing store, project

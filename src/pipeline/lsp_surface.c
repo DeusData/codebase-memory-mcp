@@ -147,8 +147,17 @@
  * its parameters a call may leave out. A version-20 row has neither: a call in
  * an edited file to a member that an unchanged file's type inherits through a
  * using would lose the target a full index gives, and one that a default value
- * completes would too; it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 21 };
+ * completes would too; it must be re-extracted.
+ * 22: a JS/TS row names in "shared" the object members of CBM_PROP_SHARED_MEMBER
+ * (cbm.h), and their definitions carry "sm". A version-21 row has neither: a call
+ * in an edited file would find such a member of an unchanged file by its name; it
+ * must be re-extracted.
+ * 23: "emb" of a PHP type holds the full names of its bases (`\App\Base`), and "fd"
+ * the types of the properties other types can read. A version-22 row holds the
+ * bases as their file spells them and no properties: a call in an edited file on
+ * an inherited property, or through a parent that an import of that file names,
+ * would miss the target a full index gives; it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 23 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
@@ -737,6 +746,47 @@ const char *cbm_lsp_surface_go_interface_decline(const char *old_json, const cha
     cbm_ht_free(after);
     yyjson_doc_free(old_doc);
     yyjson_doc_free(new_doc);
+    return why;
+}
+
+/* Whether a PHP type of the old row has property types ("fd") that the new row (`after`;
+ * NULL: the file is gone) has otherwise or not at all. */
+static bool surface_php_properties_changed(yyjson_doc *old_doc, const CBMHashTable *after) {
+    yyjson_arr_iter it = yyjson_arr_iter_with(yyjson_obj_get(yyjson_doc_get_root(old_doc), "lsp"));
+    for (yyjson_val *d = yyjson_arr_iter_next(&it); d; d = yyjson_arr_iter_next(&it)) {
+        const char *qn = yyjson_get_str(yyjson_obj_get(d, "qn"));
+        yyjson_val *was = yyjson_obj_get(d, "fd");
+        yyjson_val *now = after && qn ? (yyjson_val *)cbm_ht_get(after, qn) : NULL;
+        if (now ? !yyjson_equals(was, yyjson_obj_get(now, "fd")) : yyjson_is_str(was)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *cbm_lsp_surface_php_property_decline(const char *const *old_json,
+                                                 const char *const *new_json, int count) {
+    char lang[CBM_SZ_32];
+    int written = snprintf(lang, sizeof(lang), "\"lang\":%d,", (int)CBM_LANG_PHP);
+    const char *why = written > 0 && (size_t)written < sizeof(lang) ? NULL : "php_language_key";
+    for (int i = 0; i < count && !why; i++) {
+        if (!old_json[i] || !strstr(old_json[i], lang)) {
+            continue;
+        }
+        yyjson_doc *was = yyjson_read(old_json[i], strlen(old_json[i]), 0);
+        yyjson_doc *now = new_json[i] ? yyjson_read(new_json[i], strlen(new_json[i]), 0) : NULL;
+        CBMHashTable *after = now ? surface_defs_by_qn(now) : NULL;
+        if (!was || (new_json[i] && !now)) {
+            why = "surface_row_unreadable";
+        } else if (now && !after) {
+            why = "alloc";
+        } else if (surface_php_properties_changed(was, after)) {
+            why = "php_property_type_changed";
+        }
+        cbm_ht_free(after);
+        yyjson_doc_free(was);
+        yyjson_doc_free(now);
+    }
     return why;
 }
 
@@ -1451,6 +1501,9 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         add_str_or_null(doc, o, "mx", d->mixin_refs);
         yyjson_mut_obj_add_bool(doc, o, "gt", d->is_getter);
         yyjson_mut_obj_add_bool(doc, o, "st", d->is_setter);
+        if (d->shared_member) {
+            yyjson_mut_obj_add_bool(doc, o, "sm", true);
+        }
         if (d->type_params) {
             yyjson_mut_obj_add_str(doc, o, "tp", d->type_params);
         }
@@ -1594,6 +1647,23 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         yyjson_mut_obj_add_val(doc, root, "http", http);
     }
 
+    /* #1147: likewise the URLs of a JS/TS constant (CBM_PROP_URL_CONSTANTS),
+     * which the client calls of its importers are made of. */
+    yyjson_mut_val *urls = NULL;
+    for (int i = 0; result && i < result->defs.count; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        for (const char **kv = d->extra_props; kv && kv[0] && kv[SKIP_ONE]; kv += PAIR_LEN) {
+            if (strcmp(kv[0], CBM_PROP_URL_CONSTANTS) == 0 && d->qualified_name) {
+                urls = urls ? urls : yyjson_mut_arr(doc);
+                yyjson_mut_arr_add_str(doc, urls, d->qualified_name);
+                yyjson_mut_arr_add_str(doc, urls, kv[SKIP_ONE]);
+            }
+        }
+    }
+    if (urls) {
+        yyjson_mut_obj_add_val(doc, root, "urls", urls);
+    }
+
     /* A generated Go or Python client's proto service keys the Route of every
      * call made through it (emit_grpc_edge, cbm_pipeline_emit_grpc_stub), so a
      * changed proto package changes edges of other files
@@ -1628,6 +1698,20 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
     }
     if (grpc) {
         yyjson_mut_obj_add_val(doc, root, "grpc", grpc);
+    }
+
+    /* The members that no lookup by name finds: when they change, so does what files
+     * with no edge into this one find (cbm_lsp_surface_key_changed). */
+    yyjson_mut_val *shared = NULL;
+    for (int i = 0; result && i < result->defs.count; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        if (d->extra_props && cbm_props_have(d->extra_props, CBM_PROP_SHARED_MEMBER)) {
+            shared = shared ? shared : yyjson_mut_arr(doc);
+            yyjson_mut_arr_add_str(doc, shared, d->qualified_name);
+        }
+    }
+    if (shared) {
+        yyjson_mut_obj_add_val(doc, root, "shared", shared);
     }
 
     /* The doc-link scope (doclink.h): what other files' doc-comment
@@ -2041,6 +2125,7 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->member_rules = arena_str_or_null(arena, yyjson_obj_get(o, "mr"));
         d->is_getter = yyjson_get_bool(yyjson_obj_get(o, "gt"));
         d->is_setter = yyjson_get_bool(yyjson_obj_get(o, "st"));
+        d->shared_member = yyjson_get_bool(yyjson_obj_get(o, "sm"));
         if (!d->qualified_name || !d->short_name || !d->label) {
             /* A def the writer could not have produced: qn/sn/label are
              * unconditionally present in build_lsp_def output. Corrupt row. */

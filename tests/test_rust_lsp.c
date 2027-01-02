@@ -7173,6 +7173,67 @@ TEST(rustlsp_cargo_qn_root_is_external) {
     PASS();
 }
 
+/* Every form a dependency is written in, and the sections around them. */
+TEST(rustlsp_cargo_reads_every_dependency_form) {
+    CBMArena a;
+    cbm_arena_init(&a);
+    const char *toml = "[package]\n"
+                       "name = \"my-app\"\n"
+                       "[features]\n"
+                       "default = [\"a\",\n"
+                       "  \"b\"]\n"
+                       "extra = [\"[x]\"]\n"
+                       "[[bench]]\n"
+                       "name = \"speed\"\n"
+                       "# a comment [before] it\n"
+                       "[dependencies]\n"
+                       "plain = \"1\"\n"
+                       "table = { version = \"1\", features = [\n"
+                       "  \"f\",\n"
+                       "] }\n"
+                       "inherited = { workspace = true }\n"
+                       "dotted.workspace = true\n"
+                       "local.path = \"crates/local\"\n"
+                       "renamed = { package = \"other-name\", version = \"2\" }\n"
+                       "[dependencies.own-table]\n"
+                       "version = \"1\"\n"
+                       "[dependencies.own-path]\n"
+                       "path = \"crates/own-path\"\n"
+                       "[dev-dependencies.dev-table]\n"
+                       "version = \"1\"\n"
+                       "[dev-dependencies]\n"
+                       "dev-plain = \"1\"\n"
+                       "[build-dependencies]\n"
+                       "build-plain = \"1\"\n"
+                       "[target.'cfg(unix)'.dependencies]\n"
+                       "unix-only = \"1\"\n"
+                       "[workspace.dependencies]\n"
+                       "ws-dep = \"1\"\n";
+    CBMCargoManifest m;
+    cbm_cargo_parse(&a, toml, (int)strlen(toml), &m);
+    static const char *const external[] = {
+        "plain.x",     "table.x",     "inherited.x",   "dotted.x",    "renamed.x", "own_table.x",
+        "dev_table.x", "dev_plain.x", "build_plain.x", "unix_only.x", "ws_dep.x"};
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(external) / sizeof(external[0]); i++) {
+        if (!cbm_cargo_qn_root_is_external(&m, external[i])) {
+            printf("  not external: %s\n", external[i]);
+            wrong++;
+        }
+    }
+    static const char *const own[] = {"my_app.x", "local.x", "own_path.x", "a.x",
+                                      "b.x",      "speed.x", "f.x",        "other_name.x"};
+    for (size_t i = 0; i < sizeof(own) / sizeof(own[0]); i++) {
+        if (cbm_cargo_qn_root_is_external(&m, own[i])) {
+            printf("  external: %s\n", own[i]);
+            wrong++;
+        }
+    }
+    cbm_arena_destroy(&a);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 TEST(rustlsp_partial_cargo_parses_workspace) {
     CBMArena a; cbm_arena_init(&a);
     const char *toml =
@@ -7621,6 +7682,90 @@ TEST(rustlsp_extra_rustdoc_handles_malformed) {
     PASS();
 }
 
+/* A method that a trait gives a body runs for every type that implements the trait: its
+ * `self` and its `Self` are the trait, and everything else in it has its own type. */
+TEST(rustlsp_bodies_of_a_trait_are_walked) {
+    static const struct {
+        const char *caller;
+        const char *callee; /* NULL: no row that draws an edge to a method */
+    } want[] = {
+        {".Draw.outline", ".Draw.edge"},
+        {".Draw.cleared", ".Draw.blank"},
+        {".Draw.on_parameter", ".Job.describe"},
+        {".Draw.on_local", ".Job.describe"},
+        {".Draw.on_pair", ".Draw.edge"}, /* through a method that returns `Self` */
+        {".Draw.on_unknown", NULL},
+        {".Sketch.hint", ".Job.describe"},
+        {".Circle.area", ".Circle.edge"}, /* an impl after the trait keeps its own self */
+        {"main.after", ".Job.describe"},
+    };
+    CBMFileResult *r = extract_rust(
+        "pub struct Config;\n"
+        "impl Config { pub fn describe(&self) -> u32 { 1 } }\n"
+        "pub struct Job;\n"
+        "impl Job { pub fn describe(&self) -> u32 { 2 } pub fn make() -> Job { Job } }\n"
+        "pub trait Draw {\n"
+        "    fn edge(&self) -> u32;\n"
+        "    fn blank() -> u32 { 0 }\n"
+        "    fn pair(&self) -> Self where Self: Sized;\n"
+        "    fn outline(&self) -> u32 { self.edge() }\n"
+        "    fn cleared(&self) -> u32 { Self::blank() }\n"
+        "    fn on_parameter(&self, job: &Job) -> u32 { job.describe() }\n"
+        "    fn on_local(&self) -> u32 { let job = Job::make(); job.describe() }\n"
+        "    fn on_pair(&self) -> u32 where Self: Sized { self.pair().edge() }\n"
+        "    fn on_unknown(&self) -> u32 { stray().describe() }\n"
+        "}\n"
+        "pub mod inner {\n"
+        "    pub trait Sketch { fn hint(&self, job: &Job) -> u32 { job.describe() } }\n"
+        "}\n"
+        "pub struct Circle;\n"
+        "impl Circle { pub fn edge(&self) -> u32 { 3 } pub fn area(&self) -> u32 { self.edge() } "
+        "}\n"
+        "pub fn after(job: &Job) -> u32 { job.describe() }\n");
+    ASSERT_NOT_NULL(r);
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        bool found = want[i].callee
+                         ? find_confident(&r->resolved_calls, want[i].caller, want[i].callee) >= 0
+                         : find_confident(&r->resolved_calls, want[i].caller, ".describe") < 0;
+        if (!found) {
+            printf("  %s -> %s\n", want[i].caller, want[i].callee ? want[i].callee : "(none)");
+            wrong++;
+        }
+    }
+    cbm_free_result(r);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* `any(is_big)` has no closure to take the element type it knows: that type is no hint
+ * for the closure of a later function. */
+TEST(rustlsp_closure_hint_ends_with_its_function) {
+    CBMFileResult *r =
+        extract_rust("pub struct Alpha;\n"
+                     "impl Alpha { pub fn describe(&self) -> u32 { 1 } }\n"
+                     "pub struct Beta;\n"
+                     "impl Beta { pub fn describe(&self) -> u32 { 2 } }\n"
+                     "pub fn is_big(b: &Beta) -> bool { true }\n"
+                     "pub fn with_alpha(f: impl Fn(&Alpha) -> u32) -> u32 { f(&Alpha) }\n"
+                     "pub fn by_path(v: Vec<Beta>) -> bool { v.iter().any(is_big) }\n"
+                     "pub fn later() -> u32 { with_alpha(|s| s.describe()) }\n"
+                     "pub trait Scan {\n"
+                     "    fn by_trait(&self, v: Vec<Beta>) -> bool { v.iter().any(is_big) }\n"
+                     "}\n"
+                     "pub fn after_trait() -> u32 { with_alpha(|s| s.describe()) }\n"
+                     "pub fn in_place(v: Vec<Beta>) -> bool { v.iter().any(|b| b.describe() > 1) }\n");
+    ASSERT_NOT_NULL(r);
+    int later = find_confident(&r->resolved_calls, "later", ".Beta.describe");
+    int after_trait = find_confident(&r->resolved_calls, "after_trait", ".Beta.describe");
+    int in_place = find_confident(&r->resolved_calls, "in_place", ".Beta.describe");
+    cbm_free_result(r);
+    ASSERT_LT(later, 0);
+    ASSERT_LT(after_trait, 0);
+    ASSERT_GTE(in_place, 0);
+    PASS();
+}
+
 /* ── C: real-world idiom corpus (compressed) ──────────────── */
 /*
  * RUST_LSP_FOLLOWUP §C asks for a real-corpus harness. The shell
@@ -7737,7 +7882,132 @@ TEST(rustlsp_followup_b_pathological_no_hang) {
     cbm_free_result(r); PASS();
 }
 
+#include "lsp/lsp_work.h"
+
+static int rust_field_rows(const CBMFileResult *r, const char *target) {
+    int n = 0;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *row = &r->resolved_calls.items[i];
+        n += row->kind == CBM_RESOLVED_FIELD_REFERENCE && strstr(row->callee_qn, target);
+    }
+    return n;
+}
+
+/* Each link of a chain reads its type from the one before it: every link is read once,
+ * whatever stands between the fields. */
+TEST(rustlsp_chain_is_read_once) {
+    enum { SHORT = 50, TIMES = 4, CAP = 8192 };
+    static const struct {
+        const char *open;
+        const char *link;
+        int typed; /* the chain keeps its type to the end */
+    } shapes[] = {{"", ".p", 1},    {"", ".r?", 1},  {"(", ".p)", 1},
+                  {"", ".v[0]", 1}, {"", ".m()", 1}, {"", ".w().await", 0}};
+    int failed = 0;
+    for (size_t shape = 0; shape < sizeof(shapes) / sizeof(shapes[0]); shape++) {
+        uint64_t work[2];
+        int rows = 0;
+        for (int i = 0; i < 2; i++) {
+            char src[CAP];
+            const int links = i ? SHORT * TIMES : SHORT;
+            int pos = snprintf(src, sizeof(src),
+                               "struct S { p: Box<S>, r: Option<Box<S>>, v: Vec<S>, x: i32 }\n"
+                               "impl S { fn m(&self) -> &S { self } async fn w(&self) -> &S { self } }\n"
+                               "fn f(s: &S) -> i32 {\n    ");
+            for (int k = 0; k < links; k++) {
+                pos += snprintf(src + pos, sizeof(src) - (size_t)pos, "%s", shapes[shape].open);
+            }
+            pos += snprintf(src + pos, sizeof(src) - (size_t)pos, "s");
+            for (int k = 0; k < links; k++) {
+                pos += snprintf(src + pos, sizeof(src) - (size_t)pos, "%s", shapes[shape].link);
+            }
+            (void)snprintf(src + pos, sizeof(src) - (size_t)pos, ".x\n}\n");
+            (void)cbm_lsp_work_take();
+            CBMFileResult *r = extract_rust(src);
+            work[i] = cbm_lsp_work_take();
+            ASSERT_NOT_NULL(r);
+            rows = rust_field_rows(r, "S.x");
+            cbm_free_result(r);
+        }
+        printf("    chain of `%s%s`: %d links work=%llu, %d links work=%llu\n", shapes[shape].open,
+               shapes[shape].link, SHORT, (unsigned long long)work[0], SHORT * TIMES,
+               (unsigned long long)work[1]);
+        failed += rows < shapes[shape].typed || work[1] >= work[0] * (TIMES + 2);
+    }
+    ASSERT_EQ(failed, 0);
+    PASS();
+}
+
+/* A value that stands inside another one (the end of a block, an arm, an element, an
+ * argument) is read from every level around it, so only so many levels deep. */
+TEST(rustlsp_value_inside_a_value_stays_in_bounds) {
+    enum { SHORT = 40, TIMES = 3, CAP = 8192 };
+    static const struct {
+        const char *open;
+        const char *close;
+    } shapes[] = {{"{", "}.p"},
+                  {"{ let q = 1; ", "}.p"},
+                  {"(match s { _ => ", "}).p"},
+                  {"(if c { ", "} else { s }).p"},
+                  {"(", ", 1).0.p"},
+                  {"[", "][0].p"},
+                  {"Box::new(", ").p"}};
+    int failed = 0;
+    for (size_t shape = 0; shape < sizeof(shapes) / sizeof(shapes[0]); shape++) {
+        uint64_t work[2];
+        int near = 0;
+        for (int i = 0; i < 2; i++) {
+            char src[CAP];
+            const int levels = i ? SHORT * TIMES : SHORT;
+            int pos = snprintf(src, sizeof(src),
+                               "struct S { p: Box<S>, x: i32 }\n"
+                               "fn g(s: &S, c: bool) -> i32 { %ss%s.x }\n"
+                               "fn f(s: &S, c: bool) -> i32 {\n    ",
+                               shapes[shape].open, shapes[shape].close);
+            for (int k = 0; k < levels; k++) {
+                pos += snprintf(src + pos, sizeof(src) - (size_t)pos, "%s", shapes[shape].open);
+            }
+            pos += snprintf(src + pos, sizeof(src) - (size_t)pos, "s");
+            for (int k = 0; k < levels; k++) {
+                pos += snprintf(src + pos, sizeof(src) - (size_t)pos, "%s", shapes[shape].close);
+            }
+            (void)snprintf(src + pos, sizeof(src) - (size_t)pos, ".x\n}\n");
+            (void)cbm_lsp_work_take();
+            CBMFileResult *r = extract_rust(src);
+            work[i] = cbm_lsp_work_take();
+            ASSERT_NOT_NULL(r);
+            near = rust_field_rows(r, "S.x");
+            cbm_free_result(r);
+        }
+        printf("    `%ss%s`: %d levels work=%llu, %d levels work=%llu, rows=%d\n",
+               shapes[shape].open, shapes[shape].close, SHORT, (unsigned long long)work[0],
+               SHORT * TIMES, (unsigned long long)work[1], near);
+        failed += near < 1 || work[1] >= work[0] * (TIMES + 3);
+    }
+    ASSERT_EQ(failed, 0);
+    PASS();
+}
+
+/* A pattern names its fields once, however often the match around it is evaluated. */
+TEST(rustlsp_pattern_fields_are_published_once) {
+    CBMFileResult *r = extract_rust("struct P { a: Q }\nstruct Q { b: R }\nstruct R { c: i32 }\n"
+                                    "fn f(v: P) -> i32 {\n"
+                                    "    (match v {\n        P { a } => a,\n    }).b.c\n}\n");
+    ASSERT_NOT_NULL(r);
+    int a = rust_field_rows(r, "P.a");
+    int b = rust_field_rows(r, "Q.b");
+    int c = rust_field_rows(r, "R.c");
+    cbm_free_result(r);
+    ASSERT_EQ(a, 1);
+    ASSERT_EQ(b, 1);
+    ASSERT_EQ(c, 1);
+    PASS();
+}
+
 void suite_rust_lsp(void) {
+    RUN_TEST(rustlsp_chain_is_read_once);
+    RUN_TEST(rustlsp_value_inside_a_value_stays_in_bounds);
+    RUN_TEST(rustlsp_pattern_fields_are_published_once);
     /* Free function dispatch */
     RUN_TEST(rustlsp_free_function_call);
     RUN_TEST(rustlsp_two_free_functions);
@@ -8361,6 +8631,7 @@ void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_partial_hrtb_stripped);
     RUN_TEST(rustlsp_partial_cargo_parses_simple);
     RUN_TEST(rustlsp_cargo_qn_root_is_external);
+    RUN_TEST(rustlsp_cargo_reads_every_dependency_form);
     RUN_TEST(rustlsp_partial_cargo_parses_workspace);
     RUN_TEST(rustlsp_partial_cargo_handles_comments_and_quirks);
     RUN_TEST(rustlsp_partial_chalk_lite_clone_bound);
@@ -8369,6 +8640,8 @@ void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_partial_chalk_lite_where_clause);
     RUN_TEST(rustlsp_partial_hm_multi_var);
     RUN_TEST(rustlsp_partial_hm_tuple_return);
+    RUN_TEST(rustlsp_bodies_of_a_trait_are_walked);
+    RUN_TEST(rustlsp_closure_hint_ends_with_its_function);
 
     /* FOLLOWUP C: real-world idiom corpus */
     RUN_TEST(rustlsp_followup_c_real_world_idioms);
