@@ -4886,6 +4886,7 @@ typedef struct {
 struct cbm_python_imports {
     CBMArena arena;
     CBM_DYN_ARRAY(python_import_t) items;
+    CBM_DYN_ARRAY(const cbm_gbuf_edge_t *) moved; /* the edges to take out */
 };
 
 cbm_python_imports_t *cbm_python_imports_new(void) {
@@ -4899,6 +4900,7 @@ cbm_python_imports_t *cbm_python_imports_new(void) {
 void cbm_python_imports_free(cbm_python_imports_t *t) {
     if (t) {
         cbm_da_free(&t->items);
+        cbm_da_free(&t->moved);
         cbm_arena_destroy(&t->arena);
         cbm_free(CBM_MEM_CLASS_OTHER, t);
     }
@@ -4942,12 +4944,12 @@ void cbm_python_imports_answer(const cbm_pipeline_ctx_t *ctx, const CBMTypeRegis
     for (int i = 0; t && reg && i < t->items.count; i++) {
         python_import_t *one = &t->items.items[i];
         const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(ctx->gbuf, one->target_id);
-        const char *qn =
-            target ? cbm_registry_lookup_export(reg, target->qualified_name, one->member) : NULL;
-        char own[CBM_SZ_512];
-        if (target && !qn) { /* the package or module may define it itself */
-            int n = snprintf(own, sizeof(own), "%s.%s", target->qualified_name, one->member);
-            qn = n < (int)sizeof(own) ? own : NULL;
+        if (!target) {
+            continue;
+        }
+        const char *qn = cbm_registry_lookup_export(reg, target->qualified_name, one->member);
+        if (!qn) { /* the package or module may define it itself */
+            qn = cbm_arena_sprintf(&t->arena, "%s.%s", target->qualified_name, one->member);
         }
         const cbm_gbuf_node_t *def = qn ? cbm_gbuf_find_named_by_qn(ctx->gbuf, qn) : NULL;
         if (def && import_targetable_label(def->label) && strcmp(def->label, "Module") != 0 &&
@@ -4959,7 +4961,6 @@ void cbm_python_imports_answer(const cbm_pipeline_ctx_t *ctx, const CBMTypeRegis
 
 void cbm_python_imports_apply(const cbm_pipeline_ctx_t *ctx) {
     cbm_python_imports_t *t = ctx->python_imports;
-    CBM_DYN_ARRAY(const cbm_gbuf_edge_t *) moved = {0};
     /* The notes have the order of a file's edges: each search goes on from the
      * edge before. */
     int at = 0;
@@ -4982,11 +4983,12 @@ void cbm_python_imports_apply(const cbm_pipeline_ctx_t *ctx) {
         }
         if (old && cbm_gbuf_insert_edge(ctx->gbuf, one->source_id, one->def_id, "IMPORTS",
                                         one->props) > 0) {
-            cbm_da_push(&moved, old);
+            cbm_da_push(&t->moved, old);
         }
     }
-    (void)cbm_gbuf_delete_edges(ctx->gbuf, moved.items, moved.count);
-    cbm_da_free(&moved);
+    if (t) {
+        (void)cbm_gbuf_delete_edges(ctx->gbuf, t->moved.items, t->moved.count);
+    }
 }
 
 void cbm_pipeline_insert_import_edge(const cbm_pipeline_ctx_t *ctx, const char *rel,
