@@ -678,7 +678,9 @@ static const cbm_gbuf_node_t *sem_literal_type_node(const cbm_pipeline_ctx_t *ct
         cbm_resolution_t res =
             cbm_registry_resolve_base(ctx->registry, type->name, scope->module_qn, scope->imp_keys,
                                       scope->imp_vals, scope->imp_count, scope->lang);
-        if (res.qualified_name && res.strategy && strcmp(res.strategy, "import_map") == 0) {
+        /* The registry's label: an interface and a value of one name share the node. */
+        if (res.qualified_name && res.strategy && strcmp(res.strategy, "import_map") == 0 &&
+            cbm_label_is_type_like(cbm_registry_label_of(ctx->registry, res.qualified_name))) {
             node = cbm_gbuf_find_by_qn(ctx->gbuf, res.qualified_name);
         }
     }
@@ -699,7 +701,7 @@ static const cbm_gbuf_node_t *sem_literal_type_node(const cbm_pipeline_ctx_t *ct
             node = NULL;
         }
     }
-    return node && cbm_label_is_type_like(node->label) ? node : NULL;
+    return node;
 }
 
 /* The types and filters of `from` into `to`. False without memory. */

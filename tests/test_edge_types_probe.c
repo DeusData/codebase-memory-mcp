@@ -1221,6 +1221,12 @@ TEST(override_ts_literal_of_helpers_and_bases) {
          ET_TYPES "const a: /* which */ Store = " ET_SAVE ";\n"
                   "const b: Omit<Store, /* not this */ 'load' /* but that */> = " ET_SAVE ";\n"
                   "const c: Store /* or nothing */ | null = " ET_SAVE ";\n"},
+        {"twin.ts", "export interface Twin { save(): void }\nexport const Twin = { make() {} };\n"},
+        {"twins.ts",
+         "import { Twin } from './twin';\nconst a: Twin = " ET_SAVE ";\n"
+         "export interface Row { load(): void }\n"
+         "export function Row(): Row { return { load() {} }; }\n"
+         "const Box = 1;\ninterface Box { open(): void }\nconst b: Box = { open() {} };\n"},
         {"quotes.ts",
          "interface Q { 'save-all'(): void; save(): void }\n"
          "const a: Pick<Q, 'save-all' | \"save\"> = { 'save-all'() {}, 'save': () => {} };\n"
@@ -1243,6 +1249,9 @@ TEST(override_ts_literal_of_helpers_and_bases) {
         {"comments.ts", "save", "store.ts", "save"},
         {"quotes.ts", "'save-all'", "quotes.ts", "'save-all'"},
         {"quotes.ts", "'save'", "quotes.ts", "save"},
+        {"twins.ts", "save", "twin.ts", "save"},
+        {"twins.ts", "load", "twins.ts", "load"},
+        {"twins.ts", "open", "twins.ts", "open"},
         {"values.ts", "save", "store.ts", "save"},
         {"values.ts", "save", "store.ts", "save"},
     };
