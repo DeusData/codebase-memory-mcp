@@ -2092,7 +2092,9 @@ static const CBMType *cs_unwrap_nullable(const CBMType *t) {
     return t;
 }
 
-/* The receiver and the name of `x.M` or `x?.M`; either may be null. True for `x?.M`. */
+/* The receiver and the name of `x.M` or `x?.M`; either may be null. True for `x?.M`, whose
+ * receiver is a value: reading its text as the name of a type is wrong, and for every link
+ * of a long chain it costs a copy of the whole text before it, several times. */
 static bool cs_access_parts(TSNode access, TSNode *receiver, TSNode *name) {
     bool conditional = strcmp(ts_node_type(access), "conditional_access_expression") == 0;
     *receiver = conditional ? cbm_csharp_null_conditional_receiver(access)
@@ -2662,7 +2664,7 @@ static const CBMType *cs_eval_invocation_type(CSLSPContext *ctx, TSNode call) {
 static const CBMType *cs_eval_member_access_type(CSLSPContext *ctx, TSNode node) {
     TSNode obj;
     TSNode name;
-    (void)cs_access_parts(node, &obj, &name);
+    bool conditional = cs_access_parts(node, &obj, &name);
     if (ts_node_is_null(obj) || ts_node_is_null(name))
         return cbm_type_unknown();
     char *fname = cs_node_text(ctx, name);
@@ -2671,7 +2673,7 @@ static const CBMType *cs_eval_member_access_type(CSLSPContext *ctx, TSNode node)
     fname = cs_strip_generic_args(ctx->arena, fname);
 
     /* If obj is a type identifier → static member access */
-    char *obj_text = cs_node_text(ctx, obj);
+    char *obj_text = conditional ? NULL : cs_node_text(ctx, obj);
     if (obj_text && !cs_starts_with_variable(ctx, obj_text)) {
         const char *type_qn = cs_resolve_type_name(ctx, obj_text);
         if (type_qn && cs_lookup_type_qn(ctx, type_qn)) {
@@ -3452,7 +3454,7 @@ static void cs_resolve_invocation(CSLSPContext *ctx, TSNode call) {
         char *bare = cs_strip_generic_args(ctx->arena, mname);
 
         /* Static member call: receiver is a type identifier. */
-        char *recv_text = ts_node_is_null(recv) ? NULL : cs_node_text(ctx, recv);
+        char *recv_text = conditional || ts_node_is_null(recv) ? NULL : cs_node_text(ctx, recv);
         if (recv_text && !cs_starts_with_variable(ctx, recv_text)) {
             const char *type_qn = cs_resolve_type_name(ctx, recv_text);
             if (type_qn && cs_lookup_type_qn(ctx, type_qn)) {

@@ -46452,6 +46452,7 @@ static const char *const cs_cond_contents[] = {
     "    public void Cast(object o) { (o as Node)?.Run(); }\n"
     "    public void Other(Tool t) { t?.Run(); }\n    public void Own() { this?.Member(); }\n"
     "    public void Name() { Logger?.Log(); }\n    public void Extension() { _n?.Show(); }\n"
+    "    private Lost Sink;\n    public void Foreign() { Sink?.Log(); }\n"
     "    public void Value() { _n?.Count.Twice(); }\n"
     "    public void Nullable() { var c = _n?.Count; c.OrZero(); }\n"
     "    public void Group() { (_n?.Count).OrZero(); }\n"
@@ -46535,6 +46536,8 @@ static void cs_probe_cond_usages(cbm_store_t *s, const char *proj, bool *out) {
             *out = false;
         }
     }
+    /* a field of an unknown type is not the class of its name */
+    *out = *out && count_calls_with(s, proj, ".Foreign", ".Sink.Log", "cs_static_typed") == 0;
 }
 
 TEST(pipeline_csharp_null_conditional_receiver_is_used) {
