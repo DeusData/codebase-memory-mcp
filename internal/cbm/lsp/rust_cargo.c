@@ -11,7 +11,9 @@
  */
 
 #include "rust_cargo.h"
+#include "../resolve_stats.h"
 #include <stdbool.h>
+#include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 
@@ -144,20 +146,35 @@ static int parse_dep_entry(CBMArena* a, const char* s, int len, int from,
     if (from >= len || s[from] == '[') return from;
     const char* key = NULL;
     from = parse_key(a, s, len, from, &key);
+    /* A dotted key names the dependency before its first dot:
+     * `x.workspace = true`, `x.path = "../x"`. */
+    const char* dotted = NULL;
+    if (from < len && s[from] == '.') {
+        from = parse_key(a, s, len, from + 1, &dotted);
+    }
     from = skip_ws_and_comment(s, len, from);
     if (from < len && s[from] == '=') {
         from++;
         from = skip_ws_and_comment(s, len, from);
     }
     const char* path_val = NULL;
-    if (from < len && s[from] == '{') {
-        /* Inline table — scan for `path = "..."`. */
+    if (dotted) {
+        if (strcmp(dotted, "path") == 0) {
+            from = parse_string(a, s, len, from, &path_val);
+        } else {
+            from = skip_value(s, len, from);
+        }
+    } else if (from < len && s[from] == '{') {
+        /* Inline table — scan for `path = "..."`, within the table's own
+         * bounds (a `features = [` array may run over lines). */
+        int end = skip_value(s, len, from);
         int depth = 1;
         from++;
-        while (from < len && depth > 0) {
+        while (from < end && depth > 0) {
             from = skip_ws_and_comment(s, len, from);
-            if (from >= len) break;
+            if (from >= end) break;
             char c = s[from];
+            if (c == '\n' || c == '\r') { from++; continue; }
             if (c == '}') { depth--; from++; continue; }
             if (c == ',') { from++; continue; }
             /* sub-key */
@@ -174,6 +191,7 @@ static int parse_dep_entry(CBMArena* a, const char* s, int len, int from,
                 from = skip_value(s, len, from);
             }
         }
+        from = end;
     } else {
         from = skip_value(s, len, from);
     }
@@ -249,6 +267,46 @@ static int parse_workspace_kv(CBMArena* a, const char* s, int len, int from,
     return from;
 }
 
+/* Whether `section` is a table of dependencies: `dependencies`,
+ * `dev-dependencies`, `build-dependencies`, `workspace.dependencies`, or one
+ * of them for a target (`target.'cfg(unix)'.dependencies`). */
+static bool cargo_deps_table(const char* section, size_t n) {
+    static const char* const tables[] = {"dependencies", "dev-dependencies",
+        "build-dependencies"};
+    for (size_t i = 0; i < sizeof(tables) / sizeof(tables[0]); i++) {
+        size_t t = strlen(tables[i]);
+        if (n == t && strncmp(section, tables[i], t) == 0) return true;
+        if (n > t && section[n - t - 1] == '.' && strncmp(section + n - t, tables[i], t) == 0 &&
+            (strncmp(section, "target.", 7) == 0 || strncmp(section, "workspace.", 10) == 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* `[dependencies.x]`: the dependency `x` of a table of its own, or NULL. */
+static const char* cargo_deps_subtable(const char* section) {
+    const char* dot = strrchr(section, '.');
+    return dot && dot[1] && cargo_deps_table(section, (size_t)(dot - section)) ? dot + 1 : NULL;
+}
+
+/* One `key = value` of a section that is not read, the value whole (a
+ * multi-line array too); at least the rest of the line. */
+static int skip_kv(CBMArena* a, const char* s, int len, int from) {
+    int start = from;
+    const char* key = NULL;
+    from = parse_key(a, s, len, from, &key);
+    while (from < len && s[from] == '.') from = parse_key(a, s, len, from + 1, &key);
+    from = skip_ws_and_comment(s, len, from);
+    if (from < len && s[from] == '=') {
+        from = skip_value(s, len, from + 1);
+    }
+    if (from == start) {
+        while (from < len && s[from] != '\n') from++;
+    }
+    return from;
+}
+
 void cbm_cargo_parse(CBMArena* arena, const char* src, int src_len,
     CBMCargoManifest* out) {
     if (!arena || !src || !out) return;
@@ -258,6 +316,7 @@ void cbm_cargo_parse(CBMArena* arena, const char* src, int src_len,
     int from = 0;
     /* Default: pre-header content treated as [package]. */
     const char* section = "package";
+    int sub_dep = -1; /* the entry of the current `[dependencies.x]` table */
 
     while (from < src_len) {
         from = skip_ws_and_comment(src, src_len, from);
@@ -266,6 +325,13 @@ void cbm_cargo_parse(CBMArena* arena, const char* src, int src_len,
             const char* hdr = NULL;
             from = parse_section(arena, src, src_len, from, &hdr);
             section = hdr ? hdr : "";
+            const char* sub = cargo_deps_subtable(section);
+            sub_dep = -1;
+            if (sub && out->dep_count < CBM_CARGO_MAX_DEPS) {
+                out->deps[out->dep_count].name = sub;
+                out->deps[out->dep_count].path = NULL;
+                sub_dep = out->dep_count++;
+            }
             continue;
         }
         if (!section) {
@@ -276,16 +342,23 @@ void cbm_cargo_parse(CBMArena* arena, const char* src, int src_len,
             from = parse_package_kv(arena, src, src_len, from, out);
         } else if (strcmp(section, "workspace") == 0) {
             from = parse_workspace_kv(arena, src, src_len, from, out);
-        } else if (strcmp(section, "dependencies") == 0 ||
-                   strcmp(section, "dev-dependencies") == 0 ||
-                   strcmp(section, "build-dependencies") == 0 ||
-                   strcmp(section, "workspace.dependencies") == 0) {
+        } else if (cargo_deps_table(section, strlen(section))) {
             from = parse_dep_entry(arena, src, src_len, from, out);
-        } else {
-            /* Section we don't care about — skip the line. */
-            while (from < src_len && src[from] != '\n' && src[from] != '[') {
-                from++;
+        } else if (cargo_deps_subtable(section)) {
+            /* `[dependencies.x]`: its `path` is the dependency's */
+            const char* key = NULL;
+            int kv = parse_key(arena, src, src_len, from, &key);
+            kv = skip_ws_and_comment(src, src_len, kv);
+            if (key && strcmp(key, "path") == 0 && kv < src_len && src[kv] == '=' && sub_dep >= 0) {
+                /* beyond the limit the table was not added: nothing to set */
+                kv = skip_ws_and_comment(src, src_len, kv + 1);
+                from = parse_string(arena, src, src_len, kv, &out->deps[sub_dep].path);
+            } else {
+                from = skip_kv(arena, src, src_len, from);
             }
+        } else {
+            /* A section we do not read: whole values, arrays over lines too. */
+            from = skip_kv(arena, src, src_len, from);
         }
     }
 }
@@ -362,6 +435,18 @@ static bool cargo_is_own_crate(const CBMCargoManifest *m, const char *qn, size_t
     return true;
 }
 
+/* A crate name in code has `_` where its manifest may have `-`. */
+static bool cargo_name_equals(const char *name, const char *code, size_t len) {
+    for (size_t k = 0; k < len; k++) {
+        char a = name[k] == '-' ? '_' : name[k];
+        char b = code[k] == '-' ? '_' : code[k];
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool cbm_cargo_qn_root_is_external(const CBMCargoManifest* m, const char* qn) {
     if (!qn || !*qn) return false;
     /* `::std::path::x` canonicalises to `.std.path.x`: the leading separator
@@ -384,7 +469,7 @@ bool cbm_cargo_qn_root_is_external(const CBMCargoManifest* m, const char* qn) {
     bool declared = false;
     for (int i = 0; i < m->dep_count; i++) {
         const char* n = m->deps[i].name;
-        if (n && strlen(n) == len && memcmp(n, qn, len) == 0) {
+        if (n && strlen(n) == len && cargo_name_equals(n, qn, len)) {
             /* A path dependency (`cargo = { path = "" }` in cargo's own
              * [workspace.dependencies]) is source the index holds only when
              * its path stays inside the indexed tree; `path = "../other"` is
@@ -398,6 +483,83 @@ bool cbm_cargo_qn_root_is_external(const CBMCargoManifest* m, const char* qn) {
     /* Workspace members are the project's own code (they have graph nodes), so
      * only declared dependencies count as external here. */
     return declared;
+}
+
+/* `a` against `len` bytes of `b`, with `-` and `_` alike. */
+static int cargo_name_cmp(const char *a, const char *b, size_t len) {
+    for (size_t k = 0; k < len; k++) {
+        unsigned char x = (unsigned char)(a[k] == '-' ? '_' : a[k]);
+        unsigned char y = (unsigned char)(b[k] == '-' ? '_' : b[k]);
+        if (x != y || !x) {
+            return x < y ? -1 : x > y ? 1 : 0;
+        }
+    }
+    return a[len] ? 1 : 0;
+}
+
+/* Is `len` bytes of `name` a registry dependency of the member whose
+ * directory holds the module `caller`? The dependencies are sorted by name
+ * (cbm_cargo_index_member_deps): only the run of that name is looked at. */
+static bool cargo_member_dep_in(const CBMCargoManifest *m, const char *name, size_t len,
+                                const char *caller) {
+    if (!m || !caller || !len || !m->member_dep_count) {
+        return false;
+    }
+    int lo = 0;
+    int hi = m->member_dep_count;
+    while (lo < hi) {
+        cbm_resolve_stats_add(CBM_RESOLVE_STAT_CARGO_DEP_STEPS, 1);
+        int mid = lo + (hi - lo) / 2;
+        if (cargo_name_cmp(m->member_deps[mid].name, name, len) < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    for (int i = lo; i < m->member_dep_count; i++) {
+        cbm_resolve_stats_add(CBM_RESOLVE_STAT_CARGO_DEP_STEPS, 1);
+        if (cargo_name_cmp(m->member_deps[i].name, name, len) != 0) {
+            break;
+        }
+        const char *dir = m->member_deps[i].path; /* the member's module */
+        size_t dir_len = dir ? strlen(dir) : 0;
+        if (dir_len && strncmp(caller, dir, dir_len) == 0 && caller[dir_len] == '.') {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool cbm_cargo_qn_root_is_external_in(const CBMCargoManifest *m, const char *qn,
+                                      const char *caller) {
+    if (cbm_cargo_qn_root_is_external(m, qn)) {
+        return true;
+    }
+    if (!m || !qn) {
+        return false;
+    }
+    const char *root = qn[0] == '.' ? qn + 1 : qn;
+    const char *dot = strchr(root, '.');
+    return dot && cargo_member_dep_in(m, root, (size_t)(dot - root), caller);
+}
+
+static int cargo_dep_sort_cmp(const void *a, const void *b) {
+    const CBMCargoDep *x = a;
+    const CBMCargoDep *y = b;
+    int c = cargo_name_cmp(x->name, y->name, strlen(y->name));
+    return c ? c : strcmp(x->path ? x->path : "", y->path ? y->path : "");
+}
+
+void cbm_cargo_index_member_deps(CBMCargoManifest *m) {
+    if (m && m->member_dep_count > 1) {
+        qsort(m->member_deps, (size_t)m->member_dep_count, sizeof(*m->member_deps),
+              cargo_dep_sort_cmp);
+    }
+}
+
+bool cbm_cargo_is_known_dep_in(const CBMCargoManifest *m, const char *head, const char *caller) {
+    return cbm_cargo_is_known_dep(m, head) ||
+           (head && cargo_member_dep_in(m, head, strlen(head), caller));
 }
 
 const CBMCargoMember* cbm_cargo_find_member(const CBMCargoManifest* m,

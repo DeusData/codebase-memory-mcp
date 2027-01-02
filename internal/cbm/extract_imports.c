@@ -4260,7 +4260,9 @@ static void parse_dart_imports(CBMExtractCtx *ctx) {
         if (find_first_descendant_of(node, "string_literal", &uri)) {
             char *path = strip_quotes(a, cbm_node_text(a, uri, ctx->source));
             if (path && path[0]) {
-                CBMImport imp = {.local_name = path_last(a, path), .module_path = path};
+                CBMImport imp = {.local_name = path_last(a, path),
+                                 .module_path = path,
+                                 .start_byte = ts_node_start_byte(node)};
                 cbm_imports_push(&ctx->result->imports, a, imp);
             }
         }

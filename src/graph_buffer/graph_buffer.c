@@ -2120,6 +2120,10 @@ int cbm_gbuf_node_set_properties_json_mark_unchanged(cbm_gbuf_node_t *node, cons
     return 0;
 }
 
+const char *cbm_gbuf_project(const cbm_gbuf_t *gb) {
+    return gb ? gb->project : NULL;
+}
+
 const cbm_gbuf_node_t *cbm_gbuf_find_by_qn(const cbm_gbuf_t *gb, const char *qn) {
     if (!gb || !qn) {
         return NULL;
@@ -2473,6 +2477,12 @@ int cbm_gbuf_delete_edgeless(cbm_gbuf_t *gb, const char *label) {
     int n = gbuf_delete_untouched(gb, label, list.items, true);
     cbm_free(CBM_MEM_CLASS_GBUF_INDEX, list.items);
     return n;
+}
+
+void cbm_gbuf_set_file_path(cbm_gbuf_t *gb, int64_t id, const char *file_path) {
+    if (gb && id > 0 && id < gb->by_id_cap && gb->by_id[id]) {
+        gb->by_id[id]->file_path = (char *)gb_intern(gb, file_path ? file_path : "");
+    }
 }
 
 int cbm_gbuf_load_from_db(cbm_gbuf_t *gb, const char *db_path, const char *project) {

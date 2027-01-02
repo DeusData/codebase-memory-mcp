@@ -294,6 +294,91 @@ TEST(scope_facts_surface_round_trip) {
     PASS();
 }
 
+static const char SF_DART[] =
+    "@A()\nlibrary;\nimport 'x.dart' as p show A, B hide C;\nimport 'y.dart' if (dart.library.io) "
+    "'z.dart';\n"
+    "export \"src/e.dart\" hide D;\npart 'part.dart';\n\n"
+    "class Foo {\n  Foo(this.f, int Function() mk) : g = mk();\n  Foo.named();\n"
+    "  factory Foo.of() = Foo.named;\n  static int count() => 1;\n  int get size => 1;\n"
+    "  int f = 0, g = 1;\n}\nint one = 1, two = 2;\nint get three => 3;\nvoid run() {\n"
+    "  p.make();\n  p.A.of(1);\n  q.make();\n  Foo.named();\n  const Foo<int>.named();\n  "
+    "run();\n}\n"
+    "typedef F = int Function();\nfinal each = [for (final it in <F>[]) it()];\n"
+    "extension on Foo {\n  void tail() {}\n}\nset late(void Function() cb) => cb();\n";
+
+/* Dart's top level, and the names its calls are written with. The stored row
+ * gives back all but the SHADOW and QREF events. */
+TEST(scope_facts_dart_directives_declarations_and_calls) {
+    CBMFileResult *r = sf_extract(SF_DART, CBM_LANG_DART, "lib/a.dart");
+    ASSERT_NOT_NULL(r);
+    static const struct {
+        uint8_t kind;
+        const char *name; /* NULL: a second or later event without one */
+        const char *qual;
+        uint8_t flags;
+    } want[] = {
+        {CBM_SCOPE_INCLUDE, "p+A,B,-C,", NULL, 0},
+        {CBM_SCOPE_INCLUDE, "-D,", NULL, CBM_SCOPE_REEXPORT},
+        {CBM_SCOPE_PART, "part.dart", NULL, 0},
+        {CBM_SCOPE_MEMBER, "named", "Foo", 0},
+        {CBM_SCOPE_MEMBER, "of", "Foo", 0},
+        {CBM_SCOPE_MEMBER, "count", "Foo", CBM_SCOPE_STATIC},
+        {CBM_SCOPE_MEMBER, "tail", "extension", 0},
+        {CBM_SCOPE_DEF, "Foo", NULL, 0},
+        {CBM_SCOPE_DEF, "run", NULL, 0},
+        {CBM_SCOPE_DEF, "F", NULL, CBM_SCOPE_TYPE},
+        {CBM_SCOPE_SHADOW, "size", NULL, 0},
+        {CBM_SCOPE_SHADOW, "g", NULL, 0},
+        {CBM_SCOPE_SHADOW, "mk", NULL, 0},
+        {CBM_SCOPE_SHADOW, "it", NULL, 0},
+        {CBM_SCOPE_SHADOW, "cb", NULL, 0},
+        {CBM_SCOPE_QREF, "p.make", NULL, 0},
+        {CBM_SCOPE_QREF, "p.A.of", NULL, 0},
+        {CBM_SCOPE_QREF, "Foo.named", NULL, 0},
+    };
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        const CBMScopeEvent *e = sf_find(r, want[i].kind, want[i].name, 0);
+        if (!e || e->flags != want[i].flags || (want[i].qual && strcmp(e->qual, want[i].qual))) {
+            printf("\n  event %d %s: %s\n", want[i].kind, want[i].name, e ? "differs" : "missing");
+            FAIL("Dart scope fact");
+        }
+    }
+    ASSERT_EQ(sf_count(r, CBM_SCOPE_INCLUDE), 3);
+    ASSERT_EQ(sf_count(r, CBM_SCOPE_MEMBER), 4);
+    ASSERT_EQ(sf_find(r, CBM_SCOPE_INCLUDE, NULL, 1)->flags, CBM_SCOPE_CONDITIONAL);
+    ASSERT_STR_EQ(sf_module(r, sf_find(r, CBM_SCOPE_INCLUDE, "-D,", 0)), "src/e.dart");
+    ASSERT_NULL(sf_find(r, CBM_SCOPE_QREF, "q.make", 0)); /* no prefix: no call record */
+    ASSERT_EQ(sf_count(r, CBM_SCOPE_QREF), 4);            /* the bare run() has none */
+    ASSERT_EQ(sf_count(r, CBM_SCOPE_OPAQUE), 0);
+
+    char *json = NULL;
+    char *sha = NULL;
+    ASSERT_TRUE(sf_row(r, "lib/a.dart", CBM_LANG_DART, &json, &sha));
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    cbm_lsp_scope_facts_t facts;
+    ASSERT_EQ(cbm_lsp_surface_scope_from_json(&arena, json, &facts), 1);
+    int stored = 0;
+    for (int i = 0; i < r->scope.count; i++) {
+        const CBMScopeEvent *e = &r->scope.items[i];
+        if (e->kind == CBM_SCOPE_SHADOW || e->kind == CBM_SCOPE_QREF) {
+            continue;
+        }
+        ASSERT_TRUE(stored < facts.event_count);
+        const CBMScopeEvent *g = &facts.events[stored++];
+        ASSERT_EQ(g->kind, e->kind);
+        ASSERT_EQ(g->flags, e->flags);
+        ASSERT_STR_EQ(g->name ? g->name : "-", e->name ? e->name : "-");
+        ASSERT_STR_EQ(g->qual ? g->qual : "-", e->qual ? e->qual : "-");
+    }
+    ASSERT_EQ(stored, facts.event_count);
+    cbm_arena_destroy(&arena);
+    free(json);
+    free(sha);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Bytes that move keep the stored facts and so the surface hash; a new
  * import changes both. */
 TEST(scope_facts_surface_hash_follows_facts_not_bytes) {
@@ -1075,6 +1160,7 @@ TEST(scope_facts_scala_budget_cut_walk_finishes_alone) {
 
 SUITE(scope_facts) {
     RUN_TEST(scope_facts_proto_definitions_includes_references);
+    RUN_TEST(scope_facts_dart_directives_declarations_and_calls);
     RUN_TEST(scope_facts_language_without_row_records_nothing);
     RUN_TEST(scope_facts_parse_error_is_opaque);
     RUN_TEST(scope_facts_survive_compaction);

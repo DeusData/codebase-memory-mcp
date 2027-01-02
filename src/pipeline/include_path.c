@@ -2348,6 +2348,7 @@ static cbm_include_path_verdict_t ip_dart_relative(const cbm_include_universe_t 
  * file changes only the answers that named it. */
 static cbm_include_path_verdict_t ip_dart_resolve(const cbm_include_universe_t *u, const char *rel,
                                                   const char *p, char *buf, size_t buf_sz) {
+    buf[0] = '\0';
     if (strncmp(p, "dart:", IP_DART_SCHEME_LEN) == 0) {
         return CBM_INCLUDE_PATH_NO_FILE; /* a library of the SDK */
     }
@@ -2370,14 +2371,13 @@ static cbm_include_path_verdict_t ip_dart_resolve(const cbm_include_universe_t *
     /* the listed path of a name the listing keeps without a CFML file: a CFML
      * file lists every path, which must not change a Dart answer */
     const char *cb = strrchr(cand, '/');
-    if (!cbm_ht_get(u->listed, cand) || !cbm_include_path_listed_name(cb ? cb + SKIP_ONE : cand)) {
-        return CBM_INCLUDE_PATH_NO_FILE;
-    }
+    bool listed =
+        cbm_ht_get(u->listed, cand) && cbm_include_path_listed_name(cb ? cb + SKIP_ONE : cand);
     if (strlen(cand) >= buf_sz) {
         return CBM_INCLUDE_PATH_NONE;
     }
     memcpy(buf, cand, strlen(cand) + SKIP_ONE);
-    return CBM_INCLUDE_PATH_FILE;
+    return listed ? CBM_INCLUDE_PATH_FILE : CBM_INCLUDE_PATH_NO_FILE;
 }
 
 cbm_include_dart_class_t cbm_include_path_dart_class(const cbm_include_universe_t *u,

@@ -85,6 +85,9 @@ int64_t cbm_gbuf_upsert_node(cbm_gbuf_t *gb, const char *label, const char *name
                              const char *qualified_name, const char *file_path, int start_line,
                              int end_line, const char *properties_json);
 
+/* The project the buffer was made for. Borrowed. */
+const char *cbm_gbuf_project(const cbm_gbuf_t *gb);
+
 /* Find a node by qualified name. Returns NULL if not found. */
 const cbm_gbuf_node_t *cbm_gbuf_find_by_qn(const cbm_gbuf_t *gb, const char *qn);
 
@@ -158,6 +161,9 @@ int cbm_gbuf_delete_unreferenced(cbm_gbuf_t *gb, const char *label, const char *
  * the file-less one whose last edge went with its files, as a full index
  * never makes it. */
 int cbm_gbuf_delete_edgeless(cbm_gbuf_t *gb, const char *label);
+
+/* Set the file of node `id`; nothing else of the node changes. */
+void cbm_gbuf_set_file_path(cbm_gbuf_t *gb, int64_t id, const char *file_path);
 
 /* Bulk-load all nodes and edges for a project from an existing SQLite DB
  * into this graph buffer. Returns 0 on success. */

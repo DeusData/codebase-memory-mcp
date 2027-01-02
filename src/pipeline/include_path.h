@@ -169,7 +169,8 @@ typedef enum {
     /* No indexed file can be selected: the path is absent, or the CFML
      * mapping rule or the Perl module rule has no unique match; Dart: the one path the URI names is
      * not indexed, or the URI names an SDK library or a package outside the
-     * repository */
+     * repository. Dart: the buffer holds the path that is not indexed, "" for
+     * the others. */
     CBM_INCLUDE_PATH_NO_FILE,
     /* a file picked by an assumption the index cannot check (path in the
      * buffer): the include root or the directory make runs in. Not FILE: main

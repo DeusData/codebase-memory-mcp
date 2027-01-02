@@ -175,7 +175,94 @@ static const char *sb_package(const CBMScopeEvent *ev, int n, char *buf, size_t 
     return buf;
 }
 
+/* The file a Dart directive's URI names, or CBM_CLOSURE_OUTSIDE or _UNREAD;
+ * `missing` for a path of an indexed package where the run has no file (a
+ * generated one that is not committed). */
+static int sb_directive_target(const cbm_pipeline_ctx_t *ctx, cbm_site_scope_t *sc,
+                               const sb_file_t *f, const char *uri, int missing) {
+    char path[SB_PATH_BUF];
+    CBMImport imp = {.module_path = uri};
+    sc->includes++;
+    switch (uri ? cbm_include_path_resolve(ctx->include_universe, ctx->gbuf, ctx->project_name,
+                                           f->rel, f->lang, &imp, path, sizeof(path))
+                : CBM_INCLUDE_PATH_NONE) {
+    case CBM_INCLUDE_PATH_FILE: {
+        int target = cbm_closure_file(sc->closure, path);
+        sc->includes_resolved += target >= 0;
+        return target >= 0 ? target : CBM_CLOSURE_UNREAD;
+    }
+    case CBM_INCLUDE_PATH_NO_FILE:
+        return path[0] ? missing : CBM_CLOSURE_OUTSIDE;
+    default:
+        return CBM_CLOSURE_UNREAD;
+    }
+}
+
+/* The facts of a file of a row with libraries (Dart; their form: cbm.h). A
+ * fact that is not kept leaves its file one the facts do not read whole. */
+static void sb_add_library(const cbm_pipeline_ctx_t *ctx, cbm_site_scope_t *sc,
+                           const sb_file_t *f) {
+    const CBMScopeEvent *ev = f->stored ? f->facts.events : f->result->scope.items;
+    int n = f->stored ? f->facts.event_count : f->result->scope.count;
+    bool kept = true;
+    for (int i = 0; i < n; i++) {
+        const CBMScopeEvent *e = &ev[i];
+        switch (e->kind) {
+        case CBM_SCOPE_DEF:
+        case CBM_SCOPE_ASSIGN: {
+            const CBMDefinition *defs = f->stored ? f->facts.defs : f->result->defs.items;
+            int ndefs = f->stored ? f->facts.def_count : f->result->defs.count;
+            const char *qn =
+                e->index >= 0 && e->index < ndefs ? defs[e->index].qualified_name : NULL;
+            kept &= cbm_closure_add_def_flags(sc->closure, f->index, e->name, NULL, qn, false,
+                                              e->flags & CBM_SCOPE_TYPE);
+            break;
+        }
+        case CBM_SCOPE_MEMBER:
+            kept &= strcmp(e->qual, "extension") == 0
+                        ? cbm_closure_add_extension_member(sc->closure, f->index, e->name)
+                        : cbm_closure_add_library_member(sc->closure, f->index, e->qual, e->name,
+                                                         (e->flags & CBM_SCOPE_STATIC)
+                                                             ? CBM_CLOSURE_MEMBER_STATIC
+                                                             : CBM_CLOSURE_MEMBER_CONSTRUCTOR);
+            break;
+        case CBM_SCOPE_INCLUDE: {
+            const char *uri = f->stored ? f->facts.modules[e->index]
+                                        : f->result->imports.items[e->index].module_path;
+            /* the missing file may declare any name, or export it from here */
+            int target = (e->flags & CBM_SCOPE_CONDITIONAL)
+                             ? CBM_CLOSURE_UNREAD
+                             : sb_directive_target(ctx, sc, f, uri, CBM_CLOSURE_UNREAD);
+            kept &= cbm_closure_add_directive(sc->closure, f->index,
+                                              (e->flags & CBM_SCOPE_REEXPORT) ? CBM_CLOSURE_EXPORT
+                                                                              : CBM_CLOSURE_IMPORT,
+                                              target, e->name);
+            break;
+        }
+        case CBM_SCOPE_PART:
+        case CBM_SCOPE_PART_OF:
+            kept &= cbm_closure_add_directive(
+                sc->closure, f->index,
+                e->kind == CBM_SCOPE_PART ? CBM_CLOSURE_PART : CBM_CLOSURE_PART_OF,
+                sb_directive_target(ctx, sc, f, e->name, CBM_CLOSURE_OUTSIDE), NULL);
+            break;
+        case CBM_SCOPE_OPAQUE:
+            kept = false;
+            break;
+        default:
+            break;
+        }
+    }
+    if (!kept) {
+        (void)cbm_closure_add_opaque(sc->closure, f->index);
+    }
+}
+
 static void sb_add_events(const cbm_pipeline_ctx_t *ctx, cbm_site_scope_t *sc, const sb_file_t *f) {
+    if (f->row->libraries) {
+        sb_add_library(ctx, sc, f);
+        return;
+    }
     const CBMScopeEvent *ev = f->stored ? f->facts.events : f->result->scope.items;
     int n = f->stored ? f->facts.event_count : f->result->scope.count;
     for (int i = 0; i < n; i++) {
@@ -550,7 +637,7 @@ void cbm_pipeline_site_bind_begin(cbm_site_file_t *sf, const cbm_pipeline_ctx_t 
     if (sc && result && graph && rel && row) {
         sf->file = cbm_closure_file(sc->closure, rel);
         sf->active = sf->file >= 0;
-        sf->symbol = row->symbol_imports;
+        sf->symbol = row->symbol_imports || row->libraries;
     }
 }
 
@@ -694,10 +781,9 @@ static bool sb_dart_parse_error(const CBMFileResult *r) {
     return r->has_error || r->parse_incomplete || r->tree_has_error;
 }
 
-/* A Dart call: the one step of the lexical lookup this layer answers. The
- * class fact is read first and stands for the whole record: a record
- * without it is read no further. */
-static cbm_site_answer_t sb_dart_call(cbm_site_file_t *sf, const CBMCall *call) {
+/* A bare call to a method of the class around it. The class fact is read
+ * first: a record without it is read no further. */
+static cbm_site_answer_t sb_dart_own_call(cbm_site_file_t *sf, const CBMCall *call) {
     uint16_t fact = call->enclosing_class;
     if (fact == CBM_CALL_CLASS_UNKNOWN) {
         return sb_no_answer();
@@ -743,6 +829,218 @@ static cbm_site_answer_t sb_dart_call(cbm_site_file_t *sf, const CBMCall *call) 
     cbm_site_answer_t a = sb_proven(sf, target);
     a.res.strategy = SB_PROVEN_IMPORT_STRATEGY;
     return a;
+}
+
+static cbm_closure_memo_t *sb_memo(cbm_site_file_t *sf);
+
+/* ── Dart: a name of the library ───────────────────────────────────── */
+
+/* One scope fact of the file: a SHADOW (`key` means a member or a local in
+ * [start, end)), or a QREF (`key` is "", `text` the dotted name the call at
+ * `start` is written with). */
+typedef struct {
+    const char *key;
+    uint32_t start;
+    uint32_t end; /* in the table: the largest end of the key up to this entry */
+    const char *text;
+} sb_dart_fact_t;
+
+/* The file's facts, by key and position. */
+struct sb_dart_facts {
+    int n;
+    bool opaque; /* the file has a parse error */
+    sb_dart_fact_t v[];
+};
+
+static int sb_dart_fact_cmp(const void *left, const void *right) {
+    const sb_dart_fact_t *a = left;
+    const sb_dart_fact_t *b = right;
+    int c = strcmp(a->key, b->key);
+    return c ? c : (a->start > b->start) - (a->start < b->start);
+}
+
+/* The file's facts, made at the first question; NULL: out of memory. */
+static const struct sb_dart_facts *sb_dart_facts(cbm_site_file_t *sf) {
+    if (sf->dart_facts) {
+        return sf->dart_facts;
+    }
+    const CBMScopeEventArray *ev = &sf->result->scope;
+    int n = 0;
+    for (int i = 0; i < ev->count; i++) {
+        n += ev->items[i].kind == CBM_SCOPE_SHADOW || ev->items[i].kind == CBM_SCOPE_QREF;
+    }
+    struct sb_dart_facts *f =
+        cbm_alloc(CBM_MEM_CLASS_RESOLVE, sizeof(*f) + (size_t)n * sizeof(f->v[0]));
+    if (!f) {
+        return NULL;
+    }
+    f->n = 0;
+    f->opaque = false;
+    for (int i = 0; i < ev->count; i++) {
+        const CBMScopeEvent *e = &ev->items[i];
+        if (e->kind == CBM_SCOPE_SHADOW || e->kind == CBM_SCOPE_QREF) {
+            bool shadow = e->kind == CBM_SCOPE_SHADOW;
+            f->v[f->n++] =
+                (sb_dart_fact_t){shadow ? e->name : "", (uint32_t)e->index, e->pos, e->name};
+        }
+        f->opaque = f->opaque || e->kind == CBM_SCOPE_OPAQUE;
+    }
+    qsort(f->v, (size_t)n, sizeof(f->v[0]), sb_dart_fact_cmp);
+    for (int i = SKIP_ONE; i < n; i++) {
+        if (f->v[i].end < f->v[i - SKIP_ONE].end &&
+            strcmp(f->v[i].key, f->v[i - SKIP_ONE].key) == 0) {
+            f->v[i].end = f->v[i - SKIP_ONE].end;
+        }
+    }
+    SB_DART_STEPS(n);
+    sf->dart_facts = f;
+    return f;
+}
+
+/* The last fact of `key` that starts at the byte `at` or before it, or NULL. */
+static const sb_dart_fact_t *sb_dart_fact(const struct sb_dart_facts *f, const char *key,
+                                          uint32_t at) {
+    int lo = 0;
+    int hi = f->n;
+    SB_DART_STEPS(1);
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / PAIR_LEN;
+        int c = strcmp(f->v[mid].key, key);
+        if (c < 0 || (c == 0 && f->v[mid].start <= at)) {
+            lo = mid + SKIP_ONE;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo > 0 && strcmp(f->v[lo - SKIP_ONE].key, key) == 0 ? &f->v[lo - SKIP_ONE] : NULL;
+}
+
+/* The node of the qualified name `qn` when it is a definition of `path`. */
+static const cbm_gbuf_node_t *sb_dart_node(const cbm_site_file_t *sf, const char *qn,
+                                           const char *path) {
+    const cbm_gbuf_node_t *node = qn ? cbm_gbuf_find_by_qn(sf->graph, qn) : NULL;
+    return node && node->label && node->file_path && path && strcmp(node->file_path, path) == 0
+               ? node
+               : NULL;
+}
+
+/* What `type.member(..)` calls: a static method, the class for a named
+ * constructor and for `new` (a constructor has no definition of its own), or
+ * NULL for any other member. */
+static const cbm_gbuf_node_t *sb_dart_member(const cbm_site_file_t *sf, int file,
+                                             const cbm_gbuf_node_t *type, const char *member) {
+    const cbm_closure_t *closure = sf->ctx->site_scope->closure;
+    if (strcmp(member, "new") == 0) {
+        return type;
+    }
+    switch (cbm_closure_library_member(closure, file, type->name, member)) {
+    case CBM_CLOSURE_MEMBER_CONSTRUCTOR:
+        return type;
+    case CBM_CLOSURE_MEMBER_STATIC: {
+        char qn[SB_PATH_BUF];
+        int n = snprintf(qn, sizeof(qn), "%s.%s", type->qualified_name, member);
+        const cbm_gbuf_node_t *node =
+            n > 0 && (size_t)n < sizeof(qn) ? sb_dart_node(sf, qn, type->file_path) : NULL;
+        return node && strcmp(node->label, "Method") == 0 ? node : NULL;
+    }
+    default:
+        return NULL;
+    }
+}
+
+/* A Dart call whose first name is one of the library: declared at its top
+ * level, in a part of it, or imported (cbm_closure_library_lookup). Locals,
+ * members and parameters stand before it and an inherited member behind it. The
+ * answer is what the source calls: `Foo(..)` the class or function, `Foo.make(..)`
+ * the member. A name that is only read, or followed by another member, has
+ * none, and main's edge at such a site stays as it is. */
+static cbm_site_answer_t sb_dart_library_call(cbm_site_file_t *sf, const CBMCall *call,
+                                              const cbm_gbuf_node_t *source) {
+    const struct sb_dart_facts *facts = NULL;
+    if (!sf->active || !call->callee_name || call->callee_is_locally_bound ||
+        sf->result->has_error || !(facts = sb_dart_facts(sf)) || facts->opaque) {
+        return sb_no_answer();
+    }
+    uint32_t at = call->site_start_byte;
+    const sb_dart_fact_t *fact = call->callee_not_bare ? sb_dart_fact(facts, "", at) : NULL;
+    const char *written = !call->callee_not_bare      ? call->callee_name
+                          : fact && fact->start == at ? fact->text
+                                                      : NULL;
+    char buf[SB_PATH_BUF];
+    size_t len = written ? strlen(written) : sizeof(buf);
+    if (len >= sizeof(buf)) {
+        return sb_no_answer();
+    }
+    memcpy(buf, written, len + SKIP_ONE);
+    const cbm_closure_t *closure = sf->ctx->site_scope->closure;
+    const char *prefix = NULL;
+    char *name = buf;
+    char *rest = strchr(buf, '.');
+    if (rest) {
+        *rest++ = '\0';
+    }
+    fact = sb_dart_fact(facts, name, at);
+    if (fact && fact->end > at) {
+        return sb_no_answer();
+    }
+    if (rest && cbm_closure_library_prefix(closure, sf->file, name)) {
+        prefix = name;
+        name = rest;
+        rest = strchr(name, '.');
+        if (rest) {
+            *rest++ = '\0';
+        }
+    }
+    cbm_closure_answer_t a =
+        cbm_closure_library_lookup(closure, sb_memo(sf), sf->file, prefix, name);
+    if (a.verdict == CBM_CLOSURE_PROVEN_ABSENT && !rest) {
+        sf->absent++;
+        cbm_site_answer_t none = {.verdict = CBM_SITE_ABSENT};
+        none.member_possible =
+            !call->callee_not_bare && call->enclosing_class != CBM_CALL_CLASS_NONE;
+        return none;
+    }
+    const cbm_gbuf_node_t *node =
+        a.qn && a.verdict != CBM_CLOSURE_NO_ANSWER
+            ? sb_dart_node(sf, a.qn, cbm_closure_file_path(closure, a.file))
+            : NULL;
+    if (node && rest) {
+        node = strchr(rest, '.') ? NULL : sb_dart_member(sf, a.file, node, rest);
+    } else if (node &&
+               ((a.why & CBM_CLOSURE_WHY_NO_CALL) ||
+                (!sb_dart_class_like(node->label) && strcmp(node->label, "Function") != 0) ||
+                /* main's chain finds the file's own names */
+                (a.via == CBM_CLOSURE_VIA_OWN && !call->requires_lsp_resolution))) {
+        node = NULL;
+    }
+    if (!node) {
+        return sb_no_answer();
+    }
+    /* a method that recovery moved to the top level of a broken file passes for
+     * a function there; a class never stands inside another declaration */
+    bool proven = a.verdict == CBM_CLOSURE_PROVEN ||
+                  (!(a.why & CBM_CLOSURE_WHY_UNRESOLVED) && strcmp(node->label, "Function") != 0);
+    return sb_answer(sf, proven ? CBM_SITE_PROVEN : CBM_SITE_POSSIBLE, source, node,
+                     (int)(call - sf->result->calls.items), true);
+}
+
+bool cbm_pipeline_site_bind_refuses(const cbm_site_answer_t *answer, const cbm_gbuf_t *graph,
+                                    const cbm_resolution_t *res) {
+    if (!answer || answer->verdict != CBM_SITE_ABSENT || !res->qualified_name ||
+        !res->qualified_name[0]) {
+        return false;
+    }
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(graph, res->qualified_name);
+    const char *label = node && node->label ? node->label : "";
+    return sb_dart_class_like(label) || strcmp(label, "Function") == 0 ||
+           strcmp(label, "Type") == 0 || (!answer->member_possible && strcmp(label, "Method") == 0);
+}
+
+/* A Dart call: a method of the class around it, then a name of the library. */
+static cbm_site_answer_t sb_dart_call(cbm_site_file_t *sf, const CBMCall *call,
+                                      const cbm_gbuf_node_t *source) {
+    cbm_site_answer_t own = sb_dart_own_call(sf, call);
+    return own.verdict != CBM_SITE_NO_ANSWER ? own : sb_dart_library_call(sf, call, source);
 }
 
 /* ── Scala: binding precedence ───────────────────────────────────────── */
@@ -2473,12 +2771,10 @@ cbm_site_answer_t cbm_pipeline_site_bind_call(cbm_site_file_t *sf, const CBMCall
                          (int)(call - sf->result->calls.items), true);
     }
 #endif
-    /* Dart's branch stands first on purpose; the two cannot both hold today:
-     * Dart has no closure row, so `active` is false for a Dart file. */
-    if (sf->lang == CBM_LANG_DART) {
-        return sb_dart_call(sf, call);
+    if (sf->lang == CBM_LANG_DART) { /* also without a run's scope */
+        return sb_dart_call(sf, call, source);
     }
-    if (sf->active && sf->symbol) {
+    if (sf->active && sf->lang == CBM_LANG_SCALA) {
         return sb_scala_call(sf, call, source);
     }
     /* No other row answers calls (Protobuf has none). */
@@ -2543,7 +2839,7 @@ cbm_site_answer_t cbm_pipeline_site_bind_usage(cbm_site_file_t *sf, const CBMUsa
     }
 #endif
     if (!sf->active || sf->symbol || usage->site_end_byte <= usage->site_start_byte) {
-        return sb_no_answer(); /* Scala usages are not answered (site_bind.h) */
+        return sb_no_answer(); /* no usage of a row of names is answered (site_bind.h) */
     }
     const CBMScopeEvent *qref =
         sb_qref_ending(sf->result, usage->site_start_byte, usage->site_end_byte);
@@ -2729,4 +3025,6 @@ void cbm_pipeline_site_bind_end(cbm_site_file_t *sf, cbm_gbuf_t *edges) {
     sf->dart_methods = NULL;
     sf->dart_method_count = 0;
     sf->dart_methods_state = 0;
+    cbm_free(CBM_MEM_CLASS_RESOLVE, sf->dart_facts);
+    sf->dart_facts = NULL;
 }
