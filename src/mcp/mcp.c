@@ -93,6 +93,7 @@ enum {
 #include "foundation/secure_random.h"
 #include "mcp/index_supervisor.h"
 #include "mcp/compact_out.h"
+#include "mcp/trace_follow.h"
 #include "foundation/str_util.h"
 #include "foundation/workspace.h"
 #include "foundation/dump_verify.h"
@@ -240,6 +241,10 @@ static char *yy_doc_write_output(yyjson_mut_doc *doc, bool escape_reserved) {
 /* Tool payloads are the first encoding boundary. */
 static char *yy_doc_to_str(yyjson_mut_doc *doc) {
     return yy_doc_write_output(doc, true);
+}
+
+char *cbm_mcp_payload_to_str(yyjson_mut_doc *doc) {
+    return yy_doc_to_str(doc);
 }
 
 /* Payloads embedded in a JSON-RPC envelope have already crossed that boundary. */
@@ -2297,6 +2302,10 @@ static bool mcp_request_cancelled(const cbm_mcp_server_t *srv) {
     return srv && atomic_load_explicit(&srv->pipeline_cancel_requested, memory_order_acquire) != 0;
 }
 
+bool cbm_mcp_request_cancelled(const cbm_mcp_server_t *srv) {
+    return mcp_request_cancelled(srv);
+}
+
 void cbm_mcp_server_set_quarantine_test_hook(cbm_mcp_server_t *srv,
                                              cbm_mcp_quarantine_test_hook_fn hook, void *context) {
     if (!srv) {
@@ -3543,7 +3552,7 @@ static char *verify_project_indexed(cbm_store_t *store, const char *project) {
  * independently-owned request-scoped read handles, while resolve_store caches
  * one handle on the server. Direct-name lookup stays the fast path; the
  * existing internal-name fallback preserves legacy renamed databases. */
-static cbm_store_t *compare_open_project_store(cbm_mcp_server_t *srv, const char *project) {
+cbm_store_t *cbm_mcp_open_project_store(cbm_mcp_server_t *srv, const char *project) {
     char path[CBM_SZ_1K];
     project_db_path(project, path, sizeof(path));
     cbm_store_t *store = path[0] ? cbm_store_open_path_query(path) : NULL;
@@ -3840,13 +3849,13 @@ static char *handle_compare_graphs(cbm_mcp_server_t *server, const char *args) {
         return compare_graphs_error("cancelled", "compare_graphs cancelled for this request");
     }
 
-    cbm_store_t *base_store = compare_open_project_store(server, base_project);
+    cbm_store_t *base_store = cbm_mcp_open_project_store(server, base_project);
     if (!base_store) {
         free(base_project);
         free(target_project);
         return compare_graphs_error("project_not_indexed", "base project is not indexed");
     }
-    cbm_store_t *target_store = compare_open_project_store(server, target_project);
+    cbm_store_t *target_store = cbm_mcp_open_project_store(server, target_project);
     if (!target_store) {
         cbm_store_close(base_store);
         free(base_project);
@@ -4915,10 +4924,6 @@ static bool sq_name_keyword(char *buf, size_t size, size_t *used, bool comma, co
     return true;
 }
 
-/* The rule for test code that trace_path's include_tests and semantic_query's
- * order share (defined with the trace helpers below). */
-static bool trace_node_is_test(const cbm_node_t *node);
-
 static bool sq_is_alnum(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
 }
@@ -5015,7 +5020,7 @@ static sq_run_status_t run_semantic_query_core(const char *args, cbm_store_t *st
             int vcount = 0;
             cbm_vector_search_info_t info = {0};
             cbm_node_test_fn tests_last =
-                sq_query_asks_for_tests(keywords, ki) ? NULL : trace_node_is_test;
+                sq_query_asks_for_tests(keywords, ki) ? NULL : cbm_mcp_node_is_test;
             int rc = cbm_store_vector_search(store, project, keywords, ki, materialize_limit,
                                              tests_last, &vresults, &vcount, &info);
             uint32_t unknown = info.left_out;
@@ -11083,7 +11088,7 @@ static yyjson_doc *resolve_trace_edge_types(const char *args, const char *mode,
 
 /* Same rule as TESTS edges and importance, plus the node's is_test property.
  * semantic_query orders its answer by the same rule: code first, then tests. */
-static bool trace_node_is_test(const cbm_node_t *node) {
+bool cbm_mcp_node_is_test(const cbm_node_t *node) {
     return cbm_is_test_path(node->file_path) ||
            (node->properties_json && cbm_mcp_get_bool_arg(node->properties_json, "is_test"));
 }
@@ -11094,7 +11099,7 @@ static bool trace_node_is_test(const cbm_node_t *node) {
 static void trace_filter_test_rows(cbm_traverse_result_t *tr) {
     int write_index = 0;
     for (int read_index = 0; read_index < tr->visited_count; read_index++) {
-        if (trace_node_is_test(&tr->visited[read_index].node)) {
+        if (cbm_mcp_node_is_test(&tr->visited[read_index].node)) {
             cbm_node_free_fields(&tr->visited[read_index].node);
             continue;
         }
@@ -11976,7 +11981,7 @@ static void bfs_to_toon_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
                               bool include_evidence, const trace_edge_context_t *edge_ctx) {
     int visible = 0;
     for (int i = 0; i < tr->visited_count; i++) {
-        if (!include_tests && trace_node_is_test(&tr->visited[i].node)) {
+        if (!include_tests && cbm_mcp_node_is_test(&tr->visited[i].node)) {
             continue;
         }
         visible++;
@@ -11999,7 +12004,7 @@ static void bfs_to_toon_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
     }
     cbm_tree_table_header(sb, key, visible, cols, ncols);
     for (int i = 0; i < tr->visited_count; i++) {
-        bool test = trace_node_is_test(&tr->visited[i].node);
+        bool test = cbm_mcp_node_is_test(&tr->visited[i].node);
         if (!include_tests && test) {
             continue;
         }
@@ -12337,7 +12342,7 @@ static void trace_possibles_visit(cbm_store_t *store, int contract, int64_t id, 
         return;
     }
     cbm_da_push(frontier, id);
-    if (include_tests || !trace_node_is_test(&impl)) {
+    if (include_tests || !cbm_mcp_node_is_test(&impl)) {
         trace_possible_t item = {.contract = contract, .impl = impl};
         int before = out->items.count;
         cbm_da_push(&out->items, item);
@@ -12357,7 +12362,7 @@ static void trace_possibles_visit(cbm_store_t *store, int contract, int64_t id, 
  * super/base call (bound to the parent) run the declared target itself.
  * Callee text the edge does not carry counts as dispatching: the list says
  * "possible". */
-static bool trace_call_dispatches(const char *props_json) {
+bool cbm_mcp_call_dispatches(const char *props_json) {
     yyjson_doc *doc = props_json ? yyjson_read(props_json, strlen(props_json), 0) : NULL;
     const char *callee =
         doc ? yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "callee")) : NULL;
@@ -12423,7 +12428,7 @@ static bool trace_contract_dispatched(cbm_store_t *store, int64_t contract_id,
     bool dispatched = false;
     for (int i = 0; i < edge_count && !dispatched; i++) {
         dispatched = trace_ids_contain(traced, edges[i].source_id) &&
-                     trace_call_dispatches(edges[i].properties_json);
+                     cbm_mcp_call_dispatches(edges[i].properties_json);
     }
     cbm_store_free_edges(edges, edge_count);
     return dispatched;
@@ -12577,7 +12582,7 @@ static void trace_possible_caller_add(cbm_store_t *store, int64_t contract, int6
     if (cbm_store_find_node_by_id(store, contract, &item.contract) != CBM_STORE_OK ||
         cbm_store_find_node_by_id(store, caller, &item.caller) != CBM_STORE_OK) {
         out->failed = true;
-    } else if (include_tests || !trace_node_is_test(&item.caller)) {
+    } else if (include_tests || !cbm_mcp_node_is_test(&item.caller)) {
         int before = out->items.count;
         cbm_da_push(&out->items, item);
         if (out->items.count > before) {
@@ -12599,7 +12604,7 @@ static void trace_contract_callers(cbm_store_t *store, int64_t contract, bool in
         out->failed = true;
     }
     for (int i = 0; i < edge_count; i++) {
-        if (!trace_call_dispatches(edges[i].properties_json)) {
+        if (!cbm_mcp_call_dispatches(edges[i].properties_json)) {
             continue;
         }
         if (*walk_budget <= 0) {
@@ -13130,7 +13135,7 @@ static yyjson_mut_val *bfs_to_tree_json(yyjson_mut_doc *doc, cbm_traverse_result
     char *cur_group = NULL;
     bool have_group = false;
     for (int i = 0; i < tr->visited_count; i++) {
-        if (!include_tests && trace_node_is_test(&tr->visited[i].node)) {
+        if (!include_tests && cbm_mcp_node_is_test(&tr->visited[i].node)) {
             continue;
         }
         const char *qn =
@@ -13157,7 +13162,7 @@ static yyjson_mut_val *bfs_to_tree_json(yyjson_mut_doc *doc, cbm_traverse_result
             yyjson_mut_arr_add_str(doc, row, cbm_risk_label(cbm_hop_to_risk(tr->visited[i].hop)));
         }
         if (include_tests) {
-            yyjson_mut_arr_add_bool(doc, row, trace_node_is_test(&tr->visited[i].node));
+            yyjson_mut_arr_add_bool(doc, row, cbm_mcp_node_is_test(&tr->visited[i].node));
         }
         const cbm_edge_info_t *predecessor = (data_flow || include_evidence)
                                                  ? trace_predecessor_edge(edge_ctx, &tr->visited[i])
@@ -13235,7 +13240,7 @@ static void bfs_to_tree_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
                               const trace_edge_context_t *edge_ctx) {
     int visible = 0;
     for (int i = 0; i < tr->visited_count; i++) {
-        if (!include_tests && trace_node_is_test(&tr->visited[i].node)) {
+        if (!include_tests && cbm_mcp_node_is_test(&tr->visited[i].node)) {
             continue;
         }
         visible++;
@@ -13251,7 +13256,7 @@ static void bfs_to_tree_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
     bool ordered_owned = ordered != NULL;
     int ordered_count = 0;
     for (int i = 0; i < tr->visited_count; i++) {
-        if (!include_tests && trace_node_is_test(&tr->visited[i].node)) {
+        if (!include_tests && cbm_mcp_node_is_test(&tr->visited[i].node)) {
             continue;
         }
         if (ordered) {
@@ -13285,7 +13290,7 @@ static void bfs_to_tree_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
         cbm_tree_cell_str(sb, plen ? qn + plen + 1 : qn, true);
         cbm_tree_cell_int(sb, ordered[i].hop, false);
         if (include_tests) {
-            cbm_tree_cell_bool(sb, trace_node_is_test(&ordered[i].node), false);
+            cbm_tree_cell_bool(sb, cbm_mcp_node_is_test(&ordered[i].node), false);
         }
         const char *ev_class = NULL;
         double ev_conf = -1.0;
@@ -13422,7 +13427,8 @@ static bool trace_coverage_add_visited(CBMHashTable *table, const cbm_traverse_r
     }
     for (int i = 0; i < tr->visited_count; i++) {
         const cbm_node_t *node = &tr->visited[i].node;
-        if ((include_tests || !trace_node_is_test(node)) && !trace_coverage_add_node(table, node)) {
+        if ((include_tests || !cbm_mcp_node_is_test(node)) &&
+            !trace_coverage_add_node(table, node)) {
             return false;
         }
     }
@@ -13667,961 +13673,6 @@ static void trace_recursion_json(yyjson_mut_doc *doc, yyjson_mut_val *root,
     if (includes_calls) {
         yyjson_mut_obj_add_str(doc, root, "self_call_policy", "omitted");
     }
-}
-
-/* ── follow_projects: the path through linked projects ───────────────
- * One walk over the stores of several projects. In a project it follows the
- * calls of a cross_service trace and the OVERRIDE edges between a contract and
- * its implementations (all of them: which one runs is not known here); a CROSS_*
- * edge leads to the function it names in the other project's store. Nothing is
- * guessed from names alone: a far end that cannot be entered is a stop, with the
- * reason, and the path ends there. */
-
-enum {
-    TRACE_FOLLOW_DEPTH = 10, /* default: one service is often four calls deep */
-    TRACE_FOLLOW_KEY = 48,
-};
-
-typedef enum {
-    TRACE_FOLLOW_CALLS,     /* the next functions in the same project */
-    TRACE_FOLLOW_OVERRIDES, /* contract <-> implementation */
-    TRACE_FOLLOW_FAR,       /* the far ends of the CROSS_* edges */
-    TRACE_FOLLOW_RESOLVE,   /* a far end, looked up in its own store */
-    TRACE_FOLLOW_SQL_COUNT,
-} trace_follow_sql_t;
-
-/* The two ends of an edge to a Route or Channel. */
-#define TRACE_FOLLOW_SERVES "('HANDLES', 'LISTENS_ON')"
-#define TRACE_FOLLOW_SENDS \
-    "('HTTP_CALLS', 'ASYNC_CALLS', 'GRPC_CALLS', 'GRAPHQL_CALLS', 'TRPC_CALLS', 'EMITS')"
-#define TRACE_FOLLOW_BESIDE(edge, types)                                                           \
-    "EXISTS (SELECT 1 FROM edges x WHERE x.source_id = " edge ".source_id AND x.target_id = " edge \
-    ".target_id AND x.type IN " types ")"
-#define TRACE_FOLLOW_ENDS(edge)                             \
-    "json_each(coalesce(json_extract(" edge ".properties, " \
-    "'$.targets'), json_array(json(" edge ".properties)))) f"
-
-#define TRACE_FOLLOW_NODE "b.id, b.name, b.qualified_name, b.file_path, b.properties, e.type, "
-
-static const char trace_follow_far_sql[] =
-    "SELECT json_extract(f.value, '$.target_project') AS far_project, "
-    "coalesce(json_extract(f.value, '$.target_function'), ''), "
-    "coalesce(json_extract(f.value, '$.target_file'), ''), e.type, "
-    "r.name, " TRACE_FOLLOW_BESIDE("e", TRACE_FOLLOW_SERVES) ", " TRACE_FOLLOW_BESIDE(
-        "e", TRACE_FOLLOW_SENDS) ", e.id "
-                                 "FROM edges e JOIN nodes r ON r.id = "
-                                 "e.target_id, " TRACE_FOLLOW_ENDS(
-                                     "e") " WHERE e.source_id = ?1 AND e.type LIKE 'CROSS\\_%' "
-                                          "ESCAPE '\\' "
-                                          "AND far_project IS NOT NULL ORDER BY e.type, "
-                                          "r.name, r.id, f.key";
-
-/* The nodes a far end may be: its name in its file. The link is written on both
- * sides, so the edge back (type ?6, naming ?3 ?4 ?5) tells which node it is and
- * on which side of the route it stands. */
-static const char trace_follow_resolve_sql[] =
-    "SELECT n.id, n.name, n.qualified_name, n.file_path, "
-    "coalesce(max(f.value IS NOT NULL), 0), "
-    "coalesce(max(f.value IS NOT NULL AND " TRACE_FOLLOW_BESIDE(
-        "e", TRACE_FOLLOW_SERVES) "), 0), "
-                                  "coalesce(max(f.value IS NOT NULL AND " TRACE_FOLLOW_BESIDE(
-                                      "e",
-                                      TRACE_FOLLOW_SENDS) "), 0), "
-                                                          "EXISTS (SELECT 1 FROM edges h WHERE "
-                                                          "h.source_id = n.id AND h.type "
-                                                          "IN " TRACE_FOLLOW_SERVES ") "
-                                                          "FROM nodes n LEFT JOIN edges e ON "
-                                                          "e.source_id = n.id AND e.type = ?6 "
-                                                          "LEFT JOIN " TRACE_FOLLOW_ENDS(
-                                                              "e") " ON json_extract(f.value, "
-                                                                   "'$.target_project') = ?3 "
-                                                                   "AND json_extract(f.value, "
-                                                                   "'$.target_function') = ?4 "
-                                                                   "AND json_extract(f.value, "
-                                                                   "'$.target_file') = ?5 "
-                                                                   "WHERE n.name = ?1 AND "
-                                                                   "n.file_path = ?2 AND n.label "
-                                                                   "NOT IN ('Route', 'Channel') "
-                                                                   "GROUP BY n.id ORDER BY "
-                                                                   "n.qualified_name, n.id";
-
-/* [0] outbound, [1] inbound. The seventh column of TRACE_FOLLOW_CALLS: the
- * target is a Route that ends the path, as no project here is known to serve
- * it. A served one goes on: DATA_FLOWS leads to a handler in this project, the
- * CROSS_* edge to one in another. */
-static const char *const trace_follow_sql[2][TRACE_FOLLOW_SQL_COUNT] = {
-    {"SELECT " TRACE_FOLLOW_NODE "b.label = 'Route', e.properties FROM edges e "
-     "JOIN nodes b ON b.id = e.target_id WHERE e.source_id = ?1 AND CASE b.label "
-     "WHEN 'Route' THEN e.type IN " TRACE_FOLLOW_SENDS " AND NOT EXISTS (SELECT 1 FROM edges x "
-     "WHERE x.target_id = b.id AND (x.type = 'HANDLES' OR (x.source_id = e.source_id "
-     "AND x.type LIKE 'CROSS\\_%' ESCAPE '\\'))) "
-     "ELSE e.type IN ('CALLS', 'DATA_FLOWS') END ORDER BY b.qualified_name, b.id, e.type",
-     "SELECT " TRACE_FOLLOW_NODE "0, e.properties FROM edges e JOIN nodes b ON b.id = e.source_id "
-     "WHERE e.target_id = ?1 AND e.type = 'OVERRIDE' AND b.label IN ('Function', 'Method') "
-     "ORDER BY b.qualified_name, b.id",
-     trace_follow_far_sql, trace_follow_resolve_sql},
-    {"SELECT " TRACE_FOLLOW_NODE "0, e.properties FROM edges e JOIN nodes b ON b.id = e.source_id "
-     "WHERE e.target_id = ?1 AND e.type IN ('CALLS', 'DATA_FLOWS') "
-     "ORDER BY b.qualified_name, b.id, e.type",
-     "SELECT " TRACE_FOLLOW_NODE "0, e.properties FROM edges e JOIN nodes b ON b.id = e.target_id "
-     "WHERE e.source_id = ?1 AND e.type = 'OVERRIDE' AND b.label IN ('Function', 'Method') "
-     "ORDER BY b.qualified_name, b.id",
-     trace_follow_far_sql, trace_follow_resolve_sql},
-};
-
-typedef struct {
-    int project; /* index in trace_follow_t.projects */
-    int64_t id;
-    int from; /* the row it was reached from; CBM_NOT_FOUND: a traced function */
-    int hop;
-    int near; /* hops since the path entered the project */
-    char *name;
-    char *qn;
-    char *file;
-    char *via;
-    char *route;    /* of a CROSS_* step */
-    bool overrides; /* follow its OVERRIDE edges */
-    bool contract;  /* reached inbound through OVERRIDE: only dispatching calls count */
-    bool expanded;  /* its calls are followed; what is left are the overrides */
-    bool link;      /* on the way to another service */
-    int number;     /* in the answer; 0: a traced function, or not shown */
-} trace_follow_row_t;
-
-typedef struct {
-    char *name;
-    cbm_store_t *store;
-    bool owned;
-    const char *stop; /* why the path cannot enter; NULL: it can */
-    sqlite3_stmt *sql[TRACE_FOLLOW_SQL_COUNT];
-} trace_follow_project_t;
-
-typedef struct {
-    int from;
-    char *project;
-    char *function;
-    const char *reason;
-} trace_follow_stop_t;
-
-typedef struct {
-    int row;
-    int near; /* 0 on the way to another service */
-} trace_follow_rank_t;
-
-typedef struct {
-    cbm_mcp_server_t *srv;
-    bool inbound;
-    bool include_tests;
-    int depth;
-    CBM_DYN_ARRAY(trace_follow_row_t) rows; /* the traced functions first */
-    CBM_DYN_ARRAY(int) queue;
-    CBM_DYN_ARRAY(trace_follow_project_t) projects; /* in the order they are reached */
-    CBM_DYN_ARRAY(trace_follow_stop_t) stops;
-    CBM_DYN_ARRAY(trace_follow_rank_t) order; /* the rows, the first to show first */
-    CBMHashTable *seen;                       /* "<project>:<node id>" -> row index + 1 */
-    int roots;
-    bool peek;   /* past `depth`: only ask whether there is more */
-    bool more;   /* the answer to that, for one row */
-    int beyond;  /* rows at `depth` whose path goes on */
-    bool capped; /* the engine's ceiling, or a cancelled request */
-    bool failed; /* a query or an allocation failed; the path may be incomplete */
-} trace_follow_t;
-
-static void trace_follow_seen_free(const char *key, void *value, void *userdata) {
-    (void)value;
-    (void)userdata;
-    cbm_free(CBM_MEM_CLASS_OTHER, (void *)key);
-}
-
-static void trace_follow_row_free(const trace_follow_row_t *row) {
-    cbm_free(CBM_MEM_CLASS_OTHER, row->name);
-    cbm_free(CBM_MEM_CLASS_OTHER, row->qn);
-    cbm_free(CBM_MEM_CLASS_OTHER, row->file);
-    cbm_free(CBM_MEM_CLASS_OTHER, row->via);
-    cbm_free(CBM_MEM_CLASS_OTHER, row->route);
-}
-
-static void trace_follow_project_free(const trace_follow_project_t *project) {
-    for (int k = 0; k < TRACE_FOLLOW_SQL_COUNT; k++) {
-        sqlite3_finalize(project->sql[k]);
-    }
-    if (project->owned) {
-        cbm_store_close(project->store);
-    }
-    cbm_free(CBM_MEM_CLASS_OTHER, project->name);
-}
-
-static void trace_follow_free(trace_follow_t *t) {
-    for (int i = 0; i < t->rows.count; i++) {
-        trace_follow_row_free(&t->rows.items[i]);
-    }
-    for (int i = 0; i < t->projects.count; i++) {
-        trace_follow_project_free(&t->projects.items[i]);
-    }
-    for (int i = 0; i < t->stops.count; i++) {
-        cbm_free(CBM_MEM_CLASS_OTHER, t->stops.items[i].project);
-        cbm_free(CBM_MEM_CLASS_OTHER, t->stops.items[i].function);
-    }
-    if (t->seen) {
-        cbm_ht_foreach(t->seen, trace_follow_seen_free, NULL);
-        cbm_ht_free(t->seen);
-    }
-    cbm_da_free(&t->rows);
-    cbm_da_free(&t->queue);
-    cbm_da_free(&t->projects);
-    cbm_da_free(&t->stops);
-    cbm_da_free(&t->order);
-}
-
-static char *trace_follow_copy(const char *text) {
-    return cbm_mem_strdup(CBM_MEM_CLASS_OTHER, text ? text : "");
-}
-
-/* The project's place in `projects`, opened on first use; CBM_NOT_FOUND when out
- * of memory. `store` is the traced project's own, NULL for any other. */
-static int trace_follow_project(trace_follow_t *t, const char *name, cbm_store_t *store) {
-    for (int i = 0; i < t->projects.count; i++) {
-        if (strcmp(t->projects.items[i].name, name) == 0) {
-            return i;
-        }
-    }
-    trace_follow_project_t project = {
-        .name = trace_follow_copy(name), .store = store, .owned = !store};
-    if (!store) {
-        project.store = compare_open_project_store(t->srv, name);
-        cbm_coverage_meta_t meta = {0};
-        if (!project.store) {
-            project.stop = "not_indexed";
-        } else if (cbm_store_coverage_meta_get(project.store, name, &meta) != CBM_STORE_OK ||
-                   meta.coverage_version < cbm_pipeline_index_version()) {
-            project.stop = "old_index";
-        }
-        cbm_store_coverage_meta_clear(&meta);
-    }
-    struct sqlite3 *db = project.stop ? NULL : cbm_store_get_db(project.store);
-    for (int k = 0; k < TRACE_FOLLOW_SQL_COUNT && !project.stop; k++) {
-        if (!db || sqlite3_prepare_v2(db, trace_follow_sql[t->inbound][k], CBM_NOT_FOUND,
-                                      &project.sql[k], NULL) != SQLITE_OK) {
-            project.stop = "unreadable_index";
-            t->failed = true;
-        }
-    }
-    int before = t->projects.count;
-    if (project.name) {
-        cbm_da_push(&t->projects, project);
-    }
-    if (t->projects.count == before) {
-        trace_follow_project_free(&project);
-        t->failed = true;
-        return CBM_NOT_FOUND;
-    }
-    return before;
-}
-
-/* Visit a node: a new one becomes a row. Returns its row, or CBM_NOT_FOUND when
- * there is none (a peek, the ceiling, out of memory). */
-static int trace_follow_visit(trace_follow_t *t, int project, int64_t id, int from,
-                              const char *name, const char *qn, const char *file, const char *via,
-                              const char *route) {
-    char key[TRACE_FOLLOW_KEY];
-    snprintf(key, sizeof(key), "%d:%lld", project, (long long)id);
-    intptr_t seen = (intptr_t)cbm_ht_get(t->seen, key);
-    if (seen) {
-        return (int)seen - 1;
-    }
-    if (t->peek) {
-        t->more = true;
-        return CBM_NOT_FOUND;
-    }
-    if (t->rows.count - t->roots >= MCP_BFS_LIMIT_MAX) {
-        t->capped = true;
-        return CBM_NOT_FOUND;
-    }
-    const trace_follow_row_t *parent = from >= 0 ? &t->rows.items[from] : NULL;
-    trace_follow_row_t row = {
-        .project = project,
-        .id = id,
-        .from = from,
-        .hop = parent ? parent->hop + 1 : 0,
-        .near = parent && parent->project == project ? parent->near + 1 : 0,
-        .name = trace_follow_copy(name),
-        .qn = trace_follow_copy(qn),
-        .file = trace_follow_copy(file),
-        .via = trace_follow_copy(via),
-        .route = route ? trace_follow_copy(route) : NULL,
-        .link = route != NULL,
-    };
-    char *owned_key = trace_follow_copy(key);
-    int index = t->rows.count;
-    bool copied = row.name && row.qn && row.file && row.via && owned_key;
-    if (copied) {
-        cbm_da_push(&t->rows, row);
-    }
-    if (t->rows.count == index) {
-        trace_follow_row_free(&row);
-        cbm_free(CBM_MEM_CLASS_OTHER, owned_key);
-        t->failed = true;
-        return CBM_NOT_FOUND;
-    }
-    (void)cbm_ht_set(t->seen, owned_key, (void *)(intptr_t)(index + 1));
-    cbm_da_push(&t->queue, index);
-    return index;
-}
-
-static const char *trace_follow_text(sqlite3_stmt *s, int column) {
-    const char *text = (const char *)sqlite3_column_text(s, column);
-    return text ? text : "";
-}
-
-/* The next functions of row `at` in its own project, by TRACE_FOLLOW_CALLS or
- * TRACE_FOLLOW_OVERRIDES. */
-static void trace_follow_local(trace_follow_t *t, int at, trace_follow_sql_t which) {
-    const trace_follow_row_t self = t->rows.items[at]; /* the array may move */
-    sqlite3_stmt *s = t->projects.items[self.project].sql[which];
-    sqlite3_reset(s);
-    sqlite3_bind_int64(s, 1, self.id);
-    int rc;
-    while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
-        const char *file = trace_follow_text(s, 3);
-        const char *type = trace_follow_text(s, 5);
-        const cbm_node_t node = {.file_path = file, .properties_json = trace_follow_text(s, 4)};
-        /* "<python-builtins>": a name the language gives, no code of a project */
-        if (file[0] == '<' || (!t->include_tests && trace_node_is_test(&node))) {
-            continue;
-        }
-        bool call = which == TRACE_FOLLOW_CALLS && strcmp(type, "CALLS") == 0;
-        bool dispatches = call && trace_call_dispatches((const char *)sqlite3_column_text(s, 7));
-        if (self.contract && call && !dispatches) {
-            continue; /* it runs the declared method itself */
-        }
-        int before = t->rows.count;
-        int row =
-            trace_follow_visit(t, self.project, sqlite3_column_int64(s, 0), at,
-                               trace_follow_text(s, 1), trace_follow_text(s, 2), file, type, NULL);
-        if (row < 0 || t->peek) {
-            continue;
-        }
-        trace_follow_row_t *next = &t->rows.items[row];
-        next->link = next->link || sqlite3_column_int(s, 6) != 0;
-        if (which == TRACE_FOLLOW_OVERRIDES || t->inbound || dispatches) {
-            if (!next->overrides && next->expanded) {
-                cbm_da_push(&t->queue, row); /* a first call that dispatches */
-            }
-            next->overrides = true;
-        }
-        if (row == before) {
-            next->contract = t->inbound && which == TRACE_FOLLOW_OVERRIDES;
-        }
-    }
-    t->failed = t->failed || rc != SQLITE_DONE;
-}
-
-static void trace_follow_stop(trace_follow_t *t, int from, const char *project,
-                              const char *function, const char *reason) {
-    for (int i = 0; i < t->stops.count; i++) {
-        const trace_follow_stop_t *one = &t->stops.items[i];
-        if (one->from == from && one->reason == reason && strcmp(one->project, project) == 0 &&
-            strcmp(one->function, function) == 0) {
-            return;
-        }
-    }
-    trace_follow_stop_t stop = {.from = from,
-                                .project = trace_follow_copy(project),
-                                .function = trace_follow_copy(function),
-                                .reason = reason};
-    int before = t->stops.count;
-    if (stop.project && stop.function) {
-        cbm_da_push(&t->stops, stop);
-    }
-    if (t->stops.count == before) {
-        cbm_free(CBM_MEM_CLASS_OTHER, stop.project);
-        cbm_free(CBM_MEM_CLASS_OTHER, stop.function);
-        t->failed = true;
-    }
-}
-
-/* One far end of a CROSS_* edge of row `at`. */
-typedef struct {
-    int at;
-    const char *project;
-    const char *function;
-    const char *file;
-    const char *type;
-    const char *route;
-    bool both; /* row `at` serves the route and calls it: the edge has both sides' ends */
-} trace_follow_end_t;
-
-/* Enter the far end's project at its function. False when the end stands on the
- * side of the route the path came from. */
-static bool trace_follow_enter(trace_follow_t *t, const trace_follow_end_t *end) {
-    int project = trace_follow_project(t, end->project, NULL);
-    if (project < 0) {
-        return true;
-    }
-    if (t->projects.items[project].stop) {
-        trace_follow_stop(t, end->at, end->project, end->function, t->projects.items[project].stop);
-        return true;
-    }
-    const trace_follow_row_t self = t->rows.items[end->at];
-    sqlite3_stmt *s = t->projects.items[project].sql[TRACE_FOLLOW_RESOLVE];
-    const char *const values[] = {end->function, end->file, t->projects.items[self.project].name,
-                                  self.name,     self.file, end->type};
-    /* Which candidates count: those the link itself names; without its edge back
-     * those that serve something, as the far end of a call does; else all. */
-    enum { ANY, SERVES, LINKED };
-    int best = ANY;
-    int found = 0;
-    int behind = 0;
-    for (int pass = 0; pass < 2; pass++) {
-        sqlite3_reset(s);
-        for (int i = 0; i < (int)(sizeof(values) / sizeof(values[0])); i++) {
-            sqlite3_bind_text(s, i + 1, values[i], CBM_NOT_FOUND, SQLITE_TRANSIENT);
-        }
-        int rc;
-        while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
-            bool serves = sqlite3_column_int(s, 5) != 0;
-            bool sends = sqlite3_column_int(s, 6) != 0;
-            int rank = sqlite3_column_int(s, 4) != 0                  ? LINKED
-                       : !t->inbound && sqlite3_column_int(s, 7) != 0 ? SERVES
-                                                                      : ANY;
-            if (pass == 0) {
-                best = rank > best ? rank : best;
-                found++;
-                continue;
-            }
-            if (rank < best) {
-                continue;
-            }
-            if (end->both && (rank < LINKED || serves == sends)) {
-                trace_follow_stop(t, end->at, end->project, end->function, "direction_unknown");
-                continue;
-            }
-            if (end->both && serves == t->inbound) {
-                behind++;
-                continue;
-            }
-            int row = trace_follow_visit(t, project, sqlite3_column_int64(s, 0), end->at,
-                                         trace_follow_text(s, 1), trace_follow_text(s, 2),
-                                         trace_follow_text(s, 3), end->type, end->route);
-            if (row >= 0 && t->inbound) {
-                t->rows.items[row].overrides = true;
-            }
-        }
-        t->failed = t->failed || rc != SQLITE_DONE;
-    }
-    if (found == 0) {
-        trace_follow_stop(t, end->at, end->project, end->function, "function_not_found");
-    }
-    return behind == 0;
-}
-
-static bool trace_follow_is_proto(const char *file) {
-    size_t len = strlen(file);
-    return len > strlen(".proto") && strcmp(file + len - strlen(".proto"), ".proto") == 0;
-}
-
-/* The far ends of row `at`: outbound where it calls a route, inbound where it
- * serves one. */
-static void trace_follow_far(trace_follow_t *t, int at) {
-    const trace_follow_row_t self = t->rows.items[at];
-    sqlite3_stmt *s = t->projects.items[self.project].sql[TRACE_FOLLOW_FAR];
-    sqlite3_reset(s);
-    sqlite3_bind_int64(s, 1, self.id);
-    int64_t edge = 0;
-    bool code = false; /* the edge has a far end in code */
-    int rc;
-    while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
-        bool serves = sqlite3_column_int(s, 5) != 0;
-        bool sends = sqlite3_column_int(s, 6) != 0;
-        const char *file = trace_follow_text(s, 2);
-        if ((t->inbound ? !serves : serves && !sends) ||
-            (!t->include_tests && cbm_is_test_path(file))) {
-            continue;
-        }
-        if (sqlite3_column_int64(s, 7) != edge) {
-            edge = sqlite3_column_int64(s, 7);
-            code = false;
-        }
-        /* The code that serves a call comes before the .proto that declares it
-         * (cr_target_cmp). The declaration leads nowhere: alone it says that no
-         * linked project has the server. */
-        bool proto = trace_follow_is_proto(file);
-        if (proto && code) {
-            continue;
-        }
-        if (t->peek) {
-            t->more = true;
-            break;
-        }
-        const trace_follow_end_t end = {.at = at,
-                                        .project = trace_follow_text(s, 0),
-                                        .function = trace_follow_text(s, 1),
-                                        .file = file,
-                                        .type = trace_follow_text(s, 3),
-                                        .route = trace_follow_text(s, 4),
-                                        .both = serves && sends};
-        if (proto) {
-            trace_follow_stop(t, at, end.project, end.function, "declared_only");
-        } else if (trace_follow_enter(t, &end)) {
-            code = true;
-        }
-    }
-    t->failed = t->failed || (rc != SQLITE_DONE && !t->more);
-    sqlite3_reset(s);
-}
-
-static int trace_follow_rank_cmp(const void *pa, const void *pb) {
-    const trace_follow_rank_t *a = pa;
-    const trace_follow_rank_t *b = pb;
-    return a->near != b->near ? a->near - b->near : a->row - b->row;
-}
-
-/* What to show first: the way to every other service, then in each service what
- * is nearest to where the path entered it. Either way a row comes after the one
- * it was reached from, so any first part of the order is a path. */
-static void trace_follow_rank(trace_follow_t *t) {
-    for (int i = 0; i < t->stops.count; i++) {
-        t->rows.items[t->stops.items[i].from].link = true;
-    }
-    for (int i = 0; i < t->rows.count; i++) {
-        if (t->rows.items[i].link) {
-            for (int at = t->rows.items[i].from; at >= 0 && !t->rows.items[at].link;
-                 at = t->rows.items[at].from) {
-                t->rows.items[at].link = true;
-            }
-        }
-    }
-    for (int i = t->roots; i < t->rows.count; i++) {
-        const trace_follow_row_t *row = &t->rows.items[i];
-        const trace_follow_rank_t rank = {.row = i, .near = row->link ? 0 : row->near + 1};
-        cbm_da_push(&t->order, rank);
-    }
-    t->failed = t->failed || t->order.count < t->rows.count - t->roots;
-    if (t->order.count > 1) {
-        qsort(t->order.items, (size_t)t->order.count, sizeof(t->order.items[0]),
-              trace_follow_rank_cmp);
-    }
-}
-
-/* Breadth first, so `hop` is the shortest way to a row. */
-static void trace_follow_walk(trace_follow_t *t, cbm_store_t *store, const cbm_node_t *roots,
-                              int root_count) {
-    t->seen = cbm_ht_create(0);
-    int home = t->seen ? trace_follow_project(t, roots[0].project, store) : CBM_NOT_FOUND;
-    if (home < 0 || t->projects.items[home].stop) {
-        t->failed = true;
-        return;
-    }
-    for (int i = 0; i < root_count; i++) {
-        t->roots = i; /* a root is no row of the answer: the ceiling does not count it */
-        int row = trace_follow_visit(t, home, roots[i].id, CBM_NOT_FOUND, roots[i].name,
-                                     roots[i].qualified_name, roots[i].file_path, "", NULL);
-        if (row >= 0) {
-            t->rows.items[row].overrides = true;
-        }
-    }
-    t->roots = t->rows.count;
-    for (int head = 0; head < t->queue.count; head++) {
-        if (mcp_request_cancelled(t->srv)) {
-            t->capped = true;
-            break;
-        }
-        int at = t->queue.items[head];
-        t->peek = t->rows.items[at].hop >= t->depth;
-        t->more = false;
-        if (!t->rows.items[at].expanded) {
-            t->rows.items[at].expanded = true;
-            trace_follow_local(t, at, TRACE_FOLLOW_CALLS);
-            trace_follow_far(t, at);
-        }
-        if (t->rows.items[at].overrides) {
-            trace_follow_local(t, at, TRACE_FOLLOW_OVERRIDES);
-        }
-        t->beyond += t->more ? 1 : 0;
-    }
-    trace_follow_rank(t);
-}
-
-/* What one rendering shows. */
-typedef struct {
-    int rows;    /* the first ones of the order, in each direction */
-    bool stops;  /* list the stops of these rows, not only the number of all */
-    bool named;  /* the function, direction and mode, and the hint */
-    bool budget; /* the output budget cut it */
-} trace_follow_view_t;
-
-/* Number the shown rows as they are printed: project by project. */
-static int trace_follow_number(trace_follow_t *t, int rows) {
-    int shown = t->order.count < rows ? t->order.count : rows;
-    for (int i = 0; i < t->rows.count; i++) {
-        t->rows.items[i].number = 0;
-    }
-    for (int i = 0; i < shown; i++) {
-        t->rows.items[t->order.items[i].row].number = CBM_NOT_FOUND;
-    }
-    int number = 0;
-    for (int p = 0; p < t->projects.count; p++) {
-        for (int i = t->roots; i < t->rows.count; i++) {
-            trace_follow_row_t *row = &t->rows.items[i];
-            if (row->project == p && row->number == CBM_NOT_FOUND) {
-                row->number = ++number;
-            }
-        }
-    }
-    return shown;
-}
-
-/* The qualified name without its project, which the group names: ".a.b" stands
- * for "<project>.a.b". */
-static const char *trace_follow_short_qn(const char *qn, const char *project) {
-    size_t len = strlen(project);
-    return strncmp(qn, project, len) == 0 && qn[len] == '.' ? qn + len : qn;
-}
-
-static const char *const trace_follow_lists[2] = {"callees_path", "callers_path"};
-
-/* The stops of the rows in the answer; the others are only counted. */
-static bool trace_follow_stop_shown(const trace_follow_t *t, const trace_follow_view_t *view,
-                                    const trace_follow_stop_t *stop) {
-    return view->stops && (stop->from < t->roots || t->rows.items[stop->from].number > 0);
-}
-
-static int trace_follow_stops_shown(const trace_follow_t *t, const trace_follow_view_t *view) {
-    int shown = 0;
-    for (int i = 0; i < t->stops.count; i++) {
-        shown += trace_follow_stop_shown(t, view, &t->stops.items[i]) ? 1 : 0;
-    }
-    return shown;
-}
-
-static bool trace_follow_project_shown(const trace_follow_t *t, int project) {
-    for (int i = t->roots; i < t->rows.count; i++) {
-        if (t->rows.items[i].project == project && t->rows.items[i].number > 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static void trace_follow_tree(cbm_sb_t *sb, trace_follow_t *t, const trace_follow_view_t *view) {
-    const char *list = trace_follow_lists[t->inbound];
-    char line[CBM_SZ_256];
-    int shown = trace_follow_number(t, view->rows);
-    snprintf(line, sizeof(line), "%s_total", list);
-    cbm_tree_scalar_int(sb, line, t->order.count);
-    if (shown > 0) {
-        snprintf(line, sizeof(line),
-                 "%s: %d  (rows under their project: row hop from via name [route]; from = the row "
-                 "it was reached from, 0 = the traced function; .name = project + .name)\n",
-                 list, shown);
-        cbm_sb_append(sb, line);
-    }
-    for (int p = 0; p < t->projects.count && shown > 0; p++) {
-        if (!trace_follow_project_shown(t, p)) {
-            continue;
-        }
-        cbm_sb_append(sb, t->projects.items[p].name);
-        cbm_sb_append(sb, "\n");
-        for (int i = t->roots; i < t->rows.count; i++) {
-            const trace_follow_row_t *row = &t->rows.items[i];
-            if (row->project != p || row->number <= 0) {
-                continue;
-            }
-            cbm_tree_row_begin(sb);
-            cbm_tree_cell_int(sb, row->number, true);
-            cbm_tree_cell_int(sb, row->hop, false);
-            cbm_tree_cell_int(sb, t->rows.items[row->from].number, false);
-            cbm_tree_cell_str(sb, row->via, false);
-            cbm_tree_cell_str(sb, trace_follow_short_qn(row->qn, t->projects.items[p].name), false);
-            if (row->route) {
-                cbm_tree_cell_str(sb, row->route, false);
-            }
-            cbm_tree_row_end(sb);
-        }
-    }
-    int stops = trace_follow_stops_shown(t, view);
-    if (stops > 0) {
-        static const char *const cols[] = {"from", "project", "function", "reason"};
-        snprintf(line, sizeof(line), "%s_stops", list);
-        cbm_tree_table_header(sb, line, stops, cols, (int)(sizeof(cols) / sizeof(cols[0])));
-        for (int i = 0; i < t->stops.count; i++) {
-            const trace_follow_stop_t *stop = &t->stops.items[i];
-            if (!trace_follow_stop_shown(t, view, stop)) {
-                continue;
-            }
-            cbm_tree_row_begin(sb);
-            cbm_tree_cell_int(sb, t->rows.items[stop->from].number, true);
-            cbm_tree_cell_str(sb, stop->project, false);
-            cbm_tree_cell_str(sb, stop->function, false);
-            cbm_tree_cell_str(sb, stop->reason, false);
-            cbm_tree_row_end(sb);
-        }
-    }
-    if (stops < t->stops.count) {
-        snprintf(line, sizeof(line), "%s_stops_total", list);
-        cbm_tree_scalar_int(sb, line, t->stops.count);
-    }
-    if (t->beyond > 0) {
-        snprintf(line, sizeof(line), "%s_rows_past_depth", list);
-        cbm_tree_scalar_int(sb, line, t->beyond);
-    }
-    if (t->failed) {
-        snprintf(line, sizeof(line), "%s_incomplete", list);
-        cbm_tree_scalar_bool(sb, line, true);
-    }
-}
-
-static void trace_follow_json(yyjson_mut_doc *doc, yyjson_mut_val *root, trace_follow_t *t,
-                              const trace_follow_view_t *view) {
-    static const char *const totals[2] = {"callees_path_total", "callers_path_total"};
-    static const char *const stops[2] = {"callees_path_stops", "callers_path_stops"};
-    static const char *const stop_totals[2] = {"callees_path_stops_total",
-                                               "callers_path_stops_total"};
-    static const char *const beyond[2] = {"callees_path_rows_past_depth",
-                                          "callers_path_rows_past_depth"};
-    static const char *const incomplete[2] = {"callees_path_incomplete", "callers_path_incomplete"};
-    static const char *const cols[] = {"row", "hop", "from", "via", "name", "route"};
-    int shown = trace_follow_number(t, view->rows);
-    yyjson_mut_obj_add_int(doc, root, totals[t->inbound], t->order.count);
-    if (shown > 0) {
-        yyjson_mut_val *path = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_str(doc, path, "rule",
-                               "from = the row it was reached from, 0 = the traced function; "
-                               ".name = project + .name");
-        yyjson_mut_obj_add_val(
-            doc, path, "cols",
-            yyjson_mut_arr_with_str(doc, (const char **)cols, sizeof(cols) / sizeof(cols[0])));
-        yyjson_mut_val *groups = yyjson_mut_arr(doc);
-        for (int p = 0; p < t->projects.count; p++) {
-            if (!trace_follow_project_shown(t, p)) {
-                continue;
-            }
-            const char *project = t->projects.items[p].name;
-            yyjson_mut_val *rows = yyjson_mut_arr(doc);
-            for (int i = t->roots; i < t->rows.count; i++) {
-                const trace_follow_row_t *row = &t->rows.items[i];
-                if (row->project != p || row->number <= 0) {
-                    continue;
-                }
-                yyjson_mut_val *cells = yyjson_mut_arr(doc);
-                yyjson_mut_arr_add_int(doc, cells, row->number);
-                yyjson_mut_arr_add_int(doc, cells, row->hop);
-                yyjson_mut_arr_add_int(doc, cells, t->rows.items[row->from].number);
-                yyjson_mut_arr_add_str(doc, cells, row->via);
-                yyjson_mut_arr_add_str(doc, cells, trace_follow_short_qn(row->qn, project));
-                if (row->route) {
-                    yyjson_mut_arr_add_str(doc, cells, row->route);
-                } else {
-                    yyjson_mut_arr_add_null(doc, cells);
-                }
-                yyjson_mut_arr_add_val(rows, cells);
-            }
-            yyjson_mut_val *group = yyjson_mut_obj(doc);
-            yyjson_mut_obj_add_str(doc, group, "project", project);
-            yyjson_mut_obj_add_val(doc, group, "rows", rows);
-            yyjson_mut_arr_add_val(groups, group);
-        }
-        yyjson_mut_obj_add_val(doc, path, "projects", groups);
-        yyjson_mut_obj_add_val(doc, root, trace_follow_lists[t->inbound], path);
-    }
-    int listed = trace_follow_stops_shown(t, view);
-    if (listed > 0) {
-        yyjson_mut_val *list = yyjson_mut_arr(doc);
-        for (int i = 0; i < t->stops.count; i++) {
-            const trace_follow_stop_t *stop = &t->stops.items[i];
-            if (!trace_follow_stop_shown(t, view, stop)) {
-                continue;
-            }
-            yyjson_mut_val *one = yyjson_mut_obj(doc);
-            yyjson_mut_obj_add_int(doc, one, "from", t->rows.items[stop->from].number);
-            yyjson_mut_obj_add_str(doc, one, "project", stop->project);
-            yyjson_mut_obj_add_str(doc, one, "function", stop->function);
-            yyjson_mut_obj_add_str(doc, one, "reason", stop->reason);
-            yyjson_mut_arr_add_val(list, one);
-        }
-        yyjson_mut_obj_add_val(doc, root, stops[t->inbound], list);
-    }
-    if (listed < t->stops.count) {
-        yyjson_mut_obj_add_int(doc, root, stop_totals[t->inbound], t->stops.count);
-    }
-    if (t->beyond > 0) {
-        yyjson_mut_obj_add_int(doc, root, beyond[t->inbound], t->beyond);
-    }
-    if (t->failed) {
-        yyjson_mut_obj_add_bool(doc, root, incomplete[t->inbound], true);
-    }
-}
-
-/* The request as far as the answer repeats it. */
-typedef struct {
-    const char *function;
-    const char *direction;
-    int limit;
-    size_t budget; /* bytes */
-    bool json;
-} trace_follow_request_t;
-
-/* Write the answer into `sb`: `paths` has one walk for each direction. */
-static void trace_follow_render(trace_follow_t *paths, int count,
-                                const trace_follow_request_t *request,
-                                const trace_follow_view_t *view, cbm_sb_t *sb) {
-    bool capped = false;
-    bool rows_left = false;
-    bool stops = false;
-    bool beyond = false;
-    for (int i = 0; i < count; i++) {
-        capped = capped || paths[i].capped;
-        rows_left = rows_left || paths[i].order.count > view->rows;
-        stops = stops || paths[i].stops.count > 0;
-        beyond = beyond || paths[i].beyond > 0;
-    }
-    const char *reason = view->budget ? "output_budget"
-                         : rows_left  ? "page_limit"
-                         : capped     ? "engine_limit"
-                                      : NULL;
-    const char *hint = view->budget ? "raise max_output_tokens to see the whole path"
-                       : rows_left  ? "raise limit to see the whole path"
-                       : stops      ? "not_indexed, old_index: index that project "
-                                      "(index_repository); declared_only: index the one that "
-                                      "serves it; function_not_found: link the projects again "
-                                      "(mode=cross-repo-intelligence)"
-                       : beyond ? "the path goes on: raise depth, or trace on from its last rows"
-                                : NULL;
-    if (!request->json) {
-        if (view->named) {
-            cbm_tree_scalar_str(sb, "function", request->function);
-            cbm_tree_scalar_str(sb, "direction", request->direction);
-            cbm_tree_scalar_str(sb, "mode", "cross_service");
-        }
-        cbm_tree_scalar_bool(sb, "follow_projects", true);
-        for (int i = 0; i < count; i++) {
-            trace_follow_tree(sb, &paths[i], view);
-        }
-        if (reason) {
-            cbm_tree_scalar_bool(sb, "truncated", true);
-            cbm_tree_scalar_str(sb, "truncation_reason", reason);
-        }
-        if (hint && view->named) {
-            cbm_tree_scalar_str(sb, "hint", hint);
-        }
-        return;
-    }
-    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
-    yyjson_mut_val *root = yyjson_mut_obj(doc);
-    yyjson_mut_doc_set_root(doc, root);
-    if (view->named) {
-        yyjson_mut_obj_add_str(doc, root, "function", request->function);
-        yyjson_mut_obj_add_str(doc, root, "direction", request->direction);
-        yyjson_mut_obj_add_str(doc, root, "mode", "cross_service");
-    }
-    yyjson_mut_obj_add_bool(doc, root, "follow_projects", true);
-    for (int i = 0; i < count; i++) {
-        trace_follow_json(doc, root, &paths[i], view);
-    }
-    if (reason) {
-        yyjson_mut_obj_add_bool(doc, root, "truncated", true);
-        yyjson_mut_obj_add_str(doc, root, "truncation_reason", reason);
-    }
-    if (hint && view->named) {
-        yyjson_mut_obj_add_str(doc, root, "hint", hint);
-    }
-    char *json = yy_doc_to_str(doc);
-    yyjson_mut_doc_free(doc);
-    cbm_sb_append(sb, json);
-    sb->oom = sb->oom || !json;
-    safe_free(json); /* yyjson's writer block, not a core block */
-}
-
-/* The answer with as many rows as the budget holds. Below the first row the
- * lists give way to their totals, then the lines that repeat the request; no
- * name is cut. */
-static void trace_follow_fit(trace_follow_t *paths, int count,
-                             const trace_follow_request_t *request, cbm_sb_t *sb) {
-    trace_follow_view_t view = {.rows = request->limit, .stops = true, .named = true};
-    trace_follow_render(paths, count, request, &view, sb);
-    if (sb->oom || sb->len <= request->budget) {
-        return;
-    }
-    int longest = 0;
-    for (int i = 0; i < count; i++) {
-        longest = paths[i].order.count > longest ? paths[i].order.count : longest;
-    }
-    int low = 0;                                                    /* fits, if any row does */
-    int high = longest < request->limit ? longest : request->limit; /* does not fit */
-    view.budget = true;
-    while (high - low > 1) {
-        view.rows = low + (high - low) / 2;
-        cbm_sb_free(sb);
-        trace_follow_render(paths, count, request, &view, sb);
-        if (sb->len <= request->budget) {
-            low = view.rows;
-        } else {
-            high = view.rows;
-        }
-    }
-    view.rows = low;
-    view.stops = low > 0;
-    cbm_sb_free(sb);
-    trace_follow_render(paths, count, request, &view, sb);
-    if (low == 0 && sb->len > request->budget) {
-        view.named = false;
-        cbm_sb_free(sb);
-        trace_follow_render(paths, count, request, &view, sb);
-    }
-}
-
-/* NULL when the options go together, else what to change. */
-static const char *trace_follow_refuses(const char *args, const char *mode) {
-    static const char *const flags[] = {"risk_labels", "include_evidence"};
-    static const char *const words[] = {"cursor", "parameter_name"};
-    if (mode && mode[0] && strcmp(mode, "cross_service") != 0) {
-        return "follow_projects follows calls between services: use it with mode=cross_service";
-    }
-    bool other = false;
-    for (size_t i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) {
-        other = other || cbm_mcp_get_bool_arg(args, flags[i]);
-    }
-    yyjson_doc *doc = yyjson_read(args, strlen(args), 0);
-    yyjson_val *root = yyjson_doc_get_root(doc);
-    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
-        other = other || yyjson_get_len(yyjson_obj_get(root, words[i])) > 0;
-    }
-    other = other || yyjson_arr_size(yyjson_obj_get(root, "edge_types")) > 0;
-    yyjson_doc_free(doc);
-    return other ? "follow_projects does not take cursor, edge_types, parameter_name, risk_labels "
-                   "or include_evidence: raise limit for more rows, or leave follow_projects out"
-                 : NULL;
-}
-
-/* trace_path with follow_projects: the traced functions are `roots`. */
-static char *trace_follow_answer(cbm_mcp_server_t *srv, cbm_store_t *store, const char *args,
-                                 const cbm_node_t *roots, int root_count,
-                                 const trace_follow_request_t *request) {
-    static const char *const sides[2] = {"outbound", "inbound"};
-    trace_follow_t paths[2] = {{0}, {0}};
-    int count = 0;
-    int depth =
-        clamp_mcp_depth(cbm_mcp_get_int_arg(args, "depth", TRACE_FOLLOW_DEPTH), "trace_call_path");
-    for (int i = 0; i < 2; i++) {
-        if (strcmp(request->direction, sides[1 - i]) == 0) {
-            continue;
-        }
-        trace_follow_t *path = &paths[count++];
-        path->srv = srv;
-        path->inbound = i == 1;
-        path->include_tests = cbm_mcp_get_bool_arg(args, "include_tests");
-        path->depth = depth;
-        trace_follow_walk(path, store, roots, root_count);
-    }
-    cbm_sb_t sb;
-    cbm_sb_init(&sb);
-    trace_follow_fit(paths, count, request, &sb);
-    for (int i = 0; i < count; i++) {
-        trace_follow_free(&paths[i]);
-    }
-    char *result =
-        cbm_mcp_text_result(sb.oom ? "trace_path failed: out of memory" : sb.buf, sb.oom);
-    cbm_sb_free(&sb);
-    return result;
 }
 
 /* Same-name diagnostics have their own page. They never become CALLS edges
@@ -14964,16 +14015,21 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
 
     bool follow = cbm_mcp_get_bool_arg(args, "follow_projects");
     if (trace_ambiguous || follow) {
-        const char *refusal = follow ? trace_follow_refuses(args, mode) : NULL;
-        const trace_follow_request_t request = {.function = func_name,
-                                                .direction = direction,
-                                                .limit = trace_limit,
-                                                .budget = output_budget_bytes,
-                                                .json = trace_legacy_json};
+        const char *refusal = follow ? cbm_trace_follow_refuses(args, mode) : NULL;
+        const cbm_trace_follow_request_t request = {
+            .function = func_name,
+            .direction = direction,
+            .depth = clamp_mcp_depth(cbm_mcp_get_int_arg(args, "depth", CBM_TRACE_FOLLOW_DEPTH),
+                                     "trace_call_path"),
+            .limit = trace_limit,
+            .max_rows = MCP_BFS_LIMIT_MAX,
+            .budget = output_budget_bytes,
+            .include_tests = include_tests,
+            .json = trace_legacy_json};
         char *result = refusal ? cbm_mcp_text_result(refusal, true)
                        : trace_ambiguous
                            ? snippet_suggestions(func_name, nodes, node_count)
-                           : trace_follow_answer(srv, store, args, nodes, node_count, &request);
+                           : cbm_trace_follow_answer(srv, store, nodes, node_count, &request);
         free(func_name);
         free(project);
         free(direction);
@@ -15239,13 +14295,13 @@ render_trace_output:;
      * the tool). Count with the same filter the emitters apply. */
     int out_total = 0;
     for (int i = 0; i < tr_out.visited_count; i++) {
-        if (include_tests || !trace_node_is_test(&tr_out.visited[i].node)) {
+        if (include_tests || !cbm_mcp_node_is_test(&tr_out.visited[i].node)) {
             out_total++;
         }
     }
     int in_total = 0;
     for (int i = 0; i < tr_in.visited_count; i++) {
-        if (include_tests || !trace_node_is_test(&tr_in.visited[i].node)) {
+        if (include_tests || !cbm_mcp_node_is_test(&tr_in.visited[i].node)) {
             in_total++;
         }
     }

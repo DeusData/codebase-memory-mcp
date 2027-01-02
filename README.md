@@ -1097,8 +1097,8 @@ shop-carts
   the call is indexed), `function_not_found` (the link is older than the index) or
   `direction_unknown` (two proxies of one route). A call no project serves ends at
   its route.
-- `cursor`, `edge_types`, `parameter_name`, `risk_labels` and `include_evidence`
-  do not go with this option.
+- `cursor`, `edge_types`, `parameter_name`, `risk_labels`, `include_evidence` and
+  `include_unresolved` do not go with this option.
 
 ## Graph Data Model
 

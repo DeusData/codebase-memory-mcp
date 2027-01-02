@@ -13270,7 +13270,8 @@ TEST(tool_trace_follow_projects_refuses_what_it_does_not_do) {
     static const char *const refused[] = {
         ",\"mode\":\"calls\"",   ",\"edge_types\":[\"CALLS\"]",
         ",\"cursor\":\"c1\"",    ",\"include_evidence\":true",
-        ",\"risk_labels\":true", ",\"mode\":\"cross_service\",\"parameter_name\":\"id\""};
+        ",\"risk_labels\":true", ",\"include_unresolved\":true",
+        ",\"mode\":\"cross_service\",\"parameter_name\":\"id\""};
     mcp_search_cache_t cache;
     ASSERT_TRUE(follow_fixture(&cache));
     for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
