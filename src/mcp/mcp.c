@@ -93,6 +93,7 @@ enum {
 #include "foundation/secure_random.h"
 #include "mcp/index_supervisor.h"
 #include "mcp/compact_out.h"
+#include "mcp/trace_follow.h"
 #include "foundation/str_util.h"
 #include "foundation/workspace.h"
 #include "foundation/dump_verify.h"
@@ -240,6 +241,10 @@ static char *yy_doc_write_output(yyjson_mut_doc *doc, bool escape_reserved) {
 /* Tool payloads are the first encoding boundary. */
 static char *yy_doc_to_str(yyjson_mut_doc *doc) {
     return yy_doc_write_output(doc, true);
+}
+
+char *cbm_mcp_payload_to_str(yyjson_mut_doc *doc) {
+    return yy_doc_to_str(doc);
 }
 
 /* Payloads embedded in a JSON-RPC envelope have already crossed that boundary. */
@@ -674,8 +679,8 @@ static const tool_def_t TOOLS[] = {
      "jobs and scripts run and deploy; run: what a Service runs (image, Dockerfile, program, "
      "env).\"},"
      "\"include_overrides\":{\"type\":\"boolean\",\"default\":false,"
-     "\"description\":\"List apart, over OVERRIDE edges: outbound, implementations a call may run "
-     "(possible_callees); inbound, callers of the method this one overrides (possible_callers).\"},"
+     "\"description\":\"List apart: outbound, overrides a call may run (possible_callees); "
+     "inbound, callers of the overridden method (possible_callers).\"},"
      "\"parameter_name\":{\"type\":\"string\",\"description\":\"data_flow parameter filter.\"},"
      "\"edge_types\":{\"type\":\"array\",\"items\":{"
      "\"type\":\"string\"}},\"risk_labels\":{\"type\":\"boolean\",\"default\":false,"
@@ -687,6 +692,8 @@ static const tool_def_t TOOLS[] = {
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\","
      "\"description\":\"tree chooses smaller complete direct/grouped output; json uses stable "
      "grouped tables.\"},"
+     "\"follow_projects\":{\"type\":\"boolean\","
+     "\"description\":\"cross_service: go on in linked projects.\"},"
      "\"include_evidence\":{\"type\":\"boolean\",\"default\":false,"
      "\"description\":\"Add resolver class and confidence.\"}},"
      "\"required\":[\"function_name\"]}"},
@@ -2293,6 +2300,10 @@ static bool mcp_request_cancelled(const cbm_mcp_server_t *srv) {
     return srv && atomic_load_explicit(&srv->pipeline_cancel_requested, memory_order_acquire) != 0;
 }
 
+bool cbm_mcp_request_cancelled(const cbm_mcp_server_t *srv) {
+    return mcp_request_cancelled(srv);
+}
+
 void cbm_mcp_server_set_quarantine_test_hook(cbm_mcp_server_t *srv,
                                              cbm_mcp_quarantine_test_hook_fn hook, void *context) {
     if (!srv) {
@@ -3539,19 +3550,31 @@ static char *verify_project_indexed(cbm_store_t *store, const char *project) {
  * independently-owned request-scoped read handles, while resolve_store caches
  * one handle on the server. Direct-name lookup stays the fast path; the
  * existing internal-name fallback preserves legacy renamed databases. */
-static cbm_store_t *compare_open_project_store(cbm_mcp_server_t *srv, const char *project) {
+bool cbm_mcp_store_is_busy(cbm_store_t *store) {
+    int rc = sqlite3_errcode(cbm_store_get_db(store)) & 0xFF;
+    return rc == SQLITE_BUSY || rc == SQLITE_LOCKED;
+}
+
+cbm_store_t *cbm_mcp_open_project_store(cbm_mcp_server_t *srv, const char *project, bool *busy) {
     char path[CBM_SZ_1K];
     project_db_path(project, path, sizeof(path));
     cbm_store_t *store = path[0] ? cbm_store_open_path_query(path) : NULL;
+    /* A damaged file opens all the same (#3464): one that does not is locked. */
+    bool locked = !store && path[0] && cbm_file_exists(path);
     if (store) {
         cbm_project_t row = {0};
         if (cbm_store_get_project(store, project, &row) == CBM_STORE_OK) {
             cbm_project_free_fields(&row);
             return store;
         }
+        locked = cbm_mcp_store_is_busy(store);
         cbm_store_close(store);
     }
-    return resolve_store_fallback_scan(srv, project);
+    store = resolve_store_fallback_scan(srv, project);
+    if (busy) {
+        *busy = !store && locked;
+    }
+    return store;
 }
 
 typedef struct {
@@ -3836,13 +3859,13 @@ static char *handle_compare_graphs(cbm_mcp_server_t *server, const char *args) {
         return compare_graphs_error("cancelled", "compare_graphs cancelled for this request");
     }
 
-    cbm_store_t *base_store = compare_open_project_store(server, base_project);
+    cbm_store_t *base_store = cbm_mcp_open_project_store(server, base_project, NULL);
     if (!base_store) {
         free(base_project);
         free(target_project);
         return compare_graphs_error("project_not_indexed", "base project is not indexed");
     }
-    cbm_store_t *target_store = compare_open_project_store(server, target_project);
+    cbm_store_t *target_store = cbm_mcp_open_project_store(server, target_project, NULL);
     if (!target_store) {
         cbm_store_close(base_store);
         free(base_project);
@@ -4911,10 +4934,6 @@ static bool sq_name_keyword(char *buf, size_t size, size_t *used, bool comma, co
     return true;
 }
 
-/* The rule for test code that trace_path's include_tests and semantic_query's
- * order share (defined with the trace helpers below). */
-static bool trace_node_is_test(const cbm_node_t *node);
-
 static bool sq_is_alnum(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
 }
@@ -5011,7 +5030,7 @@ static sq_run_status_t run_semantic_query_core(const char *args, cbm_store_t *st
             int vcount = 0;
             cbm_vector_search_info_t info = {0};
             cbm_node_test_fn tests_last =
-                sq_query_asks_for_tests(keywords, ki) ? NULL : trace_node_is_test;
+                sq_query_asks_for_tests(keywords, ki) ? NULL : cbm_mcp_node_is_test;
             int rc = cbm_store_vector_search(store, project, keywords, ki, materialize_limit,
                                              tests_last, &vresults, &vcount, &info);
             uint32_t unknown = info.left_out;
@@ -11079,7 +11098,7 @@ static yyjson_doc *resolve_trace_edge_types(const char *args, const char *mode,
 
 /* Same rule as TESTS edges and importance, plus the node's is_test property.
  * semantic_query orders its answer by the same rule: code first, then tests. */
-static bool trace_node_is_test(const cbm_node_t *node) {
+bool cbm_mcp_node_is_test(const cbm_node_t *node) {
     return cbm_is_test_path(node->file_path) ||
            (node->properties_json && cbm_mcp_get_bool_arg(node->properties_json, "is_test"));
 }
@@ -11090,7 +11109,7 @@ static bool trace_node_is_test(const cbm_node_t *node) {
 static void trace_filter_test_rows(cbm_traverse_result_t *tr) {
     int write_index = 0;
     for (int read_index = 0; read_index < tr->visited_count; read_index++) {
-        if (trace_node_is_test(&tr->visited[read_index].node)) {
+        if (cbm_mcp_node_is_test(&tr->visited[read_index].node)) {
             cbm_node_free_fields(&tr->visited[read_index].node);
             continue;
         }
@@ -11972,7 +11991,7 @@ static void bfs_to_toon_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
                               bool include_evidence, const trace_edge_context_t *edge_ctx) {
     int visible = 0;
     for (int i = 0; i < tr->visited_count; i++) {
-        if (!include_tests && trace_node_is_test(&tr->visited[i].node)) {
+        if (!include_tests && cbm_mcp_node_is_test(&tr->visited[i].node)) {
             continue;
         }
         visible++;
@@ -11995,7 +12014,7 @@ static void bfs_to_toon_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
     }
     cbm_tree_table_header(sb, key, visible, cols, ncols);
     for (int i = 0; i < tr->visited_count; i++) {
-        bool test = trace_node_is_test(&tr->visited[i].node);
+        bool test = cbm_mcp_node_is_test(&tr->visited[i].node);
         if (!include_tests && test) {
             continue;
         }
@@ -12333,7 +12352,7 @@ static void trace_possibles_visit(cbm_store_t *store, int contract, int64_t id, 
         return;
     }
     cbm_da_push(frontier, id);
-    if (include_tests || !trace_node_is_test(&impl)) {
+    if (include_tests || !cbm_mcp_node_is_test(&impl)) {
         trace_possible_t item = {.contract = contract, .impl = impl};
         int before = out->items.count;
         cbm_da_push(&out->items, item);
@@ -12353,7 +12372,7 @@ static void trace_possibles_visit(cbm_store_t *store, int contract, int64_t id, 
  * super/base call (bound to the parent) run the declared target itself.
  * Callee text the edge does not carry counts as dispatching: the list says
  * "possible". */
-static bool trace_call_dispatches(const char *props_json) {
+bool cbm_mcp_call_dispatches(const char *props_json) {
     yyjson_doc *doc = props_json ? yyjson_read(props_json, strlen(props_json), 0) : NULL;
     const char *callee =
         doc ? yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "callee")) : NULL;
@@ -12419,7 +12438,7 @@ static bool trace_contract_dispatched(cbm_store_t *store, int64_t contract_id,
     bool dispatched = false;
     for (int i = 0; i < edge_count && !dispatched; i++) {
         dispatched = trace_ids_contain(traced, edges[i].source_id) &&
-                     trace_call_dispatches(edges[i].properties_json);
+                     cbm_mcp_call_dispatches(edges[i].properties_json);
     }
     cbm_store_free_edges(edges, edge_count);
     return dispatched;
@@ -12573,7 +12592,7 @@ static void trace_possible_caller_add(cbm_store_t *store, int64_t contract, int6
     if (cbm_store_find_node_by_id(store, contract, &item.contract) != CBM_STORE_OK ||
         cbm_store_find_node_by_id(store, caller, &item.caller) != CBM_STORE_OK) {
         out->failed = true;
-    } else if (include_tests || !trace_node_is_test(&item.caller)) {
+    } else if (include_tests || !cbm_mcp_node_is_test(&item.caller)) {
         int before = out->items.count;
         cbm_da_push(&out->items, item);
         if (out->items.count > before) {
@@ -12595,7 +12614,7 @@ static void trace_contract_callers(cbm_store_t *store, int64_t contract, bool in
         out->failed = true;
     }
     for (int i = 0; i < edge_count; i++) {
-        if (!trace_call_dispatches(edges[i].properties_json)) {
+        if (!cbm_mcp_call_dispatches(edges[i].properties_json)) {
             continue;
         }
         if (*walk_budget <= 0) {
@@ -13126,7 +13145,7 @@ static yyjson_mut_val *bfs_to_tree_json(yyjson_mut_doc *doc, cbm_traverse_result
     char *cur_group = NULL;
     bool have_group = false;
     for (int i = 0; i < tr->visited_count; i++) {
-        if (!include_tests && trace_node_is_test(&tr->visited[i].node)) {
+        if (!include_tests && cbm_mcp_node_is_test(&tr->visited[i].node)) {
             continue;
         }
         const char *qn =
@@ -13153,7 +13172,7 @@ static yyjson_mut_val *bfs_to_tree_json(yyjson_mut_doc *doc, cbm_traverse_result
             yyjson_mut_arr_add_str(doc, row, cbm_risk_label(cbm_hop_to_risk(tr->visited[i].hop)));
         }
         if (include_tests) {
-            yyjson_mut_arr_add_bool(doc, row, trace_node_is_test(&tr->visited[i].node));
+            yyjson_mut_arr_add_bool(doc, row, cbm_mcp_node_is_test(&tr->visited[i].node));
         }
         const cbm_edge_info_t *predecessor = (data_flow || include_evidence)
                                                  ? trace_predecessor_edge(edge_ctx, &tr->visited[i])
@@ -13231,7 +13250,7 @@ static void bfs_to_tree_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
                               const trace_edge_context_t *edge_ctx) {
     int visible = 0;
     for (int i = 0; i < tr->visited_count; i++) {
-        if (!include_tests && trace_node_is_test(&tr->visited[i].node)) {
+        if (!include_tests && cbm_mcp_node_is_test(&tr->visited[i].node)) {
             continue;
         }
         visible++;
@@ -13247,7 +13266,7 @@ static void bfs_to_tree_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
     bool ordered_owned = ordered != NULL;
     int ordered_count = 0;
     for (int i = 0; i < tr->visited_count; i++) {
-        if (!include_tests && trace_node_is_test(&tr->visited[i].node)) {
+        if (!include_tests && cbm_mcp_node_is_test(&tr->visited[i].node)) {
             continue;
         }
         if (ordered) {
@@ -13281,7 +13300,7 @@ static void bfs_to_tree_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
         cbm_tree_cell_str(sb, plen ? qn + plen + 1 : qn, true);
         cbm_tree_cell_int(sb, ordered[i].hop, false);
         if (include_tests) {
-            cbm_tree_cell_bool(sb, trace_node_is_test(&ordered[i].node), false);
+            cbm_tree_cell_bool(sb, cbm_mcp_node_is_test(&ordered[i].node), false);
         }
         const char *ev_class = NULL;
         double ev_conf = -1.0;
@@ -13418,7 +13437,8 @@ static bool trace_coverage_add_visited(CBMHashTable *table, const cbm_traverse_r
     }
     for (int i = 0; i < tr->visited_count; i++) {
         const cbm_node_t *node = &tr->visited[i].node;
-        if ((include_tests || !trace_node_is_test(node)) && !trace_coverage_add_node(table, node)) {
+        if ((include_tests || !cbm_mcp_node_is_test(node)) &&
+            !trace_coverage_add_node(table, node)) {
             return false;
         }
     }
@@ -13837,14 +13857,17 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
         return _res;
     }
 
-    char *not_indexed = verify_project_indexed(store, project);
-    if (not_indexed) {
+    bool follow = cbm_mcp_get_bool_arg(args, "follow_projects");
+    const char *refusal = follow ? cbm_trace_follow_refuses(args, mode) : NULL;
+    char *refused =
+        refusal ? cbm_mcp_text_result(refusal, true) : verify_project_indexed(store, project);
+    if (refused) {
         free(func_name);
         free(project);
         free(direction);
         free(mode);
         free(param_name);
-        return not_indexed;
+        return refused;
     }
 
     /* Pagination: decode + validate the resume cursor (if any) against the
@@ -13997,8 +14020,26 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
      * a C main() vs a same-named shell-script main(). */
     bool trace_ambiguous = false;
     int sel = pick_resolved_node(nodes, node_count, &trace_ambiguous);
-    if (trace_ambiguous) {
-        char *result = snippet_suggestions(func_name, nodes, node_count);
+    /* Response encoding: tree tables by default; format:"json" emits the
+     * same grouped model as structured JSON. */
+    char *trace_format = cbm_mcp_get_string_arg(args, "format");
+    bool trace_legacy_json = trace_format && strcmp(trace_format, "json") == 0;
+    free(trace_format);
+
+    if (trace_ambiguous || follow) {
+        const cbm_trace_follow_request_t request = {
+            .function = func_name,
+            .direction = direction,
+            .depth = clamp_mcp_depth(cbm_mcp_get_int_arg(args, "depth", CBM_TRACE_FOLLOW_DEPTH),
+                                     "trace_call_path"),
+            .limit = trace_limit,
+            .max_rows = MCP_BFS_LIMIT_MAX,
+            .budget = output_budget_bytes,
+            .include_tests = include_tests,
+            .json = trace_legacy_json};
+        char *result = trace_ambiguous
+                           ? snippet_suggestions(func_name, nodes, node_count)
+                           : cbm_trace_follow_answer(srv, store, nodes, node_count, &request);
         free(func_name);
         free(project);
         free(direction);
@@ -14007,12 +14048,6 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
         cbm_store_free_nodes(nodes, node_count);
         return result;
     }
-
-    /* Response encoding: tree tables by default; format:"json" emits the
-     * same grouped model as structured JSON. */
-    char *trace_format = cbm_mcp_get_string_arg(args, "format");
-    bool trace_legacy_json = trace_format && strcmp(trace_format, "json") == 0;
-    free(trace_format);
 
     /* Edge types: explicit > mode-based > default */
     const char *edge_types[MCP_COL_16];
@@ -14270,13 +14305,13 @@ render_trace_output:;
      * the tool). Count with the same filter the emitters apply. */
     int out_total = 0;
     for (int i = 0; i < tr_out.visited_count; i++) {
-        if (include_tests || !trace_node_is_test(&tr_out.visited[i].node)) {
+        if (include_tests || !cbm_mcp_node_is_test(&tr_out.visited[i].node)) {
             out_total++;
         }
     }
     int in_total = 0;
     for (int i = 0; i < tr_in.visited_count; i++) {
-        if (include_tests || !trace_node_is_test(&tr_in.visited[i].node)) {
+        if (include_tests || !cbm_mcp_node_is_test(&tr_in.visited[i].node)) {
             in_total++;
         }
     }

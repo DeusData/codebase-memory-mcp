@@ -181,6 +181,10 @@ void cbm_pipeline_persist_test_reset_faults(void) {
 }
 #endif
 
+int cbm_pipeline_index_version(void) {
+    return CBM_SEMANTIC_INDEX_VERSION;
+}
+
 bool cbm_pipeline_try_lock(void) {
     return atomic_exchange(&g_pipeline_busy, 1) == 0;
 }

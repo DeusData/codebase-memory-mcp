@@ -8,6 +8,24 @@
 
 #include <yyjson/yyjson.h>
 
+/* Helpers of mcp.c that trace_follow.c shares. */
+
+/* A tool payload as text, NULL when out of memory; yyjson's block, free() it. */
+char *cbm_mcp_payload_to_str(yyjson_mut_doc *doc);
+/* The client gave the running request up. */
+bool cbm_mcp_request_cancelled(const cbm_mcp_server_t *srv);
+/* A read handle on the project's store that the caller closes; NULL when the
+ * project is not indexed, or, with `*busy` (may be NULL) set, when its store is
+ * locked. */
+cbm_store_t *cbm_mcp_open_project_store(cbm_mcp_server_t *srv, const char *project, bool *busy);
+/* The store's last statement failed on a lock. */
+bool cbm_mcp_store_is_busy(cbm_store_t *store);
+/* The rule for test code that trace_path's include_tests and semantic_query's
+ * order share. */
+bool cbm_mcp_node_is_test(const cbm_node_t *node);
+/* A CALLS edge with these properties can run an override of its target. */
+bool cbm_mcp_call_dispatches(const char *props_json);
+
 /* White-box fault injection for deterministic cross-platform quarantine
  * safety tests. This header is internal and is not part of the MCP API. */
 typedef bool (*cbm_mcp_quarantine_test_hook_fn)(void *context, const char *step);

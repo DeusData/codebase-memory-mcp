@@ -221,6 +221,10 @@ void cbm_pipeline_get_file_errors(const cbm_pipeline_t *p, cbm_file_error_t **ou
 void cbm_pipeline_get_ignored(const cbm_pipeline_t *p, cbm_ignored_file_t **out, int *count,
                               int *total);
 
+/* The version of the graph this program writes. An index with a lower
+ * cbm_coverage_meta_t.coverage_version lacks what later versions add. */
+int cbm_pipeline_index_version(void);
+
 /* ── Index lock (prevents concurrent pipeline runs on same DB) ──── */
 
 /* Try to acquire the global index lock. Returns true if acquired,
