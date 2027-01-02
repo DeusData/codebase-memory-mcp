@@ -51,6 +51,11 @@ PASS_MARKER = re.compile(r"^(?:  [A-Za-z_].*)?PASS\s*$")
 # stack_overflow_b 277s vs 76s). 497s at that ratio cannot fit, so the suite was
 # killed at 900s and reported as hung. daemon_runtime, at 842s on that same
 # runner, survives only because it was already listed here.
+#
+# `pipeline_c` and `pipeline_d` grew past the default on windows-11-arm, a leg
+# only releases and dry runs have: release run 52378001788 killed both at 900s
+# with 207 and 250 tests passed and the log still advancing about one test per
+# second, not hung on one test.
 SLOW_SUITES = frozenset(
     (
         "incremental",
@@ -60,6 +65,8 @@ SLOW_SUITES = frozenset(
         "cli_b",
         "node_creation_probe",
         "grammar_probe_b",
+        "pipeline_c",
+        "pipeline_d",
     )
 )
 # Suites that assert cbm_default_worker_count(true) == info.total_cores or

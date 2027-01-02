@@ -290,6 +290,11 @@ EOF
 
 url_for() { printf 'https://www.virustotal.com/gui/file-analysis/%s/detection' "$1"; }
 
+# A safety net, never a verdict: every stubbed analysis is already complete, so
+# no case waits on it. At 2 s a slow Windows ARM runner ran out of time between
+# starting python and curl, and the gate reported a timeout instead of BLOCKED.
+POLL_NET=120
+
 run_gate() { # action-output -> prints rc
   rm -f "$FIX/work/binaries/vt-results.tsv" "$FIX/last.log"
   local rc=0
@@ -302,7 +307,7 @@ run_gate() { # action-output -> prints rc
       VT_ASSOCIATIONS=binaries/associations.tsv \
       VT_RESULTS_PATH=binaries/vt-results.tsv \
       VT_REQUEST_INTERVAL_SECONDS=0 \
-      VT_POLL_TIMEOUT_SECONDS=2 \
+      VT_POLL_TIMEOUT_SECONDS="$POLL_NET" \
       VT_CURL_TIMEOUT_SECONDS=1 \
       MIN_ENGINES=50 \
       bash "$GATE" > "$FIX/last.log" 2>&1) || rc=$?
@@ -530,7 +535,7 @@ run_sib() { # action-output with-candidates(1|0) -> prints rc
       VT_ANALYSIS="$1" VT_EXPECTED_SCAN_SET=binaries/scan-set.tsv \
       VT_ASSOCIATIONS=binaries/associations.tsv VT_RESULTS_PATH=binaries/vt-results.tsv \
       VT_ISOLATED_SIBLING_CANDIDATES="$sibling" \
-      VT_REQUEST_INTERVAL_SECONDS=0 VT_POLL_TIMEOUT_SECONDS=2 VT_CURL_TIMEOUT_SECONDS=1 \
+      VT_REQUEST_INTERVAL_SECONDS=0 VT_POLL_TIMEOUT_SECONDS="$POLL_NET" VT_CURL_TIMEOUT_SECONDS=1 \
       MIN_ENGINES=50 bash "$GATE" > "$FIX/last.log" 2>&1) || rc=$?
   echo "$rc"
 }
@@ -553,7 +558,7 @@ grep -Fq 'APEX|6.849|20261204;objects/windows-amd64-debug-stripped=undetected;ob
 # The same verdict without the candidate manifest (the surface scan) blocks.
 [ "$(run_sib "$out" 0)" != "0" ] || fail "without the candidate manifest a non-Microsoft detection must block"
 grep -q 'BLOCKED: objects/windows-amd64-unstripped flagged' "$FIX/last.log" || \
-  fail "the strict gate must report BLOCKED"
+  fail "the strict gate must report BLOCKED: $(cat "$FIX/last.log")"
 grep -Fq $'\thard\t' "$SIB_RESULTS" && ! grep -Fq $'\tisolated\t' "$SIB_RESULTS" || \
   fail "without the candidate manifest the evidence must record the verdict as hard, never isolated"
 

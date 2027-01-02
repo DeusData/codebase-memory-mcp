@@ -12,6 +12,7 @@
 #include "foundation/log.h"
 #include "foundation/mem.h"
 #include "foundation/platform.h"
+#include "foundation/sanitized.h" /* CBM_SANITIZED: application thread stack */
 #include "foundation/win_utf8.h"
 
 #include <limits.h>
@@ -212,6 +213,16 @@ enum {
     APPLICATION_REQUEST_PREFIX_SIZE = 12,
     APPLICATION_RESPONSE_PREFIX_SIZE = 16,
 };
+
+/* The application thread answers whole tool calls (JSON, SQLite's recursive
+ * schema parser). Sanitizer redzones multiply those frames: GCC 11 ASan at -O2
+ * overflowed 256 KiB while preparing a statement. Instrumented builds only; the
+ * shipped binary keeps RUNTIME_WORKER_STACK_SIZE. */
+#if CBM_SANITIZED
+enum { RUNTIME_APPLICATION_STACK_SIZE = 2 * 1024 * 1024 };
+#else
+enum { RUNTIME_APPLICATION_STACK_SIZE = RUNTIME_WORKER_STACK_SIZE };
+#endif
 
 _Static_assert(RENDEZVOUS_REQUEST_BUILD_OFFSET + CBM_DAEMON_RENDEZVOUS_BUILD_FINGERPRINT_CAP ==
                    CBM_DAEMON_RENDEZVOUS_REQUEST_SIZE,
@@ -2093,7 +2104,7 @@ static bool runtime_worker_handle_application(cbm_daemon_runtime_worker_t *worke
     worker->application_request_length = request_length;
     atomic_store_explicit(&worker->application_thread_done, false, memory_order_release);
     atomic_store_explicit(&worker->application_response_inflight, true, memory_order_release);
-    if (cbm_thread_create(&worker->application_thread, RUNTIME_WORKER_STACK_SIZE,
+    if (cbm_thread_create(&worker->application_thread, RUNTIME_APPLICATION_STACK_SIZE,
                           runtime_application_worker, worker) != 0) {
         atomic_store_explicit(&worker->application_response_inflight, false, memory_order_release);
         free(worker->application_request);
