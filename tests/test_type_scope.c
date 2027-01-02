@@ -1569,7 +1569,11 @@ TEST(type_scope_python_wrapper_imported_for_types_only) {
  * something else as well, no class of the project, a name of the function
  * itself, or bound anew by a subclass. An annotation goes first. */
 static const ts_file_t py_made_files[] = {
+    {"core/__init__.py", ""},
+    {"core/mail.py", "class MailDao:\n    def get(self):\n        return 3\n"},
     {"dao/__init__.py", ""},
+    {"dao/rdb/__init__.py", "from .mail import MailDao\n"},
+    {"dao/rdb/mail.py", "class MailDao:\n    def get(self):\n        return 4\n"},
     {"dao/game.py", "class GameDao:\n"
                     "    def get(self):\n"
                     "        return 1\n"
@@ -1587,6 +1591,7 @@ static const ts_file_t py_made_files[] = {
                       "from dao import game\n"
                       "from dao.game import GameDao, TeamDao, make\n"
                       "from outside import Client\n"
+                      "from .rdb import MailDao\n"
                       "\n"
                       "\n"
                       "class Holder:\n"
@@ -1594,6 +1599,7 @@ static const ts_file_t py_made_files[] = {
                       "\n"
                       "    def __init__(self, session, flag, given, Shadow: GameDao):\n"
                       "        self.plain = GameDao(session)\n"
+                      "        self.mail = MailDao()\n"
                       "        self.dotted = game.GameDao(session)\n"
                       "        self.first = self.second = GameDao(session)\n"
                       "        self.later = None\n"
@@ -1650,6 +1656,10 @@ static const ts_file_t py_made_files[] = {
                       "        self.repo = repo\n"
                       "        self.typed = repo\n"},
     {"use.py", "from dao.holder import Holder, Other, Same, Unknown\n"
+               "\n"
+               "\n"
+               "def mail(h: Holder):\n"
+               "    h.mail.get()\n"
                "\n"
                "\n"
                "def plain(h: Holder):\n"
@@ -1773,7 +1783,10 @@ static int py_made_check(cbm_store_t *s, const char *project, const char *label)
         printf("  py made field (%s): %s wrong=%d\n", label, none[i], wrong);
         bad += wrong != 0;
     }
-    return bad;
+    /* Two classes of one name: never the one that the import does not mean. */
+    int other = ts_calls_to(s, project, "mail", "core.mail.MailDao.get", NULL);
+    printf("  py made field (%s): mail wrong=%d\n", label, other);
+    return bad + (other != 0);
 }
 
 TEST(type_scope_python_field_made_in_init) {

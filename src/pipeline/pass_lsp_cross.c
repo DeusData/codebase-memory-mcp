@@ -6481,6 +6481,50 @@ static void pxc_rust_resolve_signature(CBMArena *arena, CBMLSPDef *d, const pxc_
     }
 }
 
+/* Python: whether `qn` may be another class of the name that the file imports.
+ * The IMPORTS edge of a name that a package hands on (`from .rdb import Dao`) can
+ * lead to a class of that name elsewhere. When the project has several, the
+ * class has to lie where the import says. */
+static bool pxc_py_import_in_doubt(const pxc_base_scope_t *bs, const char *name, const char *qn) {
+    size_t root = strcspn(name, ".");
+    const CBMImport *imp = NULL;
+    for (int i = 0; bs->imports && i < bs->imports->count && !imp; i++) {
+        const CBMImport *at = &bs->imports->items[i];
+        if (at->local_name && at->module_path && strlen(at->local_name) == root &&
+            strncmp(at->local_name, name, root) == 0) {
+            imp = at;
+        }
+    }
+    const char *dot = strrchr(qn, '.');
+    const char *leaf = dot ? dot + 1 : qn;
+    const char **all = NULL;
+    int count = 0;
+    if (!imp || cbm_registry_find_by_name(bs->reg, leaf, &all, &count) != 0) {
+        return false;
+    }
+    int types = 0;
+    for (int i = 0; i < count && types < 2; i++) {
+        types += cbm_label_is_type_like(cbm_registry_label_of(bs->reg, all[i]));
+    }
+    if (types < 2) {
+        return false;
+    }
+    if (!cbm_python_import_path_matches_qn(imp->module_path, leaf, qn)) {
+        return true;
+    }
+    /* A relative import: below the directory that its dots lead to. */
+    size_t dots = strspn(imp->module_path, ".");
+    size_t dir = bs->rel ? strlen(bs->rel) : 0;
+    for (size_t i = 0; i < dots && dir > 0; i++) {
+        dir--; /* the '/' that ended the last round */
+        while (dir > 0 && bs->rel[dir - 1] != '/') {
+            dir--;
+        }
+    }
+    const cbm_gbuf_node_t *node = dots ? cbm_gbuf_find_by_qn(bs->gbuf, qn) : NULL;
+    return node && dir > 0 && (!node->file_path || strncmp(node->file_path, bs->rel, dir) != 0);
+}
+
 /* The fields of one file, whose owner is one of the file's owner definitions,
  * in source order; their count. */
 static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_engine_t *e,
@@ -6549,15 +6593,20 @@ static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_e
         const char *text = ft->type_text;
         const char *field = ft->field_name;
         size_t len = text ? strlen(text) : 0;
+        bool made = false;
         if (bs->lang == CBM_LANG_PYTHON && len >= 2 && strcmp(text + len - 2, "()") == 0) {
             /* Typed by its value: under a name of its own, "game()", as an
              * annotation of the field goes first (py_lookup_field_depth). */
             text = cbm_arena_strndup(arena, text, len - 2);
             field = field && field[0] ? cbm_arena_sprintf(arena, "%s()", field) : NULL;
+            made = true;
         }
         const char *name = e->field_type_name ? e->field_type_name(arena, text)
                                               : pxc_py_annotation_type_name(arena, text);
         const char *qn = name ? pxc_resolve_base_qn(bs, name, module_qn, NULL) : NULL;
+        if (qn && made && pxc_py_import_in_doubt(bs, name, qn)) {
+            qn = NULL;
+        }
         /* Python: a field of another type is declared all the same, "name:". */
         if (!qn && bs->lang == CBM_LANG_PYTHON) {
             qn = "";
