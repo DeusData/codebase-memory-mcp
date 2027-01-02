@@ -1,0 +1,108 @@
+================================================================================
+PostgreSQL: function SET options before a function body
+================================================================================
+
+CREATE FUNCTION f() RETURNS int LANGUAGE sql SET search_path = '' SET statement_timeout = '5s' SET row_security = off AS 'select 1';
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (create_function
+      (keyword_create)
+      (keyword_function)
+      (object_reference (identifier))
+      (function_arguments)
+      (keyword_returns)
+      (int (keyword_int))
+      (function_language (keyword_language) (identifier))
+      (function_setting (keyword_set) (identifier) (literal))
+      (function_setting (keyword_set) (identifier) (literal))
+      (function_setting (keyword_set) (identifier) (keyword_off))
+      (function_body (keyword_as) (literal)))))
+
+================================================================================
+PostgreSQL: function SET options after a function body
+================================================================================
+
+CREATE FUNCTION f() RETURNS int AS 'select 1' SET search_path TO "$user", public, pg_temp SET custom.setting TO 'x';
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (create_function
+      (keyword_create)
+      (keyword_function)
+      (object_reference (identifier))
+      (function_arguments)
+      (keyword_returns)
+      (int (keyword_int))
+      (function_body (keyword_as) (literal))
+      (function_setting
+        (keyword_set)
+        (identifier)
+        (keyword_to)
+        (identifier)
+        (identifier)
+        (identifier))
+      (function_setting
+        (keyword_set)
+        (identifier)
+        (identifier)
+        (keyword_to)
+        (literal)))))
+
+================================================================================
+PostgreSQL: function SET FROM CURRENT and TO DEFAULT
+================================================================================
+
+CREATE FUNCTION f() RETURNS int AS 'select 1' SET search_path FROM CURRENT SET work_mem TO DEFAULT;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (create_function
+      (keyword_create)
+      (keyword_function)
+      (object_reference (identifier))
+      (function_arguments)
+      (keyword_returns)
+      (int (keyword_int))
+      (function_body (keyword_as) (literal))
+      (function_setting (keyword_set) (identifier) (keyword_from) (keyword_current))
+      (function_setting (keyword_set) (identifier) (keyword_to) (keyword_default)))))
+
+================================================================================
+A SET statement after a function in a block without terminators
+================================================================================
+
+WHILE 1 BEGIN
+  CREATE FUNCTION f() RETURNS int AS 'select 1'
+  SET statement_timeout = 100
+END;
+
+--------------------------------------------------------------------------------
+
+(program
+  (statement
+    (while_statement
+      (keyword_while)
+      (literal)
+      (keyword_begin)
+      (statement
+        (create_function
+          (keyword_create)
+          (keyword_function)
+          (object_reference (identifier))
+          (function_arguments)
+          (keyword_returns)
+          (int (keyword_int))
+          (function_body (keyword_as) (literal))))
+      (statement
+        (set_statement
+          (keyword_set)
+          (object_reference (identifier))
+          (literal)))
+      (keyword_end))))
