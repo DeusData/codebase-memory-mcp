@@ -65,6 +65,20 @@ static bool str_ends_with(const char *s, size_t slen, const char *suffix) {
     return slen >= sflen && strcmp(s + slen - sflen, suffix) == 0;
 }
 
+bool cbm_is_generated_path(const char *path) {
+    static const char *const marks[] = {
+        ".pb.go",  "zz_generated", "_generated.go", ".gen.go", "/applyconfigurations/",
+        "_pb2.py", "_pb2_grpc.py", ".pb.cc",        ".pb.h",   ".pb-c.c",
+        ".pb-c.h",
+    };
+    for (size_t i = 0; path && i < sizeof(marks) / sizeof(marks[0]); i++) {
+        if (strstr(path, marks[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Check if a file path looks like a test file (language-agnostic). */
 bool cbm_is_test_path(const char *path) {
     if (!path) {

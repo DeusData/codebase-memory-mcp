@@ -884,4 +884,7 @@ int cbm_parse_hunks(const char *output, cbm_changed_hunk_t *out, int max_out);
 /* Check if a file path looks like a test file (language-agnostic). */
 bool cbm_is_test_path(const char *path);
 
+/* A file a generator wrote (protobuf, Kubernetes clients), by its name. */
+bool cbm_is_generated_path(const char *path);
+
 #endif /* CBM_PIPELINE_H */
