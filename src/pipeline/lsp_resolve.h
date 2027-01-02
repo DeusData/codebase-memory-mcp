@@ -376,11 +376,13 @@ static inline bool cbm_pipeline_lsp_external_receiver(const CBMResolvedCall *res
 static inline const char *cbm_pipeline_service_name(const CBMCall *call,
                                                     const CBMResolvedCall *external,
                                                     bool rust_external, cbm_svc_kind_t *kind) {
-    *kind = cbm_service_pattern_match(call->callee_name);
+    *kind = cbm_service_pattern_request_kind(cbm_service_pattern_match(call->callee_name),
+                                             call->callee_name);
     if (*kind == CBM_SVC_NONE && external && external->callee_qn && external->callee_qn[0]) {
         bool vendor = cbm_pipeline_lsp_external_receiver(external);
         if (vendor || rust_external) {
-            cbm_svc_kind_t ext_kind = cbm_service_pattern_match(external->callee_qn);
+            cbm_svc_kind_t ext_kind = cbm_service_pattern_request_kind(
+                cbm_service_pattern_match(external->callee_qn), call->callee_name);
             if (ext_kind != CBM_SVC_NONE &&
                 (!rust_external || ext_kind != CBM_SVC_HTTP ||
                  cbm_service_pattern_http_method(external->callee_qn) != NULL)) {

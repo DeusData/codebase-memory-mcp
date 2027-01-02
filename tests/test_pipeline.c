@@ -32926,6 +32926,114 @@ TEST(pipeline_local_fetch_with_options_method_resolves_locally_issue1611) {
     PASS();
 }
 
+/* #1248: the label of a log line or an analytics event is no route. Two causes:
+ * the arg-URL heuristic read it (parallel resolver only), and a helper package
+ * named like an HTTP library (httpx, resty) classified the call as a request
+ * (both resolvers). Requests and wrappers beside them keep their edges.
+ * `fillers` > 0 selects the parallel resolver. */
+static int reporting_labels_case(int fillers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_reporting_label_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "go.mod", "module example.com/svc\n\ngo 1.22\n");
+    write_temp_file(tmp, "utils/log.go",
+                    "package utils\n\nfunc LogRequests(r any, label string) {}\n");
+    write_temp_file(tmp, "httpx/log.go",
+                    "package httpx\n\nfunc LogRequests(label string, r any) {}\n");
+    write_temp_file(tmp, "main.go",
+                    "package main\n\n"
+                    "import (\n"
+                    "\t\"example.com/svc/httpx\"\n"
+                    "\t\"example.com/svc/utils\"\n"
+                    "\t\"github.com/go-resty/resty/v2\"\n"
+                    ")\n\n"
+                    "func logPlain(r any) { utils.LogRequests(r, \"/login/acme\") }\n"
+                    "func logNamesake(r any) { httpx.LogRequests(\"/login/httpx\", r) }\n"
+                    "func logExternal() { resty.LogRequests(\"/login/resty\") }\n");
+    write_temp_file(tmp, "src/ga.ts",
+                    "export function trackEvent(category: string, label: string) {\n"
+                    "  return category + label;\n"
+                    "}\n"
+                    "export function callApi(path: string) {\n"
+                    "  return fetch(path);\n"
+                    "}\n");
+    write_temp_file(tmp, "src/page.ts",
+                    "import axios from 'axios';\n"
+                    "import { trackEvent, callApi } from './ga';\n"
+                    "export function trackSelect() { return trackEvent('/ux/select', 'x'); }\n"
+                    "export function listOrders() { return callApi('/api/orders'); }\n"
+                    "export function listItems() { return axios.get('/api/items'); }\n");
+    for (int i = 0; i < fillers; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "src/filler%d.ts", i);
+        snprintf(body, sizeof(body), "export function filler%d(): number {\n  return %d;\n}\n", i,
+                 i);
+        write_temp_file(tmp, name, body);
+    }
+
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", "4", 1);
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/reporting.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    /* No HTTP_CALLS edge and no Route node for any label ... */
+    static const char *const callers[] = {"logPlain", "logNamesake", "logExternal", "trackSelect"};
+    for (size_t i = 0; i < sizeof(callers) / sizeof(callers[0]); i++) {
+        ASSERT_EQ(http_calls_to_route(s, project, callers[i], "__route__"), 0);
+    }
+    static const char *const labels[] = {"/login/acme", "/login/httpx", "/login/resty",
+                                         "/ux/select"};
+    for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
+        cbm_node_t *nodes = NULL;
+        int count = 0;
+        ASSERT_EQ(cbm_store_find_nodes_by_name(s, project, labels[i], &nodes, &count),
+                  CBM_STORE_OK);
+        cbm_store_free_nodes(nodes, count);
+        ASSERT_EQ(count, 0);
+    }
+    /* ... the helper calls stay calls, also the one named like a library ... */
+    ASSERT_TRUE(cross_file_call_exists(s, project, "logPlain", "LogRequests"));
+    ASSERT_TRUE(cross_file_call_exists(s, project, "logNamesake", "LogRequests"));
+    ASSERT_TRUE(cross_file_call_exists(s, project, "trackSelect", "trackEvent"));
+    /* ... and requests keep their edges. */
+    ASSERT_EQ(http_calls_to_route(s, project, "listItems", "__route__GET__/api/items"), 1);
+    if (fillers > 0) {
+        /* The sequential resolver has no arg-URL heuristic (#2848). */
+        ASSERT_EQ(http_calls_to_route(s, project, "listOrders", "__route__ANY__/api/orders"), 1);
+    }
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_reporting_labels_make_no_route_issue1248) {
+    return reporting_labels_case(52);
+}
+
+TEST(pipeline_reporting_labels_make_no_route_sequential_issue1248) {
+    return reporting_labels_case(0);
+}
+
 /* A call the HTTP service patterns classify (axios, an axios.create instance)
  * gets exactly ONE HTTP_CALLS edge, typed with the verb its callee names. The
  * arg-URL heuristic (via=arg_url) exists for calls the
@@ -64182,6 +64290,8 @@ SUITE(pipeline_b) {
     RUN_TEST(pipeline_js_fetch_axios_options_method_issue1611);
     RUN_TEST(pipeline_js_fetch_axios_options_method_parallel_issue1611);
     RUN_TEST(pipeline_local_fetch_with_options_method_resolves_locally_issue1611);
+    RUN_TEST(pipeline_reporting_labels_make_no_route_issue1248);
+    RUN_TEST(pipeline_reporting_labels_make_no_route_sequential_issue1248);
     RUN_TEST(pipeline_typed_http_call_has_no_arg_url_twin);
     RUN_TEST(pipeline_typed_http_call_has_no_arg_url_twin_sequential);
     RUN_TEST(pipeline_angular_http_client_typed_parallel);

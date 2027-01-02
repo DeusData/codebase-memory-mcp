@@ -911,6 +911,9 @@ static bool emit_classified_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
         target && res->qualified_name && strcmp(target->qualified_name, res->qualified_name) == 0
             ? ctx->project_name
             : NULL);
+    /* A log or analytics helper of a package named like an HTTP library sends
+     * nothing (#1248). MUST match pass_parallel.c. */
+    svc = cbm_service_pattern_request_kind(svc, call->callee_name);
     /* Match pass_parallel.c emit_service_edge: a route-verb call whose receiver
      * could not be typed and weak-matched a project method (`r.Get(...)` when
      * the repo defines a `Get` method) is still a route registration. */
@@ -1003,6 +1006,7 @@ static CBMCallEvidence *calls_evidence_new(cbm_pipeline_t *pipeline, const CBMFi
 static bool calls_emit_service_call(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
                                     const cbm_gbuf_node_t *source_node, cbm_svc_kind_t svc,
                                     const cbm_resolution_t *resolved, CBMCallEvidence *evidence) {
+    svc = cbm_service_pattern_request_kind(svc, call->callee_name);
     if (svc != CBM_SVC_HTTP && svc != CBM_SVC_ASYNC) {
         return false;
     }
