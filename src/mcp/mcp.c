@@ -16811,6 +16811,29 @@ static const char *mcp_effective_allowed_root(const cbm_mcp_server_t *srv, char 
     return cbm_safe_getenv("CBM_ALLOWED_ROOT", buf, buf_sz, NULL);
 }
 
+/* What is wrong with repo_path itself: nothing is there, or it is not a
+ * directory. NULL when a directory is there or its state cannot be read, so
+ * only a proven answer replaces a general message. */
+static const char *index_target_problem(const char *repo_path) {
+    cbm_path_info_t info = {0};
+    int rc = cbm_path_info_utf8(repo_path, &info);
+    if (rc == CBM_PATH_INFO_ABSENT) {
+        return "repo_path does not exist";
+    }
+    return rc == CBM_PATH_INFO_OK && !info.is_directory ? "repo_path is not a directory" : NULL;
+}
+
+/* The too-broad refusal hands out the command that approves the path, which is
+ * no help when no directory is there. Every other refusal stays as it is: a
+ * path outside a declared boundary never tells what is there. */
+static void index_refusal_name_target_problem(const char *repo_path, char *refusal, size_t size) {
+    const char *too_broad = cbm_workspace_verdict_reason(CBM_WS_DENY_TOO_SHALLOW);
+    const char *problem = strstr(refusal, too_broad) ? index_target_problem(repo_path) : NULL;
+    if (problem) {
+        (void)snprintf(refusal, size, "%s: %s, and this %s", repo_path, problem, too_broad);
+    }
+}
+
 /* The project key a status query names: an explicit name override wins (the
  * key the index call used), then repo_path resolved exactly as for indexing
  * (session root, canonical form, workspace boundary, and the #2134 root owner
@@ -16847,6 +16870,7 @@ static char *index_status_project_key(cbm_mcp_server_t *srv, const char *args, c
     if (repo_path && repo_path[0] &&
         !cbm_workspace_root_allowed(repo_path, cbm_workspace_home_dir(), cbm_workspace_cache_dir(),
                                     allowed_root, error_out, error_size)) {
+        index_refusal_name_target_problem(repo_path, error_out, error_size);
         safe_free(repo_path);
         return NULL;
     }
@@ -16957,6 +16981,7 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
     if (repo_path && repo_path[0] &&
         !cbm_workspace_root_allowed(repo_path, cbm_workspace_home_dir(), cbm_workspace_cache_dir(),
                                     allowed_root, boundary_err, sizeof(boundary_err))) {
+        index_refusal_name_target_problem(repo_path, boundary_err, sizeof(boundary_err));
         index_args_free(repo_path, mode_str, name_override);
         return cbm_mcp_text_result(boundary_err, true);
     }
@@ -17386,6 +17411,7 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
          * export error of THIS run, so its presence names the phase exactly —
          * the graph database was already published when the export ran. */
         const char *export_error = cbm_pipeline_export_error(p);
+        const char *target_problem = index_target_problem(repo_path);
         if (export_error && export_error[0]) {
             char hint[CBM_SZ_1K];
             (void)snprintf(
@@ -17394,6 +17420,12 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
                 "repo_path/.codebase-memory (%s). Use a writable checkout, or re-run with "
                 "--persistence false if the shared artifact is not needed.",
                 export_error);
+            yyjson_mut_obj_add_strcpy(doc, root, "hint", hint);
+        } else if (target_problem) {
+            char hint[CBM_SZ_256];
+            (void)snprintf(hint, sizeof(hint),
+                           "Pipeline failed: %s. Pass the directory of the project.",
+                           target_problem);
             yyjson_mut_obj_add_strcpy(doc, root, "hint", hint);
         } else {
             yyjson_mut_obj_add_str(doc, root, "hint",
