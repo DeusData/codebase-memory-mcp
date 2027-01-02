@@ -1091,7 +1091,8 @@ TEST(override_ts_literal_without_its_type) {
         {"pick.ts", ET_TYPES "const a: Pick<Store, 'load'> = " ET_SAVE ";\n"},
         {"alias.ts",
          ET_TYPES "import { Keys } from './keys';\nconst a: Omit<Store, Keys> = " ET_SAVE
-                  ";\nconst b: Pick<Store, 'x' | Keys> = " ET_SAVE ";\n"},
+                  ";\nconst b: Pick<Store, 'x' | Keys> = " ET_SAVE
+                  ";\nconst c: Omit<Store, 'x' | Keys> = " ET_SAVE ";\n"},
         {"promise.ts",
          ET_TYPES "function f(): Promise<Store> { return " ET_SAVE "; }\n"
                   "function* g(): Generator<Store> { return " ET_SAVE "; }\n"
@@ -1220,11 +1221,13 @@ TEST(override_ts_literal_of_helpers_and_bases) {
          "const a: Omit<Pick<Store, 'save' | 'load'>, 'load' | 'load'> = { save() {}, load() {} "
          "};\n"
          "const b: Pick<Other & Omit<Store, 'save'>, 'save' | 'save'> = { save() {}, load() {} };\n"
-         "const c: Omit<Store, 'x'> & Omit<Other, 'save'> = { load() {} };\n"},
+         "const c: Omit<Store, 'x'> & Omit<Other, 'save'> = { load() {} };\n"
+         "const d: Omit<Other, 'save'> & Omit<Store, 'x'> = { save() {} };\n"},
         {"comments.ts",
          ET_TYPES "const a: /* which */ Store = " ET_SAVE ";\n"
                   "const b: Omit<Store, /* not this */ 'load' /* but that */> = " ET_SAVE ";\n"
-                  "const c: Store /* or nothing */ | null = " ET_SAVE ";\n"},
+                  "const c: Store /* or nothing */ | null = " ET_SAVE ";\n"
+                  "const d: Store = " ET_SAVE " as /* plainly */ const;\n"},
         {"twin.ts", "export interface Twin { save(): void }\nexport const Twin = { make() {} };\n"},
         {"twins.ts",
          "import { Twin } from './twin';\nconst a: Twin = " ET_SAVE ";\n"
@@ -1247,7 +1250,9 @@ TEST(override_ts_literal_of_helpers_and_bases) {
         {"partial.ts", "save", "partial.ts", "save"},
         {"inside.ts", "save", "store.ts", "save"},
         {"inside.ts", "save", "other.ts", "save"},
-        {"inside.ts", "load", "store.ts", "load"},
+        {"inside.ts", "load", "store.ts", "load"}, /* of c: a has it omitted */
+        {"inside.ts", "save", "store.ts", "save"},
+        {"comments.ts", "save", "store.ts", "save"},
         {"comments.ts", "save", "store.ts", "save"},
         {"comments.ts", "save", "store.ts", "save"},
         {"comments.ts", "save", "store.ts", "save"},
