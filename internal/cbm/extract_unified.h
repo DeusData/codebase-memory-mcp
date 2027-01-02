@@ -19,7 +19,8 @@
 #define INLINE_LEXICAL_SCOPES 64
 #define INLINE_LEXICAL_BINDINGS 64
 #define INLINE_PYTHON_DIRECTIVES 16
-#define CBM_NS_ALIAS_MAX 16
+#define CBM_NS_ALIAS_INLINE 16
+#define CBM_NS_ALIAS_SLOT_INLINE 32
 #define INLINE_PY_PARAM_SLOTS 64
 #define INLINE_PY_PARAM_STACK 64
 #define FLAT_LOOKBACK_LEVELS 4
@@ -52,6 +53,7 @@ typedef enum {
     CBM_INVOCATION_NONE = 0,
     CBM_INVOCATION_PRIMARY,
     CBM_INVOCATION_CALLABLE_REFERENCE,
+    CBM_INVOCATION_ELEMENT, /* `<Ns.Part />`: Part is what it names, by proof only */
 } CBMInvocationKind;
 
 typedef struct {
@@ -96,6 +98,8 @@ typedef struct {
     bool prev_dart_in_member_body;
     int prev_loop_depth;
     int prev_branch_depth;
+    uint32_t prev_loop_body_start;
+    uint32_t prev_loop_body_end;
     bool prev_vb6_with_other;
     bool prev_vb6_with_outer;
     uint32_t prev_vb6_with_value_end;
@@ -192,6 +196,25 @@ typedef struct {
     uint8_t kind;
 } CBMPythonDirective;
 
+/* Active C++/CUDA namespace alias (`namespace a = target;`), held in a growable
+ * stack indexed by name so alias count never caps graph content (#2388) and
+ * lookups stay O(1) even in files with many aliases. */
+typedef struct {
+    const char *name;
+    const char *target;
+    uint32_t name_len;
+    uint32_t scope_end;
+    uint32_t hash;
+    int prev_for_name;
+} CBMNsAlias;
+
+typedef struct {
+    const char *name;
+    uint32_t name_len;
+    uint32_t hash;
+    int head; /* index into ns_aliases, or -1 once every entry for name expired */
+} CBMNsAliasSlot;
+
 // The lowest node a usage classifier has climbed from to the root undecided.
 typedef struct {
     TSNode node;
@@ -216,6 +239,11 @@ typedef struct {
     bool inside_import;                 // within an import_node_types subtree
     int loop_depth;                     // count of enclosing loop scopes (for bottleneck metrics)
     int branch_depth;                   // count of enclosing branch scopes
+    /* Byte span of the enclosing loop body: the outermost one around the walk,
+     * or, before any body is entered, that of the loop whose header it is in.
+     * Empty outside loops. Saved per frame. */
+    uint32_t loop_body_start;
+    uint32_t loop_body_end;
     /* Dart: the walk is inside a member's body (the body after a
      * method_signature), where the parameters and locals around a call are
      * modelled; class-level code (a field initialiser, a constructor's
@@ -278,10 +306,14 @@ typedef struct {
     CBMPythonDirective inline_python_directives[INLINE_PYTHON_DIRECTIVES];
     int python_directive_capacity;
     int python_directive_count;
-    const char *ns_alias_names[CBM_NS_ALIAS_MAX];
-    const char *ns_alias_targets[CBM_NS_ALIAS_MAX];
-    uint32_t ns_alias_scope_end[CBM_NS_ALIAS_MAX];
+    CBMNsAlias *ns_aliases;
+    CBMNsAlias inline_ns_aliases[CBM_NS_ALIAS_INLINE];
+    int ns_alias_capacity;
     int ns_alias_count;
+    CBMNsAliasSlot *ns_alias_slots;
+    CBMNsAliasSlot inline_ns_alias_slots[CBM_NS_ALIAS_SLOT_INLINE];
+    int ns_alias_slot_capacity;
+    int ns_alias_slot_used;
     /* #1912 -- Python bare-call shadowing. A name bound as a parameter by ANY
      * enclosing function or lambda shadows every project function, so a bare
      * `run()` under `def outer(run)` cannot honestly resolve by short name.
@@ -324,6 +356,7 @@ typedef struct {
 
 const char *cbm_ns_alias_expand(const WalkState *state, CBMArena *arena, const char *name,
                                 uint32_t at);
+void cbm_ns_alias_release(WalkState *state);
 
 /* #1912: is `name` bound as a parameter by a Python function or lambda scope
  * currently open on the walk stack? O(1). Answers false on any failure, so a

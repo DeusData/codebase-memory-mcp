@@ -1998,6 +1998,168 @@ static bool rubylsp_order_edges(bool reversed, bool *ctor, bool *label, bool *du
     return true;
 }
 
+TEST(rubylsp_cross_reopening_uses_unique_defining_root) {
+    CBMLSPDef defs[9];
+    cross_def(&defs[0], "p.patch.test.x.Widget", "Widget", "Class", "p.patch.test.x", NULL, NULL);
+    cross_def(&defs[1], "p.core.lib.a.Widget", "Widget", "Class", "p.core.lib.a", NULL, NULL);
+    cross_def(&defs[2], "p.core.lib.z.Widget", "Widget", "Class", "p.core.lib.z", NULL, "Base");
+    cross_def(&defs[3], "p.core.lib.z.Widget.direct", "direct", "Method", "p.core.lib.z",
+              "p.core.lib.z.Widget", NULL);
+    cross_def(&defs[4], "p.core.lib.z.Base", "Base", "Class", "p.core.lib.z", NULL, NULL);
+    cross_def(&defs[5], "p.core.lib.z.Base.inherited", "inherited", "Method", "p.core.lib.z",
+              "p.core.lib.z.Base", NULL);
+    cross_def(&defs[6], "p.patch.test.x.Widget.direct", "direct", "Method", "p.patch.test.x",
+              "p.patch.test.x.Widget", NULL);
+    cross_def(&defs[7], "p.core.lib.z.Widget.extra", "extra", "Method", "p.core.lib.z",
+              "p.core.lib.z.Widget", NULL);
+    cross_def(&defs[8], "p.other.lib.y.Widget", "Widget", "Class", "p.other.lib.y", NULL, "Base");
+
+    const char *src = "class Caller\n  def run\n    w = Widget.new\n    w.direct\n"
+                      "    w.inherited\n    w.extra\n  end\nend\n";
+    for (int count = 8; count <= 9; count++) {
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        CBMRubyCrossRegistry *sh = cbm_ruby_build_cross_registry(&arena, defs, count);
+        ASSERT(sh != NULL);
+        for (int patch = 0; patch <= 1; patch++) {
+            const char *mod = patch ? "p.patch.test.c" : "p.client.lib.c";
+            const char *caller = patch ? "p.patch.test.c.Caller.run" : "p.client.lib.c.Caller.run";
+            CBMResolvedCallArray out = {0};
+            cbm_run_ruby_lsp_cross_with_registry(&arena, src, (int)strlen(src), mod, sh, NULL, NULL,
+                                                 0, NULL, &out);
+            ASSERT(out_has(&out, caller, "p.core.lib.z.Widget.extra") == (count == 8));
+            ASSERT(out_has(&out, caller, "p.core.lib.z.Base.inherited") == (count == 8));
+            ASSERT(out_has(&out, caller, "p.patch.test.x.Widget.direct") == (patch != 0));
+            ASSERT(out_has(&out, caller, "p.core.lib.z.Widget.direct") == (!patch && count == 8));
+        }
+        cbm_arena_destroy(&arena);
+    }
+    PASS();
+}
+
+/* #3077: a class of package `other` shares its name with core's `Palette <
+ * Pigment`, the only declaration of the name with a superclass, so core's
+ * record backs other's. Other's own record is searched completely first. */
+typedef struct {
+    const char *own_mixins;  /* other's Palette */
+    const char *core_mixins; /* core's Palette */
+    bool own_hue;            /* other's Palette defines hue itself */
+} rubylsp_backed_case_t;
+
+static int rubylsp_backed_defs(CBMLSPDef *defs, const rubylsp_backed_case_t *c) {
+    int n = 0;
+    cross_def(&defs[n++], "p.core.lib.palette.Palette", "Palette", "Class", "p.core.lib.palette",
+              NULL, "Pigment");
+    defs[n - 1].mixin_refs = c->core_mixins;
+    cross_def(&defs[n++], "p.core.lib.palette.Palette.hue", "hue", "Method", "p.core.lib.palette",
+              "p.core.lib.palette.Palette", NULL);
+    cross_def(&defs[n++], "p.core.lib.palette.Palette.build", "build", "Method",
+              "p.core.lib.palette", "p.core.lib.palette.Palette", NULL);
+    defs[n - 1].is_singleton = true;
+    cross_def(&defs[n++], "p.core.lib.pigment.Pigment", "Pigment", "Class", "p.core.lib.pigment",
+              NULL, NULL);
+    cross_def(&defs[n++], "p.other.lib.palette.Palette", "Palette", "Class", "p.other.lib.palette",
+              NULL, NULL);
+    defs[n - 1].mixin_refs = c->own_mixins;
+    cross_def(&defs[n++], "p.other.lib.palette.Palette.own", "own", "Method", "p.other.lib.palette",
+              "p.other.lib.palette.Palette", NULL);
+    if (c->own_hue) {
+        cross_def(&defs[n++], "p.other.lib.palette.Palette.hue", "hue", "Method",
+                  "p.other.lib.palette", "p.other.lib.palette.Palette", NULL);
+    }
+    cross_def(&defs[n++], "p.other.lib.shade.Shade", "Shade", "Module", "p.other.lib.shade", NULL,
+              NULL);
+    cross_def(&defs[n++], "p.other.lib.shade.Shade.hue", "hue", "Method", "p.other.lib.shade",
+              "p.other.lib.shade.Shade", NULL);
+    cross_def(&defs[n++], "p.other.lib.shade.Shade.build", "build", "Method", "p.other.lib.shade",
+              "p.other.lib.shade.Shade", NULL);
+    cross_def(&defs[n++], "p.core.lib.tint.Tint", "Tint", "Module", "p.core.lib.tint", NULL, NULL);
+    cross_def(&defs[n++], "p.core.lib.tint.Tint.glow", "glow", "Method", "p.core.lib.tint",
+              "p.core.lib.tint.Tint", NULL);
+    return n;
+}
+
+/* Calls from other's User#run; true when `callee` is among the resolved. */
+static bool rubylsp_backed_resolves(const rubylsp_backed_case_t *c, const char *src,
+                                    const char *module_qn, const char *caller, const char *callee) {
+    CBMLSPDef defs[12];
+    int n = rubylsp_backed_defs(defs, c);
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMRubyCrossRegistry *sh = cbm_ruby_build_cross_registry(&arena, defs, n);
+    bool hit = false;
+    if (sh) {
+        CBMResolvedCallArray out = {0};
+        cbm_run_ruby_lsp_cross_with_registry(&arena, src, (int)strlen(src), module_qn, sh, NULL,
+                                             NULL, 0, NULL, &out);
+        hit = out_has(&out, caller, callee);
+    }
+    cbm_arena_destroy(&arena);
+    return hit;
+}
+
+static bool rubylsp_backed_call(const rubylsp_backed_case_t *c, const char *call,
+                                const char *callee) {
+    char src[256];
+    snprintf(src, sizeof(src), "class User\n  def run\n    %s\n  end\nend\n", call);
+    return rubylsp_backed_resolves(c, src, "p.other.lib.user", "p.other.lib.user.User.run", callee);
+}
+
+/* An own include that defines the method wins over the backing record's
+ * method, as it does for a class nobody else defines. */
+TEST(rubylsp_cross_backed_class_own_include_comes_first) {
+    rubylsp_backed_case_t c = {.own_mixins = "i:Shade"};
+    ASSERT(rubylsp_backed_call(&c, "Palette.new.hue", "p.other.lib.shade.Shade.hue"));
+    ASSERT(!rubylsp_backed_call(&c, "Palette.new.hue", "p.core.lib.palette.Palette.hue"));
+    PASS();
+}
+
+/* The same for a class method that comes from an own `extend`. */
+TEST(rubylsp_cross_backed_class_own_extend_comes_first) {
+    rubylsp_backed_case_t c = {.own_mixins = "e:Shade"};
+    ASSERT(rubylsp_backed_call(&c, "Palette.build", "p.other.lib.shade.Shade.build"));
+    ASSERT(!rubylsp_backed_call(&c, "Palette.build", "p.core.lib.palette.Palette.build"));
+    /* without an own one, the class method comes from the backing record */
+    rubylsp_backed_case_t plain = {0};
+    ASSERT(rubylsp_backed_call(&plain, "Palette.build", "p.core.lib.palette.Palette.build"));
+    PASS();
+}
+
+/* The backing record's includes come after the own record, for a call and
+ * for `super` in a method of the reopening. */
+TEST(rubylsp_cross_backed_class_reaches_defining_include) {
+    rubylsp_backed_case_t c = {.core_mixins = "i:Tint"};
+    ASSERT(rubylsp_backed_call(&c, "Palette.new.glow", "p.core.lib.tint.Tint.glow"));
+    const char *src = "class Palette\n  def glow\n    super\n  end\nend\n";
+    ASSERT(rubylsp_backed_resolves(&c, src, "p.other.lib.palette",
+                                   "p.other.lib.palette.Palette.glow",
+                                   "p.core.lib.tint.Tint.glow"));
+    PASS();
+}
+
+/* An own include of a module nobody can see may define the method: the
+ * lookup stops there, before the backing record is asked. */
+TEST(rubylsp_cross_backed_class_own_unresolved_include_blocks) {
+    rubylsp_backed_case_t c = {.own_mixins = "i:External::Shade"};
+    ASSERT(!rubylsp_backed_call(&c, "Palette.new.hue", "p.core.lib.palette.Palette.hue"));
+    PASS();
+}
+
+/* The backing record's unresolved prepend does not take the own method away. */
+TEST(rubylsp_cross_backed_class_keeps_own_method_past_defining_prepend) {
+    rubylsp_backed_case_t c = {.core_mixins = "p:External::Timed"};
+    ASSERT(rubylsp_backed_call(&c, "Palette.new.own", "p.other.lib.palette.Palette.own"));
+    PASS();
+}
+
+/* A method the own class defines stays its own. */
+TEST(rubylsp_cross_backed_class_own_method_stays_own) {
+    rubylsp_backed_case_t c = {.own_hue = true};
+    ASSERT(rubylsp_backed_call(&c, "Palette.new.hue", "p.other.lib.palette.Palette.hue"));
+    ASSERT(!rubylsp_backed_call(&c, "Palette.new.hue", "p.core.lib.palette.Palette.hue"));
+    PASS();
+}
+
 TEST(rubylsp_cross_same_named_classes_stay_in_their_package) {
     /* Two packages of one repository each declare their own Topic. A call
      * from inside a package reaches that package's Topic, never the other's;
@@ -2372,6 +2534,13 @@ void suite_ruby_lsp(void) {
     RUN_TEST(rubylsp_cross_compact_class_name);
     RUN_TEST(rubylsp_cross_registry_built_once_serves_many_files);
     RUN_TEST(rubylsp_cross_reopened_class_work_is_bounded);
+    RUN_TEST(rubylsp_cross_reopening_uses_unique_defining_root);
+    RUN_TEST(rubylsp_cross_backed_class_own_include_comes_first);
+    RUN_TEST(rubylsp_cross_backed_class_own_extend_comes_first);
+    RUN_TEST(rubylsp_cross_backed_class_own_unresolved_include_blocks);
+    RUN_TEST(rubylsp_cross_backed_class_keeps_own_method_past_defining_prepend);
+    RUN_TEST(rubylsp_cross_backed_class_own_method_stays_own);
+    RUN_TEST(rubylsp_cross_backed_class_reaches_defining_include);
     RUN_TEST(rubylsp_cross_same_named_classes_stay_in_their_package);
     RUN_TEST(rubylsp_cross_ambiguous_nested_constant_does_not_fall_through);
     RUN_TEST(rubylsp_cross_registry_is_def_order_independent);

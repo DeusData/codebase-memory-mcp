@@ -15,6 +15,19 @@ typedef struct {
     const char *reason; /* static, e.g. "pre_768_schema" (reindex required) */
 } cbm_cross_repo_skip_t;
 
+/* Something about the public_paths of a run's projects that the user should
+ * know. All but `code` are heap-owned; those a code has no use for are NULL. */
+typedef struct {
+    const char *code;    /* static, listed in docs/CONFIGURATION.md */
+    char *project;       /* whose setting it is */
+    char *path;          /* the public path, cut when very long */
+    char *other_project; /* the second project, when there are two */
+    char *other_path;    /* and its public path */
+} cbm_cross_repo_warning_t;
+
+/* A run keeps, and logs, this many warnings. */
+enum { CBM_CROSS_REPO_MAX_WARNINGS = 20 };
+
 /* Result of a cross-repo matching run. */
 typedef struct {
     int http_edges;    /* CROSS_HTTP_CALLS edges created */
@@ -31,6 +44,9 @@ typedef struct {
     bool partial_results; /* committed writes before cancellation were retained */
     cbm_cross_repo_skip_t *skipped_projects; /* ["*"] only; free with ..._result_free */
     int skipped_count;
+    cbm_cross_repo_warning_t *warnings; /* the first ones; free with ..._result_free */
+    int warning_count;                  /* of `warnings` */
+    int warnings_total;                 /* with those not kept */
 } cbm_cross_repo_result_t;
 
 /* Release the heap-owned parts of a result (safe on a zeroed result). */

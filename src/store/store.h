@@ -190,16 +190,25 @@ int cbm_store_get_lsp_surfaces(cbm_store_t *s, const char *project, cbm_lsp_surf
 int cbm_store_delete_lsp_surfaces(cbm_store_t *s, const char *project);
 void cbm_store_free_lsp_surfaces(cbm_lsp_surface_row_t *rows, int count);
 
+/* For a FROM clause: one row for each name in the `handlers` of the edges row
+ * `e`, the CALLS edge of a route registration (cbm_gbuf_note_handler).
+ * json_each stops the whole statement on a text that is no JSON, and SQLite
+ * does not promise in which order it tests the terms of a WHERE; a CASE does. */
+#define CBM_SQL_REGISTERED_HANDLERS                                                              \
+    "json_each(CASE WHEN instr(e.properties, '\"handlers\":[') > 0 AND json_valid(e.properties)" \
+    " THEN e.properties ELSE '{}' END, '$.handlers')"
+
 /* Reverse-dependency lookup for closure-repair routing: the DISTINCT
  * file_paths of nodes with at least one edge INTO a node of any file in
- * target_files, excluding the target files themselves. This is "who consumed
- * these files' definitions" as recorded by the previous generation — served
- * by idx_edges_target + idx_nodes_file, so cost tracks the result size, not
- * the graph size. out gets a malloc'd array of malloc'd strings; free with
+ * target_files or, with `registrars`, with a route registration that names a
+ * handler there, excluding the target files themselves. This is "who consumed
+ * these files' definitions" as recorded by the previous generation — served by
+ * idx_edges_target + idx_nodes_file, so cost tracks the result size, not the
+ * graph size. out gets a malloc'd array of malloc'd strings; free with
  * cbm_store_free_dependent_files. */
 int cbm_store_get_dependent_files(cbm_store_t *s, const char *project,
-                                  const char *const *target_files, int target_count, char ***out,
-                                  int *out_count);
+                                  const char *const *target_files, int target_count,
+                                  bool registrars, char ***out, int *out_count);
 void cbm_store_free_dependent_files(char **files, int count);
 
 /* Variant partners for closure-repair routing: the files that write another
@@ -250,6 +259,7 @@ typedef struct {
     int limit;                /* 0 = default (10) */
     int offset;
     bool exclude_entry_points;
+    bool exclude_test_callers; /* omit incoming links from test nodes, keep outgoing links */
     bool include_connected;
     const char *sort_by; /* "relevance" / "name" / "degree", NULL = relevance */
     bool case_sensitive;
@@ -261,6 +271,11 @@ typedef struct {
      * other labels last. Use (name, id) within each tier, even without other
      * filters. Off by default, so existing callers retain plain name order. */
     bool prefer_definitions;
+    /* Zero-initialized callers leave incoming degree unconstrained. When
+     * enabled, each bound is inclusive and -1 means no bound on that side. */
+    bool has_in_degree_filter;
+    int min_in_degree;
+    int max_in_degree;
 } cbm_search_params_t;
 
 typedef struct {
@@ -787,6 +802,18 @@ int cbm_store_delete_edges_by_type(cbm_store_t *s, const char *project, const ch
 int cbm_store_upsert_file_hash(cbm_store_t *s, const char *project, const char *rel_path,
                                const char *sha256, int64_t mtime_ns, int64_t size);
 
+/* Atomically refresh only git-context metadata on an existing generation:
+ * Branch node name and properties (matched by branch_qn; `feat/x` and `feat-x`
+ * share one), index_checkout sha and the
+ * git-context row in file_hashes. Graph nodes/edges, coverage and other hashes
+ * are untouched. Returns CBM_STORE_NOT_FOUND when branch_qn is not present. */
+int cbm_store_update_git_context_metadata(cbm_store_t *s, const char *project,
+                                          const char *branch_qn, const char *branch_name,
+                                          const char *branch_props_json,
+                                          const char *indexed_checkout_sha,
+                                          const char *manifest_rel_path,
+                                          const char *manifest_sha256);
+
 int cbm_store_get_file_hashes(cbm_store_t *s, const char *project, cbm_file_hash_t **out,
                               int *count);
 
@@ -817,6 +844,18 @@ typedef struct {
     const char *kind;
     const char *detail;
 } cbm_coverage_row_t;
+
+/* A recorded call site with the requested bare name. Free the page with
+ * cbm_store_unresolved_calls_free(). */
+enum { CBM_UNRESOLVED_PAGE_LIMIT = 50 };
+typedef struct {
+    char *caller_qn;
+    char *rel_path;
+    char *reason;
+    int line;
+    uint32_t start_byte;
+    uint32_t end_byte;
+} cbm_unresolved_call_t;
 
 /* Older generations lack precise caller attribution and resolver candidates,
  * so their exact trace totals cannot be trusted until the project is reindexed. */
@@ -876,6 +915,18 @@ int cbm_store_coverage_get_scope(cbm_store_t *s, const char *project, const char
 int cbm_store_coverage_get_unresolved_path(cbm_store_t *s, const char *project,
                                            const char *rel_path, cbm_coverage_row_t **out,
                                            int *count);
+/* Fetch one page of same-name sites. total counts recorded sites after the
+ * include_tests filter, count is the number of rows on this page. */
+int cbm_store_unresolved_calls_by_leaf(cbm_store_t *s, const char *project, const char *leaf,
+                                       bool include_tests, int offset, int cap,
+                                       cbm_unresolved_call_t **out, int *count, int *total);
+/* Whether a file that lists only part of its sites may have one of that name: it
+ * names one, listed or dropped, or it does not say which it drops. The page
+ * above may then miss some, and a dropped site may call any function of that
+ * name. Names are compared as written. *out is also true on failure. */
+int cbm_store_unresolved_leaf_incomplete(cbm_store_t *s, const char *project, const char *leaf,
+                                         bool *out);
+void cbm_store_unresolved_calls_free(cbm_unresolved_call_t *rows, int count);
 /* Indexed candidate existence; truncated/malformed evidence also returns true
  * because omitted candidates cannot prove an exact inbound total. */
 int cbm_store_coverage_has_unresolved_candidate(cbm_store_t *s, const char *project,
@@ -1403,6 +1454,10 @@ typedef struct {
     double score;
 } cbm_vector_result_t;
 
+/* The caller's rule for which nodes are test code. The store fills in id,
+ * name, file_path and properties_json only. */
+typedef bool (*cbm_node_test_fn)(const cbm_node_t *node);
+
 /* What a vector search could use of its keywords, for the caller's hint. */
 typedef struct {
     uint32_t left_out; /* bit k (k < 32): keyword k was used by neither ranking */
@@ -1422,9 +1477,12 @@ typedef struct {
  * CBM_STORE_NOT_FOUND when the store carries no node_vectors table (lean
  * index — an empty universe, not a fault), or CBM_STORE_ERR when a table
  * exists but could not be read; callers must not render CBM_STORE_ERR as zero
- * matches. Caller must free with cbm_store_free_vector_results. */
+ * matches. With `tests_last` the answer comes in two groups, first the nodes
+ * it calls no test, then the tests, each in rank order, scores unchanged.
+ * Caller must free with cbm_store_free_vector_results. */
 int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **keywords,
-                            int keyword_count, int limit, cbm_vector_result_t **out, int *out_count,
+                            int keyword_count, int limit, cbm_node_test_fn tests_last,
+                            cbm_vector_result_t **out, int *out_count,
                             cbm_vector_search_info_t *info);
 
 /* Free vector search results. */

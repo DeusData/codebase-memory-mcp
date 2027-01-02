@@ -186,6 +186,18 @@ void cbm_gbuf_foreach_edge(const cbm_gbuf_t *gb, cbm_gbuf_edge_visitor_fn fn, vo
 int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id, const char *type,
                              const char *properties_json);
 
+/* Note that `source_id`, a function, registers the function `handler` (a QN)
+ * for the Route `route_id`. The names are gathered, also over a merge, and
+ * written once, on export, into the `handlers` of the CALLS edge between the
+ * two: each name once, in their order. */
+void cbm_gbuf_note_handler(cbm_gbuf_t *gb, int64_t source_id, int64_t route_id,
+                           const char *handler);
+
+/* Visit the names noted so far, in no fixed order. */
+typedef void (*cbm_gbuf_handler_fn)(int64_t source_id, int64_t route_id, const char *handler,
+                                    void *ud);
+void cbm_gbuf_foreach_handler(const cbm_gbuf_t *gb, cbm_gbuf_handler_fn fn, void *ud);
+
 /* Insert a read-only stand-in edge: an edge an unchanged file made, which an
  * update loads so that a pass reads what a full build sees (pipeline_delta.c
  * cbm_delta_load_standin_edges). Readers see it like any edge; no writer may
@@ -194,7 +206,11 @@ int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_i
  * (cbm_gbuf_insert_edge) unmarks the stand-in, which is then written. Returns
  * the edge's temp ID, 0 on error. */
 int64_t cbm_gbuf_insert_standin_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
-                                     const char *type);
+                                     const char *type, const char *properties_json);
+
+/* Take every stand-in edge out again, for a reader that needs them only while
+ * it runs. */
+void cbm_gbuf_drop_standin_edges(cbm_gbuf_t *gb);
 
 /* True when `edge` was inserted as a stand-in. */
 bool cbm_gbuf_edge_is_standin(const cbm_gbuf_t *gb, const cbm_gbuf_edge_t *edge);
@@ -280,7 +296,8 @@ int cbm_gbuf_node_set_properties_json(cbm_gbuf_t *gb, cbm_gbuf_node_t *node, con
 int cbm_gbuf_node_set_properties_json_mark_unchanged(cbm_gbuf_node_t *node, const char *json);
 
 /* Write the definition spans gathered from same-QN collisions into each
- * surviving node's `variants` property. The dump, flush and merge entry
+ * surviving node's `variants` property, and the names of cbm_gbuf_note_handler
+ * into the `handlers` of their edges. The dump, flush and merge entry
  * points do it themselves; call it directly only to read a node's
  * properties_json from the buffer after collisions. */
 void cbm_gbuf_settle_variants(cbm_gbuf_t *gb);

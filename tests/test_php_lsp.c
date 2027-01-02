@@ -4816,6 +4816,40 @@ TEST(phplsp_edge_return_type_union) {
     PASS();
 }
 
+/* #3716: a union or intersection type whose first member is a class the
+ * project does not define (a vendor type) must still type the receiver by
+ * the member the project does define, in either order. */
+TEST(phplsp_union_vendor_first_member_issue3716) {
+    const char *src =
+        "<?php\n"
+        "namespace App;\n"
+        "use Vendor\\Proxy\\LazyProxy;\n"
+        "interface Mailer { public function send(string $to): void; }\n"
+        "final class PropFirst {\n"
+        "    private LazyProxy|Mailer $mailer;\n"
+        "    public function run(): void { $this->mailer->send('a'); }\n"
+        "}\n"
+        "final class PropLast {\n"
+        "    private Mailer|LazyProxy $mailer;\n"
+        "    public function run(): void { $this->mailer->send('a'); }\n"
+        "}\n"
+        "final class InterFirst {\n"
+        "    private LazyProxy&Mailer $mailer;\n"
+        "    public function run(): void { $this->mailer->send('a'); }\n"
+        "}\n"
+        "final class ParamFirst {\n"
+        "    public function run(LazyProxy|Mailer $mailer): void { $mailer->send('a'); }\n"
+        "}\n";
+    CBMFileResult *r = extract_php(src);
+    ASSERT(r);
+    ASSERT(require_resolved(r, "PropFirst.run", "Mailer.send") >= 0);
+    ASSERT(require_resolved(r, "PropLast.run", "Mailer.send") >= 0);
+    ASSERT(require_resolved(r, "InterFirst.run", "Mailer.send") >= 0);
+    ASSERT(require_resolved(r, "ParamFirst.run", "Mailer.send") >= 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(phplsp_edge_multi_param_typed) {
     const char *src =
         "<?php\nclass A { public function aa(): int { return 1; } }\n"
@@ -6315,6 +6349,7 @@ SUITE(php_lsp) {
     RUN_TEST(phplsp_edge_class_const_used_in_call);
     RUN_TEST(phplsp_edge_parameter_default_value);
     RUN_TEST(phplsp_edge_return_type_union);
+    RUN_TEST(phplsp_union_vendor_first_member_issue3716);
     RUN_TEST(phplsp_edge_multi_param_typed);
     RUN_TEST(phplsp_edge_function_with_default_typed);
     RUN_TEST(phplsp_edge_property_with_default);

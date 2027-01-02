@@ -676,6 +676,28 @@ TEST(es_implements_samefile_java) {
     PASS();
 }
 
+/* Kotlin cross-file: the base class is inherited, the interface implemented
+ * (issue #1557: the interface was a Class, so both edges were INHERITS), and
+ * a method still overrides the one its interface declares. */
+TEST(es_implements_crossfile_kotlin) {
+    static const ES_LangFile f[] = {
+        {"Repo.kt", "package app\n\ninterface Repo {\n    fun find(id: String): String\n}\n"},
+        {"Base.kt", "package app\n\nopen class Base\n"},
+        {"Impl.kt", "package app\n\nclass Impl : Base(), Repo {\n"
+                    "    override fun find(id: String): String = id\n}\n"}};
+    ES_LangProj lp;
+    cbm_store_t *store = es_lang_index_files(&lp, f, 3);
+    ASSERT_NOT_NULL(store);
+    int implements = cbm_store_count_edges_by_type(store, lp.project, "IMPLEMENTS");
+    int inherits = cbm_store_count_edges_by_type(store, lp.project, "INHERITS");
+    int overrides = cbm_store_count_edges_by_type(store, lp.project, "OVERRIDE");
+    es_lang_cleanup(&lp, store);
+    ASSERT_EQ(implements, 1); /* Impl -> Repo */
+    ASSERT_EQ(inherits, 1);   /* Impl -> Base */
+    ASSERT_EQ(overrides, 1);  /* Impl.find -> Repo.find */
+    PASS();
+}
+
 /* C# same-file class implements interface. */
 TEST(es_implements_samefile_csharp) {
     static const ES_LangFile f[] = {
@@ -979,6 +1001,7 @@ SUITE(edge_structural) {
     /* ── FAMILY 4: IMPLEMENTS same-file interface ────────────── */
     /* Uncertain: depends on semantic pass distinguishing Class vs Interface. */
     RUN_TEST(es_implements_samefile_java);
+    RUN_TEST(es_implements_crossfile_kotlin);
     RUN_TEST(es_implements_samefile_csharp);
     RUN_TEST(es_implements_go_implicit);
 

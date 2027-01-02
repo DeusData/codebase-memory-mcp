@@ -2204,11 +2204,39 @@ static void dg_d2(dg_t *dg, dg_lines_t *it, dg_str_t *title) {
 
 /* ── XML attributes (draw.io) ────────────────────────────────────── */
 
-/* The value of attribute `name` in the tag text [p, end), entities
- * decoded, into out; false when the tag has none. */
-static bool dg_xml_attr(const char *p, const char *end, const char *name, char *out, size_t cap) {
+/* First occurrence of `lit` (length `n`, n > 0) within [p, end), or NULL. */
+static const char *dg_find_lit(const char *p, const char *end, const char *lit, size_t n) {
+    for (const char *q = p; n > 0 && q < end && (size_t)(end - q) >= n;) {
+        const char *hit = memchr(q, lit[0], (size_t)(end - q) - n + SKIP_ONE);
+        if (!hit) {
+            return NULL;
+        }
+        if (memcmp(hit, lit, n) == 0) {
+            return hit;
+        }
+        q = hit + SKIP_ONE;
+    }
+    return NULL;
+}
+
+/* Raw value span [val, val + val_len) of attribute `name` in tag text [p, end),
+ * accepting single or double quotes and skipping quoted values of other
+ * attributes. False when missing or unclosed. */
+static bool dg_xml_attr_span(const char *p, const char *end, const char *name, const char **val,
+                             size_t *val_len) {
     size_t nl = strlen(name);
-    for (const char *q = p; q + nl + PAIR_LEN < end; q++) {
+    for (const char *q = p; q < end; q++) {
+        if (*q == '"' || *q == '\'') {
+            const char *close = memchr(q + SKIP_ONE, *q, (size_t)(end - q) - SKIP_ONE);
+            if (!close) {
+                return false;
+            }
+            q = close;
+            continue;
+        }
+        if ((size_t)(end - q) <= nl + PAIR_LEN) {
+            break;
+        }
         if (memcmp(q, name, nl) != 0 || q[nl] != '=' ||
             (q[nl + SKIP_ONE] != '"' && q[nl + SKIP_ONE] != '\'') ||
             (q > p && !isspace((unsigned char)q[-SKIP_ONE]))) {
@@ -2216,39 +2244,61 @@ static bool dg_xml_attr(const char *p, const char *end, const char *name, char *
         }
         char quote = q[nl + SKIP_ONE];
         const char *v = q + nl + PAIR_LEN;
-        size_t w = 0;
-        for (; v < end && *v != quote && w + SKIP_ONE < cap; v++) {
-            if (*v != '&') {
-                out[w++] = *v;
-                continue;
-            }
-            static const struct {
-                const char *ent;
-                char c;
-            } ents[] = {{"&lt;", '<'},    {"&gt;", '>'},  {"&amp;", '&'}, {"&quot;", '"'},
-                        {"&apos;", '\''}, {"&#10;", ' '}, {"&#xa;", ' '}, {"&#xA;", ' '},
-                        {"&nbsp;", ' '},  {NULL, 0}};
-            bool hit = false;
-            for (int k = 0; ents[k].ent && !hit; k++) {
-                size_t el = strlen(ents[k].ent);
-                if (v + el <= end && memcmp(v, ents[k].ent, el) == 0) {
-                    out[w++] = ents[k].c;
-                    v += el - SKIP_ONE;
-                    hit = true;
-                }
-            }
-            if (!hit) {
-                out[w++] = '&';
-            }
+        const char *ve = memchr(v, quote, (size_t)(end - v));
+        if (!ve) {
+            return false;
         }
-        out[w] = '\0';
+        *val = v;
+        *val_len = (size_t)(ve - v);
         return true;
     }
-    out[0] = '\0';
     return false;
 }
 
-enum { DG_DRAWIO_CELLS = 4096, DG_ATTR_MAX = 4096 };
+/* The value of attribute `name` in the tag text [p, end), entities
+ * decoded, into out; false when the tag has none. */
+static bool dg_xml_attr(const char *p, const char *end, const char *name, char *out, size_t cap) {
+    if (cap == 0) {
+        return false;
+    }
+    const char *v = NULL;
+    size_t vn = 0;
+    if (!dg_xml_attr_span(p, end, name, &v, &vn)) {
+        out[0] = '\0';
+        return false;
+    }
+    const char *ve = v + vn;
+    size_t w = 0;
+    for (; v < ve && w + SKIP_ONE < cap; v++) {
+        if (*v != '&') {
+            out[w++] = *v;
+            continue;
+        }
+        static const struct {
+            const char *ent;
+            char c;
+        } ents[] = {
+            {"&lt;", '<'},  {"&gt;", '>'},  {"&amp;", '&'}, {"&quot;", '"'}, {"&apos;", '\''},
+            {"&#10;", ' '}, {"&#xa;", ' '}, {"&#xA;", ' '}, {"&nbsp;", ' '}, {NULL, 0},
+        };
+        bool hit = false;
+        for (int k = 0; ents[k].ent && !hit; k++) {
+            size_t el = strlen(ents[k].ent);
+            if ((size_t)(ve - v) >= el && memcmp(v, ents[k].ent, el) == 0) {
+                out[w++] = ents[k].c;
+                v += el - SKIP_ONE;
+                hit = true;
+            }
+        }
+        if (!hit) {
+            out[w++] = '&';
+        }
+    }
+    out[w] = '\0';
+    return true;
+}
+
+enum { DG_DRAWIO_CELLS = 4096, DG_ATTR_MAX = 4096, DG_USEROBJECT_LEN = 12 };
 
 /* The text of a draw.io label: its HTML entities once more (an HTML label is
  * escaped twice), its tags dropped. */
@@ -2344,19 +2394,8 @@ static void dg_drawio_cell(CBMArena *a, const char *tag, const char *tag_end, co
     }
 }
 
-/* The elements and arrows of one draw.io page's mxGraphModel. */
-static void dg_drawio(dg_t *dg, dg_lines_t *it, dg_str_t *title) {
-    (void)title;
-    snprintf(dg->kind, sizeof(dg->kind), "%s", "drawio");
-    dg->element_kind = "shape";
-    const char *p = it->p;
-    const char *end = it->end;
-    dg_cell_t *cells =
-        (dg_cell_t *)cbm_arena_alloc(dg->ctx->arena, DG_DRAWIO_CELLS * sizeof(dg_cell_t));
-    if (!cells) {
-        dg->oom = true;
-        return;
-    }
+/* Scan <object>/<UserObject> and <mxCell> tags in [p, end) into `cells`. */
+static int dg_drawio_scan_cells(CBMArena *a, const char *p, const char *end, dg_cell_t *cells) {
     int n = 0;
     for (const char *q = p; q < end && n < DG_DRAWIO_CELLS;) {
         const char *lt = memchr(q, '<', (size_t)(end - q));
@@ -2367,39 +2406,32 @@ static void dg_drawio(dg_t *dg, dg_lines_t *it, dg_str_t *title) {
         if (!gt) {
             break;
         }
-        bool object = (size_t)(end - lt) > CBM_SZ_8 && (memcmp(lt, "<object ", CBM_SZ_8) == 0 ||
-                                                        memcmp(lt, "<UserObject ", 12) == 0);
+        size_t rem = (size_t)(end - lt);
+        bool object =
+            (rem >= CBM_SZ_8 && memcmp(lt, "<object ", CBM_SZ_8) == 0) ||
+            (rem >= DG_USEROBJECT_LEN && memcmp(lt, "<UserObject ", DG_USEROBJECT_LEN) == 0);
         if (object) {
-            const char *cell = strstr(gt, "<mxCell");
-            if (cell && cell < end) {
+            const char *cell = dg_find_lit(gt + SKIP_ONE, end, "<mxCell", CBM_SZ_7);
+            if (cell) {
                 const char *cend = memchr(cell, '>', (size_t)(end - cell));
                 if (cend) {
-                    dg_drawio_cell(dg->ctx->arena, cell, cend, lt, gt, &cells[n++]);
+                    dg_drawio_cell(a, cell, cend, lt, gt, &cells[n++]);
                     q = cend + SKIP_ONE;
                     continue;
                 }
             }
-        } else if ((size_t)(end - lt) > CBM_SZ_7 && memcmp(lt, "<mxCell", CBM_SZ_7) == 0) {
-            dg_drawio_cell(dg->ctx->arena, lt, gt, NULL, NULL, &cells[n++]);
+        } else if (rem > CBM_SZ_7 && memcmp(lt, "<mxCell", CBM_SZ_7) == 0) {
+            dg_drawio_cell(a, lt, gt, NULL, NULL, &cells[n++]);
         }
         q = gt + SKIP_ONE;
     }
-    uint32_t line = dg->line0;
-    for (int i = 0; i < n; i++) { /* the shapes with text */
-        dg_cell_t *c = &cells[i];
-        if (c->vertex && !c->edge_label && c->label[0]) {
-            if (c->text) {
-                dg_doc_add(dg, c->label, strlen(c->label));
-            } else {
-                const char *qn = dg_element(dg, dg_s(c->id, strlen(c->id)),
-                                            dg_s(c->label, strlen(c->label)), c->kind, line);
-                dg_link(dg, qn, dg_s(c->link, c->link ? strlen(c->link) : 0),
-                        CBM_DOCLINK_DG_DRAWIO_LINK, line);
-            }
-        }
-    }
-    for (int i = 0; i < n; i++) { /* the connections */
-        dg_cell_t *c = &cells[i];
+    return n;
+}
+
+/* Emit connections between draw.io vertex cells that carry visible labels. */
+static void dg_drawio_emit_edges(dg_t *dg, const dg_cell_t *cells, int n, uint32_t line) {
+    for (int i = 0; i < n; i++) {
+        const dg_cell_t *c = &cells[i];
         if (!c->edge || !c->source[0] || !c->target[0]) {
             continue;
         }
@@ -2419,6 +2451,35 @@ static void dg_drawio(dg_t *dg, dg_lines_t *it, dg_str_t *title) {
                                : "arrow",
                  line);
     }
+}
+
+/* The elements and arrows of one draw.io page's mxGraphModel. */
+static void dg_drawio(dg_t *dg, dg_lines_t *it, dg_str_t *title) {
+    (void)title;
+    snprintf(dg->kind, sizeof(dg->kind), "%s", "drawio");
+    dg->element_kind = "shape";
+    dg_cell_t *cells =
+        (dg_cell_t *)cbm_arena_alloc(dg->ctx->arena, DG_DRAWIO_CELLS * sizeof(dg_cell_t));
+    if (!cells) {
+        dg->oom = true;
+        return;
+    }
+    int n = dg_drawio_scan_cells(dg->ctx->arena, it->p, it->end, cells);
+    uint32_t line = dg->line0;
+    for (int i = 0; i < n; i++) { /* the shapes with text */
+        dg_cell_t *c = &cells[i];
+        if (c->vertex && !c->edge_label && c->label[0]) {
+            if (c->text) {
+                dg_doc_add(dg, c->label, strlen(c->label));
+            } else {
+                const char *qn = dg_element(dg, dg_s(c->id, strlen(c->id)),
+                                            dg_s(c->label, strlen(c->label)), c->kind, line);
+                dg_link(dg, qn, dg_s(c->link, c->link ? strlen(c->link) : 0),
+                        CBM_DOCLINK_DG_DRAWIO_LINK, line);
+            }
+        }
+    }
+    dg_drawio_emit_edges(dg, cells, n, line);
 }
 
 /* ── Excalidraw ──────────────────────────────────────────────────── */
@@ -3113,7 +3174,7 @@ enum {
     DG_INFLATE_MAX = 64 * 1024 * 1024, /* a draw.io page; beyond it the page is skipped */
     DG_STARTUML_LEN = 9,               /* @startuml */
     DG_DIAGRAM_CLOSE_LEN = 10,         /* </diagram> */
-    DG_CONTENT_ATTR_LEN = 9,           /* content=\" */
+    DG_MXGRAPHMODEL_LEN = 13,          /* <mxGraphModel */
     DG_PAYLOAD_START_LEN = 22,         /* <!-- payload-start --> */
     DG_PAYLOAD_VERSION_LEN = 21,       /* <!-- payload-version: */
     DG_ASCII_END = 0x80,
@@ -3433,7 +3494,7 @@ static void dg_file_drawio(CBMExtractCtx *ctx, const char *text, size_t len) {
     int ordinal = 0;
     for (const char *p = text; p < end;) {
         const char *tag = NULL;
-        for (const char *q = p; q + CBM_SZ_8 <= end && !tag; q++) {
+        for (const char *q = p; q < end && (size_t)(end - q) > CBM_SZ_8 && !tag; q++) {
             tag = memcmp(q, "<diagram", CBM_SZ_8) == 0 && (q[CBM_SZ_8] == ' ' || q[CBM_SZ_8] == '>')
                       ? q
                       : NULL;
@@ -3445,12 +3506,9 @@ static void dg_file_drawio(CBMExtractCtx *ctx, const char *text, size_t len) {
         if (!gt) {
             break;
         }
-        const char *close = NULL;
-        for (const char *q = gt; q + DG_DIAGRAM_CLOSE_LEN <= end && !close; q++) {
-            close = memcmp(q, "</diagram>", DG_DIAGRAM_CLOSE_LEN) == 0 ? q : NULL;
-        }
+        const char *close = dg_find_lit(gt + SKIP_ONE, end, "</diagram>", DG_DIAGRAM_CLOSE_LEN);
         close = close ? close : end;
-        char name[DG_LABEL_MAX];
+        char name[DG_LABEL_MAX] = {0};
         dg_xml_attr(tag, gt, "name", name, sizeof(name));
         const char *title = dg_drawio_page_title(ctx, name);
         dg_str_t inner = dg_trim(dg_s(gt + SKIP_ONE, (size_t)(close - gt) - SKIP_ONE));
@@ -3467,13 +3525,13 @@ static void dg_file_drawio(CBMExtractCtx *ctx, const char *text, size_t len) {
         }
         p = close;
     }
-    if (ordinal == 0 && strstr(text, "<mxGraphModel")) {
+    if (ordinal == 0 && dg_find_lit(text, end, "<mxGraphModel", DG_MXGRAPHMODEL_LEN)) {
         dg_file_one(ctx, "drawio", NULL, SKIP_ONE, text, len, SKIP_ONE, SKIP_ONE);
     }
 }
 
 void cbm_extract_diagram_file(CBMExtractCtx *ctx) {
-    if (!ctx || !ctx->result || !ctx->source || !ctx->rel_path) {
+    if (!ctx || !ctx->result || !ctx->source || !ctx->rel_path || ctx->source_len < 0) {
         return;
     }
     const char *path = ctx->rel_path;
@@ -3496,18 +3554,14 @@ void cbm_extract_diagram_file(CBMExtractCtx *ctx) {
         }
     } else if (dg_ends(path, ".drawio.svg")) {
         /* the editable SVG keeps the draw.io file in its `content` attribute */
-        const char *svg = strstr(ctx->source, "<svg");
-        const char *gt = svg ? strchr(svg, '>') : NULL;
-        char probe[CBM_SZ_8];
-        if (svg && gt && dg_xml_attr(svg, gt, "content", probe, sizeof(probe))) {
-            const char *v = strstr(svg, "content=\"");
-            const char *ve =
-                v ? memchr(v + DG_CONTENT_ATTR_LEN, '"', (size_t)(gt - v - DG_CONTENT_ATTR_LEN))
-                  : NULL;
+        const char *end = ctx->source + len;
+        const char *svg = dg_find_lit(ctx->source, end, "<svg", CBM_SZ_4);
+        const char *gt = svg ? memchr(svg, '>', (size_t)(end - svg)) : NULL;
+        const char *val = NULL;
+        size_t val_len = 0;
+        if (svg && gt && dg_xml_attr_span(svg, gt, "content", &val, &val_len)) {
             size_t xl = 0;
-            char *xml = ve ? dg_xml_unescape(ctx, v + DG_CONTENT_ATTR_LEN,
-                                             (size_t)(ve - v - DG_CONTENT_ATTR_LEN), &xl)
-                           : NULL;
+            char *xml = dg_xml_unescape(ctx, val, val_len, &xl);
             if (xml) {
                 dg_file_drawio(ctx, xml, xl);
             }

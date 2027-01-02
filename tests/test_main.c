@@ -365,6 +365,24 @@ static void tf_index_worker_probe(const char *args_json, const char *response_ou
     }
 }
 
+#ifndef _WIN32
+/* Holds a real worker inside its persistence export, which runs after the
+ * serving database has been replaced: the export logs its failed write, and
+ * that log call opens the FIFO named by CBM_TEST_EXPORT_HOLD_FIFO for writing,
+ * which blocks until the test opens the other end. */
+static void tf_export_hold_sink(const char *line) {
+    const char *path = getenv("CBM_TEST_EXPORT_HOLD_FIFO");
+    if (!path || !line || !strstr(line, "msg=artifact.export ") ||
+        !strstr(line, "stage=write_artifact")) {
+        return;
+    }
+    int fifo = open(path, O_WRONLY);
+    if (fifo >= 0) {
+        (void)close(fifo);
+    }
+}
+#endif
+
 /* #832 guard support: when the index supervisor spawns THIS binary with the
  * exact build-bound worker grammar produced by cbm_index_worker_start(), act
  * as a faithful in-process index worker instead of re-running the test suites.
@@ -408,6 +426,11 @@ static int tf_maybe_run_index_worker(int argc, char **argv) {
     cbm_index_set_worker_publish_fence(invocation.publish_fence_file);
     cbm_mem_init_with_cap(0.5, invocation.memory_budget_bytes);
     cbm_log_init_for_process(false, true);
+#ifndef _WIN32
+    if (getenv("CBM_TEST_EXPORT_HOLD_FIFO")) {
+        cbm_log_set_sink_ex(tf_export_hold_sink, CBM_LOG_SINK_TEE);
+    }
+#endif
     tf_index_worker_probe(invocation.args_json, invocation.response_out);
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
     if (!srv) {
@@ -1568,6 +1591,7 @@ extern void suite_pipeline(void);
 extern void suite_pipeline_d(void);
 extern void suite_pipeline_b(void);
 extern void suite_pipeline_c(void);
+extern void suite_pipeline_e(void);
 extern void suite_pipeline_objectscript_timeout(void);
 extern void suite_pipeline_conventions(void);
 extern void suite_pipeline_frozen(void);
@@ -1608,6 +1632,7 @@ extern void suite_py_lsp_bench(void);
 extern void suite_py_lsp_stress(void);
 extern void suite_py_lsp_scale(void);
 extern void suite_ts_lsp(void);
+extern void suite_ts_typed_calls(void);
 extern void suite_java_lsp(void);
 extern void suite_java_lsp_coverage(void);
 extern void suite_java_typed_calls(void);
@@ -1621,6 +1646,7 @@ extern void suite_rust_lsp(void);
 extern void suite_store_arch(void);
 extern void suite_architecture_projection(void);
 extern void suite_store_bulk(void);
+extern void suite_coverage_detail(void);
 extern void suite_store_pragmas(void);
 extern void suite_store_checkpoint(void);
 extern void suite_traces(void);
@@ -2459,6 +2485,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(test_impact_runner_filter);
     RUN_SELECTED_SUITE(store_search);
     RUN_SELECTED_SUITE(store_bulk);
+    RUN_SELECTED_SUITE(coverage_detail);
     RUN_SELECTED_SUITE(store_pragmas);
     RUN_SELECTED_SUITE(store_checkpoint);
     RUN_SELECTED_SUITE(dump_verify_io);
@@ -2507,6 +2534,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(pipeline_d);
     RUN_SELECTED_SUITE(pipeline_b);
     RUN_SELECTED_SUITE(pipeline_c);
+    RUN_SELECTED_SUITE(pipeline_e);
     RUN_SELECTED_SUITE(pipeline_objectscript_timeout);
     RUN_SELECTED_SUITE(pipeline_conventions);
     RUN_SELECTED_SUITE(pipeline_frozen);
@@ -2575,6 +2603,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(py_lsp_stress);
     RUN_SELECTED_SUITE_PERF(py_lsp_scale);
     RUN_SELECTED_SUITE(ts_lsp);
+    RUN_SELECTED_SUITE(ts_typed_calls);
     RUN_SELECTED_SUITE(java_lsp);
     RUN_SELECTED_SUITE(java_lsp_coverage);
     RUN_SELECTED_SUITE(java_typed_calls);

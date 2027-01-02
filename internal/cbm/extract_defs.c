@@ -3327,7 +3327,10 @@ static const char *extract_module_doc(CBMExtractCtx *ctx) {
     return ctx->language == CBM_LANG_RUST ? doc_rust_inner(ctx) : NULL;
 }
 
+static const char *jvm_wrapper_kind(CBMLanguage lang);
 static int find_jvm_modifiers(TSNode node, CBMLanguage lang, TSNode *out, int max);
+static TSNode *wrapper_nodes(CBMArena *a, TSNode node, const char *kind, TSNode *inline_nodes,
+                             int *count);
 
 /* HTTP method names recognized in decorator calls (e.g., @router.post → "POST") */
 static const char *decorator_method_name(const char *attr_text) {
@@ -4591,8 +4594,9 @@ static void aspnet_note_attr(CBMArena *a, TSNode attr, const char *source, aspne
 
 static void aspnet_scan_attrs(CBMArena *a, TSNode owner, const char *source, aspnet_attrs_t *out) {
     memset(out, 0, sizeof(*out));
-    TSNode wrappers[MAX_ATTR_WRAPPERS];
-    int wn = find_jvm_modifiers(owner, CBM_LANG_CSHARP, wrappers, MAX_ATTR_WRAPPERS);
+    TSNode inline_wrappers[MAX_ATTR_WRAPPERS];
+    int wn = 0;
+    TSNode *wrappers = wrapper_nodes(a, owner, "attribute_list", inline_wrappers, &wn);
     for (int w = 0; w < wn; w++) {
         uint32_t cc = ts_node_named_child_count(wrappers[w]);
         for (uint32_t ci = 0; ci < cc; ci++) {
@@ -4807,23 +4811,49 @@ static int count_modifier_annotations(TSNode modifiers, const CBMLangSpec *spec)
 // it here silently dropped every attribute after the first bracket group
 // (#1692). Scanning all children by kind fixes that for C#/PHP and is a
 // no-op change for Java/Kotlin/Swift, where `modifiers` never repeats.
-// Writes up to `max` wrapper nodes into `out`; returns how many were found.
-static int find_jvm_modifiers(TSNode node, CBMLanguage lang, TSNode *out, int max) {
-    const char *wrapper = NULL;
+static const char *jvm_wrapper_kind(CBMLanguage lang) {
     switch (lang) {
     case CBM_LANG_JAVA:
     case CBM_LANG_KOTLIN:
     case CBM_LANG_SWIFT:
-        wrapper = "modifiers";
-        break;
+        return "modifiers";
     case CBM_LANG_CSHARP:
     case CBM_LANG_PHP:
-        wrapper = "attribute_list";
-        break;
+        return "attribute_list";
     default:
-        return 0;
+        return NULL;
     }
-    return cbm_find_children_by_kind(node, wrapper, out, max);
+}
+
+/* Writes up to `max` wrapper nodes into `out`; returns how many were found. */
+static int find_jvm_modifiers(TSNode node, CBMLanguage lang, TSNode *out, int max) {
+    const char *wrapper = jvm_wrapper_kind(lang);
+    return wrapper ? cbm_find_children_by_kind(node, wrapper, out, max) : 0;
+}
+
+/* Every `kind` wrapper of a declaration, however many are stacked. A stack
+ * that fits the caller's MAX_ATTR_WRAPPERS inline slots costs one walk; a
+ * longer one is counted and read into an arena array, so the number of
+ * attribute lists in front of an attribute never decides graph content
+ * (#2388). Only a failed arena allocation (the arena is already out of
+ * memory) falls back to the inline slots. */
+static TSNode *wrapper_nodes(CBMArena *a, TSNode node, const char *kind, TSNode *inline_nodes,
+                             int *count) {
+    int room = MAX_ATTR_WRAPPERS;
+    *count = kind ? cbm_find_children_by_kind(node, kind, inline_nodes, room) : 0;
+    if (*count < room) {
+        return inline_nodes;
+    }
+    int total = cbm_find_children_by_kind(node, kind, NULL, INT_MAX);
+    if (total > room) {
+        TSNode *out = (TSNode *)cbm_arena_alloc(a, sizeof(TSNode) * (size_t)total);
+        if (!out) {
+            return inline_nodes;
+        }
+        *count = cbm_find_children_by_kind(node, kind, out, total);
+        return out;
+    }
+    return inline_nodes;
 }
 
 static bool node_text_is(TSNode n, const char *source, const char *word) {
@@ -4989,12 +5019,13 @@ static const char **extract_decorators(CBMArena *a, TSNode node, const char *sou
         prev = ts_node_prev_sibling(prev);
     }
 
-    TSNode wrappers[MAX_ATTR_WRAPPERS];
+    TSNode inline_wrappers[MAX_ATTR_WRAPPERS];
+    TSNode *wrappers = inline_wrappers;
     int wn = 0;
     int mod_count = 0;
     int child_count = 0;
     if (count == 0) {
-        wn = find_jvm_modifiers(node, lang, wrappers, MAX_ATTR_WRAPPERS);
+        wrappers = wrapper_nodes(a, node, jvm_wrapper_kind(lang), inline_wrappers, &wn);
         for (int w = 0; w < wn; w++) {
             mod_count += count_modifier_annotations(wrappers[w], spec);
         }
@@ -6519,6 +6550,10 @@ static char *resolve_param_name(CBMArena *a, TSNode param, const char *source) {
         if (ts_node_is_null(nm)) {
             nm = ts_node_child_by_field_name(param, TS_FIELD("pattern"));
         }
+        if (ts_node_is_null(nm) && strcmp(pk, "typed_parameter") == 0) {
+            /* Python `x: int`: the grammar names no field for the identifier. */
+            nm = ts_node_named_child(param, 0);
+        }
         if (!ts_node_is_null(nm)) {
             if (strcmp(ts_node_type(nm), "identifier") == 0 ||
                 strcmp(ts_node_type(nm), "simple_identifier") == 0) {
@@ -7141,6 +7176,25 @@ static const char **extract_kotlin_signature_params(CBMArena *a, TSNode params, 
     return result;
 }
 
+/* C#'s mark of one child of a parameter list (CBMDefinition.signature_param_marks):
+ * 'v' for the type of a `params` parameter, which stands in the list itself,
+ * 'd' for a parameter with a default, '\0' for what is no parameter: the name
+ * behind that type, an attribute in front of it, a `#pragma`. */
+static char csharp_param_mark(TSNode params, uint32_t at) {
+    TSNode param = ts_node_child(params, at);
+    if (strcmp(ts_node_type(param), "parameter") != 0) {
+        const char *field = ts_node_field_name_for_child(params, at);
+        return field && strcmp(field, "type") == 0 ? 'v' : '\0';
+    }
+    uint32_t n = ts_node_child_count(param);
+    for (uint32_t i = 0; i < n; i++) {
+        if (strcmp(ts_node_type(ts_node_child(param, i)), "=") == 0) {
+            return 'd';
+        }
+    }
+    return 'p';
+}
+
 static const char **extract_signature_param_types(CBMArena *a, TSNode params, const char *source,
                                                   CBMLanguage lang, bool method, int *out_count,
                                                   const char **out_marks) {
@@ -7156,6 +7210,8 @@ static const char **extract_signature_param_types(CBMArena *a, TSNode params, co
     }
 
     const char *types[MAX_PARAMS];
+    char marks[MAX_PARAMS];
+    bool any_mark = false;
     uint32_t nc = ts_node_child_count(params);
     for (uint32_t i = 0; i < nc && *out_count < MAX_PARAMS_MINUS_1; i++) {
         TSNode param = ts_node_child(params, i);
@@ -7167,14 +7223,30 @@ static const char **extract_signature_param_types(CBMArena *a, TSNode params, co
             continue;
         }
 
-        char *type_text = resolve_signature_param_type_text(a, param, source, lang);
+        char mark = lang == CBM_LANG_CSHARP ? csharp_param_mark(params, i) : 'p';
+        if (mark == '\0') {
+            continue;
+        }
+        any_mark = any_mark || mark != 'p';
+        char *type_text = mark == 'v' ? cbm_node_text(a, param, source)
+                                      : resolve_signature_param_type_text(a, param, source, lang);
         const char *entry = type_text && type_text[0] ? type_text : signature_unknown_type;
         int multiplicity = signature_param_multiplicity(param, lang);
         for (int n = 0; n < multiplicity && *out_count < MAX_PARAMS_MINUS_1; n++) {
+            marks[*out_count] = mark;
             types[(*out_count)++] = entry;
         }
     }
 
+    /* An `#if` in the list, too, is an error to the parser: how many parameters
+     * the list has is not known. */
+    if (lang == CBM_LANG_CSHARP && ts_node_has_error(params)) {
+        if (*out_count == 0) {
+            types[(*out_count)++] = signature_unknown_type;
+        }
+        marks[0] = '?';
+        any_mark = true;
+    }
     if (*out_count == 0) {
         return NULL;
     }
@@ -7188,6 +7260,9 @@ static const char **extract_signature_param_types(CBMArena *a, TSNode params, co
         result[i] = types[i];
     }
     result[*out_count] = NULL;
+    if (any_mark && out_marks) {
+        *out_marks = cbm_arena_strndup(a, marks, (size_t)*out_count);
+    }
     return result;
 }
 
@@ -9853,6 +9928,156 @@ static void ocaml_mark_rec(CBMArena *a, CBMDefinition *def, TSNode node) {
     }
 }
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+static _Atomic uint64_t g_js_callback_work = 0;
+void cbm_js_callback_test_reset(void) {
+    atomic_store_explicit(&g_js_callback_work, 0, memory_order_relaxed);
+}
+uint64_t cbm_js_callback_test_work(void) {
+    return atomic_load_explicit(&g_js_callback_work, memory_order_relaxed);
+}
+#define JS_CALLBACK_WORK() \
+    ((void)atomic_fetch_add_explicit(&g_js_callback_work, 1, memory_order_relaxed))
+#else
+#define JS_CALLBACK_WORK() ((void)0)
+#endif
+
+/* A function that is a member of an object literal (cbm.h
+ * CBM_JS_CALLBACK_QN_SUFFIX): its bytes, its definition and its name. */
+struct CBMJsCallback {
+    uint32_t start_byte;
+    uint32_t end_byte;
+    int def; /* read before anything moves the definitions (js_callbacks_settle) */
+    const char *qn;
+};
+
+/* Note the definition pushed last for `node` when it is such a member. Without
+ * memory it keeps the shared name. */
+static void js_callback_record(CBMExtractCtx *ctx, TSNode node) {
+    if (ctx->language != CBM_LANG_JAVASCRIPT && ctx->language != CBM_LANG_TYPESCRIPT &&
+        ctx->language != CBM_LANG_TSX && ctx->language != CBM_LANG_ARKTS) {
+        return;
+    }
+    TSNode parent = ts_node_parent(node);
+    bool method = doc_kind_is(node, "method_definition");
+    if (ts_node_is_null(parent) || !doc_kind_is(parent, method ? "object" : "pair")) {
+        return;
+    }
+    if (ctx->js_callback_count == ctx->js_callback_cap) {
+        int cap = ctx->js_callback_cap ? ctx->js_callback_cap * PAIR_LEN : CBM_SZ_16;
+        CBMArena *scratch = ctx->scratch ? ctx->scratch : ctx->arena;
+        struct CBMJsCallback *grown = cbm_arena_alloc(scratch, (size_t)cap * sizeof(*grown));
+        if (!grown) {
+            return;
+        }
+        if (ctx->js_callback_count) {
+            memcpy(grown, ctx->js_callbacks, (size_t)ctx->js_callback_count * sizeof(*grown));
+        }
+        ctx->js_callbacks = grown;
+        ctx->js_callback_cap = cap;
+    }
+    int def = ctx->result->defs.count - SKIP_ONE;
+    ctx->js_callbacks[ctx->js_callback_count++] =
+        (struct CBMJsCallback){ts_node_start_byte(node), ts_node_end_byte(node), def,
+                               ctx->result->defs.items[def].qualified_name};
+}
+
+/* The last member met so far of one name. */
+typedef struct {
+    int members;       /* how many members have the name, this one included */
+    char *qn;          /* its name, with room for the suffix; NULL: none to number */
+    size_t shared_len; /* the length of the name without it */
+    const char **mark; /* where its CBM_PROP_TYPED_ONLY key goes */
+    const char *marked;
+} js_member_name_t;
+
+enum { JS_CALLBACK_ORDINAL_CAP = 32 };
+
+/* The place of the typed-only key in the properties of `def`: the list ends
+ * there until the key is written. `*marked` when the definition has the key
+ * already, NULL without memory. */
+static const char **js_member_mark(CBMExtractCtx *ctx, CBMDefinition *def, const char **marked) {
+    int n = 0;
+    for (; def->extra_props && def->extra_props[n]; n += PAIR_LEN) {
+        if (strcmp(def->extra_props[n], CBM_PROP_TYPED_ONLY) == 0) {
+            return marked;
+        }
+    }
+    const char **props =
+        cbm_props_with_pair(ctx->arena, def->extra_props, CBM_PROP_TYPED_ONLY, CBM_TYPED_ONLY_TRUE);
+    if (!props || props == def->extra_props) {
+        return NULL;
+    }
+    props[n] = NULL;
+    def->extra_props = props;
+    return &props[n];
+}
+
+/* Name the members the walk recorded, in file order. Each takes the plain name;
+ * the one that had it gets its ordinal, written into its string, so everything
+ * that points at the name follows, the calls of an earlier script block
+ * included. One pass; the rows stay sorted by start byte. Without memory a
+ * member keeps the shared name. */
+static void js_callbacks_settle(CBMExtractCtx *ctx) {
+    CBMHashTable *own =
+        ctx->js_callback_names || ctx->js_callback_count == 0
+            ? NULL
+            : cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, (uint32_t)ctx->js_callback_count);
+    CBMHashTable *names = own ? own : ctx->js_callback_names;
+    for (int i = 0; names && i < ctx->js_callback_count; i++) {
+        struct CBMJsCallback *row = &ctx->js_callbacks[i];
+        CBMDefinition *def = &ctx->result->defs.items[row->def];
+        JS_CALLBACK_WORK();
+        js_member_name_t *n = row->qn ? cbm_ht_get(names, row->qn) : NULL;
+        if (!n && row->qn) {
+            n = cbm_arena_calloc(ctx->arena, sizeof(*n));
+            if (n) {
+                cbm_ht_set(names, row->qn, n);
+            }
+        }
+        if (!n) {
+            continue;
+        }
+        if (n->qn) {
+            snprintf(n->qn + n->shared_len, JS_CALLBACK_ORDINAL_CAP, CBM_JS_CALLBACK_QN_SUFFIX "%d",
+                     n->members);
+            *n->mark = CBM_PROP_TYPED_ONLY;
+        }
+        n->members++;
+        n->shared_len = strlen(row->qn);
+        n->qn = cbm_arena_alloc(ctx->arena, n->shared_len + JS_CALLBACK_ORDINAL_CAP);
+        n->mark = n->qn ? js_member_mark(ctx, def, &n->marked) : NULL;
+        if (!n->mark) {
+            n->qn = NULL;
+            continue;
+        }
+        memcpy(n->qn, row->qn, n->shared_len + SKIP_ONE);
+        def->qualified_name = n->qn;
+        row->qn = n->qn;
+    }
+    cbm_ht_free(own);
+}
+
+const char *cbm_js_callback_qn(const CBMExtractCtx *ctx, TSNode node) {
+    uint32_t start = ts_node_start_byte(node);
+    int lo = 0;
+    int hi = ctx->js_callback_count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / PAIR_LEN;
+        JS_CALLBACK_WORK();
+        if (ctx->js_callbacks[mid].start_byte < start) {
+            lo = mid + SKIP_ONE;
+        } else {
+            hi = mid;
+        }
+    }
+    const struct CBMJsCallback *row = &ctx->js_callbacks[lo];
+    return lo < ctx->js_callback_count && row->start_byte == start &&
+                   row->end_byte == ts_node_end_byte(node)
+               ? row->qn
+               : NULL;
+}
+
 static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec) {
     CBMArena *a = ctx->arena;
 
@@ -10274,7 +10499,11 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
         if (!tdx_observe(ctx, name_node, node, def.qualified_name, &configured_rule))
             return;
     }
+    int defs_before = ctx->result->defs.count;
     cbm_defs_push(&ctx->result->defs, a, def);
+    if (ctx->result->defs.count > defs_before) {
+        js_callback_record(ctx, node);
+    }
     if (is_gtest && ctx->test_declarations_raw_source && def.qualified_name) {
         record_test_span(ctx, &def);
     }
@@ -11743,9 +11972,12 @@ static void extract_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec
     if (ts_node_is_null(name_node) && ctx->language == CBM_LANG_OBJC) {
         name_node = cbm_find_child_by_kind(node, "identifier");
     }
-    // Dart: a mixin's name is its first identifier child (no "name" field).
+    // Dart: mixin_declaration and type_alias carry no "name" field.
     if (ts_node_is_null(name_node)) {
         name_node = cbm_dart_mixin_name(ctx->language, node);
+    }
+    if (ts_node_is_null(name_node)) {
+        name_node = cbm_dart_type_alias_name(ctx->language, node);
     }
     // ObjectScript UDL: class name is a `class_name` child (no "name" field).
     if (ts_node_is_null(name_node) && ctx->language == CBM_LANG_OBJECTSCRIPT_UDL) {
@@ -12178,6 +12410,11 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
                 label = "Struct";
             }
         }
+    }
+    // Kotlin: `interface`, `fun interface` and `sealed interface` parse to
+    // `class_declaration` too, told apart only by the keyword token.
+    if (ctx->language == CBM_LANG_KOTLIN && is_jvm_interface(node)) {
+        label = "Interface";
     }
     // F#: a `type_definition` that has a primary constructor (`type Foo(...) =`)
     // or an `inherit` clause is an OOP class, not a plain type alias. Label it
@@ -12777,10 +13014,48 @@ static TSNode resolve_method_name(TSNode child, CBMLanguage lang) {
     return null_node;
 }
 
+/* C#: whether a parameter list is that of an extension method (`this S s`
+ * first). `x.Ext(1)` passes `s` before the parentheses and `C.Ext(x, 1)` inside
+ * them, so a parameter's place in the list is not its place in every call. */
+static bool cs_params_are_extension(CBMArena *a, TSNode params, const char *source) {
+    TSNode first = cbm_find_child_by_kind(params, "parameter");
+    if (ts_node_is_null(first)) {
+        return false;
+    }
+    uint32_t nc = ts_node_child_count(first);
+    for (uint32_t i = 0; i < nc; i++) {
+        const char *text = cbm_node_text(a, ts_node_child(first, i), source);
+        if (text && strcmp(text, "this") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Push a single method definition with a pre-resolved name (for members whose
 // name is not a tree node, e.g. VB.NET `Sub New` constructors).
 static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class_node,
                                   const char *class_qn, const CBMLangSpec *spec, char *name);
+
+/* A TypeScript member declared without a body: a method signature (of an
+ * interface, or an overload or ambient member of a class) or an abstract
+ * method. It is a Method of its container, as a Go interface `method_elem` and
+ * a Rust trait `function_signature_item` are, so a call through a receiver of
+ * the container's type has the declared member to bind to. */
+static bool ts_is_member_signature(const CBMExtractCtx *ctx, TSNode member) {
+    if (ctx->language != CBM_LANG_TYPESCRIPT && ctx->language != CBM_LANG_TSX) {
+        return false;
+    }
+    const char *kind = ts_node_type(member);
+    return strcmp(kind, "method_signature") == 0 || strcmp(kind, "abstract_method_signature") == 0;
+}
+
+/* Such a definition: no call reaches it by its name alone, only through a
+ * receiver of its owner's type, so it is marked and carries the name-strategy
+ * exclusion (cbm.h CBM_PROP_TYPED_ONLY). ts_settle_member_defs drops the mark
+ * where a method with a body has the same qualified name. */
+static const char *ts_signature_props[] = {CBM_PROP_GENERATED, "signature", CBM_PROP_TYPED_ONLY,
+                                           CBM_TYPED_ONLY_TRUE, NULL};
 
 // Push a single method definition
 static void push_method_def(CBMExtractCtx *ctx, TSNode child, TSNode class_node,
@@ -12849,10 +13124,17 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
         def.is_getter = ts_method_is_getter(child);
         def.is_setter = ts_method_is_setter(child);
     }
+    if (ts_is_member_signature(ctx, child)) {
+        def.is_abstract = true;
+        def.extra_props = ts_signature_props;
+    }
 
     TSNode params = find_function_params(child, ctx->language);
     if (!ts_node_is_null(params)) {
         def.signature = cbm_node_text(a, params, ctx->source);
+        if (ctx->language != CBM_LANG_CSHARP || !cs_params_are_extension(a, params, ctx->source)) {
+            def.param_names = extract_param_names(a, params, ctx->source, ctx->language);
+        }
         def.param_types = extract_param_types(a, params, ctx->source, ctx->language);
         def.signature_param_types =
             extract_signature_param_types(a, params, ctx->source, ctx->language, true,
@@ -13260,6 +13542,17 @@ static void extract_class_methods(CBMExtractCtx *ctx, TSNode class_node, const c
             continue;
         }
 
+        /* TS members without a body (interface signatures, abstract methods, a
+         * class's overload signatures): a Method of the container, named by the
+         * member. */
+        if (ts_is_member_signature(ctx, child)) {
+            TSNode mname = ts_node_child_by_field_name(child, TS_FIELD("name"));
+            if (!ts_node_is_null(mname)) {
+                push_method_def(ctx, child, class_node, class_qn, spec, mname);
+            }
+            continue;
+        }
+
         // ObjectScript UDL wraps each method/classmethod in a class_statement.
         if (ctx->language == CBM_LANG_OBJECTSCRIPT_UDL &&
             strcmp(ts_node_type(child), "class_statement") == 0) {
@@ -13405,6 +13698,7 @@ static void extract_rust_impl(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec
         TSNode params = ts_node_child_by_field_name(child, TS_FIELD("parameters"));
         if (!ts_node_is_null(params)) {
             def.signature = cbm_node_text(a, params, ctx->source);
+            def.param_names = extract_param_names(a, params, ctx->source, ctx->language);
             def.param_types = extract_param_types(a, params, ctx->source, ctx->language);
             def.signature_param_types = extract_signature_param_types(
                 a, params, ctx->source, ctx->language, true, &def.signature_param_count,
@@ -14399,11 +14693,369 @@ static bool js_is_axios_create_call(TSNode value, const char *source) {
            js_node_text_is(obj, source, "axios") && js_node_text_is(prop, source, "create");
 }
 
-/* The literal `baseURL` of `axios.create({ baseURL: '<lit>' })`, or NULL when
- * the config is absent, not an object literal, or the value is not a plain
- * string literal (process.env.X, a template with substitutions, an escape):
- * an unknown base is never guessed. */
-static const char *js_axios_create_base_url(CBMArena *a, TSNode call, const char *source) {
+enum {
+    JS_BASE_URL_MAX_DEPTH = 6,
+    JS_BASE_URL_MAX_LEN = 256,
+    JS_SCHEME_SEP_LEN = 3,
+    JS_MIN_DYNAMIC_SUFFIX_LEN = 2
+};
+
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+static _Atomic uint64_t g_js_base_url_work;
+uint64_t cbm_extract_test_js_base_url_work(void) {
+    return atomic_load_explicit(&g_js_base_url_work, memory_order_relaxed);
+}
+#define JS_BASE_URL_WORK(n) \
+    atomic_fetch_add_explicit(&g_js_base_url_work, (uint64_t)(n), memory_order_relaxed)
+#else
+#define JS_BASE_URL_WORK(n) ((void)0)
+#endif
+
+/* The text of a node that can be part of a base URL; NULL for a longer one. */
+static char *js_base_url_text(CBMArena *a, TSNode node, const char *source) {
+    uint32_t len = ts_node_end_byte(node) - ts_node_start_byte(node);
+    JS_BASE_URL_WORK(SKIP_ONE);
+    if (len >= JS_BASE_URL_MAX_LEN + PAIR_LEN) {
+        return NULL;
+    }
+    JS_BASE_URL_WORK(len);
+    return cbm_node_text(a, node, source);
+}
+
+/* Unquote a plain JS/TS string literal (no escapes or embedded double quotes). */
+static const char *js_plain_string_text(CBMArena *a, TSNode node, const char *source) {
+    if (ts_node_is_null(node) || strcmp(ts_node_type(node), "string") != 0) {
+        return NULL;
+    }
+    char *text = js_base_url_text(a, node, source);
+    size_t len = text ? strlen(text) : 0;
+    if (len < PAIR_LEN || strchr(text, '\\') != NULL) {
+        return NULL;
+    }
+    text[len - SKIP_ONE] = '\0';
+    const char *inner = text + SKIP_ONE;
+    if (strchr(inner, '"') != NULL) {
+        return NULL;
+    }
+    return inner;
+}
+
+/* Whether a resolved baseURL candidate is safe and well-formed for JSON/URL
+ * composition: non-empty, bounded, no escapes/quotes/whitespace, and either a
+ * '/'-leading path or an explicit scheme (`http://...`). */
+static bool js_base_url_is_valid(const char *s) {
+    if (!s || !s[0]) {
+        return false;
+    }
+    size_t len = strlen(s);
+    if (len >= JS_BASE_URL_MAX_LEN) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= ' ' || c == '\\' || c == '"') {
+            return false;
+        }
+    }
+    return s[0] == '/' || strstr(s, "://") != NULL;
+}
+
+/* Unwrap parentheses and TypeScript type assertions around an expression. */
+static TSNode js_unwrap_expr(TSNode node) {
+    for (int i = 0; i < JS_BASE_URL_MAX_DEPTH && !ts_node_is_null(node); i++) {
+        const char *k = ts_node_type(node);
+        if (strcmp(k, "parenthesized_expression") == 0 || strcmp(k, "as_expression") == 0 ||
+            strcmp(k, "satisfies_expression") == 0 || strcmp(k, "non_null_expression") == 0) {
+            if (ts_node_named_child_count(node) == 0) {
+                break;
+            }
+            node = ts_node_named_child(node, 0);
+        } else if (strcmp(k, "type_assertion") == 0 &&
+                   ts_node_named_child_count(node) >= PAIR_LEN) {
+            node = ts_node_named_child(node, SKIP_ONE);
+        } else {
+            break;
+        }
+    }
+    return node;
+}
+
+/* What a top-level `const` is as a base URL: `full` is its whole text, `suffix` also the
+ * path behind an origin that is not known. NULL for what is unknown, and for a name that is
+ * declared twice. */
+typedef struct {
+    const char *full;
+    const char *suffix;
+} js_base_const_t;
+
+static const char *js_static_base_url_expr(CBMArena *a, const CBMHashTable *consts, TSNode node,
+                                           const char *source, int depth,
+                                           bool allow_dynamic_suffix);
+
+static bool js_append_buf(char *buf, size_t cap, size_t *len, const char *s) {
+    size_t slen = strlen(s);
+    if (*len + slen >= cap) {
+        return false;
+    }
+    memcpy(buf + *len, s, slen);
+    *len += slen;
+    buf[*len] = '\0';
+    return true;
+}
+
+static bool js_prefix_is_empty_or_scheme(const char *s, size_t len) {
+    if (len == 0) {
+        return true;
+    }
+    return len >= JS_SCHEME_SEP_LEN &&
+           memcmp(s + len - JS_SCHEME_SEP_LEN, "://", JS_SCHEME_SEP_LEN) == 0 &&
+           memchr(s, '/', len - JS_SCHEME_SEP_LEN) == NULL;
+}
+
+/* Resolve a JS/TS template_string:
+ *   - All static (plain `/api` or `${CONST}/api`) -> full concatenated string.
+ *   - Leading dynamic origin + static '/'-leading suffix (`${env}/api`,
+ *     `https://${host}/api`, `http://${host}:${port}/api`) -> static suffix
+ *     `/api` when allow_dynamic_suffix is true.
+ *   - Any escape, trailing substitution (`/api/${v}`), or mid-path substitution
+ *     (`${host}/v1/${tenant}/items`) -> NULL. */
+static const char *js_template_pieces(CBMArena *a, const CBMHashTable *consts, TSTreeCursor *cursor,
+                                      const char *source, int depth, bool allow_dynamic_suffix) {
+    char full[JS_BASE_URL_MAX_LEN];
+    char tail[JS_BASE_URL_MAX_LEN];
+    size_t full_len = 0;
+    size_t tail_len = 0;
+    full[0] = '\0';
+    tail[0] = '\0';
+    bool seen_dynamic = false;
+    bool prefix_ok = true;
+
+    for (bool more = ts_tree_cursor_goto_first_child(cursor); more;
+         more = ts_tree_cursor_goto_next_sibling(cursor)) {
+        TSNode child = ts_tree_cursor_current_node(cursor);
+        if (!ts_node_is_named(child)) {
+            continue;
+        }
+        const char *ck = ts_node_type(child);
+        if (strcmp(ck, "escape_sequence") == 0) {
+            return NULL;
+        }
+        if (strcmp(ck, "string_fragment") == 0) {
+            char *frag = js_base_url_text(a, child, source);
+            if (!frag || strchr(frag, '\\') != NULL || strchr(frag, '"') != NULL) {
+                return NULL;
+            }
+            if (!seen_dynamic) {
+                if (!js_append_buf(full, sizeof(full), &full_len, frag)) {
+                    return NULL;
+                }
+            } else {
+                if (!js_append_buf(tail, sizeof(tail), &tail_len, frag)) {
+                    return NULL;
+                }
+            }
+            continue;
+        }
+        if (strcmp(ck, "template_substitution") == 0) {
+            TSNode inner =
+                ts_node_named_child_count(child) > 0 ? ts_node_named_child(child, 0) : (TSNode){0};
+            const char *sub =
+                js_static_base_url_expr(a, consts, inner, source, depth + SKIP_ONE, false);
+            if (sub) {
+                if (!seen_dynamic) {
+                    if (!js_append_buf(full, sizeof(full), &full_len, sub)) {
+                        return NULL;
+                    }
+                } else {
+                    if (!js_append_buf(tail, sizeof(tail), &tail_len, sub)) {
+                        return NULL;
+                    }
+                }
+                continue;
+            }
+            /* Unresolved (dynamic) substitution. */
+            if (!seen_dynamic) {
+                prefix_ok = js_prefix_is_empty_or_scheme(full, full_len);
+                seen_dynamic = true;
+            } else {
+                /* A second dynamic substitution after a static '/' segment
+                 * means the later text is not a root path prefix. */
+                if (memchr(tail, '/', tail_len) != NULL) {
+                    prefix_ok = false;
+                }
+            }
+            tail_len = 0;
+            tail[0] = '\0';
+            continue;
+        }
+        return NULL;
+    }
+
+    if (!seen_dynamic) {
+        return full_len > 0 ? cbm_arena_strdup(a, full) : NULL;
+    }
+    if (allow_dynamic_suffix && prefix_ok && tail_len >= JS_MIN_DYNAMIC_SUFFIX_LEN &&
+        tail[0] == '/') {
+        return cbm_arena_strdup(a, tail);
+    }
+    return NULL;
+}
+
+static const char *js_template_base_url(CBMArena *a, const CBMHashTable *consts, TSNode node,
+                                        const char *source, int depth, bool allow_dynamic_suffix) {
+    TSTreeCursor cursor = ts_tree_cursor_new(node);
+    const char *url = js_template_pieces(a, consts, &cursor, source, depth, allow_dynamic_suffix);
+    ts_tree_cursor_delete(&cursor);
+    return url;
+}
+
+/* Resolve the static baseURL (or static '/'-leading path suffix) of an
+ * expression inside `axios.create({ baseURL: ... })` (#1916, #3366).
+ * Purely opaque expressions (e.g. `process.env.API_BASE`) return NULL. */
+static const char *js_static_base_url_expr(CBMArena *a, const CBMHashTable *consts, TSNode node,
+                                           const char *source, int depth,
+                                           bool allow_dynamic_suffix) {
+    if (depth >= JS_BASE_URL_MAX_DEPTH) {
+        return NULL;
+    }
+    node = js_unwrap_expr(node);
+    if (ts_node_is_null(node)) {
+        return NULL;
+    }
+    const char *k = ts_node_type(node);
+    if (strcmp(k, "string") == 0) {
+        return js_plain_string_text(a, node, source);
+    }
+    if (strcmp(k, "template_string") == 0) {
+        return js_template_base_url(a, consts, node, source, depth, allow_dynamic_suffix);
+    }
+    if (strcmp(k, "identifier") == 0 || strcmp(k, "shorthand_property_identifier") == 0) {
+        const js_base_const_t *known = cbm_ht_get(consts, cbm_node_text(a, node, source));
+        return !known ? NULL : allow_dynamic_suffix ? known->suffix : known->full;
+    }
+    if (strcmp(k, "binary_expression") == 0) {
+        TSNode left = ts_node_child_by_field_name(node, TS_FIELD("left"));
+        TSNode right = ts_node_child_by_field_name(node, TS_FIELD("right"));
+        TSNode op = ts_node_child_by_field_name(node, TS_FIELD("operator"));
+        if (ts_node_is_null(left) || ts_node_is_null(right) || ts_node_is_null(op)) {
+            return NULL;
+        }
+        if (js_node_text_is(op, source, "??") || js_node_text_is(op, source, "||")) {
+            const char *lv = js_static_base_url_expr(a, consts, left, source, depth + SKIP_ONE,
+                                                     allow_dynamic_suffix);
+            if (lv && lv[0] != '\0') {
+                return lv;
+            }
+            return js_static_base_url_expr(a, consts, right, source, depth + SKIP_ONE,
+                                           allow_dynamic_suffix);
+        }
+        if (js_node_text_is(op, source, "+")) {
+            const char *lv =
+                js_static_base_url_expr(a, consts, left, source, depth + SKIP_ONE, false);
+            const char *rv =
+                js_static_base_url_expr(a, consts, right, source, depth + SKIP_ONE, false);
+            if (lv && rv) {
+                char joined[JS_BASE_URL_MAX_LEN];
+                size_t jlen = 0;
+                joined[0] = '\0';
+                if (js_append_buf(joined, sizeof(joined), &jlen, lv) &&
+                    js_append_buf(joined, sizeof(joined), &jlen, rv)) {
+                    return cbm_arena_strdup(a, joined);
+                }
+                return NULL;
+            }
+            if (allow_dynamic_suffix && !lv && rv && rv[0] == '/' &&
+                strlen(rv) >= JS_MIN_DYNAMIC_SUFFIX_LEN) {
+                TSNode l_unwrapped = js_unwrap_expr(left);
+                if (!ts_node_is_null(l_unwrapped) &&
+                    strcmp(ts_node_type(l_unwrapped), "binary_expression") == 0) {
+                    TSNode lop = ts_node_child_by_field_name(l_unwrapped, TS_FIELD("operator"));
+                    if (!ts_node_is_null(lop) && js_node_text_is(lop, source, "+")) {
+                        return NULL;
+                    }
+                }
+                return rv;
+            }
+        }
+        return NULL;
+    }
+    if (strcmp(k, "ternary_expression") == 0) {
+        TSNode cons = ts_node_child_by_field_name(node, TS_FIELD("consequence"));
+        TSNode alt = ts_node_child_by_field_name(node, TS_FIELD("alternative"));
+        const char *cv = js_static_base_url_expr(a, consts, cons, source, depth + SKIP_ONE,
+                                                 allow_dynamic_suffix);
+        const char *av =
+            js_static_base_url_expr(a, consts, alt, source, depth + SKIP_ONE, allow_dynamic_suffix);
+        if (cv && av && strcmp(cv, av) == 0) {
+            return cv;
+        }
+        return NULL;
+    }
+    return NULL;
+}
+
+/* The top-level constants of the file, worked out once for all its clients. A constant is
+ * known from its line on, so each needs only those before it. */
+static const CBMHashTable *js_base_consts(CBMExtractCtx *ctx) {
+    if (ctx->js_base_consts) {
+        return ctx->js_base_consts;
+    }
+    CBMHashTable *consts = cbm_ht_create(CBM_SZ_64);
+    ctx->js_base_consts = consts;
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    for (bool more = consts && ts_tree_cursor_goto_first_child(&cursor); more;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode stmt = ts_tree_cursor_current_node(&cursor);
+        if (strcmp(ts_node_type(stmt), "export_statement") == 0) {
+            stmt = ts_node_child_by_field_name(stmt, TS_FIELD("declaration"));
+        }
+        if (ts_node_is_null(stmt) || strcmp(ts_node_type(stmt), "lexical_declaration") != 0 ||
+            !js_node_text_is(ts_node_child(stmt, 0), ctx->source, "const")) {
+            continue;
+        }
+        TSTreeCursor decls = ts_tree_cursor_new(stmt);
+        for (bool next = ts_tree_cursor_goto_first_child(&decls); next;
+             next = ts_tree_cursor_goto_next_sibling(&decls)) {
+            TSNode decl = ts_tree_cursor_current_node(&decls);
+            TSNode name = strcmp(ts_node_type(decl), "variable_declarator") == 0
+                              ? ts_node_child_by_field_name(decl, TS_FIELD("name"))
+                              : (TSNode){0};
+            if (ts_node_is_null(name) || strcmp(ts_node_type(name), "identifier") != 0) {
+                continue;
+            }
+            const char *key = cbm_node_text(ctx->arena, name, ctx->source);
+            js_base_const_t *c = cbm_arena_calloc(ctx->arena, sizeof(*c));
+            if (!key || !c) {
+                continue;
+            }
+            TSNode value = ts_node_child_by_field_name(decl, TS_FIELD("value"));
+            if (!cbm_ht_has(consts, key)) {
+                c->full = js_static_base_url_expr(ctx->arena, consts, value, ctx->source, 0, false);
+                c->suffix =
+                    js_static_base_url_expr(ctx->arena, consts, value, ctx->source, 0, true);
+            }
+            cbm_ht_set(consts, key, c);
+        }
+        ts_tree_cursor_delete(&decls);
+    }
+    ts_tree_cursor_delete(&cursor);
+    return consts;
+}
+
+static void js_base_consts_free(CBMExtractCtx *ctx) {
+    cbm_ht_free(ctx->js_base_consts);
+    ctx->js_base_consts = NULL;
+}
+
+/* The static `baseURL` of `axios.create({ baseURL: ... })`, or NULL when the
+ * config is absent, not an object literal, or purely dynamic (e.g. bare
+ * `process.env.API_BASE`): an unknown base is never guessed. Handles plain
+ * strings, template literals (including `${origin}/api` static path suffixes),
+ * `??`/`||` fallback literals, `+` concatenation, and same-file top-level
+ * `const` references (#1916, #3366). */
+static const char *js_axios_create_base_url(CBMExtractCtx *ctx, TSNode call) {
+    CBMArena *a = ctx->arena;
+    const char *source = ctx->source;
     TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
     if (ts_node_is_null(args) || ts_node_named_child_count(args) == 0) {
         return NULL;
@@ -14414,35 +15066,34 @@ static const char *js_axios_create_base_url(CBMArena *a, TSNode call, const char
     }
     uint32_t n = ts_node_named_child_count(cfg);
     for (uint32_t i = 0; i < n; i++) {
-        TSNode pair = ts_node_named_child(cfg, i);
-        if (strcmp(ts_node_type(pair), "pair") != 0) {
+        TSNode entry = ts_node_named_child(cfg, i);
+        const char *ek = ts_node_type(entry);
+        TSNode val = {0};
+        if (strcmp(ek, "pair") == 0) {
+            TSNode key = ts_node_child_by_field_name(entry, TS_FIELD("key"));
+            if (!js_node_text_is(key, source, "baseURL") &&
+                !js_node_text_is(key, source, "'baseURL'") &&
+                !js_node_text_is(key, source, "\"baseURL\"")) {
+                continue;
+            }
+            val = ts_node_child_by_field_name(entry, TS_FIELD("value"));
+        } else if (strcmp(ek, "shorthand_property_identifier") == 0 &&
+                   js_node_text_is(entry, source, "baseURL")) {
+            val = entry; /* `{ baseURL }`: the constant of that name */
+        } else {
             continue;
         }
-        TSNode key = ts_node_child_by_field_name(pair, TS_FIELD("key"));
-        if (!js_node_text_is(key, source, "baseURL") &&
-            !js_node_text_is(key, source, "'baseURL'") &&
-            !js_node_text_is(key, source, "\"baseURL\"")) {
-            continue;
-        }
-        TSNode val = ts_node_child_by_field_name(pair, TS_FIELD("value"));
-        if (ts_node_is_null(val) || strcmp(ts_node_type(val), "string") != 0) {
-            return NULL;
-        }
-        char *text = cbm_node_text(a, val, source);
-        size_t len = text ? strlen(text) : 0;
-        if (len < PAIR_LEN || strchr(text, '\\') != NULL) {
-            return NULL;
-        }
-        text[len - SKIP_ONE] = '\0';
-        return text + SKIP_ONE;
+        const char *resolved =
+            js_static_base_url_expr(a, js_base_consts(ctx), val, source, 0, true);
+        return js_base_url_is_valid(resolved) ? resolved : NULL;
     }
     return NULL;
 }
 
 /* Mark `def` as an axios client instance created by `call` (#1916). */
-static void js_mark_axios_client(CBMArena *a, CBMDefinition *def, TSNode call, const char *source) {
+static void js_mark_axios_client(CBMExtractCtx *ctx, CBMDefinition *def, TSNode call) {
     def->http_client = "axios";
-    def->http_base_url = js_axios_create_base_url(a, call, source);
+    def->http_base_url = js_axios_create_base_url(ctx, call);
 }
 
 /* #1916: `export default api;` (api an axios instance declared above) or
@@ -14468,7 +15119,7 @@ static void js_mark_default_export_client(CBMExtractCtx *ctx, int mod_idx) {
         }
         CBMDefinition *mod = &ctx->result->defs.items[mod_idx];
         if (js_is_axios_create_call(val, ctx->source)) {
-            js_mark_axios_client(ctx->arena, mod, val, ctx->source);
+            js_mark_axios_client(ctx, mod, val);
             continue;
         }
         if (strcmp(ts_node_type(val), "identifier") != 0) {
@@ -14531,7 +15182,7 @@ static void extract_js_vars(CBMExtractCtx *ctx, TSNode node, CBMArena *a) {
         int before = ctx->result->defs.count;
         push_var_def(ctx, cbm_node_text(a, vname, ctx->source), child);
         if (ctx->result->defs.count > before && js_is_axios_create_call(value, ctx->source)) {
-            js_mark_axios_client(a, &ctx->result->defs.items[before], value, ctx->source);
+            js_mark_axios_client(ctx, &ctx->result->defs.items[before], value);
         }
     }
 }
@@ -14664,6 +15315,28 @@ static void extract_go_vars(CBMExtractCtx *ctx, TSNode node, CBMArena *a) {
     }
 }
 
+/* Python: the type text of a module's variable (CBMDefTypeFacts.value_type), or
+ * NULL when neither an annotation nor a call of a name gives one. */
+static const char *py_value_type_text(CBMArena *a, TSNode assignment, const char *source) {
+    TSNode type = ts_node_child_by_field_name(assignment, TS_FIELD("type"));
+    if (!ts_node_is_null(type)) {
+        return cbm_node_text(a, type, source);
+    }
+    TSNode value = ts_node_child_by_field_name(assignment, TS_FIELD("right"));
+    if (ts_node_is_null(value) || strcmp(ts_node_type(value), "call") != 0) {
+        return NULL;
+    }
+    TSNode callee = ts_node_child_by_field_name(value, TS_FIELD("function"));
+    TSNode head = callee;
+    while (!ts_node_is_null(head) && strcmp(ts_node_type(head), "attribute") == 0) {
+        head = ts_node_child_by_field_name(head, TS_FIELD("object"));
+    }
+    if (ts_node_is_null(head) || strcmp(ts_node_type(head), "identifier") != 0) {
+        return NULL;
+    }
+    return cbm_arena_sprintf(a, "%s()", cbm_node_text(a, callee, source));
+}
+
 static void extract_vars_mainstream(CBMExtractCtx *ctx, TSNode node, CBMArena *a,
                                     const char *kind) {
     (void)kind;
@@ -14675,7 +15348,16 @@ static void extract_vars_mainstream(CBMExtractCtx *ctx, TSNode node, CBMArena *a
         }
         const char *lt = ts_node_type(left);
         if (strcmp(lt, "identifier") == 0) {
+            int before = ctx->result->defs.count;
             push_var_def(ctx, cbm_node_text(a, left, ctx->source), node);
+            const char *type = ctx->result->defs.count == before + 1 && !ctx->var_parent_class
+                                   ? py_value_type_text(a, node, ctx->source)
+                                   : NULL;
+            CBMDefTypeFacts *facts =
+                type ? def_type_facts(a, &ctx->result->defs.items[before]) : NULL;
+            if (facts) {
+                facts->value_type = type;
+            }
         } else if (strcmp(lt, "pattern_list") == 0 || strcmp(lt, "tuple_pattern") == 0 ||
                    strcmp(lt, "list_pattern") == 0) {
             /* Tuple/list unpacking: `x, y = f()` — emit a Variable def for each
@@ -16127,8 +16809,9 @@ static char *vb_as_clause_type(CBMArena *a, TSNode as_clause, const char *source
  * for a receiver outside the index. */
 static void vb_set_extension_props(CBMArena *a, TSNode decl, const char *source,
                                    CBMDefinition *def) {
-    TSNode wrappers[MAX_ATTR_WRAPPERS];
-    int nw = cbm_find_children_by_kind(decl, "attribute_list", wrappers, MAX_ATTR_WRAPPERS);
+    TSNode inline_wrappers[MAX_ATTR_WRAPPERS];
+    int nw = 0;
+    TSNode *wrappers = wrapper_nodes(a, decl, "attribute_list", inline_wrappers, &nw);
     bool is_ext = false;
     for (int i = 0; i < nw && !is_ext; i++) {
         uint32_t n = ts_node_named_child_count(wrappers[i]);
@@ -17247,6 +17930,9 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const char 
     if (ts_node_is_null(name_node)) {
         name_node = cbm_dart_mixin_name(ctx->language, node);
     }
+    if (ts_node_is_null(name_node)) {
+        name_node = cbm_dart_type_alias_name(ctx->language, node);
+    }
     if (ts_node_is_null(name_node) && ctx->language == CBM_LANG_SWIFT) {
         name_node = cbm_find_child_by_kind(node, "type_identifier");
     }
@@ -18062,6 +18748,150 @@ static void walk_defs(CBMExtractCtx *ctx, TSNode root, const CBMLangSpec *spec, 
     }
 }
 
+/* Counts in `count` the names of a '|'-joined list. */
+static void py_count_names(CBMArena *a, CBMHashTable *count, const char *names) {
+    for (const char *p = names; p && *p;) {
+        const char *bar = strchr(p, '|');
+        size_t len = bar ? (size_t)(bar - p) : strlen(p);
+        const char *name = cbm_arena_strndup(a, p, len);
+        if (name) {
+            cbm_ht_set(count, name, (void *)((uintptr_t)cbm_ht_get(count, name) + 1));
+        }
+        p = bar ? bar + 1 : p + len;
+    }
+}
+
+/* Python: a variable that anything else in the file binds too, in the module or
+ * through `global`, may hold another value than the call before it made. Its
+ * type is dropped; an annotation holds for every binding and stays. */
+static void py_drop_rebound_value_types(CBMExtractCtx *ctx, int first) {
+    const CBMDefArray *defs = &ctx->result->defs;
+    bool any = false;
+    for (int i = first; i < defs->count && !any; i++) {
+        const CBMDefTypeFacts *f = defs->items[i].type_facts;
+        any = f && f->value_type && strchr(f->value_type, '(');
+    }
+    CBMHashTable *count = any ? cbm_ht_create(64) : NULL;
+    if (count) {
+        tf_names_t bound = {.a = ctx->arena, .module = true};
+        py_bind_block(&bound, ctx->root, ctx->source, 0);
+        py_count_names(ctx->arena, count, bound.buf);
+        for (int i = 0; i < first; i++) {
+            const CBMDefTypeFacts *f = defs->items[i].type_facts;
+            py_count_names(ctx->arena, count, f ? f->global_names : NULL);
+        }
+    }
+    for (int i = first; any && i < defs->count; i++) {
+        CBMDefinition *d = &defs->items[i];
+        const char *type = d->type_facts ? d->type_facts->value_type : NULL;
+        if (type && strchr(type, '(') && (!count || (uintptr_t)cbm_ht_get(count, d->name) != 1)) {
+            def_type_facts(ctx->arena, d)->value_type = NULL;
+        }
+    }
+    cbm_ht_free(count);
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+static _Thread_local uint64_t g_ts_member_settle_work;
+#define TS_MEMBER_SETTLE_WORK() (g_ts_member_settle_work++)
+uint64_t cbm_test_ts_member_settle_work(void) {
+    return g_ts_member_settle_work;
+}
+#else
+#define TS_MEMBER_SETTLE_WORK() ((void)0)
+#endif
+
+/* What else the file defines under a member signature's QN. */
+typedef struct {
+    uint32_t body_line; /* first line of the earliest method with a body (UINT32_MAX: none) */
+    bool other;         /* a definition that is no method: a namespace's function */
+} ts_qn_info_t;
+
+/* Index the definitions defs[first..) other than member signatures by QN into
+ * `infos` (one slot per distinct QN; the table maps a QN to its slot + 1).
+ * False only when the table cannot be filled. */
+static bool ts_qn_infos_build(const CBMDefArray *defs, int first, CBMHashTable *table,
+                              ts_qn_info_t *infos) {
+    int used = 0;
+    for (int i = first; i < defs->count; i++) {
+        const CBMDefinition *d = &defs->items[i];
+        TS_MEMBER_SETTLE_WORK();
+        if (!d->qualified_name || d->extra_props == ts_signature_props) {
+            continue;
+        }
+        intptr_t slot = (intptr_t)cbm_ht_get(table, d->qualified_name);
+        if (!slot) {
+            infos[used] = (ts_qn_info_t){.body_line = UINT32_MAX, .other = false};
+            slot = ++used;
+            cbm_ht_set(table, d->qualified_name, (void *)slot);
+            if ((intptr_t)cbm_ht_get(table, d->qualified_name) != slot) {
+                return false;
+            }
+        }
+        ts_qn_info_t *info = &infos[slot - SKIP_ONE];
+        if (!d->label || strcmp(d->label, "Method") != 0) {
+            info->other = true;
+        } else if (d->start_line < info->body_line) {
+            info->body_line = d->start_line;
+        }
+    }
+    return true;
+}
+
+/* TS, after the definitions walk: a member signature beside another definition
+ * of its QN in the file. The graph keeps one node per QN, the definition with
+ * the largest start line.
+ *  - A method with a body earlier in the file (an interface merged into a class
+ *    of the same name): the signature goes, or the method's node would end up on
+ *    its one line.
+ *  - A method with a body later (a class's overload signatures, the interface
+ *    written first): the signature stays without its mark, so every definition
+ *    of the QN agrees that it is found by name, as the node does that an update
+ *    seeds its registry from.
+ *  - Anything else (`namespace Shape { export function area() {} }` beside
+ *    `interface Shape { area(): number }`) implements no member: the signature
+ *    goes, or a call through a Shape would lead to the function.
+ * Every definition is indexed once, so a file costs O(definitions). */
+static void ts_settle_member_defs(CBMExtractCtx *ctx, int first) {
+    if (ctx->language != CBM_LANG_TYPESCRIPT && ctx->language != CBM_LANG_TSX) {
+        return;
+    }
+    CBMDefArray *defs = &ctx->result->defs;
+    bool signatures = false;
+    for (int i = first; i < defs->count && !signatures; i++) {
+        TS_MEMBER_SETTLE_WORK();
+        signatures = defs->items[i].extra_props == ts_signature_props;
+    }
+    if (!signatures) {
+        return;
+    }
+    int n = defs->count - first;
+    CBMHashTable *table = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, (uint32_t)n + SKIP_ONE);
+    ts_qn_info_t *infos =
+        (ts_qn_info_t *)cbm_alloc(CBM_MEM_CLASS_EXTRACT, (size_t)n * sizeof(ts_qn_info_t));
+    if (table && infos && ts_qn_infos_build(defs, first, table, infos)) {
+        int w = first;
+        for (int i = first; i < defs->count; i++) {
+            CBMDefinition *d = &defs->items[i];
+            TS_MEMBER_SETTLE_WORK();
+            intptr_t slot = d->extra_props == ts_signature_props && d->qualified_name
+                                ? (intptr_t)cbm_ht_get(table, d->qualified_name)
+                                : 0;
+            const ts_qn_info_t *info = slot ? &infos[slot - SKIP_ONE] : NULL;
+            if (info && (info->other || info->body_line < d->start_line)) {
+                continue;
+            }
+            if (info) {
+                d->extra_props = NULL;
+            }
+            defs->items[w++] = *d;
+        }
+        defs->count = w;
+    }
+    cbm_ht_free(table);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, infos);
+}
+
 void cbm_extract_definitions_without_module(CBMExtractCtx *ctx) {
     const CBMLangSpec *spec = cbm_lang_spec(ctx->language);
     if (!spec) {
@@ -18069,16 +18899,23 @@ void cbm_extract_definitions_without_module(CBMExtractCtx *ctx) {
     }
 
     // Walk AST for function/class definitions
+    int first = ctx->result->defs.count;
+    walk_defs(ctx, ctx->root, spec, 0);
+    /* Directly after the walk: its rows hold indexes of definitions, which any
+     * step that drops or moves definitions makes wrong. */
+    js_callbacks_settle(ctx);
     if (is_c_declarator_lang(ctx->language)) {
-        int first = ctx->result->defs.count;
-        walk_defs(ctx, ctx->root, spec, 0);
         drop_c_typedefs_shadowed_by_tags(ctx, first);
-    } else {
-        walk_defs(ctx, ctx->root, spec, 0);
     }
 
     // Extract module-level variables
-    extract_variables(ctx, ctx->root, spec);
+    if (ctx->language == CBM_LANG_PYTHON) {
+        int first_variable = ctx->result->defs.count;
+        extract_variables(ctx, ctx->root, spec);
+        py_drop_rebound_value_types(ctx, first_variable);
+    } else {
+        extract_variables(ctx, ctx->root, spec);
+    }
 
     // Rust methods live in separate impl_item nodes extracted after their
     // struct, so the per-class-body fence cannot see a field/method name
@@ -18086,6 +18923,8 @@ void cbm_extract_definitions_without_module(CBMExtractCtx *ctx) {
     if (ctx->language == CBM_LANG_RUST) {
         fence_fields_named_like_methods_anywhere(ctx);
     }
+    ts_settle_member_defs(ctx, first);
+    js_base_consts_free(ctx);
 }
 
 /* True when rel_path names a Blazor component file. */
@@ -18313,6 +19152,7 @@ void cbm_extract_definitions(CBMExtractCtx *ctx) {
         ctx->language == CBM_LANG_TSX || ctx->language == CBM_LANG_ARKTS) {
         /* Same language set as extract_js_vars, which marks the bindings. */
         js_mark_default_export_client(ctx, mod_idx);
+        js_base_consts_free(ctx);
     }
     ctx->enclosing_class_qn = saved_enclosing;
 }
