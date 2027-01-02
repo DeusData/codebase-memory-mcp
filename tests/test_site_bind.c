@@ -2171,6 +2171,85 @@ TEST(site_bind_dart_incremental_equals_full) {
     PASS();
 }
 
+/* Whether `old_db` in `old_db::attach_raw()` is a type is read from another file than
+ * the caller's and the impl's. An update that parses only one of the three gives the
+ * edges of a full index: the caller alone, and the file that gets or loses the types.
+ * `raw_db` is the owner of the method, so a path through it stands without its type. */
+TEST(site_bind_rust_call_form_incremental_equals_full) {
+    static const char store[] = "pub struct Store;\n"
+                                "impl Store { pub fn sweep_all(&self) -> u32 { 1 } }\n"
+                                "impl crate::types::raw_db {\n"
+                                "    pub fn attach_raw() -> u32 { 2 }\n"
+                                "}\n";
+    static const char with_type[] = "pub struct raw_db(pub u32);\npub type old_db = raw_db;\n";
+    static const char no_type[] = "pub struct other(pub u32);\n";
+    static const char a_function[] = "pub struct raw_db(pub u32);\npub fn old_db() {}\n";
+    static const char calls[] = "use crate::types::*;\n"
+                                "pub fn on_type() { old_db::attach_raw(); }\n"
+                                "pub fn on_owner() { raw_db::attach_raw(); }\n"
+                                "pub fn on_module() { codec::sweep_all(); }\n";
+    /* Nothing in this file names the file of the type. */
+    static const char distant[] = "pub fn from_afar() { old_db::attach_raw(); }\n";
+    static const struct {
+        const char *what;
+        const char *types;
+        int attach; /* edges to the method from each of the two callers through old_db */
+    } steps[] = {
+        {"type lost", no_type, 0},
+        {"type gained", with_type, 1},
+        {"type now a function", a_function, 0},
+        {"function now a type", with_type, 1},
+    };
+    char *tmp = th_mktempdir("sb_rust_form");
+    ASSERT_NOT_NULL(tmp);
+    char dir[512];
+    char inc_db[512];
+    char full_db[512];
+    char text[1024];
+    char how[64];
+    snprintf(dir, sizeof(dir), "%s/app", tmp);
+    snprintf(inc_db, sizeof(inc_db), "%s/inc.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+    ASSERT_EQ(th_write_file(TH_PATH(dir, "Cargo.toml"),
+                            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"),
+              0);
+    ASSERT_EQ(th_write_file(TH_PATH(dir, "src/lib.rs"),
+                            "pub mod calls;\npub mod far;\npub mod store;\npub mod types;\n"),
+              0);
+    ASSERT_EQ(th_write_file(TH_PATH(dir, "src/store.rs"), store), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(dir, "src/types.rs"), with_type), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(dir, "src/calls.rs"), calls), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(dir, "src/far.rs"), distant), 0);
+    ASSERT_EQ(sb_index(dir, inc_db, 0, NULL), 0);
+    ASSERT_EQ(sb_edge(inc_db, "CALLS", "calls.on_type", "attach_raw", how, sizeof(how)), 1);
+    ASSERT_EQ(sb_edge(inc_db, "CALLS", "calls.on_owner", "attach_raw", how, sizeof(how)), 1);
+    ASSERT_EQ(sb_edge(inc_db, "CALLS", "far.from_afar", "attach_raw", how, sizeof(how)), 1);
+    ASSERT_EQ(sb_edge(inc_db, "CALLS", "calls.on_module", "sweep_all", how, sizeof(how)), 0);
+
+    snprintf(text, sizeof(text), "%s// a second look\n", calls);
+    ASSERT_EQ(th_write_file(TH_PATH(dir, "src/calls.rs"), text), 0);
+    ASSERT_EQ(sb_step(dir, inc_db, full_db, "caller edited", CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                      NULL),
+              0);
+    ASSERT_EQ(sb_edge(inc_db, "CALLS", "calls.on_type", "attach_raw", how, sizeof(how)), 1);
+    ASSERT_EQ(sb_edge(inc_db, "CALLS", "calls.on_owner", "attach_raw", how, sizeof(how)), 1);
+    ASSERT_EQ(sb_edge(inc_db, "CALLS", "calls.on_module", "sweep_all", how, sizeof(how)), 0);
+
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        ASSERT_EQ(th_write_file(TH_PATH(dir, "src/types.rs"), steps[i].types), 0);
+        ASSERT_EQ(sb_step(dir, inc_db, full_db, steps[i].what, CBM_INCREMENTAL_ROUTE_FORCED_FULL,
+                          NULL),
+                  0);
+        ASSERT_EQ(sb_edge(inc_db, "CALLS", "calls.on_type", "attach_raw", how, sizeof(how)),
+                  steps[i].attach);
+        ASSERT_EQ(sb_edge(inc_db, "CALLS", "far.from_afar", "attach_raw", how, sizeof(how)),
+                  steps[i].attach);
+        ASSERT_EQ(sb_edge(inc_db, "CALLS", "calls.on_owner", "attach_raw", how, sizeof(how)), 1);
+    }
+    th_cleanup(tmp);
+    PASS();
+}
+
 /* One file: a class of `m` methods (run among them) whose run makes `n`
  * bare calls to the others. Indexes it on the sequential route, asserted, and
  * returns the row's work and the number of its answers. */
@@ -4132,6 +4211,7 @@ SUITE(site_bind) {
     RUN_TEST(site_bind_protobuf_never_proven_where_protoc_rejects);
     RUN_TEST(site_bind_protobuf_enclosing_message_decides_first);
     RUN_TEST(site_bind_protobuf_rpc_type_a_method_hides_is_never_proven);
+    RUN_TEST(site_bind_rust_call_form_incremental_equals_full);
     RUN_TEST(site_bind_language_without_row_answers_nothing);
     RUN_TEST(site_bind_protobuf_reference_binds_what_protoc_resolves);
     RUN_TEST(site_bind_protobuf_incremental_equals_full);

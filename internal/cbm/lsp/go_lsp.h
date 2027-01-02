@@ -149,6 +149,7 @@ typedef struct {
      * ordinary methods (including `get()`/`set()`) and every other language. */
     bool is_getter;
     bool is_setter;
+    bool shared_member; /* JS/TS/TSX: cbm.h CBM_PROP_SHARED_MEMBER */
     /* C/C++/CUDA: the parameter names of the template header around the def,
      * '|'-joined ("?" for a non-type or unnamed one). Rust: the same for a
      * generic free function's parameter list, a const parameter as "?" and

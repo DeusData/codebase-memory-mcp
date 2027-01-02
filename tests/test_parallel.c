@@ -4593,6 +4593,142 @@ TEST(parallel_cuda_preprocessed_coordinate_collision_preserves_hidden_target) {
     return assert_cpp_like_preprocessed_collision_graph(CBM_LANG_CUDA, "cu", "cbm_cuda_origin");
 }
 
+/* #2668: none of these imports has a definition in the project. Check the
+ * exact caller and route in both passes, including two callers of one route. */
+TEST(parallel_java_http_calls_issue2668) {
+    static const char client[] =
+        "package shop;\n"
+        "import org.springframework.web.client.RestTemplate;\n"
+        "import com.acme.http.AcmeHttpClientBuilder;\n"
+        "import com.acme.cache.Lookup;\n"
+        "import com.acme.net.AcmeHttpClient;\n"
+        "import com.acme.net.HttpClientCache;\n"
+        "import com.acme.net.RestTemplateRegistry;\n"
+        "import org.springframework.boot.test.web.client.TestRestTemplate;\n"
+        "import org.springframework.security.oauth2.client.OAuth2RestTemplate;\n"
+        "import okhttp3.OkHttpClient;\n"
+        "import okhttp3.Request;\n"
+        "import okhttp3.RequestBody;\n"
+        "import okhttp3.Callback;\n"
+        "class Client {\n"
+        "  RestTemplate restTemplate;\n"
+        "  AcmeHttpClientBuilder builder;\n"
+        "  TestRestTemplate testRestTemplate;\n"
+        "  OAuth2RestTemplate oauthRestTemplate;\n"
+        "  void ofSpringTest() { testRestTemplate.getForObject(\"/v1/orders\", String.class); }\n"
+        "  void ofSpringSecurity() { oauthRestTemplate.getForObject(\"/v1/orders\", "
+        "String.class); }\n"
+        "  void ofOtherName(TestRestTemplate rest, AcmeHttpClient api) {\n"
+        "    rest.getForObject(\"/v1/rest\", String.class);\n"
+        "    api.postForObject(\"/v1/api\", null, String.class); }\n"
+        "  void ofVendor(AcmeHttpClient httpClient) {\n"
+        "    httpClient.getForObject(\"/v1/orders\", String.class); }\n"
+        "  void literal() { new RestTemplate().getForObject(\"/v1/orders\", String.class); }\n"
+        "  void concat(String b) { new RestTemplate().getForObject(b + \"/state\", String.class); "
+        "}\n"
+        "  void field() { restTemplate.getForObject(\"/v1/orders\", String.class); }\n"
+        "  void param(RestTemplate rt) { rt.getForObject(\"/v1/orders\", String.class); }\n"
+        "  void local(RestTemplate rt) { var t = rt;\n"
+        "    t.getForObject(\"/v1/orders/{id}\", String.class, \"42\"); }\n"
+        "  void wrapper() { builder.build().getForObject(\"/v1/orders\", String.class); }\n"
+        "  void inlineFormat(String b, String id) { new RestTemplate().getForObject(\n"
+        "    \"%s/orders/%s\".formatted(b, id), String.class); }\n"
+        "  void verified(String b, String id, String t) { restTemplate.getForObject(\n"
+        "    \"%s/challenges/%s/verified/%s\".formatted(b, id, t), String.class); }\n"
+        "  void formattedPost(String b, int id) { restTemplate.postForEntity(\n"
+        "    String.format(\"%s/orders/%d\", b, id), \"/payload\", String.class); }\n"
+        "  void order() throws Exception {\n"
+        "    Request r = new Request.Builder().url(\"/v1/orders\").get().build();\n"
+        "    new OkHttpClient().newCall(r).execute(); }\n"
+        "  void submit(OkHttpClient c, RequestBody body, Callback cb) {\n"
+        "    Request r = new Request.Builder().url(\"/send\").post(body).build();\n"
+        "    Request unused = new Request.Builder().url(\"/unused\").build();\n"
+        "    c.newCall(r).enqueue(cb); }\n"
+        "  void direct(OkHttpClient c) throws Exception {\n"
+        "    c.newCall(new Request.Builder().url(\"/direct\").build()).execute(); }\n"
+        "  void qualified(OkHttpClient c, RequestBody b) throws Exception {\n"
+        "    var r = new okhttp3.Request.Builder().url(\"/qualified\").method(\"PATCH\", "
+        "b).build();\n"
+        "    c.newCall(r).execute(); }\n"
+        "  void pending(OkHttpClient c) {\n"
+        "    Request r = new okhttp3.Request.Builder().url(\"/pending\").build(); c.newCall(r); }\n"
+        "  void reassigned(OkHttpClient c, Request other) throws Exception {\n"
+        "    Request r = new Request.Builder().url(\"/stale\").build();\n"
+        "    r = other; c.newCall(r).execute(); }\n"
+        "  void nestedWrite(OkHttpClient c, Request other) throws Exception {\n"
+        "    var r = new Request.Builder().url(\"/stale\").build();\n"
+        "    var copy = (r = other); c.newCall(r).execute(); }\n"
+        "  void cached(HttpClientCache httpClient, RestTemplateRegistry restTemplate) {\n"
+        "    httpClient.getForObject(\"/cached\", String.class);\n"
+        "    restTemplate.getForObject(\"/registered\", String.class); }\n"
+        "  void shadow(Lookup restTemplate, Lookup builder) {\n"
+        "    restTemplate.getForObject(\"/local\", String.class);\n"
+        "    builder.build().getForObject(\"/not-http\", String.class); }\n"
+        "  void misleading(Lookup httpClient, String id) throws Exception {\n"
+        "    var r = new Request.Builder().url(\"/wrong-client\").build();\n"
+        "    httpClient.newCall(r).execute();\n"
+        "    httpClient.getForObject(\"/cache/%s\".formatted(id), String.class); }\n"
+        "  void dynamic(String format, String id) {\n"
+        "    restTemplate.getForObject(format.formatted(id), String.class);\n"
+        "    restTemplate.getForObject(\"%s/%s\".formatted(format, id), String.class);\n"
+        "    restTemplate.getForObject(\"%s/%s?x=1\".formatted(format, id), String.class);\n"
+        "    restTemplate.getForObject(\"/bad/%s/%s\".formatted(id), String.class);\n"
+        "    restTemplate.postForObject(format, \"/body\", String.class); }\n"
+        "}\n";
+    static const struct {
+        const char *caller;
+        const char *route;
+    } expected[] = {
+        {"Client.literal", "__route__GET__/v1/orders"},
+        {"Client.concat", "__route__GET__/state"},
+        {"Client.field", "__route__GET__/v1/orders"},
+        {"Client.ofSpringTest", "__route__GET__/v1/orders"},
+        {"Client.ofSpringSecurity", "__route__GET__/v1/orders"},
+        {"Client.ofVendor", "__route__GET__/v1/orders"},
+        {"Client.ofOtherName", "__route__GET__/v1/rest"},
+        {"Client.ofOtherName", "__route__POST__/v1/api"},
+        {"Client.param", "__route__GET__/v1/orders"},
+        {"Client.local", "__route__GET__/v1/orders/{}"},
+        {"Client.wrapper", "__route__GET__/v1/orders"},
+        {"Client.inlineFormat", "__route__GET__/orders/{}"},
+        {"Client.verified", "__route__GET__/challenges/{}/verified/{}"},
+        {"Client.formattedPost", "__route__POST__/orders/{}"},
+        {"Client.order", "__route__GET__/v1/orders"},
+        {"Client.submit", "__route__POST__/send"},
+        {"Client.direct", "__route__GET__/direct"},
+        {"Client.qualified", "__route__PATCH__/qualified"},
+    };
+    char *tmp = th_mktempdir("cbm_java_http");
+    ASSERT_NOT_NULL(tmp);
+    char path[512];
+    snprintf(path, sizeof(path), "%s/Client.java", tmp);
+    ASSERT_EQ(th_write_file(path, client), 0);
+    cbm_file_info_t file = {.path = path, .rel_path = "Client.java", .language = CBM_LANG_JAVA};
+    cbm_gbuf_t *graphs[] = {run_sequential_with_lsp_cross("shop", tmp, &file, 1),
+                            run_parallel("shop", tmp, &file, 1, 1)};
+    bool ok = true;
+    for (int g = 0; g < 2; g++) {
+        cbm_gbuf_t *graph = graphs[g];
+        int total = graph ? cbm_gbuf_edge_count_by_type(graph, "HTTP_CALLS") : -1;
+        if (total != (int)(sizeof(expected) / sizeof(expected[0]))) {
+            printf("  %s: %d HTTP_CALLS\n", g ? "parallel" : "sequential", total);
+            ok = false;
+        }
+        for (size_t i = 0; graph && i < sizeof(expected) / sizeof(expected[0]); i++) {
+            if (!has_edge_from_callable_to_qn(graph, expected[i].caller, expected[i].route,
+                                              "HTTP_CALLS")) {
+                printf("  %s: missing %s -> %s\n", g ? "parallel" : "sequential",
+                       expected[i].caller, expected[i].route);
+                ok = false;
+            }
+        }
+        cbm_gbuf_free(graph);
+    }
+    th_rmtree(tmp);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 /* Exercise the fused resolver directly, independent of the file-count threshold. */
 TEST(parallel_java_nested_interface_import) {
     char *tmp = th_mktempdir("cbm_par_jnested");
@@ -4904,6 +5040,156 @@ static void rust_fixture_calls_both_routes(const char *project, const char *dir,
         wrong[route] = has_edge_from_callable_to_node(graphs[route], source_tail, other, "CALLS");
         cbm_gbuf_free(graphs[route]);
     }
+}
+
+/* The CALLS edges from `source_tail` to a node named `name` of this label, -1
+ * when the source or every such node is missing. */
+static int calls_from_to_label(const cbm_gbuf_t *gbuf, const char *source_tail, const char *name,
+                               const char *label) {
+    const cbm_gbuf_node_t *source = find_unique_callable_node_by_tail(gbuf, source_tail);
+    const cbm_gbuf_node_t **nodes = NULL;
+    int node_count = 0;
+    if (!source || cbm_gbuf_find_by_name(gbuf, name, &nodes, &node_count) != 0) {
+        return -1;
+    }
+    int found = -1;
+    for (int i = 0; i < node_count; i++) {
+        if (strcmp(nodes[i]->label, label) == 0) {
+            found = (found < 0 ? 0 : found) +
+                    (has_edge_from_callable_to_node(gbuf, source_tail, nodes[i], "CALLS") ? 1 : 0);
+        }
+    }
+    return found;
+}
+
+/* A call that no engine row binds takes a definition by its name alone. Where the
+ * call is written as one of a method, a function is no answer to it, and the other
+ * way round. Whether a path leads through a type or a module is not read from upper
+ * and lower case alone. Both routes. */
+TEST(parallel_rust_name_guess_of_another_kind_is_no_call) {
+    static const char store_rs[] = "pub struct Store { pub limit: u32 }\n"
+                                   "impl Store {\n"
+                                   "    pub fn persist(&self) -> u32 { self.limit }\n"
+                                   "    pub fn sweep_all(&self) -> u32 { 1 }\n"
+                                   "}\n"
+                                   "pub struct Runner;\n"
+                                   "pub enum Fault { Disk(u32), Net }\n"
+                                   "pub struct raw_db(pub u32);\n"
+                                   "impl raw_db { pub fn attach_raw() -> raw_db { raw_db(1) } }\n"
+                                   "pub type old_db = raw_db;\n"
+                                   "pub struct Queue;\n"
+                                   "pub fn spin_up() -> u32 { 2 }\n"
+                                   "make_types!(raw_ring);\n"
+                                   "impl raw_ring { pub fn grab_ring() -> u32 { 1 } }\n"
+                                   "impl clock::Ext for clock::timeval {\n"
+                                   "    fn from_milli() -> u32 { 1 }\n"
+                                   "}\n"
+                                   "pub fn flush_queue() -> u32 { 3 }\n"
+                                   "pub fn open_gate() -> u32 { 4 }\n";
+    static const char gpu_rs[] = "pub mod Queue { pub fn submit_all() -> u32 { 1 } }\n"
+                                 "pub mod Deep { pub fn sink_low() -> u32 { 1 } }\n";
+    static const char calls_rs[] =
+        "use crate::store::*;\n"
+        "use crate::*;\n\n"
+        "pub fn member_onto_function(x: u32) { frame(x).flush_queue(); }\n"
+        "pub fn member_onto_field(x: u32) { frame(x).limit(5); }\n"
+        "pub fn member_onto_method(x: u32) { frame(x).persist(); }\n"
+        "pub fn bare_onto_method() { sweep_all(); }\n"
+        "pub fn module_onto_method() { codec::sweep_all(); }\n"
+        "pub fn module_onto_function() { store::open_gate(); }\n"
+        "pub fn make_frame() {}\n"
+        "pub fn type_onto_function() { Runner::make_frame(); }\n"
+        "pub fn foreign_type_onto_function() { Parser::make_frame(); }\n"
+        "pub fn lower_case_type() { raw_db::attach_raw(); }\n"
+        "pub fn lower_case_alias() { old_db::attach_raw(); }\n"
+        "pub fn type_of_a_macro() { raw_ring::grab_ring(); }\n"
+        "pub fn type_of_a_dependency() { timeval::from_milli(); }\n"
+        "pub fn upper_case_module() { Gpu::Deep::sink_low(); }\n"
+        "pub fn module_named_like_a_type() { Gpu::Queue::submit_all(); }\n"
+        "pub fn module_of_the_crate_named_so() { crate::Gpu::Queue::submit_all(); }\n"
+        "pub fn type_in_a_module() { store::Runner::spin_up(); }\n"
+        "pub fn type_in_the_crate() { crate::store::Runner::spin_up(); }\n"
+        "pub fn inline_module_of_the_crate() { crate::Inline::lift_up(); }\n"
+        "pub mod Near { pub fn close_by() {} }\n"
+        "pub fn inline_module_of_the_file() { Near::close_by(); }\n"
+        "pub fn variant() -> Fault { Fault::Disk(1) }\n";
+    static const struct {
+        const char *source;
+        const char *name;
+        const char *label;
+        int calls;
+    } want[] = {
+        {"calls.member_onto_function", "flush_queue", "Function", 0},
+        {"calls.member_onto_field", "limit", "Field", 0},
+        {"calls.member_onto_method", "persist", "Method", 1},
+        {"calls.bare_onto_method", "sweep_all", "Method", 0},
+        {"calls.module_onto_method", "sweep_all", "Method", 0},
+        {"calls.module_onto_function", "open_gate", "Function", 1},
+        {"calls.type_onto_function", "make_frame", "Function", 0},
+        {"calls.foreign_type_onto_function", "make_frame", "Function", 0},
+        {"calls.lower_case_type", "attach_raw", "Method", 1},
+        {"calls.lower_case_alias", "attach_raw", "Method", 1},
+        {"calls.type_of_a_macro", "grab_ring", "Method", 1},
+        {"calls.type_of_a_dependency", "from_milli", "Method", 1},
+        {"calls.upper_case_module", "sink_low", "Function", 1},
+        {"calls.module_named_like_a_type", "submit_all", "Function", 1},
+        {"calls.module_of_the_crate_named_so", "submit_all", "Function", 1},
+        {"calls.type_in_a_module", "spin_up", "Function", 0},
+        {"calls.type_in_the_crate", "spin_up", "Function", 0},
+        {"calls.inline_module_of_the_crate", "lift_up", "Function", 1},
+        {"calls.inline_module_of_the_file", "close_by", "Function", 1},
+        {"calls.variant", "Disk", "Variable", -1}, /* a variant is no node */
+    };
+    enum { WANT = sizeof(want) / sizeof(want[0]), TEXTS = 5, FILES = TEXTS - 1 };
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_rust_kind_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    static const char *const rels[TEXTS] = {"Cargo.toml", "src/lib.rs", "src/store.rs",
+                                            "src/calls.rs", "src/Gpu/mod.rs"};
+    const char *const texts[TEXTS] = {"[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+                                      "pub mod Gpu;\npub mod calls;\npub mod store;\n"
+                                      "pub mod Inline { pub fn lift_up() -> u32 { 1 } }\n"
+                                      "pub fn open_gate() -> u32 { 5 }\n",
+                                      store_rs, calls_rs, gpu_rs};
+    char paths[TEXTS][512];
+    cbm_file_info_t files[FILES] = {0};
+    for (int i = 0; i < TEXTS; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", tmpdir, rels[i]);
+        if (th_write_file(paths[i], texts[i]) != 0) {
+            th_rmtree(tmpdir);
+            FAIL("fixture write failed");
+        }
+        if (i > 0) {
+            files[i - 1].path = paths[i];
+            files[i - 1].rel_path = (char *)rels[i];
+            files[i - 1].language = CBM_LANG_RUST;
+        }
+    }
+    cbm_gbuf_t *graphs[2] = {
+        run_sequential_with_lsp_cross_and_mutator("cbm_rust_kind", tmpdir, files, FILES, NULL, NULL,
+                                                  true),
+        run_parallel_with_extract_opts_and_mutator("cbm_rust_kind", tmpdir, files, FILES, 2, NULL,
+                                                   NULL, NULL, true),
+    };
+    int wrong = 0;
+    for (int route = 0; route < 2; route++) {
+        for (int i = 0; i < WANT; i++) {
+            int got = graphs[route] ? calls_from_to_label(graphs[route], want[i].source,
+                                                          want[i].name, want[i].label)
+                                    : -2;
+            if (got != want[i].calls) {
+                printf("  route %d: %s -> %s: %d calls, want %d\n", route, want[i].source,
+                       want[i].name, got, want[i].calls);
+                wrong++;
+            }
+        }
+        cbm_gbuf_free(graphs[route]);
+    }
+    th_rmtree(tmpdir);
+    ASSERT_EQ(wrong, 0);
+    PASS();
 }
 
 /* #3404 (cargo's src/bin/cargo/commands/package.rs): `use cargo::ops;` binds
@@ -7806,12 +8092,14 @@ SUITE(parallel) {
     RUN_TEST(parallel_go_cross_package_field_chain_resolves);
     RUN_TEST(parallel_cross_file_reread_preserves_unretained_edges);
     RUN_TEST(cross_file_cpp_lsp_after_crlf_string_splice_issue1546);
+    RUN_TEST(parallel_java_http_calls_issue2668);
     RUN_TEST(parallel_java_nested_interface_import);
     RUN_TEST(parallel_java_kotlin_lsp_override_cross_file_emits_lsp_strategy_edges);
     RUN_TEST(parallel_rust_external_target_contract);
     RUN_TEST(parallel_rust_external_call_path_contract);
     RUN_TEST(parallel_rust_std_path_call_never_binds_same_named_local_fn);
     RUN_TEST(parallel_rust_own_crate_path_keeps_short_name_fallback);
+    RUN_TEST(parallel_rust_name_guess_of_another_kind_is_no_call);
     RUN_TEST(parallel_rust_std_trait_ufcs_binds_receiver_impl);
     RUN_TEST(parallel_rust_std_trait_ufcs_cross_file_binds_receiver_impl);
     RUN_TEST(parallel_rust_ambiguous_project_trait_keeps_no_leaf);

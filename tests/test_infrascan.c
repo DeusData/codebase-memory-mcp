@@ -106,6 +106,75 @@ TEST(infrascan_client_navigation_is_js_family_only) {
     PASS();
 }
 
+/* #1248: log, metric and analytics callees take labels, not URLs. */
+TEST(infrascan_reporting_callees) {
+    const char *reporting[] = {"utils.LogRequests",
+                               "httpx.LogRequests",
+                               "log_request",
+                               "log",
+                               "logEvent",
+                               "log_message",
+                               "logError",
+                               "LogRequest",
+                               "logger.logRow",
+                               "logUrl",
+                               "log_url",
+                               "LogURL",
+                               "logRoute",
+                               "logPath",
+                               "logNavigation",
+                               "logHttp",
+                               "logVisit",
+                               "logHit",
+                               "logApiCall",
+                               "logCall",
+                               "logQuery",
+                               "logSQL",
+                               "logStatus",
+                               "logResult",
+                               "logStart",
+                               "logSuccess",
+                               "logFailure",
+                               "logAudit",
+                               "logHandler",
+                               "console.log",
+                               "this.logger.info",
+                               "logger.Infof",
+                               "self._logger.warning",
+                               "Log::info",
+                               "LOG->error",
+                               "slog.Error",
+                               "log.Printf",
+                               "trackEvent",
+                               "track_event",
+                               "trackPageView",
+                               "analytics.track",
+                               "analytics.page",
+                               "statsd.increment",
+                               "this.metrics.recordValue",
+                               "gtag"};
+    for (size_t i = 0; i < sizeof(reporting) / sizeof(reporting[0]); i++) {
+        ASSERT_TRUE(cbm_service_pattern_is_reporting(reporting[i]));
+        ASSERT_EQ(cbm_service_pattern_request_kind(CBM_SVC_HTTP, reporting[i]), CBM_SVC_NONE);
+        ASSERT_EQ(cbm_service_pattern_request_kind(CBM_SVC_ASYNC, reporting[i]), CBM_SVC_ASYNC);
+    }
+    const char *requests[] = {
+        "login",         "LOGIN",          "api.logout",      "log.get",
+        "logger.post",   "blog.info",      "catalog.print",   "dialog.error",
+        "trackShipment", "tracking.fetch", "analytics.fetch", "metrics.load",
+        "create_target", "callApi",        "axios",           "requests.request",
+        "fetch",         "client.record",  "logIn",           "auth.logIn",
+        "log_in",        "LogIn",          "logOut",          "session.logOut",
+        "log_out",       "logOff",         "logWorkout",      "api.logMeal"};
+    for (size_t i = 0; i < sizeof(requests) / sizeof(requests[0]); i++) {
+        ASSERT_FALSE(cbm_service_pattern_is_reporting(requests[i]));
+        ASSERT_EQ(cbm_service_pattern_request_kind(CBM_SVC_HTTP, requests[i]), CBM_SVC_HTTP);
+    }
+    ASSERT_FALSE(cbm_service_pattern_is_reporting(NULL));
+    ASSERT_FALSE(cbm_service_pattern_is_reporting(""));
+    PASS();
+}
+
 /* ── Service-pattern QN boundaries (distilled from PR #1245) ─────────
  * A library id must sit on an identifier boundary inside the QN. A raw
  * substring match classified "proj.plugin.loader" as gin ("gin.") and
@@ -894,6 +963,7 @@ SUITE(infrascan) {
     RUN_TEST(infrascan_http_route_literal_guard_rejects_filesystem_paths);
     RUN_TEST(infrascan_http_route_literal_guard_rejects_document_extensions);
     RUN_TEST(infrascan_client_navigation_is_js_family_only);
+    RUN_TEST(infrascan_reporting_callees);
     RUN_TEST(infrascan_service_pattern_match_rejects_ids_inside_words);
     RUN_TEST(infrascan_service_pattern_match_keeps_real_library_qns);
     RUN_TEST(infrascan_servemux_pattern_split_issue2537);
