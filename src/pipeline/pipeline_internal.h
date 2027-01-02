@@ -3051,11 +3051,11 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      member belongs to that member (extract_unified.c). An index built before
  *      names the last member of that name, or the file, as the caller, so it
  *      rebuilds once on upgrade.
- *  106: requirements-dev.txt and requirements-test.txt DEPENDS_ON their packages, as
- *      requirements.txt does, and a Package has no file, so an update of one
- *      manifest leaves it to the others (pass_k8s.c). An index built before
- *      lacks these edges for its unchanged files, so it rebuilds once on
- *      upgrade.
+ *  106: requirements-dev.txt, requirements-test.txt and pyproject.toml DEPENDS_ON
+ *      their packages, as requirements.txt does, and a Package has no file,
+ *      so an update of one manifest leaves it to the others (pass_k8s.c). An
+ *      index built before lacks these edges for its unchanged files, so it
+ *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
 enum { CBM_SEMANTIC_INDEX_VERSION = 106 };
 

@@ -7954,10 +7954,10 @@ static int gpf_cmp_str(const void *a, const void *b) {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
-/* Index a project holding only requirements.txt with these raw bytes; write
- * the Package node names, sorted and comma-joined, into `out`. */
-static int gpf_requirements_packages(const unsigned char *bytes, size_t len, char *out,
-                                     size_t out_sz) {
+/* Index a project holding only `manifest` with these raw bytes; write the
+ * Package node names, sorted and comma-joined, into `out`. */
+static int gpf_manifest_packages(const char *manifest, const unsigned char *bytes, size_t len,
+                                 char *out, size_t out_sz) {
     GpfProj lp;
     memset(&lp, 0, sizeof(lp));
     out[0] = '\0';
@@ -7965,7 +7965,7 @@ static int gpf_requirements_packages(const unsigned char *bytes, size_t len, cha
     if (!cbm_mkdtemp(lp.tmpdir)) return 0;
     gpf_to_fwd_slashes(lp.tmpdir);
     char path[700];
-    snprintf(path, sizeof(path), "%s/requirements.txt", lp.tmpdir);
+    snprintf(path, sizeof(path), "%s/%s", lp.tmpdir, manifest);
     FILE *f = fopen(path, "wb");
     if (!f) {
         th_rmtree(lp.tmpdir);
@@ -7993,6 +7993,11 @@ static int gpf_requirements_packages(const unsigned char *bytes, size_t len, cha
     }
     gpf_cleanup(&lp, store);
     return ok;
+}
+
+static int gpf_requirements_packages(const unsigned char *bytes, size_t len, char *out,
+                                     size_t out_sz) {
+    return gpf_manifest_packages("requirements.txt", bytes, len, out, out_sz);
 }
 
 static const char GPF_REQS[] = "requests==2.32.3\r\nuvicorn==0.30.0\r\n";
@@ -8035,6 +8040,100 @@ TEST(probe_requirements_utf8_plain_issue2941) {
     ASSERT_TRUE(gpf_requirements_packages((const unsigned char *)GPF_REQS, sizeof(GPF_REQS) - 1,
                                           names, sizeof(names)));
     ASSERT_STR_EQ(names, "requests,uvicorn");
+    PASS();
+}
+
+/* ── pyproject.toml: the packages of [project] and [dependency-groups] ── */
+
+static int gpf_pyproject_packages(const char *text, char *out, size_t out_sz) {
+    return gpf_manifest_packages("pyproject.toml", (const unsigned char *)text, strlen(text), out,
+                                 out_sz);
+}
+
+/* RED before: a pyproject.toml had no Package at all. */
+TEST(probe_pyproject_dependencies) {
+    char names[256];
+    ASSERT_TRUE(gpf_pyproject_packages("[build-system]\n"
+                                       "requires = [\"hatchling\"]\n"
+                                       "[project]\n"
+                                       "name = \"app\"\n"
+                                       "keywords = [\"web\"]\n"
+                                       "dependencies = [\n"
+                                       "  \"fastapi==0.1\", # not \"commented\"\n"
+                                       "  'sqlalchemy[asyncio]>=2 ; python_version > \"3\"',\n"
+                                       "  \"wheel @ https://x.org/w.whl\",\n"
+                                       "  # \"gone\",\n"
+                                       "]\n"
+                                       "[project.optional-dependencies]\n"
+                                       "fast = [\"orjson\"]\n"
+                                       "\"a.b\" = [\"uvloop (>=1)\"]\n"
+                                       "[project.scripts]\n"
+                                       "run = \"app:main\"\n"
+                                       "[dependency-groups]\n"
+                                       "dev = [\"pytest\", {include-group = \"lint\"}]\n"
+                                       "lint = [\"ruff\"]\n"
+                                       "[tool.other]\n"
+                                       "dependencies = [\"unrelated\"]\n",
+                                       names, sizeof(names)));
+    ASSERT_STR_EQ(names, "fastapi,orjson,pytest,ruff,sqlalchemy,uvloop,wheel");
+    /* the same tables written as dotted and inline keys */
+    ASSERT_TRUE(gpf_pyproject_packages("dependency-groups.dev = [\"pytest\"]\n"
+                                       "project.dependencies = [\"fastapi\"]\n"
+                                       "project.optional-dependencies = {fast = [\"orjson\"]}\n",
+                                       names, sizeof(names)));
+    ASSERT_STR_EQ(names, "fastapi,orjson,pytest");
+    PASS();
+}
+
+/* A workspace member, a path source and the project's own extras come from the
+ * repository; a git or index source, and `workspace = false`, do not. */
+TEST(probe_pyproject_own_packages_are_not_external) {
+    char names[256];
+    ASSERT_TRUE(gpf_pyproject_packages(
+        "[project]\n"
+        "name = \"My.App\"\n"
+        "dependencies = [\"member-one\", \"Member_Two\", \"local\", \"marked\", \"fork\", \"kept\"]\n"
+        "[project.optional-dependencies]\n"
+        "all = [\"my-app[fast]\"]\n"
+        "[tool.uv.sources]\n"
+        "member-one = { workspace = true }\n"
+        "member-two.workspace = true\n"
+        "marked = [{ path = \"../m\", marker = \"os_name == 'nt'\" }]\n"
+        "fork = { git = \"https://x.org/fork\" }\n"
+        "kept = { workspace = false }\n"
+        "[tool.uv.sources.local]\n"
+        "path = \"../local\"\n",
+        names, sizeof(names)));
+    ASSERT_STR_EQ(names, "fork,kept");
+    PASS();
+}
+
+/* Poetry's tables name a package by key, in each shape a key can take. */
+TEST(probe_pyproject_poetry_dependencies) {
+    char names[256];
+    ASSERT_TRUE(gpf_pyproject_packages("[tool.poetry]\n"
+                                       "name = \"app\"\n"
+                                       "include = [{ path = \"tests\" }]\n"
+                                       "[tool.poetry.dependencies]\n"
+                                       "python = \"^3.12\"\n"
+                                       "fastapi = \">=0.1\"\n"
+                                       "httpx = { version = \"1\", extras = [\"http2\"] }\n"
+                                       "orjson.version = \"3\"\n"
+                                       "sibling = { path = \"../sibling\" }\n"
+                                       "[tool.poetry.dependencies.redis]\n"
+                                       "version = \"5\"\n"
+                                       "[tool.poetry.dev-dependencies]\n"
+                                       "black = \"*\"\n"
+                                       "[tool.poetry.group.test]\n"
+                                       "optional = true\n"
+                                       "[tool.poetry.group.test.dependencies]\n"
+                                       "pytest = \"*\"\n"
+                                       "[tool.poetry.group.test.dependencies.near]\n"
+                                       "path = \"../near\"\n"
+                                       "[tool.poetry.scripts]\n"
+                                       "run = \"app:main\"\n",
+                                       names, sizeof(names)));
+    ASSERT_STR_EQ(names, "black,fastapi,httpx,orjson,pytest,redis");
     PASS();
 }
 
@@ -8339,6 +8438,9 @@ SUITE(grammar_probe_f_b) {
     RUN_TEST(probe_requirements_utf16be_bom_issue2941);
     RUN_TEST(probe_requirements_utf8_bom_issue2941);
     RUN_TEST(probe_requirements_utf8_plain_issue2941);
+    RUN_TEST(probe_pyproject_dependencies);
+    RUN_TEST(probe_pyproject_poetry_dependencies);
+    RUN_TEST(probe_pyproject_own_packages_are_not_external);
     RUN_TEST(probe_requirements_utf16_non_ascii_issue2941);
     RUN_TEST(probe_requirements_bom_only_issue2941);
 }
