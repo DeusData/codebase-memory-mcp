@@ -2188,6 +2188,20 @@ static const char *cx_line_csharp_plain_link(char *out, size_t cap, int i) {
     snprintf(out, cap, ".F()");
     return out;
 }
+/* The memory one file's extraction keeps, a chain of `links` calls in it. */
+static size_t cx_chain_bytes(CxLineFn link, int links) {
+    char *source =
+        cx_lines_text("class C { C F() { return this; } void M(C n) { n", link, "; } }", links);
+    CBMFileResult *result = source ? cbm_extract_file(source, (int)strlen(source), CBM_LANG_CSHARP,
+                                                      "test", "chain.cs", 0, NULL, NULL)
+                                   : NULL;
+    size_t bytes = result ? cbm_arena_total(&result->arena) : 0;
+    if (result)
+        cbm_free_result(result);
+    free(source);
+    return bytes;
+}
+
 TEST(complexity_csharp_null_conditional_chain_is_linear) {
     static const struct {
         const char *head;
@@ -2208,6 +2222,12 @@ TEST(complexity_csharp_null_conditional_chain_is_linear) {
         ASSERT_GTE(first, (uint64_t)CX_CSHARP_LINKS);
         ASSERT_TRUE(cx_ratio((double)second, (double)first) <= CX_RATIO_HI);
     }
+    /* A `?.` chain keeps about what the plain one does: its receivers are no type names. */
+    size_t plain = cx_chain_bytes(cx_line_csharp_plain_link, CX_CSHARP_LINKS * 2);
+    size_t conditional = cx_chain_bytes(cx_line_csharp_link, CX_CSHARP_LINKS * 2);
+    printf("    chain.cs %zu bytes plain, %zu with ?.\n", plain, conditional);
+    ASSERT_GT(plain, (size_t)0);
+    ASSERT_LT(conditional, plain * 3);
     PASS();
 }
 
