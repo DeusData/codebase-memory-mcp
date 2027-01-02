@@ -750,6 +750,18 @@ static bool call_node_has_direct_token(TSNode node, const char *token) {
     return false;
 }
 
+/* Whether the target of a Julia assignment makes it a short function definition: `f(x) = 1`,
+ * `f(x)::Int = 1`, `f(x::T) where T = 1`, `a + b = 1`. Any other target is a place that is
+ * written, and the calls in it run: `cells[pick()] = 1`, `table().size = 1`. */
+static bool julia_target_is_function_head(TSNode target) {
+    while (!ts_node_is_null(target) && (strcmp(ts_node_type(target), "typed_expression") == 0 ||
+                                        strcmp(ts_node_type(target), "where_expression") == 0)) {
+        target = ts_node_named_child(target, 0);
+    }
+    return !ts_node_is_null(target) && (strcmp(ts_node_type(target), "call_expression") == 0 ||
+                                        strcmp(ts_node_type(target), "binary_expression") == 0);
+}
+
 static bool julia_call_is_definition_head(TSNode node) {
     for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
          parent = ts_node_parent(parent)) {
@@ -757,8 +769,7 @@ static bool julia_call_is_definition_head(TSNode node) {
         if (strcmp(kind, "assignment") == 0 || strcmp(kind, "function_definition") == 0 ||
             strcmp(kind, "short_function_definition") == 0) {
             TSNode head = ts_node_named_child(parent, 0);
-            if (strcmp(kind, "assignment") == 0 && !ts_node_is_null(head) &&
-                strcmp(ts_node_type(head), "index_expression") == 0) {
+            if (strcmp(kind, "assignment") == 0 && !julia_target_is_function_head(head)) {
                 return false;
             }
             return call_node_contains(head, node);
