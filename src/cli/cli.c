@@ -8655,17 +8655,33 @@ const char *cbm_config_get(cbm_config_t *cfg, const char *key, const char *defau
     return result;
 }
 
-bool cbm_config_get_bool_set(cbm_config_t *cfg, const char *key, bool *value) {
-    const char *val = cbm_config_get(cfg, key, NULL);
-    if (!val) {
+/* The spellings a stored switch may have. */
+static bool config_parse_bool(const char *val, bool *parsed) {
+    if (strcmp(val, "true") == 0 || strcmp(val, "1") == 0 || strcmp(val, "on") == 0) {
+        *parsed = true;
+    } else if (strcmp(val, "false") == 0 || strcmp(val, "0") == 0 || strcmp(val, "off") == 0) {
+        *parsed = false;
+    } else {
         return false;
     }
+    return true;
+}
+
+static bool config_parse_int(const char *val, int *parsed) {
+    char *endptr;
+    errno = 0;
+    long v = strtol(val, &endptr, CLI_STRTOL_BASE);
+    if (endptr == val || *endptr != '\0' || errno == ERANGE || (long)(int)v != v) {
+        return false;
+    }
+    *parsed = (int)v;
+    return true;
+}
+
+bool cbm_config_get_bool_set(cbm_config_t *cfg, const char *key, bool *value) {
+    const char *val = cbm_config_get(cfg, key, NULL);
     bool parsed;
-    if (strcmp(val, "true") == 0 || strcmp(val, "1") == 0 || strcmp(val, "on") == 0) {
-        parsed = true;
-    } else if (strcmp(val, "false") == 0 || strcmp(val, "0") == 0 || strcmp(val, "off") == 0) {
-        parsed = false;
-    } else {
+    if (!val || !config_parse_bool(val, &parsed)) {
         return false;
     }
     if (value) {
@@ -8682,15 +8698,8 @@ bool cbm_config_get_bool(cbm_config_t *cfg, const char *key, bool default_val) {
 
 int cbm_config_get_int(cbm_config_t *cfg, const char *key, int default_val) {
     const char *val = cbm_config_get(cfg, key, NULL);
-    if (!val) {
-        return default_val;
-    }
-    char *endptr;
-    long v = strtol(val, &endptr, CLI_STRTOL_BASE);
-    if (endptr == val || *endptr != '\0') {
-        return default_val;
-    }
-    return (int)v;
+    int parsed;
+    return val && config_parse_int(val, &parsed) ? parsed : default_val;
 }
 
 int cbm_config_set(cbm_config_t *cfg, const char *key, const char *value) {
@@ -8902,6 +8911,30 @@ static const config_key_def_t *config_key_lookup(const char *key) {
     return NULL;
 }
 
+/* What `config set` has to be given for this key, or NULL when value is that.
+ * The readers fall back to the default on a value they cannot read, while
+ * `config list` goes on showing the stored text. */
+static const char *config_value_expected(const char *key, const char *value) {
+    const config_key_def_t *def = config_key_lookup(key);
+    bool flag;
+    int number;
+    if (strcmp(key, CBM_CONFIG_UI_LANG) == 0) {
+        bool known = strcmp(value, "en") == 0 || strcmp(value, "zh") == 0;
+        return known || strcmp(value, "auto") == 0 ? NULL : "en, zh or auto";
+    }
+    if (strcmp(key, CBM_CONFIG_DOC_CANDIDATES) == 0) {
+        bool known = strcmp(value, "auto") == 0 || config_parse_bool(value, &flag);
+        return known ? NULL : "true, false or auto";
+    }
+    if (def && config_parse_bool(def->default_value, &flag)) {
+        return config_parse_bool(value, &flag) ? NULL : "true or false";
+    }
+    if (def && config_parse_int(def->default_value, &number)) {
+        return config_parse_int(value, &number) ? NULL : "a whole number";
+    }
+    return NULL;
+}
+
 static void config_print_unknown_key(const char *key) {
     (void)fprintf(stderr, "error: unknown config key: %s\nKnown keys:", key ? key : "");
     for (size_t i = 0; i < sizeof(CONFIG_KEYS) / sizeof(CONFIG_KEYS[0]); i++) {
@@ -8994,6 +9027,11 @@ int cbm_cmd_config(int argc, char **argv) {
             } else {
                 rc = CLI_TRUE;
             }
+        } else if (!config_key_is_index_policy(argv[CLI_SKIP_ONE]) &&
+                   config_value_expected(argv[CLI_SKIP_ONE], argv[CLI_PAIR_LEN])) {
+            (void)fprintf(stderr, "error: %s must be %s\n", argv[CLI_SKIP_ONE],
+                          config_value_expected(argv[CLI_SKIP_ONE], argv[CLI_PAIR_LEN]));
+            rc = CLI_TRUE;
         } else {
             int set_rc =
                 config_key_is_index_policy(argv[CLI_SKIP_ONE])

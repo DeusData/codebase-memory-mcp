@@ -3594,6 +3594,22 @@ static char *compare_graphs_error(const char *code, const char *message) {
     return result;
 }
 
+/* A name the caller sent, short enough for a message and cut between characters. */
+static void compare_shown_name(const char *name, char *out, size_t out_size) {
+    (void)snprintf(out, out_size, "%s", name ? name : "");
+    (void)cbm_utf8_trim_partial(out);
+}
+
+static char *compare_project_not_indexed(const char *param, const char *project) {
+    char shown[CBM_SZ_128];
+    char message[CBM_SZ_256];
+    compare_shown_name(project, shown, sizeof(shown));
+    (void)snprintf(message, sizeof(message),
+                   "%s \"%s\" is not indexed: list_projects has the names of the indexed projects",
+                   param, shown);
+    return compare_graphs_error("project_not_indexed", message);
+}
+
 static bool compare_arg_name_allowed(const char *name) {
     return strcmp(name, "base_project") == 0 || strcmp(name, "target_project") == 0 ||
            strcmp(name, "limit") == 0 || strcmp(name, "scan_limit") == 0;
@@ -3620,9 +3636,11 @@ static bool compare_parse_bounded_integer(yyjson_val *root, const char *key, int
     return true;
 }
 
+/* error_message points at a literal, or at the text written into detail when
+ * the message names what the caller sent. */
 static bool compare_parse_arguments(const char *args, char **base_project, char **target_project,
                                     uint64_t *limit, uint64_t *scan_limit,
-                                    const char **error_message) {
+                                    const char **error_message, char *detail, size_t detail_size) {
     *base_project = NULL;
     *target_project = NULL;
     yyjson_doc *doc = yyjson_read(args ? args : "{}", args ? strlen(args) : SLEN("{}"), 0);
@@ -3642,7 +3660,13 @@ static bool compare_parse_arguments(const char *args, char **base_project, char 
     while ((key = yyjson_obj_iter_next(&iterator)) != NULL) {
         const char *name = yyjson_get_str(key);
         if (!name || !compare_arg_name_allowed(name)) {
-            *error_message = "unknown argument";
+            char shown[CBM_SZ_64];
+            compare_shown_name(name, shown, sizeof(shown));
+            (void)snprintf(detail, detail_size,
+                           "unknown argument \"%s\": compare_graphs takes base_project, "
+                           "target_project, limit and scan_limit",
+                           shown);
+            *error_message = detail;
             yyjson_doc_free(doc);
             return false;
         }
@@ -3826,8 +3850,9 @@ static char *handle_compare_graphs(cbm_mcp_server_t *server, const char *args) {
     uint64_t limit = 0;
     uint64_t scan_limit = 0;
     const char *argument_error = NULL;
+    char argument_detail[CBM_SZ_512];
     if (!compare_parse_arguments(args, &base_project, &target_project, &limit, &scan_limit,
-                                 &argument_error)) {
+                                 &argument_error, argument_detail, sizeof(argument_detail))) {
         return compare_graphs_error("invalid_arguments", argument_error);
     }
     if (mcp_request_cancelled(server)) {
@@ -3838,16 +3863,18 @@ static char *handle_compare_graphs(cbm_mcp_server_t *server, const char *args) {
 
     cbm_store_t *base_store = compare_open_project_store(server, base_project);
     if (!base_store) {
+        char *not_indexed = compare_project_not_indexed("base_project", base_project);
         free(base_project);
         free(target_project);
-        return compare_graphs_error("project_not_indexed", "base project is not indexed");
+        return not_indexed;
     }
     cbm_store_t *target_store = compare_open_project_store(server, target_project);
     if (!target_store) {
+        char *not_indexed = compare_project_not_indexed("target_project", target_project);
         cbm_store_close(base_store);
         free(base_project);
         free(target_project);
-        return compare_graphs_error("project_not_indexed", "target project is not indexed");
+        return not_indexed;
     }
 
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
@@ -5898,6 +5925,10 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     char *qn_pattern = cbm_mcp_get_string_arg(args, "qn_pattern");
     char *file_pattern = cbm_mcp_get_string_arg(args, "file_pattern");
     char *relationship = cbm_mcp_get_string_arg(args, "relationship");
+    if (relationship && !relationship[0]) {
+        /* Empty is no filter, as for the patterns above: no edge has an empty type. */
+        safe_free(relationship); /* leaves NULL */
+    }
     bool exclude_entry_points = cbm_mcp_get_bool_arg(args, "exclude_entry_points");
     bool include_connected = cbm_mcp_get_bool_arg(args, "include_connected");
     bool prefer_definitions = cbm_mcp_get_bool_arg(args, "prefer_definitions");
@@ -6110,6 +6141,31 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     return result;
 }
 
+/* Names the filters of this request that the BM25 path of `query` does not
+ * apply. A value that filters nothing (an empty pattern, min_degree 0, false)
+ * is not a filter. */
+static void sg_filters_query_drops(yyjson_val *root, char *out, size_t out_size) {
+    static const char *const patterns[] = {"name_pattern", "qn_pattern", "relationship"};
+    int used = 0;
+    out[0] = '\0';
+    for (size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); i++) {
+        if (yyjson_get_len(yyjson_obj_get(root, patterns[i])) > 0) {
+            CBM_SNPRINTF_APPEND(out, out_size, used, "%s%s", used ? ", " : "", patterns[i]);
+        }
+    }
+    yyjson_val *min_degree = yyjson_obj_get(root, "min_degree");
+    yyjson_val *max_degree = yyjson_obj_get(root, "max_degree");
+    if (yyjson_is_int(min_degree) && yyjson_get_sint(min_degree) > 0) {
+        CBM_SNPRINTF_APPEND(out, out_size, used, "%smin_degree", used ? ", " : "");
+    }
+    if (yyjson_is_int(max_degree) && yyjson_get_sint(max_degree) >= 0) {
+        CBM_SNPRINTF_APPEND(out, out_size, used, "%smax_degree", used ? ", " : "");
+    }
+    if (yyjson_is_true(yyjson_obj_get(root, "exclude_entry_points"))) {
+        CBM_SNPRINTF_APPEND(out, out_size, used, "%sexclude_entry_points", used ? ", " : "");
+    }
+}
+
 /* Check bounds before the BM25 shortcut or the integer accessors can
  * silently ignore a malformed filter on a search for unreferenced code. */
 static char *search_graph_checked(cbm_mcp_server_t *srv, const char *args) {
@@ -6122,6 +6178,11 @@ static char *search_graph_checked(cbm_mcp_server_t *srv, const char *args) {
     yyjson_val *hi = yyjson_obj_get(root, "max_in_degree");
     const char *query = yyjson_get_str(yyjson_obj_get(root, "query"));
     const char *error = NULL;
+    char dropped[CBM_SZ_256] = "";
+    char message[CBM_SZ_512];
+    if (query && query[0]) {
+        sg_filters_query_drops(root, dropped, sizeof(dropped));
+    }
     if ((lo && (!yyjson_is_uint(lo) || yyjson_get_uint(lo) > INT_MAX)) ||
         (hi && (!yyjson_is_uint(hi) || yyjson_get_uint(hi) > INT_MAX))) {
         error = "min_in_degree and max_in_degree must be non-negative 32-bit signed integers";
@@ -6129,6 +6190,12 @@ static char *search_graph_checked(cbm_mcp_server_t *srv, const char *args) {
         error = "min_in_degree must not exceed max_in_degree";
     } else if ((lo || hi) && query && query[0]) {
         error = "Omit query to filter by incoming degree.";
+    } else if (dropped[0]) {
+        (void)snprintf(message, sizeof(message),
+                       "Omit query to filter by %s: with query only label, file_pattern, kind and "
+                       "namespace apply.",
+                       dropped);
+        error = message;
     }
     yyjson_doc_free(doc);
     return error ? cbm_mcp_text_result(error, true) : handle_search_graph(srv, args);
@@ -13781,6 +13848,41 @@ static bool trace_reduce_optional(trace_unresolved_t *page, bool graph_fields, b
     return false;
 }
 
+/* An edge type the index does not hold matches nothing, and the empty answer
+ * reads as "nobody calls this". Writes a hint that names the first such type
+ * and the types the index has; leaves out empty when every type is there, or
+ * the index has none or cannot be read. */
+static void trace_missing_edge_type_hint(cbm_store_t *store, const char *project,
+                                         const char *const *types, int type_count, char *out,
+                                         size_t out_size) {
+    out[0] = '\0';
+    cbm_schema_info_t schema = {0};
+    if (cbm_store_get_schema_counts(store, project, &schema) != CBM_STORE_OK) {
+        return;
+    }
+    const char *missing = NULL;
+    for (int t = 0; t < type_count && !missing; t++) {
+        bool held = false;
+        for (int i = 0; i < schema.edge_type_count && !held; i++) {
+            held = schema.edge_types[i].type && strcmp(schema.edge_types[i].type, types[t]) == 0;
+        }
+        missing = held ? NULL : types[t];
+    }
+    if (missing && schema.edge_type_count > 0) {
+        char shown[CBM_SZ_64];
+        (void)snprintf(shown, sizeof(shown), "%s", missing);
+        (void)cbm_utf8_trim_partial(shown);
+        int used = 0;
+        CBM_SNPRINTF_APPEND(out, out_size, used,
+                            "this index has no %s edges; its edge types: ", shown);
+        for (int i = 0; i < schema.edge_type_count; i++) {
+            CBM_SNPRINTF_APPEND(out, out_size, used, "%s%s", i > 0 ? ", " : "",
+                                schema.edge_types[i].type ? schema.edge_types[i].type : "");
+        }
+    }
+    cbm_store_schema_free(&schema);
+}
+
 static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
     char *func_name = cbm_mcp_get_string_arg(args, "function_name");
     char *project = get_project_arg(args);
@@ -14203,6 +14305,13 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
                                                           trace_includes_calls, args, trace_limit);
     bool graph_fields = emit_optional_fields;
     emit_optional_fields |= unresolved.shown > 0;
+    /* Only for edge types the caller named, and only when nothing was reached:
+     * a mode lists types a project may well lack, and rows speak for themselves. */
+    char type_hint[CBM_SZ_1K] = "";
+    if (et_doc_keep && tr_out.visited_count == 0 && tr_in.visited_count == 0) {
+        trace_missing_edge_type_hint(store, project, edge_types, edge_type_count, type_hint,
+                                     sizeof(type_hint));
+    }
 
 render_trace_output:;
     int rows_left = row_target;
@@ -14341,6 +14450,9 @@ render_trace_output:;
         }
         trace_remotes_tree(&sb, &remote_in, list_remotes);
         trace_unresolved_tree(&sb, &unresolved, unresolved.shown);
+        if (type_hint[0]) {
+            cbm_tree_scalar_str(&sb, "hint", type_hint);
+        }
         if (trace_truncated) {
             cbm_tree_scalar_bool(&sb, "truncated", true);
             cbm_tree_scalar_bool(&sb, "has_more", more_rows);
@@ -14385,6 +14497,11 @@ render_trace_output:;
                     &sb, "hint",
                     "Traversal reached the 5000-node safety ceiling; narrow depth/edge_types "
                     "or use query_graph for a differently bounded traversal.");
+            } else if (output_budget_hit) {
+                /* Every row is here: what yielded to the byte ceiling is optional. */
+                cbm_tree_scalar_str(&sb, "hint",
+                                    "all rows are shown, optional output was left out to fit "
+                                    "max_output_bytes; raise max_output_tokens to get it");
             } else {
                 cbm_tree_scalar_str(&sb, "hint",
                                     "Optional edge evidence reached its 5000-edge ceiling; narrow "
@@ -14444,6 +14561,9 @@ render_trace_output:;
         }
         trace_remotes_json(doc, root, &remote_in, list_remotes);
         trace_unresolved_json(doc, root, &unresolved, unresolved.shown);
+        if (type_hint[0]) {
+            yyjson_mut_obj_add_str(doc, root, "hint", type_hint);
+        }
         if (trace_truncated) {
             yyjson_mut_obj_add_bool(doc, root, "truncated", true);
             yyjson_mut_obj_add_bool(doc, root, "has_more", more_rows);
@@ -14486,6 +14606,10 @@ render_trace_output:;
      * diagnostics yield first; if primary graph rows still do not fit, find
      * the largest whole-row prefix. Cursor watermarks are recomputed on every
      * render, so `next` always follows the last row actually emitted. */
+    if (json && strlen(json) > output_budget_bytes && type_hint[0]) {
+        type_hint[0] = '\0'; /* the smallest budgets have no room for it */
+        goto render_trace_output;
+    }
     if (json && strlen(json) > output_budget_bytes) {
         output_budget_hit = true;
         if (emit_possibles && possibles.items.count > 0) {
@@ -16811,6 +16935,29 @@ static const char *mcp_effective_allowed_root(const cbm_mcp_server_t *srv, char 
     return cbm_safe_getenv("CBM_ALLOWED_ROOT", buf, buf_sz, NULL);
 }
 
+/* What is wrong with repo_path itself: nothing is there, or it is not a
+ * directory. NULL when a directory is there or its state cannot be read, so
+ * only a proven answer replaces a general message. */
+static const char *index_target_problem(const char *repo_path) {
+    cbm_path_info_t info = {0};
+    int rc = cbm_path_info_utf8(repo_path, &info);
+    if (rc == CBM_PATH_INFO_ABSENT) {
+        return "repo_path does not exist";
+    }
+    return rc == CBM_PATH_INFO_OK && !info.is_directory ? "repo_path is not a directory" : NULL;
+}
+
+/* The too-broad refusal hands out the command that approves the path, which is
+ * no help when no directory is there. Every other refusal stays as it is: a
+ * path outside a declared boundary never tells what is there. */
+static void index_refusal_name_target_problem(const char *repo_path, char *refusal, size_t size) {
+    const char *too_broad = cbm_workspace_verdict_reason(CBM_WS_DENY_TOO_SHALLOW);
+    const char *problem = strstr(refusal, too_broad) ? index_target_problem(repo_path) : NULL;
+    if (problem) {
+        (void)snprintf(refusal, size, "%s: %s, and this %s", repo_path, problem, too_broad);
+    }
+}
+
 /* The project key a status query names: an explicit name override wins (the
  * key the index call used), then repo_path resolved exactly as for indexing
  * (session root, canonical form, workspace boundary, and the #2134 root owner
@@ -16847,6 +16994,7 @@ static char *index_status_project_key(cbm_mcp_server_t *srv, const char *args, c
     if (repo_path && repo_path[0] &&
         !cbm_workspace_root_allowed(repo_path, cbm_workspace_home_dir(), cbm_workspace_cache_dir(),
                                     allowed_root, error_out, error_size)) {
+        index_refusal_name_target_problem(repo_path, error_out, error_size);
         safe_free(repo_path);
         return NULL;
     }
@@ -16957,6 +17105,7 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
     if (repo_path && repo_path[0] &&
         !cbm_workspace_root_allowed(repo_path, cbm_workspace_home_dir(), cbm_workspace_cache_dir(),
                                     allowed_root, boundary_err, sizeof(boundary_err))) {
+        index_refusal_name_target_problem(repo_path, boundary_err, sizeof(boundary_err));
         index_args_free(repo_path, mode_str, name_override);
         return cbm_mcp_text_result(boundary_err, true);
     }
@@ -17386,6 +17535,7 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
          * export error of THIS run, so its presence names the phase exactly —
          * the graph database was already published when the export ran. */
         const char *export_error = cbm_pipeline_export_error(p);
+        const char *target_problem = index_target_problem(repo_path);
         if (export_error && export_error[0]) {
             char hint[CBM_SZ_1K];
             (void)snprintf(
@@ -17394,6 +17544,12 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
                 "repo_path/.codebase-memory (%s). Use a writable checkout, or re-run with "
                 "--persistence false if the shared artifact is not needed.",
                 export_error);
+            yyjson_mut_obj_add_strcpy(doc, root, "hint", hint);
+        } else if (target_problem) {
+            char hint[CBM_SZ_256];
+            (void)snprintf(hint, sizeof(hint),
+                           "Pipeline failed: %s. Pass the directory of the project.",
+                           target_problem);
             yyjson_mut_obj_add_strcpy(doc, root, "hint", hint);
         } else {
             yyjson_mut_obj_add_str(doc, root, "hint",
@@ -22035,6 +22191,11 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
     char *pattern = cbm_mcp_get_string_arg(args, "pattern");
     char *project = get_project_arg(args);
     char *file_pattern = cbm_mcp_get_string_arg(args, "file_pattern");
+    if (file_pattern && !file_pattern[0]) {
+        /* An empty glob is no filter, as in search_graph and for path_filter:
+         * matched literally it names no file, and every search finds nothing. */
+        safe_free(file_pattern); /* leaves NULL */
+    }
     char *path_filter = cbm_mcp_get_string_arg(args, "path_filter");
     char *mode_str = cbm_mcp_get_string_arg(args, "mode");
     int legacy_limit = cbm_mcp_get_int_arg(args, "limit", MCP_DEFAULT_LIMIT);
@@ -24211,10 +24372,12 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
      * Route it through base_branch so the shared shell-arg validation and the
      * existing `<base>...HEAD` (three-dot) diff apply unchanged — `since` thus
      * adopts the same merge-base semantics base_branch already uses. */
+    const char *base_param = "base_branch"; /* the parameter an error names */
     if (since && since[0]) {
         free(base_branch);
         base_branch = since; /* transfer ownership */
         since = NULL;
+        base_param = "since";
     }
     free(since); /* no-op after the swap (since is NULL); frees it otherwise */
 
@@ -24232,7 +24395,9 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
         free(project);
         free(base_branch);
         free(scope);
-        return cbm_mcp_text_result("base_branch contains invalid characters", true);
+        char invalid[CBM_SZ_64];
+        snprintf(invalid, sizeof(invalid), "%s contains invalid characters", base_param);
+        return cbm_mcp_text_result(invalid, true);
     }
 
     char *root_path = get_project_root(srv, project);
@@ -24367,8 +24532,8 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
         char resolve_error[CBM_SZ_2K];
         if (!base_defaulted) {
             snprintf(resolve_error, sizeof(resolve_error),
-                     "git revision resolution failed: base_branch \"%s\" or HEAD is not a commit",
-                     base_branch);
+                     "git revision resolution failed: %s \"%s\" or HEAD is not a commit",
+                     base_param, base_branch);
         } else if (!default_base_found) {
             snprintf(resolve_error, sizeof(resolve_error),
                      "git revision resolution failed: no default base found (tried origin/HEAD, "

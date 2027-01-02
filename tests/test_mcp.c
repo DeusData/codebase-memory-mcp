@@ -3363,6 +3363,48 @@ TEST(tool_search_graph_invalid_in_degree) {
     PASS();
 }
 
+/* `query` ranks by text and applies label, file_pattern, kind and namespace.
+ * The other filters were dropped, and the unfiltered page read as the filtered
+ * one. A value that filters nothing is still accepted. */
+TEST(tool_search_graph_query_refuses_filters_it_does_not_apply) {
+    char tmp[256];
+    cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+    static const struct {
+        const char *args;
+        const char *named; /* the filters the refusal names, NULL for an answer */
+    } cases[] = {
+        {"\"name_pattern\":\"^Handle\"", "filter by name_pattern:"},
+        {"\"qn_pattern\":\"cmd\"", "filter by qn_pattern:"},
+        {"\"relationship\":\"CALLS\",\"min_degree\":1", "filter by relationship, min_degree:"},
+        {"\"max_degree\":0", "filter by max_degree:"},
+        {"\"exclude_entry_points\":true", "filter by exclude_entry_points:"},
+        {"\"name_pattern\":\"\",\"qn_pattern\":\"\",\"relationship\":\"\",\"min_degree\":0,"
+         "\"max_degree\":-1,\"exclude_entry_points\":false",
+         NULL},
+        {"\"label\":\"Function\",\"file_pattern\":\"*\",\"limit\":5", NULL},
+    };
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char args[CBM_SZ_512];
+        snprintf(args, sizeof(args), "{\"project\":\"test-project\",\"query\":\"Run\",%s}",
+                 cases[i].args);
+        char *response = cbm_mcp_handle_tool(srv, "search_graph", args);
+        bool refused = response && strstr(response, "\"isError\":true") != NULL;
+        bool as_expected = cases[i].named ? refused && strstr(response, cases[i].named)
+                                          : response && !refused && strstr(response, "bm25");
+        if (!as_expected) {
+            printf("  case %zu: %s\n", i, response ? response : "(null)");
+            ok = false;
+        }
+        free(response);
+    }
+    cbm_mcp_server_free(srv);
+    cleanup_snippet_dir(tmp);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 /* A real Function/name match can disappear under any additional structural
  * filter. The diagnostic must not turn that absence into a claim about the
  * label or spelling. Exercise the same graph through both response encodings. */
@@ -3397,6 +3439,9 @@ TEST(tool_search_graph_empty_hint_describes_combined_filters_issue1366) {
         {"\"label\":\"Function\",\"name_pattern\":\"^entry$\",\"min_degree\":2", 0, filtered_hint,
          false},
         {"\"label\":\"Function\",\"name_pattern\":\"^entry$\",\"max_degree\":0", 0, filtered_hint,
+         false},
+        /* An empty relationship is no filter, like the empty patterns. */
+        {"\"label\":\"Function\",\"name_pattern\":\"^entry$\",\"relationship\":\"\"", 1, NULL,
          false},
         /* entry calls target. Only entry has no incoming links. */
         {"\"max_in_degree\":0", 1, NULL, false},
@@ -11178,6 +11223,84 @@ TEST(tool_trace_path_unresolved_callers) {
     PASS();
 }
 
+/* An edge type the index does not hold matches nothing. The empty answer says so
+ * and lists the types there are; an answer with rows, or one for types the
+ * index holds, is not changed. */
+TEST(tool_trace_path_names_an_edge_type_the_index_lacks) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    cbm_mcp_server_set_project(srv, "app");
+    ASSERT_EQ(cbm_store_upsert_project(st, "app", "/tmp/app"), CBM_STORE_OK);
+    cbm_node_t node = {.project = "app",
+                       .label = "Function",
+                       .name = "name",
+                       .qualified_name = "app.name",
+                       .file_path = "app.rs"};
+    int64_t target = cbm_store_upsert_node(st, &node);
+    ASSERT_GT(target, 0);
+    node.name = "caller";
+    node.qualified_name = "app.caller";
+    int64_t caller = cbm_store_upsert_node(st, &node);
+    ASSERT_GT(caller, 0);
+    cbm_edge_t call = {.project = "app", .source_id = caller, .target_id = target, .type = "CALLS"};
+    ASSERT_GT(cbm_store_insert_edge(st, &call), 0);
+    cbm_edge_t usage = {
+        .project = "app", .source_id = target, .target_id = caller, .type = "USAGE"};
+    ASSERT_GT(cbm_store_insert_edge(st, &usage), 0);
+
+    static const struct {
+        const char *args;
+        const char *missing; /* the type the hint names, NULL for no hint */
+    } cases[] = {
+        {"\"edge_types\":[\"CALL\"]", "CALL"},
+        {"\"edge_types\":[\"calls\"],\"format\":\"json\"", "calls"},
+        /* Rows were found, or every type is in the index. */
+        {"\"edge_types\":[\"CALL\",\"CALLS\"]", NULL},
+        {"\"direction\":\"inbound\",\"edge_types\":[\"USAGE\"]", NULL},
+        {"\"direction\":\"outbound\"", NULL},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char args[CBM_SZ_512];
+        snprintf(args, sizeof(args), "{\"project\":\"app\",\"function_name\":\"name\",%s}",
+                 cases[i].args);
+        char *response = cbm_mcp_handle_tool(srv, "trace_path", args);
+        char *inner = extract_text_content(response);
+        ASSERT_NOT_NULL(inner);
+        ASSERT_NULL(strstr(response, "\"isError\":true"));
+        char expected[CBM_SZ_128] = "";
+        if (cases[i].missing) {
+            snprintf(expected, sizeof(expected),
+                     "this index has no %s edges; its edge types: CALLS, USAGE", cases[i].missing);
+        }
+        bool as_expected = cases[i].missing ? strstr(inner, expected) != NULL
+                                            : strstr(inner, "this index has no") == NULL;
+        if (!as_expected) {
+            printf("  case %zu: %s\n", i, inner);
+        }
+        ASSERT_TRUE(as_expected);
+        free(inner);
+        free(response);
+    }
+
+    /* The smallest budget has no room for the hint: the answer is the one
+     * without it, not a cut one. */
+    char *response = cbm_mcp_handle_tool(
+        srv, "trace_path",
+        "{\"project\":\"app\",\"function_name\":\"name\","
+        "\"edge_types\":[\"LONG_EDGE_TYPE_NAME_THAT_NO_INDEX_HAS_LONG_EDGE_TYPE_NAME_X\"],"
+        "\"format\":\"json\",\"max_output_tokens\":128}");
+    char *inner = extract_text_content(response);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_TRUE(strlen(inner) <= 512U);
+    ASSERT_NOT_NULL(strstr(inner, "\"callers_total\":0"));
+    ASSERT_NULL(strstr(inner, "truncated"));
+    free(inner);
+    free(response);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 /* #2816: stored recursion must remain visible even when the CALLS graph has
  * no self-edges. Removing metadata emission must fail these assertions. */
 TEST(tool_trace_path_recursion_metadata_issue2816) {
@@ -13321,6 +13444,10 @@ TEST(tool_trace_path_possible_callees_yield_first_under_budget) {
             ASSERT_NOT_NULL(strstr(inner, "possible_callees_omitted: true"));
             ASSERT_NOT_NULL(strstr(inner, "has_more: false"));
             ASSERT_NOT_NULL(strstr(inner, "override_budget.Base"));
+            /* The advice is about the limit that was hit: no edge evidence was
+             * asked for here, and no traversal ceiling was reached. */
+            ASSERT_NOT_NULL(strstr(inner, "raise max_output_tokens"));
+            ASSERT_NULL(strstr(inner, "5000-edge ceiling"));
         }
         free(inner);
     }
@@ -18757,6 +18884,7 @@ TEST(search_code_file_pattern_matches_repo_relative_path_issue2836) {
         {"src/cli/", "\"total_grep_matches\":1", false},  /* no wildcard: substring */
         {"watcher.c", "\"total_grep_matches\":1", false}, /* basename unchanged */
         {"*.c", "\"total_grep_matches\":2", false},
+        {"", "\"total_grep_matches\":2", false}, /* empty: no filter */
         {"lib/*.c", "\"total_grep_matches\":0", true},
     };
     bool ok = true;
@@ -25172,7 +25300,20 @@ TEST(tool_detect_changes_invalid_base_is_an_error) {
                             "\"base_branch\":\"refs/heads/cbm-base-that-does-not-exist\","
                             "\"scope\":\"files\",\"format\":\"json\"}");
     bool errored = response_contains_json_fragment(response, "\"isError\":true");
+    bool names_base = response && strstr(response, "base_branch \\\"refs/heads/cbm-base-that");
 
+    /* The same revision given as `since` is an error about `since`. */
+    char *since_response =
+        cbm_mcp_handle_tool(srv, "detect_changes",
+                            "{\"project\":\"detect-invalid-base-project\","
+                            "\"since\":\"refs/heads/cbm-base-that-does-not-exist\","
+                            "\"scope\":\"files\",\"format\":\"json\"}");
+    bool since_errored = response_contains_json_fragment(since_response, "\"isError\":true");
+    bool names_since = since_response &&
+                       strstr(since_response, "since \\\"refs/heads/cbm-base-that") &&
+                       !strstr(since_response, "base_branch");
+
+    free(since_response);
     free(response);
     cbm_mcp_server_free(srv);
     restore_cache_dir(saved_cache_copy);
@@ -25181,6 +25322,9 @@ TEST(tool_detect_changes_invalid_base_is_an_error) {
     ASSERT_EQ(th_rmtree(repo), 0);
 
     ASSERT_TRUE(errored);
+    ASSERT_TRUE(names_base);
+    ASSERT_TRUE(since_errored);
+    ASSERT_TRUE(names_since);
     PASS();
 }
 
@@ -28578,6 +28722,59 @@ TEST(tool_compare_graphs_validation_and_scan_cap_are_atomic_issue525) {
     ASSERT_NOT_NULL(malformed_rpc);
     ASSERT_NOT_NULL(strstr(malformed_rpc, "-32700"));
     free(malformed_rpc);
+    cbm_mcp_server_free(server);
+    ASSERT_TRUE(compare_graphs_fixture_close(&fixture));
+    PASS();
+}
+
+/* An error about what the caller sent names it: which argument is unknown, and
+ * which of the two projects is not indexed. */
+TEST(tool_compare_graphs_errors_name_the_argument_and_the_project) {
+    compare_graphs_fixture_t fixture;
+    ASSERT_TRUE(compare_graphs_fixture_open(&fixture));
+    cbm_mcp_server_t *server = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(server);
+    static const struct {
+        const char *args;
+        const char *code;
+        const char *named;
+    } cases[] = {
+        {"{\"base_project\":\"base525\",\"target_project\":\"target525\",\"limt\":5}",
+         "invalid_arguments", "unknown argument \"limt\""},
+        {"{\"base_project\":\"base525\",\"target_project\":\"ghost525\"}", "project_not_indexed",
+         "target_project \"ghost525\" is not indexed"},
+        {"{\"base_project\":\"ghost525\",\"target_project\":\"target525\"}", "project_not_indexed",
+         "base_project \"ghost525\" is not indexed"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char *response = cbm_mcp_handle_tool(server, "compare_graphs", cases[i].args);
+        ASSERT_NOT_NULL(response);
+        ASSERT_NOT_NULL(strstr(response, "\"isError\":true"));
+        char *inner = extract_text_content(response);
+        yyjson_doc *doc = inner ? yyjson_read(inner, strlen(inner), 0) : NULL;
+        ASSERT_NOT_NULL(doc);
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(root, "code")), cases[i].code);
+        const char *error = yyjson_get_str(yyjson_obj_get(root, "error"));
+        ASSERT_NOT_NULL(error);
+        ASSERT_NOT_NULL(strstr(error, cases[i].named));
+        yyjson_doc_free(doc);
+        free(inner);
+        free(response);
+    }
+
+    /* A long name is cut between characters, so the answer stays valid UTF-8. */
+    char args[CBM_SZ_256] = "{\"base_project\":\"base525\",\"target_project\":\"target525\",\"";
+    for (int i = 0; i < 40; i++) {
+        strcat(args, "\xd1\x8f");
+    }
+    strcat(args, "\":5}");
+    char *response = cbm_mcp_handle_tool(server, "compare_graphs", args);
+    char *inner = extract_text_content(response);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "\xd1\x8f\\\": compare_graphs takes base_project"));
+    free(inner);
+    free(response);
     cbm_mcp_server_free(server);
     ASSERT_TRUE(compare_graphs_fixture_close(&fixture));
     PASS();
@@ -33731,7 +33928,13 @@ TEST(detect_changes_rejects_option_like_base_branch) {
              "\"params\":{\"name\":\"detect_changes\","
              "\"arguments\":{\"project\":\"p\",\"base_branch\":\"--output=/tmp/cbm_pwn\"}}}");
     ASSERT_NOT_NULL(resp);
-    ASSERT_NOT_NULL(strstr(resp, "invalid characters"));
+    ASSERT_NOT_NULL(strstr(resp, "base_branch contains invalid characters"));
+    free(resp);
+    /* `since` takes the same check, and the error names the parameter given. */
+    resp = cbm_mcp_handle_tool(srv, "detect_changes",
+                               "{\"project\":\"p\",\"since\":\"--output=/tmp/cbm_pwn\"}");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_NOT_NULL(strstr(resp, "since contains invalid characters"));
     free(resp);
     cbm_mcp_server_free(srv);
     PASS();
@@ -33821,6 +34024,80 @@ TEST(index_repository_refuses_overbroad_roots_by_default) {
         cbm_setenv("CBM_ALLOWED_ROOT", saved_copy, 1);
         free(saved_copy);
     }
+    PASS();
+}
+
+static char *index_target_status_stub(void *context, const char *project) {
+    (void)context;
+    (void)project;
+    return cbm_mcp_text_result("{\"status\":\"running\"}", false);
+}
+
+/* A repo_path with no directory behind it is said to be exactly that. It is not
+ * offered for approval as a broad root, and "Check repo_path exists" is not
+ * left to the caller. */
+TEST(index_repository_says_when_repo_path_is_no_directory) {
+    const char *saved_root = getenv("CBM_ALLOWED_ROOT");
+    char *saved_root_copy = saved_root ? strdup(saved_root) : NULL;
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    char base[CBM_SZ_1K];
+    snprintf(base, sizeof(base), "%s/cbm-index-target-XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(base));
+    char cache[CBM_SZ_2K];
+    char file[CBM_SZ_2K];
+    snprintf(cache, sizeof(cache), "%s/cache", base);
+    snprintf(file, sizeof(file), "%s/main.c", base);
+    bool setup = cbm_mkdir(cache) == 0 && th_write_file(file, "int main(void);\n") == 0;
+    cbm_unsetenv("CBM_ALLOWED_ROOT");
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+
+    char *broad = cbm_mcp_handle_tool(srv, "index_repository",
+                                      "{\"repo_path\":\"/cbm-no-such-top-level-directory\"}");
+    cbm_mcp_server_set_index_status_provider(srv, index_target_status_stub, NULL);
+    char *status =
+        cbm_mcp_handle_tool(srv, "index_repository",
+                            "{\"status\":true,\"repo_path\":\"/cbm-no-such-top-level-directory\"}");
+    char args[CBM_SZ_4K];
+    snprintf(args, sizeof(args), "{\"repo_path\":\"%s/nowhere\"}", base);
+    char *absent = cbm_mcp_handle_tool(srv, "index_repository", args);
+    snprintf(args, sizeof(args), "{\"repo_path\":\"%s\"}", file);
+    char *regular = cbm_mcp_handle_tool(srv, "index_repository", args);
+    char *existing = cbm_mcp_handle_tool(srv, "index_repository", "{\"repo_path\":\"/usr\"}");
+
+    cbm_mcp_server_free(srv);
+    restore_cache_dir(saved_cache_copy);
+    free(saved_cache_copy);
+    if (saved_root_copy) {
+        cbm_setenv("CBM_ALLOWED_ROOT", saved_root_copy, 1);
+        free(saved_root_copy);
+    }
+    th_rmtree(base);
+
+    ASSERT_TRUE(setup);
+    ASSERT_NOT_NULL(broad);
+    ASSERT_NOT_NULL(strstr(broad, "repo_path does not exist"));
+    ASSERT_NULL(strstr(broad, "--approve-broad"));
+    ASSERT_NOT_NULL(status);
+    ASSERT_NOT_NULL(strstr(status, "repo_path does not exist"));
+    ASSERT_NULL(strstr(status, "--approve-broad"));
+    ASSERT_NOT_NULL(absent);
+    ASSERT_NOT_NULL(strstr(absent, "target_unavailable"));
+    ASSERT_NOT_NULL(strstr(absent, "Pipeline failed: repo_path does not exist"));
+    ASSERT_NOT_NULL(regular);
+    ASSERT_NOT_NULL(strstr(regular, "target_unavailable"));
+    ASSERT_NOT_NULL(strstr(regular, "Pipeline failed: repo_path is not a directory"));
+    ASSERT_NOT_NULL(existing);
+#ifndef _WIN32
+    /* A broad root that is there keeps its refusal and the way to approve it. */
+    ASSERT_NOT_NULL(strstr(existing, "allow-root --approve-broad"));
+#endif
+    free(broad);
+    free(status);
+    free(absent);
+    free(regular);
+    free(existing);
     PASS();
 }
 
@@ -36484,6 +36761,7 @@ SUITE(mcp) {
     RUN_TEST(detect_changes_rejects_windows_cmd_metacharacters_in_base_branch);
     RUN_TEST(detect_changes_rejects_windows_cmd_metacharacters_in_project_root);
     RUN_TEST(index_repository_refuses_overbroad_roots_by_default);
+    RUN_TEST(index_repository_says_when_repo_path_is_no_directory);
     RUN_TEST(index_repository_honors_allowed_root);
     RUN_TEST(index_repository_reads_allowed_root_via_safe_getenv);
     RUN_TEST(index_repository_status_reads_allowed_root_via_safe_getenv);
@@ -36609,6 +36887,7 @@ SUITE(mcp) {
     RUN_TEST(tool_compare_graphs_progress_cancel_clears_handler_issue525);
     RUN_TEST(tool_compare_graphs_enforces_encoded_budget_issue525);
     RUN_TEST(tool_compare_graphs_validation_and_scan_cap_are_atomic_issue525);
+    RUN_TEST(tool_compare_graphs_errors_name_the_argument_and_the_project);
     RUN_TEST(tool_compare_graphs_cancel_and_readonly_handles_release_issue525);
     RUN_TEST(tool_get_file_outline_returns_bounded_filtered_columnar_rows_issue469);
     RUN_TEST(tool_get_file_outline_shows_doc_candidates_of_file_and_folders);
@@ -36618,6 +36897,7 @@ SUITE(mcp) {
     RUN_TEST(tool_search_graph_exclude_test_callers);
     RUN_TEST(tool_search_graph_empty_hint_describes_combined_filters_issue1366);
     RUN_TEST(tool_search_graph_invalid_in_degree);
+    RUN_TEST(tool_search_graph_query_refuses_filters_it_does_not_apply);
     RUN_TEST(tool_search_graph_semantic_only_skips_structural_results_issue1295);
     RUN_TEST(tool_search_graph_grouped_dotless_qn_round_trips);
     RUN_TEST(tool_swift_overload_presentation_issue2061);
@@ -36723,6 +37003,7 @@ SUITE(mcp) {
 
     /* Tool handlers with validation */
     RUN_TEST(tool_trace_path_unresolved_callers);
+    RUN_TEST(tool_trace_path_names_an_edge_type_the_index_lacks);
     RUN_TEST(tool_trace_path_recursion_metadata_issue2816);
     RUN_TEST(tool_trace_path_recursion_union_and_edges_issue2816);
     RUN_TEST(tool_trace_path_recursion_survives_budget_floor_issue2816);
