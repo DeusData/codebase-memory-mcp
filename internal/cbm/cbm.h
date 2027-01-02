@@ -386,6 +386,9 @@ typedef struct {
      * stays valid. */
     bool is_getter;
     bool is_setter;
+    /* TS/TSX only: a member of a typed object literal: 1 + the index of the literal
+     * in CBMFileResult.typed_literals. 0 for every other definition. */
+    int typed_literal;
 } CBMDefinition;
 
 /* Declared-type facts that no graph property carries. The LSP registrars
@@ -487,13 +490,6 @@ typedef struct CBMDefTypeFacts {
  * meant, so what is found by name has no edge to it. Value "true"; the node keeps the
  * property. */
 #define CBM_PROP_SHARED_MEMBER "shared_member"
-
-/* extra_props key of a member of a typed TypeScript object literal: the types whose method
- * of its name it implements, as written and joined by CBM_LITERAL_TYPES_AND ("Store",
- * "ui.Panel & Store"). The semantic pass gives it its OVERRIDE edges; it is no base of a
- * class, and no INHERITS or IMPLEMENTS edge comes from it. */
-#define CBM_PROP_LITERAL_TYPE "literal_type"
-#define CBM_LITERAL_TYPES_AND " & "
 
 /* extra_props key of the full proto name of a gRPC service ("shop.v1.Cart"),
  * on a .proto service that has a package and on what generated code declares for
@@ -1082,6 +1078,41 @@ typedef struct {
     int cap;
 } CBMVbRwMemberArray;
 
+/* TypeScript: the types an object literal is written with (extract_literals.c). Its
+ * members override the methods of these types; the literal is no class, and no INHERITS
+ * or IMPLEMENTS edge comes from it. */
+typedef enum {
+    CBM_LITERAL_TYPE_OF_FILE = 0,
+    CBM_LITERAL_TYPE_IMPORTED,
+    CBM_LITERAL_TYPE_OF_PAGE, // a page with script blocks: either one, by another block
+} CBMLiteralTypeFrom;
+
+typedef struct {
+    const char *name; // an import as written, a type of the file with its namespaces
+    uint32_t line;    // of a type declared in a function or a block, else 0
+    CBMLiteralTypeFrom from;
+    int filter; // 1 + index of the innermost Omit or Pick around it, 0: none
+} CBMLiteralType;
+
+typedef struct {
+    const char **keys; // NULL-terminated
+    int outer;         // the filter around this one, as CBMLiteralType.filter
+    bool pick;         // only the keys stay (Pick), not all others (Omit)
+} CBMLiteralFilter;
+
+typedef struct {
+    CBMLiteralType *types;
+    CBMLiteralFilter *filters;
+    int type_count;
+    int filter_count;
+} CBMTypedLiteral;
+
+typedef struct {
+    CBMTypedLiteral *items;
+    int count;
+    int cap;
+} CBMTypedLiteralArray;
+
 /* Java: the class whose field `this.x`, `super.x`, `T.this.x` or `T.x` names, as
  * seen from the definition that makes the reference. No local hides such an x. */
 typedef enum {
@@ -1625,6 +1656,7 @@ typedef struct CBMFileResult {
     CBMCallUrlRefArray call_url_refs;         // JS/TS only; keyed by calls index
     CBMVbUsageMemberArray vb_usage_members;   // VB.NET only; keyed by usages index
     CBMVbRwMemberArray vb_rw_members;         // VB.NET only; keyed by rw index
+    CBMTypedLiteralArray typed_literals;      // TS only; CBMDefinition.typed_literal
     CBMImportArray imports;
     CBMPyNamespaceFacts py_namespace;
     CBMUsageArray usages;
@@ -1985,9 +2017,9 @@ typedef struct {
     /* JS family: the functions of the file that are object members, by start
      * byte, once the definitions walk is done; allocated in `scratch`. */
     struct CBMJsCallback *js_callbacks;
-    /* The object literal met last and the type written for it (ts_note_literal_type). */
-    const void *ts_literal;
-    TSNode ts_literal_type;
+    /* TypeScript: the object literals met so far and the names in sight of them
+     * (extract_literals.c), NULL until the first member of one. */
+    struct CBMLiteralScopes *ts_literals;
     int js_callback_count;
     int js_callback_cap;
     /* A page with several script blocks: the names of the members met so far
@@ -1998,6 +2030,16 @@ typedef struct {
 /* The name of the object member `node` is, or NULL (extract_defs.c). The string
  * is written in place when a later member of the file takes the plain name. */
 const char *cbm_js_callback_qn(const CBMExtractCtx *ctx, TSNode node);
+
+/* Connect `def`, a member of the object literal `object`, with the record of the types
+ * that the literal is written with (extract_literals.c); nothing when it has none. The
+ * second call, once the definitions of the program are walked, frees the tables. */
+void cbm_ts_note_literal_member(CBMExtractCtx *ctx, TSNode object, CBMDefinition *def);
+void cbm_ts_literals_done(CBMExtractCtx *ctx);
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Types, keys, declarations and scopes looked at for typed literals, cumulative. */
+uint64_t cbm_ts_literal_test_work(void);
+#endif
 
 /* Take CBM_PROP_SHARED_MEMBER off the names that another definition of the file has as
  * well. Once per file, after its definitions, those of all script blocks included. */

@@ -1614,6 +1614,130 @@ TEST(complexity_ts_shared_member_names_stay_linear) {
     PASS();
 }
 
+/* Typed object literals: `n` members or literals against `n` types, keys, sides or helpers.
+ * Reading the types and matching the members are counted apart; both grow with the sum. */
+typedef enum {
+    CX_LIT_TYPES,    /* one literal, its type an intersection of n interfaces */
+    CX_LIT_OMIT,     /* ... Omit with n keys of an interface with n methods */
+    CX_LIT_PICK,     /* ... the same for Pick */
+    CX_LIT_SIDES,    /* ... a union of n strings and one interface */
+    CX_LIT_NESTED,   /* ... n times Omit around each other */
+    CX_LIT_LITERALS, /* n literals with one member each of an interface with n methods */
+    CX_LIT_BLOCKS,   /* n functions with a type and a literal of their own */
+    CX_LIT_SHAPES
+} cx_literal_shape_t;
+
+static const char *const cx_literal_names[CX_LIT_SHAPES] = {
+    "types",        "keys of Omit", "keys of Pick", "union sides",
+    "nested Omits", "literals",     "functions"};
+
+static int cx_build_tsliteral(const char *root, cx_literal_shape_t shape, int n) {
+    size_t cap = ((size_t)n + 1) * 256;
+    char *out = malloc(cap);
+    if (!out) {
+        return -1;
+    }
+    size_t at = 0;
+#define CX_ADD(...) at += (size_t)snprintf(out + at, cap - at, __VA_ARGS__)
+#define CX_EACH(...)              \
+    for (int i = 0; i < n; i++) { \
+        CX_ADD(__VA_ARGS__);      \
+    }
+    if (shape == CX_LIT_TYPES) {
+        CX_EACH("interface T%d { m%d(): void }\n", i, i);
+        CX_ADD("const a: T0");
+        for (int i = 1; i < n; i++) {
+            CX_ADD(" & T%d", i);
+        }
+    } else if (shape == CX_LIT_BLOCKS) {
+        CX_EACH("function f%d() { interface T%d { m%d(): void } const a: T%d = { m%d() {} }; }\n",
+                i, i, i, i, i);
+    } else {
+        CX_ADD("interface Big {\n");
+        CX_EACH("  m%d(): void;\n", i);
+        CX_ADD("}\n");
+    }
+    if (shape == CX_LIT_OMIT || shape == CX_LIT_PICK) {
+        CX_ADD("const a: %s<Big, 'none'", shape == CX_LIT_OMIT ? "Omit" : "Pick");
+        for (int i = 0; i < n; i += 2) {
+            CX_ADD(" | 'm%d'", i);
+        }
+        CX_ADD(">");
+    } else if (shape == CX_LIT_SIDES) {
+        CX_ADD("const a: ");
+        CX_EACH("'s%d' | ", i);
+        CX_ADD("Big");
+    } else if (shape == CX_LIT_NESTED) {
+        CX_ADD("const a: ");
+        CX_EACH("Omit<");
+        CX_ADD("Big");
+        CX_EACH(", 'x%d'>", i);
+    } else if (shape == CX_LIT_LITERALS) {
+        CX_EACH("const a%d: Big = { m%d() {} };\n", i, i);
+    }
+    if (shape != CX_LIT_LITERALS && shape != CX_LIT_BLOCKS) {
+        CX_ADD(" = {\n");
+        CX_EACH("  m%d() {},\n", i);
+        CX_ADD("};\n");
+    }
+#undef CX_EACH
+#undef CX_ADD
+    int rc = at < cap ? th_write_file(TH_PATH(root, "literal.ts"), out) : -1;
+    free(out);
+    return rc;
+}
+
+/* The work of reading and of matching, and the OVERRIDE edges. */
+static int cx_tsliteral_work(cx_literal_shape_t shape, int n, uint64_t work[2], int *edges) {
+    char root[512];
+    char db[600];
+    snprintf(root, sizeof(root), "%s/cbm_cxliteral_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(root)) {
+        return -1;
+    }
+    snprintf(db, sizeof(db), "%s/cx.db", root);
+    int rc = cx_build_tsliteral(root, shape, n);
+    cbm_pipeline_t *p = rc == 0 ? cbm_pipeline_new(root, db, CBM_MODE_FULL) : NULL;
+    uint64_t read = cbm_ts_literal_test_work();
+    uint64_t match = cbm_test_override_match_work();
+    rc = p ? cbm_pipeline_run(p) : -1;
+    work[0] = cbm_ts_literal_test_work() - read;
+    work[1] = cbm_test_override_match_work() - match;
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
+    *edges = s ? cbm_store_count_edges_by_type(s, cbm_pipeline_project_name(p), "OVERRIDE") : -1;
+    if (s) {
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    (void)cx_remove_corpus(root);
+    return rc;
+}
+
+TEST(complexity_ts_typed_literals_cost_the_sum) {
+    enum { N = 200 };
+    bool linear = true;
+    for (int shape = 0; shape < CX_LIT_SHAPES; shape++) {
+        uint64_t small[2] = {0};
+        uint64_t large[2] = {0};
+        int edges[2] = {0};
+        ASSERT_EQ(cx_tsliteral_work((cx_literal_shape_t)shape, N, small, &edges[0]), 0);
+        ASSERT_EQ(cx_tsliteral_work((cx_literal_shape_t)shape, 2 * N, large, &edges[1]), 0);
+        double read = cx_ratio((double)large[0], (double)small[0]);
+        double match = cx_ratio((double)large[1], (double)small[1]);
+        printf("    typed literals, %s: read %llu (%.2f), match %llu (%.2f), %d edges\n",
+               cx_literal_names[shape], (unsigned long long)small[0], read,
+               (unsigned long long)small[1], match, edges[0]);
+        /* Every member has its edge, but for the half that the keys take away. */
+        int want = shape == CX_LIT_OMIT || shape == CX_LIT_PICK ? N / 2 : N;
+        ASSERT_EQ(edges[0], want);
+        ASSERT_EQ(edges[1], 2 * want);
+        linear = linear && read <= CX_RATIO_HI && match >= CX_RATIO_LO && match <= CX_RATIO_HI;
+        linear = linear && small[0] < (uint64_t)N * 20 && small[1] < (uint64_t)N * 20;
+    }
+    ASSERT_TRUE(linear);
+    PASS();
+}
+
 TEST(complexity_ts_calls_on_a_default_client_look_imports_up_once) {
     CxMetrics a = {0};
     CxMetrics b = {0};
@@ -3747,6 +3871,7 @@ SUITE(complexity) {
     RUN_TEST(complexity_ts_namespace_members_take_one_walk);
     RUN_TEST(complexity_ts_calls_on_imported_classes_look_imports_up_once);
     RUN_TEST(complexity_ts_shared_member_names_stay_linear);
+    RUN_TEST(complexity_ts_typed_literals_cost_the_sum);
     RUN_TEST(complexity_ts_calls_on_a_default_client_look_imports_up_once);
     RUN_TEST(complexity_ts_barrel_chain_stays_linear);
     RUN_TEST(complexity_ts_barrels_share_a_star_target);
