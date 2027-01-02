@@ -2109,6 +2109,13 @@ TEST(csharp_null_conditional_callee_keeps_its_receiver) {
         {"m?.Run() ?? n?.Run()", "m.Run"},
         {"m?.Run() ?? n?.Run()", "n.Run"},
         {"(o ?? n)?.Run()", "(o ?? n).Run"},
+        {"(Node)this?.Run()", "this.Run"},
+        {"-this?.Run()", "this.Run"},
+        {"!this?.Mine().Ok()", "this.Mine().Ok"},
+        {"!/* ? */ this?.Run()", "this.Run"},
+        {"c ? n?.Run() : b ? m?.Run() : o?.Run()", "o.Run"},
+        {"n?.Next!.Run()", "n.Next!.Run"},
+        {"n /* ? */ ?.Run()", "n /* ? */ .Run"},
         /* each link of a chain has its own text */
         {"n?.A(x)?.B()?.C()", "n.A"},
         {"n?.A(x)?.B()?.C()", "n.A(x).B"},
@@ -2149,6 +2156,14 @@ TEST(csharp_null_conditional_call_keeps_the_usage_of_its_receiver) {
     ASSERT_EQ(next, 1);
     ASSERT_EQ(index, 1);
     ASSERT_EQ(called, 0);
+    /* an element that is called has no name to take */
+    r = extract("class Use {\n  void A() { _all?[_i](1); }\n}\n", CBM_LANG_CSHARP, "t", "Use.cs");
+    ASSERT_NOT_NULL(r);
+    receiver = count_usages_named(r, "_all");
+    index = count_usages_named(r, "_i");
+    cbm_free_result(r);
+    ASSERT_EQ(receiver, 1);
+    ASSERT_EQ(index, 1);
     PASS();
 }
 

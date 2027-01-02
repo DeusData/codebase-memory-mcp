@@ -76,6 +76,8 @@ static const CBMType *cs_eval_invocation_type(CSLSPContext *ctx, TSNode call);
 static const CBMType *cs_eval_member_access_type(CSLSPContext *ctx, TSNode node);
 static const CBMType *cs_eval_object_creation_type(CSLSPContext *ctx, TSNode node);
 static const CBMType *cs_eval_identifier_type(CSLSPContext *ctx, TSNode node);
+static const CBMType *cs_eval_receiver_type(CSLSPContext *ctx, TSNode node);
+static const CBMType *cs_nullable_of(CBMArena *arena, const CBMType *t);
 static const CBMType *cs_substitute_type_params(CBMArena *arena, const CBMType *t,
                                                 const char **param_names,
                                                 const CBMType **param_args);
@@ -1426,6 +1428,89 @@ static bool cs_arg_misfits(CSLSPContext *ctx, cs_arg_t *arg, const CBMType *para
     return cs_steps_to(ctx, arg->up, want) < 0;
 }
 
+/* A chain of members, calls and indexes. */
+typedef struct {
+    bool conditional; /* it has a `?.` */
+    /* The grammar reads `a + n?.B` as `(a + n)?.B`. Then the chain begins with an operator: this
+     * one, of which the first receiver is the last operand. Else a null node. */
+    TSNode op;
+    TSNode operand;
+} cs_chain_t;
+
+static cs_chain_t cs_read_chain(TSNode node) {
+    cs_chain_t chain = {0};
+    while (!ts_node_is_null(node)) {
+        const char *kind = ts_node_type(node);
+        if (strcmp(kind, "conditional_access_expression") == 0) {
+            chain.conditional = true;
+            TSNode first = ts_node_child_by_field_name(node, "condition", 9);
+            if (!ts_node_is_null(first) && !ts_node_is_null(cbm_csharp_last_operand(first))) {
+                chain.op = first;
+                chain.operand = cbm_csharp_null_conditional_receiver(node);
+                return chain;
+            }
+            node = first;
+        } else if (strcmp(kind, "invocation_expression") == 0) {
+            node = ts_node_child_by_field_name(node, "function", 8);
+        } else if (strcmp(kind, "member_access_expression") == 0 ||
+                   strcmp(kind, "element_access_expression") == 0) {
+            node = ts_node_child_by_field_name(node, "expression", 10);
+        } else if (strcmp(kind, "postfix_unary_expression") == 0) {
+            node = cs_first_named_child(node); /* `n?.B!` */
+        } else {
+            break;
+        }
+    }
+    return chain;
+}
+
+/* How tightly the operator of a binary expression binds; 0 for any other node. */
+static int cs_operator_rank(const CSLSPContext *ctx, TSNode node) {
+    static const struct {
+        const char *text;
+        int rank;
+    } ranks[] = {{"??", 1},  {"||", 2}, {"&&", 3}, {"|", 4},  {"^", 5},  {"&", 6},  {"==", 7},
+                 {"!=", 7},  {"<", 8},  {">", 8},  {"<=", 8}, {">=", 8}, {"<<", 9}, {">>", 9},
+                 {">>>", 9}, {"+", 10}, {"-", 10}, {"*", 11}, {"/", 11}, {"%", 11}};
+    TSNode op = cs_node_is(node, "binary_expression")
+                    ? ts_node_child_by_field_name(node, "operator", 8)
+                    : (TSNode){0};
+    if (ts_node_is_null(op)) {
+        return 0;
+    }
+    const char *text = ctx->source + ts_node_start_byte(op);
+    size_t length = ts_node_end_byte(op) - ts_node_start_byte(op);
+    for (size_t i = 0; i < sizeof(ranks) / sizeof(ranks[0]); i++) {
+        if (strlen(ranks[i].text) == length && memcmp(ranks[i].text, text, length) == 0) {
+            return ranks[i].rank;
+        }
+    }
+    return 0;
+}
+
+/* In `a == n?.B + c` the grammar has `+` outside, and C# has `==`. The chain at the left end of
+ * the binary expression `node` that begins with a weaker operator than node's, or one without
+ * an operator. `deep`: also one further left, `a == n?.B + m?.C + d`. */
+static cs_chain_t cs_weaker_operator_in(const CSLSPContext *ctx, TSNode node, bool deep) {
+    int rank = cs_operator_rank(ctx, node);
+    while (rank > 0) {
+        node = ts_node_child_by_field_name(node, "left", 4);
+        while (deep && cs_node_is(node, "binary_expression")) {
+            node = ts_node_child_by_field_name(node, "left", 4);
+        }
+        cs_chain_t chain = cs_read_chain(node);
+        int before = ts_node_is_null(chain.op) ? 0 : cs_operator_rank(ctx, chain.op);
+        if (before > 0 && before < rank) {
+            return chain;
+        }
+        if (before == 0 || !deep) {
+            break;
+        }
+        node = chain.op;
+    }
+    return (cs_chain_t){0};
+}
+
 static bool cs_is_string(const CBMType *t) {
     return t && t->kind == CBM_TYPE_NAMED &&
            strcmp(cs_short_name(t->data.named.qualified_name), "String") == 0;
@@ -1435,19 +1520,36 @@ static bool cs_is_string(const CBMType *t) {
  * side's type for an operator, the tested value's for `switch`. Of `+` one thing is
  * sure: a string on either side makes a string. `read` is what cs_eval_expr_type gave
  * for the node, NULL when it was not asked: nested calls must not read a node twice. */
-static const CBMType *cs_sure_type(CSLSPContext *ctx, // NOLINT(misc-no-recursion)
-                                   TSNode node, const CBMType *read) {
-    bool sum = false; /* inside a chain of `+`, going down its left sides */
+static const CBMType *cs_sure_type(CSLSPContext *ctx, TSNode node, const CBMType *read);
+
+static const CBMType *cs_sure_type_in(CSLSPContext *ctx, // NOLINT(misc-no-recursion)
+                                      TSNode node, const CBMType *read) {
+    bool sum = false;    /* inside a chain of `+`, going down its left sides */
+    bool bottom = false; /* its leftmost side was asked for an operator that binds weaker */
     for (;;) {
+        if (ctx->operand_type && ts_node_eq(node, ctx->operand)) {
+            break;
+        }
+        cs_chain_t chain = cs_read_chain(node);
+        if (!ts_node_is_null(chain.op)) { /* `a + n?.B` */
+            const CBMType *last = cs_nullable_of(ctx->arena, cs_eval_receiver_type(ctx, node));
+            ctx->operand = chain.operand;
+            ctx->operand_type = last;
+            node = chain.op;
+            continue;
+        }
         const char *kind = ts_node_is_null(node) ? "" : ts_node_type(node);
         if (strcmp(kind, "parenthesized_expression") == 0 ||
             strcmp(kind, "prefix_unary_expression") == 0 ||
             strcmp(kind, "postfix_unary_expression") == 0) {
-            node = cs_first_named_child(node);
+            TSNode inner = cs_first_named_child(node);
+            node = ts_node_is_null(inner) ? cbm_csharp_last_operand(node) : inner;
+            bottom = false;
             continue;
         }
         if (strcmp(kind, "conditional_expression") == 0) {
             node = ts_node_child_by_field_name(node, "consequence", 11);
+            bottom = false;
             continue;
         }
         if (strcmp(kind, "switch_expression") == 0) {
@@ -1472,6 +1574,16 @@ static const CBMType *cs_sure_type(CSLSPContext *ctx, // NOLINT(misc-no-recursio
         if (ctx->eval_depth >= CS_EVAL_MAX_DEPTH) {
             return cbm_type_unknown();
         }
+        if (!bottom) {
+            bottom = true;
+            chain = cs_weaker_operator_in(ctx, node, true);
+            if (!ts_node_is_null(chain.op)) {
+                ctx->operand = chain.operand;
+                ctx->operand_type = cbm_type_unknown();
+                node = chain.op;
+                continue;
+            }
+        }
         ctx->eval_depth++;
         TSNode right = ts_node_child_by_field_name(node, "right", 5);
         bool text_right = cs_is_string(cs_sure_type(ctx, right, NULL));
@@ -1485,6 +1597,16 @@ static const CBMType *cs_sure_type(CSLSPContext *ctx, // NOLINT(misc-no-recursio
     /* an operator has the type of its left side there, so `read` is this one's too */
     const CBMType *t = read || ts_node_is_null(node) ? read : cs_eval_expr_type(ctx, node);
     return t && (!sum || cs_is_string(t)) ? t : cbm_type_unknown();
+}
+
+static const CBMType *cs_sure_type(CSLSPContext *ctx, // NOLINT(misc-no-recursion)
+                                   TSNode node, const CBMType *read) {
+    const TSNode operand = ctx->operand;
+    const CBMType *operand_type = ctx->operand_type;
+    const CBMType *t = cs_sure_type_in(ctx, node, read);
+    ctx->operand = operand;
+    ctx->operand_type = operand_type;
+    return t;
 }
 
 /* An operation or a `switch` that is a receiver stands in parentheses. */
@@ -2119,23 +2241,27 @@ static bool cs_access_parts(TSNode access, TSNode *receiver, TSNode *name) {
     return false;
 }
 
-/* Whether the value of `node` is null when a receiver in it is: `a?.B.C()`. */
-static bool cs_is_null_conditional(TSNode node) {
-    while (!ts_node_is_null(node)) {
-        const char *kind = ts_node_type(node);
-        if (strcmp(kind, "conditional_access_expression") == 0) {
-            return true;
-        }
-        if (strcmp(kind, "invocation_expression") == 0) {
-            node = ts_node_child_by_field_name(node, "function", 8);
-        } else if (strcmp(kind, "member_access_expression") == 0 ||
-                   strcmp(kind, "element_access_expression") == 0) {
-            node = ts_node_child_by_field_name(node, "expression", 10);
-        } else {
-            return false;
-        }
+/* The type of the operator a chain begins with, `type` being the chain's own. */
+static const CBMType *cs_eval_operator_before(CSLSPContext *ctx, const cs_chain_t *chain,
+                                              const CBMType *type) {
+    const TSNode operand = ctx->operand;
+    const CBMType *operand_type = ctx->operand_type;
+    ctx->operand = chain->operand;
+    ctx->operand_type = type;
+    const CBMType *t = cs_eval_expr_type(ctx, chain->op);
+    ctx->operand = operand;
+    ctx->operand_type = operand_type;
+    return t;
+}
+
+/* The type of the value of `node`, whose last member has the type `t`. */
+static const CBMType *cs_value_of_chain(CSLSPContext *ctx, TSNode node, const CBMType *t) {
+    cs_chain_t chain = cs_read_chain(node);
+    if (!chain.conditional) {
+        return t;
     }
-    return false;
+    t = t ? cs_nullable_of(ctx->arena, t) : cbm_type_unknown();
+    return ts_node_is_null(chain.op) ? t : cs_eval_operator_before(ctx, &chain, t);
 }
 
 /* The type of `x` in `x.M`. In `a?.B.M` the member is asked of B's own type: where `a`
@@ -2150,8 +2276,7 @@ static const CBMType *cs_eval_element_type(CSLSPContext *ctx, TSNode node) {
     TSNode obj;
     TSNode name;
     (void)cs_access_parts(node, &obj, &name);
-    const CBMType *recv =
-        ts_node_is_null(obj) ? NULL : cs_unwrap_nullable(cs_eval_receiver_type(ctx, obj));
+    const CBMType *recv = ts_node_is_null(obj) ? NULL : cs_eval_receiver_type(ctx, obj);
     const CBMType *const *args =
         recv && recv->kind == CBM_TYPE_TEMPLATE ? recv->data.template_type.template_args : NULL;
     if (!args || !args[0]) {
@@ -2163,6 +2288,9 @@ static const CBMType *cs_eval_element_type(CSLSPContext *ctx, TSNode node) {
 const CBMType *cs_eval_expr_type(CSLSPContext *ctx, TSNode node) {
     bool receiver = ctx->eval_receiver;
     ctx->eval_receiver = false;
+    if (ctx->operand_type && ts_node_eq(node, ctx->operand)) {
+        return ctx->operand_type;
+    }
     if (ts_node_is_null(node) || ctx->eval_depth >= CS_EVAL_MAX_DEPTH) {
         return cbm_type_unknown();
     }
@@ -2230,7 +2358,7 @@ const CBMType *cs_eval_expr_type(CSLSPContext *ctx, TSNode node) {
     } else if (strcmp(kind, "is_expression") == 0 || strcmp(kind, "is_pattern_expression") == 0) {
         result = cbm_type_named(ctx->arena, "System.Boolean");
     } else if (strcmp(kind, "await_expression") == 0) {
-        TSNode inner = cs_first_named_child(node);
+        TSNode inner = cbm_csharp_last_operand(node);
         if (!ts_node_is_null(inner)) {
             const CBMType *t = cs_eval_expr_type(ctx, inner);
             result = cs_unwrap_task(ctx, t);
@@ -2247,10 +2375,18 @@ const CBMType *cs_eval_expr_type(CSLSPContext *ctx, TSNode node) {
             result = cbm_type_named(ctx->arena, "System.Boolean");
         } else {
             TSNode left = ts_node_child_by_field_name(node, "left", 4);
+            cs_chain_t weaker = cs_weaker_operator_in(ctx, node, false);
             if (ts_node_is_null(left))
                 left = cs_first_named_child(node);
-            if (!ts_node_is_null(left))
+            if (ts_node_is_null(left))
+                left = cbm_csharp_last_operand(node); /* `-this` */
+            if (!ts_node_is_null(weaker.op)) {
+                result = cs_eval_operator_before(ctx, &weaker, cbm_type_unknown());
+            } else if (strcmp(kind, "postfix_unary_expression") == 0) {
+                result = cs_eval_receiver_type(ctx, left); /* `n?.B!` is in the chain */
+            } else if (!ts_node_is_null(left)) {
                 result = cs_eval_expr_type(ctx, left);
+            }
             /* `a ?? b` is null only when b can be */
             if (opt && strcmp(opt, "??") == 0 && cs_unwrap_nullable(result) != result) {
                 TSNode right = ts_node_child_by_field_name(node, "right", 5);
@@ -2335,9 +2471,8 @@ const CBMType *cs_eval_expr_type(CSLSPContext *ctx, TSNode node) {
     }
 
     ctx->eval_depth--;
-    const CBMType *nullable = receiver ? result : cs_nullable_of(ctx->arena, result);
-    if (nullable != result && cs_is_null_conditional(node)) {
-        result = nullable;
+    if (!receiver) {
+        result = cs_value_of_chain(ctx, node, result);
     }
     return result ? result : cbm_type_unknown();
 }
@@ -3066,7 +3201,7 @@ static const char *cs_resolve_callable_value(CSLSPContext *ctx, TSNode node,
         }
     }
 
-    const CBMType *written_type = cs_eval_expr_type(ctx, receiver);
+    const CBMType *written_type = cs_eval_receiver_type(ctx, receiver);
     const CBMType *receiver_type = cs_unwrap_nullable(written_type);
     const char *type_qn = NULL;
     if (receiver_type && receiver_type->kind == CBM_TYPE_NAMED) {

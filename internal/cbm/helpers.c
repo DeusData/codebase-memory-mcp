@@ -530,22 +530,34 @@ bool cbm_scala_is_companion_object(CBMExtractCtx *ctx, TSNode node, TSNode scope
     return kind == SCC_COMPANION;
 }
 
+TSNode cbm_csharp_last_operand(TSNode op) {
+    const char *kind = ts_node_type(op);
+    if (strcmp(kind, "binary_expression") == 0) {
+        return ts_node_child_by_field_name(op, TS_FIELD("right"));
+    }
+    if (strcmp(kind, "cast_expression") == 0) {
+        return ts_node_child_by_field_name(op, TS_FIELD("value"));
+    }
+    if (strcmp(kind, "prefix_unary_expression") != 0 && strcmp(kind, "await_expression") != 0 &&
+        strcmp(kind, "range_expression") != 0) {
+        return (TSNode){0};
+    }
+    for (uint32_t i = ts_node_child_count(op); i > 0; i--) {
+        TSNode last = ts_node_child(op, i - 1);
+        const char *last_kind = ts_node_type(last);
+        if (strcmp(last_kind, "comment") != 0) {
+            bool value = ts_node_is_named(last) || strcmp(last_kind, "this") == 0;
+            return value ? last : (TSNode){0};
+        }
+    }
+    return (TSNode){0};
+}
+
 TSNode cbm_csharp_null_conditional_receiver(TSNode access) {
     TSNode at = ts_node_child_by_field_name(access, TS_FIELD("condition"));
-    while (!ts_node_is_null(at)) {
-        const char *kind = ts_node_type(at);
-        if (strcmp(kind, "binary_expression") == 0) {
-            at = ts_node_child_by_field_name(at, TS_FIELD("right"));
-            continue;
-        }
-        uint32_t count = ts_node_named_child_count(at);
-        if (count == 0 ||
-            (strcmp(kind, "prefix_unary_expression") != 0 &&
-             strcmp(kind, "await_expression") != 0 && strcmp(kind, "cast_expression") != 0 &&
-             strcmp(kind, "range_expression") != 0)) {
-            break;
-        }
-        at = ts_node_named_child(at, count - 1);
+    for (TSNode next = at; !ts_node_is_null(next);) {
+        at = next;
+        next = cbm_csharp_last_operand(at);
     }
     return at;
 }

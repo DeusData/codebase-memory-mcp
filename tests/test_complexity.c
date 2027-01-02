@@ -2189,6 +2189,16 @@ static const char *cx_line_csharp_plain_link(char *out, size_t cap, int i) {
     snprintf(out, cap, ".F()");
     return out;
 }
+static const char *cx_line_csharp_operand(char *out, size_t cap, int i) {
+    (void)i;
+    snprintf(out, cap, " + n?.F()");
+    return out;
+}
+static const char *cx_line_csharp_plain_operand(char *out, size_t cap, int i) {
+    (void)i;
+    snprintf(out, cap, " + n.F()");
+    return out;
+}
 /* The memory one file's extraction keeps, a chain of `links` calls in it. */
 static size_t cx_chain_bytes(CxLineFn link, int links) {
     char *source =
@@ -2227,6 +2237,12 @@ TEST(complexity_csharp_null_conditional_chain_is_linear) {
     size_t plain = cx_chain_bytes(cx_line_csharp_plain_link, CX_CSHARP_LINKS * 2);
     size_t conditional = cx_chain_bytes(cx_line_csharp_link, CX_CSHARP_LINKS * 2);
     printf("    chain.cs %zu bytes plain, %zu with ?.\n", plain, conditional);
+    ASSERT_GT(plain, (size_t)0);
+    ASSERT_LT(conditional, plain * 3);
+    /* Many operands: the grammar has all before a `?.` in its receiver, and none of it is kept. */
+    plain = cx_chain_bytes(cx_line_csharp_plain_operand, CX_CSHARP_LINKS * 4);
+    conditional = cx_chain_bytes(cx_line_csharp_operand, CX_CSHARP_LINKS * 4);
+    printf("    operands %zu bytes plain, %zu with ?.\n", plain, conditional);
     ASSERT_GT(plain, (size_t)0);
     ASSERT_LT(conditional, plain * 3);
     PASS();

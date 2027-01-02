@@ -46584,7 +46584,7 @@ static const char *const cs_cond_contents[] = {
     "namespace N;\n\npublic class Tool\n{\n    public int Run() { return 2; }\n"
     "    public void Dispose() { }\n    public void Invoke(int a) { }\n"
     "    public void Only() { }\n}\n\npublic class Logger\n{\n    public void Log() { }\n}\n\n"
-    "public class Sink\n{\n    public void Log() { }\n}\n",
+    "public class Sink\n{\n    public static Node Held;\n    public void Log() { }\n}\n",
     /* Ext.cs */
     "namespace N;\n\npublic static class Ext\n{\n    public static int Twice(this int a) "
     "{ return 2 * a; }\n    public static int OrZero(this int? a) { return 0; }\n"
@@ -46606,6 +46606,7 @@ static const char *const cs_cond_contents[] = {
     "    public void Other(Tool t) { t?.Run(); }\n    public void Own() { this?.Member(); }\n"
     "    public void Name() { Logger?.Log(); }\n    public void Extension() { _n?.Show(); }\n"
     "    public void Foreign() { var Sink = Lost.Find(); Sink?.Log(); }\n"
+    "    public void ForeignToo() { var Sink = Lost.Find(); Sink?.Held.Run(); }\n"
     "    public void Value() { _n?.Count.Twice(); }\n"
     "    public void Nullable() { var c = _n?.Count; c.OrZero(); }\n"
     "    public void Group() { (_n?.Count).OrZero(); }\n"
@@ -46650,6 +46651,7 @@ static const cs_wanted_call_t cs_cond_calls[] = {{"Use.Use.Member", "Node.Node.R
                                                  {"Use.Use.Event", "Tool.Tool.Invoke", false},
                                                  {"Use.Use.Dynamic", "Tool.Tool.Only", false},
                                                  {"Use.Use.Unknown", "Tool.Tool.Only", false},
+                                                 {"Use.Use.ForeignToo", "Node.Node.Run", false},
                                                  {"Use.Use.Element", "Tool.Tool.Only", false},
                                                  {"Use.Use.ElementToo", "Tool.Tool.Only", false},
                                                  {"Use.Use.Result", "Tool.Tool.Only", false},
@@ -46701,6 +46703,205 @@ TEST(pipeline_csharp_null_conditional_receiver_is_used) {
                   0);
         ASSERT_TRUE(good);
     }
+    PASS();
+}
+
+/* Each line is indexed twice, with `?.` and `?[` as written and as `.` and `[`: both have the
+ * same calls, `callee` among them. The grammar binds `?.` weaker than an operator, so where
+ * one stands before it both the receiver and the type of the whole are at stake. */
+typedef struct {
+    const char *code;
+    const char *callee; /* NULL: none of the calls below */
+} cs_spelling_t;
+
+static const cs_spelling_t cs_spellings[] = {
+    /* the type of the whole: an argument that has to fit */
+    {"m.Say(\"a\" + n?.Count);", "Ext.Ext.Say"},
+    {"m.Say(\"a\" + n?.Next);", "Ext.Ext.Say"},
+    {"m.Say(\"a\" + n?.Size());", "Ext.Ext.Say"},
+    {"m.Say(\"a\" + l?[0]);", "Ext.Ext.Say"},
+    {"m.Say(\"a\" + d?[\"x\"]);", "Ext.Ext.Say"},
+    {"m.Ask(3 == n?.Count);", "Ext.Ext.Ask"},
+    {"m.Ask(3 > n?.Size());", "Ext.Ext.Ask"},
+    {"m.Ask(o == n?.Next);", "Ext.Ext.Ask"},
+    {"m.Ask(o != n?.Next);", "Ext.Ext.Ask"},
+    {"m.Ask(null == n?.Next);", "Ext.Ext.Ask"},
+    {"m.Ask(o == l?[0]);", "Ext.Ext.Ask"},
+    {"m.Say((string)n?.Tag);", "Ext.Ext.Say"},
+    {"m.Ask((bool)n?.Tag);", "Ext.Ext.Ask"},
+    {"m.Say((string)(object)n?.Next);", "Ext.Ext.Say"},
+    {"n?.Say(\"a\" + m?.Count);", "Ext.Ext.Say"},
+    /* a variable or a receiver of that type */
+    {"var s = \"a\" + n?.Next; s.ToString();", NULL},
+    {"(\"a\" + n?.Next).ToString();", NULL},
+    {"(\"a\" + n?.Count).Note();", "Ext.Ext.Note"},
+    {"var s = o == n?.Next; s.ToString();", NULL},
+    {"(o == n?.Next).ToString();", NULL},
+    {"(o == n?.Next).Yes();", "Ext.Ext.Yes"},
+    {"var s = 3 < n?.Count; s.Yes();", "Ext.Ext.Yes"},
+    {"(!n?.Ok()).Yes();", "Ext.Ext.Yes"},
+    {"var s = -n?.Count; s?.Twice();", "Ext.Ext.Twice"},
+    {"var s = (Tool)(object)n?.Next; s.Run();", "Tool.Tool.Run"},
+    {"var s = (Tool)(object)l?[0]; s.Run();", "Tool.Tool.Run"},
+    {"var s = (Tool)n?.Tag; s.Only();", "Tool.Tool.Only"},
+    {"((Tool)n?.Tag)?.Run();", "Tool.Tool.Run"},
+    {"var s = (int)n?.Size(); s.Twice();", "Ext.Ext.Twice"},
+    {"var s = (Tool)n?.Tag ?? t; s.Run();", "Tool.Tool.Run"},
+    {"var s = b ? (Tool)n?.Tag : null; s.Run();", "Tool.Tool.Run"},
+    {"foreach (var s in (List<Node>)n?.Tag) { s.Run(); }", "Node.Node.Run"},
+    {"((List<Node>)n?.Tag)[0].Run();", "Node.Node.Run"},
+    {"var s = (Node)await n?.LoadAsync(); s.Run();", "Node.Node.Run"},
+    {"var s = await n?.LoadAsync(); s.Run();", "Node.Node.Run"},
+    {"l.ForEach(x => ((Tool)x?.Tag).Run());", "Tool.Tool.Run"},
+    {"var s = o ?? n?.Next; s.Run();", "Node.Node.Run"},
+    /* an operator behind it that binds tighter: the whole is still a bool */
+    {"(o == n?.Name + \"x\").Yes();", "Ext.Ext.Yes"},
+    {"var s = o == n?.Name + \"x\"; s.ToString();", NULL},
+    {"m.Ask(o == n?.Name + \"x\" + \"y\");", "Ext.Ext.Ask"},
+    {"m.Ask(o == n?.Name + m?.Name + \"x\");", "Ext.Ext.Ask"},
+    {"m.Say(\"a\" + n?.Count * 2 + \"x\");", "Ext.Ext.Say"},
+    /* `this` is no named node of the grammar */
+    {"var s = (Node)this?.Run();", "BaseUse.BaseUse.Run"},
+    {"var s = (Logger)this?.Run();", "BaseUse.BaseUse.Run"},
+    {"var s = (Tool)this?.Mine();", "BaseUse.BaseUse.Mine"},
+    {"var s = (object)this?.Mine();", "BaseUse.BaseUse.Mine"},
+    {"var s = (int)this?.Run();", "BaseUse.BaseUse.Run"},
+    {"var s = -this?.Run();", "BaseUse.BaseUse.Run"},
+    {"var s = 1..this?.Run();", "BaseUse.BaseUse.Run"},
+    {"var s = !this?.Mine().Ok();", "Node.Node.Ok"},
+    {"var s = (Node)base.Mine()?.Next;", "BaseUse.BaseUse.Mine"},
+    {"var s = (object)\"abc\"?.Note();", "Ext.Ext.Note"},
+    {"var s = (object)3?.Twice();", "Ext.Ext.Twice"},
+    /* `!` is a link of the chain */
+    {"n?.Count!.Twice();", "Ext.Ext.Twice"},
+    {"n?.Next!.Run();", "Node.Node.Run"},
+    {"b || n?.Next!.Ok();", "Node.Node.Ok"},
+    /* called on the value and not on `int?`, in the middle of a chain */
+    {"v?.ToNode().Run();", "Node.Node.Run"}};
+
+static const char *const cs_spelling_operators[] = {
+    "??", "||", "&&", "|",  "^", "&", "==", "!=", "<", ">",
+    "<=", ">=", "<<", ">>", "+", "-", "*",  "/",  "%"};
+
+enum {
+    CS_SPELLINGS = sizeof(cs_spellings) / sizeof(cs_spellings[0]),
+    CS_SPELLING_OPERATORS = sizeof(cs_spelling_operators) / sizeof(cs_spelling_operators[0]),
+    CS_SPELLING_ROWS = CS_SPELLINGS + CS_SPELLING_OPERATORS,
+    CS_SPELLING_ROOM = 512
+};
+
+/* Line `row` of the table, then one with each operator as receiver, value and argument. */
+static void cs_spelling_code(int row, char *out, size_t room) {
+    if (row < CS_SPELLINGS) {
+        snprintf(out, room, "%s", cs_spellings[row].code);
+        return;
+    }
+    const char *op = cs_spelling_operators[row - CS_SPELLINGS];
+    snprintf(out, room,
+             "var s = 7 %s n?.Size(); s.Twice(); (7 %s n?.Count).Yes(); m.Num(7 %s n?.Count); "
+             "m.Say(t %s n?.Name);",
+             op, op, op, op);
+}
+
+static void cs_spelling_plain(char *code) {
+    char *to = code;
+    for (const char *from = code; *from; from++) {
+        if (*from != '?' || (from[1] != '.' && from[1] != '[')) {
+            *to++ = *from;
+        }
+    }
+    *to = '\0';
+}
+
+static void cs_probe_spellings(cbm_store_t *s, const char *proj, bool *out) {
+    static const char *const callees[] = {
+        "Node.Node.Run",       "Node.Node.Size", "Node.Node.Ok",   "Node.Node.LoadAsync",
+        "Node.Node.ToString",  "Tool.Tool.Run",  "Tool.Tool.Only", "Tool.Logger.Run",
+        "Ext.Ext.Say",         "Ext.Ext.Ask",    "Ext.Ext.Num",    "Ext.Ext.Note",
+        "Ext.Ext.Yes",         "Ext.Ext.Twice",  "Ext.Ext.ToNode", "BaseUse.BaseUse.Run",
+        "BaseUse.BaseUse.Mine"};
+    *out = true;
+    for (int row = 0; row < CS_SPELLING_ROWS; row++) {
+        char code[CS_SPELLING_ROOM];
+        cs_spelling_code(row, code, sizeof(code));
+        const char *wanted = row < CS_SPELLINGS ? cs_spellings[row].callee : "Node.Node.Size";
+        bool met = false;
+        for (size_t c = 0; c < sizeof(callees) / sizeof(callees[0]); c++) {
+            char with[CBM_SZ_64];
+            char without[CBM_SZ_64];
+            snprintf(with, sizeof(with), "Use.Use.With%d", row);
+            snprintf(without, sizeof(without), "Use.Use.Plain%d", row);
+            bool a = cs_arity_edge(s, proj, with, callees[c], "CALLS");
+            bool b = cs_arity_edge(s, proj, without, callees[c], "CALLS");
+            met = met || (a && wanted && strcmp(callees[c], wanted) == 0);
+            if (a != b || (a && !wanted)) {
+                printf("  %s: %s %s\n", code, callees[c],
+                       a == b ? "is not meant" : (a ? "only with ?." : "only without ?."));
+                *out = false;
+            }
+        }
+        if (wanted && !met) {
+            printf("  %s: misses %s\n", code, wanted);
+            *out = false;
+        }
+    }
+}
+
+TEST(pipeline_csharp_null_conditional_is_read_as_the_plain_spelling) {
+    static const char *const names[] = {"Node.cs", "Tool.cs", "Ext.cs", "BaseUse.cs", "Use.cs"};
+    const char *texts[] = {
+        "using System.Collections.Generic;\nusing System.Threading.Tasks;\n\nnamespace N;\n\n"
+        "public class Node\n{\n    public Node Next;\n    public int Count;\n"
+        "    public string Name;\n    public object Tag;\n    public int Run() { return 1; }\n"
+        "    public int Size() { return 1; }\n    public bool Ok() { return true; }\n"
+        "    public Task<Node> LoadAsync() { return null; }\n"
+        "    public override string ToString() { return \"\"; }\n}\n",
+        "namespace N;\n\npublic class Tool\n{\n    public int Run() { return 2; }\n"
+        "    public void Only() { }\n}\n\npublic class Logger\n{\n"
+        "    public int Run() { return 1; }\n}\n",
+        "namespace N;\n\npublic static class Ext\n{\n"
+        "    public static void Say(this Node n, string text) { }\n"
+        "    public static void Ask(this Node n, bool yes) { }\n"
+        "    public static void Num(this Node n, int a) { }\n"
+        "    public static void Note(this string s) { }\n"
+        "    public static void Yes(this bool s) { }\n"
+        "    public static int Twice(this int a) { return 2 * a; }\n"
+        "    public static Node ToNode(this int a) { return null; }\n}\n",
+        "namespace N;\n\npublic class BaseUse\n{\n    public Node Mine() { return null; }\n"
+        "    public int Run() { return 3; }\n}\n",
+        NULL};
+    size_t room = (size_t)CS_SPELLING_ROWS * 2 * (CS_SPELLING_ROOM + 256);
+    char *use = malloc(room);
+    ASSERT_NOT_NULL(use);
+    snprintf(use, room,
+             "using System.Collections.Generic;\n\nnamespace N;\n\n"
+             "public class Use : BaseUse\n{\n");
+    size_t at = strlen(use);
+    for (int i = 0; i < CS_SPELLING_ROWS * 2; i++) {
+        char code[CS_SPELLING_ROOM];
+        cs_spelling_code(i / 2, code, sizeof(code));
+        if (i % 2) {
+            cs_spelling_plain(code);
+        }
+        snprintf(use + at, room - at,
+                 "    public async void %s%d(Node n, Node m, Node o, bool b, int? v, Tool t, "
+                 "List<Node> l, Dictionary<string, Node> d) { %s }\n",
+                 i % 2 ? "Plain" : "With", i / 2, code);
+        at += strlen(use + at);
+    }
+    snprintf(use + at, room - at, "}\n");
+    texts[4] = use;
+    bool good[2] = {false, false};
+    int rc[2] = {-1, -1};
+    for (int parallel = 0; parallel < 2; parallel++) {
+        rc[parallel] =
+            cs_index_on_route(names, texts, 5, parallel != 0, cs_probe_spellings, &good[parallel]);
+    }
+    free(use);
+    ASSERT_EQ(rc[0], 0);
+    ASSERT_EQ(rc[1], 0);
+    ASSERT_TRUE(good[0]);
+    ASSERT_TRUE(good[1]);
     PASS();
 }
 
@@ -67583,6 +67784,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_using_inside_a_namespace_counts);
     RUN_TEST(pipeline_csharp_null_conditional_call_has_its_receiver);
     RUN_TEST(pipeline_csharp_null_conditional_receiver_is_used);
+    RUN_TEST(pipeline_csharp_null_conditional_is_read_as_the_plain_spelling);
     RUN_TEST(pipeline_csharp_surface_holds_usings_once);
     RUN_TEST(pipeline_csharp_member_goes_before_a_type_of_its_name);
     RUN_TEST(pipeline_csharp_arguments_have_to_fit);
