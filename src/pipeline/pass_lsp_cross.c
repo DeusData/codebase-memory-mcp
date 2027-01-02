@@ -6546,15 +6546,24 @@ static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_e
         if (!ft->class_qn || !cbm_ht_get(owners, ft->class_qn)) {
             continue;
         }
-        const char *name = e->field_type_name ? e->field_type_name(arena, ft->type_text)
-                                              : pxc_py_annotation_type_name(arena, ft->type_text);
+        const char *text = ft->type_text;
+        const char *field = ft->field_name;
+        size_t len = text ? strlen(text) : 0;
+        if (bs->lang == CBM_LANG_PYTHON && len >= 2 && strcmp(text + len - 2, "()") == 0) {
+            /* Typed by its value: under a name of its own, "game()", as an
+             * annotation of the field goes first (py_lookup_field_depth). */
+            text = cbm_arena_strndup(arena, text, len - 2);
+            field = field && field[0] ? cbm_arena_sprintf(arena, "%s()", field) : NULL;
+        }
+        const char *name = e->field_type_name ? e->field_type_name(arena, text)
+                                              : pxc_py_annotation_type_name(arena, text);
         const char *qn = name ? pxc_resolve_base_qn(bs, name, module_qn, NULL) : NULL;
         /* Python: a field of another type is declared all the same, "name:". */
         if (!qn && bs->lang == CBM_LANG_PYTHON) {
             qn = "";
         }
-        if (qn && ft->field_name && ft->field_name[0]) {
-            items[n++] = (pxc_field_item_t){ft->class_qn, ft->field_name, qn, 0};
+        if (qn && field && field[0]) {
+            items[n++] = (pxc_field_item_t){ft->class_qn, field, qn, 0};
         }
     }
     return n;

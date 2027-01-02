@@ -2560,8 +2560,22 @@ static void py_overlay_register_field(PyLSPContext *ctx, const char *class_qn,
 /* Look up a field on a registered type. Walks alias / embedded chain
  * with the same depth cap as method lookup. Returns the field's type
  * or NULL if no match. */
+/* The type of a field that its class gives a value only, kept as "game()"
+ * (pxc_field_items); unknown when that value is no project class. */
+static const CBMType *py_made_field_type(const CBMRegisteredType *rt, const char *field_name) {
+    size_t len = strlen(field_name);
+    for (int i = 0; rt->field_names && rt->field_types && rt->field_names[i]; i++) {
+        const char *name = rt->field_names[i];
+        if (strncmp(name, field_name, len) == 0 && strcmp(name + len, "()") == 0)
+            return rt->field_types[i];
+    }
+    return NULL;
+}
+
+/* `rebound`: a class below gives the field a value of unknown type. That hides
+ * the value a base gives it, but not the type a base declares. */
 static const CBMType *py_lookup_field_depth(PyLSPContext *ctx, const char *type_qn,
-                                            const char *field_name, int depth) {
+                                            const char *field_name, bool rebound, int depth) {
     if (!ctx || !ctx->registry || !type_qn || !field_name)
         return NULL;
     if (depth > CBM_LSP_MAX_LOOKUP_DEPTH)
@@ -2587,15 +2601,19 @@ static const CBMType *py_lookup_field_depth(PyLSPContext *ctx, const char *type_
         if (ov)
             return ov;
     }
+    const CBMType *made = py_made_field_type(rt, field_name);
+    if (made && !rebound && !cbm_type_is_unknown(made))
+        return made;
+    rebound = rebound || made;
     if (rt->alias_of) {
-        const CBMType *a = py_lookup_field_depth(ctx, rt->alias_of, field_name, depth + 1);
+        const CBMType *a = py_lookup_field_depth(ctx, rt->alias_of, field_name, rebound, depth + 1);
         if (a)
             return a;
     }
     if (rt->embedded_types) {
         for (int i = 0; rt->embedded_types[i]; i++) {
             const CBMType *e =
-                py_lookup_field_depth(ctx, rt->embedded_types[i], field_name, depth + 1);
+                py_lookup_field_depth(ctx, rt->embedded_types[i], field_name, rebound, depth + 1);
             if (e)
                 return e;
         }
@@ -2605,7 +2623,7 @@ static const CBMType *py_lookup_field_depth(PyLSPContext *ctx, const char *type_
 
 static const CBMType *py_lookup_field(PyLSPContext *ctx, const char *type_qn,
                                       const char *field_name) {
-    return py_lookup_field_depth(ctx, type_qn, field_name, 0);
+    return py_lookup_field_depth(ctx, type_qn, field_name, false, 0);
 }
 
 /* Append a (name, type) entry to a registered class's field arrays.
