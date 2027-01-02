@@ -1406,42 +1406,47 @@ TEST(update_repair_ts_signature_behind_an_index_parallel) {
     PASS();
 }
 
-/* TypeScript: two interfaces exchange their methods, and typed object literals in other files
- * follow: one that overrode the other method before, one that had no edge yet, one behind an
- * index, and one whose type only extends the edited interface. (A method with a name that is
- * new in the project makes the update a full index.) */
-#define UR_IFACES(store, empty)                           \
-    "export interface Store {\n  " store "(): void;\n}\n" \
-    "export interface Empty {\n  " empty "(): void;\n}\n"
+/* TypeScript: an interface drops its own declaration of a method, and typed object literals in
+ * other files override the one of its base then, in a file that is not read again: one with the
+ * edited interface as its type, one behind an index, and one whose type only extends it. Two
+ * classes of the same file exchange their methods, so that a literal without an edge gets one.
+ * (A new signature makes the update a full index.) */
+#define UR_TYPES(own, real, fake)                                        \
+    "import { Root } from './root';\n"                                   \
+    "export interface Store extends Root {\n  load(): void;" own "\n}\n" \
+    "export class Real {\n  " real "() {}\n}\nexport class Fake {\n  " fake "() {}\n}\n"
 static const ur_file_t ts_literal_files[] = {
-    {"src/store.ts", UR_IFACES("save", "load")},
+    {"src/root.ts", "export interface Root {\n  save(): void;\n}\n"},
+    {"src/store.ts", UR_TYPES("\n  save(): void;", "run", "stop")},
     {"src/lib/index.ts", "export { Store as Shop } from '../store';\n"},
     {"src/sub.ts", "import { Store } from './store';\nexport interface Sub extends Store {\n"
                    "  more(): void;\n}\n"},
     {"src/lit.ts", "import { Store } from './store';\n"
                    "export const lit: Store = {\n  save() {},\n  load() {},\n};\n"},
-    {"src/none.ts", "import { Empty } from './store';\n"
-                    "export const none: Empty = {\n  save() {},\n};\n"},
     {"src/shop.ts", "import { Shop } from './lib';\n"
-                    "export const shop: Shop = {\n  load: () => {},\n};\n"},
+                    "export const shop: Shop = {\n  save: () => {},\n};\n"},
     {"src/far.ts", "import { Sub } from './sub';\n"
-                   "export const far: Sub = {\n  load() {},\n};\n"},
+                   "export const far: Sub = {\n  save() {},\n};\n"},
+    {"src/real.ts", "import { Real } from './store';\n"
+                    "export const real: Partial<Real> = {\n  stop() {},\n};\n"},
 };
 static const char *const ts_literal_wanted[] = {
+    "OVERRIDE urinc.src.lit.save>urinc.src.root.Root.save\n",
     "OVERRIDE urinc.src.lit.load>urinc.src.store.Store.load\n",
-    "OVERRIDE urinc.src.none.save>urinc.src.store.Empty.save\n",
-    "OVERRIDE urinc.src.shop.load>urinc.src.store.Store.load\n",
-    "OVERRIDE urinc.src.far.load>urinc.src.store.Store.load\n", NULL};
+    "OVERRIDE urinc.src.shop.save>urinc.src.root.Root.save\n",
+    "OVERRIDE urinc.src.far.save>urinc.src.root.Root.save\n",
+    "OVERRIDE urinc.src.real.stop>urinc.src.store.Real.stop\n",
+    NULL};
 static const ur_case_t ts_literal_case = {ts_literal_files,
                                           UR_COUNT(ts_literal_files),
                                           "src/store.ts",
-                                          UR_IFACES("load", "save"),
+                                          UR_TYPES("", "stop", "run"),
                                           "src/pad%d.ts",
                                           "export function pad%d(): number { return %d; }\n",
                                           false,
                                           ts_literal_wanted,
                                           24};
-#undef UR_IFACES
+#undef UR_TYPES
 
 TEST(update_repair_ts_typed_literal) {
     ASSERT_TRUE(ur_case_run(&ts_literal_case, false));
