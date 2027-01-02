@@ -1120,7 +1120,8 @@ static const char *c_module_bare_name(const CLSPContext *ctx, const char *type_q
     return type_qn + mlen + 1;
 }
 
-static bool c_same_origin_class(const CLSPContext *ctx, const char *receiver, const char *type_qn) {
+static bool c_same_origin_class(const CLSPContext *ctx, const char *receiver,
+                                const char *type_qn) {
     const char *dot = strrchr(type_qn, '.');
     if (!receiver || !dot) {
         return false;
@@ -2002,8 +2003,9 @@ static const CBMType *c_eval_callee(CLSPContext *ctx, TSNode func_node) {
     if (!member || cbm_type_is_unknown(member)) {
         return c_eval_expr_type(ctx, func_node);
     }
-    const char *type_qn =
-        member->kind == CBM_TYPE_POINTER ? NULL : type_to_qn(c_simplify_type(ctx, member, false));
+    const char *type_qn = member->kind == CBM_TYPE_POINTER
+                              ? NULL
+                              : type_to_qn(c_simplify_type(ctx, member, false));
     const CBMRegisteredFunc *op = type_qn ? c_lookup_member(ctx, type_qn, "operator()") : NULL;
     return op && op->signature ? op->signature : c_eval_free_name(ctx, name);
 }
@@ -3258,7 +3260,8 @@ static bool c_class_has_scope(CLSPContext *ctx, const char *qn, const char *scop
     }
     /* One entry for a full search, one for each depth a cut one began at. */
     for (int from = -1; from <= depth; from++) {
-        if (c_u64_set_contains(ctx->scope_misses, ctx->scope_misses_cap, C_SCOPE_MISS(key, from))) {
+        if (c_u64_set_contains(ctx->scope_misses, ctx->scope_misses_cap,
+                               C_SCOPE_MISS(key, from))) {
             ctx->scope_cut |= from >= 0;
             return false;
         }
@@ -5142,9 +5145,10 @@ static void c_emit_field_reference(CLSPContext *ctx, TSNode node) {
     char *field_name = c_node_text(ctx, field_node);
     if (!field_name || !field_name[0])
         return;
-    const CBMVarBinding *local = ctx->cpp_mode && strcmp(ts_node_type(arg_node), "identifier") == 0
-                                     ? c_local_binding(ctx, c_node_text(ctx, arg_node))
-                                     : NULL;
+    const CBMVarBinding *local =
+        ctx->cpp_mode && strcmp(ts_node_type(arg_node), "identifier") == 0
+            ? c_local_binding(ctx, c_node_text(ctx, arg_node))
+            : NULL;
     if (local && cbm_type_is_unknown(local->type))
         return;
 
@@ -5353,8 +5357,9 @@ static const CBMRegisteredType *c_member_owner(CLSPContext *ctx, const char *typ
             CBM_LSP_WORK(1);
             owner = strcmp(*field, name) == 0 ? type : NULL;
         }
-        ctx->member_type =
-            owner && type->field_types ? type->field_types[field - type->field_names - 1] : NULL;
+        ctx->member_type = owner && type->field_types
+                               ? type->field_types[field - type->field_names - 1]
+                               : NULL;
         const char **base = type->embedded_types;
         if (base && *base && !owner && c_class_hides_field(ctx, type, name)) {
             base = NULL;
@@ -5548,8 +5553,9 @@ static void c_walk_initializer_list(CLSPContext *ctx, TSNode list) {
             continue;
         }
         if (strcmp(ck, "initializer_list") == 0) {
-            c_hint_initializer_list(
-                ctx, child, elem_type ? elem_type : c_struct_field_type_at(record, position));
+            c_hint_initializer_list(ctx, child,
+                                    elem_type ? elem_type
+                                              : c_struct_field_type_at(record, position));
         }
         position++;
         c_resolve_calls_in_node(ctx, child);
@@ -7752,14 +7758,12 @@ static void c_rewrite_proved_destructor_candidates(CBMFileResult *result) {
 /* Every configured owner must have been visited in this exact raw tree.
  * A stale/mismatched cached tree cannot quietly fall back to bare macro QNs. */
 static bool c_test_owners_complete(const CLSPContext *ctx) {
-    if (ctx->test_owner_error)
-        return false;
-    if (!ctx->test_definition_owners || !ctx->test_definition_owners->has_test_definition_owners)
-        return true;
+    if (ctx->test_owner_error) return false;
+    if (!ctx->test_definition_owners ||
+        !ctx->test_definition_owners->has_test_definition_owners) return true;
     int expected = 0;
     for (int i = 0; i < ctx->test_definition_owners->defs.count; i++)
-        if (ctx->test_definition_owners->defs.items[i].test_role != CBM_TEST_ROLE_NONE)
-            expected++;
+        if (ctx->test_definition_owners->defs.items[i].test_role != CBM_TEST_ROLE_NONE) expected++;
     return expected == ctx->test_owner_seen_count;
 }
 
@@ -7896,8 +7900,7 @@ static bool c_lsp_file_run(CBMArena *arena, CBMFileResult *result, const char *s
     if ((test_owners && test_owners->has_test_definition_owners &&
          source_origin != CBM_SOURCE_ORIGIN_RAW) ||
         !cbm_test_definition_owners_match(test_owners, source, source_len, cpp_mode,
-                                          result->module_qn))
-        return false;
+                                          result->module_qn)) return false;
 
     /* An earlier walk of this file stopped on a memo or depth failure
      * (#1527) and is not repeated. The failure is already reported through
@@ -7912,8 +7915,7 @@ static bool c_lsp_file_run(CBMArena *arena, CBMFileResult *result, const char *s
     TSTree *owner_tree = NULL;
     if (test_owners && test_owners->has_test_definition_owners) {
         TSParser *parser = ts_parser_new();
-        if (!parser)
-            return false;
+        if (!parser) return false;
         const TSLanguage *ts_lang = cpp_mode ? tree_sitter_cpp() : tree_sitter_c();
         if (!ts_parser_set_language(parser, ts_lang)) {
             ts_parser_delete(parser);
@@ -7921,8 +7923,7 @@ static bool c_lsp_file_run(CBMArena *arena, CBMFileResult *result, const char *s
         }
         owner_tree = ts_parser_parse_string(parser, NULL, source, (uint32_t)source_len);
         ts_parser_delete(parser);
-        if (!owner_tree)
-            return false;
+        if (!owner_tree) return false;
         root = ts_tree_root_node(owner_tree);
     }
 
@@ -8859,8 +8860,8 @@ static bool c_lsp_cross_with_registry_run(
     source = cbm_c_mask_crlf_splices(arena, source, source_len);
     if ((test_owners && test_owners->has_test_definition_owners &&
          source_origin != CBM_SOURCE_ORIGIN_RAW) ||
-        !cbm_test_definition_owners_match(test_owners, source, source_len, cpp_mode, module_qn))
-        return false;
+        !cbm_test_definition_owners_match(test_owners, source, source_len, cpp_mode,
+                                          module_qn)) return false;
 
     if (!source || source_len == 0 || !out || !reg)
         return false;
@@ -8960,8 +8961,8 @@ static bool c_lsp_cross_run(CBMArena *arena, const char *source, int source_len,
     source = cbm_c_mask_crlf_splices(arena, source, source_len);
     if ((test_owners && test_owners->has_test_definition_owners &&
          source_origin != CBM_SOURCE_ORIGIN_RAW) ||
-        !cbm_test_definition_owners_match(test_owners, source, source_len, cpp_mode, module_qn))
-        return false;
+        !cbm_test_definition_owners_match(test_owners, source, source_len, cpp_mode,
+                                          module_qn)) return false;
 
     if (!source || source_len == 0 || !out)
         return false;
