@@ -1517,12 +1517,13 @@ typedef struct {
 typedef struct {
     const cbm_gbuf_node_t *node;
     const char *name;
-    int same_name; /* the next member of its name, CBM_NOT_FOUND: none */
-    int walk;      /* the last walk that bound it ... */
-    int level;     /* ... and where */
-    int step;      /* the last type or filter that met it */
-    int omitted;   /* by how many of the filters around */
-    int picked;    /* the same for Pick */
+    const cbm_gbuf_node_t *target; /* of its last edge */
+    int same_name;                 /* the next member of its name, CBM_NOT_FOUND: none */
+    int walk;                      /* the last walk that bound it ... */
+    int level;                     /* ... and where */
+    int step;                      /* the last type or filter that met it */
+    int omitted;                   /* by how many of the filters around */
+    int picked;                    /* the same for Pick */
 } ovr_literal_member_t;
 
 typedef struct {
@@ -1659,6 +1660,10 @@ static int ovr_literal_bind(ovr_literals_t *w, ovr_literal_member_t *m, const ov
         m->level = level;
         w->bound++;
     }
+    if (m->target == to) { /* by another walk of the literal */
+        return 0;
+    }
+    m->target = to;
     cbm_gbuf_insert_edge(w->gb, m->node->id, to->id, "OVERRIDE", "{}");
     return SKIP_ONE;
 }
