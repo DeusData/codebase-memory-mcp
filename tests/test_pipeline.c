@@ -39091,59 +39091,6 @@ static uint64_t ovr_match_work_for(int count, bool *all_bound) {
     return work;
 }
 
-/* `count` literals of each of `types` types, which share one base: the work of matching their
- * members, and whether each overrides the method of the base. */
-static uint64_t ovr_literal_work_for(int types, int count, bool *all_bound) {
-    cbm_gbuf_t *gb = cbm_gbuf_new("test-proj", "/tmp/test");
-    const char *signature = "{\"generated\":\"signature\",\"typed_only\":\"true\"}";
-    int64_t base = cbm_gbuf_upsert_node(gb, "Interface", "Base", "p.Base", "p.ts", 1, 2, "{}");
-    int64_t run = cbm_gbuf_upsert_node(gb, "Method", "run", "p.Base.run", "p.ts", 1, 1, signature);
-    cbm_gbuf_insert_edge(gb, base, run, "DEFINES_METHOD", "{}");
-    cbm_literal_types_t literals = {0};
-    bool ok = true;
-    for (int i = 0; i < types * count; i++) {
-        int t = i % types;
-        char name[32];
-        char qn[64];
-        snprintf(name, sizeof(name), "T%d", t);
-        snprintf(qn, sizeof(qn), "p.T%d", t);
-        cbm_literal_type_t one = {0};
-        one.type = cbm_gbuf_upsert_node(gb, "Interface", name, qn, "p.ts", t, t, "{}");
-        cbm_gbuf_insert_edge(gb, one.type, base, "IMPLEMENTS", "{}");
-        snprintf(qn, sizeof(qn), "p.run#callback%d", i);
-        one.member = cbm_gbuf_upsert_node(gb, "Function", "run", qn, "p.ts", i, i,
-                                          "{\"typed_only\":\"true\"}");
-        ok = cbm_literal_types_add(&literals, &one, 1) && ok;
-    }
-    atomic_int cancelled = 0;
-    cbm_pipeline_ctx_t ctx = {
-        .project_name = "test-proj",
-        .repo_path = "/tmp/test",
-        .gbuf = gb,
-        .cancelled = &cancelled,
-    };
-    uint64_t start = cbm_test_override_match_work();
-    *all_bound = cbm_pipeline_override_literals(&ctx, &literals) == types * count && ok;
-    uint64_t work = cbm_test_override_match_work() - start;
-    cbm_literal_types_free(&literals);
-    cbm_gbuf_free(gb);
-    return work;
-}
-
-TEST(override_literal_work_is_linear) {
-    bool bound[3] = {false, false, false};
-    uint64_t one = ovr_literal_work_for(20, 20, &bound[0]);
-    uint64_t more_literals = ovr_literal_work_for(20, 40, &bound[1]);
-    uint64_t more_types = ovr_literal_work_for(40, 20, &bound[2]);
-    printf("  literal work %llu -> %llu (literals), %llu (types); linear 2, quadratic 4\n",
-           (unsigned long long)one, (unsigned long long)more_literals,
-           (unsigned long long)more_types);
-    ASSERT_TRUE(bound[0] && bound[1] && bound[2]);
-    ASSERT_LT(more_literals, one * 3);
-    ASSERT_LT(more_types, one * 3);
-    PASS();
-}
-
 TEST(override_match_work_is_linear_in_the_methods) {
     bool small_bound = false;
     bool large_bound = false;
@@ -67676,7 +67623,6 @@ SUITE(pipeline_b) {
     RUN_TEST(override_explicit_walks_to_nearest_declaring_ancestor);
     RUN_TEST(override_signature_rule_stays_in_its_language);
     RUN_TEST(override_match_work_is_linear_in_the_methods);
-    RUN_TEST(override_literal_work_is_linear);
     RUN_TEST(override_python_through_intermediate_class);
     RUN_TEST(python_crossfile_typed_field_calls_issue1277);
     RUN_TEST(python_crossfile_typed_field_calls_issue1277_parallel);

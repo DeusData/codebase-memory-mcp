@@ -1039,6 +1039,7 @@ TEST(override_ts_typed_literal) {
         {"spaces.ts", "import * as L from './store';\nconst a: L.Store = " ET_SAVE ";\n"},
         {"satisfied.ts", ET_TYPES "const a = " ET_SAVE " as const satisfies Store;\n"},
         {"cast.ts", ET_TYPES "const a = " ET_SAVE " as unknown as Store;\n"},
+        {"before.ts", ET_TYPES "const a = <Store><unknown>" ET_SAVE ";\n"},
         {"constant.ts", ET_TYPES "const a: Store = (" ET_SAVE ") as const;\n"},
         {"wrapped.ts", ET_TYPES
          "const a: Readonly<Required<Partial<Readonly<Partial<Required<Store>>>>>> = " ET_SAVE
@@ -1057,7 +1058,8 @@ TEST(override_ts_typed_literal) {
         {"constant.ts", "save", "store.ts", "save"},  {"wrapped.ts", "save", "store.ts", "save"},
         {"nullable.ts", "save", "store.ts", "save"},  {"both.ts", "save", "store.ts", "save"},
         {"both.ts", "save", "other.ts", "save"},      {"made.ts", "save", "store.ts", "save"},
-        {"arrow.ts", "save", "store.ts", "save"},     {"default.ts", "save", "store.ts", "save"},
+        {"before.ts", "save", "store.ts", "save"},    {"arrow.ts", "save", "store.ts", "save"},
+        {"default.ts", "save", "store.ts", "save"},
     };
     ASSERT_TRUE(et_overrides(files, ET_COUNT(files), want, ET_COUNT(want)));
     PASS();
@@ -1089,7 +1091,8 @@ TEST(override_ts_literal_without_its_type) {
         {"pick.ts", ET_TYPES "const a: Pick<Store, 'load'> = " ET_SAVE ";\n"},
         {"alias.ts",
          ET_TYPES "import { Keys } from './keys';\nconst a: Omit<Store, Keys> = " ET_SAVE
-                  ";\nconst b: Pick<Store, 'x' | Keys> = " ET_SAVE ";\n"},
+                  ";\nconst b: Pick<Store, 'x' | Keys> = " ET_SAVE
+                  ";\nconst c: Omit<Store, 'x' | Keys> = " ET_SAVE ";\n"},
         {"promise.ts",
          ET_TYPES "function f(): Promise<Store> { return " ET_SAVE "; }\n"
                   "function* g(): Generator<Store> { return " ET_SAVE "; }\n"
@@ -1133,6 +1136,133 @@ TEST(override_ts_literals_of_one_name) {
         {"many.ts", "run", "real.ts", "run"},    {"lozenge.ts", "run", "right.ts", "run"},
         {"lozenge.ts", "end", "deep.ts", "end"}, {"circle.ts", "a", "ring.ts", "a"},
         {"circle.ts", "b", "gnir.ts", "b"},
+    };
+    ASSERT_TRUE(et_overrides(files, ET_COUNT(files), want, ET_COUNT(want)));
+    PASS();
+}
+
+/* The type of a literal is what its name means where it stands: a type parameter, a type of the
+ * function around it or a namespace hides the import and the type of the file. What is found
+ * nowhere is the platform's, also when the last part of its name is a type of the file. */
+TEST(override_ts_literal_type_is_hidden) {
+    static const EtFile files[] = {
+        ET_STORE,
+        {"foreign.ts", "import * as vscode from 'vscode';\nimport express from 'express';\n"
+                       "export class Disposable { dispose() {} }\n"
+                       "interface Handler { handle(): void }\ninterface Timer { ref(): void }\n"
+                       "export function hook(): vscode.Disposable { return { dispose() {} }; }\n"
+                       "const a: express.Handler = { handle() {} };\n"
+                       "const b: NodeJS.Timer = { ref() {} };\n"},
+        {"params.ts", ET_TYPES
+         "function f<Store>(): Store { return " ET_SAVE "; }\n"
+         "const g = <Store,>(): Store => (" ET_SAVE ");\n"
+         "function h<Store>() { return " ET_SAVE " as Store; }\n"
+         "const o = { make<Store>(): Store { return " ET_SAVE "; } };\n"
+         "function i<Store>() { function j() { const a: Partial<Store> = " ET_SAVE "; } }\n"},
+        {"bodies.ts", ET_TYPES
+         "function f() { type Store = { save(): void }; return " ET_SAVE " as unknown as Store; }\n"
+         "function g() { enum Store { A } return " ET_SAVE " as unknown as Store; }\n"
+         "switch (x) { case 1: type Other = string; default: y = " ET_SAVE " as any as Other; }\n"},
+        {"apart.ts", "function f() { interface Store { save(): void } }\n"
+                     "function g() { const a: Store = " ET_SAVE "; }\n"},
+        {"ambient.ts", "declare module 'ext' { interface Store { save(): void } }\n"
+                       "const a: Store = " ET_SAVE ";\n"},
+        {"renaming.ts", "import * as L from './store';\nimport { Store } from './store';\n"
+                        "namespace N { import Store = L.Absent; const a: Store = " ET_SAVE "; }\n"},
+        {"both.ts", "function f() {\n  interface Two { save(): void }\n  const a: Two = " ET_SAVE
+                    ";\n}\nfunction g() {\n  interface Two { load(): void; save(): void }\n"
+                    "  const a: Two = " ET_SAVE ";\n}\n"},
+        {"own.ts", ET_TYPES "function f() {\n  interface Store { save(): void }\n"
+                            "  const a: Store = " ET_SAVE ";\n}\n"},
+        {"space.ts", ET_TYPES "namespace N {\n  export interface Store { save(): void }\n"
+                              "  const a: Store = " ET_SAVE ";\n}\n"},
+        {"reach.ts",
+         "namespace N { export interface Store { save(): void } }\n"
+         "const a: N.Store = " ET_SAVE ";\nfunction f<N>() { const b: N.Store = { save: "
+         "(y) => {} }; }\n"},
+        {"page.vue",
+         "<script lang=\"ts\">\nimport { Store } from './store';\n"
+         "interface Row { load(): void }\n</script>\n"
+         "<script setup lang=\"ts\">\nconst a: Store = " ET_SAVE ";\n"
+         "const b: Row = { load() {} };\nconst c: Window = { open() {} };\n</script>\n"},
+        {"result.ts",
+         ET_TYPES "function f(): Store { type Store = string; return " ET_SAVE "; }\n"},
+    };
+    static const EtLink want[] = {
+        {"both.ts", "save", "both.ts", "save"}, /* one node for both: one of them has its edge */
+        {"own.ts", "save", "own.ts", "save"},      {"space.ts", "save", "space.ts", "save"},
+        {"reach.ts", "save", "reach.ts", "save"},  {"reach.ts", "save", "reach.ts", "save"},
+        {"page.vue", "save", "store.ts", "save"},  {"page.vue", "load", "page.vue", "load"},
+        {"result.ts", "save", "store.ts", "save"},
+    };
+    ASSERT_TRUE(et_overrides(files, ET_COUNT(files), want, ET_COUNT(want)));
+    PASS();
+}
+
+/* One edge, to the nearest declaration, also when that is a signature in front of a method.
+ * Helpers count by what they leave, one inside of another too, and a type of the file or an
+ * import with the name of a helper is that type. Comments and quotes change nothing. */
+TEST(override_ts_literal_of_helpers_and_bases) {
+    static const EtFile files[] = {
+        ET_STORE,
+        {"base.ts", "export class Base { run() {} constructor() {} }\n"},
+        {"near.ts", "import { Base } from './base';\n"
+                    "export interface Near extends Base { run(): void }\n"},
+        {"first.ts", "import { Near } from './near';\nconst a: Near = { run() {} };\n"
+                     "const b: Omit<Near, 'run'> = { run() {} };\n"},
+        {"made.ts", "import { Base } from './base';\n"
+                    "const a = { constructor() {} } as unknown as Base;\n"},
+        {"pick.ts", "export interface Pick<T, K> { save(x: any): void }\n"},
+        {"picked.ts", "import { Pick } from './pick';\nimport { Store } from './store';\n"
+                      "const a: Pick<Store, 'save'> = " ET_SAVE ";\n"},
+        {"partial.ts", ET_TYPES "interface Partial<T> { save(x: any): void }\n"
+                                "const a: Partial<Store> = " ET_SAVE ";\n"},
+        {"inside.ts", ET_TYPES
+         "const a: Omit<Pick<Store, 'save' | 'load'>, 'load' | 'load'> = { save() {}, load() {} "
+         "};\n"
+         "const b: Pick<Other & Omit<Store, 'save'>, 'save' | 'save'> = { save() {}, load() {} };\n"
+         "const c: Omit<Store, 'x'> & Omit<Other, 'save'> = { load() {} };\n"
+         "const d: Omit<Other, 'save'> & Omit<Store, 'x'> = { save() {} };\n"},
+        {"comments.ts",
+         ET_TYPES "const a: /* which */ Store = " ET_SAVE ";\n"
+                  "const b: Omit<Store, /* not this */ 'load' /* but that */> = " ET_SAVE ";\n"
+                  "const c: Store /* or nothing */ | null = " ET_SAVE ";\n"
+                  "const d: Store = " ET_SAVE " as /* plainly */ const;\n"},
+        {"twin.ts", "export interface Twin { save(): void }\nexport const Twin = { make() {} };\n"},
+        {"twins.ts",
+         "import { Twin } from './twin';\nconst a: Twin = " ET_SAVE ";\n"
+         "export interface Row { load(): void }\n"
+         "export function Row(): Row { return { load() {} }; }\n"
+         "const Box = 1;\ninterface Box { open(): void }\nconst b: Box = { open() {} };\n"},
+        {"quotes.ts",
+         "interface Q { 'save-all'(): void; save(): void }\n"
+         "const a: Pick<Q, 'save-all' | \"save\"> = { 'save-all'() {}, 'save': () => {} };\n"
+         "const b = { 'save-all'() {} } as unknown as Omit<Q, 'save-all'>;\n"},
+        {"values.ts", ET_TYPES "const a: Store = (" ET_SAVE ")!;\n"
+                               "const b: Store = x && " ET_SAVE ";\n"
+                               "const c: Store = " ET_SAVE " ? y : z;\n"
+                               "const d: Store = " ET_SAVE " && z;\n"
+                               "const e: Store = x === " ET_SAVE ";\n"},
+    };
+    static const EtLink want[] = {
+        {"first.ts", "run", "near.ts", "run"},
+        {"picked.ts", "save", "pick.ts", "save"},
+        {"partial.ts", "save", "partial.ts", "save"},
+        {"inside.ts", "save", "store.ts", "save"},
+        {"inside.ts", "save", "other.ts", "save"},
+        {"inside.ts", "load", "store.ts", "load"}, /* of c: a has it omitted */
+        {"inside.ts", "save", "store.ts", "save"},
+        {"comments.ts", "save", "store.ts", "save"},
+        {"comments.ts", "save", "store.ts", "save"},
+        {"comments.ts", "save", "store.ts", "save"},
+        {"comments.ts", "save", "store.ts", "save"},
+        {"quotes.ts", "'save-all'", "quotes.ts", "'save-all'"},
+        {"quotes.ts", "'save'", "quotes.ts", "save"},
+        {"twins.ts", "save", "twin.ts", "save"},
+        {"twins.ts", "load", "twins.ts", "load"},
+        {"twins.ts", "open", "twins.ts", "open"},
+        {"values.ts", "save", "store.ts", "save"},
+        {"values.ts", "save", "store.ts", "save"},
     };
     ASSERT_TRUE(et_overrides(files, ET_COUNT(files), want, ET_COUNT(want)));
     PASS();
@@ -3927,6 +4057,8 @@ SUITE(edge_types_probe) {
     RUN_TEST(override_ts_typed_literal);
     RUN_TEST(override_ts_literal_without_its_type);
     RUN_TEST(override_ts_literals_of_one_name);
+    RUN_TEST(override_ts_literal_type_is_hidden);
+    RUN_TEST(override_ts_literal_of_helpers_and_bases);
     RUN_TEST(usage_jsx_bare_element_without_a_call);
     RUN_TEST(graphql_route_keyed_by_operation_name_issue598);
     RUN_TEST(graphql_operation_identity_parser_issue598);

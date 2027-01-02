@@ -412,6 +412,19 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
         cr_str(c, &r->vb_rw_members.items[i].ref.receiver);
         cr_str(c, &r->vb_rw_members.items[i].ref.receiver_type);
     }
+    cr_array(c, (void **)&r->typed_literals.items, r->typed_literals.count,
+             sizeof(CBMTypedLiteral));
+    for (int i = 0; i < r->typed_literals.count && r->typed_literals.items; i++) {
+        CBMTypedLiteral *l = &r->typed_literals.items[i];
+        cr_array(c, (void **)&l->types, l->type_count, sizeof(*l->types));
+        for (int k = 0; k < l->type_count && l->types; k++) {
+            cr_str(c, &l->types[k].name);
+        }
+        cr_array(c, (void **)&l->filters, l->filter_count, sizeof(*l->filters));
+        for (int k = 0; k < l->filter_count && l->filters; k++) {
+            cr_list(c, &l->filters[k].keys);
+        }
+    }
     cr_array(c, (void **)&r->imports.items, r->imports.count, sizeof(CBMImport));
     for (int i = 0; i < r->imports.count && r->imports.items; i++) {
         cr_str(c, &r->imports.items[i].local_name);
