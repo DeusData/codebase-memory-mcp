@@ -1841,6 +1841,158 @@ TEST(type_scope_python_generic_class) {
     return ts_twins("pygen", py_generic_files, CBM_LANG_PYTHON, py_generic_check);
 }
 
+/* A base class with a type parameter: what `-> T` gives on a class that says
+ * what T is (`class GameRepo(Base[Game])`). app.py imports the repositories
+ * alone, so Game is reached through them only. */
+static const ts_file_t py_inherited_t_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/models.py", "class Game:\n    def save(self): ...\n\n\n"
+                      "class Team:\n    def save(self): ...\n\n\n"
+                      "class Item:\n    def save(self): ...\n"},
+    {"pkg/fake.py", "def TypeVar(name): ...\n\n\nclass Generic: ...\n"},
+    {"pkg/base.py", "from collections.abc import Sequence\n"
+                    "from typing import Generic, TypeVar, overload\n\n"
+                    "from pkg import models\n\n"
+                    "T = TypeVar(\"T\")\nU = TypeVar(\"U\")\n\n\n"
+                    "class Base(Generic[T]):\n"
+                    "    def one(self) -> T: ...\n"
+                    "    async def maybe(self) -> T | None: ...\n"
+                    "    async def every(self) -> Sequence[T]: ...\n"
+                    "    def quoted(self) -> \"T\": ...\n\n\n"
+                    "class Cached(Base[T]):\n    def warm(self): ...\n\n\n"
+                    "class Pair(Generic[T, U]):\n"
+                    "    def first(self) -> T: ...\n    def second(self) -> U: ...\n\n\n"
+                    "class Turned[A, B](Pair[B, A]): ...\n\n\n"
+                    "class Shelf[Item]:\n    def get(self) -> Item: ...\n"
+                    "    def real(self) -> models.Item: ...\n\n\n"
+                    "class Own[T]:\n    def other[T](self, x: T) -> T: ...\n\n\n"
+                    "class Many[*Ts]:\n    def get(self) -> Ts: ...\n\n\n"
+                    "class Choice(Generic[T, U]):\n"
+                    "    @overload\n    def get(self, x: int) -> T: ...\n"
+                    "    @overload\n    def get(self, x: str) -> U: ...\n"
+                    "    def get(self, x): ...\n"},
+    {"pkg/faked.py", "from pkg.fake import Generic, TypeVar\n\nT = TypeVar(\"T\")\n\n\n"
+                     "class Base(Generic[T]):\n    def one(self) -> T: ...\n"},
+    {"pkg/repos.py", "from outside import Foreign\nfrom pkg import faked\n"
+                     "from pkg.base import Base, Cached, Choice, Many, Own, Pair, Shelf, Turned\n"
+                     "from pkg.base import Base as Renamed\n"
+                     "from pkg.models import Game, Team\nfrom pkg.models import Team as Side\n\n\n"
+                     "class GameRepo(Base[Game]): ...\n\n\n"
+                     "class TeamRepo(Base[Team]): ...\n\n\n"
+                     "class QuotedRepo(Base[\"Game\"]): ...\n\n\n"
+                     "class RenamedRepo(Renamed[Side]): ...\n\n\n"
+                     "class LongRepo(\n    Base[\n        Game\n    ],\n): ...\n\n\n"
+                     "class CachedRepo(Cached[Team]): ...\n\n\n"
+                     "class DeepRepo(CachedRepo): ...\n\n\n"
+                     "class PairRepo(Pair[Game, Team]): ...\n\n\n"
+                     "class TurnedRepo(Turned[Game, Team]): ...\n\n\n"
+                     "class GameShelf(Shelf[Game]): ...\n\n\n"
+                     "class BareRepo(Base): ...\n\n\n"
+                     "class ShortRepo(Pair[Game]): ...\n\n\n"
+                     "class ManyRepo(Many[Game]): ...\n\n\n"
+                     "class EitherRepo(Base[Game | Team]): ...\n\n\n"
+                     "class Left(Base[Game]): ...\n\n\nclass Right(Base[Team]): ...\n\n\n"
+                     "class Both(Left, Right): ...\n\n\n"
+                     "class Covered(Foreign, Base[Game]): ...\n\n\n"
+                     "class Outer(Base[Foreign]): ...\n\n\n"
+                     "class OwnRepo(Own[Game]): ...\n\n\n"
+                     "class ChoiceRepo(Choice[Game, Team]): ...\n\n\n"
+                     "class FakedRepo(faked.Base[Game]): ...\n"},
+    {"pkg/app.py",
+     "from pkg import repos as r\n"
+     "from pkg.repos import GameRepo, TeamRepo\n\n\n"
+     "def one(x: GameRepo):\n    x.one().save()\n\n\n"
+     "def made():\n    found = GameRepo().one()\n    found.save()\n\n\n"
+     "async def maybe(x: GameRepo):\n    found = await x.maybe()\n"
+     "    if found:\n        found.save()\n\n\n"
+     "async def every(x: GameRepo):\n    for found in await x.every():\n        found.save()\n\n\n"
+     "def quoted(x: GameRepo):\n    x.quoted().save()\n\n\n"
+     "def quoted_arg(x: r.QuotedRepo):\n    x.one().save()\n\n\n"
+     "def renamed(x: r.RenamedRepo):\n    x.one().save()\n\n\n"
+     "def long(x: r.LongRepo):\n    x.one().save()\n\n\n"
+     "def deep(x: r.DeepRepo):\n    x.one().save()\n\n\n"
+     "def first(x: r.PairRepo):\n    x.first().save()\n\n\n"
+     "def second(x: r.PairRepo):\n    x.second().save()\n\n\n"
+     "def turned(x: r.TurnedRepo):\n    x.second().save()\n\n\n"
+     "def shelf(x: r.GameShelf):\n    x.get().save()\n\n\n"
+     "def item(x: r.GameShelf):\n    x.real().save()\n\n\n"
+     "def both_ways(g: GameRepo, t: TeamRepo):\n    g.one().save()\n    t.one().save()\n\n\n"
+     "def other_way(g: GameRepo, t: TeamRepo):\n    t.one().save()\n    g.one().save()\n\n\n"
+     "def bare(x: r.BareRepo):\n    x.one().save()\n\n\n"
+     "def short(x: r.ShortRepo):\n    x.first().save()\n\n\n"
+     "def many(x: r.ManyRepo):\n    x.get().save()\n\n\n"
+     "def either(x: r.EitherRepo):\n    x.one().save()\n\n\n"
+     "def union(x: GameRepo | TeamRepo):\n    x.one().save()\n\n\n"
+     "def diamond(x: r.Both):\n    x.one().save()\n\n\n"
+     "def covered(x: r.Covered):\n    x.one().save()\n\n\n"
+     "def outer(x: r.Outer):\n    x.one().save()\n\n\n"
+     "def own(x: r.OwnRepo, y):\n    x.other(y).save()\n\n\n"
+     "def choice(x: r.ChoiceRepo, y):\n    x.get(y).save()\n\n\n"
+     "def faked(x: r.FakedRepo):\n    x.one().save()\n\n\n"
+     "def uncalled(x: GameRepo):\n    x.one.save()\n"},
+    {NULL, NULL}};
+
+/* The save() calls of `fn`, by the class they lead to. */
+typedef struct {
+    const char *fn;
+    int game, team, item;
+} py_saves_t;
+
+static int py_saves_check(cbm_store_t *s, const char *project, const char *label,
+                          const py_saves_t *want, size_t n) {
+    int bad = 0;
+    for (size_t i = 0; i < n; i++) {
+        int game = ts_calls_to(s, project, want[i].fn, "pkg.models.Game.save", NULL);
+        int team = ts_calls_to(s, project, want[i].fn, "pkg.models.Team.save", NULL);
+        int item = ts_calls_to(s, project, want[i].fn, "pkg.models.Item.save", NULL);
+        if (game != want[i].game || team != want[i].team || item != want[i].item) {
+            printf("  python inherited T (%s): %s game=%d team=%d item=%d, want %d %d %d\n", label,
+                   want[i].fn, game, team, item, want[i].game, want[i].team, want[i].item);
+            bad++;
+        }
+    }
+    return bad;
+}
+
+static int py_inherited_t_check(cbm_store_t *s, const char *project, const char *label) {
+    static const py_saves_t want[] = {
+        {"one", 1, 0, 0},
+        {"made", 1, 0, 0},
+        {"maybe", 1, 0, 0},
+        {"every", 1, 0, 0},
+        {"quoted", 1, 0, 0},
+        {"quoted_arg", 1, 0, 0},
+        {"renamed", 0, 1, 0},
+        {"long", 1, 0, 0},
+        {"deep", 0, 1, 0},
+        {"first", 1, 0, 0},
+        {"second", 0, 1, 0},
+        {"turned", 1, 0, 0},
+        {"shelf", 1, 0, 0},
+        {"item", 0, 0, 1},
+        {"both_ways", 1, 1, 0},
+        {"other_way", 1, 1, 0},
+        /* T is not known, or not one class */
+        {"bare", 0, 0, 0},
+        {"short", 0, 0, 0},
+        {"many", 0, 0, 0},
+        {"either", 0, 0, 0},
+        {"union", 0, 0, 0},
+        {"diamond", 0, 0, 0},
+        {"covered", 0, 0, 0},
+        {"outer", 0, 0, 0},
+        {"own", 0, 0, 0},
+        {"choice", 0, 0, 0},
+        {"faked", 0, 0, 0},
+        {"uncalled", 0, 0, 0},
+    };
+    return py_saves_check(s, project, label, want, sizeof(want) / sizeof(want[0]));
+}
+
+TEST(type_scope_python_inherited_type_argument) {
+    return ts_twins("pyinht", py_inherited_t_files, CBM_LANG_PYTHON, py_inherited_t_check);
+}
+
 /* A value that is a class or its base has the method that both share, and none
  * when the class has its own. */
 static const ts_file_t py_union_files[] = {
@@ -3987,6 +4139,67 @@ TEST(type_scope_incremental_python_body_edits) {
     PASS();
 }
 
+/* T of a base class (py_inherited_t_files): a caller's or the base's body edit
+ * stays a one-file repair that keeps the edge; another argument in the base
+ * list, or another class under the same name, moves it. */
+static int py_arg_game(cbm_store_t *s, const char *project, const char *label) {
+    static const py_saves_t want[] = {{"run", 1, 0, 0}};
+    return py_saves_check(s, project, label, want, 1);
+}
+
+static int py_arg_team(cbm_store_t *s, const char *project, const char *label) {
+    static const py_saves_t want[] = {{"run", 0, 1, 0}};
+    return py_saves_check(s, project, label, want, 1);
+}
+
+TEST(type_scope_incremental_python_inherited_type_argument) {
+    static const char base[] = "from typing import Generic, TypeVar\n\nT = TypeVar(\"T\")\n\n\n"
+                               "class Base(Generic[T]):\n    def one(self) -> T:\n";
+    char base_first[256], base_edited[256];
+    snprintf(base_first, sizeof(base_first), "%s        return self.x\n", base);
+    snprintf(base_edited, sizeof(base_edited), "%s        x = self.x\n        return x\n", base);
+    const ts_file_t files[] = {
+        {"pkg/__init__.py", ""},
+        {"pkg/models.py", "class Game:\n    def save(self): ...\n\n\n"
+                          "class Team:\n    def save(self): ...\n"},
+        {"pkg/base.py", base_first},
+        {"pkg/repos.py", "from pkg.base import Base\nfrom pkg.models import Game as Row\n"
+                         "from pkg.models import Team\n\n\nclass Repo(Base[Row]): ...\n"},
+        {"pkg/app.py", "from pkg.repos import Repo\n\n\ndef run(r: Repo):\n    r.one().save()\n"},
+        {NULL, NULL}};
+    const ts_file_t body[][2] = {
+        {{"pkg/app.py", "from pkg.repos import Repo\n\n\n"
+                        "def run(r: Repo):\n    x = r.one()\n    x.save()\n"},
+         {NULL, NULL}},
+        {{"pkg/base.py", base_edited}, {NULL, NULL}},
+    };
+    for (size_t i = 0; i < sizeof(body) / sizeof(body[0]); i++) {
+        ts_incr_result_t r = ts_incremental_checked(files, CBM_LANG_PYTHON, 0, body[i], "py T body",
+                                                    py_arg_game, py_arg_game);
+        ASSERT_EQ(r.before_bad, 0);
+        ASSERT_EQ(r.after_bad, 0);
+        ASSERT_EQ(r.route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        ASSERT_EQ(r.plan.files, 1);
+        ASSERT_TRUE(r.same_graph);
+    }
+    const ts_file_t moved[][2] = {
+        {{"pkg/repos.py", "from pkg.base import Base\nfrom pkg.models import Game as Row\n"
+                          "from pkg.models import Team\n\n\nclass Repo(Base[Team]): ...\n"},
+         {NULL, NULL}},
+        {{"pkg/repos.py", "from pkg.base import Base\nfrom pkg.models import Team as Row\n"
+                          "from pkg.models import Team\n\n\nclass Repo(Base[Row]): ...\n"},
+         {NULL, NULL}},
+    };
+    for (size_t i = 0; i < sizeof(moved) / sizeof(moved[0]); i++) {
+        ts_incr_result_t r = ts_incremental_checked(files, CBM_LANG_PYTHON, 0, moved[i],
+                                                    "py T argument", py_arg_game, py_arg_team);
+        ASSERT_EQ(r.before_bad, 0);
+        ASSERT_EQ(r.after_bad, 0);
+        ASSERT_TRUE(r.same_graph);
+    }
+    PASS();
+}
+
 /* Only the file of the field is edited: its class changes, then is no longer
  * certain. The caller's edges follow as in a full index. */
 static int py_made_game(cbm_store_t *s, const char *project, const char *label) {
@@ -4190,6 +4403,7 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_python_namespace_package);
     RUN_TEST(type_scope_python_field_made_in_init);
     RUN_TEST(type_scope_python_generic_class);
+    RUN_TEST(type_scope_python_inherited_type_argument);
     RUN_TEST(type_scope_python_class_or_its_base);
     RUN_TEST(type_scope_python_element_is_no_generic_class);
     RUN_TEST(type_scope_python_container_named_like_a_class);
@@ -4234,6 +4448,7 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_incremental_type_shape_changes_match_full);
     RUN_TEST(type_scope_incremental_other_def_edit_stays_a_repair);
     RUN_TEST(type_scope_incremental_python_body_edits);
+    RUN_TEST(type_scope_incremental_python_inherited_type_argument);
     RUN_TEST(type_scope_incremental_python_field_made_in_init);
     RUN_TEST(type_scope_incremental_python_declaring_change_matches_full);
 }
