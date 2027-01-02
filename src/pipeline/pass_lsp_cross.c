@@ -1832,7 +1832,8 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
                             ? cbm_arena_strdup(arena, src->alias_target)
                             : NULL;
     bool cpp_family = lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA;
-    bool keeps_tparams = cpp_family || lang == CBM_LANG_RUST || lang == CBM_LANG_CSHARP;
+    bool keeps_tparams =
+        cpp_family || lang == CBM_LANG_RUST || lang == CBM_LANG_CSHARP || lang == CBM_LANG_PYTHON;
     const char *tparams = keeps_tparams && facts ? facts->type_params : NULL;
     dst->type_params = tparams ? cbm_arena_strdup(arena, tparams) : NULL;
     dst->decorators = NULL;
@@ -6090,6 +6091,9 @@ bool cbm_pxc_build_engine_registry(int engine, CBMArena *arena, CBMLSPDef *defs,
         return false;
     }
     out->by_engine[engine] = e->build_registry(arena, defs, def_count);
+    if (engine == cbm_pxc_engine_of_lang(CBM_LANG_PYTHON)) {
+        cbm_python_imports_answer(out->ctx, out->by_engine[engine]);
+    }
     return out->by_engine[engine] != NULL;
 }
 
@@ -6549,9 +6553,18 @@ static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_e
         const char *name = e->field_type_name ? e->field_type_name(arena, ft->type_text)
                                               : pxc_py_annotation_type_name(arena, ft->type_text);
         const char *qn = name ? pxc_resolve_base_qn(bs, name, module_qn, NULL) : NULL;
-        /* Python: a field of another type is declared all the same, "name:". */
+        /* Python: a field of another type is declared all the same, "name:". An
+         * imported name stays as spelled: a package may hand the class on
+         * (py_ns_link_fields). */
         if (!qn && bs->lang == CBM_LANG_PYTHON) {
             qn = "";
+            for (int i = 0; name && bs->imports && i < bs->imports->count; i++) {
+                const char *local = bs->imports->items[i].local_name;
+                if (local && !strchr(name, '.') && strcmp(local, name) == 0) {
+                    qn = name;
+                    break;
+                }
+            }
         }
         if (qn && ft->field_name && ft->field_name[0]) {
             items[n++] = (pxc_field_item_t){ft->class_qn, ft->field_name, qn, 0};
