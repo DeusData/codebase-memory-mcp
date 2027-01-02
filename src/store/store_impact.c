@@ -23,6 +23,7 @@ enum {
     IMPACT_GROWTH = 2,
     IMPACT_COL_QN = 0,
     IMPACT_COL_LABEL = 1,
+    IMPACT_COL_NAME = 2,
     IMPACT_BIND_ID = 1,
     IMPACT_BIND_TYPE = 2,
     IMPACT_ROUTE_IN_COUNT = 3,
@@ -65,7 +66,7 @@ struct cbm_impact_walk {
     int cap;
     int max_hop;
 
-    sqlite3_stmt *stmt_node; /* qualified name and label of one node */
+    sqlite3_stmt *stmt_node; /* qualified name, label and name of one node */
     sqlite3_stmt *stmt_in;   /* sources of the edges of one type into a node */
     sqlite3_stmt *stmt_out;  /* targets of the edges of one type out of a node */
 };
@@ -288,6 +289,7 @@ static impact_add_t impact_add_hit(cbm_impact_walk_t *w, impact_frontier_list_t 
     }
     const char *qn = (const char *)sqlite3_column_text(w->stmt_node, IMPACT_COL_QN);
     const char *label = (const char *)sqlite3_column_text(w->stmt_node, IMPACT_COL_LABEL);
+    const char *name = (const char *)sqlite3_column_text(w->stmt_node, IMPACT_COL_NAME);
     if (w->count == w->cap) {
         if (w->cap > INT_MAX / IMPACT_GROWTH) {
             return IMPACT_ADD_ERROR;
@@ -303,9 +305,11 @@ static impact_add_t impact_add_hit(cbm_impact_walk_t *w, impact_frontier_list_t 
     }
     char *qn_copy = cbm_mem_strdup(CBM_MEM_CLASS_STORE, qn ? qn : "");
     char *label_copy = cbm_mem_strdup(CBM_MEM_CLASS_STORE, label ? label : "");
-    if (!qn_copy || !label_copy || !impact_frontier_push(next, qn_copy, w->count)) {
+    char *name_copy = cbm_mem_strdup(CBM_MEM_CLASS_STORE, name ? name : "");
+    if (!qn_copy || !label_copy || !name_copy || !impact_frontier_push(next, qn_copy, w->count)) {
         cbm_free(CBM_MEM_CLASS_STORE, qn_copy);
         cbm_free(CBM_MEM_CLASS_STORE, label_copy);
+        cbm_free(CBM_MEM_CLASS_STORE, name_copy);
         return IMPACT_ADD_ERROR;
     }
     cbm_impact_hit_t *hit = &w->hits[w->count];
@@ -315,6 +319,7 @@ static impact_add_t impact_add_hit(cbm_impact_walk_t *w, impact_frontier_list_t 
     hit->via_edge = via_edge;
     hit->qualified_name = qn_copy;
     hit->label = label_copy;
+    hit->name = name_copy;
     w->slot[id] = w->count + SKIP_ONE;
     w->count++;
     if (hop > w->max_hop) {
@@ -448,6 +453,7 @@ static void impact_free_strings(cbm_impact_walk_t *w) {
     for (int i = 0; i < w->count; i++) {
         cbm_free(CBM_MEM_CLASS_STORE, (char *)w->hits[i].qualified_name);
         cbm_free(CBM_MEM_CLASS_STORE, (char *)w->hits[i].label);
+        cbm_free(CBM_MEM_CLASS_STORE, (char *)w->hits[i].name);
     }
 }
 
@@ -523,9 +529,9 @@ static bool impact_prepare(cbm_impact_walk_t *w) {
         return false;
     }
     if (!impact_check(w) ||
-        sqlite3_prepare_v2(w->db,
-                           "SELECT qualified_name, label FROM nodes WHERE id = ?1 AND project = ?2",
-                           CBM_NOT_FOUND, &w->stmt_node, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(
+            w->db, "SELECT qualified_name, label, name FROM nodes WHERE id = ?1 AND project = ?2",
+            CBM_NOT_FOUND, &w->stmt_node, NULL) != SQLITE_OK ||
         !impact_check(w) ||
         sqlite3_prepare_v2(w->db, "SELECT source_id FROM edges WHERE target_id = ?1 AND type = ?2",
                            CBM_NOT_FOUND, &w->stmt_in, NULL) != SQLITE_OK ||
