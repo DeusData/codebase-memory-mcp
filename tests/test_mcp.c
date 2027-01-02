@@ -25172,7 +25172,20 @@ TEST(tool_detect_changes_invalid_base_is_an_error) {
                             "\"base_branch\":\"refs/heads/cbm-base-that-does-not-exist\","
                             "\"scope\":\"files\",\"format\":\"json\"}");
     bool errored = response_contains_json_fragment(response, "\"isError\":true");
+    bool names_base = response && strstr(response, "base_branch \\\"refs/heads/cbm-base-that");
 
+    /* The same revision given as `since` is an error about `since`. */
+    char *since_response =
+        cbm_mcp_handle_tool(srv, "detect_changes",
+                            "{\"project\":\"detect-invalid-base-project\","
+                            "\"since\":\"refs/heads/cbm-base-that-does-not-exist\","
+                            "\"scope\":\"files\",\"format\":\"json\"}");
+    bool since_errored = response_contains_json_fragment(since_response, "\"isError\":true");
+    bool names_since = since_response &&
+                       strstr(since_response, "since \\\"refs/heads/cbm-base-that") &&
+                       !strstr(since_response, "base_branch");
+
+    free(since_response);
     free(response);
     cbm_mcp_server_free(srv);
     restore_cache_dir(saved_cache_copy);
@@ -25181,6 +25194,9 @@ TEST(tool_detect_changes_invalid_base_is_an_error) {
     ASSERT_EQ(th_rmtree(repo), 0);
 
     ASSERT_TRUE(errored);
+    ASSERT_TRUE(names_base);
+    ASSERT_TRUE(since_errored);
+    ASSERT_TRUE(names_since);
     PASS();
 }
 
@@ -33731,7 +33747,13 @@ TEST(detect_changes_rejects_option_like_base_branch) {
              "\"params\":{\"name\":\"detect_changes\","
              "\"arguments\":{\"project\":\"p\",\"base_branch\":\"--output=/tmp/cbm_pwn\"}}}");
     ASSERT_NOT_NULL(resp);
-    ASSERT_NOT_NULL(strstr(resp, "invalid characters"));
+    ASSERT_NOT_NULL(strstr(resp, "base_branch contains invalid characters"));
+    free(resp);
+    /* `since` takes the same check, and the error names the parameter given. */
+    resp = cbm_mcp_handle_tool(srv, "detect_changes",
+                               "{\"project\":\"p\",\"since\":\"--output=/tmp/cbm_pwn\"}");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_NOT_NULL(strstr(resp, "since contains invalid characters"));
     free(resp);
     cbm_mcp_server_free(srv);
     PASS();
