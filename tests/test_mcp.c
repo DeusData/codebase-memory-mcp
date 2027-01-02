@@ -12814,7 +12814,7 @@ typedef struct {
     const char *source;
     const char *target;
     const char *type;
-    const char *far; /* "<project> <function> <file>", several with ";": a CROSS_* edge */
+    const char *ends; /* "<project> <function> <file>", several with ";": a CROSS_* edge */
 } follow_edge_t;
 
 static const char *const follow_projects[] = {"web", "gateway", "carts", "edge"};
@@ -12878,9 +12878,9 @@ static const follow_edge_t follow_edges[] = {
 };
 
 /* The properties of a CROSS_* edge with these far ends. */
-static void follow_far_props(const char *far, char *out, size_t size) {
+static void follow_far_props(const char *ends, char *out, size_t size) {
     snprintf(out, size, "{\"targets\":[");
-    const char *at = far;
+    const char *at = ends;
     while (at && *at) {
         char project[64] = "";
         char function[64] = "";
@@ -12889,7 +12889,7 @@ static void follow_far_props(const char *far, char *out, size_t size) {
         size_t len = strlen(out);
         snprintf(out + len, size - len,
                  "%s{\"target_project\":\"%s\",\"target_function\":\"%s\",\"target_file\":\"%s\"}",
-                 at == far ? "" : ",", project, function, file);
+                 at == ends ? "" : ",", project, function, file);
         at = strchr(at, ';');
         at = at ? at + 1 : NULL;
     }
@@ -12921,8 +12921,8 @@ static int64_t follow_id(cbm_store_t *st, const char *project, const char *name)
 
 static bool follow_add_edge(cbm_store_t *st, const follow_edge_t *edge) {
     char props[1024] = "{}";
-    if (edge->far) {
-        follow_far_props(edge->far, props, sizeof(props));
+    if (edge->ends) {
+        follow_far_props(edge->ends, props, sizeof(props));
     }
     cbm_edge_t e = {.project = edge->project,
                     .source_id = follow_id(st, edge->project, edge->source),

@@ -122,7 +122,7 @@ typedef struct {
     int64_t id;
     int from; /* the row it was reached from; CBM_NOT_FOUND: a traced function */
     int hop;
-    int near; /* hops since the path entered the project */
+    int hops_in; /* hops since the path entered the project */
     char *name;
     char *qn;
     char *file;
@@ -152,7 +152,7 @@ typedef struct {
 
 typedef struct {
     int row;
-    int near; /* 0 on the way to another service */
+    int hops_in; /* 0 on the way to another service */
 } trace_follow_rank_t;
 
 typedef struct {
@@ -291,7 +291,7 @@ static int trace_follow_visit(trace_follow_t *t, int project, int64_t id, int fr
         .id = id,
         .from = from,
         .hop = parent ? parent->hop + 1 : 0,
-        .near = parent && parent->project == project ? parent->near + 1 : 0,
+        .hops_in = parent && parent->project == project ? parent->hops_in + 1 : 0,
         .name = trace_follow_copy(name),
         .qn = trace_follow_copy(qn),
         .file = trace_follow_copy(file),
@@ -521,7 +521,7 @@ static void trace_follow_far(trace_follow_t *t, int at) {
 static int trace_follow_rank_cmp(const void *pa, const void *pb) {
     const trace_follow_rank_t *a = pa;
     const trace_follow_rank_t *b = pb;
-    return a->near != b->near ? a->near - b->near : a->row - b->row;
+    return a->hops_in != b->hops_in ? a->hops_in - b->hops_in : a->row - b->row;
 }
 
 /* What to show first: the way to every other service, then in each service what
@@ -541,7 +541,7 @@ static void trace_follow_rank(trace_follow_t *t) {
     }
     for (int i = t->roots; i < t->rows.count; i++) {
         const trace_follow_row_t *row = &t->rows.items[i];
-        const trace_follow_rank_t rank = {.row = i, .near = row->link ? 0 : row->near + 1};
+        const trace_follow_rank_t rank = {.row = i, .hops_in = row->link ? 0 : row->hops_in + 1};
         cbm_da_push(&t->order, rank);
     }
     t->failed = t->failed || t->order.count < t->rows.count - t->roots;
