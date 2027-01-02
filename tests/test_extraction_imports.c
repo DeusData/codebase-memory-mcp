@@ -1280,6 +1280,30 @@ TEST(go_major_module_import_uses_package_segment) {
     PASS();
 }
 
+/* Every major version from v2 on, also with more than one digit. `v1` and `v02`
+ * are no major versions in Go: the folder names the package there. */
+TEST(go_major_module_import_versions_of_any_length) {
+    static const struct {
+        const char *version;
+        const char *local;
+    } cases[] = {{"v1", "v1"},     {"v2", "store"},  {"v9", "store"},  {"v10", "store"},
+                 {"v11", "store"}, {"v19", "store"}, {"v20", "store"}, {"v100", "store"},
+                 {"v02", "v02"},   {"v", "v"},       {"v11a", "v11a"}};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char path[64];
+        char source[256];
+        snprintf(path, sizeof(path), "m/store/%s", cases[i].version);
+        snprintf(source, sizeof(source), "package main\nimport \"%s\"\nfunc f() { store.Open() }\n",
+                 path);
+        CBMFileResult *r = do_extract(source, CBM_LANG_GO, "a.go");
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        ASSERT_STR_EQ(imp_local_at(r, path), cases[i].local);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
 /* A package can be named `v2` itself: the file then writes `v2.X`. A folder's
  * name that is a variable, or stands in a comment or a string, changes nothing;
  * a variable v3 beside a used `store` does not either, nor a second import that
@@ -1743,6 +1767,7 @@ SUITE(extraction_imports) {
 
     /* Local-name field spot-checks */
     RUN_TEST(go_major_module_import_uses_package_segment);
+    RUN_TEST(go_major_module_import_versions_of_any_length);
     RUN_TEST(go_major_module_import_named_by_its_version);
     RUN_TEST(go_major_module_import_preserves_explicit_names);
     RUN_TEST(rust_local_name_last_segment);

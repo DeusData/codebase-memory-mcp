@@ -3051,8 +3051,11 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      member belongs to that member (extract_unified.c). An index built before
  *      names the last member of that name, or the file, as the caller, so it
  *      rebuilds once on upgrade.
+ *  106: Go: an import that ends in `/v10` to `/v19` binds the package before
+ *      the version, as `/v2` does (extract_imports.c). An index built before
+ *      lacks the calls through that name, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 105 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 106 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
