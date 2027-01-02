@@ -53223,6 +53223,141 @@ TEST(incremental_routes_keep_the_other_handlers) {
     PASS();
 }
 
+/* What only the whole graph can tell of a file's handlers: the prefix another
+ * file mounts their router under and the deploy URL that reaches it. An edit of
+ * a body keeps both, and another prefix takes them away, on either update route. */
+#define RTI_PY_MOUNTED(body)                                                 \
+    "from fastapi import APIRouter\n\nfrom web.audit import audited\n\n"     \
+    "router = APIRouter()\n\n\n@router.get('/one')\n@audited\ndef show():\n" \
+    "    return " body "\n"
+#define RTI_PY_MOUNTS(prefix)                                             \
+    "from fastapi import FastAPI\n\nfrom web.things import endpoints\n\n" \
+    "app = FastAPI()\n"                                                   \
+    "app.include_router(getattr(endpoints, 'router'), prefix='" prefix "')\n"
+#define RTI_TF_JOB(path)                                                        \
+    "resource \"google_cloud_scheduler_job\" \"job\" {\n  name = \"nightly\"\n" \
+    "  http_target {\n    uri = \"https://web-abc123-uc.a.run.app/" path "\"\n  }\n}\n"
+#define RTI_JOB_ROUTE "__route__infra__https://web-abc123-uc.a.run.app/things"
+TEST(incremental_routes_keep_the_bridges_of_a_handler) {
+    static const char PREFIX[] =
+        "HANDLES fdinc.web.things.endpoints.show -> __route__ANY__/things ";
+    static const char URL[] = "HANDLES fdinc.web.things.endpoints.show -> " RTI_JOB_ROUTE " ";
+    const rti_edit_t files[] = {{"web/__init__.py", ""},
+                                {"web/audit.py", "def audited(f):\n    return f\n"},
+                                {"web/things/__init__.py", ""},
+                                {"web/things/endpoints.py", RTI_PY_MOUNTED("1")},
+                                {"web/app.py", RTI_PY_MOUNTS("/things")},
+                                {"deploy/main.tf", RTI_TF_JOB("things")}};
+    const rti_edit_t edits[] = {{"web/things/endpoints.py", RTI_PY_MOUNTED("11")},
+                                {"web/app.py", RTI_PY_MOUNTS("/goods")}};
+    const struct {
+        const char *name;
+        int first;
+        int count;
+        const char *row;
+        bool kept;
+    } cases[] = {
+        {"the body, the prefix", 0, 1, PREFIX, true},
+        {"the body, the deploy URL", 0, 1, URL, true},
+        {"another prefix", 1, 1, PREFIX, false},
+        {"the body and another prefix", 0, 2, URL, false},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < 4 * sizeof(cases) / sizeof(cases[0]); i++) {
+        const size_t k = i / 4;
+        const bool legacy = (i & 2) != 0;
+        const rti_case_t c = {.name = cases[k].name,
+                              .fillers = i % 2 ? 60 : 0,
+                              .extra = files,
+                              .n_extra = sizeof(files) / sizeof(files[0]),
+                              .edits = &edits[cases[k].first],
+                              .n_edits = cases[k].count,
+                              .want_route = legacy ? CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL
+                                                   : CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                              .base_qn = "__route__ANY__/things",
+                              .after_qn = "__route__ANY__/things",
+                              .after_present = cases[k].kept,
+                              .legacy = legacy,
+                              .all_props = true,
+                              .base_call = cases[k].row,
+                              .after_call = cases[k].kept ? cases[k].row : NULL};
+        wrong += rti_run_case(&c, NULL) != 0;
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* The tags of every node, by name: "qn=tags;". The caller frees it. */
+static char *rti_tags(const char *db_path) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    char *tags = NULL;
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db,
+                           "SELECT group_concat(row, '') FROM (SELECT qualified_name || '=' ||"
+                           " json_extract(properties, '$.decorator_tags') || ';' AS row FROM nodes"
+                           " WHERE instr(properties, '\"decorator_tags\"') > 0"
+                           " ORDER BY qualified_name)",
+                           -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_ROW) {
+        const char *text = (const char *)sqlite3_column_text(stmt, 0);
+        tags = strdup(text ? text : "");
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return tags;
+}
+
+/* A decorator's word is a tag when two nodes of the project carry it: an edit of
+ * one file keeps the tags it shares with another, and another decorator there
+ * takes them from both files, on either update route. */
+TEST(incremental_decorator_tags_count_the_whole_project) {
+    static const char BOTH[] = "fdinc.web.one.one=[\"audited\"];fdinc.web.two.two=[\"audited\"];";
+    const rti_edit_t files[] = {{"web/one.py", "@audited\ndef one():\n    return 1\n"},
+                                {"web/two.py", "@audited\ndef two():\n    return 2\n"}};
+    const struct {
+        rti_edit_t edit;
+        const char *after;
+        int route; /* another decorator is a new declaration: a full index */
+    } cases[] = {
+        {{"web/one.py", "@audited\ndef one():\n    return 11\n"},
+         BOTH,
+         CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR},
+        {{"web/one.py", "@checked\ndef one():\n    return 1\n"},
+         "",
+         CBM_INCREMENTAL_ROUTE_FORCED_FULL},
+    };
+    for (size_t i = 0; i < 2 * sizeof(cases) / sizeof(cases[0]); i++) {
+        const bool legacy = i % 2;
+        char tmp[256];
+        char repo[512];
+        char db[512];
+        snprintf(tmp, sizeof(tmp), "/tmp/cbm_rttags_XXXXXX");
+        ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+        snprintf(repo, sizeof(repo), "%s/repo", tmp);
+        snprintf(db, sizeof(db), "%s/inc.db", tmp);
+        rti_write_project(repo, 0);
+        rti_apply(repo, files, 2);
+        ASSERT_EQ(fdi_index(repo, db), 0);
+        char *before = rti_tags(db);
+        rti_apply(repo, &cases[i / 2].edit, 1);
+        cbm_pipeline_incremental_test_reset_faults();
+        if (legacy) {
+            cbm_pipeline_incremental_test_force_legacy_partial_once();
+        }
+        ASSERT_EQ(fdi_index(repo, db), 0);
+        ASSERT_EQ((int)cbm_pipeline_incremental_test_last_route(),
+                  legacy ? CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL : cases[i / 2].route);
+        char *after = rti_tags(db);
+        ASSERT_STR_EQ(before, BOTH);
+        ASSERT_STR_EQ(after, cases[i / 2].after);
+        free(before);
+        free(after);
+        th_rmtree(tmp);
+    }
+    PASS();
+}
+
 /* A handler that its decorator and another file put on one path, and both take
  * it away in one update: the edge goes with them. */
 TEST(incremental_routes_decorator_and_registration_move_together) {
@@ -64547,6 +64682,8 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_routes_follow_the_registering_file);
     RUN_TEST(incremental_routes_follow_the_registering_file_parallel);
     RUN_TEST(incremental_routes_keep_the_other_handlers);
+    RUN_TEST(incremental_routes_keep_the_bridges_of_a_handler);
+    RUN_TEST(incremental_decorator_tags_count_the_whole_project);
     RUN_TEST(incremental_routes_decorator_and_registration_move_together);
     RUN_TEST(incremental_routes_decorator_counts_for_its_own_route);
     RUN_TEST(route_decorator_of_a_long_path);

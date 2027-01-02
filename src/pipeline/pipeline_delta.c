@@ -829,10 +829,13 @@ typedef struct {
     bool failed;
 } delta_flow_write_t;
 
-static void delta_write_flow(const cbm_gbuf_edge_t *edge, void *userdata) {
-    delta_flow_write_t *w = (delta_flow_write_t *)userdata;
-    if (w->failed || !edge->type ||
-        (strcmp(edge->type, "DATA_FLOWS") != 0 && strcmp(edge->type, "TESTS") != 0)) {
+#define DELTA_WRITE_EDGE_SQL                                            \
+    "INSERT OR IGNORE INTO edges (project, source_id, target_id, type," \
+    " properties) VALUES (?1, ?2, ?3, ?5, ?4)"
+
+/* One edge through w->stmt (DELTA_WRITE_EDGE_SQL). */
+static void delta_write_edge(delta_flow_write_t *w, const cbm_gbuf_edge_t *edge) {
+    if (w->failed) {
         return;
     }
     sqlite3_reset(w->stmt);
@@ -849,6 +852,13 @@ static void delta_write_flow(const cbm_gbuf_edge_t *edge, void *userdata) {
     w->written++;
 }
 
+static void delta_write_flow(const cbm_gbuf_edge_t *edge, void *userdata) {
+    delta_flow_write_t *w = (delta_flow_write_t *)userdata;
+    if (edge->type && (strcmp(edge->type, "DATA_FLOWS") == 0 || strcmp(edge->type, "TESTS") == 0)) {
+        delta_write_edge(w, edge);
+    }
+}
+
 /* The scratch buffer's flows and TESTS into the store, in one transaction. */
 static int delta_flows_write(cbm_store_t *store, const char *project, const cbm_gbuf_t *gb) {
     sqlite3 *db = cbm_store_get_db(store);
@@ -856,10 +866,7 @@ static int delta_flows_write(cbm_store_t *store, const char *project, const cbm_
         return CBM_NOT_FOUND;
     }
     delta_flow_write_t w = {.project = project};
-    if (sqlite3_prepare_v2(db,
-                           "INSERT OR IGNORE INTO edges (project, source_id, target_id, type,"
-                           " properties) VALUES (?1, ?2, ?3, ?5, ?4)",
-                           CBM_NOT_FOUND, &w.stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, DELTA_WRITE_EDGE_SQL, CBM_NOT_FOUND, &w.stmt, NULL) != SQLITE_OK) {
         cbm_store_rollback(store);
         return CBM_NOT_FOUND;
     }
@@ -2160,6 +2167,86 @@ static bool delta_handlers_of_routes(delta_flows_t *q) {
     return ok;
 }
 
+/* ── The bridges between Routes ──────────────────────────────────
+ * cbm_pipeline_bridge_routes needs every Route, handler and decorated function
+ * of the project, so its edges are dropped and made again over those. */
+#define DELTA_IS_BRIDGE \
+    "e.properties IN ('" CBM_ROUTE_PREFIX_BRIDGE "', '" CBM_ROUTE_INFRA_BRIDGE "')"
+#define DELTA_OF_ROUTES " WHERE r.project = ?1 AND r.label = 'Route'"
+#define DELTA_OF_PREFIXES DELTA_OF_ROUTES " AND r.qualified_name GLOB '__route__ANY__/?*'"
+
+/* Run `sql` (?1 = the project): each row is a node, or an edge of `type`. */
+static bool delta_bridge_read(delta_flows_t *b, const char *sql, const char *type) {
+    sqlite3_stmt *stmt = NULL;
+    if (!delta_flows_prepare(b, sql, &stmt)) {
+        return false;
+    }
+    sqlite3_bind_text(stmt, DELTA_BIND_1, b->project, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        delta_ids_add(&b->nodes, sqlite3_column_int64(stmt, 0));
+        if (type) {
+            delta_ids_add(&b->nodes, sqlite3_column_int64(stmt, 1));
+            delta_flows_edge(b, sqlite3_column_int64(stmt, 0), sqlite3_column_int64(stmt, 1), type,
+                             sqlite3_column_text(stmt, 2));
+        }
+    }
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE && !b->failed && !b->nodes.failed;
+}
+
+static void delta_write_bridge(const cbm_gbuf_edge_t *edge, void *userdata) {
+    delta_flow_write_t *w = (delta_flow_write_t *)userdata;
+    if (cbm_pipeline_is_route_bridge(edge)) {
+        delta_write_edge(w, edge);
+    }
+}
+
+/* Within the caller's transaction. */
+static bool delta_bridge_routes(sqlite3 *db, const char *project) {
+    static const char bridged[] =
+        "SELECT r.id FROM nodes r" DELTA_OF_ROUTES " AND (r.qualified_name GLOB '__route__ANY__/?*'"
+        " OR r.qualified_name GLOB '__route__infra__*') LIMIT 1";
+    static const char routes[] = "SELECT r.id FROM nodes r" DELTA_OF_ROUTES;
+    static const char decorated[] = "SELECT id FROM nodes WHERE project = ?1 AND label = 'Function'"
+                                    " AND instr(properties, '\"route_path\"') > 0";
+    static const char handles[] =
+        "SELECT e.source_id, r.id, e.properties FROM nodes r JOIN edges e ON e.target_id = r.id"
+        " AND e.type = 'HANDLES'" DELTA_OF_ROUTES " AND NOT " DELTA_IS_BRIDGE;
+    static const char registrars[] =
+        "SELECT e.source_id, r.id, e.properties FROM nodes r JOIN edges e ON e.target_id = r.id"
+        " AND e.type = 'CALLS'" DELTA_OF_PREFIXES;
+    static const char drop_sql[] =
+        "DELETE FROM edges AS e WHERE e.project = ?1 AND e.type = 'HANDLES' AND " DELTA_IS_BRIDGE;
+    delta_flows_t b = {.db = db, .project = project};
+    delta_flow_write_t w = {.project = project};
+    sqlite3_stmt *drop = NULL;
+    cbm_gbuf_t *gb = NULL;
+    bool ok = delta_bridge_read(&b, bridged, NULL);
+    if (!ok || b.nodes.count == 0) {
+        goto done; /* no prefix and no deploy URL: no bridge */
+    }
+    gb = cbm_gbuf_new(project, "");
+    ok = gb && delta_bridge_read(&b, routes, NULL) && delta_bridge_read(&b, decorated, NULL) &&
+         delta_bridge_read(&b, handles, "HANDLES") && delta_bridge_read(&b, registrars, "CALLS");
+    delta_ids_unique(&b.nodes);
+    ok = ok && delta_flows_load(&b, gb) && delta_flows_prepare(&b, drop_sql, &drop) &&
+         delta_flows_prepare(&b, DELTA_WRITE_EDGE_SQL, &w.stmt);
+    if (ok) {
+        sqlite3_bind_text(drop, DELTA_BIND_1, project, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+        ok = sqlite3_step(drop) == SQLITE_DONE;
+        cbm_pipeline_bridge_routes(gb);
+        cbm_gbuf_foreach_edge(gb, delta_write_bridge, &w);
+        ok = ok && !w.failed;
+    }
+done:
+    sqlite3_finalize(drop);
+    sqlite3_finalize(w.stmt);
+    cbm_gbuf_free(gb);
+    delta_flows_free(&b);
+    return ok;
+}
+
 int cbm_delta_relink_handlers(cbm_store_t *store, const char *project, const char *const *paths,
                               int path_count, const cbm_delta_handlers_t *handlers, CBMArena *a,
                               cbm_file_info_t **files) {
@@ -2176,6 +2263,7 @@ int cbm_delta_relink_handlers(cbm_store_t *store, const char *project, const cha
         parsed &&
         delta_relink_saved(q.db, DELTA_RELINK_SQL, project, handlers->again,
                            handlers->again_count) &&
+        delta_bridge_routes(q.db, project) &&
         delta_relink_saved(q.db, cross_sql, project, handlers->cross, handlers->cross_count) &&
         delta_gone_handlers(&q, handlers) &&
         delta_each_path(&q, "SELECT t.id" DELTA_OUT_OF_PATH DELTA_IS_REGISTRATION, paths,

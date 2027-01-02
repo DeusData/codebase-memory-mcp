@@ -12,6 +12,8 @@ enum { ENRICH_ATTR_SKIP = 2, ENRICH_MAX_CAMEL = 16 };
 #include <stdint.h>
 #include "pipeline/pipeline_internal.h"
 #include "graph_buffer/graph_buffer.h"
+#include "store/store.h"
+#include "sqlite3.h"
 #include "foundation/log.h"
 #include "foundation/hash_table.h"
 #include "foundation/platform.h"
@@ -240,7 +242,8 @@ static int extract_decorator_words(const char *json, char ***out_words) {
     return total;
 }
 
-/* Insert "decorator_tags" into a properties_json string.
+/* Insert "decorator_tags" into a properties_json string, or take it out when
+ * there is no tag.
  * Returns a newly allocated JSON string. Caller must free(). */
 static char *inject_decorator_tags(const char *json, char **tags, int tag_count) {
     yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
@@ -264,7 +267,9 @@ static char *inject_decorator_tags(const char *json, char **tags, int tag_count)
     for (int i = 0; i < tag_count; i++) {
         yyjson_mut_arr_add_str(mdoc, arr, tags[i]);
     }
-    yyjson_mut_obj_add_val(mdoc, mroot, "decorator_tags", arr);
+    if (tag_count > 0) {
+        yyjson_mut_obj_add_val(mdoc, mroot, "decorator_tags", arr);
+    }
 
     char *result = yyjson_mut_write(mdoc, 0, NULL);
     yyjson_mut_doc_free(mdoc);
@@ -352,17 +357,18 @@ static int apply_decorator_tags(cbm_gbuf_t *gbuf, tagged_node_t *nodes, int node
                 tag_words[tag_count++] = nodes[n].words[w];
             }
         }
-        if (tag_count == 0) {
-            continue;
-        }
-        qsort(tag_words, tag_count, sizeof(char *), cmp_str);
-
         const cbm_gbuf_node_t *gn = cbm_gbuf_find_by_qn(gbuf, nodes[n].qualified_name);
         if (!gn) {
             continue;
         }
 
         const char *props = gn->properties_json ? gn->properties_json : "{}";
+        /* An update's whole graph may hold a tag that no other node shares now. */
+        if (tag_count == 0 && !strstr(props, "\"decorator_tags\"")) {
+            continue;
+        }
+        qsort(tag_words, tag_count, sizeof(char *), cmp_str);
+
         char *new_props = inject_decorator_tags(props, tag_words, tag_count);
         if (new_props) {
             cbm_gbuf_upsert_node(gbuf, gn->label, gn->name, gn->qualified_name, gn->file_path,
@@ -402,10 +408,7 @@ int cbm_pipeline_pass_decorator_tags(cbm_gbuf_t *gbuf, const char *project) {
         }
     }
 
-    int tagged = 0;
-    if (candidate_count > 0) {
-        tagged = apply_decorator_tags(gbuf, nodes, node_count, candidates);
-    }
+    int tagged = apply_decorator_tags(gbuf, nodes, node_count, candidates);
 
     free_tagged_nodes(nodes, node_count);
     cbm_ht_free(word_counts);
@@ -414,4 +417,76 @@ int cbm_pipeline_pass_decorator_tags(cbm_gbuf_t *gbuf, const char *project) {
     cbm_log_info("pass.decorator_tags", "candidates", candidate_count > 0 ? "yes" : "0", "tagged",
                  tagged > 0 ? "yes" : "0");
     return tagged;
+}
+
+/* Every decorated node of the store into `gbuf`. */
+static bool load_decorated_nodes(sqlite3 *db, const char *project, cbm_gbuf_t *gbuf) {
+    enum { COL_LABEL, COL_NAME, COL_QN, COL_FILE, COL_PROPS };
+    sqlite3_stmt *st = NULL;
+    bool ok = sqlite3_prepare_v2(db,
+                                 "SELECT label, name, qualified_name, file_path,"
+                                 " properties FROM nodes"
+                                 " WHERE project = ?1"
+                                 " AND label IN ('Function', 'Method', 'Class', 'Struct')"
+                                 " AND instr(properties, '\"decorators\"') > 0",
+                                 -1, &st, NULL) == SQLITE_OK &&
+              sqlite3_bind_text(st, 1, project, -1, SQLITE_STATIC) == SQLITE_OK;
+    int rc = SQLITE_DONE;
+    while (ok && (rc = sqlite3_step(st)) == SQLITE_ROW) {
+        const char *file = (const char *)sqlite3_column_text(st, COL_FILE);
+        ok = cbm_gbuf_upsert_node(gbuf, (const char *)sqlite3_column_text(st, COL_LABEL),
+                                  (const char *)sqlite3_column_text(st, COL_NAME),
+                                  (const char *)sqlite3_column_text(st, COL_QN), file ? file : "",
+                                  0, 0, (const char *)sqlite3_column_text(st, COL_PROPS)) != 0;
+    }
+    sqlite3_finalize(st);
+    return ok && rc == SQLITE_DONE;
+}
+
+typedef struct {
+    sqlite3_stmt *update;
+    bool failed;
+} store_tags_t;
+
+static void store_node_tags(const cbm_gbuf_node_t *node, void *userdata) {
+    store_tags_t *s = (store_tags_t *)userdata;
+    if (s->failed) {
+        return;
+    }
+    s->failed =
+        sqlite3_bind_text(s->update, 2, node->qualified_name, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
+        sqlite3_bind_text(s->update, 3, node->properties_json, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
+        sqlite3_step(s->update) != SQLITE_DONE || sqlite3_reset(s->update) != SQLITE_OK;
+}
+
+int cbm_pipeline_decorator_tags_recompute_store(cbm_store_t *store, const char *project) {
+    sqlite3 *db = store && project ? cbm_store_get_db(store) : NULL;
+    cbm_gbuf_t *gbuf = db ? cbm_gbuf_new(project, "") : NULL;
+    if (!gbuf || !load_decorated_nodes(db, project, gbuf) ||
+        cbm_store_begin(store) != CBM_STORE_OK) {
+        cbm_gbuf_free(gbuf);
+        return CBM_NOT_FOUND;
+    }
+    (void)cbm_pipeline_pass_decorator_tags(gbuf, project);
+    store_tags_t s = {0};
+    /* ?3: the node's properties with the tags it has now. */
+    s.failed = sqlite3_prepare_v2(db,
+                                  "UPDATE nodes SET properties ="
+                                  " CASE WHEN json_extract(?3, '$.decorator_tags') IS NULL"
+                                  " THEN json_remove(properties, '$.decorator_tags')"
+                                  " ELSE json_set(properties, '$.decorator_tags',"
+                                  " json(json_extract(?3, '$.decorator_tags'))) END"
+                                  " WHERE project = ?1 AND qualified_name = ?2"
+                                  " AND json_extract(properties, '$.decorator_tags')"
+                                  " IS NOT json_extract(?3, '$.decorator_tags')",
+                                  -1, &s.update, NULL) != SQLITE_OK ||
+               sqlite3_bind_text(s.update, 1, project, -1, SQLITE_STATIC) != SQLITE_OK;
+    cbm_gbuf_foreach_node(gbuf, store_node_tags, &s);
+    sqlite3_finalize(s.update);
+    cbm_gbuf_free(gbuf);
+    if (s.failed) {
+        (void)cbm_store_rollback(store);
+        return CBM_NOT_FOUND;
+    }
+    return cbm_store_commit(store) == CBM_STORE_OK ? 0 : CBM_NOT_FOUND;
 }

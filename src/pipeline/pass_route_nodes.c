@@ -14,6 +14,7 @@
  *   Service A: checkout() → HTTP_CALLS → Route("POST /api/orders")
  *   Service B: create_order() → HANDLES → Route("POST /api/orders")
  */
+#include "foundation/mem_core.h"
 #include "foundation/constants.h"
 #include "foundation/hash_table.h" // the post-resolve file scope
 #include "foundation/str_util.h"   // cbm_json_escape
@@ -285,6 +286,15 @@ static bool is_broker_route(const char *qn) {
     return false;
 }
 
+/* A Route a full build makes only after this matching (gRPC, SvelteKit): the
+ * graph of an update holds it already. */
+static bool is_later_route(const cbm_gbuf_node_t *route) {
+    return (route->qualified_name && strncmp(route->qualified_name, CBM_GRPC_ROUTE_PREFIX,
+                                             SLEN(CBM_GRPC_ROUTE_PREFIX)) == 0) ||
+           (route->properties_json &&
+            strstr(route->properties_json, "\"framework\":\"sveltekit\"") != NULL);
+}
+
 /* Try to match a single infra Route to a handler Route and create HANDLES bridge.
  * Returns 1 if matched, 0 otherwise. */
 /* Total order over candidates, so "which handler" never depends on the order
@@ -317,7 +327,7 @@ static int match_one_infra_route(cbm_gbuf_t *gb, const cbm_gbuf_node_t *infra,
     const cbm_gbuf_node_t *best = NULL;
     for (int j = 0; j < route_count; j++) {
         const cbm_gbuf_node_t *handler_route = all_routes[j];
-        if (is_broker_route(handler_route->qualified_name)) {
+        if (is_broker_route(handler_route->qualified_name) || is_later_route(handler_route)) {
             continue;
         }
         int file_matches = (handler_route->file_path != NULL &&
@@ -357,8 +367,12 @@ static int match_one_infra_route(cbm_gbuf_t *gb, const cbm_gbuf_node_t *infra,
     int fn_hcount = 0;
     cbm_gbuf_find_edges_by_target_type(gb, best->id, "HANDLES", &fn_handles, &fn_hcount);
     for (int fh = 0; fh < fn_hcount; fh++) {
+        const char *props = fn_handles[fh]->properties_json;
+        if (props && strstr(props, "\"via\":\"")) {
+            continue; /* of an rpc: a full build makes it later too */
+        }
         cbm_gbuf_insert_edge(gb, fn_handles[fh]->source_id, infra->id, "HANDLES",
-                             "{\"source\":\"infra_match\"}");
+                             CBM_ROUTE_INFRA_BRIDGE);
     }
     return SKIP_ONE;
 }
@@ -640,8 +654,7 @@ static int bridge_funcs_to_prefix(cbm_gbuf_t *gb, const cbm_gbuf_node_t *prefix_
         if (!cbm_gbuf_node_name_lookup(func)) {
             continue; /* never a node only typed rules reach */
         }
-        cbm_gbuf_insert_edge(gb, func->id, prefix_route->id, "HANDLES",
-                             "{\"source\":\"prefix_decorator_bridge\"}");
+        cbm_gbuf_insert_edge(gb, func->id, prefix_route->id, "HANDLES", CBM_ROUTE_PREFIX_BRIDGE);
         connected++;
     }
     return connected;
@@ -2244,6 +2257,44 @@ int cbm_pipeline_post_resolve_routes(cbm_gbuf_t *gb, const cbm_file_info_t *file
     return rc;
 }
 
+bool cbm_pipeline_is_route_bridge(const cbm_gbuf_edge_t *edge) {
+    return strcmp(edge->type, "HANDLES") == 0 && edge->properties_json &&
+           (strcmp(edge->properties_json, CBM_ROUTE_PREFIX_BRIDGE) == 0 ||
+            strcmp(edge->properties_json, CBM_ROUTE_INFRA_BRIDGE) == 0);
+}
+
+static void drop_route_bridges(cbm_gbuf_t *gb) {
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    if (cbm_gbuf_find_edges_by_type(gb, "HANDLES", &edges, &count) != 0 || count == 0) {
+        return;
+    }
+    const cbm_gbuf_edge_t **bridges =
+        cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)count * sizeof(*bridges));
+    int kept = 0;
+    for (int i = 0; bridges && i < count; i++) {
+        if (cbm_pipeline_is_route_bridge(edges[i])) {
+            bridges[kept++] = edges[i];
+        }
+    }
+    if (kept > 0) {
+        (void)cbm_gbuf_delete_edges(gb, bridges, kept);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, (void *)bridges);
+}
+
+void cbm_pipeline_bridge_routes(cbm_gbuf_t *gb) {
+    drop_route_bridges(gb);
+
+    /* Phase 2b: connect prefix Routes to decorator handler Functions.
+     * Must run BEFORE match_infra_routes so infra matching can find
+     * HANDLES edges on prefix Routes for the bridge. */
+    connect_prefix_to_decorators(gb);
+
+    /* Phase 2b: match infra Routes to handler Routes by URL path */
+    match_infra_routes(gb);
+}
+
 void cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb) {
     if (!gb) {
         return;
@@ -2262,13 +2313,7 @@ void cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb) {
      * Handles incremental mode where unchanged files don't re-extract. */
     ensure_decorator_routes(gb);
 
-    /* Phase 2b: connect prefix Routes to decorator handler Functions.
-     * Must run BEFORE match_infra_routes so infra matching can find
-     * HANDLES edges on prefix Routes for the bridge. */
-    connect_prefix_to_decorators(gb);
-
-    /* Phase 2b: match infra Routes to handler Routes by URL path */
-    match_infra_routes(gb);
+    cbm_pipeline_bridge_routes(gb);
 
     /* Phase 3: create DATA_FLOWS edges through Routes */
     create_data_flows(gb);
