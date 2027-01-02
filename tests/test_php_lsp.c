@@ -1957,6 +1957,51 @@ TEST(phplsp_foreach_array_typed) {
     PASS();
 }
 
+/* ── foreach `&$v` and list targets rebind the loop variables ── */
+
+TEST(phplsp_foreach_ref_and_list_targets_rebind) {
+    const char *src =
+        "<?php\n"
+        "class Foo { public function bar(): void {} }\n"
+        "class User { public function name(): string { return 'u'; } }\n"
+        "class W {\n"
+        "    public function byRef(array $xs): void {\n"
+        "        $a = new Foo();\n"
+        "        foreach ($xs as &$a) { $a->bar(); }\n"
+        "    }\n"
+        "    public function keyByRef(array $xs): void {\n"
+        "        $a = new Foo();\n"
+        "        foreach ($xs as $k => &$a) { $a->bar(); }\n"
+        "    }\n"
+        "    public function listTarget(array $xs): void {\n"
+        "        $a = new Foo();\n"
+        "        foreach ($xs as [$a, $b]) { $a->bar(); }\n"
+        "    }\n"
+        "    public function keyedList(array $xs): void {\n"
+        "        $a = new Foo();\n"
+        "        foreach ($xs as $k => list('x' => $a, 'y' => [$b])) { $a->bar(); }\n"
+        "    }\n"
+        "    public function typedByRef($users): void {\n"
+        "        /** @var array<User> $users */\n"
+        "        foreach ($users as &$u) { $u->name(); }\n"
+        "    }\n"
+        "    public function control(array $xs): void {\n"
+        "        $a = new Foo();\n"
+        "        $a->bar();\n"
+        "    }\n"
+        "}\n";
+    CBMFileResult *r = extract_php(src);
+    ASSERT(r);
+    ASSERT(find_resolved(r, "W.byRef", "Foo.bar") < 0);
+    ASSERT(find_resolved(r, "W.keyByRef", "Foo.bar") < 0);
+    ASSERT(find_resolved(r, "W.listTarget", "Foo.bar") < 0);
+    ASSERT(find_resolved(r, "W.keyedList", "Foo.bar") < 0);
+    ASSERT(require_resolved(r, "W.typedByRef", "User.name") >= 0);
+    ASSERT(require_resolved(r, "W.control", "Foo.bar") >= 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── 83. Negative narrowing — early return ────────────────── */
 
 TEST(phplsp_negative_narrow_early_return) {
@@ -6183,6 +6228,7 @@ SUITE(php_lsp) {
     /* Phase 4g/4l + stdlib expansion */
     RUN_TEST(phplsp_generic_var_collection);
     RUN_TEST(phplsp_foreach_array_typed);
+    RUN_TEST(phplsp_foreach_ref_and_list_targets_rebind);
     RUN_TEST(phplsp_negative_narrow_early_return);
     RUN_TEST(phplsp_negative_narrow_throw);
     RUN_TEST(phplsp_eloquent_builder_chain);
