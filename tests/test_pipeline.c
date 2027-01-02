@@ -46753,6 +46753,8 @@ static const cs_spelling_t cs_spellings[] = {
     {"var s = (int)this?.Run();", "BaseUse.BaseUse.Run"},
     {"var s = -this?.Run();", "BaseUse.BaseUse.Run"},
     {"var s = 1..this?.Run();", "BaseUse.BaseUse.Run"},
+    {"(-this?.Run() ?? 0).Twice();", "Ext.Ext.Twice"},
+    {"m.Say(-this?.Run());", "BaseUse.BaseUse.Run"}, /* and no Say, which takes a string */
     {"var s = !this?.Mine().Ok();", "Node.Node.Ok"},
     {"var s = (Node)base.Mine()?.Next;", "BaseUse.BaseUse.Mine"},
     {"var s = (object)\"abc\"?.Note();", "Ext.Ext.Note"},

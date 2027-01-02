@@ -1489,26 +1489,24 @@ static int cs_operator_rank(const CSLSPContext *ctx, TSNode node) {
 }
 
 /* In `a == n?.B + c` the grammar has `+` outside, and C# has `==`. The chain at the left end of
- * the binary expression `node` that begins with a weaker operator than node's, or one without
- * an operator. `deep`: also one further left, `a == n?.B + m?.C + d`. */
-static cs_chain_t cs_weaker_operator_in(const CSLSPContext *ctx, TSNode node, bool deep) {
+ * the binary expression `node`, or further left as in `a == n?.B + m?.C + d`, that begins with
+ * a weaker operator than node's; or one without an operator. */
+static cs_chain_t cs_weaker_operator_in(const CSLSPContext *ctx, TSNode node) {
     int rank = cs_operator_rank(ctx, node);
-    while (rank > 0) {
-        node = ts_node_child_by_field_name(node, "left", 4);
-        while (deep && cs_node_is(node, "binary_expression")) {
+    for (;;) {
+        while (cs_node_is(node, "binary_expression")) {
             node = ts_node_child_by_field_name(node, "left", 4);
         }
         cs_chain_t chain = cs_read_chain(node);
         int before = ts_node_is_null(chain.op) ? 0 : cs_operator_rank(ctx, chain.op);
-        if (before > 0 && before < rank) {
-            return chain;
+        if (before == 0) {
+            return (cs_chain_t){0};
         }
-        if (before == 0 || !deep) {
-            break;
+        if (before < rank) {
+            return chain;
         }
         node = chain.op;
     }
-    return (cs_chain_t){0};
 }
 
 static bool cs_is_string(const CBMType *t) {
@@ -1543,13 +1541,11 @@ static const CBMType *cs_sure_type_in(CSLSPContext *ctx, // NOLINT(misc-no-recur
             strcmp(kind, "prefix_unary_expression") == 0 ||
             strcmp(kind, "postfix_unary_expression") == 0) {
             TSNode inner = cs_first_named_child(node);
-            node = ts_node_is_null(inner) ? cbm_csharp_last_operand(node) : inner;
-            bottom = false;
+            node = ts_node_is_null(inner) ? cbm_csharp_last_operand(node) : inner; /* `-this` */
             continue;
         }
         if (strcmp(kind, "conditional_expression") == 0) {
             node = ts_node_child_by_field_name(node, "consequence", 11);
-            bottom = false;
             continue;
         }
         if (strcmp(kind, "switch_expression") == 0) {
@@ -1576,7 +1572,7 @@ static const CBMType *cs_sure_type_in(CSLSPContext *ctx, // NOLINT(misc-no-recur
         }
         if (!bottom) {
             bottom = true;
-            chain = cs_weaker_operator_in(ctx, node, true);
+            chain = cs_weaker_operator_in(ctx, node);
             if (!ts_node_is_null(chain.op)) {
                 ctx->operand = chain.operand;
                 ctx->operand_type = cbm_type_unknown();
@@ -2358,7 +2354,7 @@ const CBMType *cs_eval_expr_type(CSLSPContext *ctx, TSNode node) {
     } else if (strcmp(kind, "is_expression") == 0 || strcmp(kind, "is_pattern_expression") == 0) {
         result = cbm_type_named(ctx->arena, "System.Boolean");
     } else if (strcmp(kind, "await_expression") == 0) {
-        TSNode inner = cbm_csharp_last_operand(node);
+        TSNode inner = cs_first_named_child(node);
         if (!ts_node_is_null(inner)) {
             const CBMType *t = cs_eval_expr_type(ctx, inner);
             result = cs_unwrap_task(ctx, t);
@@ -2375,14 +2371,11 @@ const CBMType *cs_eval_expr_type(CSLSPContext *ctx, TSNode node) {
             result = cbm_type_named(ctx->arena, "System.Boolean");
         } else {
             TSNode left = ts_node_child_by_field_name(node, "left", 4);
-            cs_chain_t weaker = cs_weaker_operator_in(ctx, node, false);
             if (ts_node_is_null(left))
                 left = cs_first_named_child(node);
             if (ts_node_is_null(left))
                 left = cbm_csharp_last_operand(node); /* `-this` */
-            if (!ts_node_is_null(weaker.op)) {
-                result = cs_eval_operator_before(ctx, &weaker, cbm_type_unknown());
-            } else if (strcmp(kind, "postfix_unary_expression") == 0) {
+            if (strcmp(kind, "postfix_unary_expression") == 0) {
                 result = cs_eval_receiver_type(ctx, left); /* `n?.B!` is in the chain */
             } else if (!ts_node_is_null(left)) {
                 result = cs_eval_expr_type(ctx, left);
