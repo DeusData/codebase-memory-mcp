@@ -327,6 +327,14 @@ static const lit_decl_t *lit_find(const CBMExtractCtx *ctx, const CBMLiteralScop
 
 /* ── The type of a literal ──────────────────────────────────────── */
 
+/* The type of `x as T`, `x satisfies T` and `<T>x`. */
+static TSNode lit_cast_type(TSNode node) {
+    static const char *const behind[] = {"as_expression", "satisfies_expression", NULL};
+    return lit_kind_in(node, behind)          ? lit_last_child(node)
+           : lit_kind(node, "type_assertion") ? lit_child(lit_child(node, 0), 0)
+                                              : (TSNode){0};
+}
+
 /* What is between the root and a literal: the node that gives the literal its type. */
 static TSNode lit_giver(const CBMExtractCtx *ctx, TSNode object) {
     static const char *const functions[] = {"function_declaration",
@@ -338,7 +346,8 @@ static TSNode lit_giver(const CBMExtractCtx *ctx, TSNode object) {
                                             NULL};
     static const char *const holders[] = {"variable_declarator", "required_parameter",
                                           "optional_parameter", NULL};
-    static const char *const casts[] = {"as_expression", "satisfies_expression", NULL};
+    static const char *const casts[] = {"as_expression", "satisfies_expression", "type_assertion",
+                                        NULL};
     static const char *const same_value[] = {"parenthesized_expression", "non_null_expression",
                                              NULL};
     TSNode function = {0};
@@ -360,13 +369,12 @@ static TSNode lit_giver(const CBMExtractCtx *ctx, TSNode object) {
             giver = ts_node_eq(lit_field(at, "value"), next) ? at : (TSNode){0};
         } else if (lit_kind_in(at, casts)) {
             /* `as const` names no type, and `as unknown as Store` the one behind it */
-            TSNode type = lit_last_child(at);
-            giver = ts_node_eq(type, next) || lit_text_is(ctx, type, "unknown") ||
-                            lit_text_is(ctx, type, "any")
+            TSNode type = lit_cast_type(at);
+            giver = ts_node_is_null(type) || ts_node_eq(type, next) ||
+                            lit_text_is(ctx, type, "unknown") || lit_text_is(ctx, type, "any") ||
+                            lit_text_is(ctx, type, "const")
                         ? giver
                         : at;
-        } else if (lit_kind(at, "type_assertion")) {
-            giver = at;
         } else if (lit_kind(at, "ternary_expression")) {
             giver = ts_node_eq(lit_field(at, "condition"), next) ? (TSNode){0} : giver;
         } else if (lit_kind(at, "binary_expression")) {
@@ -433,12 +441,9 @@ static const lit_place_t *lit_places(CBMExtractCtx *ctx, CBMLiteralScopes *s, TS
  * what the result promises. None for a generator, whose return is no value of its type. */
 static TSNode lit_written_type(const CBMExtractCtx *ctx, const CBMLiteralScopes *s, TSNode giver,
                                const lit_place_t *place) {
-    static const char *const casts[] = {"as_expression", "satisfies_expression", NULL};
-    if (ts_node_is_null(giver) || lit_kind_in(giver, casts)) {
-        return lit_last_child(giver);
-    }
-    if (lit_kind(giver, "type_assertion")) {
-        return lit_child(lit_child(giver, 0), 0);
+    TSNode cast = lit_cast_type(giver);
+    if (!ts_node_is_null(cast)) {
+        return cast;
     }
     TSNode annotation = lit_field(giver, "type");
     if (!ts_node_is_null(annotation)) {

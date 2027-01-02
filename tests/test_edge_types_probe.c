@@ -1039,6 +1039,7 @@ TEST(override_ts_typed_literal) {
         {"spaces.ts", "import * as L from './store';\nconst a: L.Store = " ET_SAVE ";\n"},
         {"satisfied.ts", ET_TYPES "const a = " ET_SAVE " as const satisfies Store;\n"},
         {"cast.ts", ET_TYPES "const a = " ET_SAVE " as unknown as Store;\n"},
+        {"before.ts", ET_TYPES "const a = <Store><unknown>" ET_SAVE ";\n"},
         {"constant.ts", ET_TYPES "const a: Store = (" ET_SAVE ") as const;\n"},
         {"wrapped.ts", ET_TYPES
          "const a: Readonly<Required<Partial<Readonly<Partial<Required<Store>>>>>> = " ET_SAVE
@@ -1057,7 +1058,8 @@ TEST(override_ts_typed_literal) {
         {"constant.ts", "save", "store.ts", "save"},  {"wrapped.ts", "save", "store.ts", "save"},
         {"nullable.ts", "save", "store.ts", "save"},  {"both.ts", "save", "store.ts", "save"},
         {"both.ts", "save", "other.ts", "save"},      {"made.ts", "save", "store.ts", "save"},
-        {"arrow.ts", "save", "store.ts", "save"},     {"default.ts", "save", "store.ts", "save"},
+        {"before.ts", "save", "store.ts", "save"},    {"arrow.ts", "save", "store.ts", "save"},
+        {"default.ts", "save", "store.ts", "save"},
     };
     ASSERT_TRUE(et_overrides(files, ET_COUNT(files), want, ET_COUNT(want)));
     PASS();
@@ -1219,6 +1221,10 @@ TEST(override_ts_literal_of_helpers_and_bases) {
          ET_TYPES "const a: /* which */ Store = " ET_SAVE ";\n"
                   "const b: Omit<Store, /* not this */ 'load' /* but that */> = " ET_SAVE ";\n"
                   "const c: Store /* or nothing */ | null = " ET_SAVE ";\n"},
+        {"quotes.ts",
+         "interface Q { 'save-all'(): void; save(): void }\n"
+         "const a: Pick<Q, 'save-all' | \"save\"> = { 'save-all'() {}, 'save': () => {} };\n"
+         "const b = { 'save-all'() {} } as unknown as Omit<Q, 'save-all'>;\n"},
         {"values.ts", ET_TYPES "const a: Store = (" ET_SAVE ")!;\n"
                                "const b: Store = x && " ET_SAVE ";\n"
                                "const c: Store = " ET_SAVE " ? y : z;\n"
@@ -1226,11 +1232,18 @@ TEST(override_ts_literal_of_helpers_and_bases) {
                                "const e: Store = x === " ET_SAVE ";\n"},
     };
     static const EtLink want[] = {
-        {"first.ts", "run", "near.ts", "run"},        {"picked.ts", "save", "pick.ts", "save"},
-        {"partial.ts", "save", "partial.ts", "save"}, {"inside.ts", "save", "store.ts", "save"},
-        {"inside.ts", "save", "other.ts", "save"},    {"inside.ts", "load", "store.ts", "load"},
-        {"comments.ts", "save", "store.ts", "save"},  {"comments.ts", "save", "store.ts", "save"},
-        {"comments.ts", "save", "store.ts", "save"},  {"values.ts", "save", "store.ts", "save"},
+        {"first.ts", "run", "near.ts", "run"},
+        {"picked.ts", "save", "pick.ts", "save"},
+        {"partial.ts", "save", "partial.ts", "save"},
+        {"inside.ts", "save", "store.ts", "save"},
+        {"inside.ts", "save", "other.ts", "save"},
+        {"inside.ts", "load", "store.ts", "load"},
+        {"comments.ts", "save", "store.ts", "save"},
+        {"comments.ts", "save", "store.ts", "save"},
+        {"comments.ts", "save", "store.ts", "save"},
+        {"quotes.ts", "'save-all'", "quotes.ts", "'save-all'"},
+        {"quotes.ts", "'save'", "quotes.ts", "save"},
+        {"values.ts", "save", "store.ts", "save"},
         {"values.ts", "save", "store.ts", "save"},
     };
     ASSERT_TRUE(et_overrides(files, ET_COUNT(files), want, ET_COUNT(want)));
