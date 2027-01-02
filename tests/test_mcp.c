@@ -5929,6 +5929,246 @@ TEST(tool_output_regression_gate) {
     PASS();
 }
 
+/* ── search_graph over every project (#3743) ─────────────────────── */
+
+typedef struct {
+    const char *name;
+    const char *file;
+} sa_symbol_t;
+
+/* An indexed project of `count` functions in the cache folder. */
+static bool sa_project(const char *cache, const char *file_name, const char *project,
+                       const sa_symbol_t *symbols, int count) {
+    char path[CBM_SZ_1K];
+    snprintf(path, sizeof(path), "%s/%s.db", cache, file_name);
+    cbm_store_t *st = cbm_store_open_path(path);
+    bool ok = st && cbm_store_upsert_project(st, project, "/tmp/search-all") == CBM_STORE_OK;
+    for (int i = 0; ok && i < count; i++) {
+        char qn[CBM_SZ_256];
+        snprintf(qn, sizeof(qn), "%s.%s", project, symbols[i].name);
+        cbm_node_t node = {.project = project,
+                           .label = "Function",
+                           .name = symbols[i].name,
+                           .qualified_name = qn,
+                           .file_path = symbols[i].file,
+                           .start_line = 1,
+                           .end_line = 3};
+        ok = cbm_store_upsert_node(st, &node) > 0;
+    }
+    ok = ok && cbm_store_exec(st, "INSERT INTO nodes_fts(rowid, name, qualified_name, label, "
+                                  "file_path) SELECT id, cbm_camel_split(name), qualified_name, "
+                                  "label, file_path FROM nodes;") == CBM_STORE_OK;
+    cbm_store_close(st);
+    return ok;
+}
+
+static char *sa_search(cbm_mcp_server_t *srv, const char *args) {
+    char *raw = cbm_mcp_handle_tool(srv, "search_graph", args);
+    char *text = extract_text_content(raw);
+    free(raw);
+    return text;
+}
+
+/* `first` is in the text, and `second` after it. */
+static bool sa_before(const char *text, const char *first, const char *second) {
+    const char *at = strstr(text, first);
+    return at && strstr(at, second);
+}
+
+/* The project that has both words comes before those that have one of them,
+ * every row names its project, and generated code comes last. */
+TEST(search_all_finds_the_project) {
+    mcp_search_cache_t cache;
+    ASSERT_TRUE(mcp_search_cache_open(&cache, "search-all"));
+    static const sa_symbol_t a[] = {{"generateReport", "a.go"}, {"close", "a.go"}};
+    static const sa_symbol_t b[] = {{"generate", "b.go"}, {"open", "b.go"}};
+    static const sa_symbol_t z[] = {{"generateJwt", "z.go"}, {"verifyJwt", "z.go"}};
+    static const sa_symbol_t gen[] = {{"generateJwt", "api.pb.go"}, {"GenerateJwt", "api.proto"}};
+    ASSERT_TRUE(sa_project(cache.path, "alpha", "alpha", a, 2));
+    ASSERT_TRUE(sa_project(cache.path, "beta", "beta", b, 2));
+    ASSERT_TRUE(sa_project(cache.path, "contracts", "contracts", gen, 2));
+    ASSERT_TRUE(sa_project(cache.path, "zeta", "zeta", z, 2));
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    char *text = sa_search(srv, "{\"project\":\"*\",\"query\":\"generate jwt\"}");
+    ASSERT_NOT_NULL(text);
+    ASSERT_NOT_NULL(
+        strstr(text, "results: 6  (cols: project qn label file lines)\n  zeta zeta.generateJwt "));
+    ASSERT_TRUE(sa_before(text, "alpha.generateReport", "contracts.generateJwt"));
+    ASSERT_TRUE(sa_before(text, "beta.generate ", "contracts.GenerateJwt"));
+    ASSERT_NOT_NULL(strstr(text, "projects_searched: 4"));
+    ASSERT_NULL(strstr(text, "not_searched"));
+    free(text);
+
+    text = sa_search(srv, "{\"project\":\"*\",\"query\":\"generate jwt\",\"format\":\"json\","
+                          "\"limit\":1}");
+    ASSERT_NOT_NULL(text);
+    ASSERT_NOT_NULL(strstr(text, "\"rows\":[[\"zeta\",\"zeta.generateJwt\",\"Function\""));
+    ASSERT_NOT_NULL(strstr(text, "\"next_offset\":1"));
+    free(text);
+    /* A word FTS5 reads as an operator is a word like any other. */
+    text = sa_search(srv, "{\"project\":\"*\",\"query\":\"generate AND jwt\"}");
+    ASSERT_NOT_NULL(strstr(text, "zeta zeta.generateJwt "));
+    free(text);
+    text = sa_search(srv, "{\"project\":\"*\",\"query\":\"nothing_has_this\"}");
+    ASSERT_NOT_NULL(strstr(text, "results: 0\n"));
+    ASSERT_NOT_NULL(strstr(text, "projects_searched: 4"));
+    ASSERT_NOT_NULL(strstr(text, "total: 0"));
+    free(text);
+    cbm_mcp_server_free(srv);
+    ASSERT_TRUE(mcp_search_cache_close(&cache));
+    PASS();
+}
+
+/* Pages are slices of one order; a project gives its first 50 rows and the
+ * answer says so. One name in two projects is two rows. */
+TEST(search_all_pages_are_stable) {
+    mcp_search_cache_t cache;
+    ASSERT_TRUE(mcp_search_cache_open(&cache, "search-all-pages"));
+    static char names[60][CBM_SZ_32];
+    sa_symbol_t many[60];
+    for (int i = 0; i < 60; i++) {
+        snprintf(names[i], sizeof(names[i]), "handle_%02d", i);
+        many[i] = (sa_symbol_t){names[i], "m.go"};
+    }
+    static const sa_symbol_t one[] = {{"handle_00", "o.go"}, {"handle_01", "o.go"}};
+    ASSERT_TRUE(sa_project(cache.path, "many", "many", many, 60));
+    ASSERT_TRUE(sa_project(cache.path, "one", "one", one, 2));
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    char *all = sa_search(srv, "{\"project\":\"*\",\"query\":\"handle\",\"limit\":500,"
+                               "\"max_output_tokens\":100000}");
+    ASSERT_NOT_NULL(all);
+    ASSERT_NOT_NULL(strstr(all, "results: 52"));
+    ASSERT_NOT_NULL(strstr(all, "total: 62"));
+    ASSERT_NOT_NULL(strstr(all, "has_more: false"));
+    ASSERT_NOT_NULL(strstr(all, "at most 50 rows of a project"));
+    ASSERT_NOT_NULL(strstr(all, "many many.handle_00 "));
+    ASSERT_NOT_NULL(strstr(all, "one one.handle_00 "));
+    const char *at = strchr(all, '\n') + 1;
+    for (int offset = 0; offset < 52; offset += 20) {
+        char args[CBM_SZ_256];
+        snprintf(args, sizeof(args),
+                 "{\"project\":\"*\",\"query\":\"handle\",\"limit\":20,\"offset\":%d}", offset);
+        char *page = sa_search(srv, args);
+        ASSERT_NOT_NULL(page);
+        const char *rows = strchr(page, '\n') + 1;
+        size_t length = (size_t)(strstr(rows, "total:") - rows);
+        ASSERT_EQ(strncmp(at, rows, length), 0);
+        at += length;
+        ASSERT_NOT_NULL(strstr(page, offset < 40 ? "has_more: true" : "has_more: false"));
+        free(page);
+    }
+    ASSERT_EQ(strncmp(at, "total:", 6), 0);
+    free(all);
+    /* The budget cuts rows and the next page goes on from there. */
+    char *cut = sa_search(srv, "{\"project\":\"*\",\"query\":\"handle\",\"limit\":50,"
+                               "\"max_output_tokens\":256}");
+    ASSERT_NOT_NULL(cut);
+    ASSERT_LTE((int)strlen(cut), 1024);
+    ASSERT_NOT_NULL(strstr(cut, "next_offset: "));
+    free(cut);
+    cbm_mcp_server_free(srv);
+    ASSERT_TRUE(mcp_search_cache_close(&cache));
+    PASS();
+}
+
+/* A project that cannot be searched is named with the reason, and the others
+ * answer. An empty file is no project, and a file name may differ from the
+ * project's. */
+TEST(search_all_names_what_it_could_not_search) {
+    mcp_search_cache_t cache;
+    ASSERT_TRUE(mcp_search_cache_open(&cache, "search-all-bad"));
+    static const sa_symbol_t good[] = {{"chargeCard", "g.go"}};
+    ASSERT_TRUE(sa_project(cache.path, "renamed-file", "good", good, 1));
+    ASSERT_TRUE(sa_project(cache.path, "older", "older", good, 1));
+    ASSERT_TRUE(sa_project(cache.path, "locked", "locked", good, 1));
+    char path[CBM_SZ_1K];
+    sqlite3 *db = NULL;
+    snprintf(path, sizeof(path), "%s/older.db", cache.path);
+    ASSERT_EQ(sqlite3_open(path, &db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, "DROP TABLE nodes_fts;", NULL, NULL, NULL), SQLITE_OK);
+    sqlite3_close(db);
+    snprintf(path, sizeof(path), "%s/torn.db", cache.path);
+    FILE *torn = cbm_fopen(path, "wb");
+    ASSERT_NOT_NULL(torn);
+    for (int i = 0; i < 512; i++) {
+        fputs("not a database, ", torn);
+    }
+    fclose(torn);
+    snprintf(path, sizeof(path), "%s/empty.db", cache.path);
+    FILE *empty = cbm_fopen(path, "wb");
+    ASSERT_NOT_NULL(empty);
+    fclose(empty);
+    snprintf(path, sizeof(path), "%s/locked.db", cache.path);
+    ASSERT_EQ(sqlite3_open(path, &db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db,
+                           "PRAGMA journal_mode=DELETE; PRAGMA locking_mode=EXCLUSIVE;"
+                           "BEGIN EXCLUSIVE;",
+                           NULL, NULL, NULL),
+              SQLITE_OK);
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    char *text = sa_search(srv, "{\"project\":\"*\",\"query\":\"charge\"}");
+    char *json = sa_search(srv, "{\"project\":\"*\",\"query\":\"charge\",\"format\":\"json\"}");
+    sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+    sqlite3_close(db);
+    ASSERT_NOT_NULL(text);
+    ASSERT_NOT_NULL(strstr(text, "results: 1  (cols: project qn label file lines)\n  good "));
+    ASSERT_NOT_NULL(strstr(text, "projects_searched: 1"));
+    ASSERT_NOT_NULL(strstr(text, "not_searched: 3  (cols: project reason)\n"
+                                 "  locked busy\n  older old_index\n  torn damaged\n"));
+    free(text);
+    ASSERT_NOT_NULL(json);
+    ASSERT_NOT_NULL(strstr(json,
+                           "\"not_searched\":[[\"locked\",\"busy\"],[\"older\",\"old_index\"],"
+                           "[\"torn\",\"damaged\"]]"));
+    free(json);
+    cbm_mcp_server_free(srv);
+    ASSERT_TRUE(mcp_search_cache_close(&cache));
+    PASS();
+}
+
+/* Only "*" itself means every project, and only together with `query`. */
+TEST(search_all_needs_a_query) {
+    mcp_search_cache_t cache;
+    ASSERT_TRUE(mcp_search_cache_open(&cache, "search-all-args"));
+    static const sa_symbol_t symbols[] = {{"chargeCard", "g.go"}};
+    ASSERT_TRUE(sa_project(cache.path, "star-one", "star-one", symbols, 1));
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    static const char *const refused[] = {
+        "{\"project\":\"*\"}",
+        "{\"project\":\"*\",\"query\":\"\"}",
+        "{\"project\":\"*\",\"query\":\"?!\"}",
+        "{\"project\":\"*\",\"name_pattern\":\"charge\"}",
+        "{\"project\":\"*\",\"semantic_query\":[\"charge\"]}",
+    };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        char *raw = cbm_mcp_handle_tool(srv, "search_graph", refused[i]);
+        ASSERT_NOT_NULL(raw);
+        ASSERT_NOT_NULL(strstr(raw, "\"isError\":true"));
+        ASSERT_NOT_NULL(strstr(raw, "works with query"));
+        free(raw);
+    }
+    static const char *const no_such[] = {"star-*", "**", "* "};
+    for (size_t i = 0; i < sizeof(no_such) / sizeof(no_such[0]); i++) {
+        char args[CBM_SZ_256];
+        snprintf(args, sizeof(args), "{\"project\":\"%s\",\"query\":\"charge\"}", no_such[i]);
+        char *raw = cbm_mcp_handle_tool(srv, "search_graph", args);
+        ASSERT_NOT_NULL(raw);
+        ASSERT_NOT_NULL(strstr(raw, "\"isError\":true"));
+        ASSERT_NULL(strstr(raw, "works with query"));
+        free(raw);
+    }
+    char *text = sa_search(srv, "{\"project\":\"*\",\"query\":\"charge\",\"label\":\"Class\"}");
+    ASSERT_NOT_NULL(strstr(text, "results: 0\n"));
+    free(text);
+    text = sa_search(srv, "{\"project\":\"*\",\"query\":\"charge\",\"file_pattern\":\"*.go\"}");
+    ASSERT_NOT_NULL(strstr(text, "results: 1 "));
+    free(text);
+    cbm_mcp_server_free(srv);
+    ASSERT_TRUE(mcp_search_cache_close(&cache));
+    PASS();
+}
+
 TEST(tool_search_graph_query_honors_file_pattern_issue552) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
     ASSERT_NOT_NULL(srv);
@@ -36614,6 +36854,10 @@ SUITE(mcp) {
     RUN_TEST(tool_get_file_outline_shows_doc_candidates_of_file_and_folders);
     RUN_TEST(tool_get_file_outline_rejects_path_outside_the_index);
     RUN_TEST(tool_get_file_outline_validates_json_path_limit_and_cancel_issue469);
+    RUN_TEST(search_all_finds_the_project);
+    RUN_TEST(search_all_pages_are_stable);
+    RUN_TEST(search_all_names_what_it_could_not_search);
+    RUN_TEST(search_all_needs_a_query);
     RUN_TEST(tool_search_graph_basic);
     RUN_TEST(tool_search_graph_exclude_test_callers);
     RUN_TEST(tool_search_graph_empty_hint_describes_combined_filters_issue1366);

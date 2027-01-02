@@ -242,6 +242,10 @@ static char *yy_doc_to_str(yyjson_mut_doc *doc) {
     return yy_doc_write_output(doc, true);
 }
 
+char *cbm_mcp_payload_to_str(yyjson_mut_doc *doc) {
+    return yy_doc_to_str(doc);
+}
+
 /* Payloads embedded in a JSON-RPC envelope have already crossed that boundary. */
 static char *yy_final_doc_to_str(yyjson_mut_doc *doc) {
     return yy_doc_write_output(doc, false);
@@ -591,7 +595,7 @@ static const tool_def_t TOOLS[] = {
      "Known name, no label: omit query, use anchored name_pattern ^Name$.",
      "{\"type\":\"object\",\"properties\":{" MCP_READ_PROJECT_PROP ","
      "\"query\":{\"type\":\"string\",\"description\":\"BM25 full-text. Without label, Variable, "
-     "File, Folder, Project are excluded.\"},"
+     "File, Folder, Project are excluded. With project \\\"*\\\": all projects, top 50 of each.\"},"
      "\"label\":{\"type\":\"string\"},"
      "\"name_pattern\":{\"type\":\"string\",\"description\":\"Symbol name regex; any label. "
      "Anchor and escape literals: ^Name$.\"},"
@@ -2291,6 +2295,10 @@ void cbm_mcp_server_request_scope_end(cbm_mcp_server_t *srv) {
 
 static bool mcp_request_cancelled(const cbm_mcp_server_t *srv) {
     return srv && atomic_load_explicit(&srv->pipeline_cancel_requested, memory_order_acquire) != 0;
+}
+
+bool cbm_mcp_request_cancelled(const cbm_mcp_server_t *srv) {
+    return mcp_request_cancelled(srv);
 }
 
 void cbm_mcp_server_set_quarantine_test_hook(cbm_mcp_server_t *srv,
@@ -4183,7 +4191,6 @@ static char *enrich_connected_joined(cbm_store_t *store, int64_t node_id,
 enum {
     BM25_MIN_BUF = 2, /* minimum buffer size: at least NUL + one char */
     BM25_SEP_RESERVE = 1,
-    BM25_QUERY_BUF = 1024,
     BM25_DEFAULT_LIMIT = 50,
     BM25_COL_ID = 0,
     BM25_COL_LABEL = 1,
@@ -4214,11 +4221,6 @@ enum {
     BM25_INNER_LIMIT = 2000,
     /* SQLite reads a negative LIMIT as "no limit": rank every candidate. */
     BM25_INNER_ALL = -1,
-    /* Longest label spliced into the MATCH pre-filter; real labels are short
-     * identifiers, so anything longer simply skips the pre-filter. */
-    BM25_LABEL_MAX = 64,
-    /* Room for "(<tokens>) AND label : \"<label>\"" around the token list. */
-    BM25_MATCH_BUF = BM25_QUERY_BUF + BM25_LABEL_MAX + 32,
 };
 
 /* Column weights for nodes_fts (name, qualified_name, label, file_path, body).
@@ -4335,11 +4337,11 @@ static double bm25_scope_match_to_label(const char *tokens, const char *label, c
         char ch = label[len];
         bool ident = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
                      (ch >= '0' && ch <= '9') || ch == '_';
-        if (!ident || len >= BM25_LABEL_MAX) {
+        if (!ident || len >= CBM_MCP_BM25_LABEL_MAX) {
             return BM25_LABEL_WEIGHT;
         }
     }
-    char scoped[BM25_MATCH_BUF];
+    char scoped[CBM_MCP_BM25_MATCH_MAX];
     int n = snprintf(scoped, sizeof(scoped), "(%s) AND label : \"%s\"", tokens, label);
     if (n <= 0 || (size_t)n >= sizeof(scoped) || (size_t)n >= out_size) {
         return BM25_LABEL_WEIGHT;
@@ -4414,16 +4416,7 @@ static char *bm25_file_pattern_like(const char *file_pattern) {
     return like;
 }
 
-typedef struct {
-    char *qualified_name;
-    char *label;
-    char *file_path;
-    int start_line;
-    int end_line;
-    double rank;
-} bm25_output_row_t;
-
-static void bm25_output_rows_free(bm25_output_row_t *rows, int count) {
+void cbm_mcp_bm25_rows_free(cbm_mcp_bm25_row_t *rows, int count) {
     if (!rows) {
         return;
     }
@@ -4522,7 +4515,7 @@ static void bm25_emit_metadata_json(yyjson_mut_doc *doc, yyjson_mut_val *root, i
     }
 }
 
-static char *bm25_render(const bm25_output_row_t *rows, int returned, int total, int offset,
+static char *bm25_render(const cbm_mcp_bm25_row_t *rows, int returned, int total, int offset,
                          bool candidate_window_saturated, bool tree_format, bool budget_hit,
                          bool floor_exceeded, size_t max_output_bytes, const char *zero_hint) {
     if (tree_format) {
@@ -4575,18 +4568,6 @@ static char *bm25_render(const bm25_output_row_t *rows, int returned, int total,
     return json;
 }
 
-/* The MATCH expression and the filters the ranked and the count query share.
- * One binder for both keeps them on identical parameters. */
-typedef struct {
-    const char *fts_query;
-    const char *project;
-    const char *file_like;
-    const char *label;
-    const char *kind;
-    const char *ns;
-    double label_weight;
-} bm25_filters_t;
-
 static void bm25_bind_opt_text(sqlite3_stmt *st, int idx, const char *value) {
     if (value && value[0]) {
         sqlite3_bind_text(st, idx, value, BM25_SQL_AUTO_LEN, MCP_SQLITE_TRANSIENT);
@@ -4595,8 +4576,8 @@ static void bm25_bind_opt_text(sqlite3_stmt *st, int idx, const char *value) {
     }
 }
 
-static void bm25_bind_filters(sqlite3_stmt *st, const bm25_filters_t *f) {
-    sqlite3_bind_text(st, BM25_BIND_QUERY, f->fts_query, BM25_SQL_AUTO_LEN, MCP_SQLITE_TRANSIENT);
+static void bm25_bind_filters(sqlite3_stmt *st, const cbm_mcp_bm25_t *f) {
+    sqlite3_bind_text(st, BM25_BIND_QUERY, f->match, BM25_SQL_AUTO_LEN, MCP_SQLITE_TRANSIENT);
     sqlite3_bind_text(st, BM25_BIND_PROJECT, f->project, BM25_SQL_AUTO_LEN, MCP_SQLITE_TRANSIENT);
     bm25_bind_opt_text(st, BM25_BIND_FILE, f->file_like);
     bm25_bind_opt_text(st, BM25_BIND_LABEL, f->label);
@@ -4629,7 +4610,7 @@ static bool bm25_window_saturated(sqlite3 *db, const char *fts_query) {
 /* Count the candidates that pass the filters among the top `inner_limit`
  * (BM25_INNER_ALL: among all of them), with the ranked query's subquery shape
  * so FTS5 drives the scan here too. */
-static int bm25_count_candidates(sqlite3 *db, const bm25_filters_t *f, int inner_limit) {
+static int bm25_count_candidates(sqlite3 *db, const cbm_mcp_bm25_t *f, int inner_limit) {
     const char *count_sql =
         "SELECT COUNT(*) FROM ("
         "    SELECT fts.rowid FROM ("
@@ -4665,29 +4646,26 @@ static int bm25_count_candidates(sqlite3 *db, const bm25_filters_t *f, int inner
     return total;
 }
 
-/* Run the BM25 full-text search path and return the JSON result string.
- * Returns NULL if FTS5 is unavailable or the query produced no usable tokens,
- * in which case the caller falls back to the regex-based search path. */
-static char *bm25_search(cbm_store_t *store, const char *project, const char *query,
-                         const char *file_pattern, const char *label, const char *kind,
-                         const char *ns, int limit, int offset, bool tree_format,
-                         size_t max_output_bytes) {
-    sqlite3 *db = cbm_store_get_db(store);
-    if (!db) {
-        return NULL;
-    }
-    char fts_tokens[BM25_QUERY_BUF];
-    int tok_count = bm25_build_match(query, fts_tokens, sizeof(fts_tokens));
-    if (tok_count == 0) {
-        return NULL;
+bool cbm_mcp_bm25_prepare(cbm_mcp_bm25_t *q, const char *query, const char *file_pattern,
+                          const char *label, const char *kind, const char *ns) {
+    memset(q, 0, sizeof(*q));
+    if (bm25_build_match(query, q->tokens, sizeof(q->tokens)) == 0) {
+        return false;
     }
     /* One MATCH string for the ranked query, the count and the saturation
      * probe, so all three describe the same label-scoped window. */
-    char fts_query[BM25_MATCH_BUF];
-    double label_weight =
-        bm25_scope_match_to_label(fts_tokens, label, fts_query, sizeof(fts_query));
-    char *file_like = bm25_file_pattern_like(file_pattern);
+    q->label_weight = bm25_scope_match_to_label(q->tokens, label, q->match, sizeof(q->match));
+    q->file_like = bm25_file_pattern_like(file_pattern);
+    q->exact = query;
+    q->label = label;
+    q->kind = kind;
+    q->ns = ns;
+    return true;
+}
 
+int cbm_mcp_bm25_rank(sqlite3 *db, const cbm_mcp_bm25_t *q, int limit, int offset,
+                      cbm_mcp_bm25_row_t **rows_out, int *total_out, bool *saturated_out) {
+    *rows_out = NULL;
     /* BM25 ranked query using a two-step approach to enable FTS5 early termination.
      *
      * Flat queries of the form:
@@ -4749,20 +4727,13 @@ static char *bm25_search(cbm_store_t *store, const char *project, const char *qu
 
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(db, sql, BM25_SQL_AUTO_LEN, &stmt, NULL) != SQLITE_OK) {
-        free(file_like);
-        return NULL;
+        return CBM_NOT_FOUND;
     }
-    const bm25_filters_t filters = {.fts_query = fts_query,
-                                    .project = project,
-                                    .file_like = file_like,
-                                    .label = label,
-                                    .kind = kind,
-                                    .ns = ns,
-                                    .label_weight = label_weight};
-    bm25_bind_filters(stmt, &filters);
-    sqlite3_bind_int(stmt, BM25_BIND_LIMIT, limit > 0 ? limit : BM25_DEFAULT_LIMIT);
+    int row_cap = limit > 0 ? limit : BM25_DEFAULT_LIMIT;
+    bm25_bind_filters(stmt, q);
+    sqlite3_bind_int(stmt, BM25_BIND_LIMIT, row_cap);
     sqlite3_bind_int(stmt, BM25_BIND_OFFSET, offset > 0 ? offset : 0);
-    sqlite3_bind_text(stmt, BM25_BIND_EXACT, query, BM25_SQL_AUTO_LEN, MCP_SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, BM25_BIND_EXACT, q->exact, BM25_SQL_AUTO_LEN, MCP_SQLITE_TRANSIENT);
 
     /* file_pattern, kind and namespace cannot be put into the MATCH the way
      * the label is, so they filter AFTER the candidate window. When more
@@ -4775,25 +4746,26 @@ static char *bm25_search(cbm_store_t *store, const char *project, const char *qu
      * orders every match), and the total becomes exact. The decision depends
      * only on the query, never on the page, so offset pages stay consistent.
      * Unfiltered and label-only queries that find rows keep the window. */
-    bool saturated = bm25_window_saturated(db, fts_query);
-    bool post_window_filter = file_like || (kind && kind[0]) || (ns && ns[0]);
+    bool saturated = bm25_window_saturated(db, q->match);
+    bool post_window_filter = q->file_like || (q->kind && q->kind[0]) || (q->ns && q->ns[0]);
     int inner_limit = saturated && post_window_filter ? BM25_INNER_ALL : BM25_INNER_LIMIT;
-    int total = bm25_count_candidates(db, &filters, inner_limit);
+    int total = bm25_count_candidates(db, q, inner_limit);
     if (saturated && total == 0 && inner_limit != BM25_INNER_ALL) {
         inner_limit = BM25_INNER_ALL;
-        total = bm25_count_candidates(db, &filters, inner_limit);
+        total = bm25_count_candidates(db, q, inner_limit);
     }
-    bool candidate_window_saturated = saturated && inner_limit != BM25_INNER_ALL;
+    *total_out = total;
+    *saturated_out = saturated && inner_limit != BM25_INNER_ALL;
     sqlite3_bind_int(stmt, BM25_BIND_INNER, inner_limit);
 
-    int row_cap = limit > 0 ? limit : BM25_DEFAULT_LIMIT;
-    bm25_output_row_t *rows =
-        (bm25_output_row_t *)cbm_calloc(CBM_MEM_CLASS_OTHER, (size_t)row_cap * sizeof(*rows));
+    cbm_mcp_bm25_row_t *rows =
+        (cbm_mcp_bm25_row_t *)cbm_calloc(CBM_MEM_CLASS_OTHER, (size_t)row_cap * sizeof(*rows));
     int row_count = 0;
     while (rows && row_count < row_cap && sqlite3_step(stmt) == SQLITE_ROW) {
         const char *qn = (const char *)sqlite3_column_text(stmt, BM25_COL_QN);
         const char *row_label = (const char *)sqlite3_column_text(stmt, BM25_COL_LABEL);
         const char *file = (const char *)sqlite3_column_text(stmt, BM25_COL_FILE);
+        rows[row_count].id = sqlite3_column_int64(stmt, BM25_COL_ID);
         rows[row_count].qualified_name = heap_strdup(qn ? qn : "");
         rows[row_count].label = heap_strdup(row_label ? row_label : "");
         rows[row_count].file_path = heap_strdup(file ? file : "");
@@ -4803,8 +4775,32 @@ static char *bm25_search(cbm_store_t *store, const char *project, const char *qu
         row_count++;
     }
     sqlite3_finalize(stmt);
-    free(file_like);
+    *rows_out = rows;
+    return row_count;
+}
 
+/* Run the BM25 full-text search path and return the JSON result string.
+ * Returns NULL if FTS5 is unavailable or the query produced no usable tokens,
+ * in which case the caller falls back to the regex-based search path. */
+static char *bm25_search(cbm_store_t *store, const char *project, const char *query,
+                         const char *file_pattern, const char *label, const char *kind,
+                         const char *ns, int limit, int offset, bool tree_format,
+                         size_t max_output_bytes) {
+    sqlite3 *db = cbm_store_get_db(store);
+    cbm_mcp_bm25_t q;
+    if (!db || !cbm_mcp_bm25_prepare(&q, query, file_pattern, label, kind, ns)) {
+        return NULL;
+    }
+    q.project = project;
+    cbm_mcp_bm25_row_t *rows = NULL;
+    int total = 0;
+    bool candidate_window_saturated = false;
+    int row_count =
+        cbm_mcp_bm25_rank(db, &q, limit, offset, &rows, &total, &candidate_window_saturated);
+    free(q.file_like);
+    if (row_count < 0) {
+        return NULL;
+    }
     if (!rows) {
         return heap_strdup("out of memory");
     }
@@ -4832,7 +4828,7 @@ static char *bm25_search(cbm_store_t *store, const char *project, const char *qu
                               row_count > 0, max_output_bytes, zero_hint);
     }
     cbm_free(CBM_MEM_CLASS_OTHER, zero_hint);
-    bm25_output_rows_free(rows, row_count);
+    cbm_mcp_bm25_rows_free(rows, row_count);
     return payload;
 }
 
@@ -5792,6 +5788,47 @@ static void sg_set_in_degree(cbm_search_params_t *p, const char *args) {
     p->has_in_degree_filter = p->min_in_degree >= 0 || p->max_in_degree >= 0;
 }
 
+/* project "*": one BM25 search over every indexed project (#3743). */
+static char *search_graph_all_projects(cbm_mcp_server_t *srv, const char *args) {
+    char *query = cbm_mcp_get_string_arg(args, "query");
+    char *words = query ? heap_strdup(query) : NULL;
+    /* FTS5 folds case itself, but reads AND, OR and NOT as operators. */
+    for (char *c = words; c && *c; c++) {
+        *c = *c >= 'A' && *c <= 'Z' ? (char)(*c - 'A' + 'a') : *c;
+    }
+    char *file_pattern = cbm_mcp_get_string_arg(args, "file_pattern");
+    char *label = cbm_mcp_get_string_arg(args, "label");
+    char *kind = cbm_mcp_get_string_arg(args, "kind");
+    char *ns = cbm_mcp_get_string_arg(args, "namespace");
+    cbm_mcp_bm25_t q = {0};
+    char *text = NULL;
+    const char *error = "project \"*\" works with query only: send query, with no semantic_query, "
+                        "or name one project";
+    if (!search_graph_semantic_query_present(args) &&
+        cbm_mcp_bm25_prepare(&q, words, file_pattern, label, kind, ns)) {
+        q.exact = query;
+        char dir[CBM_SZ_1K];
+        int limit = cbm_mcp_get_int_arg(args, "limit", CBM_DEFAULT_SEARCH_LIMIT);
+        int offset = cbm_mcp_get_int_arg(args, "offset", 0);
+        int tokens = cbm_mcp_get_int_arg(args, "max_output_tokens", 3200);
+        limit = limit < 1 ? 1 : limit > 500 ? 500 : limit;
+        tokens = tokens < 128 ? 128 : tokens > 1000000 ? 1000000 : tokens;
+        text = cbm_mcp_search_projects(
+            srv, cache_dir(dir, sizeof(dir)), &q, limit, offset > 0 ? offset : 0,
+            !mcp_wants_json(args), (size_t)tokens * MCP_OUTPUT_BYTES_PER_TOKEN_ESTIMATE, &error);
+    }
+    char *result = cbm_mcp_text_result(text ? text : error, text == NULL);
+    safe_free(text);
+    safe_free(q.file_like);
+    safe_free(ns);
+    safe_free(kind);
+    safe_free(label);
+    safe_free(file_pattern);
+    safe_free(words);
+    safe_free(query);
+    return result;
+}
+
 static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     /* Inner phase split: every tool leaks the same ~4 MB per request, so the
      * retainer is in what the handlers share -- store resolution or the query
@@ -6131,7 +6168,13 @@ static char *search_graph_checked(cbm_mcp_server_t *srv, const char *args) {
         error = "Omit query to filter by incoming degree.";
     }
     yyjson_doc_free(doc);
-    return error ? cbm_mcp_text_result(error, true) : handle_search_graph(srv, args);
+    if (error) {
+        return cbm_mcp_text_result(error, true);
+    }
+    char *project = named_project_arg(args);
+    bool all = project && strcmp(project, "*") == 0;
+    safe_free(project);
+    return all ? search_graph_all_projects(srv, args) : handle_search_graph(srv, args);
 }
 
 /* query_graph response cursors bind one fully materialized result, not merely

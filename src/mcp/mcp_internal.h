@@ -8,6 +8,62 @@
 
 #include <yyjson/yyjson.h>
 
+/* Helpers of mcp.c that search_projects.c shares. */
+
+/* A tool payload as text, NULL when out of memory; yyjson's block, free() it. */
+char *cbm_mcp_payload_to_str(yyjson_mut_doc *doc);
+/* The client gave the running request up. */
+bool cbm_mcp_request_cancelled(const cbm_mcp_server_t *srv);
+
+typedef struct {
+    int64_t id;
+    char *qualified_name;
+    char *label;
+    char *file_path;
+    int start_line;
+    int end_line;
+    double rank;
+} cbm_mcp_bm25_row_t;
+
+enum {
+    CBM_MCP_BM25_TOKENS_MAX = 1024,
+    /* Longest label spliced into the MATCH pre-filter; real labels are short
+     * identifiers, so anything longer simply skips the pre-filter. */
+    CBM_MCP_BM25_LABEL_MAX = 64,
+    /* Room for "(<tokens>) AND label : \"<label>\"" around the token list. */
+    CBM_MCP_BM25_MATCH_MAX = CBM_MCP_BM25_TOKENS_MAX + CBM_MCP_BM25_LABEL_MAX + 32,
+};
+
+/* The MATCH expression and the filters of a BM25 search, which its ranked and
+ * its count query share. The strings are the caller's, except file_like. */
+typedef struct {
+    char tokens[CBM_MCP_BM25_TOKENS_MAX]; /* "a OR b OR c" */
+    char match[CBM_MCP_BM25_MATCH_MAX];   /* ... scoped to the label */
+    const char *project;
+    const char *exact; /* a symbol of this name comes first */
+    char *file_like;   /* free() it */
+    const char *label;
+    const char *kind;
+    const char *ns;
+    double label_weight;
+} cbm_mcp_bm25_t;
+
+/* False when `query` holds no word to search for. Leaves `project` unset. */
+bool cbm_mcp_bm25_prepare(cbm_mcp_bm25_t *q, const char *query, const char *file_pattern,
+                          const char *label, const char *kind, const char *ns);
+/* The rows of one page, best first, and how many there are on all of them
+ * (`*saturated`: at least). Returns the row count, -1 when the store has no
+ * full-text index; *rows is NULL when out of memory. */
+int cbm_mcp_bm25_rank(struct sqlite3 *db, const cbm_mcp_bm25_t *q, int limit, int offset,
+                      cbm_mcp_bm25_row_t **rows, int *total, bool *saturated);
+void cbm_mcp_bm25_rows_free(cbm_mcp_bm25_row_t *rows, int count);
+
+/* search_graph over every project of `cache_dir` (search_projects.c); NULL with
+ * `*error` set when there is no answer. */
+char *cbm_mcp_search_projects(const cbm_mcp_server_t *srv, const char *cache_dir,
+                              const cbm_mcp_bm25_t *query, int limit, int offset, bool tree,
+                              size_t max_bytes, const char **error);
+
 /* White-box fault injection for deterministic cross-platform quarantine
  * safety tests. This header is internal and is not part of the MCP API. */
 typedef bool (*cbm_mcp_quarantine_test_hook_fn)(void *context, const char *step);
