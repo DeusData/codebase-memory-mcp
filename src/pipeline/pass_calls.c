@@ -1786,6 +1786,11 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
          * has none. MUST match pass_parallel.c exactly. */
         (lang == CBM_LANG_PYTHON && cbm_pipeline_python_module_has_no_method(
                                         lsp_index, lsp_calls, call, &res, ctx->registry)) ||
+        /* MUST match pass_parallel.c exactly. */
+        (lang == CBM_LANG_PYTHON &&
+         cbm_python_self_call_misses_function(ctx->registry, call->callee_name,
+                                              call->callee_is_self_value, &res, module_qn, imp_vals,
+                                              imp_count)) ||
         cbm_suppress_external_import_shadow(call->callee_name, res.strategy, imports, imp_keys,
                                             imp_count, cbm_pipeline_get_pkgmap(),
                                             cbm_pipeline_get_nsmap()) ||

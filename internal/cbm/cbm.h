@@ -672,6 +672,11 @@ typedef struct {
                                          // (self.compiler.apply_converters()). An object the
                                          // class owns, not a parameter: read by the weak-member
                                          // guard's unique-name exemption. Default false.
+    bool callee_is_self_value : 1;       // Python call self.run() in a class that binds `run`
+                                         // itself (`self.run = run`, `run: Callable`): what it
+                                         // calls is the value put there, maybe a function of
+                                         // another file. Read by
+                                         // cbm_python_self_call_misses_function. Default false.
     bool has_trailing_closure : 1;
     bool args_truncated : 1;
     /* Go only: the call registers a gorilla/mux route whose facts were read

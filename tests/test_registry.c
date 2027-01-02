@@ -2289,6 +2289,48 @@ TEST(python_guess_into_tests_is_production_code_and_name_only) {
     PASS();
 }
 
+TEST(python_self_call_misses_function_that_the_file_never_names) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "save", "proj.shop.views.save", "Function", false);
+    cbm_registry_add(r, "close", "proj.shop.desk.Desk.close", "Method", false);
+    const cbm_resolution_t guess = {.qualified_name = "proj.shop.views.save",
+                                    .strategy = "unique_name"};
+    const cbm_resolution_t suffix = {.qualified_name = "proj.shop.views.save",
+                                     .strategy = "suffix_match"};
+    const cbm_resolution_t known = {.qualified_name = "proj.shop.views.save",
+                                    .strategy = "import_map"};
+    const cbm_resolution_t method = {.qualified_name = "proj.shop.desk.Desk.close",
+                                     .strategy = "unique_name"};
+    const cbm_resolution_t none = {0};
+    const char *module[] = {"proj.shop.models", "proj.shop.views"};
+    const char *function[] = {"proj.shop.views.save"};
+    const char *alike[] = {"proj.shop.view", "proj.shop.views.save_all", NULL};
+#define MISSES(callee, res, from, vals, n) \
+    cbm_python_self_call_misses_function(r, callee, false, &(res), from, vals, n)
+    ASSERT_TRUE(MISSES("self.order.save", guess, "proj.shop.api", NULL, 0));
+    ASSERT_TRUE(MISSES("self.save", suffix, "proj.shop.api", NULL, 0));
+    ASSERT_TRUE(MISSES("cls.save", guess, "proj.shop.api", NULL, 0));
+    /* A name that only starts alike is not the function or its module. */
+    ASSERT_TRUE(MISSES("self.order.save", guess, "proj.shop.view", alike, 3));
+    /* The file holds the function or imports it or its module. */
+    ASSERT_FALSE(MISSES("self.order.save", guess, "proj.shop.views", NULL, 0));
+    ASSERT_FALSE(MISSES("self.order.save", guess, "proj.shop.api", module, 2));
+    ASSERT_FALSE(MISSES("self.order.save", guess, "proj.shop.api", function, 1));
+    /* No guess, a method, no call on self, nothing to judge. */
+    ASSERT_FALSE(MISSES("self.order.save", known, "proj.shop.api", NULL, 0));
+    ASSERT_FALSE(MISSES("self.desk.close", method, "proj.shop.api", NULL, 0));
+    ASSERT_FALSE(MISSES("order.save", guess, "proj.shop.api", NULL, 0));
+    ASSERT_FALSE(MISSES("selfish.save", guess, "proj.shop.api", NULL, 0));
+    ASSERT_FALSE(MISSES("self.order.save", none, "proj.shop.api", NULL, 0));
+    ASSERT_FALSE(MISSES(NULL, guess, "proj.shop.api", NULL, 0));
+    /* The class has an attribute of that name. */
+    ASSERT_FALSE(cbm_python_self_call_misses_function(r, "self.save", true, &guess, "proj.shop.api",
+                                                      NULL, 0));
+#undef MISSES
+    cbm_registry_free(r);
+    PASS();
+}
+
 TEST(go_non_test_never_binds_test_file) {
     /* #2037: non-_test.go files cannot reference symbols in _test.go files. */
     ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "pkg/prod_test.go",
@@ -6661,6 +6703,7 @@ SUITE(registry) {
     RUN_TEST(go_bare_ref_never_binds_field);
     RUN_TEST(go_bare_init_never_binds_init_namesake);
     RUN_TEST(python_guess_into_tests_is_production_code_and_name_only);
+    RUN_TEST(python_self_call_misses_function_that_the_file_never_names);
     RUN_TEST(go_non_test_never_binds_test_file);
     RUN_TEST(c_bare_ref_never_binds_field);
     RUN_TEST(registry_receiver_gate_judges_value_receivers);

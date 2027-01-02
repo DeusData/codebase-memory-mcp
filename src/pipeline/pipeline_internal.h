@@ -3090,6 +3090,10 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      GameRepo(Base[Game])`, gives the calls on what an inherited `-> T` returns
  *      their edges (py_lsp.c, "T of a base class"). An index built before lacks
  *      them for its unchanged files, so it rebuilds once on upgrade.
+ *  106: Python: a call on self (`self.order.save()`) no longer leads to a module's
+ *      function of that name unless the file imports the function or its module
+ *      (cbm_python_self_call_misses_function). An index built before keeps such edges
+ *      until every file is resolved again, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
 enum { CBM_SEMANTIC_INDEX_VERSION = 106 };
 
