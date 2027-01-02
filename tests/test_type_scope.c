@@ -1161,13 +1161,13 @@ TEST(type_scope_identity_gate_work_grows_linearly) {
 
 /* ── Pipeline fixtures ─────────────────────────────────────────────── */
 
-/* CALLS edges from a node named `src` to the node whose QN ends in
+/* Edges of `type` from a node named `src` to the node whose QN ends in
  * `tgt_qn_tail` whose properties contain `fragment` (NULL = any). */
-static int ts_calls_to(cbm_store_t *s, const char *project, const char *src,
+static int ts_edges_to(cbm_store_t *s, const char *project, const char *type, const char *src,
                        const char *tgt_qn_tail, const char *fragment) {
     cbm_edge_t *edges = NULL;
     int count = 0;
-    if (cbm_store_find_edges_by_type(s, project, "CALLS", &edges, &count) != CBM_STORE_OK) {
+    if (cbm_store_find_edges_by_type(s, project, type, &edges, &count) != CBM_STORE_OK) {
         return -1;
     }
     int matches = 0;
@@ -1191,6 +1191,11 @@ static int ts_calls_to(cbm_store_t *s, const char *project, const char *src,
         cbm_store_free_edges(edges, count);
     }
     return matches;
+}
+
+static int ts_calls_to(cbm_store_t *s, const char *project, const char *src,
+                       const char *tgt_qn_tail, const char *fragment) {
+    return ts_edges_to(s, project, "CALLS", src, tgt_qn_tail, fragment);
 }
 
 #define TS_LSP "\"strategy\":\"lsp_"
@@ -3504,8 +3509,16 @@ static int py_layout_check(cbm_store_t *s, const char *project, const char *labe
     bad += ts_calls_to(s, project, "by_nested", "pz.deep.leaf.Leaf.fall", TS_LSP) != 1;
     bad += ts_calls_to(s, project, "by_dotted", "pz.team.make", TS_LSP) != 1;
     bad += ts_calls_to(s, project, "by_alias_made", "pz.team.Team", TS_LSP) != 1;
+    static const char *const imports[][2] = {
+        {"Team", "pz.team.Team"},      {"T", "pz.team.Team"},    {"Gang", "pz.team.Crew"},
+        {"Leaf", "pz.deep.leaf.Leaf"}, {"make", "pz.team.make"}, {"my_app", "my_app.pz"}};
+    for (size_t i = 0; i < sizeof(imports) / sizeof(imports[0]); i++) {
+        char local[64];
+        snprintf(local, sizeof(local), "\"local_name\":\"%s\"", imports[i][0]);
+        bad += ts_edges_to(s, project, "IMPORTS", "use.py", imports[i][1], local) != 1;
+    }
     if (bad) {
-        printf("  python layout (%s): %d calls missing\n", label, bad);
+        printf("  python layout (%s): %d edges missing\n", label, bad);
     }
     return bad;
 }
@@ -3638,6 +3651,66 @@ TEST(type_scope_incremental_python_package_below_src) {
     const ts_file_t removed[] = {{files[0].rel, NULL}, {NULL, NULL}};
     r = ts_incremental(files, CBM_LANG_PYTHON, 0, removed, "python package disappears");
     ASSERT_TRUE(r.same_graph);
+    PASS();
+}
+
+/* What a package does not say stays the package's: a name it binds in two ways or
+ * not at all. One it takes with a star leads on, and so do one the importing file
+ * names otherwise, one the package defines itself and one named as its module. */
+static const ts_file_t py_import_files[] = {
+    {"shop/__init__.py", "from .cart import *\nfrom .pay import Bill\nfrom .sea import Port\n"
+                         "Port = None\n\n\ndef tax():\n    return 1\n"},
+    {"shop/cart.py", "class Cart:\n    pass\n"},
+    {"shop/pay.py", "class Bill:\n    pass\n"},
+    {"shop/sea.py", "class Port:\n    pass\n"},
+    {"shop/stamp.py", "def stamp():\n    return 1\n"},
+    {"yard/__init__.py", "from .gate import Bill\n"},
+    {"yard/gate.py", "class Bill:\n    def pay(self):\n        return 1\n"},
+    {"use.py", "from shop import Bill, Cart, Lost, Port, tax\nfrom yard import Bill as Note\n"
+               "from shop.stamp import stamp\n"
+               "\n\ndef f():\n    return Note()\n"},
+    {"lost.py", "class Lost:\n    pass\n"},
+    {NULL, NULL}};
+
+static int py_import_check(cbm_store_t *s, const char *project, const char *label) {
+    static const char *const rows[][2] = {{"Cart", "shop.cart.Cart"},
+                                          {"Bill", "shop.pay.Bill"},
+                                          {"Note", "yard.gate.Bill"},
+                                          {"Lost", "shop"},
+                                          {"Port", "shop"},
+                                          {"tax", "shop.tax"},
+                                          {"stamp", "shop.stamp.stamp"}};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        char local[64];
+        snprintf(local, sizeof(local), "\"local_name\":\"%s\"", rows[i][0]);
+        int n = ts_edges_to(s, project, "IMPORTS", "use.py", rows[i][1], local);
+        if (n != 1) {
+            printf("  python import (%s): %s -> %s: %d\n", label, rows[i][0], rows[i][1], n);
+            bad++;
+        }
+    }
+    return bad;
+}
+
+TEST(type_scope_python_import_through_package) {
+    return ts_twins("pyimp", py_import_files, CBM_LANG_PYTHON, py_import_check);
+}
+
+/* An edit of the importing file, of the class (the edge into it stays), and of
+ * what the package hands on: the update gives the full index's graph. */
+TEST(type_scope_incremental_python_import_through_package) {
+    static const ts_file_t edits[][2] = {
+        {{"use.py", "from shop import Bill, Cart, Lost, Port, tax\nfrom yard import Bill as Note\n"
+                    "from shop.stamp import stamp\n"
+                    "\n\ndef f():\n    return Note().pay()\n"}},
+        {{"yard/gate.py", "class Bill:\n    def pay(self):\n        return 2\n"}},
+        {{"yard/__init__.py", "from shop.pay import Bill\n"}}};
+    for (size_t i = 0; i < sizeof(edits) / sizeof(edits[0]); i++) {
+        ts_incr_result_t r = ts_incremental(py_import_files, CBM_LANG_PYTHON, 0, edits[i],
+                                            "python import through a package");
+        ASSERT_TRUE(r.same_graph);
+    }
     PASS();
 }
 
@@ -4474,6 +4547,8 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_python_package_layouts_give_one_graph);
     RUN_TEST(type_scope_incremental_python_package_below_src);
     RUN_TEST(type_scope_incremental_python_project_name);
+    RUN_TEST(type_scope_python_import_through_package);
+    RUN_TEST(type_scope_incremental_python_import_through_package);
     RUN_TEST(type_scope_python_own_package_first);
     RUN_TEST(type_scope_python_namespace_package);
     RUN_TEST(type_scope_python_field_made_in_init);

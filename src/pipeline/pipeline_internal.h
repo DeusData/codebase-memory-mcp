@@ -824,6 +824,11 @@ typedef struct {
      * NULL: none. */
     const struct cbm_python_packages *python_packages;
 
+    /* The run's Python imports that lead to a package or a module, which may
+     * hand the name on (cbm_python_imports_new); made and freed with the
+     * context. NULL: they stay there. */
+    struct cbm_python_imports *python_imports;
+
     /* The shared cross-file layer's scope (site_bind.h): built after IMPORTS
      * on one thread, read only by the resolvers, freed by the route that
      * built it. NULL: no file of a row language (every site NO_ANSWER). */
@@ -1432,6 +1437,17 @@ bool cbm_import_symbol_fallback_allowed(CBMLanguage lang);
  * NULL: the run has none. */
 cbm_python_packages_t *cbm_python_packages_new(const cbm_file_info_t *files, int count);
 void cbm_python_packages_free(cbm_python_packages_t *t);
+
+/* `from pkg import Team`, where pkg/__init__.py imports Team from elsewhere: the
+ * IMPORTS edge leads to pkg until every file is read. _answer asks the cross
+ * registry what the package hands on under the name, or finds its own definition;
+ * _apply, once the calls are resolved, moves the edge to that class or function.
+ * An edge without an answer stays. */
+typedef struct cbm_python_imports cbm_python_imports_t;
+cbm_python_imports_t *cbm_python_imports_new(void);
+void cbm_python_imports_free(cbm_python_imports_t *imports);
+void cbm_python_imports_answer(const cbm_pipeline_ctx_t *ctx, const CBMTypeRegistry *reg);
+void cbm_python_imports_apply(const cbm_pipeline_ctx_t *ctx);
 
 /* The QN an absolute Python import spells, its top-level package looked up in
  * the run's files, also below a source root: `click.testing` with
@@ -3066,8 +3082,10 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      python_package_module_qn), so the calls through a name that a package
  *      hands on have their edges there. So do the calls through a result, a
  *      module's variable or a field of such a class (py_lsp.c, py_ns_link_types
- *      and py_ns_link_fields). An index built before lacks them for its
- *      unchanged files, so it rebuilds once on upgrade.
+ *      and py_ns_link_fields). The IMPORTS edge of such a name leads to what
+ *      the package hands on (pass_pkgmap.c, cbm_python_imports_apply). An index
+ *      built before lacks them for its unchanged files, so it rebuilds once on
+ *      upgrade.
  *  106: Python: a class that says what T of its base is, `class
  *      GameRepo(Base[Game])`, gives the calls on what an inherited `-> T` returns
  *      their edges (py_lsp.c, "T of a base class"). An index built before lacks

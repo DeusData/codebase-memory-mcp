@@ -22,6 +22,7 @@
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
 #include "foundation/constants.h"
+#include "foundation/dyn_array.h"
 #include "foundation/hash_table.h"
 #include "foundation/log.h"
 #include "foundation/mem_core.h"
@@ -4874,6 +4875,122 @@ static void import_props_write(char *buf, size_t size, const CBMImport *imp, con
     (void)import_props_put(buf, cap, n, stand_in ? "\"," CBM_IMPORT_PROP_STAND_IN "}" : "\"}");
 }
 
+typedef struct {
+    int64_t source_id;
+    int64_t target_id; /* the package or module */
+    int64_t def_id;    /* what it hands on, 0: unknown */
+    const char *member;
+    const char *props; /* the edge's */
+} python_import_t;
+
+struct cbm_python_imports {
+    CBMArena arena;
+    CBM_DYN_ARRAY(python_import_t) items;
+    CBM_DYN_ARRAY(const cbm_gbuf_edge_t *) moved; /* the edges to take out */
+};
+
+cbm_python_imports_t *cbm_python_imports_new(void) {
+    cbm_python_imports_t *t = cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*t));
+    if (t) {
+        cbm_arena_init_lazy(&t->arena, CBM_SZ_4K);
+    }
+    return t;
+}
+
+void cbm_python_imports_free(cbm_python_imports_t *t) {
+    if (t) {
+        cbm_da_free(&t->items);
+        cbm_da_free(&t->moved);
+        cbm_arena_destroy(&t->arena);
+        cbm_free(CBM_MEM_CLASS_OTHER, t);
+    }
+}
+
+/* Whether `path` ends in its last segment twice: `from a.b import b` is a.b.b. */
+static bool last_segment_twice(const char *path) {
+    const char *last = import_last_segment(path);
+    size_t len = strlen(last);
+    return (size_t)(last - path) > len && strncmp(last - len - SKIP_ONE, last, len) == 0 &&
+           (last - len - SKIP_ONE == path || last[-(ptrdiff_t)len - PAIR_LEN] == '.');
+}
+
+/* Note an import of a name from a package or a module. `import a.b` leads to a.b
+ * itself: its last segment is no name in there. */
+static void python_import_note(cbm_python_imports_t *t, const char *rel, const CBMImport *imp,
+                               const cbm_gbuf_node_t *source, const cbm_gbuf_node_t *target,
+                               const char *props) {
+    if (!t || !target->label || !target->qualified_name ||
+        (strcmp(target->label, "Folder") != 0 && strcmp(target->label, "Module") != 0) ||
+        cbm_language_for_filename(path_basename(rel)) != CBM_LANG_PYTHON) {
+        return;
+    }
+    const char *member = import_last_segment(imp->module_path);
+    if (!member || !member[0] || strcmp(member, "*") == 0 ||
+        (strcmp(member, import_last_segment(target->qualified_name)) == 0 &&
+         (!last_segment_twice(imp->module_path) || last_segment_twice(target->qualified_name)))) {
+        return;
+    }
+    python_import_t one = {.source_id = source->id,
+                           .target_id = target->id,
+                           .member = cbm_arena_strdup(&t->arena, member),
+                           .props = cbm_arena_strdup(&t->arena, props)};
+    if (one.member && one.props) {
+        cbm_da_push(&t->items, one);
+    }
+}
+
+void cbm_python_imports_answer(const cbm_pipeline_ctx_t *ctx, const CBMTypeRegistry *reg) {
+    cbm_python_imports_t *t = ctx ? ctx->python_imports : NULL;
+    for (int i = 0; t && reg && i < t->items.count; i++) {
+        python_import_t *one = &t->items.items[i];
+        const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(ctx->gbuf, one->target_id);
+        if (!target) {
+            continue;
+        }
+        const char *qn = cbm_registry_lookup_export(reg, target->qualified_name, one->member);
+        if (!qn) { /* the package or module may define it itself */
+            qn = cbm_arena_sprintf(&t->arena, "%s.%s", target->qualified_name, one->member);
+        }
+        const cbm_gbuf_node_t *def = qn ? cbm_gbuf_find_named_by_qn(ctx->gbuf, qn) : NULL;
+        if (def && import_targetable_label(def->label) && strcmp(def->label, "Module") != 0 &&
+            strcmp(def->label, "File") != 0) {
+            one->def_id = def->id;
+        }
+    }
+}
+
+void cbm_python_imports_apply(const cbm_pipeline_ctx_t *ctx) {
+    cbm_python_imports_t *t = ctx->python_imports;
+    /* The notes have the order of a file's edges: each search goes on from the
+     * edge before. */
+    int at = 0;
+    for (int i = 0; t && i < t->items.count; i++) {
+        const python_import_t *one = &t->items.items[i];
+        const cbm_gbuf_edge_t **edges = NULL;
+        int count = 0;
+        if (one->def_id == 0 || cbm_gbuf_find_edges_by_source_type(
+                                    ctx->gbuf, one->source_id, "IMPORTS", &edges, &count) != 0) {
+            continue;
+        }
+        const cbm_gbuf_edge_t *old = NULL;
+        for (int k = 0; k < count && !old; k++, at++) {
+            at = at < count ? at : 0;
+            const cbm_gbuf_edge_t *e = edges[at];
+            old = e->target_id == one->target_id && e->properties_json &&
+                          strcmp(e->properties_json, one->props) == 0
+                      ? e
+                      : NULL;
+        }
+        if (old && cbm_gbuf_insert_edge(ctx->gbuf, one->source_id, one->def_id, "IMPORTS",
+                                        one->props) > 0) {
+            cbm_da_push(&t->moved, old);
+        }
+    }
+    if (t) {
+        (void)cbm_gbuf_delete_edges(ctx->gbuf, t->moved.items, t->moved.count);
+    }
+}
+
 void cbm_pipeline_insert_import_edge(const cbm_pipeline_ctx_t *ctx, const char *rel,
                                      const CBMImport *imp, const cbm_gbuf_node_t *source,
                                      const cbm_gbuf_node_t *target, struct CBMTsBarrels *barrels) {
@@ -4887,6 +5004,7 @@ void cbm_pipeline_insert_import_edge(const cbm_pipeline_ctx_t *ctx, const char *
     }
     /* Out of memory: the dependency alone, without its names. */
     cbm_gbuf_insert_edge(ctx->gbuf, source->id, target->id, "IMPORTS", props ? props : "{}");
+    python_import_note(ctx->python_imports, rel, imp, source, target, props ? props : "{}");
     if (props != small) {
         cbm_free(CBM_MEM_CLASS_OTHER, props);
     }

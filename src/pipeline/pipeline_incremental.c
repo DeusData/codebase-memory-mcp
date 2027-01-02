@@ -2532,6 +2532,7 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
          * the repaired set only), so no edge is doubled; an edge the edit
          * removed is simply not emitted again. */
         if (rc == 0) {
+            cbm_python_imports_apply(ctx);
             CBMFileResult **prior_cache = ctx->result_cache;
             ctx->result_cache = cache;
             cbm_pipeline_post_resolve_calls(ctx, changed_files, ci);
@@ -4995,6 +4996,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_path_alias_collection_t *path_aliases = NULL;
     cbm_include_universe_t *include_universe = NULL;
     cbm_python_packages_t *python_packages = NULL;
+    cbm_python_imports_t *python_imports = NULL;
     CBMHashTable *indexed_files = NULL;
     CBMHashTable *stale_surface_set = NULL;
     closure_resolve_t cr = {0};
@@ -5232,12 +5234,14 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     }
     include_universe = cbm_include_universe_new(files, file_count);
     python_packages = cbm_python_packages_new(files, file_count);
+    python_imports = cbm_python_imports_new();
     if (!cbm_delta_standin_src_init(&standin_src, staging, project, snapshot, snapshot_count)) {
         goto out;
     }
     cbm_pipeline_ctx_t ctx = {
         .include_universe = include_universe,
         .python_packages = python_packages,
+        .python_imports = python_imports,
         .project_name = project,
         .repo_path = cbm_pipeline_repo_path(p),
         .indexed_files = indexed_files,
@@ -5653,6 +5657,7 @@ out:
     cbm_path_alias_collection_free(path_aliases);
     cbm_include_universe_free(include_universe);
     cbm_python_packages_free(python_packages);
+    cbm_python_imports_free(python_imports);
     cbm_ht_free(indexed_files); /* keys borrowed from files */
     if (gbuf) {
         cbm_gbuf_free(gbuf);
@@ -6146,11 +6151,13 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         cbm_load_path_aliases_excluded(cbm_pipeline_repo_path(p), excluded_dirs, excluded_count);
     cbm_include_universe_t *include_universe = cbm_include_universe_new(files, file_count);
     cbm_python_packages_t *python_packages = cbm_python_packages_new(files, file_count);
+    cbm_python_imports_t *python_imports = cbm_python_imports_new();
     CBMHashTable *indexed_files = cbm_pipeline_indexed_files_new(files, file_count);
 
     cbm_pipeline_ctx_t ctx = {
         .include_universe = include_universe,
         .python_packages = python_packages,
+        .python_imports = python_imports,
         .project_name = project,
         .repo_path = cbm_pipeline_repo_path(p),
         .indexed_files = indexed_files,
@@ -6258,6 +6265,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         cbm_path_alias_collection_free(path_aliases);
         cbm_include_universe_free(include_universe);
         cbm_python_packages_free(python_packages);
+        cbm_python_imports_free(python_imports);
         cbm_ht_free(indexed_files); /* keys borrowed from files */
         incr_free_edge_capture(&edge_cap);
         cbm_store_free_coverage(old_cov, old_cov_count);
@@ -6359,6 +6367,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     cbm_path_alias_collection_free(path_aliases);
     cbm_include_universe_free(include_universe);
     cbm_python_packages_free(python_packages);
+    cbm_python_imports_free(python_imports);
     cbm_ht_free(indexed_files); /* keys borrowed from files */
 
     /* Re-link inbound cross-file edges that the purge orphaned. Runs after
