@@ -572,6 +572,10 @@ GUARDS = [
     # fall back to hashing when necessary, and name the running daemon on refusal.
     ("Step 5c2: hook client image proof and fallback (#2683)",
      [bash_bin, f"{root}/tests/test_hook_no_self_hash.sh"], {"CBM_TEST_BINARY": binary}, 18),
+    # The seam-bearing binary must prove a warm-daemon CLI client without
+    # self-hashing, fall back when unverifiable or cold, and fail closed on mismatch.
+    ("Step 5c3: CLI client image proof and fallback (#2834)",
+     [bash_bin, f"{root}/tests/test_cli_no_self_hash.sh"], {"CBM_TEST_BINARY": binary}, 18),
     # Deliberately non-gating: local runs pass but the forced build mismatch
     # does not raise a cohort conflict in CI even with the seam and a distinct
     # daemon fingerprint. Preserve the manual test record without hiding it.
