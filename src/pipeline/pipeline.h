@@ -832,6 +832,14 @@ int cbm_registry_find_by_name(const cbm_registry_t *r, const char *name, const c
 
 bool cbm_registry_has_type_named(const cbm_registry_t *r, const char *name);
 
+/* Whether a PHP static call `class_name::method()` the engine found no method
+ * for can only run code outside the project: every PHP class of that name lacks
+ * the method and extends a class the project does not have (`User::create()` on
+ * an Eloquent model), or there is none. A class with a project parent, or with
+ * no parent at all, answers false. */
+bool cbm_registry_php_static_outside(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                     const char *class_name, const char *method);
+
 /* Return total number of entries. */
 int cbm_registry_size(const cbm_registry_t *r);
 
