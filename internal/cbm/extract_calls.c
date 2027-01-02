@@ -2557,6 +2557,49 @@ static TSNode objectscript_routine_callee_container(TSNode node) {
     return (TSNode){0};
 }
 
+/* Python: the class that `Box[int](...)` or `shop.Box[int](...)` makes, as
+ * written, or NULL. A name is taken for a class's when it is in CapWords:
+ * `handlers[i]()` and `HANDLERS[i]()` call an element of a container. */
+static char *py_generic_class_callee(CBMArena *a, TSNode subscripted, const char *source) {
+    TSNode name = subscripted;
+    TSNode head = subscripted;
+    if (strcmp(ts_node_type(head), "attribute") == 0) {
+        name = ts_node_child_by_field_name(head, TS_FIELD("attribute"));
+        while (!ts_node_is_null(head) && strcmp(ts_node_type(head), "attribute") == 0) {
+            head = ts_node_child_by_field_name(head, TS_FIELD("object"));
+        }
+    }
+    if (ts_node_is_null(head) || strcmp(ts_node_type(head), "identifier") != 0) {
+        return NULL;
+    }
+    const char *text = cbm_node_text(a, name, source);
+    while (text && *text == '_') {
+        text++;
+    }
+    bool cap_words = text && isupper((unsigned char)text[0]);
+    bool lower = false;
+    for (const char *p = text; cap_words && *p; p++) {
+        lower = lower || islower((unsigned char)*p);
+    }
+    return cap_words && lower ? cbm_node_text(a, subscripted, source) : NULL;
+}
+
+/* Python: whether the callee `fn` is subscripted and only the types of the file
+ * can say what it calls: `Steps[int]()` makes a Steps if that is a class, and
+ * calls an element if it is a list. The name alone would bind the list, or a
+ * class Steps of a file that is not imported. `funcs["a"]()` has its own rule
+ * (extract_callee_lang_specific). */
+static bool py_subscripted_callee_needs_type(TSNode fn) {
+    if (strcmp(ts_node_type(fn), "subscript") != 0) {
+        return false;
+    }
+    TSNode value = ts_node_child_by_field_name(fn, TS_FIELD("value"));
+    TSNode index = ts_node_child_by_field_name(fn, TS_FIELD("subscript"));
+    return ts_node_is_null(value) || ts_node_is_null(index) ||
+           strcmp(ts_node_type(value), "identifier") != 0 ||
+           strcmp(ts_node_type(index), "string") != 0;
+}
+
 static char *extract_callee_lang_specific(CBMArena *a, TSNode node, const char *source,
                                           CBMLanguage lang) {
     const char *nk = ts_node_type(node);
@@ -2583,6 +2626,10 @@ static char *extract_callee_lang_specific(CBMArena *a, TSNode node, const char *
                 strcmp(ts_node_type(val), "identifier") == 0 &&
                 strcmp(ts_node_type(idx), "string") == 0) {
                 return cbm_node_text(a, val, source);
+            }
+            char *made = ts_node_is_null(val) ? NULL : py_generic_class_callee(a, val, source);
+            if (made) {
+                return made;
             }
         }
     }
@@ -6007,6 +6054,116 @@ static bool python_receiver_rooted_at_self(CBMExtractCtx *ctx, TSNode receiver) 
     return name && (strcmp(name, "self") == 0 || strcmp(name, "cls") == 0);
 }
 
+static bool py_is_self(const CBMExtractCtx *ctx, TSNode node) {
+    if (ts_node_is_null(node) || strcmp(ts_node_type(node), "identifier") != 0) {
+        return false;
+    }
+    const char *text = ctx->source + ts_node_start_byte(node);
+    uint32_t len = ts_node_end_byte(node) - ts_node_start_byte(node);
+    return (len == strlen("self") && memcmp(text, "self", len) == 0) ||
+           (len == strlen("cls") && memcmp(text, "cls", len) == 0);
+}
+
+/* `self.run` anywhere in the class, `run` in its body. */
+static void py_note_attribute(CBMExtractCtx *ctx, WalkState *state, TSNode target,
+                              bool in_function) {
+    const char *kind = ts_node_type(target);
+    TSNode name = {0};
+    if (strcmp(kind, "attribute") == 0) {
+        if (py_is_self(ctx, ts_node_child_by_field_name(target, TS_FIELD("object")))) {
+            name = ts_node_child_by_field_name(target, TS_FIELD("attribute"));
+        }
+    } else if (strcmp(kind, "identifier") == 0 && !in_function) {
+        name = target;
+    }
+    if (ts_node_is_null(name)) {
+        return;
+    }
+    if (state->py_attribute_count == state->py_attribute_capacity) {
+        int capacity =
+            state->py_attribute_capacity ? state->py_attribute_capacity * PAIR_LEN : CBM_SZ_16;
+        TSNode *grown = cbm_arena_alloc(ctx->arena, (size_t)capacity * sizeof(*grown));
+        if (!grown) {
+            return;
+        }
+        if (state->py_attribute_count) {
+            memcpy(grown, state->py_attributes, (size_t)state->py_attribute_count * sizeof(*grown));
+        }
+        state->py_attributes = grown;
+        state->py_attribute_capacity = capacity;
+    }
+    state->py_attributes[state->py_attribute_count++] = name;
+}
+
+/* `x = ...`, `x: T`, `x = y = ...`, `x, y = ...` */
+static void py_note_assignment(CBMExtractCtx *ctx, WalkState *state, TSNode node,
+                               bool in_function) {
+    while (!ts_node_is_null(node) && strcmp(ts_node_type(node), "assignment") == 0) {
+        TSNode left = ts_node_child_by_field_name(node, TS_FIELD("left"));
+        if (!ts_node_is_null(left)) {
+            const char *kind = ts_node_type(left);
+            bool several = strcmp(kind, "pattern_list") == 0 || strcmp(kind, "tuple_pattern") == 0;
+            uint32_t count = several ? ts_node_named_child_count(left) : 0;
+            for (uint32_t i = 0; i < count; i++) {
+                py_note_attribute(ctx, state, ts_node_named_child(left, i), in_function);
+            }
+            if (!several) {
+                py_note_attribute(ctx, state, left, in_function);
+            }
+        }
+        node = ts_node_child_by_field_name(node, TS_FIELD("right"));
+    }
+}
+
+/* The attributes of `cls`: of its statements, none of a class inside it. */
+static void py_read_attributes(CBMExtractCtx *ctx, WalkState *state, TSNode cls) {
+    state->py_attribute_class = cls.id;
+    state->py_attribute_count = 0;
+    uint32_t function_end = 0;
+    TSTreeCursor cursor = ts_tree_cursor_new(cls);
+    bool more = ts_tree_cursor_goto_first_child(&cursor);
+    while (more) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        const char *kind = ts_node_type(node);
+        bool in_function = ts_node_start_byte(node) < function_end;
+        bool enter = ts_node_is_named(node) && strcmp(kind, "class_definition") != 0 &&
+                     strcmp(kind, "return_statement") != 0;
+        if (strcmp(kind, "expression_statement") == 0) {
+            py_note_assignment(ctx, state, ts_node_named_child(node, 0), in_function);
+            enter = false;
+        } else if (strcmp(kind, "function_definition") == 0 && !in_function) {
+            function_end = ts_node_end_byte(node);
+        }
+        more = (enter && ts_tree_cursor_goto_first_child(&cursor)) ||
+               ts_tree_cursor_goto_next_sibling(&cursor);
+        while (!more && ts_tree_cursor_goto_parent(&cursor)) {
+            more = ts_tree_cursor_goto_next_sibling(&cursor);
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+}
+
+/* CBMCall.callee_is_self_value of the call `object.name()`. */
+static bool py_calls_self_value(CBMExtractCtx *ctx, WalkState *state, TSNode object, TSNode name) {
+    TSNode cls = state->enclosing_class_node;
+    if (ts_node_is_null(name) || ts_node_is_null(cls) || !py_is_self(ctx, object)) {
+        return false;
+    }
+    if (state->py_attribute_class != cls.id) {
+        py_read_attributes(ctx, state, cls);
+    }
+    const char *text = ctx->source + ts_node_start_byte(name);
+    uint32_t len = ts_node_end_byte(name) - ts_node_start_byte(name);
+    for (int i = 0; i < state->py_attribute_count; i++) {
+        TSNode own = state->py_attributes[i];
+        uint32_t start = ts_node_start_byte(own);
+        if (ts_node_end_byte(own) - start == len && memcmp(ctx->source + start, text, len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool python_receiver_is_exempt(CBMExtractCtx *ctx, TSNode receiver) {
     if (ts_node_is_null(receiver)) {
         return false;
@@ -7173,8 +7330,12 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
                     TSNode obj = ts_node_child_by_field_name(fn, TS_FIELD("object"));
                     call.is_method = !python_receiver_is_exempt(ctx, obj);
                     call.receiver_is_self_attribute = python_receiver_rooted_at_self(ctx, obj);
+                    call.callee_is_self_value = py_calls_self_value(
+                        ctx, state, obj, ts_node_child_by_field_name(fn, TS_FIELD("attribute")));
                 } else if (!ts_node_is_null(fn) && strcmp(ts_node_type(fn), "identifier") == 0) {
                     call.callee_is_locally_bound = python_callee_is_bound_parameter(ctx, state, fn);
+                } else if (!ts_node_is_null(fn) && py_subscripted_callee_needs_type(fn)) {
+                    call.requires_lsp_resolution = true;
                 }
             }
             // TS/JS/TSX receiver-aware guard (#592/#606 direction; same intent

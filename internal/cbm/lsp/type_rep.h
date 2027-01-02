@@ -58,7 +58,10 @@ typedef struct {
 struct CBMType {
     CBMTypeKind kind;
     union {
-        struct { const char* qualified_name; } named;      // NAMED
+        struct {
+            const char* qualified_name;
+            const CBMType* const* args; // Python: `Box[Game]`, NULL-terminated; else NULL
+        } named;                        // NAMED
         struct { const CBMType* elem; } pointer;            // POINTER
         struct { const CBMType* elem; } slice;              // SLICE
         struct { const CBMType* key; const CBMType* value; } map;  // MAP
@@ -81,7 +84,11 @@ struct CBMType {
             const CBMType** elems;      // NULL-terminated
             int count;
         } tuple;                                            // TUPLE
-        struct { const char* name; } type_param;            // TYPE_PARAM
+        struct {
+            const char *name;
+            const char *owner; // Python: QN of the class that declares it, else NULL
+            int index;         // with an owner: its place in that class's list
+        } type_param;          // TYPE_PARAM
         struct { const CBMType* elem; } reference;            // REFERENCE / RVALUE_REF
         struct {
             const char* template_name;      // "std::vector", "std::map"
@@ -151,6 +158,9 @@ struct CBMType {
 // Constructors (arena-allocated)
 const CBMType* cbm_type_unknown(void);
 const CBMType* cbm_type_named(CBMArena* a, const char* qualified_name);
+/* A class with what its brackets have; args (borrowed): NULL-terminated, or NULL. */
+const CBMType* cbm_type_named_of(CBMArena* a, const char* qualified_name,
+                                 const CBMType* const* args);
 const CBMType* cbm_type_pointer(CBMArena* a, const CBMType* elem);
 const CBMType* cbm_type_slice(CBMArena* a, const CBMType* elem);
 const CBMType* cbm_type_map(CBMArena* a, const CBMType* key, const CBMType* value);
@@ -167,6 +177,8 @@ const CBMType *cbm_type_func_replace_returns(CBMArena *a, const CBMType *old_sig
 const CBMType* cbm_type_builtin(CBMArena* a, const char* name);
 const CBMType* cbm_type_tuple(CBMArena* a, const CBMType** elems, int count);
 const CBMType* cbm_type_type_param(CBMArena* a, const char* name);
+// The parameter at `index` in the list of the class `owner` (borrowed).
+const CBMType *cbm_type_class_param(CBMArena *a, const char *name, const char *owner, int index);
 const CBMType* cbm_type_reference(CBMArena* a, const CBMType* elem);
 const CBMType* cbm_type_rvalue_ref(CBMArena* a, const CBMType* elem);
 const CBMType* cbm_type_template(CBMArena* a, const char* name, const CBMType** args, int arg_count);

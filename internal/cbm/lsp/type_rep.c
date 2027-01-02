@@ -25,6 +25,14 @@ const CBMType *cbm_type_named(CBMArena *a, const char *qualified_name) {
     return t;
 }
 
+const CBMType *cbm_type_named_of(CBMArena *a, const char *qualified_name,
+                                 const CBMType *const *args) {
+    CBMType *t = (CBMType *)cbm_type_named(a, qualified_name);
+    if (t->kind == CBM_TYPE_NAMED)
+        t->data.named.args = args && args[0] ? args : NULL;
+    return t;
+}
+
 const CBMType *cbm_type_pointer(CBMArena *a, const CBMType *elem) {
     CBMType *t = (CBMType *)cbm_arena_alloc(a, sizeof(CBMType));
     if (!t)
@@ -188,6 +196,15 @@ const CBMType *cbm_type_type_param(CBMArena *a, const char *name) {
     memset(t, 0, sizeof(CBMType));
     t->kind = CBM_TYPE_TYPE_PARAM;
     t->data.type_param.name = cbm_arena_strdup(a, name);
+    return t;
+}
+
+const CBMType *cbm_type_class_param(CBMArena *a, const char *name, const char *owner, int index) {
+    CBMType *t = (CBMType *)cbm_type_type_param(a, name);
+    if (t->kind == CBM_TYPE_TYPE_PARAM) {
+        t->data.type_param.owner = owner;
+        t->data.type_param.index = index;
+    }
     return t;
 }
 
@@ -602,6 +619,16 @@ static bool str_eq_or_both_null(const char *a, const char *b) {
     return strcmp(a, b) == 0;
 }
 
+static bool type_args_equal(const CBMType *const *a, const CBMType *const *b) {
+    int i = 0;
+    while (a && b && a != b && a[i] && b[i]) {
+        if (!cbm_type_equal(a[i], b[i]))
+            return false;
+        i++;
+    }
+    return a == b || (a && b && a[i] == b[i]);
+}
+
 bool cbm_type_equal(const CBMType *a, const CBMType *b) {
     if (a == b)
         return true;
@@ -614,11 +641,13 @@ bool cbm_type_equal(const CBMType *a, const CBMType *b) {
     case CBM_TYPE_UNKNOWN:
         return true;
     case CBM_TYPE_NAMED:
-        return str_eq_or_both_null(a->data.named.qualified_name, b->data.named.qualified_name);
+        return str_eq_or_both_null(a->data.named.qualified_name, b->data.named.qualified_name) &&
+               type_args_equal(a->data.named.args, b->data.named.args);
     case CBM_TYPE_BUILTIN:
         return str_eq_or_both_null(a->data.builtin.name, b->data.builtin.name);
     case CBM_TYPE_TYPE_PARAM:
-        return str_eq_or_both_null(a->data.type_param.name, b->data.type_param.name);
+        return str_eq_or_both_null(a->data.type_param.name, b->data.type_param.name) &&
+               str_eq_or_both_null(a->data.type_param.owner, b->data.type_param.owner);
     case CBM_TYPE_POINTER:
         return cbm_type_equal(a->data.pointer.elem, b->data.pointer.elem);
     case CBM_TYPE_SLICE:

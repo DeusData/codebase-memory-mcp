@@ -685,6 +685,7 @@ typedef struct {
                                * don't record; cbm_pipeline_add_file_error is
                                * NULL-safe. */
     int mode;                 /* cbm_index_mode_t (0=full, 1=moderate, 2=fast, 3=advanced) */
+    bool full_run;            /* every file of the project goes through the passes */
 
     /* Extraction result cache (sequential pipeline optimization).
      * When non-NULL, pass_definitions stores results here instead of freeing,
@@ -823,6 +824,11 @@ typedef struct {
      * the indexed files with the context, read-only afterwards, freed with it.
      * NULL: none. */
     const struct cbm_python_packages *python_packages;
+
+    /* The run's Python imports that lead to a package or a module, which may
+     * hand the name on (cbm_python_imports_new); made and freed with the
+     * context. NULL: they stay there. */
+    struct cbm_python_imports *python_imports;
 
     /* The shared cross-file layer's scope (site_bind.h): built after IMPORTS
      * on one thread, read only by the resolvers, freed by the route that
@@ -1099,6 +1105,15 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_route_handler(
  * cbm_gbuf_note_handler): an update learns from it which file a HANDLES edge
  * comes from (cbm_delta_unlink_handlers). */
 #define CBM_ROUTE_REGISTRATION_PROP "\"via\":\"route_registration\""
+/* The HANDLES edges that only the whole graph can tell: a decorated handler's to
+ * the prefix another file mounts its router under, and every handler's of a
+ * Route to the deploy URL that reaches it. cbm_pipeline_bridge_routes makes both
+ * over the Routes, their HANDLES and CALLS and the decorated functions in `gb`,
+ * after dropping the ones `gb` holds: an update's whole graph has them. */
+#define CBM_ROUTE_PREFIX_BRIDGE "{\"source\":\"prefix_decorator_bridge\"}"
+#define CBM_ROUTE_INFRA_BRIDGE "{\"source\":\"infra_match\"}"
+bool cbm_pipeline_is_route_bridge(const cbm_gbuf_edge_t *edge);
+void cbm_pipeline_bridge_routes(cbm_gbuf_t *gb);
 bool cbm_pipeline_emit_route_registration(cbm_gbuf_t *gb, int64_t source_id, int64_t route_id,
                                           const char *callee, const char *path,
                                           const cbm_gbuf_node_t *handler);
@@ -1432,6 +1447,17 @@ bool cbm_import_symbol_fallback_allowed(CBMLanguage lang);
  * NULL: the run has none. */
 cbm_python_packages_t *cbm_python_packages_new(const cbm_file_info_t *files, int count);
 void cbm_python_packages_free(cbm_python_packages_t *t);
+
+/* `from pkg import Team`, where pkg/__init__.py imports Team from elsewhere: the
+ * IMPORTS edge leads to pkg until every file is read. _answer asks the cross
+ * registry what the package hands on under the name, or finds its own definition;
+ * _apply, once the calls are resolved, moves the edge to that class or function.
+ * An edge without an answer stays. */
+typedef struct cbm_python_imports cbm_python_imports_t;
+cbm_python_imports_t *cbm_python_imports_new(void);
+void cbm_python_imports_free(cbm_python_imports_t *imports);
+void cbm_python_imports_answer(const cbm_pipeline_ctx_t *ctx, const CBMTypeRegistry *reg);
+void cbm_python_imports_apply(const cbm_pipeline_ctx_t *ctx);
 
 /* The QN an absolute Python import spells, its top-level package looked up in
  * the run's files, also below a source root: `click.testing` with
@@ -1959,6 +1985,10 @@ int cbm_pipeline_githistory_apply(cbm_pipeline_ctx_t *ctx, const cbm_githistory_
 
 /* Pre-dump pass: decorator tags enrichment (operates on gbuf). */
 int cbm_pipeline_pass_decorator_tags(cbm_gbuf_t *gbuf, const char *project);
+/* The same over the patched staging store of the closure-delta route: a word is a
+ * tag when two nodes of the project carry it, and the proxy buffer knows the
+ * decorators of the parsed files only. 0 on success. */
+int cbm_pipeline_decorator_tags_recompute_store(cbm_store_t *store, const char *project);
 
 /* Pre-dump pass: config ↔ code linking. */
 int cbm_pipeline_pass_configlink(cbm_pipeline_ctx_t *ctx);
@@ -2296,6 +2326,9 @@ bool cbm_pipeline_incremental_generation_exact(cbm_pipeline_t *p, cbm_store_t *s
  * language is discovered. A changed set of such names, anywhere, routes the
  * run to a full index. */
 #define CBM_SEMANTIC_INPUT_INCLUDE_LISTING CBM_SEMANTIC_INPUT_PREFIX "include-listing-v1"
+/* What the Python environments inside the project hold (py_env.h); present only
+ * when there is one. Another version of a library may type any file. */
+#define CBM_SEMANTIC_INPUT_PYTHON_ENV CBM_SEMANTIC_INPUT_PREFIX "python-environment-v1"
 
 int cbm_pipeline_build_semantic_manifest(const cbm_pipeline_t *p, const char *project,
                                          const char *repo_path, const cbm_file_info_t *files,
@@ -3051,8 +3084,39 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      member belongs to that member (extract_unified.c). An index built before
  *      names the last member of that name, or the file, as the caller, so it
  *      rebuilds once on upgrade.
+ *  106: Python: `Box[int]` is a value of the project's class Box, in an
+ *      annotation and as `Box[int]()` (py_lsp.c, py_generic_class), so the calls
+ *      of its methods and constructor have their CALLS edges. An index built
+ *      before lacks these edges for its unchanged files, so it rebuilds once on
+ *      upgrade.
+ *  106: Python: a field that __init__ gives a value made by a call of a project
+ *      class, `self.game = GameDao()`, has that class in the files that use it
+ *      too (extract_defs.c, py_extract_made_fields). An index built before has no
+ *      type for the field and no CALLS edge through it, so it rebuilds once on
+ *      upgrade.
+ *  106: Python: an absolute import finds its package below a source root (src/,
+ *      a service's directory) as at the repository root (pass_pkgmap.c,
+ *      python_package_module_qn), so the calls through a name that a package
+ *      hands on have their edges there. So do the calls through a result, a
+ *      module's variable or a field of such a class (py_lsp.c, py_ns_link_types
+ *      and py_ns_link_fields). The IMPORTS edge of such a name leads to what
+ *      the package hands on (pass_pkgmap.c, cbm_python_imports_apply). An index
+ *      built before lacks them for its unchanged files, so it rebuilds once on
+ *      upgrade.
+ *  106: Python: a class that says what T of its base is, `class
+ *      GameRepo(Base[Game])`, gives the calls on what an inherited `-> T` returns
+ *      their edges (py_lsp.c, "T of a base class"). An index built before lacks
+ *      them for its unchanged files, so it rebuilds once on upgrade.
+ *  106: Python: a call on self (`self.order.save()`) no longer leads to a module's
+ *      function of that name unless the file imports the function or its module
+ *      (cbm_python_self_call_misses_function). An index built before keeps such edges
+ *      until every file is resolved again, so it rebuilds once on upgrade.
+ *  106: Python: the types of the libraries in the project's virtual environment are
+ *      known (py_env.c), so a call on what a library returns has its edge and no
+ *      guessed one. An index built before lacks both the edges and the
+ *      environment's entry among its inputs, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 105 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 106 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -3167,10 +3231,11 @@ int cbm_delta_link_grpc_short_routes(cbm_store_t *store, const char *project);
  * parsed handler that a kept file registers (`again`), and drops what followed
  * from a `gone` edge the run did not make: the handler's CROSS_* edges onto the
  * Route. It adds the CROSS_* edges of the parsed files' nodes (`cross`) where
- * another edge still joins the two. It deletes the DATA_FLOWS into every
- * handler whose Routes may have
- * changed, for cbm_delta_data_flows to make over `files` (in arena `a`: `paths`
- * and the files of these handlers), and returns their number. Both return
+ * another edge still joins the two. It makes the edges of
+ * cbm_pipeline_bridge_routes again, over the whole project. It deletes the
+ * DATA_FLOWS into every handler whose Routes may have changed, for
+ * cbm_delta_data_flows to make over `files` (in arena `a`: `paths` and the
+ * files of these handlers), and returns their number. Both return
  * CBM_NOT_FOUND on failure. */
 typedef struct {
     cbm_delta_saved_edge_t *gone;

@@ -302,6 +302,12 @@ typedef struct {
     bool dart_class_defs_built;
     const char *dart_last_class_qn;
     uint16_t dart_last_class_fact;
+    /* Python: the names that one class (the id of its node) binds as attributes,
+     * as they stand in the source; read at its first `self.name()`. */
+    const void *py_attribute_class;
+    TSNode *py_attributes;
+    int py_attribute_count;
+    int py_attribute_capacity;
     CBMPythonDirective *python_directives;
     CBMPythonDirective inline_python_directives[INLINE_PYTHON_DIRECTIVES];
     int python_directive_capacity;

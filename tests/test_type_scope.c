@@ -1161,13 +1161,13 @@ TEST(type_scope_identity_gate_work_grows_linearly) {
 
 /* ── Pipeline fixtures ─────────────────────────────────────────────── */
 
-/* CALLS edges from a node named `src` to the node whose QN ends in
+/* Edges of `type` from a node named `src` to the node whose QN ends in
  * `tgt_qn_tail` whose properties contain `fragment` (NULL = any). */
-static int ts_calls_to(cbm_store_t *s, const char *project, const char *src,
+static int ts_edges_to(cbm_store_t *s, const char *project, const char *type, const char *src,
                        const char *tgt_qn_tail, const char *fragment) {
     cbm_edge_t *edges = NULL;
     int count = 0;
-    if (cbm_store_find_edges_by_type(s, project, "CALLS", &edges, &count) != CBM_STORE_OK) {
+    if (cbm_store_find_edges_by_type(s, project, type, &edges, &count) != CBM_STORE_OK) {
         return -1;
     }
     int matches = 0;
@@ -1193,6 +1193,11 @@ static int ts_calls_to(cbm_store_t *s, const char *project, const char *src,
     return matches;
 }
 
+static int ts_calls_to(cbm_store_t *s, const char *project, const char *src,
+                       const char *tgt_qn_tail, const char *fragment) {
+    return ts_edges_to(s, project, "CALLS", src, tgt_qn_tail, fragment);
+}
+
 #define TS_LSP "\"strategy\":\"lsp_"
 
 typedef struct {
@@ -1200,8 +1205,13 @@ typedef struct {
     const char *content;
 } ts_file_t;
 
+/* A file without content is removed. */
 static void ts_write(const char *tmp, const ts_file_t *files) {
     for (int i = 0; files && files[i].rel; i++) {
+        if (!files[i].content) {
+            cbm_unlink(TH_PATH(tmp, files[i].rel));
+            continue;
+        }
         th_write_file(TH_PATH(tmp, files[i].rel), files[i].content);
     }
 }
@@ -1564,6 +1574,539 @@ TEST(type_scope_python_wrapper_imported_for_types_only) {
     return ts_twins("pywrap", py_wrapper_files, CBM_LANG_PYTHON, py_wrapper_check);
 }
 
+/* `self.game = GameDao()` in __init__ types the field for a caller in another
+ * file too. No edge where the value is not certainly that class: bound to
+ * something else as well, no class of the project, a name of the function
+ * itself, or bound anew by a subclass. An annotation goes first. */
+static const ts_file_t py_made_files[] = {
+    {"core/__init__.py", ""},
+    {"core/mail.py", "class MailDao:\n    def get(self):\n        return 3\n"},
+    {"dao/__init__.py", ""},
+    {"dao/rdb/__init__.py", "from .mail import MailDao\n"},
+    {"dao/rdb/mail.py", "class MailDao:\n    def get(self):\n        return 4\n"},
+    {"dao/game.py", "class GameDao:\n"
+                    "    def get(self):\n"
+                    "        return 1\n"
+                    "\n"
+                    "\n"
+                    "class TeamDao:\n"
+                    "    def get(self):\n"
+                    "        return 2\n"
+                    "\n"
+                    "\n"
+                    "def make():\n"
+                    "    return object()\n"},
+    {"dao/holder.py", "import outside\n"
+                      "\n"
+                      "from dao import game\n"
+                      "from dao.game import GameDao, TeamDao, make\n"
+                      "from outside import Client\n"
+                      "from .rdb import MailDao\n"
+                      "\n"
+                      "\n"
+                      "class Holder:\n"
+                      "    limit = None\n"
+                      "\n"
+                      "    def __init__(self, session, flag, given, Shadow: GameDao):\n"
+                      "        self.plain = GameDao(session)\n"
+                      "        self.mail = MailDao()\n"
+                      "        self.dotted = game.GameDao(session)\n"
+                      "        self.first = self.second = GameDao(session)\n"
+                      "        self.later = None\n"
+                      "        if flag:\n"
+                      "            self.branch = GameDao(session)\n"
+                      "        else:\n"
+                      "            self.branch = GameDao(None)\n"
+                      "        self.declared: TeamDao = GameDao(session)\n"
+                      "        self.two = GameDao(session)\n"
+                      "        self.either = GameDao(session) if flag else TeamDao(session)\n"
+                      "        self.given = given\n"
+                      "        self.result = make()\n"
+                      "        self.foreign = Client()\n"
+                      "        self.foreign2 = outside.Client()\n"
+                      "        self.local = self.pick()\n"
+                      "        self.pair, self.other = GameDao(session), TeamDao(session)\n"
+                      "        self.looped = GameDao(session)\n"
+                      "        for self.looped in given:\n"
+                      "            pass\n"
+                      "        self.closed = GameDao(session)\n"
+                      "\n"
+                      "        def change():\n"
+                      "            self.closed = TeamDao(session)\n"
+                      "\n"
+                      "        kind = TeamDao\n"
+                      "        self.kind = kind()\n"
+                      "        self.unsure = GameDao(session)\n"
+                      "\n"
+                      "    def reset(self, session):\n"
+                      "        self.two = TeamDao(session)\n"
+                      "        self.plain = None\n"
+                      "        self.unsure = session\n"
+                      "\n"
+                      "\n"
+                      "class Base:\n"
+                      "    def __init__(self):\n"
+                      "        self.repo = GameDao()\n"
+                      "        self.typed: GameDao = GameDao()\n"
+                      "\n"
+                      "\n"
+                      "class Same(Base):\n"
+                      "    pass\n"
+                      "\n"
+                      "\n"
+                      "class Other(Base):\n"
+                      "    def __init__(self):\n"
+                      "        super().__init__()\n"
+                      "        self.repo = TeamDao()\n"
+                      "\n"
+                      "\n"
+                      "class Unknown(Base):\n"
+                      "    def __init__(self, repo):\n"
+                      "        super().__init__()\n"
+                      "        self.repo = repo\n"
+                      "        self.typed = repo\n"},
+    {"use.py", "from dao.holder import Holder, Other, Same, Unknown\n"
+               "\n"
+               "\n"
+               "def mail(h: Holder):\n"
+               "    h.mail.get()\n"
+               "\n"
+               "\n"
+               "def plain(h: Holder):\n"
+               "    h.plain.get()\n"
+               "\n"
+               "\n"
+               "def dotted(h: Holder):\n"
+               "    h.dotted.get()\n"
+               "\n"
+               "\n"
+               "def first(h: Holder):\n"
+               "    h.first.get()\n"
+               "\n"
+               "\n"
+               "def second(h: Holder):\n"
+               "    h.second.get()\n"
+               "\n"
+               "\n"
+               "def branch(h: Holder):\n"
+               "    h.branch.get()\n"
+               "\n"
+               "\n"
+               "def same(h: Same):\n"
+               "    h.repo.get()\n"
+               "\n"
+               "\n"
+               "def kept(h: Unknown):\n"
+               "    h.typed.get()\n"
+               "\n"
+               "\n"
+               "def later(h: Holder):\n"
+               "    h.later.get()\n"
+               "\n"
+               "\n"
+               "def two(h: Holder):\n"
+               "    h.two.get()\n"
+               "\n"
+               "\n"
+               "def either(h: Holder):\n"
+               "    h.either.get()\n"
+               "\n"
+               "\n"
+               "def given(h: Holder):\n"
+               "    h.given.get()\n"
+               "\n"
+               "\n"
+               "def result(h: Holder):\n"
+               "    h.result.get()\n"
+               "\n"
+               "\n"
+               "def foreign(h: Holder):\n"
+               "    h.foreign.get()\n"
+               "\n"
+               "\n"
+               "def foreign2(h: Holder):\n"
+               "    h.foreign2.get()\n"
+               "\n"
+               "\n"
+               "def local(h: Holder):\n"
+               "    h.local.get()\n"
+               "\n"
+               "\n"
+               "def pair(h: Holder):\n"
+               "    h.pair.get()\n"
+               "\n"
+               "\n"
+               "def other(h: Holder):\n"
+               "    h.other.get()\n"
+               "\n"
+               "\n"
+               "def looped(h: Holder):\n"
+               "    h.looped.get()\n"
+               "\n"
+               "\n"
+               "def closed(h: Holder):\n"
+               "    h.closed.get()\n"
+               "\n"
+               "\n"
+               "def kind(h: Holder):\n"
+               "    h.kind.get()\n"
+               "\n"
+               "\n"
+               "def unsure(h: Holder):\n"
+               "    h.unsure.get()\n"
+               "\n"
+               "\n"
+               "def unknown(h: Unknown):\n"
+               "    h.repo.get()\n"
+               "\n"
+               "\n"
+               "def declared(h: Holder):\n"
+               "    h.declared.get()\n"
+               "\n"
+               "\n"
+               "def override(h: Other):\n"
+               "    h.repo.get()\n"},
+    {NULL, NULL}};
+
+static int py_made_check(cbm_store_t *s, const char *project, const char *label) {
+    static const char *const game[] = {"plain",  "dotted", "first", "second",
+                                       "branch", "same",   "kept"};
+    static const char *const team[] = {"declared", "override"};
+    static const char *const none[] = {"later",   "two",      "either", "given",  "result",
+                                       "foreign", "foreign2", "local",  "pair",   "other",
+                                       "looped",  "closed",   "kind",   "unsure", "unknown"};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(game) / sizeof(game[0]); i++) {
+        int edge = ts_calls_to(s, project, game[i], "dao.game.GameDao.get", NULL);
+        int wrong = ts_calls_to(s, project, game[i], "dao.game.TeamDao.get", NULL);
+        printf("  py made field (%s): %s=%d wrong=%d\n", label, game[i], edge, wrong);
+        bad += edge != 1 || wrong != 0;
+    }
+    for (size_t i = 0; i < sizeof(team) / sizeof(team[0]); i++) {
+        int edge = ts_calls_to(s, project, team[i], "dao.game.TeamDao.get", NULL);
+        int wrong = ts_calls_to(s, project, team[i], "dao.game.GameDao.get", NULL);
+        printf("  py made field (%s): %s=%d wrong=%d\n", label, team[i], edge, wrong);
+        bad += edge != 1 || wrong != 0;
+    }
+    for (size_t i = 0; i < sizeof(none) / sizeof(none[0]); i++) {
+        int wrong = ts_calls_to(s, project, none[i], "get", NULL);
+        printf("  py made field (%s): %s wrong=%d\n", label, none[i], wrong);
+        bad += wrong != 0;
+    }
+    /* Two classes of one name: never the one that the import does not mean. */
+    int other = ts_calls_to(s, project, "mail", "core.mail.MailDao.get", NULL);
+    printf("  py made field (%s): mail wrong=%d\n", label, other);
+    return bad + (other != 0);
+}
+
+TEST(type_scope_python_field_made_in_init) {
+    return ts_twins("pymade", py_made_files, CBM_LANG_PYTHON, py_made_check);
+}
+
+/* Python: `Box[int]` is a value of the project's class Box, as a parameter, a
+ * field and a result, and `Box[int]()` makes one. */
+static const ts_file_t py_generic_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/box.py", "class Box[T]:\n    def __init__(self, item):\n        self.item = item\n\n"
+                   "    def open(self):\n        return self.item\n"},
+    {"pkg/decoy.py", "class Box:\n    def open(self):\n        return 0\n"},
+    {"pkg/shop.py", "from pkg.box import Box\n\n\n"
+                    "class Shop:\n    box: Box[int]\n    other: Box[str] | None\n\n\n"
+                    "def find() -> Box[int]:\n    return Box(1)\n"},
+    {"pkg/app.py",
+     "from pkg import box\nfrom pkg.box import Box\nfrom pkg.box import Box as Crate\n"
+     "from pkg.shop import Shop, find\n\n\n"
+     "def by_param(b: 'Box[int]'):\n    return b.open()\n\n\n"
+     "def by_field(shop: Shop):\n    return shop.box.open()\n\n\n"
+     "def by_optional_field(shop: Shop):\n    return shop.other.open()\n\n\n"
+     "def by_result():\n    return find().open()\n\n\n"
+     "def by_made():\n    b = Box[int](1)\n    return b.open()\n\n\n"
+     "def by_alias():\n    return Crate[int](1).open()\n\n\n"
+     "def by_module():\n    return box.Box[int](1).open()\n"},
+    {NULL, NULL}};
+
+static int py_generic_check(cbm_store_t *s, const char *project, const char *label) {
+    static const char *const callers[] = {"by_param", "by_field", "by_optional_field", "by_result",
+                                          "by_made",  "by_alias", "by_module"};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(callers) / sizeof(callers[0]); i++) {
+        int hit = ts_calls_to(s, project, callers[i], "pkg.box.Box.open", TS_LSP);
+        bool makes = i >= 4;
+        int made = makes ? ts_calls_to(s, project, callers[i], "pkg.box.Box.__init__", TS_LSP) : 1;
+        if (hit != 1 || made != 1) {
+            printf("  python generic class (%s): %s open=%d __init__=%d\n", label, callers[i], hit,
+                   made);
+            bad++;
+        }
+    }
+    return bad;
+}
+
+TEST(type_scope_python_generic_class) {
+    return ts_twins("pygen", py_generic_files, CBM_LANG_PYTHON, py_generic_check);
+}
+
+/* A base class with a type parameter: what `-> T` gives on a class that says
+ * what T is (`class GameRepo(Base[Game])`). app.py imports the repositories
+ * alone, so Game is reached through them only. */
+static const ts_file_t py_inherited_t_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/models.py", "class Game:\n    def save(self): ...\n\n\n"
+                      "class Team:\n    def save(self): ...\n\n\n"
+                      "class Item:\n    def save(self): ...\n"},
+    {"pkg/fake.py", "def TypeVar(name): ...\n\n\nclass Generic: ...\n"},
+    {"pkg/base.py", "from collections.abc import Sequence\n"
+                    "from typing import Generic, TypeVar, overload\n\n"
+                    "from pkg import models\n\n"
+                    "T = TypeVar(\"T\")\nU = TypeVar(\"U\")\n\n\n"
+                    "class Base(Generic[T]):\n"
+                    "    def one(self) -> T: ...\n"
+                    "    async def maybe(self) -> T | None: ...\n"
+                    "    async def every(self) -> Sequence[T]: ...\n"
+                    "    def quoted(self) -> \"T\": ...\n\n\n"
+                    "class Cached(Base[T]):\n    def warm(self): ...\n\n\n"
+                    "class Pair(Generic[T, U]):\n"
+                    "    def first(self) -> T: ...\n    def second(self) -> U: ...\n\n\n"
+                    "class Turned[A, B](Pair[B, A]): ...\n\n\n"
+                    "class Shelf[Item]:\n    def get(self) -> Item: ...\n"
+                    "    def real(self) -> models.Item: ...\n\n\n"
+                    "class Own[T]:\n    def other[T](self, x: T) -> T: ...\n\n\n"
+                    "class Many[*Ts]:\n    def get(self) -> Ts: ...\n\n\n"
+                    "class Choice(Generic[T, U]):\n"
+                    "    @overload\n    def get(self, x: int) -> T: ...\n"
+                    "    @overload\n    def get(self, x: str) -> U: ...\n"
+                    "    def get(self, x): ...\n"
+                    "    @overload\n    def mixed(self, x: int) -> T: ...\n"
+                    "    @overload\n    def mixed(self, x: str) -> models.Item: ...\n"
+                    "    def mixed(self, x): ...\n"
+                    "    @overload\n    def same(self, x: int) -> T | None: ...\n"
+                    "    @overload\n    def same(self, x: str) -> T | None: ...\n"
+                    "    def same(self, x): ...\n"},
+    {"pkg/faked.py", "from pkg.fake import Generic, TypeVar\n\nT = TypeVar(\"T\")\n\n\n"
+                     "class Base(Generic[T]):\n    def one(self) -> T: ...\n"},
+    {"pkg/db/__init__.py", ""},
+    {"pkg/db/rows/__init__.py", "from .team import Row\n"},
+    {"pkg/db/rows/team.py", "from pkg.models import Team\n\n\nclass Row(Team): ...\n"},
+    {"pkg/repos.py", "from outside import Foreign\nfrom pkg import faked\nfrom pkg.db import rows\n"
+                     "from pkg.base import Base, Cached, Choice, Many, Own, Pair, Shelf, Turned\n"
+                     "from pkg.base import Base as Renamed\n"
+                     "from pkg.models import Game, Team\nfrom pkg.models import Team as Side\n\n\n"
+                     "class GameRepo(Base[Game]): ...\n\n\n"
+                     "class TeamRepo(Base[Team]): ...\n\n\n"
+                     "class QuotedRepo(Base[\"Game\"]): ...\n\n\n"
+                     "class RenamedRepo(Renamed[Side]): ...\n\n\n"
+                     "class LongRepo(\n    Base[\n        Game\n    ],\n): ...\n\n\n"
+                     "class CachedRepo(Cached[Team]): ...\n\n\n"
+                     "class RowRepo(Base[rows.Row]): ...\n\n\n"
+                     "class DeepRepo(CachedRepo): ...\n\n\n"
+                     "class PairRepo(Pair[Game, Team]): ...\n\n\n"
+                     "class TurnedRepo(Turned[Game, Team]): ...\n\n\n"
+                     "class GameShelf(Shelf[Game]): ...\n\n\n"
+                     "class BareRepo(Base): ...\n\n\n"
+                     "class ShortRepo(Pair[Game]): ...\n\n\n"
+                     "class ManyRepo(Many[Game]): ...\n\n\n"
+                     "class EitherRepo(Base[Game | Team]): ...\n\n\n"
+                     "class Left(Base[Game]): ...\n\n\nclass Right(Base[Team]): ...\n\n\n"
+                     "class Both(Left, Right): ...\n\n\n"
+                     "class Covered(Foreign, Base[Game]): ...\n\n\n"
+                     "class Outer(Base[Foreign]): ...\n\n\n"
+                     "class OwnRepo(Own[Game]): ...\n\n\n"
+                     "class ChoiceRepo(Choice[Game, Team]): ...\n\n\n"
+                     "class FakedRepo(faked.Base[Game]): ...\n"},
+    {"pkg/app.py",
+     "from pkg import repos as r\n"
+     "from pkg.repos import GameRepo, TeamRepo\n\n\n"
+     "def one(x: GameRepo):\n    x.one().save()\n\n\n"
+     "def made():\n    found = GameRepo().one()\n    found.save()\n\n\n"
+     "async def maybe(x: GameRepo):\n    found = await x.maybe()\n"
+     "    if found:\n        found.save()\n\n\n"
+     "async def every(x: GameRepo):\n    for found in await x.every():\n        found.save()\n\n\n"
+     "def quoted(x: GameRepo):\n    x.quoted().save()\n\n\n"
+     "def quoted_arg(x: r.QuotedRepo):\n    x.one().save()\n\n\n"
+     "def renamed(x: r.RenamedRepo):\n    x.one().save()\n\n\n"
+     "def long(x: r.LongRepo):\n    x.one().save()\n\n\n"
+     "def row(x: r.RowRepo):\n    x.one().save()\n\n\n"
+     "def deep(x: r.DeepRepo):\n    x.one().save()\n\n\n"
+     "def first(x: r.PairRepo):\n    x.first().save()\n\n\n"
+     "def second(x: r.PairRepo):\n    x.second().save()\n\n\n"
+     "def turned(x: r.TurnedRepo):\n    x.second().save()\n\n\n"
+     "def shelf(x: r.GameShelf):\n    x.get().save()\n\n\n"
+     "def item(x: r.GameShelf):\n    x.real().save()\n\n\n"
+     "def both_ways(g: GameRepo, t: TeamRepo):\n    g.one().save()\n    t.one().save()\n\n\n"
+     "def other_way(g: GameRepo, t: TeamRepo):\n    t.one().save()\n    g.one().save()\n\n\n"
+     "def bare(x: r.BareRepo):\n    x.one().save()\n\n\n"
+     "def short(x: r.ShortRepo):\n    x.first().save()\n\n\n"
+     "def many(x: r.ManyRepo):\n    x.get().save()\n\n\n"
+     "def either(x: r.EitherRepo):\n    x.one().save()\n\n\n"
+     "def union(x: GameRepo | TeamRepo):\n    x.one().save()\n\n\n"
+     "def diamond(x: r.Both):\n    x.one().save()\n\n\n"
+     "def covered(x: r.Covered):\n    x.one().save()\n\n\n"
+     "def outer(x: r.Outer):\n    x.one().save()\n\n\n"
+     "def own(x: r.OwnRepo, y):\n    x.other(y).save()\n\n\n"
+     "def choice(x: r.ChoiceRepo, y):\n    x.get(y).save()\n\n\n"
+     "def mixed(x: r.ChoiceRepo, y):\n    x.mixed(y).save()\n\n\n"
+     "def same(x: r.ChoiceRepo, y):\n    x.same(y).save()\n\n\n"
+     "def faked(x: r.FakedRepo):\n    x.one().save()\n\n\n"
+     "def uncalled(x: GameRepo):\n    x.one.save()\n"},
+    {NULL, NULL}};
+
+/* The save() calls of `fn`, by the class they lead to. */
+typedef struct {
+    const char *fn;
+    int game, team, item;
+} py_saves_t;
+
+static int py_saves_check(cbm_store_t *s, const char *project, const char *label,
+                          const py_saves_t *want, size_t n) {
+    int bad = 0;
+    for (size_t i = 0; i < n; i++) {
+        int game = ts_calls_to(s, project, want[i].fn, "pkg.models.Game.save", NULL);
+        int team = ts_calls_to(s, project, want[i].fn, "pkg.models.Team.save", NULL);
+        int item = ts_calls_to(s, project, want[i].fn, "pkg.models.Item.save", NULL);
+        if (game != want[i].game || team != want[i].team || item != want[i].item) {
+            printf("  python inherited T (%s): %s game=%d team=%d item=%d, want %d %d %d\n", label,
+                   want[i].fn, game, team, item, want[i].game, want[i].team, want[i].item);
+            bad++;
+        }
+    }
+    return bad;
+}
+
+static int py_inherited_t_check(cbm_store_t *s, const char *project, const char *label) {
+    static const py_saves_t want[] = {
+        {"one", 1, 0, 0},
+        {"made", 1, 0, 0},
+        {"maybe", 1, 0, 0},
+        {"every", 1, 0, 0},
+        {"quoted", 1, 0, 0},
+        {"quoted_arg", 1, 0, 0},
+        {"renamed", 0, 1, 0},
+        {"long", 1, 0, 0},
+        {"row", 0, 1, 0},
+        {"same", 1, 0, 0},
+        {"deep", 0, 1, 0},
+        {"first", 1, 0, 0},
+        {"second", 0, 1, 0},
+        {"turned", 1, 0, 0},
+        {"shelf", 1, 0, 0},
+        {"item", 0, 0, 1},
+        {"both_ways", 1, 1, 0},
+        {"other_way", 1, 1, 0},
+        /* T is not known, or not one class */
+        {"bare", 0, 0, 0},
+        {"short", 0, 0, 0},
+        {"many", 0, 0, 0},
+        {"either", 0, 0, 0},
+        {"union", 0, 0, 0},
+        {"diamond", 0, 0, 0},
+        {"covered", 0, 0, 0},
+        {"outer", 0, 0, 0},
+        {"own", 0, 0, 0},
+        {"choice", 0, 0, 0},
+        {"mixed", 0, 0, 0},
+        {"faked", 0, 0, 0},
+        {"uncalled", 0, 0, 0},
+    };
+    return py_saves_check(s, project, label, want, sizeof(want) / sizeof(want[0]));
+}
+
+TEST(type_scope_python_inherited_type_argument) {
+    return ts_twins("pyinht", py_inherited_t_files, CBM_LANG_PYTHON, py_inherited_t_check);
+}
+
+/* A value that is a class or its base has the method that both share, and none
+ * when the class has its own. */
+static const ts_file_t py_union_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/box.py", "class Base:\n    def open(self):\n        return 0\n\n"
+                   "    def close(self):\n        return 0\n\n\n"
+                   "class Box[T](Base):\n    def close(self):\n        return 1\n\n\n"
+                   "class Plain(Base):\n    pass\n"},
+    {"pkg/app.py", "from pkg.box import Base, Box, Plain\n\n\n"
+                   "def by_generic(a: Box[int], b: Base, x):\n    c = a if x else b\n"
+                   "    c.open()\n\n\n"
+                   "def by_plain(a: Plain, b: Base, x):\n    c = a if x else b\n    c.open()\n\n\n"
+                   "def by_own(a: Box[int], b: Base, x):\n    c = a if x else b\n"
+                   "    c.close()\n"},
+    {NULL, NULL}};
+
+static int py_union_check(cbm_store_t *s, const char *project, const char *label) {
+    int generic = ts_calls_to(s, project, "by_generic", "pkg.box.Base.open", TS_LSP);
+    int plain = ts_calls_to(s, project, "by_plain", "pkg.box.Base.open", TS_LSP);
+    int own = ts_calls_to(s, project, "by_own", "pkg.box.Base.close", TS_LSP) +
+              ts_calls_to(s, project, "by_own", "pkg.box.Box.close", TS_LSP);
+    printf("  python class or its base (%s): generic=%d plain=%d own=%d\n", label, generic, plain,
+           own);
+    return !(generic == 1 && plain == 1 && own == 0);
+}
+
+TEST(type_scope_python_class_or_its_base) {
+    return ts_twins("pyunion", py_union_files, CBM_LANG_PYTHON, py_union_check);
+}
+
+/* `boxes[0]()` calls an element, whatever class the variable or the list has. */
+static const ts_file_t py_element_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/box.py", "class Box:\n    def __init__(self):\n        self.items = []\n\n"
+                   "    def open(self):\n        return 0\n"},
+    {"pkg/app.py", "from pkg.box import Box\n\n\n"
+                   "def by_value(box: Box):\n    return box[0]()\n\n\n"
+                   "def by_shelf(boxes: list[Box]):\n    return boxes.open()\n\n\n"
+                   "def by_table(BOX: Box):\n    return BOX[0]()\n"},
+    {NULL, NULL}};
+
+static int py_element_check(cbm_store_t *s, const char *project, const char *label) {
+    int value = ts_calls_to(s, project, "by_value", "pkg.box.Box.__init__", NULL);
+    int shelf = ts_calls_to(s, project, "by_shelf", "pkg.box.Box.open", TS_LSP);
+    int table = ts_calls_to(s, project, "by_table", "pkg.box.Box.__init__", NULL);
+    printf("  python element call (%s): value=%d shelf=%d table=%d\n", label, value, shelf, table);
+    return value + shelf + table;
+}
+
+TEST(type_scope_python_element_is_no_generic_class) {
+    return ts_twins("pyelem", py_element_files, CBM_LANG_PYTHON, py_element_check);
+}
+
+/* A list or a dict may be named like a class. Its element is called, not the
+ * list, and not a class of that name in a file that is not imported. */
+static const ts_file_t py_container_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/other.py", "class Handlers:\n    def __init__(self):\n        self.key = 0\n\n\n"
+                     "class Steps:\n    pass\n\n\nclass Plain:\n    pass\n"},
+    {"pkg/tables.py", "def one():\n    return 1\n\n\nHandlers = {'a': one}\nSteps = [one]\n"},
+    {"pkg/app.py", "from pkg import tables\nfrom pkg.tables import Steps\n\n\n"
+                   "def two():\n    return 2\n\n\nHandlers = {'a': two}\n\n\n"
+                   "def by_dict(key):\n    return Handlers[key]()\n\n\n"
+                   "def by_list():\n    return Steps[0]()\n\n\n"
+                   "def by_module(key):\n    return tables.Handlers[key]()\n\n\n"
+                   "def by_local(key):\n    Plain = {'a': two}\n    return Plain[key]()\n\n\n"
+                   "def by_param(Plain, key):\n    return Plain[key]()\n\n\n"
+                   "def by_object(thing, key):\n    return thing.Handlers[key]()\n"},
+    {NULL, NULL}};
+
+static int py_container_check(cbm_store_t *s, const char *project, const char *label) {
+    static const char *const callers[] = {"by_dict",  "by_list",  "by_module",
+                                          "by_local", "by_param", "by_object"};
+    static const char *const targets[] = {
+        "pkg.other.Handlers",  "pkg.other.Handlers.__init__", "pkg.other.Steps", "pkg.other.Plain",
+        "pkg.tables.Handlers", "pkg.tables.Steps",            "pkg.app.Handlers"};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(callers) / sizeof(callers[0]); i++) {
+        for (size_t j = 0; j < sizeof(targets) / sizeof(targets[0]); j++) {
+            int hit = ts_calls_to(s, project, callers[i], targets[j], NULL);
+            if (hit != 0) {
+                printf("  python container (%s): %s calls %s\n", label, callers[i], targets[j]);
+                bad++;
+            }
+        }
+    }
+    return bad;
+}
+
+TEST(type_scope_python_container_named_like_a_class) {
+    return ts_twins("pycont", py_container_files, CBM_LANG_PYTHON, py_container_check);
+}
+
 /* Finding 3: `def cfg(self) -> Config` in a class with a nested `Config`
  * names Model.Config, never the module-level Config. */
 static const ts_file_t py_nested_files[] = {
@@ -1917,12 +2460,19 @@ static const ts_file_t py_tparam_files[] = {
     {"pkg/box.py", "from pkg.item import Item\n\n\n"
                    "def touch(i: Item) -> None:\n    i.save()\n\n\n"
                    "def wrap[Item](x: Item) -> Item:\n    return x\n"},
-    {"pkg/app.py", "from pkg.box import wrap\nfrom pkg.other import Other\n\n\n"
-                   "def go():\n    o = wrap(Other())\n    return o.save()\n"},
+    {"pkg/pz/__init__.py", "from pkg.item import Item\n"},
+    {"pkg/far.py", "from pkg.pz import Item\n\n\n"
+                   "def touch(i: Item) -> None:\n    i.save()\n\n\n"
+                   "def wrap_far[Item](x: Item) -> Item:\n    return x\n"},
+    {"pkg/app.py", "from pkg.box import wrap\nfrom pkg.far import wrap_far\n"
+                   "from pkg.other import Other\n\n\n"
+                   "def go():\n    o = wrap(Other())\n    return o.save()\n\n\n"
+                   "def go_far():\n    o = wrap_far(Other())\n    return o.save()\n"},
     {NULL, NULL}};
 
 static int py_tparam_check(cbm_store_t *s, const char *project, const char *label) {
-    int wrong = ts_calls_to(s, project, "go", "pkg.item.Item.save", NULL);
+    int wrong = ts_calls_to(s, project, "go", "pkg.item.Item.save", NULL) +
+                ts_calls_to(s, project, "go_far", "pkg.item.Item.save", NULL);
     printf("  python type parameter (%s): edge to pkg.item.Item.save=%d\n", label, wrong);
     return wrong != 0;
 }
@@ -2902,6 +3452,339 @@ static ts_incr_result_t ts_incremental(const ts_file_t *files, CBMLanguage pad_l
     return ts_incremental_checked(files, pad_lang, pad, edits, tag, NULL, NULL);
 }
 
+/* A Python package gives one graph wherever the repository keeps it: at its
+ * root, below src/, or in several services, whatever name a pyproject.toml gives
+ * the project. other.py has decoys of the same names. */
+static const ts_file_t py_layout_package[] = {
+    {"my_app/__init__.py", ""},
+    {"my_app/pz/__init__.py", "from my_app.pz.team import Team\nfrom .deep import Leaf\n"
+                              "from .team import Crew as Gang, make\n"},
+    {"my_app/pz/team.py", "class Team:\n    def chat(self):\n        return 1\n\n\n"
+                          "class Crew:\n    def sail(self):\n        return 2\n\n\n"
+                          "def make() -> Team:\n    return Team()\n"},
+    {"my_app/pz/deep/__init__.py", "from .leaf import Leaf\n"},
+    {"my_app/pz/deep/leaf.py", "class Leaf:\n    def fall(self):\n        return 3\n"},
+    {"my_app/other.py", "class Team:\n    def chat(self):\n        return 9\n\n\n"
+                        "class Gang:\n    def sail(self):\n        return 9\n"},
+    {"my_app/use.py",
+     "import my_app.pz.team\nfrom my_app import pz\n"
+     "from my_app.pz import Gang, Leaf, Team, make\nfrom my_app.pz import Team as T\n\n\n"
+     "def by_param(t: Team):\n    t.chat()\n\n\n"
+     "def by_alias(t: T):\n    t.chat()\n\n\n"
+     "def by_renamed(g: Gang):\n    g.sail()\n\n\n"
+     "def by_nested(x: Leaf):\n    x.fall()\n\n\n"
+     "def by_made():\n    t = Team()\n    t.chat()\n\n\n"
+     "def by_result():\n    make().chat()\n\n\n"
+     "def by_module(t: pz.Team):\n    t.chat()\n\n\n"
+     "def by_dotted():\n    my_app.pz.team.make()\n\n\n"
+     "def found() -> Team:\n    return Team()\n\n\n"
+     "def by_own_result():\n    found().chat()\n\n\n"
+     "def by_alias_made():\n    T()\n"},
+    {"my_app/find.py", "from typing import overload\n\nfrom my_app.pz import Team\n\n\n"
+                       "def find() -> Team | None:\n    return Team()\n\n\n"
+                       "class Box:\n    first: Team\n\n"
+                       "    def __init__(self, team: Team):\n        self.team = team\n\n"
+                       "    @overload\n    def pick(self, n: int) -> Team: ...\n\n"
+                       "    @overload\n    def pick(self, n: str) -> Team: ...\n\n"
+                       "    def pick(self, n) -> Team:\n        return Team()\n\n\n"
+                       "held = Team()\n"},
+    {"my_app/ask.py", "from my_app.find import Box, find, held\n\n\n"
+                      "def by_far_overload(b: Box):\n    b.pick(1).chat()\n\n\n"
+                      "def by_far_field(b: Box):\n    b.team.chat()\n\n\n"
+                      "def by_far_declared(b: Box):\n    b.first.chat()\n\n\n"
+                      "def by_far_result():\n    t = find()\n    if t:\n        t.chat()\n\n\n"
+                      "def by_far_value():\n    held.chat()\n"},
+    {NULL, NULL}};
+
+static int py_layout_check(cbm_store_t *s, const char *project, const char *label) {
+    static const char *const chat[] = {"by_param",      "by_alias",       "by_made",
+                                       "by_result",     "by_module",      "by_own_result",
+                                       "by_far_result", "by_far_value",   "by_far_overload",
+                                       "by_far_field",  "by_far_declared"};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(chat) / sizeof(chat[0]); i++) {
+        bad += ts_calls_to(s, project, chat[i], "pz.team.Team.chat", TS_LSP) != 1;
+    }
+    bad += ts_calls_to(s, project, "by_renamed", "pz.team.Crew.sail", TS_LSP) != 1;
+    bad += ts_calls_to(s, project, "by_nested", "pz.deep.leaf.Leaf.fall", TS_LSP) != 1;
+    bad += ts_calls_to(s, project, "by_dotted", "pz.team.make", TS_LSP) != 1;
+    bad += ts_calls_to(s, project, "by_alias_made", "pz.team.Team", TS_LSP) != 1;
+    static const char *const imports[][2] = {
+        {"Team", "pz.team.Team"},      {"T", "pz.team.Team"},    {"Gang", "pz.team.Crew"},
+        {"Leaf", "pz.deep.leaf.Leaf"}, {"make", "pz.team.make"}, {"my_app", "my_app.pz"}};
+    for (size_t i = 0; i < sizeof(imports) / sizeof(imports[0]); i++) {
+        char local[64];
+        snprintf(local, sizeof(local), "\"local_name\":\"%s\"", imports[i][0]);
+        bad += ts_edges_to(s, project, "IMPORTS", "use.py", imports[i][1], local) != 1;
+    }
+    if (bad) {
+        printf("  python layout (%s): %d edges missing\n", label, bad);
+    }
+    return bad;
+}
+
+/* The edges out of the package below `root` ("", "src/"), by names that leave
+ * the root out. */
+static char *py_layout_edges(const char *db_path, const char *project, const char *root) {
+    char prefix[512];
+    snprintf(prefix, sizeof(prefix), "%s.%s", project, root);
+    for (char *c = prefix; *c; c++) {
+        *c = *c == '/' ? '.' : *c;
+    }
+    sqlite3 *db = NULL;
+    char *buf = (char *)calloc(1, 1);
+    size_t len = 0;
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
+        ts_listing_append(
+            db,
+            "SELECT e.type||'|'||substr(s.qualified_name, length(?1)+1)||'|'||t.label||'|'||"
+            "CASE WHEN substr(t.qualified_name, 1, length(?1))=?1 "
+            "THEN substr(t.qualified_name, length(?1)+1) ELSE t.qualified_name END||'|'||"
+            "coalesce(json_extract(e.properties, '$.strategy'), '')||'|'||"
+            "coalesce(json_extract(e.properties, '$.local_name'), '') FROM edges e "
+            "JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id "
+            "WHERE substr(s.qualified_name, 1, length(?1)+7)=?1||'my_app.' "
+            "AND e.type IN ('CALLS', 'IMPORTS', 'USAGE') ORDER BY 1",
+            prefix, &buf, &len);
+    }
+    sqlite3_close(db);
+    return buf;
+}
+
+typedef struct {
+    const char *label;
+    const char *roots[3]; /* where the package lies */
+    const char *manifest; /* beside each root's source directory; NULL: none */
+    const char *manifest_dirs[3];
+} py_layout_t;
+
+TEST(type_scope_python_package_layouts_give_one_graph) {
+    static const char same[] = "[project]\nname = \"my_app\"\n";
+    static const char hyphen[] = "[project]\nname = \"my-app\"\n";
+    static const char other[] = "[project]\nname = \"shop\"\n";
+    static const py_layout_t layouts[] = {
+        {"flat", {""}, NULL, {NULL}},
+        {"flat, name of the package", {""}, same, {""}},
+        {"flat, name with a hyphen", {""}, hyphen, {""}},
+        {"flat, other name", {""}, other, {""}},
+        {"src", {"src/"}, NULL, {NULL}},
+        {"src, name of the package", {"src/"}, same, {""}},
+        {"src, name with a hyphen", {"src/"}, hyphen, {""}},
+        {"two services",
+         {"services/a/src/", "services/b/src/"},
+         same,
+         {"services/a/", "services/b/"}},
+    };
+    char *flat = NULL;
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(layouts) / sizeof(layouts[0]); i++) {
+        const py_layout_t *l = &layouts[i];
+        char tmp[256];
+        snprintf(tmp, sizeof(tmp), "/tmp/cbm_tscope_pylay_XXXXXX");
+        ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+        for (int r = 0; l->roots[r]; r++) {
+            char rel[256];
+            for (const ts_file_t *f = py_layout_package; f->rel; f++) {
+                snprintf(rel, sizeof(rel), "%s%s", l->roots[r], f->rel);
+                th_write_file(TH_PATH(tmp, rel), f->content);
+            }
+            if (l->manifest) {
+                snprintf(rel, sizeof(rel), "%spyproject.toml", l->manifest_dirs[r]);
+                th_write_file(TH_PATH(tmp, rel), l->manifest);
+            }
+        }
+        /* the parallel route for every other layout */
+        bool parallel = i % 2 == 1;
+        ts_pad(tmp, CBM_LANG_PYTHON, parallel ? TS_PAD_FILES : 0);
+        char project[256] = {0};
+        cbm_store_t *s =
+            ts_index_workers(tmp, "index.db", parallel ? 4 : 1, project, sizeof(project));
+        bad += !s || (!l->roots[1] && py_layout_check(s, project, l->label));
+        cbm_store_close(s);
+        char db[512];
+        snprintf(db, sizeof(db), "%s/index.db", tmp);
+        for (int r = 0; l->roots[r]; r++) {
+            char *edges = py_layout_edges(db, project, l->roots[r]);
+            if (!flat) {
+                flat = edges;
+                continue;
+            }
+            if (!edges || strcmp(flat, edges) != 0) {
+                printf("  python layout (%s) differs from the flat one\n", l->label);
+                ts_listing_diff(flat, edges, "flat");
+                ts_listing_diff(edges, flat, l->label);
+                bad++;
+            }
+            free(edges);
+        }
+        th_rmtree(tmp);
+    }
+    bool listed = flat && flat[0];
+    free(flat);
+    ASSERT_TRUE(listed);
+    ASSERT_EQ(bad, 0);
+    PASS();
+}
+
+/* An edit of the caller, and a directory that becomes a package or is one no
+ * more: the update gives the full index's graph. */
+TEST(type_scope_incremental_python_package_below_src) {
+    enum { FILES = sizeof(py_layout_package) / sizeof(py_layout_package[0]) };
+    static char rel[FILES][64];
+    ts_file_t files[FILES] = {{NULL, NULL}};
+    for (int i = 0; py_layout_package[i].rel; i++) {
+        snprintf(rel[i], sizeof(rel[i]), "src/%s", py_layout_package[i].rel);
+        files[i] = (ts_file_t){rel[i], py_layout_package[i].content};
+    }
+    const ts_file_t caller[] = {{"src/my_app/use.py",
+                                 "from my_app.pz import Team\n\n\n"
+                                 "def by_param(t: Team):\n    t.chat()\n    return 1\n"},
+                                {NULL, NULL}};
+    ts_incr_result_t r =
+        ts_incremental(files, CBM_LANG_PYTHON, 0, caller, "python caller below src");
+    ASSERT_TRUE(r.same_graph);
+    const ts_file_t added[] = {files[0], {NULL, NULL}};
+    r = ts_incremental_checked(files + 1, CBM_LANG_PYTHON, 0, added, "python package appears", NULL,
+                               py_layout_check);
+    ASSERT_TRUE(r.same_graph);
+    ASSERT_EQ(r.after_bad, 0);
+    const ts_file_t removed[] = {{files[0].rel, NULL}, {NULL, NULL}};
+    r = ts_incremental(files, CBM_LANG_PYTHON, 0, removed, "python package disappears");
+    ASSERT_TRUE(r.same_graph);
+    PASS();
+}
+
+/* What a package does not say stays the package's: a name it binds in two ways or
+ * not at all. One it takes with a star leads on, and so do one the importing file
+ * names otherwise, one the package defines itself and one named as its module. */
+static const ts_file_t py_import_files[] = {
+    {"shop/__init__.py", "from .cart import *\nfrom .pay import Bill\nfrom .sea import Port\n"
+                         "Port = None\n\n\ndef tax():\n    return 1\n"},
+    {"shop/cart.py", "class Cart:\n    pass\n"},
+    {"shop/pay.py", "class Bill:\n    pass\n"},
+    {"shop/sea.py", "class Port:\n    pass\n"},
+    {"shop/stamp.py", "def stamp():\n    return 1\n"},
+    {"yard/__init__.py", "from .gate import Bill\n"},
+    {"yard/gate.py", "class Bill:\n    def pay(self):\n        return 1\n"},
+    {"use.py", "from shop import Bill, Cart, Lost, Port, tax\nfrom yard import Bill as Note\n"
+               "from shop.stamp import stamp\n"
+               "\n\ndef f():\n    return Note()\n"},
+    {"lost.py", "class Lost:\n    pass\n"},
+    {NULL, NULL}};
+
+static int py_import_check(cbm_store_t *s, const char *project, const char *label) {
+    static const char *const rows[][2] = {{"Cart", "shop.cart.Cart"},
+                                          {"Bill", "shop.pay.Bill"},
+                                          {"Note", "yard.gate.Bill"},
+                                          {"Lost", "shop"},
+                                          {"Port", "shop"},
+                                          {"tax", "shop.tax"},
+                                          {"stamp", "shop.stamp.stamp"}};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        char local[64];
+        snprintf(local, sizeof(local), "\"local_name\":\"%s\"", rows[i][0]);
+        int n = ts_edges_to(s, project, "IMPORTS", "use.py", rows[i][1], local);
+        if (n != 1) {
+            printf("  python import (%s): %s -> %s: %d\n", label, rows[i][0], rows[i][1], n);
+            bad++;
+        }
+    }
+    return bad;
+}
+
+TEST(type_scope_python_import_through_package) {
+    return ts_twins("pyimp", py_import_files, CBM_LANG_PYTHON, py_import_check);
+}
+
+/* An edit of the importing file, of the class (the edge into it stays), and of
+ * what the package hands on: the update gives the full index's graph. */
+TEST(type_scope_incremental_python_import_through_package) {
+    static const ts_file_t edits[][2] = {
+        {{"use.py", "from shop import Bill, Cart, Lost, Port, tax\nfrom yard import Bill as Note\n"
+                    "from shop.stamp import stamp\n"
+                    "\n\ndef f():\n    return Note().pay()\n"}},
+        {{"yard/gate.py", "class Bill:\n    def pay(self):\n        return 2\n"}},
+        {{"yard/__init__.py", "from shop.pay import Bill\n"}}};
+    for (size_t i = 0; i < sizeof(edits) / sizeof(edits[0]); i++) {
+        ts_incr_result_t r = ts_incremental(py_import_files, CBM_LANG_PYTHON, 0, edits[i],
+                                            "python import through a package");
+        ASSERT_TRUE(r.same_graph);
+    }
+    PASS();
+}
+
+/* tests/test_shop.py means its own tests/, not the one below its fixtures. */
+static const ts_file_t py_own_package_files[] = {
+    {"tests/__init__.py", ""},
+    {"tests/helpers.py", "class Shop:\n    def open(self):\n        return 1\n\n\n"
+                         "def build():\n    return 1\n"},
+    {"tests/fixtures/app/tests/__init__.py", ""},
+    {"tests/fixtures/app/tests/helpers.py", "class Shop:\n    def open(self):\n        return 2\n"},
+    {"tests/fixtures/app/a.py", "def build():\n    return 2\n"},
+    {"tests/test_shop.py", "from tests.helpers import Shop, build\n\n\n"
+                           "def by_param(s: Shop):\n    s.open()\n\n\n"
+                           "def by_name():\n    build()\n"},
+    {NULL, NULL}};
+
+static int py_own_package_check(cbm_store_t *s, const char *project, const char *label) {
+    int open = ts_calls_to(s, project, "by_param", "tests.helpers.Shop.open", TS_LSP);
+    int decoy = ts_calls_to(s, project, "by_param", "app.tests.helpers.Shop.open", NULL);
+    int build = ts_calls_to(s, project, "by_name", "tests.helpers.build", NULL);
+    printf("  python own package (%s): open=%d decoy=%d build=%d\n", label, open, decoy, build);
+    return !(open == 1 && decoy == 0 && build == 1);
+}
+
+TEST(type_scope_python_own_package_first) {
+    return ts_twins("pyown", py_own_package_files, CBM_LANG_PYTHON, py_own_package_check);
+}
+
+/* src/shop has no __init__.py, its packages have. */
+static const ts_file_t py_namespace_files[] = {
+    {"src/shop/cart/__init__.py", "from .basket import Basket\n"},
+    {"src/shop/cart/basket.py", "class Basket:\n    def add(self):\n        return 1\n"},
+    {"src/shop/pay/__init__.py", ""},
+    {"src/shop/json/__init__.py", "def load():\n    return 1\n"},
+    {"src/shop/store.py", "import json\n\n\ndef by_stdlib(f):\n    json.load(f)\n"},
+    {"src/shop/pay/other.py", "class Basket:\n    def add(self):\n        return 2\n"},
+    {"tests/test_cart.py", "from shop.cart import Basket\n\n\n"
+                           "def by_param(b: Basket):\n    b.add()\n\n\n"
+                           "def by_made():\n    b = Basket()\n    b.add()\n"},
+    {NULL, NULL}};
+
+static int py_namespace_check(cbm_store_t *s, const char *project, const char *label) {
+    int param = ts_calls_to(s, project, "by_param", "shop.cart.basket.Basket.add", TS_LSP);
+    int made = ts_calls_to(s, project, "by_made", "shop.cart.basket.Basket.add", TS_LSP);
+    int library = ts_calls_to(s, project, "by_stdlib", "shop.json.load", "import_map");
+    printf("  python namespace package (%s): param=%d made=%d library=%d\n", label, param, made,
+           library);
+    return !(param == 1 && made == 1 && library == 0);
+}
+
+TEST(type_scope_python_namespace_package) {
+    return ts_twins("pyns", py_namespace_files, CBM_LANG_PYTHON, py_namespace_check);
+}
+
+/* The project's name changes to the package's and back. */
+TEST(type_scope_incremental_python_project_name) {
+    enum { FILES = sizeof(py_layout_package) / sizeof(py_layout_package[0]) };
+    const ts_file_t same = {"pyproject.toml", "[project]\nname = \"my_app\"\n"};
+    const ts_file_t other = {"pyproject.toml", "[project]\nname = \"shop\"\n"};
+    for (int to_same = 0; to_same < 2; to_same++) {
+        ts_file_t files[FILES + 1] = {{NULL, NULL}};
+        memcpy(files, py_layout_package, sizeof(py_layout_package));
+        files[FILES - 1] = to_same ? other : same;
+        const ts_file_t edit[] = {to_same ? same : other, {NULL, NULL}};
+        ts_incr_result_t r =
+            ts_incremental_checked(files, CBM_LANG_PYTHON, 0, edit, "python project name",
+                                   py_layout_check, py_layout_check);
+        ASSERT_TRUE(r.same_graph);
+        ASSERT_EQ(r.before_bad, 0);
+        ASSERT_EQ(r.after_bad, 0);
+    }
+    PASS();
+}
+
 /* Only the caller is re-parsed (a closure of one file: the per-file Go
  * registrar): fixture.go's identities come back from its stored row. */
 TEST(type_scope_incremental_caller_edit_per_file_go) {
@@ -3345,6 +4228,177 @@ TEST(type_scope_incremental_python_body_edits) {
     PASS();
 }
 
+/* A generic class that a package below a source root hands on: the brackets in
+ * `Box[int](1)` and the import each need their own rule, and the call both. */
+static const ts_file_t py_handed_box_files[] = {
+    {"src/shop/__init__.py", "from shop.box import Box\n"},
+    {"src/shop/box.py", "class Box[T]:\n    def __init__(self, x: T): ...\n"
+                        "    def get(self) -> T: ...\n"},
+    {"src/app.py", "from shop import Box\n\n\n"
+                   "def make():\n    return Box[int](1)\n\n\n"
+                   "def read():\n    return Box[int](1).get()\n"},
+    {NULL, NULL}};
+
+static int py_handed_box_check(cbm_store_t *s, const char *project, const char *label) {
+    int make = ts_calls_to(s, project, "make", "shop.box.Box.__init__", NULL);
+    int read = ts_calls_to(s, project, "read", "shop.box.Box.__init__", NULL);
+    int get = ts_calls_to(s, project, "read", "shop.box.Box.get", NULL);
+    if (make != 1 || read != 1 || get != 1)
+        printf("  python handed on Box[int] (%s): make=%d read=%d get=%d, want 1 1 1\n", label,
+               make, read, get);
+    return (make != 1) + (read != 1) + (get != 1);
+}
+
+TEST(type_scope_python_handed_on_generic_class) {
+    return ts_twins("pyhbox", py_handed_box_files, CBM_LANG_PYTHON, py_handed_box_check);
+}
+
+/* T of a base class (py_inherited_t_files): a caller's or the base's body edit
+ * stays a one-file repair that keeps the edge; another argument in the base
+ * list, or another class under the same name, moves it. */
+static int py_arg_game(cbm_store_t *s, const char *project, const char *label) {
+    static const py_saves_t want[] = {{"run", 1, 0, 0}};
+    return py_saves_check(s, project, label, want, 1);
+}
+
+static int py_arg_team(cbm_store_t *s, const char *project, const char *label) {
+    static const py_saves_t want[] = {{"run", 0, 1, 0}};
+    return py_saves_check(s, project, label, want, 1);
+}
+
+TEST(type_scope_incremental_python_inherited_type_argument) {
+    static const char base[] = "class Base[T]:\n    def one(self) -> T:\n";
+    char base_first[256], base_edited[256];
+    snprintf(base_first, sizeof(base_first), "%s        return self.x\n", base);
+    snprintf(base_edited, sizeof(base_edited), "%s        x = self.x\n        return x\n", base);
+    const ts_file_t files[] = {
+        {"pkg/__init__.py", ""},
+        {"pkg/models.py", "class Game:\n    def save(self): ...\n\n\n"
+                          "class Team:\n    def save(self): ...\n"},
+        {"pkg/base.py", base_first},
+        {"pkg/db/__init__.py", ""},
+        {"pkg/db/rows/__init__.py", "from pkg.models import Game\n"},
+        {"pkg/repos.py", "from pkg.base import Base\nfrom pkg.db import rows\n\n\n"
+                         "class Repo(Base[rows.Game]): ...\n"},
+        {"pkg/app.py", "from pkg.repos import Repo\n\n\ndef run(r: Repo):\n    r.one().save()\n"},
+        {NULL, NULL}};
+    const ts_file_t body[][2] = {
+        {{"pkg/app.py", "from pkg.repos import Repo\n\n\n"
+                        "def run(r: Repo):\n    x = r.one()\n    x.save()\n"},
+         {NULL, NULL}},
+        {{"pkg/base.py", base_edited}, {NULL, NULL}},
+    };
+    for (size_t i = 0; i < sizeof(body) / sizeof(body[0]); i++) {
+        ts_incr_result_t r = ts_incremental_checked(files, CBM_LANG_PYTHON, 0, body[i], "py T body",
+                                                    py_arg_game, py_arg_game);
+        ASSERT_EQ(r.before_bad, 0);
+        ASSERT_EQ(r.after_bad, 0);
+        ASSERT_EQ(r.route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        ASSERT_EQ(r.plan.files, 1);
+        ASSERT_TRUE(r.same_graph);
+    }
+    const ts_file_t moved[][2] = {
+        {{"pkg/repos.py", "from pkg.base import Base\nfrom pkg.models import Game as Row\n"
+                          "from pkg.models import Team\n\n\nclass Repo(Base[Team]): ...\n"},
+         {NULL, NULL}},
+        {{"pkg/repos.py", "from pkg.base import Base\nfrom pkg.models import Team as Row\n"
+                          "from pkg.models import Team\n\n\nclass Repo(Base[Row]): ...\n"},
+         {NULL, NULL}},
+    };
+    for (size_t i = 0; i < sizeof(moved) / sizeof(moved[0]); i++) {
+        ts_incr_result_t r = ts_incremental_checked(files, CBM_LANG_PYTHON, 0, moved[i],
+                                                    "py T argument", py_arg_game, py_arg_team);
+        ASSERT_EQ(r.before_bad, 0);
+        ASSERT_EQ(r.after_bad, 0);
+        ASSERT_TRUE(r.same_graph);
+    }
+    /* The base written the other way takes another route to the same graph. */
+    const ts_file_t older[] = {{"pkg/base.py",
+                                "from typing import Generic, TypeVar\n\nT = TypeVar(\"T\")\n\n\n"
+                                "class Base(Generic[T]):\n    def one(self) -> T: ...\n"},
+                               {NULL, NULL}};
+    ts_incr_result_t r = ts_incremental_checked(files, CBM_LANG_PYTHON, 0, older, "py T base",
+                                                py_arg_game, py_arg_game);
+    ASSERT_EQ(r.before_bad, 0);
+    ASSERT_EQ(r.after_bad, 0);
+    ASSERT_TRUE(r.same_graph);
+    PASS();
+}
+
+/* Only the file of the field is edited: its class changes, then is no longer
+ * certain. The caller's edges follow as in a full index. */
+static int py_made_game(cbm_store_t *s, const char *project, const char *label) {
+    int edge = ts_calls_to(s, project, "run", "dao.game.GameDao.get", NULL);
+    printf("  py made field edit (%s): GameDao=%d\n", label, edge);
+    return edge != 1;
+}
+
+static int py_made_team(cbm_store_t *s, const char *project, const char *label) {
+    int edge = ts_calls_to(s, project, "run", "dao.game.TeamDao.get", NULL);
+    printf("  py made field edit (%s): TeamDao=%d\n", label, edge);
+    return edge != 1;
+}
+
+static int py_made_none(cbm_store_t *s, const char *project, const char *label) {
+    int edge = ts_calls_to(s, project, "run", "get", NULL);
+    printf("  py made field edit (%s): any=%d\n", label, edge);
+    return edge != 0;
+}
+
+TEST(type_scope_incremental_python_field_made_in_init) {
+#define PY_MADE_HOLDER(body)                                                            \
+    "from dao.game import GameDao, TeamDao\n\n\nclass Holder:\n    def __init__(self, " \
+    "given):\n" body
+    const ts_file_t files[] = {
+        {"dao/__init__.py", ""},
+        {"dao/game.py", "class GameDao:\n    def get(self):\n        return 1\n\n\n"
+                        "class TeamDao:\n    def get(self):\n        return 2\n"},
+        {"dao/holder.py", PY_MADE_HOLDER("        self.game = GameDao()\n")},
+        {"use.py", "from dao.holder import Holder\n\n\ndef run(h: Holder):\n    h.game.get()\n"},
+        {NULL, NULL}};
+    const ts_file_t team[] = {{"dao/holder.py", PY_MADE_HOLDER("        self.game = TeamDao()\n")},
+                              {NULL, NULL}};
+    const ts_file_t given[] = {{"dao/holder.py", PY_MADE_HOLDER("        self.game = given\n")},
+                               {NULL, NULL}};
+    const ts_file_t beside[] = {
+        {"dao/holder.py",
+         PY_MADE_HOLDER("        self.one = GameDao()\n        self.game = given\n")},
+        {NULL, NULL}};
+    const ts_file_t both[] = {
+        {"dao/holder.py",
+         PY_MADE_HOLDER("        self.one = GameDao()\n        self.game = TeamDao()\n")},
+        {NULL, NULL}};
+#undef PY_MADE_HOLDER
+    /* "first": the class had no typed field before. Read alone, as an update reads
+     * it, its file shows no type of a field then or now. */
+    const struct {
+        const char *tag;
+        const ts_file_t *from;
+        const ts_file_t *to;
+        ts_check_fn before;
+        ts_check_fn after;
+    } edits[] = {{"py made other", NULL, team, py_made_game, py_made_team},
+                 {"py made unknown", NULL, given, py_made_game, py_made_none},
+                 {"py made first", given, team, py_made_none, py_made_team},
+                 {"py made last", team, given, py_made_team, py_made_none},
+                 {"py made beside", beside, both, py_made_none, py_made_team}};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(edits) / sizeof(edits[0]); i++) {
+        ts_file_t start[] = {files[0], files[1], files[2], files[3], {NULL, NULL}};
+        if (edits[i].from) {
+            start[2] = edits[i].from[0];
+        }
+        for (int pad = 0; pad <= 60; pad += 60) {
+            ts_incr_result_t r =
+                ts_incremental_checked(start, CBM_LANG_PYTHON, pad, edits[i].to, edits[i].tag,
+                                       edits[i].before, edits[i].after);
+            bad += !r.same_graph || r.before_bad || r.after_bad;
+        }
+    }
+    ASSERT_EQ(bad, 0);
+    PASS();
+}
+
 /* Finding 7, Python: the declaring module's name changes from an alias to a
  * class (and a class to a function), a caller two imports away. */
 TEST(type_scope_incremental_python_declaring_change_matches_full) {
@@ -3454,6 +4508,225 @@ TEST(type_scope_incremental_python_global_binding_matches_full) {
     PASS();
 }
 
+/* One edit of app/holder.py, and the call of use.py that it concerns. */
+typedef struct {
+    const char *what;
+    const char *from;
+    const char *to;
+    const char *caller; /* in use.py; NULL: nothing that other files see changes */
+    const char *before; /* NULL: no edge yet */
+    const char *after;
+} py_seen_edit_t;
+
+static const py_seen_edit_t *g_py_seen;
+
+static int py_seen_target(cbm_store_t *s, const char *project, const char *target) {
+    const char *caller = g_py_seen->caller;
+    if (!caller) {
+        return 0;
+    }
+    return ts_calls_to(s, project, caller, "get", NULL) != (target ? 1 : 0) ||
+           (target && ts_calls_to(s, project, caller, target, NULL) != 1);
+}
+
+static int py_seen_before(cbm_store_t *s, const char *project, const char *label) {
+    (void)label;
+    return py_seen_target(s, project, g_py_seen->before);
+}
+
+static int py_seen_after(cbm_store_t *s, const char *project, const char *label) {
+    (void)label;
+    return py_seen_target(s, project, g_py_seen->after);
+}
+
+/* An edit inside a body reads the edited file alone, also when the file has a base
+ * or a field whose type is a class of another file or of a library: the changed
+ * file is read alone first, and there these have other values than in the stored
+ * row. What another file can see still counts, each kind of it, and the call in
+ * that other file, which did not change, goes to the new target. */
+TEST(type_scope_python_every_change_that_importers_see_counts) {
+#define PY_FILE(imports, bases, member, params, init, ret, body)                             \
+    "import lib\nfrom typing import Generic, TypeVar\n" imports "\n\nT = TypeVar('T')\n\n\n" \
+    "class Holder(" bases "):\n    " member "\n\n    def __init__(self, " params "):\n"      \
+    "        " init "\n\n    def one(self) -> " ret ":\n        " body "\n"
+#define PY_DAOS "from dao.game import GameDao, TeamDao"
+#define PY_TWO "a: GameDao, b: TeamDao"
+#define PY_WITH(bases, member, init, ret, body) \
+    PY_FILE(PY_DAOS, bases, member, PY_TWO, init, ret, body)
+#define PY_BODY(body) \
+    PY_WITH("Generic[T]", "size: GameDao", "self.game: GameDao = a", "GameDao", body)
+#define PY_BASED(base) PY_WITH(base, "n = 1", "self.size = a", "GameDao", "return a")
+    static const py_seen_edit_t edits[] = {
+        {"body", PY_BODY("return self.size"), PY_BODY("return self.game"), NULL, NULL, NULL},
+        {"comment", PY_BODY("return 1"), PY_BODY("return 1  # why"), NULL, NULL, NULL},
+        {"body, project base", PY_WITH("GameDao", "n = 1", "pass", "GameDao", "return 1"),
+         PY_WITH("GameDao", "n = 1", "pass", "GameDao", "return 2"), NULL, NULL, NULL},
+        {"body, library base", PY_WITH("lib.Base", "n = 1", "pass", "GameDao", "return 1"),
+         PY_WITH("lib.Base", "n = 1", "pass", "GameDao", "return 2"), NULL, NULL, NULL},
+        {"body, library field", PY_WITH("", "n: lib.Thing", "pass", "GameDao", "return 1"),
+         PY_WITH("", "n: lib.Thing", "pass", "GameDao", "return 2"), NULL, NULL, NULL},
+        {"body, list field", PY_WITH("", "n: list[GameDao]", "pass", "GameDao", "return 1"),
+         PY_WITH("", "n: list[GameDao]", "pass", "GameDao", "return 2"), NULL, NULL, NULL},
+        {"base", PY_BASED("GameDao"), PY_BASED("TeamDao"), "by_base", "game.GameDao.get",
+         "game.TeamDao.get"},
+        {"field", PY_BODY("return a"),
+         PY_WITH("Generic[T]", "size: TeamDao", "self.game: GameDao = a", "GameDao", "return a"),
+         "by_field", "game.GameDao.get", "game.TeamDao.get"},
+        {"field in init", PY_BODY("return a"),
+         PY_WITH("Generic[T]", "size: GameDao", "self.game: TeamDao = b", "GameDao", "return a"),
+         "by_init", "game.GameDao.get", "game.TeamDao.get"},
+        {"first field", PY_WITH("", "n = 1", "self.game = None", "GameDao", "return a"),
+         PY_WITH("", "n = 1", "self.game: TeamDao = b", "GameDao", "return a"), "by_init", NULL,
+         "game.TeamDao.get"},
+        {"field from parameter",
+         PY_WITH("Generic[T]", "n = 1", "self.game = a", "GameDao", "return a"),
+         PY_WITH("Generic[T]", "n = 1", "self.game = b", "GameDao", "return a"), "by_init",
+         "game.GameDao.get", "game.TeamDao.get"},
+        {"names of parameters",
+         PY_WITH("Generic[T]", "n = 1", "self.game = a", "GameDao", "return a"),
+         PY_FILE(PY_DAOS, "Generic[T]", "n = 1", "b: GameDao, a: TeamDao", "self.game = a",
+                 "GameDao", "return a"),
+         "by_init", "game.GameDao.get", "game.TeamDao.get"},
+        {"return type", PY_BODY("return a"),
+         PY_WITH("Generic[T]", "size: GameDao", "self.game: GameDao = a", "TeamDao", "return a"),
+         "by_return", "game.GameDao.get", "game.TeamDao.get"},
+        {"import, field", PY_BODY("return a"),
+         PY_FILE("from dao.old import GameDao, TeamDao", "Generic[T]", "size: GameDao", PY_TWO,
+                 "self.game: GameDao = a", "GameDao", "return a"),
+         "by_field", "game.GameDao.get", "old.GameDao.get"},
+        {"import, base", PY_BASED("GameDao"),
+         PY_FILE("from dao.old import GameDao, TeamDao", "GameDao", "n = 1", PY_TWO,
+                 "self.size = a", "GameDao", "return a"),
+         "by_base", "game.GameDao.get", "old.GameDao.get"},
+    };
+#undef PY_BASED
+#undef PY_BODY
+#undef PY_WITH
+#undef PY_TWO
+#undef PY_DAOS
+#undef PY_FILE
+    static const char daos[] = "class GameDao:\n    def get(self):\n        return 1\n\n\n"
+                               "class TeamDao:\n    def get(self):\n        return 2\n";
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(edits) / sizeof(edits[0]); i++) {
+        const ts_file_t files[] = {{"dao/__init__.py", ""},
+                                   {"dao/game.py", daos},
+                                   {"dao/old.py", daos},
+                                   {"app/__init__.py", ""},
+                                   {"app/holder.py", edits[i].from},
+                                   {"use.py", "from app.holder import Holder\n\n\n"
+                                              "def by_base(h: Holder):\n    h.get()\n\n\n"
+                                              "def by_field(h: Holder):\n    h.size.get()\n\n\n"
+                                              "def by_init(h: Holder):\n    h.game.get()\n\n\n"
+                                              "def by_return(h: Holder):\n    h.one().get()\n"},
+                                   {NULL, NULL}};
+        const ts_file_t edit[] = {{"app/holder.py", edits[i].to}, {NULL, NULL}};
+        g_py_seen = &edits[i];
+        ts_incr_result_t r = ts_incremental_checked(files, CBM_LANG_PYTHON, 60, edit, edits[i].what,
+                                                    py_seen_before, py_seen_after);
+        bool seen = r.plan.decline != NULL;
+        if (!r.same_graph || r.before_bad || r.after_bad || seen != (edits[i].caller != NULL) ||
+            (!seen && r.plan.files != 1)) {
+            printf("  [py seen] %s: %s, %d files read, graph %s, call before %s, after %s\n",
+                   edits[i].what, seen ? r.plan.decline : "repaired", r.plan.files,
+                   r.same_graph ? "as a full index" : "differs", r.before_bad ? "wrong" : "right",
+                   r.after_bad ? "wrong" : "right");
+            wrong++;
+        }
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* One edit of a project with an environment, and the save() of use.py after it. */
+typedef struct {
+    const char *what;
+    const char *body; /* of use.py's run() after the edit */
+    const char *save; /* whose save() it calls then; NULL: none of the project */
+    bool newer;       /* another version of the library is installed too */
+} py_env_edit_t;
+
+static const py_env_edit_t *g_py_env_edit;
+
+static int py_env_edit_after(cbm_store_t *s, const char *project, const char *label) {
+    (void)label;
+    const char *save = g_py_env_edit->save;
+    return ts_calls_to(s, project, "run", "save", NULL) != (save ? 1 : 0) ||
+           (save && ts_calls_to(s, project, "run", save, NULL) != 1);
+}
+
+/* An update knows the library types of the files it does not read from their rows,
+ * and reads only the library modules these lead to. What the environment holds is
+ * an input of every file: another version is a full index. */
+TEST(type_scope_python_library_types_in_an_update) {
+#define PY_SITE ".venv/lib/python3.13/site-packages/"
+#define PY_USE(body)                                            \
+    "from orm import log\n\nfrom app.db import open_db, rows\n" \
+    "from app.models import Player, Team\n\n\ndef run(p: Player):\n    " body "\n"
+#define PY_ORM(member)                                                                  \
+    "from typing import Generic, TypeVar\n\nT = TypeVar('T')\n\n\n"                     \
+    "class Column(Generic[T]):\n    def __get__(self, instance, owner) -> T: ...\n\n\n" \
+    "class Rows(Generic[T]):\n    def first(self) -> T: ...\n\n\n"                      \
+    "class Session:\n    def " member "(self) -> None: ...\n"
+    static const py_env_edit_t edits[] = {
+        {"library field", "p.team.save()", "models.Team.save", false},
+        {"library base", "p.save()", NULL, false},
+        {"library base by another name", "p.me().team.save()", "models.Team.save", false},
+        {"library result", "open_db().save()", NULL, false},
+        {"library class with an argument", "rows().first().save()", "models.Team.save", false},
+        {"library class in an annotation of a variable",
+         "box: log.Box[Team] = p.name\n    box.first().save()", "models.Team.save", false},
+        {"same body, newer library", "p.name", NULL, true},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(edits) / sizeof(edits[0]); i++) {
+        const ts_file_t files[] = {
+            {".venv/pyvenv.cfg", "version = 3.13.1\n"},
+            {PY_SITE "orm/__init__.py", "from .base import Column, Rows, Session\n"},
+            {PY_SITE "orm/base.py", PY_ORM("save")},
+            {PY_SITE "orm/log.py", "from .box import Box\n"},
+            {PY_SITE "orm/box.py", "from typing import Generic, TypeVar\n\nT = TypeVar('T')\n\n\n"
+                                   "class Box(Generic[T]):\n    def first(self) -> T: ...\n"},
+            {PY_SITE "orm/row.py", "from typing import Self\n\nfrom .base import Session\n\n\n"
+                                   "class Row(Session):\n    def me(self) -> Self: ...\n"},
+            {PY_SITE "orm-1.0.dist-info/METADATA", "Name: orm\n"},
+            {"app/__init__.py", ""},
+            {"app/decoy.py", "class Decoy:\n    def save(self):\n        return 1\n"},
+            {"app/models.py", "from orm import Column\nfrom orm.row import Row as Base\n\n\n"
+                              "class Team:\n    def save(self):\n        return 1\n\n\n"
+                              "class Player(Base):\n    team: Column[Team]\n"
+                              "    name: Column[str]\n"},
+            {"app/db.py", "from orm import Rows, Session\n\nfrom app.models import Team\n\n\n"
+                          "def open_db() -> Session:\n    return Session()\n\n\n"
+                          "def rows() -> Rows[Team]:\n    return Rows()\n"},
+            {"app/use.py", PY_USE("p.name")},
+            {NULL, NULL}};
+        char text[512];
+        snprintf(text, sizeof(text), PY_USE("%s"), edits[i].body);
+        const ts_file_t edit[] = {{"app/use.py", text}, {NULL, NULL}};
+        const ts_file_t newer[] = {{PY_SITE "orm/base.py", PY_ORM("store")},
+                                   {PY_SITE "orm-2.0.dist-info/METADATA", "Name: orm\n"},
+                                   {NULL, NULL}};
+        g_py_env_edit = &edits[i];
+        ts_incr_result_t r =
+            ts_incremental_checked(files, CBM_LANG_PYTHON, 60, edits[i].newer ? newer : edit,
+                                   edits[i].what, NULL, py_env_edit_after);
+        bool full = r.plan.decline && strcmp(r.plan.decline, "semantic_input_changed") == 0;
+        if (!r.same_graph || r.after_bad || full != edits[i].newer ||
+            (!full && (r.plan.decline || r.plan.files != 1))) {
+            printf("  [py env] %s: %s, %d files read, graph %s, call %s\n", edits[i].what,
+                   r.plan.decline ? r.plan.decline : "repaired", r.plan.files,
+                   r.same_graph ? "as a full index" : "differs", r.after_bad ? "wrong" : "right");
+            wrong++;
+        }
+    }
+#undef PY_ORM
+#undef PY_USE
+#undef PY_SITE
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 SUITE(type_scope) {
     RUN_TEST(type_scope_import_binding_is_the_identity);
     RUN_TEST(type_scope_dotted_spelling_through_its_head);
@@ -3490,6 +4763,20 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_python_rebound_module_variables);
     RUN_TEST(type_scope_python_library_type_argument);
     RUN_TEST(type_scope_python_wrapper_imported_for_types_only);
+    RUN_TEST(type_scope_python_package_layouts_give_one_graph);
+    RUN_TEST(type_scope_incremental_python_package_below_src);
+    RUN_TEST(type_scope_incremental_python_project_name);
+    RUN_TEST(type_scope_python_import_through_package);
+    RUN_TEST(type_scope_incremental_python_import_through_package);
+    RUN_TEST(type_scope_python_own_package_first);
+    RUN_TEST(type_scope_python_namespace_package);
+    RUN_TEST(type_scope_python_field_made_in_init);
+    RUN_TEST(type_scope_python_generic_class);
+    RUN_TEST(type_scope_python_inherited_type_argument);
+    RUN_TEST(type_scope_python_handed_on_generic_class);
+    RUN_TEST(type_scope_python_class_or_its_base);
+    RUN_TEST(type_scope_python_element_is_no_generic_class);
+    RUN_TEST(type_scope_python_container_named_like_a_class);
     RUN_TEST(type_scope_python_nested_class_is_not_the_module_class);
     RUN_TEST(type_scope_python_class_body_bindings_shadow_the_module);
     RUN_TEST(type_scope_python_class_and_module_of_one_qn);
@@ -3531,5 +4818,9 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_incremental_type_shape_changes_match_full);
     RUN_TEST(type_scope_incremental_other_def_edit_stays_a_repair);
     RUN_TEST(type_scope_incremental_python_body_edits);
+    RUN_TEST(type_scope_incremental_python_inherited_type_argument);
+    RUN_TEST(type_scope_incremental_python_field_made_in_init);
     RUN_TEST(type_scope_incremental_python_declaring_change_matches_full);
+    RUN_TEST(type_scope_python_every_change_that_importers_see_counts);
+    RUN_TEST(type_scope_python_library_types_in_an_update);
 }

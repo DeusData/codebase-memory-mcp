@@ -88,9 +88,10 @@ const char *cbm_lsp_surface_cpp_namespaces(const char *defs_json);
 /* Conservative namespace admission for incremental planning. Both rows must
  * have a current, valid fact envelope before any equality shortcut is used.
  * Returns -1 for invalid/incomplete metadata, 0 when both rows are non-Python
- * or their complete Python surfaces are identical, and 1 for a Python surface
- * change or a language transition involving Python. A NULL new_json denotes
- * deletion: valid Python metadata returns 1, valid non-Python metadata 0.
+ * or the Python file declares the same (cbm_lsp_surface_same_declarations), and
+ * 1 for a Python surface change or a language transition involving Python. A NULL
+ * new_json denotes deletion: valid Python metadata returns 1, valid non-Python
+ * metadata 0.
  * NULL old_json is invalid. The full Python surface comparison deliberately
  * includes definition properties until a narrower dependency closure is proven.
  */
@@ -104,7 +105,7 @@ int cbm_lsp_surface_python_change(const char *old_json, const char *new_json);
  * 0 when both are absent or equal, -1 when either row is unreadable. */
 int cbm_lsp_surface_key_changed(const char *old_json, const char *new_json, const char *key);
 
-/* Whether two rows of one JS/TS file declare the same, though their hashes
+/* Whether two rows of one JS/TS or Python file declare the same, though their hashes
  * differ: the closure plan reads a changed file alone, where the types that come
  * from other files have no resolved name, so after an edit of a body or a comment
  * its row is not the stored one. False for every other language, and when a row

@@ -141,6 +141,9 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMArena *are
                                     CBMFileResult **cache, const cbm_file_info_t *files,
                                     int file_count, const char *project_name, char **def_modules,
                                     int *out_count, int *out_def_starts);
+/* Append copies of `more` to *defs, an array cbm_pxc_collect_all_defs returned.
+ * False: no memory, and *defs and *count are as they were. */
+bool cbm_pxc_append_defs(CBMLSPDef **defs, int *count, const CBMLSPDef *more, int more_count);
 /* As cbm_pxc_collect_all_defs, and *out_packages (nullable) receives the run's
  * package table the collector built in `arena` (NULL when no engine row reads
  * import rows over it, or without a pipeline context): a driver hands it to
@@ -373,6 +376,17 @@ void cbm_pxc_run_one_with_php_bindings(CBMLanguage lang, CBMFileResult *r, const
                                        CBMLSPDef *defs, int def_count, const char **imp_names,
                                        const char **imp_qns, int imp_count,
                                        const CBMPHPImportBindings *bindings);
+
+/* The one type name a Python annotation declares (`Optional[X]`, `X | None` and a
+ * quoted X are X), or NULL. */
+const char *cbm_pxc_py_annotation_type_name(CBMArena *arena, const char *text);
+
+/* The type parameters of a Python class in order, '|'-joined, or NULL. is_typevar
+ * (with ud) judges a name; NULL: by what the file itself makes. */
+typedef bool (*cbm_pxc_py_typevar_fn)(const void *ud, const char *name, size_t len);
+const char *cbm_pxc_py_class_params(CBMArena *arena, const CBMFileResult *fr,
+                                    const CBMDefinition *cls, cbm_pxc_py_typevar_fn is_typevar,
+                                    const void *ud);
 
 /* Per-file cross-LSP dispatch shared by the parallel resolve worker AND the
  * sequential driver (one path = one semantics): shared prebuilt registry

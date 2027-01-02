@@ -418,6 +418,13 @@ typedef struct CBMDefTypeFacts {
     const char **mixins;
     const char *mixin_kinds;
     const char *member_rules;
+    /* Python class: what each base_classes entry has in brackets, as written,
+     * one line per entry ("" for a base without brackets): `class R(Base[Game],
+     * Mixin)` gives "Game\n". NULL when no base has any. */
+    const char *base_args;
+    /* Python class: its own list holds a `*Ts` or a `**P`, which type_params
+     * names like any other. */
+    bool variadic_params;
 } CBMDefTypeFacts;
 
 /* extra_props key of a generated member, one the compiler writes and the
@@ -665,6 +672,11 @@ typedef struct {
                                          // (self.compiler.apply_converters()). An object the
                                          // class owns, not a parameter: read by the weak-member
                                          // guard's unique-name exemption. Default false.
+    bool callee_is_self_value : 1;       // Python call self.run() in a class that binds `run`
+                                         // itself (`self.run = run`, `run: Callable`): what it
+                                         // calls is the value put there, maybe a function of
+                                         // another file. Read by
+                                         // cbm_python_self_call_misses_function. Default false.
     bool has_trailing_closure : 1;
     bool args_truncated : 1;
     /* Go only: the call registers a gorilla/mux route whose facts were read
@@ -1118,13 +1130,14 @@ typedef struct {
 
 /* Python: one annotated instance field of a class -- `x: T` or `x: T = v` in
  * the class body, `self.x: T = v` in __init__, or `self.x = p` where `p` is an
- * annotated __init__ parameter. Not a graph node: it only carries the field's
- * declared type to the cross-file LSP, so `obj.x.m()` on a class imported
- * from another file can be typed (#1277). */
+ * annotated __init__ parameter -- or, as "T()", one that `self.x = T()` in
+ * __init__ gives its value ("()": a value of unknown type). Not a graph node: it only carries the
+ * field's declared type to the cross-file LSP, so `obj.x.m()` on a class imported from another file
+ * can be typed (#1277). */
 typedef struct {
     const char *class_qn;   // QN of the owning class
     const char *field_name; // attribute name
-    const char *type_text;  // raw annotation text, resolved later per file
+    const char *type_text;  // raw annotation text or "T()", resolved later per file
 } CBMFieldType;
 
 // Rust: impl Trait for Struct
@@ -1169,6 +1182,10 @@ typedef struct {
     /* Go, an unresolved method call: the receiver is a pointer, so its type is
      * no interface (Go has no method call through a pointer to one). */
     bool pointer_receiver;
+    /* Python: callee_qn, "<project>.<module as imported>.<name>", is a library's
+     * declaration (py_env.h). It has no graph node, and no name of the project
+     * stands in for it. */
+    bool external;
 } CBMResolvedCall;
 
 typedef struct {
@@ -2084,6 +2101,14 @@ CBMFileResult *cbm_extract_file_ex(
     const CBMMacroTable *macro_table,           // ObjectScript macros, or NULL
     const CBMReturnTypeTable *return_type_table // OS return types, or NULL
 );
+
+/* Definitions, imports and namespace facts only: no calls, usages, metrics or
+ * types of what the functions do. For a file read for what it declares. */
+CBMFileResult *cbm_extract_declarations(const char *source, int source_len, CBMLanguage language,
+                                        const char *project, const char *rel_path,
+                                        int64_t timeout_micros);
+/* Whether this thread is in cbm_extract_declarations. */
+bool cbm_declarations_only(void);
 
 /* The indexed repository as the C-family preprocessed pass's #include lookup
  * sees it (#2993): `root` is the directory rel_path is relative to, and a

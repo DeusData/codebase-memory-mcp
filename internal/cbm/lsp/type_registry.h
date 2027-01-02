@@ -99,6 +99,9 @@ typedef struct {
     const char **embedded_types;   // NULL-terminated (embedded/anonymous field type QNs)
     const char *alias_of;          // QN of aliased type (type Foo = Bar), NULL if not alias
     const char **type_param_names; // NULL-terminated, e.g., ["T", "K", NULL] for template classes
+    // Python: what each embedded_types entry has in brackets, a TUPLE or NULL
+    // (parallel to embedded_types). NULL when no base has any.
+    const CBMType **embedded_args;
     bool is_interface;
     bool is_object; // Kotlin `object`/`companion object` singleton (member calls are static)
     bool is_seed;   // registered by a language seed (stdlib, frameworks), not from project source
@@ -357,6 +360,13 @@ typedef struct CBMTypeRegistry {
      * re-export is an alias of a definition, never a definition of its own. */
     const char **module_qns;
     int module_count;
+    /* module_external[i]: module_qns[i] is a library's (CBMLSPDef.external_module);
+     * NULL when none is. */
+    const bool *module_external;
+    /* Python: CBMLSPDef.call_forms by the function's QN, sorted. */
+    const char **call_form_qns;
+    const char **call_forms;
+    int call_form_count;
     const char **export_keys;
     const char **export_targets;
     int export_count;
@@ -430,6 +440,11 @@ const CBMRegisteredFunc *cbm_registry_lookup_symbol(const CBMTypeRegistry *reg,
 // chain to reg->fallback. cbm_registry_lookup_export returns the definition QN
 // `module_qn.name` is re-exported as, or NULL.
 bool cbm_registry_is_module(const CBMTypeRegistry *reg, const char *module_qn);
+/* Whether the nearest module around the definition `qn` is a library's
+ * (CBMTypeRegistry.module_external). */
+bool cbm_registry_is_external(const CBMTypeRegistry *reg, const char *qn);
+/* CBMLSPDef.call_forms of the function `qn`, or NULL. */
+const char *cbm_registry_call_forms(const CBMTypeRegistry *reg, const char *qn);
 const char *cbm_registry_lookup_export(const CBMTypeRegistry *reg, const char *module_qn,
                                        const char *name);
 

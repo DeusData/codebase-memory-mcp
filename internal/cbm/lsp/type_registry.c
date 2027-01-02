@@ -1280,6 +1280,33 @@ bool cbm_registry_is_module(const CBMTypeRegistry *reg, const char *module_qn) {
     return false;
 }
 
+const char *cbm_registry_call_forms(const CBMTypeRegistry *reg, const char *qn) {
+    while (reg && reg->call_form_count == 0)
+        reg = reg->fallback;
+    CBM_LSP_WORK(1);
+    int at =
+        reg && qn ? registry_bsearch_qn(reg->call_form_qns, reg->call_form_count, qn, NULL) : -1;
+    return at >= 0 ? reg->call_forms[at] : NULL;
+}
+
+bool cbm_registry_is_external(const CBMTypeRegistry *reg, const char *qn) {
+    while (reg && !reg->module_external)
+        reg = reg->fallback;
+    char scope[1024];
+    size_t len = reg && qn ? strlen(qn) : 0;
+    if (len == 0 || len >= sizeof(scope))
+        return false;
+    memcpy(scope, qn, len + 1);
+    for (char *dot = strrchr(scope, '.'); dot; dot = strrchr(scope, '.')) {
+        *dot = '\0';
+        CBM_LSP_WORK(1);
+        int at = registry_bsearch_qn(reg->module_qns, reg->module_count, scope, NULL);
+        if (at >= 0)
+            return reg->module_external[at];
+    }
+    return false;
+}
+
 const char *cbm_registry_lookup_export(const CBMTypeRegistry *reg, const char *module_qn,
                                        const char *name) {
     if (!module_qn || !name)

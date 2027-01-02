@@ -22,6 +22,7 @@ enum { INCR_RING_BUF = 4, INCR_RING_MASK = 3, INCR_TS_BUF = 24 };
 #include "sqlite3.h"
 #include "yyjson/yyjson.h"
 #include "pipeline/pipeline_internal.h"
+#include "pipeline/py_env.h"
 #include "cbm.h"
 #include "helpers.h" /* cbm_fqn_module */
 #include "pipeline/doc_links.h"
@@ -350,6 +351,19 @@ static int semantic_manifest_add_include_listing(semantic_manifest_builder_t *bu
     return 0;
 }
 
+static int semantic_manifest_add_python_env(semantic_manifest_builder_t *builder,
+                                            const char *project, const char *repo_path,
+                                            const cbm_file_info_t *files, int file_count) {
+    char digest[CBM_SHA256_HEX_LEN + 1];
+    if (cbm_pipeline_frozen_checkpoint(builder->frozen)) {
+        return CBM_NOT_FOUND;
+    }
+    return cbm_py_env_digest(repo_path, files, file_count, digest, NULL, 0)
+               ? semantic_manifest_add_digest(builder, project, CBM_SEMANTIC_INPUT_PYTHON_ENV,
+                                              digest, 0, 0)
+               : 0;
+}
+
 static int semantic_manifest_add(semantic_manifest_builder_t *builder, const char *project,
                                  const char *rel_path, const char *abs_path) {
     if (cbm_pipeline_frozen_checkpoint(builder->frozen))
@@ -598,6 +612,9 @@ int cbm_pipeline_build_semantic_manifest(const cbm_pipeline_t *p, const char *pr
     }
     if (rc == 0) {
         rc = semantic_manifest_add_include_listing(&builder, project, files, file_count);
+    }
+    if (rc == 0) {
+        rc = semantic_manifest_add_python_env(&builder, project, repo_path, files, file_count);
     }
     struct timespec t_hash;
     cbm_clock_gettime(CLOCK_MONOTONIC, &t_hash);
@@ -1001,6 +1018,9 @@ int cbm_pipeline_build_frozen_manifest(cbm_pipeline_t *p, const cbm_file_info_t 
     if (rc == 0)
         rc = semantic_manifest_add_include_listing(&builder, cbm_pipeline_project_name(p), files,
                                                    file_count);
+    if (rc == 0)
+        rc = semantic_manifest_add_python_env(&builder, cbm_pipeline_project_name(p),
+                                              cbm_pipeline_repo_path(p), files, file_count);
     if (rc == 0 && file_count > 0)
         cbm_pipeline_frozen_manifest_dispatch(p);
     for (int i = 0; rc == 0 && i < file_count; i++) {
@@ -2433,6 +2453,12 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
                 }
                 goto cross_resolve_cleanup;
             }
+            if (fresh_defs && def_starts) {
+                const cbm_py_env_rest_t rest = {closure->all_files, closure->all_count,
+                                                closure->base_defs, closure->base_def_count};
+                cbm_py_env_add_defs(ctx, &closure->arena, cache, changed_files, ci, worker_count,
+                                    def_starts, &rest, &fresh_defs, &fresh_count);
+            }
             if ((fresh_defs || fresh_count == 0) && def_starts &&
                 cbm_lsp_surface_build_rows(ctx, ctx->project_name, cache, changed_files, ci,
                                            fresh_defs, def_starts, &closure->fresh_rows,
@@ -2532,6 +2558,7 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
          * the repaired set only), so no edge is doubled; an edge the edit
          * removed is simply not emitted again. */
         if (rc == 0) {
+            cbm_python_imports_apply(ctx);
             CBMFileResult **prior_cache = ctx->result_cache;
             ctx->result_cache = cache;
             cbm_pipeline_post_resolve_calls(ctx, changed_files, ci);
@@ -4454,6 +4481,10 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
     }
     for (int i = 0; i < stored_count; i++) {
         if (!cbm_ht_get(fresh_by_path, stored[i].rel_path)) {
+            if (semantic_manifest_is_virtual_path(stored[i].rel_path)) {
+                decline = "semantic_input_changed"; /* the environment is gone */
+                goto done;
+            }
             if (!cbm_ht_get(files_by_path, stored[i].rel_path) &&
                 closure_is_alias_config(plan_aliases, stored[i].rel_path)) {
                 /* Removed alias config: its governed files resolve without
@@ -4995,6 +5026,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_path_alias_collection_t *path_aliases = NULL;
     cbm_include_universe_t *include_universe = NULL;
     cbm_python_packages_t *python_packages = NULL;
+    cbm_python_imports_t *python_imports = NULL;
     CBMHashTable *indexed_files = NULL;
     CBMHashTable *stale_surface_set = NULL;
     closure_resolve_t cr = {0};
@@ -5232,12 +5264,14 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     }
     include_universe = cbm_include_universe_new(files, file_count);
     python_packages = cbm_python_packages_new(files, file_count);
+    python_imports = cbm_python_imports_new();
     if (!cbm_delta_standin_src_init(&standin_src, staging, project, snapshot, snapshot_count)) {
         goto out;
     }
     cbm_pipeline_ctx_t ctx = {
         .include_universe = include_universe,
         .python_packages = python_packages,
+        .python_imports = python_imports,
         .project_name = project,
         .repo_path = cbm_pipeline_repo_path(p),
         .indexed_files = indexed_files,
@@ -5403,6 +5437,14 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
      * A failure here is a delta-route failure: `result` still holds
      * FORCE_FULL_REINDEX, so the run degrades to a correct full rebuild
      * rather than publishing wrong scores. */
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    if (cbm_pipeline_decorator_tags_recompute_store(staging, project) != 0) {
+        cbm_log_error("delta.err", "phase", "decorator_tags_recompute");
+        goto out;
+    }
+    cbm_log_info("pass.timing", "pass", "delta_decorator_tags_store", "elapsed_ms",
+                 itoa_buf((int)elapsed_ms(t)));
+
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     if (cbm_pipeline_complexity_recompute_store(staging, project) != 0) {
         cbm_log_error("delta.err", "phase", "complexity_recompute");
@@ -5653,6 +5695,7 @@ out:
     cbm_path_alias_collection_free(path_aliases);
     cbm_include_universe_free(include_universe);
     cbm_python_packages_free(python_packages);
+    cbm_python_imports_free(python_imports);
     cbm_ht_free(indexed_files); /* keys borrowed from files */
     if (gbuf) {
         cbm_gbuf_free(gbuf);
@@ -6146,11 +6189,13 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         cbm_load_path_aliases_excluded(cbm_pipeline_repo_path(p), excluded_dirs, excluded_count);
     cbm_include_universe_t *include_universe = cbm_include_universe_new(files, file_count);
     cbm_python_packages_t *python_packages = cbm_python_packages_new(files, file_count);
+    cbm_python_imports_t *python_imports = cbm_python_imports_new();
     CBMHashTable *indexed_files = cbm_pipeline_indexed_files_new(files, file_count);
 
     cbm_pipeline_ctx_t ctx = {
         .include_universe = include_universe,
         .python_packages = python_packages,
+        .python_imports = python_imports,
         .project_name = project,
         .repo_path = cbm_pipeline_repo_path(p),
         .indexed_files = indexed_files,
@@ -6222,6 +6267,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         (void)cbm_gbuf_delete_unreferenced(existing, "Process", SH_PROCESS_EDGES);
         (void)cbm_gbuf_delete_unreferenced(existing, "Image", DK_IMAGE_EDGES);
         cbm_pipeline_unlink_grpc_short_routes(existing);
+        cbm_pipeline_bridge_routes(existing); /* a bridge dropped here may leave a Route alone */
         (void)cbm_gbuf_delete_edgeless(existing, "Route");
         phase_rc = run_postpasses(&ctx, changed_files, ci, project, true);
         cbm_pipeline_link_grpc_short_routes(existing);
@@ -6258,6 +6304,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         cbm_path_alias_collection_free(path_aliases);
         cbm_include_universe_free(include_universe);
         cbm_python_packages_free(python_packages);
+        cbm_python_imports_free(python_imports);
         cbm_ht_free(indexed_files); /* keys borrowed from files */
         incr_free_edge_capture(&edge_cap);
         cbm_store_free_coverage(old_cov, old_cov_count);
@@ -6359,6 +6406,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     cbm_path_alias_collection_free(path_aliases);
     cbm_include_universe_free(include_universe);
     cbm_python_packages_free(python_packages);
+    cbm_python_imports_free(python_imports);
     cbm_ht_free(indexed_files); /* keys borrowed from files */
 
     /* Re-link inbound cross-file edges that the purge orphaned. Runs after

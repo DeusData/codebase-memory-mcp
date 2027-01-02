@@ -1053,6 +1053,41 @@ bool cbm_weak_member_unique_name_exempt(bool is_python, bool receiver_is_self_at
     return !cbm_python_is_builtin_member(simple_name(callee_name));
 }
 
+static bool qn_is_within(const char *qn, const char *outer) {
+    size_t n = outer ? strlen(outer) : 0;
+    return n && strncmp(qn, outer, n) == 0 && (qn[n] == '.' || qn[n] == '\0');
+}
+
+/* `self.order.save()` and `self.save()` call what the object has: a method, or a
+ * function that somebody put there, itself or its module (`tools = github`,
+ * `Hooks.save = save`). Who does that names one of the two. So a guess onto a
+ * function that this file neither holds nor imports is no answer: in healthchecks
+ * 574 `.save()` of Django models led to the view `save`, the only definition of
+ * that name. A class that has an attribute of the name may be given the function
+ * by another file (`Layout(measure)`), so there the guess stays. When another file
+ * puts it there in any other way, the call has no edge. */
+bool cbm_python_self_call_misses_function(const cbm_registry_t *r, const char *callee_name,
+                                          bool callee_is_self_value, const cbm_resolution_t *res,
+                                          const char *module_qn, const char **import_vals,
+                                          int import_count) {
+    if (callee_is_self_value || !callee_name || !res->qualified_name ||
+        !weak_short_name_strategy(res->strategy) ||
+        (strncmp(callee_name, "self.", strlen("self.")) != 0 &&
+         strncmp(callee_name, "cls.", strlen("cls.")) != 0)) {
+        return false;
+    }
+    const char *label = cbm_registry_label_of(r, res->qualified_name);
+    if (!label || strcmp(label, "Function") != 0 || qn_is_within(res->qualified_name, module_qn)) {
+        return false;
+    }
+    for (int i = 0; i < import_count; i++) {
+        if (qn_is_within(res->qualified_name, import_vals[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Bare-call counterpart of the member guard above. A Python call `foo()` whose
  * callee identifier is bound as a parameter of an enclosing scope cannot be the
  * module-level `foo`: the parameter shadows it for the whole body. Binding such

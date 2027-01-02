@@ -152,8 +152,14 @@ typedef struct {
     /* C/C++/CUDA: the parameter names of the template header around the def,
      * '|'-joined ("?" for a non-type or unnamed one). Rust: the same for a
      * generic free function's parameter list, a const parameter as "?" and
-     * lifetimes not listed. NULL otherwise. */
+     * lifetimes not listed. A Python function: its own. A Python class: its
+     * parameters in order, from its own list, from `Generic[T, U]` or from its
+     * bases' brackets. NULL otherwise, and for a Python class whose parameters
+     * are not all plain ones. */
     const char *type_params;
+    /* Python class: CBMDefTypeFacts.base_args, one line per embedded_types
+     * entry. */
+    const char *base_args;
     /* C++/CUDA out-of-line method (#3476): declaring header class QN when this
      * Method lives in a different module from the uniquely-named class that
      * declares it and no other module defines this method name on that class.
@@ -165,6 +171,18 @@ typedef struct {
      * written, and the registrar binds them in that scope (#2876). One text for
      * all definitions of a file. */
     const char *usings;
+    /* Python only: the definition is of a library the project's environment
+     * holds (py_env.h); the name its module is imported by ("sqlalchemy.orm").
+     * NULL: a definition of the project. */
+    const char *external_module;
+    /* Python only, a function whose result depends on what it is called with: its
+     * overloads in source order, one line each, "<result>;<param>,<param>" without
+     * self. <result>: "T", the class that is given for a parameter of `type[T]`;
+     * "=QN", an instance of that class; "?" unknown. <param>: "name[=]:<kinds>",
+     * "=" with a default, "*" for `*args`, "/" where keyword-only ones start;
+     * <kinds>, what the annotation accepts: 'c' the class T, 'k' another class,
+     * 's' a string, 'n' another builtin value, '?' not known. */
+    const char *call_forms;
 } CBMLSPDef;
 
 // Parse source, build registry from defs + stdlib, run LSP.

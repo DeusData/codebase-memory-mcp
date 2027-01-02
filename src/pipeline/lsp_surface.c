@@ -147,8 +147,13 @@
  * its parameters a call may leave out. A version-20 row has neither: a call in
  * an edited file to a member that an unchanged file's type inherits through a
  * using would lose the target a full index gives, and one that a default value
- * completes would too; it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 21 };
+ * completes would too; it must be re-extracted.
+ * 22: a Python class carries in "tp" its type parameters from `Generic[T]` and
+ * its bases too, and in "ba" what its bases have in brackets (`class
+ * Repo(Base[Game])`). A version-21 row has neither: a call in an edited file on
+ * what `Repo().one()` of an unchanged file returns would miss the target a full
+ * index gives; it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 22 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
@@ -857,28 +862,50 @@ const char *cbm_lsp_surface_go_handler_field_decline(const char *old_json, const
     return why;
 }
 
-/* A JS/TS row's key for the type names its file writes (surface_declared). */
+/* A JS/TS or Python row's key for the type names its file writes (surface_declared). */
 #define SURFACE_DECLARED "see"
 
 /* Whether the definitions of two rows are equal in everything but the two values
  * that other files decide: the bases ("emb") and the types of the fields ("fd").
  * A file read alone has a base as written and a field's type not at all;
- * SURFACE_DECLARED stands for both. */
-static bool surface_same_defs(yyjson_val *old_defs, yyjson_val *new_defs) {
+ * SURFACE_DECLARED stands for both. `identities`: "ty" for a language whose stored
+ * row alone has it (SURFACE_CODEC_VERSION), which is left out then; else NULL. */
+static bool surface_same_defs(yyjson_val *old_defs, yyjson_val *new_defs, const char *identities) {
     bool same = yyjson_arr_size(old_defs) == yyjson_arr_size(new_defs);
     yyjson_arr_iter was = yyjson_arr_iter_with(old_defs);
     yyjson_arr_iter now = yyjson_arr_iter_with(new_defs);
     yyjson_val *old_def;
     while (same && (old_def = yyjson_arr_iter_next(&was))) {
         yyjson_val *new_def = yyjson_arr_iter_next(&now);
-        same = yyjson_obj_size(old_def) == yyjson_obj_size(new_def);
+        size_t old_extra = identities && yyjson_obj_get(old_def, identities) ? SKIP_ONE : 0;
+        size_t new_extra = identities && yyjson_obj_get(new_def, identities) ? SKIP_ONE : 0;
+        same = yyjson_obj_size(old_def) - old_extra == yyjson_obj_size(new_def) - new_extra;
         yyjson_obj_iter it = yyjson_obj_iter_with(old_def);
         yyjson_val *key;
         while (same && (key = yyjson_obj_iter_next(&it))) {
             const char *name = yyjson_get_str(key);
             same = strcmp(name, "emb") == 0 || strcmp(name, "fd") == 0 ||
+                   (identities && strcmp(name, identities) == 0) ||
                    yyjson_equals(yyjson_obj_iter_get_val(key), yyjson_obj_get(new_def, name));
         }
+    }
+    return same;
+}
+
+static bool surface_same_declarations(yyjson_val *old_root, yyjson_val *new_root) {
+    /* Every key counts, one that the writer gets later as well: a change that
+     * this hides leaves the edges of other files as they were. */
+    bool same = yyjson_obj_get(old_root, SURFACE_DECLARED) &&
+                yyjson_obj_size(old_root) == yyjson_obj_size(new_root);
+    bool python = yyjson_get_int(yyjson_obj_get(old_root, "lang")) == CBM_LANG_PYTHON;
+    yyjson_obj_iter it = yyjson_obj_iter_with(old_root);
+    yyjson_val *key;
+    while (same && (key = yyjson_obj_iter_next(&it))) {
+        const char *name = yyjson_get_str(key);
+        yyjson_val *was = yyjson_obj_iter_get_val(key);
+        yyjson_val *now = yyjson_obj_get(new_root, name);
+        same = strcmp(name, "lsp") == 0 ? surface_same_defs(was, now, python ? "ty" : NULL)
+                                        : yyjson_equals(was, now);
     }
     return same;
 }
@@ -886,20 +913,8 @@ static bool surface_same_defs(yyjson_val *old_defs, yyjson_val *new_defs) {
 bool cbm_lsp_surface_same_declarations(const char *old_json, const char *new_json) {
     yyjson_doc *old_doc = old_json ? yyjson_read(old_json, strlen(old_json), 0) : NULL;
     yyjson_doc *new_doc = new_json ? yyjson_read(new_json, strlen(new_json), 0) : NULL;
-    yyjson_val *old_root = yyjson_doc_get_root(old_doc);
-    yyjson_val *new_root = yyjson_doc_get_root(new_doc);
-    /* Every key counts, one that the writer gets later as well: a change that
-     * this hides leaves the edges of other files as they were. */
-    bool same = yyjson_obj_get(old_root, SURFACE_DECLARED) &&
-                yyjson_obj_size(old_root) == yyjson_obj_size(new_root);
-    yyjson_obj_iter it = yyjson_obj_iter_with(old_root);
-    yyjson_val *key;
-    while (same && (key = yyjson_obj_iter_next(&it))) {
-        const char *name = yyjson_get_str(key);
-        yyjson_val *was = yyjson_obj_iter_get_val(key);
-        yyjson_val *now = yyjson_obj_get(new_root, name);
-        same = strcmp(name, "lsp") == 0 ? surface_same_defs(was, now) : yyjson_equals(was, now);
-    }
+    bool same =
+        surface_same_declarations(yyjson_doc_get_root(old_doc), yyjson_doc_get_root(new_doc));
     yyjson_doc_free(old_doc);
     yyjson_doc_free(new_doc);
     return same;
@@ -928,8 +943,10 @@ int cbm_lsp_surface_python_change(const char *old_json, const char *new_json) {
     if (old_state >= 0 && new_state >= 0) {
         result = (old_state == 0 && new_state == 0) ? 0
                  : (old_state != new_state || !new_doc ||
-                    !surface_rows_equal_without_identities(yyjson_doc_get_root(old_doc),
-                                                           yyjson_doc_get_root(new_doc)))
+                    (!surface_rows_equal_without_identities(yyjson_doc_get_root(old_doc),
+                                                            yyjson_doc_get_root(new_doc)) &&
+                     !surface_same_declarations(yyjson_doc_get_root(old_doc),
+                                                yyjson_doc_get_root(new_doc))))
                      ? 1
                      : 0;
     }
@@ -1345,7 +1362,7 @@ static uint64_t surface_declared_text(uint64_t hash, const char *text) {
     return XXH3_64bits_withSeed(text, strlen(text) + SKIP_ONE, hash);
 }
 
-/* What stands behind the two values of a JS/TS row that other files decide
+/* What stands behind the two values of a JS/TS or Python row that other files decide
  * (surface_same_defs), as the source text has it: the bases of the definitions,
  * and for each field the name that the fold of the fields looks up
  * (pxc_field_items). Whether the name can be found is not asked here: a full index
@@ -1353,14 +1370,23 @@ static uint64_t surface_declared_text(uint64_t hash, const char *text) {
  * is no name to look up (`string`, a union) is in no row and counts for nothing.
  * The number is hashed with the row: a field that gets a class of another file for
  * its type is missing from the row of the file read alone, just as it was from the
- * stored one. */
-static uint64_t surface_declared(const CBMFileResult *result) {
+ * stored one. In Python every field counts, as written. */
+static uint64_t surface_declared(const CBMFileResult *result, CBMLanguage language) {
     uint64_t hash = 0;
     for (int i = 0; i < result->defs.count; i++) {
         const CBMDefinition *d = &result->defs.items[i];
         for (int b = 0; d->base_classes && d->base_classes[b]; b++) {
             hash = surface_declared_text(hash, d->qualified_name);
             hash = surface_declared_text(hash, d->base_classes[b]);
+        }
+        /* Python: "fd" has the names that a class body or a `global` binds too
+         * (pxc_apply_type_facts). An annotation in the file then no longer finds
+         * them in the module. */
+        const CBMDefTypeFacts *facts = d->type_facts;
+        if (facts && (facts->class_bindings || facts->global_names)) {
+            hash = surface_declared_text(hash, d->qualified_name);
+            hash = surface_declared_text(hash, facts->class_bindings);
+            hash = surface_declared_text(hash, facts->global_names);
         }
     }
     if (result->field_types.count == 0) {
@@ -1370,7 +1396,9 @@ static uint64_t surface_declared(const CBMFileResult *result) {
     cbm_arena_init(&names);
     for (int i = 0; i < result->field_types.count; i++) {
         const CBMFieldType *field = &result->field_types.items[i];
-        const char *type = cbm_pxc_ts_annotation_type_name(&names, field->type_text);
+        const char *type = language == CBM_LANG_PYTHON
+                               ? field->type_text
+                               : cbm_pxc_ts_annotation_type_name(&names, field->type_text);
         if (type) {
             hash = surface_declared_text(hash, field->class_qn);
             hash = surface_declared_text(hash, field->field_name);
@@ -1454,6 +1482,9 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         if (d->type_params) {
             yyjson_mut_obj_add_str(doc, o, "tp", d->type_params);
         }
+        if (d->base_args) {
+            yyjson_mut_obj_add_str(doc, o, "ba", d->base_args);
+        }
         if (d->usings && d->usings != usings) { /* one text for the whole file */
             usings = d->usings;
             yyjson_mut_obj_add_str(doc, root, "us", usings);
@@ -1484,8 +1515,8 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
     yyjson_mut_obj_add_val(doc, root, "reg", reg);
 
     if (result && (language == CBM_LANG_JAVASCRIPT || language == CBM_LANG_TYPESCRIPT ||
-                   language == CBM_LANG_TSX)) {
-        yyjson_mut_obj_add_uint(doc, root, SURFACE_DECLARED, surface_declared(result));
+                   language == CBM_LANG_TSX || language == CBM_LANG_PYTHON)) {
+        yyjson_mut_obj_add_uint(doc, root, SURFACE_DECLARED, surface_declared(result, language));
     }
 
     /* VB.NET declared types the cross-file receiver resolution reads
@@ -2035,6 +2066,7 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->is_override = yyjson_get_bool(yyjson_obj_get(o, "ov"));
         d->mixin_refs = arena_str_or_null(arena, yyjson_obj_get(o, "mx"));
         d->type_params = arena_str_or_null(arena, yyjson_obj_get(o, "tp"));
+        d->base_args = arena_str_or_null(arena, yyjson_obj_get(o, "ba"));
         d->usings = d->embedded_types || d->field_defs ? usings : NULL;
         d->type_scope = arena_str_or_null(arena, yyjson_obj_get(o, "ty"));
         d->supertype_kinds = arena_str_or_null(arena, yyjson_obj_get(o, "sk"));

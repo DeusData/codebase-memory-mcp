@@ -24,6 +24,7 @@ enum { CBM_DIR_PERMS = 0755, PL_RING = 4, PL_RING_MASK = 3, PL_SEQ_PASSES = 7 };
 #include "pipeline/lsp_surface.h"
 #include "pipeline/lsp_resolve.h"
 #include "pipeline/pass_lsp_cross.h"
+#include "pipeline/py_env.h"
 #include "pipeline/pass_ensemble_routing.h"
 #include "pipeline/site_bind.h"
 #include "pipeline/rust_scope.h"
@@ -2878,7 +2879,8 @@ static void log_result_census(const char *tag, CBMFileResult **cache, int file_c
                     census_len(def->type_facts->base_kinds) +
                     census_list(def->type_facts->base_fqns) + census_list(def->type_facts->mixins) +
                     census_len(def->type_facts->mixin_kinds) +
-                    census_len(def->type_facts->member_rules);
+                    census_len(def->type_facts->member_rules) +
+                    census_len(def->type_facts->base_args);
             }
         }
         for (int c = 0; c < r->calls.count; c++) {
@@ -3188,6 +3190,7 @@ static int run_sequential_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
     cbm_pipeline_site_scope_free(ctx->site_scope);
     ctx->site_scope = NULL;
     cbm_rust_scope_end(ctx);
+    cbm_python_imports_apply(ctx);
     /* Consume infra bindings (YAML/HCL topic/queue/scheduler → endpoint) so
      * INFRA_MAPS edges also form on the sequential path, not just the parallel
      * one. process_one_infra_binding self-creates the topic Route node when no
@@ -3370,6 +3373,10 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
         def_count = 0; /* keep metric counts valid; the fatal latch survives */
     }
     CBM_PROF_END_N("lsp_cross_prepare", "1_collect_all_defs", t_collect_defs, def_count);
+    if (all_defs && def_count > 0) { /* before the rows: an update takes the types from them */
+        cbm_py_env_add_defs(ctx, &cross_lsp_arena, cache, files, file_count, worker_count,
+                            def_starts, NULL, &all_defs, &def_count);
+    }
     /* Serialize per-file LSP surfaces NOW — the result cache dies with this
      * pass, and the rows are what lets an incremental run detect body-only
      * edits and rehydrate cross registries without re-parsing the world.
@@ -3459,6 +3466,7 @@ cross_lsp_cleanup:
     }
     cbm_pipeline_sync_next_id(p->gbuf, &shared_ids);
     if (rc == 0) {
+        cbm_python_imports_apply(ctx);
         /* The post-resolve step's calls slot, as the sequential path and the
          * incremental repair run it (#2945: Depends() on this path too). */
         ctx->result_cache = cache;
@@ -4700,6 +4708,7 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
     cbm_path_alias_collection_t *path_aliases = NULL;
     cbm_include_universe_t *include_universe = NULL;
     cbm_python_packages_t *python_packages = NULL;
+    cbm_python_imports_t *python_imports = NULL;
     CBMHashTable *indexed_files = NULL;
     cbm_file_hash_t *baseline_manifest = NULL;
     int baseline_count = 0;
@@ -4869,6 +4878,7 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
     /* The path rule's universe (include_path.h): the run's indexed files. */
     include_universe = cbm_include_universe_new(files, file_count);
     python_packages = cbm_python_packages_new(files, file_count);
+    python_imports = cbm_python_imports_new();
     indexed_files = cbm_pipeline_indexed_files_new(files, file_count);
     if (!indexed_files) {
         rc = CBM_NOT_FOUND;
@@ -4884,6 +4894,7 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
         .registry = p->registry,
         .cancelled = p->cancelled,
         .pipeline = p, /* so passes can record per-file skips (Track B) */
+        .full_run = true,
         .test_declarations = p->test_declarations,
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
         .test_fault_mask = p->test_fault_mask,
@@ -4894,6 +4905,7 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
         .excluded_count = p->excluded_count,
         .include_universe = include_universe,
         .python_packages = python_packages,
+        .python_imports = python_imports,
     };
 
     rc = run_extraction_phase(p, &ctx, files, file_count);
@@ -4930,6 +4942,7 @@ cleanup:
     cbm_path_alias_collection_free(path_aliases);
     cbm_include_universe_free(include_universe);
     cbm_python_packages_free(python_packages);
+    cbm_python_imports_free(python_imports);
     cbm_ht_free(indexed_files); /* keys borrowed from files */
     if (restore_requested_discovery) {
         cbm_discover_free_excluded(p->excluded_dirs, p->excluded_count);
