@@ -6091,6 +6091,9 @@ bool cbm_pxc_build_engine_registry(int engine, CBMArena *arena, CBMLSPDef *defs,
         return false;
     }
     out->by_engine[engine] = e->build_registry(arena, defs, def_count);
+    if (engine == cbm_pxc_engine_of_lang(CBM_LANG_PYTHON)) {
+        cbm_python_imports_answer(out->ctx, out->by_engine[engine]);
+    }
     return out->by_engine[engine] != NULL;
 }
 
