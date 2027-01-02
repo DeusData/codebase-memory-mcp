@@ -733,8 +733,8 @@ TEST(phpmw_requirement_in_another_file) {
 /* "Declared in this file" compares the module exactly (N1): the module of
  * src/Foo.php is a prefix of every class of src/Foo/Kid.php (fx/prefix). A
  * possible trait member of such a class is not drawn (php: the vendor trait's
- * m runs, Zv; main's guess stays); the control layout (fx/prefixctl) draws
- * nothing either. Positive partner: the same shape with the classes really
+ * m runs, Zv). Neither layout may guess Zt.spin on an unknown return type
+ * (#606). Positive partner: the same shape with the classes really
  * declared in the caller's file is drawn typed. */
 TEST(phpmw_same_file_is_exact) {
     static const char *kid = "<?php\nnamespace App\\Foo;\nuse Vendor\\Pkg\\V;\n"
@@ -750,19 +750,17 @@ TEST(phpmw_same_file_is_exact) {
          "class Caller { public function go(Kid $k) { return $k->m()->spin(); } }\n"},
     };
     static const PmwExpect want[] = {
-        {"Caller.go", "Zt.spin", true, false}, /* main's guess, as on main */
+        {"Caller.go", "Zt.spin", false, false},
+        {"Caller.go", "Zv.spin", false, false},
     };
-    ASSERT_EQ(pmw_check(f, 2, want, 1), 0);
+    ASSERT_EQ(pmw_check(f, 2, want, 2), 0);
     const PmwFile g[] = {
         {"src/Foo/Kid.php", kid},
         {"src/Bar.php",
          "<?php\nnamespace App;\nuse App\\Foo\\Kid;\n"
          "class Caller { public function go(Kid $k) { return $k->m()->spin(); } }\n"},
     };
-    static const PmwExpect gwant[] = {
-        {"Caller.go", "Zt.spin", false, false},
-    };
-    ASSERT_EQ(pmw_check(g, 2, gwant, 1), 0);
+    ASSERT_EQ(pmw_check(g, 2, want, 2), 0);
     static const PmwFile h[] = {
         {"src/Foo.php",
          "<?php\nnamespace App;\nuse Vendor\\Pkg\\V;\n"

@@ -7155,6 +7155,17 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
                 strcmp(ts_node_type(node), "method_call_expression") == 0) {
                 call.is_method = true;
             }
+            // PHP member calls record "<object>.<method>" and the weak-member
+            // fallback strips to the bare method name. Only a direct $this
+            // receiver names the enclosing class; in $this->factory()->m() the
+            // receiver of m is the factory result, whose type the PHP engine
+            // must supply.
+            if (ctx->language == CBM_LANG_PHP &&
+                (strcmp(ts_node_type(node), "member_call_expression") == 0 ||
+                 strcmp(ts_node_type(node), "nullsafe_member_call_expression") == 0)) {
+                TSNode obj = ts_node_child_by_field_name(node, TS_FIELD("object"));
+                call.is_method = !call_node_text_equals(ctx->source, obj, "$this");
+            }
             // Python receiver-aware guard (#1276; same intent as the Perl and
             // TS/JS flags). Flag an attribute call x.foo() whose receiver is not
             // self/cls and is not rooted in an imported name, so the

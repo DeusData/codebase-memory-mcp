@@ -18618,9 +18618,31 @@ TEST(pipeline_python_receiver_suppresses_weak_method_edge) {
     PASS();
 }
 
-/* #606: a receiver typed as an unindexed (vendor/) class must not weakly bind a
- * same-named project method. */
+/* #606: unknown and unindexed receivers must not weakly bind a same-named
+ * project method, even when the sole candidate is in the caller's file. */
 static void write_php_receiver_fixture(const char *tmp) {
+    write_temp_file(
+        tmp, "src/Service.php",
+        "<?php\nnamespace Service;\n"
+        "interface DatasetLoaderInterface { public function load($id); }\n"
+        "class LabelStore {\n"
+        "    private DatasetLoaderInterface $datasetLoader;\n"
+        "    public function loadForTrace($id) {\n"
+        "        $storage = $this->manager->getStorage('ai_eval_review_label');\n"
+        "        return $storage->load($id);\n"
+        "    }\n"
+        "    private function logStorage() { return $this->manager->getStorage('log'); }\n"
+        "    public function traceById($id) { return $this->logStorage()->load($id); }\n"
+        "    public function optionalLoad($store) { return $store?->load(1); }\n"
+        "    public function actual(DatasetLoaderInterface $loader, $id) {\n"
+        "        return $loader->load($id);\n"
+        "    }\n"
+        "    public function fromProperty() { return $this->datasetLoader->load(1); }\n"
+        "    private function loader(): DatasetLoaderInterface {\n"
+        "        return $this->datasetLoader;\n"
+        "    }\n"
+        "    public function typedChain() { return $this->loader()->load(1); }\n"
+        "}\n");
     write_temp_file(tmp, "src/Item.php",
                     "<?php\n"
                     "namespace App;\n"
@@ -18693,6 +18715,50 @@ static void write_php_receiver_fixture(const char *tmp) {
                     "        return $repository->findItem();\n"
                     "    }\n"
                     "}\n");
+    write_temp_file(tmp, "src/LoggerInterface.php",
+                    "<?php\n"
+                    "interface LoggerInterface\n"
+                    "{\n"
+                    "    public function log($msg);\n"
+                    "}\n");
+    write_temp_file(tmp, "src/LogService.php",
+                    "<?php\n"
+                    "require_once 'LoggerInterface.php';\n"
+                    "class LogService\n"
+                    "{\n"
+                    "    private $logger;\n"
+                    "    public function __construct(LoggerInterface $logger)\n"
+                    "    {\n"
+                    "        $this->logger = $logger;\n"
+                    "    }\n"
+                    "    public function emitLog($msg)\n"
+                    "    {\n"
+                    "        $this->logger->log($msg);\n"
+                    "    }\n"
+                    "}\n");
+}
+
+static int assert_php_receiver_edges(cbm_store_t *s, const char *project) {
+    ASSERT_GTE(fixture_node_count(s, project, "src/Item.php", "getUid", "Method"), 1);
+    ASSERT_FALSE(cross_file_call_exists(s, project, "vendorCall", "getUid"));
+    ASSERT_FALSE(cross_file_call_exists(s, project, "chainedVendorCall", "getUid"));
+    ASSERT_TRUE(cross_file_call_exists(s, project, "projectCall", "findItem"));
+    ASSERT_GTE(named_edge_count(s, project, "CALLS", "selfCall", "localHelper"), 1);
+
+    const char *unknown[] = {"loadForTrace", "traceById", "optionalLoad"};
+    for (size_t i = 0; i < sizeof(unknown) / sizeof(unknown[0]); i++) {
+        ASSERT_EQ(fixture_node_count(s, project, "src/Service.php", unknown[i], "Method"), 1);
+        ASSERT_EQ(named_edge_count(s, project, "CALLS", unknown[i], "load"), 0);
+    }
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "traceById", "logStorage"), 1);
+    const char *known[] = {"actual", "fromProperty", "typedChain"};
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+        ASSERT_TRUE(cross_file_call_to_owner_has_strategy(
+            s, project, known[i], "load", "DatasetLoaderInterface.load", "php_method_typed"));
+    }
+    ASSERT_TRUE(cross_file_call_to_owner_has_strategy(
+        s, project, "emitLog", "log", "LoggerInterface.log", "php_method_inherited"));
+    return 0;
 }
 
 /* Fewer than 50 files exercises pass_calls.c. */
@@ -18714,19 +18780,16 @@ TEST(pipeline_php_receiver_suppresses_weak_method_edge) {
     cbm_store_t *s = cbm_store_open_path(db_path);
     ASSERT_NOT_NULL(s);
 
-    ASSERT_GTE(fixture_node_count(s, project, "src/Item.php", "getUid", "Method"), 1);
-    ASSERT_FALSE(cross_file_call_exists(s, project, "vendorCall", "getUid"));
-    ASSERT_FALSE(cross_file_call_exists(s, project, "chainedVendorCall", "getUid"));
-    ASSERT_TRUE(cross_file_call_exists(s, project, "projectCall", "findItem"));
-    ASSERT_GTE(named_edge_count(s, project, "CALLS", "selfCall", "localHelper"), 1);
+    int rc = assert_php_receiver_edges(s, project);
 
     cbm_store_close(s);
     cbm_pipeline_free(p);
     th_rmtree(tmp);
+    ASSERT_EQ(rc, 0);
     PASS();
 }
 
-/* >= 50 files forces pass_parallel.c. */
+/* More than 50 files and multiple workers exercise pass_parallel.c. */
 TEST(pipeline_php_receiver_parallel_suppresses_weak_method_edge) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_php_par_XXXXXX");
@@ -18743,35 +18806,25 @@ TEST(pipeline_php_receiver_parallel_suppresses_weak_method_edge) {
         write_temp_file(tmp, name, body);
     }
 
-    char *old_workers = getenv("CBM_WORKERS");
-    char *saved = old_workers ? strdup(old_workers) : NULL;
-    cbm_setenv("CBM_WORKERS", "4", 1);
-
     char db_path[512];
     snprintf(db_path, sizeof(db_path), "%s/php_par.db", tmp);
+    XlangEnvSave save = xlang_env_select(true);
     cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    xlang_env_restore(&save);
     ASSERT_NOT_NULL(p);
-    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    ASSERT_EQ(run_rc, 0);
     const char *project = cbm_pipeline_project_name(p);
 
     cbm_store_t *s = cbm_store_open_path(db_path);
     ASSERT_NOT_NULL(s);
 
-    ASSERT_GTE(fixture_node_count(s, project, "src/Item.php", "getUid", "Method"), 1);
-    ASSERT_FALSE(cross_file_call_exists(s, project, "vendorCall", "getUid"));
-    ASSERT_FALSE(cross_file_call_exists(s, project, "chainedVendorCall", "getUid"));
-    ASSERT_TRUE(cross_file_call_exists(s, project, "projectCall", "findItem"));
-    ASSERT_GTE(named_edge_count(s, project, "CALLS", "selfCall", "localHelper"), 1);
+    int rc = assert_php_receiver_edges(s, project);
 
     cbm_store_close(s);
     cbm_pipeline_free(p);
-    if (saved) {
-        cbm_setenv("CBM_WORKERS", saved, 1);
-        free(saved);
-    } else {
-        cbm_unsetenv("CBM_WORKERS");
-    }
     th_rmtree(tmp);
+    ASSERT_EQ(rc, 0);
     PASS();
 }
 
@@ -62006,13 +62059,22 @@ TEST(pipeline_lsp_index_php_receiver_check_agrees_with_the_scan) {
         cbm_pipeline_lsp_index_build(&idx, &arr, NULL, NULL, false);
         bool by_index = cbm_pipeline_lsp_index_php_receiver_unindexed(&idx, &arr, &call, registry);
         bool by_scan = cbm_pipeline_php_receiver_type_unindexed(&arr, &call, registry);
-        cbm_pipeline_lsp_index_free(&idx);
         if (by_index != by_scan) {
             mismatches++;
         }
         /* With no project type every answering row says "suppress". */
-        answered += cbm_pipeline_php_receiver_type_unindexed(&arr, &call, no_types);
+        bool has_row = cbm_pipeline_php_receiver_type_unindexed(&arr, &call, no_types);
+        answered += has_row;
         suppressed += by_scan;
+        /* A non-$this method differs only when there is no receiver row. */
+        call.is_method = true;
+        bool expected = !has_row || by_scan;
+        if (cbm_pipeline_lsp_index_php_receiver_unindexed(&idx, &arr, &call, registry) !=
+                expected ||
+            cbm_pipeline_php_receiver_type_unindexed(&arr, &call, registry) != expected) {
+            mismatches++;
+        }
+        cbm_pipeline_lsp_index_free(&idx);
     }
     cbm_registry_free(registry);
     cbm_registry_free(no_types);

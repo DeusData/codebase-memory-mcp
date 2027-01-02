@@ -635,7 +635,8 @@ typedef struct {
                                          // a loop's header: f in `for x in f():` has loop_depth 1
                                          // and not this. Shares a byte to keep the record's size.
     bool is_method : 1;                  // method/member call with an UNRESOLVED receiver. Perl:
-                                         // arrow/method call ($obj->m). TS/JS/TSX: member call
+                                         // arrow/method call ($obj->m). PHP: -> or ?-> on
+                                         // anything except $this itself. TS/JS/TSX: member call
                                          // x.foo() whose receiver is not this/super. Python:
                                          // x.foo() where x is not self/cls/super() and is not
                                          // rooted in an imported name. Read by the weak-member
