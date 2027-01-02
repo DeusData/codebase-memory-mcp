@@ -730,9 +730,8 @@ static int go_field_link_uses(cbm_pipeline_ctx_t *ctx, const cbm_go_field_funcs_
     int linked = 0;
     for (int i = 0; named.set && !named.failed && i < f->count; i++) {
         const go_field_row_t *use = &f->rows[i];
-        const char *func = use->kind == GO_FIELD_USE
-                               ? go_field_func(ctx, answers, use->field, use->method)
-                               : NULL;
+        const char *func =
+            use->kind == GO_FIELD_USE ? go_field_func(ctx, answers, use->field, use->method) : NULL;
         linked += func ? go_field_link_use(ctx, use, func, &named) : 0;
     }
     cbm_ht_free(named.set);
