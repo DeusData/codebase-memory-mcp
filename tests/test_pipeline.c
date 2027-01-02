@@ -46768,24 +46768,53 @@ static const char *const cs_spelling_operators[] = {
     "??", "||", "&&", "|",  "^", "&", "==", "!=", "<", ">",
     "<=", ">=", "<<", ">>", "+", "-", "*",  "/",  "%"};
 
+/* Operators nested deeper than a type is followed: then it is unknown, and not that of the
+ * last member. `s.Size()` is a call of Node's where the type is known. */
+static const struct {
+    const char *head;
+    const char *operand;
+    int depth;
+    const char *tail;
+    const char *callee;
+} cs_spelling_depths[] = {
+    {"var s = o", " + n?.Next", 40, "; s.Size();", "Node.Node.Size"},
+    {"var s = o", " + n?.Next", 80, "; s.Size();", NULL},
+    {"var s = ", "!", 80, "n?.Next; s.Size();", NULL},
+};
+
 enum {
     CS_SPELLINGS = sizeof(cs_spellings) / sizeof(cs_spellings[0]),
     CS_SPELLING_OPERATORS = sizeof(cs_spelling_operators) / sizeof(cs_spelling_operators[0]),
-    CS_SPELLING_ROWS = CS_SPELLINGS + CS_SPELLING_OPERATORS,
-    CS_SPELLING_ROOM = 512
+    CS_SPELLING_DEPTHS = sizeof(cs_spelling_depths) / sizeof(cs_spelling_depths[0]),
+    CS_SPELLING_ROWS = CS_SPELLINGS + CS_SPELLING_OPERATORS + CS_SPELLING_DEPTHS,
+    CS_SPELLING_ROOM = 1024
 };
 
-/* Line `row` of the table, then one with each operator as receiver, value and argument. */
-static void cs_spelling_code(int row, char *out, size_t room) {
+/* Line `row` of the table, then one with each operator as receiver, value and argument, then
+ * the deep ones. Returns the call it has to have, or NULL. */
+static const char *cs_spelling_code(int row, char *out, size_t room) {
     if (row < CS_SPELLINGS) {
         snprintf(out, room, "%s", cs_spellings[row].code);
-        return;
+        return cs_spellings[row].callee;
     }
-    const char *op = cs_spelling_operators[row - CS_SPELLINGS];
-    snprintf(out, room,
-             "var s = 7 %s n?.Size(); s.Twice(); (7 %s n?.Count).Yes(); m.Num(7 %s n?.Count); "
-             "m.Say(t %s n?.Name);",
-             op, op, op, op);
+    row -= CS_SPELLINGS;
+    if (row < CS_SPELLING_OPERATORS) {
+        const char *op = cs_spelling_operators[row];
+        snprintf(out, room,
+                 "var s = 7 %s n?.Size(); s.Twice(); (7 %s n?.Count).Yes(); m.Num(7 %s n?.Count); "
+                 "m.Say(t %s n?.Name);",
+                 op, op, op, op);
+        return "Node.Node.Size";
+    }
+    row -= CS_SPELLING_OPERATORS;
+    snprintf(out, room, "%s", cs_spelling_depths[row].head);
+    for (int i = 0; i < cs_spelling_depths[row].depth; i++) {
+        size_t at = strlen(out);
+        snprintf(out + at, room - at, "%s", cs_spelling_depths[row].operand);
+    }
+    size_t at = strlen(out);
+    snprintf(out + at, room - at, "%s", cs_spelling_depths[row].tail);
+    return cs_spelling_depths[row].callee;
 }
 
 static void cs_spelling_plain(char *code) {
@@ -46807,8 +46836,7 @@ static void cs_probe_spellings(cbm_store_t *s, const char *proj, bool *out) {
     *out = true;
     for (int row = 0; row < CS_SPELLING_ROWS; row++) {
         char code[CS_SPELLING_ROOM];
-        cs_spelling_code(row, code, sizeof(code));
-        const char *wanted = row < CS_SPELLINGS ? cs_spellings[row].callee : "Node.Node.Size";
+        const char *wanted = cs_spelling_code(row, code, sizeof(code));
         bool met = false;
         for (size_t c = 0; c < sizeof(callees) / sizeof(callees[0]); c++) {
             char with[CBM_SZ_64];
@@ -46862,7 +46890,7 @@ TEST(pipeline_csharp_null_conditional_is_read_as_the_plain_spelling) {
     size_t at = strlen(use);
     for (int i = 0; i < CS_SPELLING_ROWS * 2; i++) {
         char code[CS_SPELLING_ROOM];
-        cs_spelling_code(i / 2, code, sizeof(code));
+        (void)cs_spelling_code(i / 2, code, sizeof(code));
         if (i % 2) {
             cs_spelling_plain(code);
         }
