@@ -3259,9 +3259,12 @@ typedef struct cbm_go_field_base {
 
 cbm_go_field_funcs_t *cbm_go_field_funcs_new(void);
 void cbm_go_field_funcs_free(cbm_go_field_funcs_t *f);
-/* One Go file's rows, once its calls are resolved; any thread. */
+/* One Go file's rows, once its calls are resolved; any thread. The import map
+ * (local name -> package) finds the structs of a file that no run over the
+ * project has read; NULL where each file has one. */
 void cbm_go_field_funcs_collect(cbm_go_field_funcs_t *f, const char *rel,
-                                const CBMFileResult *result);
+                                const CBMFileResult *result, const char **imp_keys,
+                                const char **imp_vals, int imp_count);
 /* Join ctx->go_field_funcs over the project and free it. */
 void cbm_pipeline_go_field_funcs_link(cbm_pipeline_ctx_t *ctx);
 /* What the store holds of them, read before the purge of `paths`; 0, or -1 on

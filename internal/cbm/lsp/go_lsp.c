@@ -1942,10 +1942,18 @@ static bool go_may_hold_func(GoLSPContext *ctx, const CBMType *type) {
     return !rt || (!rt->is_interface && !(rt->field_names && rt->field_names[0]));
 }
 
+/* The text of a func type written out in another file (`func(w http.Resp...`),
+ * which the project's registry has as a named type; NULL for another type. */
+static const char *go_func_type_text(const CBMType *type) {
+    const char *qn = type && type->kind == CBM_TYPE_NAMED ? type->data.named.qualified_name : NULL;
+    const char *text = qn ? strstr(qn, ".func(") : NULL;
+    return text ? text + 1 : NULL;
+}
+
 /* True for a type that names a handler: a func type, or one called Endpoint
  * (go-kit), Handler or HandlerFunc. */
 static bool go_is_handler_type(const CBMType *type) {
-    if (type->kind == CBM_TYPE_FUNC) {
+    if (type->kind == CBM_TYPE_FUNC || go_func_type_text(type)) {
         return true;
     }
     if (type->kind != CBM_TYPE_NAMED || !type->data.named.qualified_name) {
@@ -2145,6 +2153,9 @@ static void go_note_literal_sets(GoLSPContext *ctx, const CBMType *type, TSNode 
                           : type_kind == CBM_TYPE_MAP ? type->data.map.value
                                                       : NULL;
     const CBMRegisteredType *rt = go_struct_of(ctx, type);
+    /* a struct the registry lacks, or another type: only the project tells */
+    bool unknown = !rt && type_kind == CBM_TYPE_NAMED;
+    bool noted = false;
     uint32_t count = 0;
     TSNode *items = cbm_lsp_collect_named_children(ctx->arena, body, &count);
     const char **next_field = rt ? rt->field_names : NULL; /* of an element without a key */
@@ -2185,9 +2196,15 @@ static void go_note_literal_sets(GoLSPContext *ctx, const CBMType *type, TSNode 
             } else {
                 go_note_unowned_set(ctx, name, value, value);
             }
+            if (unknown && !keyed && !noted && go_value_may_be_func(ctx, value)) {
+                go_emit_field_func(ctx, CBM_RESOLVED_FIELD_FUNC_SET, CBM_GO_UNREAD_STRUCT,
+                                   type->data.named.qualified_name, NULL, body);
+                noted = true;
+            }
         }
         if (strcmp(ts_node_type(value), "literal_value") == 0) {
-            go_note_literal_sets(ctx, elem ? elem : field_type, value, depth + 1);
+            const CBMType *inner = elem ? elem : field_type;
+            go_note_literal_sets(ctx, !inner && unknown ? type : inner, value, depth + 1);
         }
     }
 }
@@ -2261,7 +2278,29 @@ static void go_note_field_sets_at(GoLSPContext *ctx, TSNode node, const char *ki
     }
 }
 
-/* `x.f(...)` calls the function in f, `g(x.f)` hands it on. */
+/* True for an argument beside a handler that is a handler itself. A func type
+ * is one when it takes a ResponseWriter first: `newServer(e.List, decode, encode)`. */
+static bool go_is_second_handler(const CBMType *other) {
+    if (!other) {
+        return false;
+    }
+    const char *text = go_func_type_text(other);
+    if (text) {
+        const char *writer = strstr(text, "http.ResponseWriter");
+        return writer && strcspn(text, ",)") > (size_t)(writer - text);
+    }
+    if (other->kind != CBM_TYPE_FUNC) {
+        return go_is_handler_type(other);
+    }
+    const CBMType *const *params = other->data.func.param_types;
+    const CBMType *first = params ? params[0] : NULL;
+    const char *name =
+        first && first->kind == CBM_TYPE_NAMED ? first->data.named.qualified_name : NULL;
+    return name && strcmp(name, "net/http.ResponseWriter") == 0;
+}
+
+/* `x.f(...)` calls the function in f, `g(x.f)` hands it on, unless g is given
+ * another handler too. */
 static void go_note_field_uses_at(GoLSPContext *ctx, TSNode call) {
     const CBMType *field_type = NULL;
     TSNode fn = ts_node_child_by_field_name(call, "function", 8);
@@ -2282,7 +2321,11 @@ static void go_note_field_uses_at(GoLSPContext *ctx, TSNode call) {
             continue;
         }
         const char *field_qn = go_selector_field(ctx, arg, &field_type);
-        if (field_qn && go_is_handler_type(field_type)) {
+        bool only = field_qn && go_is_handler_type(field_type);
+        for (uint32_t k = 0; only && k < count; k++) {
+            only = k == i || !go_is_second_handler(go_eval_expr_type(ctx, given[k]));
+        }
+        if (only) {
             go_emit_field_func(ctx, CBM_RESOLVED_FIELD_FUNC_USE, "lsp_field_argument", field_qn,
                                NULL, arg);
         }
@@ -3558,7 +3601,7 @@ void cbm_run_go_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
                     } else if (!ts_node_is_null(fname) && !ts_node_is_null(ftype)) {
                         // Named field: name + type
                         char *fn = cbm_node_text(arena, fname, source);
-                        if (fn && fn[0]) {
+                        if (fn && fn[0] && strcmp(fn, "_") != 0) {
                             fld_names[fld_count] = fn;
                             fld_types[fld_count] = go_parse_type_node(&tmp_ctx, ftype);
                             fld_count++;
@@ -3576,6 +3619,8 @@ void cbm_run_go_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
                             arr[ei] = embeds[ei];
                         arr[embed_count] = NULL;
                         reg.types[ti].embedded_types = arr;
+                        /* read as the project's registry, which has them last */
+                        reg.types[ti].fields_unordered = true;
                     }
                     if (fld_count > 0) {
                         const char **names = (const char **)cbm_arena_alloc(

@@ -2048,7 +2048,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         }
 
         if (files[i].language == CBM_LANG_GO) {
-            cbm_go_field_funcs_collect(ctx->go_field_funcs, rel, result);
+            cbm_go_field_funcs_collect(ctx->go_field_funcs, rel, result, NULL, NULL, 0);
         }
         if (result->calls.count == 0) {
             cbm_pipeline_record_unresolved_calls(ctx->pipeline, rel, result, NULL);

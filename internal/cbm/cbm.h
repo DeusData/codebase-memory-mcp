@@ -1155,7 +1155,10 @@ typedef enum {
      * when the value names none. The name of the field alone when its struct is
      * not known (strategy "lsp_unowned_field"): it may be any field so named.
      * Strategy CBM_GO_UNREAD_FIELD: a literal or a conversion gives the field a
-     * value that the registry at hand cannot tell. */
+     * value that the registry at hand cannot tell. Strategy CBM_GO_UNREAD_STRUCT:
+     * callee_qn is a struct, not a field: a literal without keys gives its fields
+     * values, and the struct is not known. Its package is an import path then, or
+     * the file's own. */
     CBM_RESOLVED_FIELD_FUNC_SET,
     /* Go: the function held in the field callee_qn is called at this site
      * (strategy "lsp_field_call") or passed on as an argument
@@ -1164,6 +1167,7 @@ typedef enum {
 } CBMResolvedKind;
 
 #define CBM_GO_UNREAD_FIELD "lsp_unread_field"
+#define CBM_GO_UNREAD_STRUCT "lsp_unread_struct"
 
 /* Strategy of a row whose callee_qn is a method of a Python gRPC client,
  * "...cart_pb2_grpc.CartServiceStub.GetCart". No node has that QN: the row

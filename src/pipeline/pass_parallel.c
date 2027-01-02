@@ -5759,7 +5759,8 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         resolve_file_calls(rc, ws, result, rel, module_qn, call_keys, call_vals, call_count, lang,
                            &php_vendor, evidence);
         if (lang == CBM_LANG_GO && rc->pctx) {
-            cbm_go_field_funcs_collect(rc->pctx->go_field_funcs, rel, result);
+            cbm_go_field_funcs_collect(rc->pctx->go_field_funcs, rel, result, imp_keys, imp_vals,
+                                       imp_count);
         }
         if (own_calls_map) {
             pp_registry_caches_restart(result, imp_keys, imp_vals, imp_count);
