@@ -4594,6 +4594,22 @@ void cbm_store_clear_file_hash(cbm_file_hash_t *hash) {
     memset(hash, 0, sizeof(*hash));
 }
 
+bool cbm_store_has_file(cbm_store_t *s, const char *project, const char *glob) {
+    sqlite3_stmt *stmt = NULL;
+    if (!s || !s->db || !project || !glob ||
+        sqlite3_prepare_v2(s->db,
+                           "SELECT 1 FROM file_hashes WHERE project = ?1 AND rel_path GLOB ?2 "
+                           "LIMIT 1;",
+                           CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        return false;
+    }
+    bind_text(stmt, SKIP_ONE, project);
+    bind_text(stmt, ST_COL_2, glob);
+    bool found = sqlite3_step(stmt) == SQLITE_ROW;
+    sqlite3_finalize(stmt);
+    return found;
+}
+
 int cbm_store_get_file_hash(cbm_store_t *s, const char *project, const char *rel_path,
                             cbm_file_hash_t *out) {
     if (!out) {

@@ -358,7 +358,7 @@ static int semantic_manifest_add_python_env(semantic_manifest_builder_t *builder
     if (cbm_pipeline_frozen_checkpoint(builder->frozen)) {
         return CBM_NOT_FOUND;
     }
-    return cbm_py_env_digest(repo_path, files, file_count, digest)
+    return cbm_py_env_digest(repo_path, files, file_count, digest, NULL, 0)
                ? semantic_manifest_add_digest(builder, project, CBM_SEMANTIC_INPUT_PYTHON_ENV,
                                               digest, 0, 0)
                : 0;

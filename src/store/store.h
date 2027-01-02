@@ -822,6 +822,9 @@ int cbm_store_get_file_hashes(cbm_store_t *s, const char *project, cbm_file_hash
 int cbm_store_get_file_hash(cbm_store_t *s, const char *project, const char *rel_path,
                             cbm_file_hash_t *out);
 
+/* Whether an indexed file's path matches `glob` ("*.py", case-sensitive). */
+bool cbm_store_has_file(cbm_store_t *s, const char *project, const char *glob);
+
 /* Free heap-owned fields in one exact file-hash record and zero it. */
 void cbm_store_clear_file_hash(cbm_file_hash_t *hash);
 

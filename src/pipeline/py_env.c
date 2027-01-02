@@ -247,12 +247,29 @@ static void py_env_hash_file(cbm_sha256_ctx *sha, const char *name, const char *
     }
 }
 
+/* Add an environment to the line a reader gets: ".venv, Python 3.13, 24 packages".
+ * `rel`: its site-packages below the root, "/.venv/lib/python3.13/site-packages". */
+static void py_env_describe(char *text, size_t size, const char *rel, int packages) {
+    static const char unix_lib[] = "/lib/python";
+    size_t len = strlen(text);
+    const char *lib = strstr(rel, unix_lib);
+    const char *version = lib ? lib + sizeof(unix_lib) - 1 : "";
+    const char *env_end = lib ? lib : strstr(rel, "/Lib/");
+    rel += *rel == '/';
+    snprintf(text + len, size - len, "%s%.*s%s%.*s, %d package%s", len ? "; " : "",
+             env_end ? (int)(env_end - rel) : (int)strlen(rel), rel, lib ? ", Python " : "",
+             (int)strcspn(version, "/"), version, packages, packages == 1 ? "" : "s");
+}
+
 bool cbm_py_env_digest(const char *repo_path, const cbm_file_info_t *files, int file_count,
-                       char out[CBM_SHA256_HEX_LEN + 1]) {
+                       char out[CBM_SHA256_HEX_LEN + 1], char *text, size_t text_size) {
     static const char domain[] = "cbm-python-environment-v1";
     bool python = false;
     for (int i = 0; i < file_count && !python; i++) {
         python = files[i].language == CBM_LANG_PYTHON;
+    }
+    if (text) {
+        text[0] = '\0';
     }
     char root[PY_ENV_PATH];
     if (!python || !repo_path || !cbm_canonical_path(repo_path, root, sizeof(root))) {
@@ -270,6 +287,7 @@ bool cbm_py_env_digest(const char *repo_path, const cbm_file_info_t *files, int 
         const char *rel = strncmp(e.sites[i], root, own) == 0 ? e.sites[i] + own : "";
         cbm_sha256_update(&sha, rel, strlen(rel) + 1);
         int count = 0;
+        int packages = 0;
         const char **names = py_env_list(&e, e.sites[i], &count);
         for (int k = 0; k < count; k++) {
             if (strcmp(names[k], "__pycache__") == 0) {
@@ -281,6 +299,7 @@ bool cbm_py_env_digest(const char *repo_path, const cbm_file_info_t *files, int 
             if (len <= tail || strcmp(names[k] + len - tail, ".dist-info") != 0) {
                 continue;
             }
+            packages++;
             int64_t size = 0;
             const char *dir = cbm_arena_sprintf(&e.arena, "%s/%s", e.sites[i], names[k]);
             const char *origin = dir ? cbm_arena_sprintf(&e.arena, "%s/direct_url.json", dir) : "";
@@ -288,6 +307,9 @@ bool cbm_py_env_digest(const char *repo_path, const cbm_file_info_t *files, int 
             if (record && py_env_is_file(origin, &size)) {
                 py_env_hash_file(&sha, "RECORD", record);
             }
+        }
+        if (text) {
+            py_env_describe(text, text_size, rel, packages);
         }
     }
     uint8_t digest[CBM_SHA256_DIGEST_LEN];

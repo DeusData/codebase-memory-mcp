@@ -44,8 +44,9 @@ void cbm_py_env_add_defs(const cbm_pipeline_ctx_t *ctx, CBMArena *arena, CBMFile
  * in their site-packages (a distribution's has its version), and the file list of
  * a distribution installed from a directory or a repository, whose version may
  * stay. No times and no absolute paths: equal environments of two machines have
- * one digest. False: the project has no environment. */
+ * one digest. `text` (nullable) gets a line for a reader, ".venv, Python 3.13, 24
+ * packages". False: the project has no environment. */
 bool cbm_py_env_digest(const char *repo_path, const cbm_file_info_t *files, int file_count,
-                       char out[CBM_SHA256_HEX_LEN + 1]);
+                       char out[CBM_SHA256_HEX_LEN + 1], char *text, size_t text_size);
 
 #endif

@@ -98,6 +98,7 @@ enum {
 #include "foundation/dump_verify.h"
 #include "foundation/compat_regex.h"
 #include "pipeline/artifact.h"
+#include "pipeline/py_env.h"
 
 #ifdef _WIN32
 #include "foundation/win_utf8.h"
@@ -9595,6 +9596,51 @@ void cbm_mcp_index_attempt_recover_abandoned(void) {
     cbm_closedir(status_directory);
 }
 
+/* Of a Python project: which environment the types of its libraries come from, and
+ * whether the index has read the one that is there now. Nothing in the graph says
+ * that calls are missing or guessed for want of one. */
+static void add_python_libraries_json(yyjson_mut_doc *doc, yyjson_mut_val *root, cbm_store_t *store,
+                                      const char *project, const char *root_path) {
+    if (!root_path || !cbm_is_dir(root_path) || !cbm_store_has_file(store, project, "*.py")) {
+        return;
+    }
+    /* what the digest of the run looked at: a Python file, each pyproject.toml */
+    cbm_node_t *nodes = NULL;
+    int count = 0;
+    (void)cbm_store_find_nodes_by_name(store, project, "pyproject.toml", &nodes, &count);
+    cbm_file_info_t *files =
+        cbm_calloc(CBM_MEM_CLASS_OTHER, ((size_t)count + SKIP_ONE) * sizeof(*files));
+    if (files) {
+        files[0].rel_path = "";
+        files[0].language = CBM_LANG_PYTHON;
+        for (int i = 0; i < count; i++) {
+            files[i + SKIP_ONE].rel_path = (char *)nodes[i].file_path;
+        }
+        char digest[CBM_SHA256_HEX_LEN + SKIP_ONE];
+        char line[CBM_SZ_1K];
+        bool there =
+            cbm_py_env_digest(root_path, files, count + SKIP_ONE, digest, line, sizeof(line));
+        cbm_file_hash_t row = {0};
+        bool read = cbm_store_get_file_hash(store, project, CBM_SEMANTIC_INPUT_PYTHON_ENV, &row) ==
+                    CBM_STORE_OK;
+        const char *note = "";
+        if (!there) {
+            (void)snprintf(line, sizeof(line), "none found");
+            note = read ? "; the index was built with one that is gone, index again"
+                        : "; calls through library types may be missing or guessed. Create a "
+                          "virtual environment in the project and index again";
+        } else if (!read || strcmp(row.sha256, digest) != 0) {
+            note = "; not what the index was built with, index again";
+        }
+        size_t len = strlen(line);
+        (void)snprintf(line + len, sizeof(line) - len, "%s", note);
+        yyjson_mut_obj_add_strcpy(doc, root, "python_libraries", line);
+        cbm_store_clear_file_hash(&row);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, files);
+    cbm_store_free_nodes(nodes, count);
+}
+
 static char *handle_index_status(cbm_mcp_server_t *srv, const char *args) {
     char *project = get_project_arg(args);
     cbm_store_t *store = resolve_store(srv, project);
@@ -9672,6 +9718,7 @@ static char *handle_index_status(cbm_mcp_server_t *srv, const char *args) {
                                          proj_info.indexed_at);
             }
             (void)cbm_mcp_index_attempt_add_status(doc, root, project);
+            add_python_libraries_json(doc, root, store, project, proj_info.root_path);
         }
         add_coverage_report(doc, root, store, project, have_proj_info ? proj_info.indexed_at : NULL,
                             coverage_samples);

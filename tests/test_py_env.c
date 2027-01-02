@@ -6,6 +6,7 @@
 #include "test_helpers.h"
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
+#include "mcp/mcp.h"
 #include "pipeline/pipeline.h"
 #include "pipeline/py_env.h"
 #include "store/store.h"
@@ -499,7 +500,7 @@ static void pe_digest(const pe_file_t *files, int count, char out[CBM_SHA256_HEX
     if (root) {
         const cbm_file_info_t source = {.rel_path = "app/use.py", .language = CBM_LANG_PYTHON};
         pe_write(root, files, count);
-        if (!cbm_py_env_digest(root, &source, 1, out)) {
+        if (!cbm_py_env_digest(root, &source, 1, out, NULL, 0)) {
             out[0] = '\0';
         }
         th_rmtree(root);
@@ -553,6 +554,89 @@ TEST(py_env_version_in_use) {
     PE_CHECK(files, "app.models.Team.save", NULL);
 }
 
+/* Index `root` when asked to, then whether index_status says `line` of its libraries. */
+static bool pe_status(const char *root, bool index, const char *line) {
+    cbm_pipeline_t *p = cbm_pipeline_new(root, NULL, CBM_MODE_FULL);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    bool ok = p && srv && (!index || cbm_pipeline_run(p) == 0);
+    if (ok) {
+        char args[512];
+        char want[512];
+        snprintf(args, sizeof(args), "{\"project\":\"%s\",\"format\":\"tree\"}",
+                 cbm_pipeline_project_name(p));
+        snprintf(want, sizeof(want), line ? "python_libraries: \\\"%s\\\"" : "python_libraries",
+                 line);
+        char *said = cbm_mcp_handle_tool(srv, "index_status", args);
+        ok = said && strstr(said, "root_path") && (strstr(said, want) != NULL) == (line != NULL);
+        if (!ok) {
+            printf("  [py env] want %s\n  got %s\n", want, said ? said : "nothing");
+        }
+        free(said);
+    }
+    cbm_mcp_server_free(srv);
+    cbm_pipeline_free(p);
+    return ok;
+}
+
+/* index_status names the environment, and says when the index has not read the one
+ * that is there now. A project without Python has no such line. */
+TEST(py_env_in_index_status) {
+#define PE_NONE                                                                    \
+    "none found; calls through library types may be missing or guessed. Create a " \
+    "virtual environment in the project and index again"
+#define PE_OTHER "; not what the index was built with, index again"
+#define PE_INNER "srv/.venv/lib/python3.12/site-packages/lib1-1.0.dist-info/METADATA"
+    static const pe_file_t use = {"app/use.py", "def run():\n    return 1\n"};
+    static const pe_file_t inner = {"srv/pyproject.toml", "[project]\nname = \"srv\"\n"};
+    static const pe_file_t env[] = {{"srv/.venv/pyvenv.cfg", "version = 3.12.1\n"},
+                                    {PE_INNER, "Name: lib1\n"}};
+    static const pe_file_t more = {
+        "srv/.venv/lib/python3.12/site-packages/lib2-1.0.dist-info/METADATA", "Name: lib2\n"};
+    static const pe_file_t other = {"main.go", "package main\n\nfunc main() {}\n"};
+    char *tmp = th_mktempdir("cbm_pyenv_status");
+    ASSERT_NOT_NULL(tmp);
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s", tmp);
+    char root[600];
+    char go[600];
+    char cache[600];
+    snprintf(root, sizeof(root), "%s/project", dir);
+    snprintf(go, sizeof(go), "%s/go", dir);
+    snprintf(cache, sizeof(cache), "%s/cache", dir);
+    const char *old = getenv("CBM_CACHE_DIR");
+    char *saved = old ? strdup(old) : NULL;
+    bool ready = th_mkdir_p(cache) == 0;
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+    pe_write(root, &use, 1);
+    pe_write(root, &inner, 1);
+    pe_write(go, &other, 1);
+    bool none = pe_status(root, true, PE_NONE);
+    pe_write(root, env, 2);
+    bool made = pe_status(root, false, "srv/.venv, Python 3.12, 1 package" PE_OTHER);
+    bool read = pe_status(root, true, "srv/.venv, Python 3.12, 1 package");
+    pe_write(root, &more, 1);
+    bool added = pe_status(root, false, "srv/.venv, Python 3.12, 2 packages" PE_OTHER);
+    (void)th_rmtree(TH_PATH(root, "srv/.venv"));
+    bool gone = pe_status(root, false,
+                          "none found; the index was built with one that is gone, index again");
+    bool no_python = pe_status(go, true, NULL);
+    if (saved) {
+        cbm_setenv("CBM_CACHE_DIR", saved, 1);
+    } else {
+        cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    free(saved);
+    th_rmtree(dir);
+    ASSERT_TRUE(ready);
+    ASSERT_TRUE(none);
+    ASSERT_TRUE(made);
+    ASSERT_TRUE(read);
+    ASSERT_TRUE(added);
+    ASSERT_TRUE(gone);
+    ASSERT_TRUE(no_python);
+    PASS();
+}
+
 SUITE(py_env) {
     RUN_TEST(py_env_library_method_is_no_project_method);
     RUN_TEST(py_env_inherited_library_method);
@@ -591,4 +675,5 @@ SUITE(py_env) {
     RUN_TEST(py_env_message_library_call);
     RUN_TEST(py_env_digest_is_of_the_content);
     RUN_TEST(py_env_version_in_use);
+    RUN_TEST(py_env_in_index_status);
 }
