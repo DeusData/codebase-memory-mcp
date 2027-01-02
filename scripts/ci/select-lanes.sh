@@ -23,9 +23,9 @@
 #          N or the list at the 3000-file API cap, means truncated -> full.
 #          --base REV: compare Makefile.cbm and tests/test_main.c at REV and
 #          HEAD (git, this checkout). An edit that only adds or removes
-#          entries of a source list, or plain suite registrations, then counts
-#          as a change to the listed files, or to a test; a newly listed file
-#          also keeps license-gate. An entry must fit its list (tests/ in a
+#          entries of a source list, or only adds plain suite registrations,
+#          then counts as a change to the listed files, or to a test; a newly
+#          listed file also keeps license-gate. An entry must fit its list (tests/ in a
 #          TEST_* list, src/ or internal/cbm/ elsewhere), and a list with a
 #          function call cannot change this way. Any other edit, and a
 #          comparison that cannot be made, still runs everything.
@@ -515,13 +515,15 @@ def calls_function(entries):
 
 def source_lists(text):
     """(every logical line, a source list reduced to its name; the name and the
-    entries of each list)."""
+    entries of each list). A continuation separates entries inside a list only:
+    the shell drops one in a recipe without leaving a space, so elsewhere it
+    stays apart from a space as a NUL."""
     lines, lists = [], []
-    for line in re.sub(r"\\\n", " ", text).split("\n"):
+    for line in re.sub(r"\\\n", "\0", text).split("\n"):
         m = SOURCE_LIST.fullmatch(line)
         if m and "#" not in line:
             lines.append(("list", m.group(1)))
-            lists.append((m.group(1), [e for e in re.split(r"[ \t]+", m.group(2)) if e]))
+            lists.append((m.group(1), [e for e in re.split(r"[ \t\0]+", m.group(2)) if e]))
         else:
             lines.append(line)
     return lines, lists
@@ -529,6 +531,8 @@ def source_lists(text):
 
 def listed_sources(old, new):
     """(the files Makefile.cbm's source lists gained or lost, those gained)."""
+    if "\0" in old + new:   # it would pass for a continuation
+        return None
     (old_lines, old_lists), (new_lines, new_lists) = source_lists(old), source_lists(new)
     if old_lines != new_lines:
         return None
@@ -562,16 +566,17 @@ def suite_lines(text):
 
 
 def registered_suites(old, new):
-    """(the registrations tests/test_main.c gained or lost, no new files)."""
-    (before, old_follows), (after, new_follows) = suite_lines(old), suite_lines(new)
+    """(the registrations tests/test_main.c gained, no new files). A removed or
+    renamed suite is None: the TSan and MSan lanes name suites by hand, so they
+    have to run."""
+    (before, _), (after, new_follows) = suite_lines(old), suite_lines(new)
     changed = entry_changes(before, after)
-    if changed is None or not changed <= old_follows | new_follows:
+    if changed is None or set(before) - set(after) or not changed <= new_follows:
         return None
-    # Without the gained and lost lines both versions must be the same text, so
-    # every unchanged suite stays where it was: inside or outside an #if, and
-    # before or behind the end of the list.
-    if [line for line in old.split("\n") if line not in changed] != \
-            [line for line in new.split("\n") if line not in changed]:
+    # Without the gained lines the new version must be the old text, so every
+    # unchanged suite stays where it was: inside or outside an #if, and before
+    # or behind the end of the list.
+    if old.split("\n") != [line for line in new.split("\n") if line not in changed]:
         return None
     return changed, set()
 
