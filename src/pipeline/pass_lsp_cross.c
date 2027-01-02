@@ -6796,6 +6796,10 @@ typedef struct {
     const char *package_key;
 } pxc_kt_package_values_t;
 static bool pxc_kt_package_value(const void *ud, const char *name);
+static const char **pxc_py_written_imports(const CBMModuleDefIndex *idx, const CBMLSPDef *all_defs,
+                                           const CBMFileResult *result, const char *module_qn,
+                                           const char **keys, const char **vals, int count,
+                                           CBMArena *scratch);
 
 void cbm_pxc_dispatch_file_with_php_bindings(
     CBMLanguage lang, CBMFileResult *result, const char *source, int source_len, const char *rel,
@@ -6812,6 +6816,14 @@ void cbm_pxc_dispatch_file_with_php_bindings(
     }
     if (!result) {
         return;
+    }
+    CBMArena written_arena;
+    memset(&written_arena, 0, sizeof(written_arena));
+    bool written_live = lang == CBM_LANG_PYTHON && module_def_index && def_module;
+    if (written_live) {
+        cbm_arena_init_lazy(&written_arena, CBM_SZ_4K);
+        imp_vals = pxc_py_written_imports(module_def_index, all_defs, result, def_module, imp_keys,
+                                          imp_vals, imp_count, &written_arena);
     }
     const pxc_engine_t *e = pxc_engine_for(lang);
     pxc_file_t f = {.lang = lang,
@@ -6882,6 +6894,9 @@ void cbm_pxc_dispatch_file_with_php_bindings(
         if (owns_tree) {
             cbm_free_tree_ptr(f.tree);
         }
+        if (written_live) {
+            cbm_arena_destroy(&written_arena);
+        }
         return;
     }
     /* Fallback: gopls per-file filter + per-file registry build. An engine
@@ -6926,6 +6941,9 @@ void cbm_pxc_dispatch_file_with_php_bindings(
     }
     if (owns_tree) {
         cbm_free_tree_ptr(f.tree);
+    }
+    if (written_live) {
+        cbm_arena_destroy(&written_arena);
     }
 }
 
@@ -7824,6 +7842,59 @@ static const pxc_module_entry_t *pxc_py_spec_entry(const CBMModuleDefIndex *idx,
             return e;
     }
     return NULL;
+}
+
+/* Whether `qn` ends in the dotted `tail` of `len` bytes, at a segment boundary. */
+static bool pxc_qn_ends_in(const char *qn, const char *tail, size_t len) {
+    size_t qn_len = strlen(qn);
+    return qn_len > len && qn[qn_len - len - 1] == '.' && memcmp(qn + qn_len - len, tail, len) == 0;
+}
+
+/* The values of a Python file's import map for the type walk. The IMPORTS edge
+ * of `from .via import Client` may lead past via.py, to the class that via.py
+ * imports itself (P.impl.Client), or by its name to another Client. Such a value
+ * is replaced by the name as written, P.via.Client: the walk asks that module what
+ * the name is there (its own definition or the one it hands on), and the per-file
+ * selection takes the module in. Without the module in the project the value
+ * stays. Returns `vals` when nothing is replaced. */
+static const char **pxc_py_written_imports(const CBMModuleDefIndex *idx, const CBMLSPDef *all_defs,
+                                           const CBMFileResult *result, const char *module_qn,
+                                           const char **keys, const char **vals, int count,
+                                           CBMArena *scratch) {
+    const char **out = vals;
+    for (int i = 0; i < count; i++) {
+        const char *path =
+            keys[i] && vals[i] ? pxc_unique_import_path(result, keys[i], NULL) : NULL;
+        const char *names = path ? path + strspn(path, ".") : NULL;
+        const char *dot = names ? strrchr(names, '.') : NULL;
+        if (!dot || pxc_python_binds_root(path, keys[i]) ||
+            pxc_qn_ends_in(vals[i], names, strlen(names)) ||
+            pxc_qn_ends_in(vals[i], names, (size_t)(dot - names))) {
+            continue;
+        }
+        const char *spec = cbm_arena_strndup(scratch, path, (size_t)(dot - path));
+        const pxc_module_entry_t *e = spec ? pxc_py_spec_entry(idx, module_qn, spec, NULL) : NULL;
+        if (!e && spec && names == path) { /* a test outside of src/: as the target has it */
+            e = pxc_py_spec_entry(idx, vals[i], spec, NULL);
+        }
+        const char *module = e && e->count > 0 ? all_defs[e->indices[0]].def_module_qn : NULL;
+        const char *written =
+            module ? cbm_arena_sprintf(scratch, "%.*s%s", (int)cbm_fqn_symbol_scope_len(module),
+                                       module, dot)
+                   : NULL;
+        if (!written) {
+            continue;
+        }
+        if (out == vals) {
+            out = (const char **)cbm_arena_alloc(scratch, (size_t)count * sizeof(*out));
+            if (!out) {
+                return vals;
+            }
+            memcpy(out, vals, (size_t)count * sizeof(*out));
+        }
+        out[i] = written;
+    }
+    return out;
 }
 
 /* The declared-package entry of a JVM QN in the namespace form (a JVM row's
