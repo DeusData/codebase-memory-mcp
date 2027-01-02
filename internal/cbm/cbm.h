@@ -241,9 +241,10 @@ typedef struct {
     const char **param_types;           // NULL-terminated array (NULL if none)
     const char **signature_param_types; // ordered internal signature types; "?" means unknown
     int signature_param_count;          // number of entries in signature_param_types
-    /* Kotlin: one mark per signature_param_types entry, 'p' a plain parameter,
-     * 'd' one with a default value, 'v' a vararg; NULL when every entry is
-     * plain (and for every other language). */
+    /* Kotlin and C#: one mark per signature_param_types entry, 'p' a plain
+     * parameter, 'd' one with a default value, 'v' a vararg (C# `params`), '?'
+     * in front when how many C# parameters there are is not known; NULL when every entry is plain
+     * (and for every other language). */
     const char *signature_param_marks;
     const char **return_types; // NULL-terminated array (NULL if none)
     const char *route_path;    // HTTP route path from decorator (e.g., "/api/users") or NULL
@@ -260,6 +261,7 @@ typedef struct {
     int max_access_depth;     // deepest chained member/subscript access (a.b.c.d)
     int linear_scan_in_loop;  // count of linear-scan calls (find/contains/indexOf) inside loops
     int alloc_in_loop;        // count of allocation/append calls inside loops
+    int orm_call_in_loop;     // count of ORM query calls inside loop bodies (N+1 queries)
     bool recursion_in_loop;   // a self-call occurs inside a loop body
     bool unguarded_recursion; // recursive with no self-call guarded by a conditional
     int lines;                // body line count
@@ -380,7 +382,10 @@ typedef struct CBMDefTypeFacts {
     /* Go: the type a package-level `var`/`const` declares, or the type its
      * single initializer spells (`T{}` is T, `&T{}` and `new(T)` are *T, a
      * const block's bare spec repeats the previous one's): the Variable's
-     * type in the cross-file LSP (go_lsp.c, package-level values). */
+     * type in the cross-file LSP (go_lsp.c, package-level values).
+     * Python: the annotation of a module's variable, or what the call that makes
+     * its value names, with "()" after it (`cart = Cart()` is "Cart()"), if no
+     * other statement binds the variable (py_lsp.c, py_register_value). */
     const char *value_type;
     /* Go: the types a struct or an interface embeds, '|'-joined as written
      * ("logging.LogHolder|*Base"): the cross-file LSP promotes their members
@@ -565,6 +570,32 @@ typedef struct {
  * mix with letters outside backquotes), so no other definition spells it. */
 #define CBM_SCALA_OBJECT_QN_SUFFIX "#object"
 
+/* The qualified name of a function that is a member of a JS/TS object literal
+ * (`{ run() {} }`, `{ run: () => {} }`) is `<scope QN>.<name>`, the scope being
+ * the module or a namespace, whatever object it stands in. Where several of one
+ * file share it, the last in the file keeps it and the n-th of the others is
+ * `<scope QN>.<name>#callback<n>`, counted from 1 in file order over all script
+ * blocks of a page: an ordinal, not a line, so moving lines above renames
+ * nothing. `name` and label stay, and the node carries CBM_PROP_TYPED_ONLY, so
+ * every lookup by name answers as if the last were the only one. The calls,
+ * references and writes in its body are its own.
+ *
+ * Limits: a declaration of that name in the same scope (`function run() {}`)
+ * shares the plain name with the last member, and the two are one node. A call
+ * to a member by its object (`one.run()`) is linked to the last member of that
+ * name.
+ *
+ * The TypeScript engine names the caller in each of these bodies by the shared
+ * name. Such a row belongs to a call or reference only at its exact source
+ * occurrence, which stands in one body (cbm_js_callback_shares_qn). */
+#define CBM_JS_CALLBACK_QN_SUFFIX "#callback"
+/* The length of the shared name in `qn`, or 0 when `qn` does not end in that
+ * suffix and an ordinal. A private method `#callback1` has no such ending: a '.'
+ * stands before its '#'. */
+size_t cbm_js_callback_base_len(const char *qn);
+/* True when `caller_qn` is `shared_qn` plus that suffix and an ordinal. */
+bool cbm_js_callback_shares_qn(const char *caller_qn, const char *shared_qn);
+
 /* Byte offsets are meaningful only within the source buffer that produced
  * them. C/C++/CUDA run both raw and preprocessed extraction passes, and those
  * buffers can contain unrelated occurrences at the same numeric span. */
@@ -572,6 +603,17 @@ typedef enum {
     CBM_SOURCE_ORIGIN_RAW = 0,
     CBM_SOURCE_ORIGIN_PREPROCESSED,
 } CBMSourceOrigin;
+
+/* How a call with a written name is spelled, in a language whose syntax fixes the
+ * kind of declaration such a call can name. PHP sets it: `f()` names a function
+ * and only a function; `$x->m()`, `$x?->m()` and `X::m()` name a method and only a
+ * method; `$f()`, `$x->$m()`, `X::$m()` and `new X` are CBM_CALL_FORM_OTHER, as is
+ * every call of a language that does not set it. */
+typedef enum {
+    CBM_CALL_FORM_OTHER = 0,
+    CBM_CALL_FORM_FUNCTION,
+    CBM_CALL_FORM_METHOD,
+} CBMCallForm;
 
 typedef struct {
     const char *callee_name;       // raw callee text ("pkg.Func", "foo")
@@ -595,7 +637,13 @@ typedef struct {
      * Zero for ordinary calls. Indices survive growth, compaction and spill. */
     int js_producer_call;
     int16_t arg_count;                   // captured arguments (<= CBM_MAX_CALL_ARGS)
-    uint8_t source_origin;               // CBMSourceOrigin; avoid a 4-byte Windows enum bitfield
+    uint8_t source_origin : 2;           // CBMSourceOrigin; avoid a 4-byte Windows enum bitfield
+    uint8_t call_form : 2;               // CBMCallForm: the kind of declaration the call's
+                                         // syntax can name. Set for PHP; OTHER for every other
+                                         // language. Shares the byte of source_origin.
+    bool in_loop_body : 1;               // in the body of an enclosing loop. loop_depth also counts
+                                         // a loop's header: f in `for x in f():` has loop_depth 1
+                                         // and not this. Shares a byte to keep the record's size.
     bool is_method : 1;                  // method/member call with an UNRESOLVED receiver. Perl:
                                          // arrow/method call ($obj->m). TS/JS/TSX: member call
                                          // x.foo() whose receiver is not this/super. Python:
@@ -643,7 +691,10 @@ typedef struct {
      * unlabelled; entry 0 is always unlabelled). More closures than
      * CBM_MAX_TRAILING_CLOSURES sets `trailing_closure_truncated`, and the
      * overload matcher then fails closed rather than guessing a partial set. */
-    uint8_t trailing_closure_count;
+    uint8_t trailing_closure_count : 7; /* <= CBM_MAX_TRAILING_CLOSURES */
+    /* JS family only: the call is written `name()` and no scope around it binds
+     * `name`: no parameter, local, import or destructured member. Default false. */
+    bool js_callee_unbound : 1;
     bool trailing_closure_truncated : 1;
     /* Dart only (false for every other language): the record's name is no
      * callee written bare. Dart records a call for a selector that follows an
@@ -743,6 +794,15 @@ typedef enum {
     CBM_IMPORT_KIND_HTML_URL, // HTML src/href attribute, not an inline JS import
 } CBMImportKind;
 
+typedef enum {
+    CBM_REEXPORT_NONE = 0,
+    CBM_REEXPORT_NAMED,
+    CBM_REEXPORT_STAR,
+    /* `export * as ns from './m'`: exports the one name `ns` (the module
+     * object), so a barrel walk never follows it for other names. */
+    CBM_REEXPORT_NAMESPACE,
+} CBMReexportKind;
+
 /* #3446: the name of the Function an anonymous `module.exports = function…` or
  * `= (…) => …` at the top of a JS/TS file defines. A call through a whole-module
  * `require` of that file binds it under any local name. It holds no `.`: a QN
@@ -752,8 +812,9 @@ typedef enum {
 
 typedef struct {
     /* JS/TS: the statement binds no local name (side-effect `import './x'`,
-     * re-export, bare `require('x').y`), so local_name is the path's last segment,
-     * not a binding the file can call through (#1128). Default false. */
+     * re-export, bare `require('x').y`), so local_name is not a binding the
+     * file can call through (#1128): the path's last segment, or for a
+     * re-export (`reexport` below) the name it exports. Default false. */
     bool local_name_synthesized;
     /* Byte offset of the import statement in the source, recorded by the
      * spec-driven import parser (parse_spec_imports); 0 where no parser sets
@@ -782,6 +843,9 @@ typedef struct {
      * before). Scala: an OPEN row's module_path is the prefix whose members
      * it brings, NAMED binds local_name to module_path. */
     uint8_t vis;
+    /* CBMReexportKind: ES `export {a as b} from` or `export * from`; NONE
+     * otherwise. Fills padding: the struct does not grow. */
+    uint8_t reexport;
 } CBMImport;
 
 /* CBMImport.vis */
@@ -791,15 +855,23 @@ enum {
     CBM_VIS_NAMED = 2, /* local_name is module_path */
 };
 
+/* True when an import binds its local name in the importing file. An ES
+ * re-export (`export { x } from './m'`, `export * from './m'`) binds nothing
+ * there: `x` is exported, not in scope. */
+static inline bool cbm_import_binds_local(const CBMImport *imp) {
+    return imp && imp->reexport == CBM_REEXPORT_NONE;
+}
+
 /* True when an import binds its local name in the module scope at runtime. A
  * Python import under `if TYPE_CHECKING:` exists for annotations only: a call
  * through that name cannot happen. A Python import inside a def binds a local
  * of that function only: a call elsewhere in the file never goes through it.
  * Either way no file-wide CALLS import map may bind it (an import_map edge
- * through it would be fabricated by construction). THE one rule every CALLS
- * import-map builder applies; the Python LSP binds both where they stand. */
+ * through it would be fabricated by construction). A re-export binds no local
+ * name at all. THE one rule every CALLS import-map builder applies; the
+ * Python LSP binds both where they stand. */
 static inline bool cbm_import_binds_runtime_name(const CBMImport *imp) {
-    return imp && !imp->type_checking_only && !imp->function_scope;
+    return cbm_import_binds_local(imp) && !imp->type_checking_only && !imp->function_scope;
 }
 
 /* Content-only ordered Python namespace facts; no resolved target identities.
@@ -807,12 +879,14 @@ static inline bool cbm_import_binds_runtime_name(const CBMImport *imp) {
  * another version does not decode: an incremental run then re-extracts in full,
  * so stored facts of an older extraction never mix with fresh ones.
  * 2: string-literal statements are no effect; `from __future__` imports bind.
+ * 3: CBM_PY_NS_SETTLED. Without the flag a version-2 fact says nothing about
+ * the name, a version-3 fact says that something may change it.
  * The reason CBM_PY_NS_REASON_IMPORT came without a new number: the facts are
  * read only inside the lsp_surface envelope, whose version is checked first,
  * and the same change moved that envelope to version 7, so no surface written
  * without that reason is ever read. A change to the facts that does not move
  * the envelope must move this number. */
-#define CBM_PY_NAMESPACE_FACTS_VERSION 2u
+#define CBM_PY_NAMESPACE_FACTS_VERSION 3u
 
 typedef enum {
     CBM_PY_NS_NOT_CAPTURED = 0,
@@ -863,7 +937,15 @@ typedef enum {
      * unsupported statement, whose import list entries have no import fact. */
     CBM_PY_NS_REASON_IMPORT = 8
 } CBMPyNamespaceUnknownReason;
-enum { CBM_PY_NS_IMPORT_BINDS_ROOT = 1u << 0 };
+/* The flags of a fact. BINDS_ROOT: an IMPORT_MODULE without an alias.
+ * SETTLED, on an IMPORT_NAME, an IMPORT_STAR, an ALL_SET or an ALL_APPEND: an
+ * UNKNOWN after it does not touch it. No other place of the module binds the
+ * name, and none can write the module's namespace without naming the target
+ * (extract_imports.c, "Imports that keep their name", lists what counts). The
+ * module's first IMPORT_STAR then lists in `names` what the module also binds in
+ * another way, for all of them.
+ * Set only in a module where an UNKNOWN follows an import or __all__. */
+enum { CBM_PY_NS_IMPORT_BINDS_ROOT = 1u << 0, CBM_PY_NS_SETTLED = 1u << 1 };
 
 typedef struct {
     CBMPyNamespaceFactKind kind;
@@ -958,6 +1040,8 @@ typedef struct {
                                    // (Go x.f — field_identifier). The extractor strips
                                    // the receiver, so this is the only surviving record
                                    // of selector shape (#1962). Default false.
+    unsigned of_other_type : 1;    // Java and Kotlin, `X.f`: f is a member of the type X, which
+                                   // is none of the classes around the reference
 } CBMUsage;
 
 typedef struct {
@@ -975,6 +1059,7 @@ typedef struct {
     bool local_shadow;             // VB6 only: a local or parameter of the enclosing
                                    // procedure binds var_name here (`Dim FontName`), so
                                    // the write names no module member. Default false.
+    bool of_other_type;            // Java and Kotlin: as CBMUsage.of_other_type
     uint32_t site_start_byte;      // the written name's start byte; 0 when not recorded
 } CBMReadWrite;
 
@@ -1486,6 +1571,9 @@ typedef struct CBMFileResult {
      * paths of the files it includes to tell such a function from a method
      * (#3474). */
     const char *cpp_namespaces;
+    /* C#: the namespaces and aliases the file's using directives give, '|'-joined, each as
+     * CBMLSPDef.usings holds it; NULL if none. */
+    const char *cs_usings;
 
     bool has_error;
     const char *error_msg;
@@ -1781,8 +1869,23 @@ typedef struct {
      * (extract_defs.c php_names_at); NULL until a class uses a trait;
      * allocated in `scratch`. */
     void *php_names;
+    /* JS/TS: the file's top-level constants as base URLs (extract_defs.c
+     * js_base_consts), NULL until the first axios client asks. */
+    struct CBMHashTable *js_base_consts;
     const char *cpp_namespace_names;
+    /* JS family: the functions of the file that are object members, by start
+     * byte, once the definitions walk is done; allocated in `scratch`. */
+    struct CBMJsCallback *js_callbacks;
+    int js_callback_count;
+    int js_callback_cap;
+    /* A page with several script blocks: the names of the members met so far
+     * (CBMHashTable), handed from block to block. NULL for a program of its own. */
+    void *js_callback_names;
 } CBMExtractCtx;
+
+/* The name of the object member `node` is, or NULL (extract_defs.c). The string
+ * is written in place when a later member of the file takes the plain name. */
+const char *cbm_js_callback_qn(const CBMExtractCtx *ctx, TSNode node);
 
 /* Internal configured-definition seams. No declarations pointer enters a result. */
 /* A configured test form the extractor cannot map degrades the FILE, not
@@ -1876,6 +1979,9 @@ void cbm_test_span_index_view(CBMTestSpanMap *map, CBMArena *a, TSNode root);
  * since reset. */
 void cbm_test_span_test_reset(void);
 uint64_t cbm_test_span_test_work(void);
+/* Object members settled, and steps of the lookup of their names. */
+void cbm_js_callback_test_reset(void);
+uint64_t cbm_js_callback_test_work(void);
 void cbm_test_span_test_count(uint64_t work);
 #endif
 
@@ -2032,6 +2138,9 @@ void cbm_free_tree_ptr(TSTree *tree);
 // Test-only: source bytes this thread has read to locate lines for the #1071
 // macro-invocation check, cumulative (#1735).
 uint64_t cbm_test_macro_line_scan_bytes(void);
+// Test-only: definitions this thread has visited settling the TypeScript member
+// signatures that share a qualified name, cumulative.
+uint64_t cbm_test_ts_member_settle_work(void);
 #endif
 
 // Reset the thread-local parser's internal state, releasing slab-allocated
@@ -2120,6 +2229,8 @@ void cbm_extract_test_scope_reentry_fail_after(int successful_pushes);
 /* Work of building Go structs' embedded-type texts (field-list entries
  * visited plus spelling bytes): the growth test counts it at three sizes. */
 uint64_t cbm_extract_test_go_embedded_work(void);
+// Bytes and pieces read for the base URLs of axios clients (extract_defs.c).
+uint64_t cbm_extract_test_js_base_url_work(void);
 /* Mark every definition with one of these short names, or whose qualified name
  * ends in an entry that has a '.' (at a '.' boundary), CBM_PROP_TYPED_ONLY as
  * extraction ends, in any language (NULL-terminated list, borrowed until reset

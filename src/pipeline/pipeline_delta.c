@@ -40,6 +40,7 @@
 #include "foundation/hash_table.h"
 #include "foundation/mem_core.h"
 #include "foundation/log.h"
+#include "foundation/platform.h" /* cbm_now_ms */
 #include "sqlite3.h"
 #include "store/store.h"
 
@@ -277,6 +278,28 @@ void cbm_delta_free_snapshot(cbm_delta_saved_edge_t *items, int count) {
     free(items);
 }
 
+/* #1300: a purge of many files can run long; its end was all it logged. Counts
+ * only, after a chunk of `step` paths: at most DELTA_PURGE_PROGRESS_STEPS lines
+ * plus the last one, however many chunks there are. */
+enum { DELTA_PURGE_PROGRESS_STEPS = 20 };
+
+static void delta_purge_progress(int done, int total, int step, uint64_t start_ms) {
+    int chunks_done = (done + step - SKIP_ONE) / step;
+    int chunks = (total + step - SKIP_ONE) / step;
+    int stride = (chunks + DELTA_PURGE_PROGRESS_STEPS - SKIP_ONE) / DELTA_PURGE_PROGRESS_STEPS;
+    if (chunks_done % stride != 0 && done != total) {
+        return;
+    }
+    char done_buf[CBM_SZ_32];
+    char total_buf[CBM_SZ_32];
+    char ms_buf[CBM_SZ_32];
+    snprintf(done_buf, sizeof(done_buf), "%d", done);
+    snprintf(total_buf, sizeof(total_buf), "%d", total);
+    snprintf(ms_buf, sizeof(ms_buf), "%llu", (unsigned long long)(cbm_now_ms() - start_ms));
+    cbm_log_info("delta.purge.progress", "files_done", done_buf, "files_total", total_buf,
+                 "elapsed_ms", ms_buf);
+}
+
 int cbm_delta_purge(cbm_store_t *store, const char *project, const char *const *paths,
                     int path_count) {
     if (path_count <= 0) {
@@ -289,6 +312,7 @@ int cbm_delta_purge(cbm_store_t *store, const char *project, const char *const *
     /* Each chunk deletes its own paths: the chunks together delete the whole
      * set, so this loop needs no set-wide view. */
     int step = delta_in_chunk();
+    uint64_t start_ms = cbm_now_ms();
     for (int off = 0; off < path_count; off += step) {
         int chunk = path_count - off < step ? path_count - off : step;
         char ph[2 * DELTA_IN_CHUNK + 1];
@@ -312,6 +336,7 @@ int cbm_delta_purge(cbm_store_t *store, const char *project, const char *const *
         if (rc != SQLITE_DONE) {
             return CBM_NOT_FOUND;
         }
+        delta_purge_progress(off + chunk, path_count, step, start_ms);
     }
     return 0;
 }
@@ -988,6 +1013,38 @@ static int delta_each_row(cbm_store_t *store, const char *project, const char *s
     return rc == SQLITE_DONE ? n : CBM_NOT_FOUND;
 }
 
+int cbm_delta_importers(cbm_store_t *store, const char *project, const char *rel,
+                        void (*fn)(void *ud, const char *path, const char *props), void *ud) {
+    /* CROSS JOIN: from the target's few nodes (see cbm_store_get_dependent_files) */
+    static const char sql[] =
+        "SELECT s.file_path, e.properties FROM nodes t CROSS JOIN edges e ON e.target_id = t.id"
+        " CROSS JOIN nodes s ON s.id = e.source_id WHERE t.project = ?1 AND e.type = 'IMPORTS'"
+        " AND t.file_path IN (?2, ?3) AND (t.label = 'Folder') = (t.file_path = ?3)"
+        " AND t.label IN ('File', 'Module', 'Folder') ORDER BY s.file_path";
+    const char *slash = strrchr(rel, '/');
+    bool index = slash && strncmp(slash + SKIP_ONE, "index.", strlen("index.")) == 0;
+    sqlite3 *db = cbm_store_get_db(store);
+    sqlite3_stmt *stmt = NULL;
+    if (!db || sqlite3_prepare_v2(db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        return CBM_NOT_FOUND;
+    }
+    sqlite3_bind_text(stmt, 1, project, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, rel, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+    /* no node has a path that ends in a slash: a file that is no index */
+    sqlite3_bind_text(stmt, CBM_SZ_3, index ? rel : "/", index ? (int)(slash - rel) : 1,
+                      SQLITE_TRANSIENT);
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const char *path = (const char *)sqlite3_column_text(stmt, 0);
+        const char *props = (const char *)sqlite3_column_text(stmt, 1);
+        if (path && props) {
+            fn(ud, path, props);
+        }
+    }
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE ? 0 : CBM_NOT_FOUND;
+}
+
 /* Room for one more of `size` bytes in arena array *items (count n). */
 static bool delta_room(CBMArena *a, void **items, int n, int *cap, size_t size) {
     if (n < *cap) {
@@ -1543,97 +1600,131 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
     return max_id;
 }
 
-int cbm_delta_load_standin_edges(cbm_store_t *store, const char *project, cbm_gbuf_t *gbuf,
-                                 const int64_t *node_ids, int count) {
-    sqlite3 *db = store ? cbm_store_get_db(store) : NULL;
-    if (!db || !project || !gbuf || (count > 0 && !node_ids)) {
-        return -1;
+void cbm_delta_standin_src_free(cbm_delta_standin_src_t *src) {
+    cbm_ht_free(src->snap_first);
+    cbm_free(CBM_MEM_CLASS_OTHER, src->snap_next);
+    *src = (cbm_delta_standin_src_t){0};
+}
+
+bool cbm_delta_standin_src_init(cbm_delta_standin_src_t *src, cbm_store_t *store,
+                                const char *project, const cbm_delta_saved_edge_t *snapshot,
+                                int snapshot_count) {
+    *src = (cbm_delta_standin_src_t){.store = store, .project = project, .snapshot = snapshot};
+    if (snapshot_count <= 0) {
+        return true;
     }
-#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
-    if (g_delta_test_fail_standin_load) {
-        g_delta_test_fail_standin_load = false;
-        return -1;
+    src->snap_first = cbm_ht_create(CBM_SZ_64);
+    src->snap_next = cbm_calloc(CBM_MEM_CLASS_OTHER, (size_t)snapshot_count * sizeof(int));
+    if (!src->snap_first || !src->snap_next) {
+        return false;
     }
-#endif
+    for (int i = snapshot_count - 1; i >= 0; i--) { /* each source's rows in their order */
+        const cbm_delta_saved_edge_t *e = &snapshot[i];
+        if (e->source_qn && e->target_qn && e->type) {
+            src->snap_next[i] = (int)(intptr_t)cbm_ht_set(src->snap_first, e->source_qn,
+                                                          (void *)(intptr_t)(i + SKIP_ONE));
+        }
+    }
+    return true;
+}
+
+/* The stored edges of `types` out of n nodes, n within one statement's binds. */
+static int standins_from_store(const cbm_delta_standin_src_t *src, cbm_gbuf_t *gbuf,
+                               const char *const *types, const int64_t *node_ids, int n) {
+    int kinds = 0;
+    while (types[kinds]) {
+        kinds++;
+    }
+    char type_ph[2 * DELTA_IN_CHUNK + 1];
+    char id_ph[2 * DELTA_IN_CHUNK + 1];
+    if (kinds == 0 || kinds > DELTA_IN_CHUNK || n > DELTA_IN_CHUNK) {
+        return CBM_NOT_FOUND;
+    }
+    delta_placeholders(type_ph, kinds);
+    delta_placeholders(id_ph, n);
+    char sql[CBM_SZ_1K];
+    snprintf(sql, sizeof(sql),
+             "SELECT source_id, target_id, type, properties FROM edges"
+             " WHERE project = ? AND type IN (%s) AND source_id IN (%s)",
+             type_ph, id_ph);
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(cbm_store_get_db(src->store), sql, CBM_NOT_FOUND, &stmt, NULL) !=
+        SQLITE_OK) {
+        return CBM_NOT_FOUND;
+    }
+    int bind = DELTA_BIND_1;
+    sqlite3_bind_text(stmt, bind++, src->project, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+    for (int t = 0; t < kinds; t++) {
+        sqlite3_bind_text(stmt, bind++, types[t], CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+    }
+    for (int i = 0; i < n; i++) {
+        sqlite3_bind_int64(stmt, bind++, node_ids[i]);
+    }
     int loaded = 0;
-    int chunk = delta_in_chunk();
-    for (int off = 0; off < count; off += chunk) {
-        int n = count - off < chunk ? count - off : chunk;
-        char sql[CBM_SZ_4K];
-        int pos = snprintf(sql, sizeof(sql),
-                           "SELECT source_id, target_id, type FROM edges WHERE project = ?1"
-                           " AND type IN ('INHERITS','IMPLEMENTS','DEFINES_METHOD')"
-                           " AND source_id IN (");
-        for (int i = 0; i < n && pos > 0 && (size_t)pos < sizeof(sql); i++) {
-            pos += snprintf(sql + pos, sizeof(sql) - (size_t)pos, "%s?%d", i ? "," : "",
-                            i + DELTA_BIND_2);
+    int step_rc;
+    while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        int64_t from = sqlite3_column_int64(stmt, 0);
+        int64_t to = sqlite3_column_int64(stmt, 1);
+        const char *type = (const char *)sqlite3_column_text(stmt, 2);
+        const char *props = (const char *)sqlite3_column_text(stmt, 3);
+        /* Both ends must stand in: the purge took every edge of the files
+         * this repair re-creates, so what is left joins kept nodes. */
+        if (type && cbm_gbuf_find_by_id(gbuf, from) && cbm_gbuf_find_by_id(gbuf, to) &&
+            cbm_gbuf_insert_standin_edge(gbuf, from, to, type, props) > 0) {
+            loaded++;
         }
-        if (pos <= 0 || (size_t)pos + 2 >= sizeof(sql)) {
-            return -1;
+    }
+    sqlite3_finalize(stmt);
+    return step_rc == SQLITE_DONE ? loaded : CBM_NOT_FOUND;
+}
+
+/* The snapshot's edges of `types` out of node `id`. */
+static int standins_from_snapshot(const cbm_delta_standin_src_t *src, cbm_gbuf_t *gbuf,
+                                  const char *const *types, int64_t id) {
+    const cbm_gbuf_node_t *from = src->snap_first ? cbm_gbuf_find_by_id(gbuf, id) : NULL;
+    int row = from && from->qualified_name
+                  ? (int)(intptr_t)cbm_ht_get(src->snap_first, from->qualified_name)
+                  : 0;
+    int loaded = 0;
+    for (; row > 0; row = src->snap_next[row - SKIP_ONE]) {
+        const cbm_delta_saved_edge_t *e = &src->snapshot[row - SKIP_ONE];
+        int t = 0;
+        while (types[t] && strcmp(types[t], e->type) != 0) {
+            t++;
         }
-        snprintf(sql + pos, sizeof(sql) - (size_t)pos, ")");
-        sqlite3_stmt *stmt = NULL;
-        if (sqlite3_prepare_v2(db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
-            return -1;
-        }
-        sqlite3_bind_text(stmt, DELTA_BIND_1, project, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
-        for (int i = 0; i < n; i++) {
-            sqlite3_bind_int64(stmt, i + DELTA_BIND_2, node_ids[off + i]);
-        }
-        int step_rc;
-        while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-            int64_t src = sqlite3_column_int64(stmt, 0);
-            int64_t tgt = sqlite3_column_int64(stmt, 1);
-            const char *type = (const char *)sqlite3_column_text(stmt, 2);
-            /* Both ends must stand in: the purge took every edge of the files
-             * this repair re-creates, so what is left joins kept nodes. */
-            if (type && cbm_gbuf_find_by_id(gbuf, src) && cbm_gbuf_find_by_id(gbuf, tgt) &&
-                cbm_gbuf_insert_standin_edge(gbuf, src, tgt, type) > 0) {
-                loaded++;
-            }
-        }
-        sqlite3_finalize(stmt);
-        if (step_rc != SQLITE_DONE) {
-            return -1;
+        const cbm_gbuf_node_t *to = types[t] ? cbm_gbuf_find_by_qn(gbuf, e->target_qn) : NULL;
+        if (to && cbm_gbuf_insert_standin_edge(gbuf, from->id, to->id, e->type, e->props) > 0) {
+            loaded++;
         }
     }
     return loaded;
 }
 
-int cbm_delta_load_standin_snapshot_edges(const cbm_delta_saved_edge_t *snapshot,
-                                          int snapshot_count, cbm_gbuf_t *gbuf,
-                                          const int64_t *node_ids, int count) {
-    if (!gbuf || (count > 0 && !node_ids) || (snapshot_count > 0 && !snapshot)) {
-        return -1;
+int cbm_delta_load_standin_edges(const void *ud, cbm_gbuf_t *gbuf, const char *const *types,
+                                 const int64_t *node_ids, int count) {
+    const cbm_delta_standin_src_t *src = ud;
+    if (!src || !gbuf || !types || (count > 0 && !node_ids)) {
+        return CBM_NOT_FOUND;
     }
-    if (count == 0 || snapshot_count == 0) {
-        return 0;
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    if (g_delta_test_fail_standin_load) {
+        g_delta_test_fail_standin_load = false;
+        return CBM_NOT_FOUND;
     }
-    CBMHashTable *sources = cbm_ht_create((size_t)count * 2);
-    if (!sources) {
-        return -1;
+#endif
+    int loaded = 0;
+    int chunk = delta_in_chunk();
+    for (int off = 0; src->store && off < count; off += chunk) {
+        int n = standins_from_store(src, gbuf, types, node_ids + off,
+                                    count - off < chunk ? count - off : chunk);
+        if (n < 0) {
+            return CBM_NOT_FOUND;
+        }
+        loaded += n;
     }
     for (int i = 0; i < count; i++) {
-        const cbm_gbuf_node_t *n = cbm_gbuf_find_by_id(gbuf, node_ids[i]);
-        if (n && n->qualified_name) {
-            cbm_ht_set(sources, n->qualified_name, (void *)n);
-        }
+        loaded += standins_from_snapshot(src, gbuf, types, node_ids[i]);
     }
-    int loaded = 0;
-    for (int i = 0; i < snapshot_count; i++) {
-        const cbm_delta_saved_edge_t *e = &snapshot[i];
-        if (!e->type || !e->source_qn || !e->target_qn ||
-            (strcmp(e->type, "INHERITS") != 0 && strcmp(e->type, "IMPLEMENTS") != 0 &&
-             strcmp(e->type, "DEFINES_METHOD") != 0)) {
-            continue;
-        }
-        const cbm_gbuf_node_t *src = cbm_ht_get(sources, e->source_qn);
-        const cbm_gbuf_node_t *tgt = src ? cbm_gbuf_find_by_qn(gbuf, e->target_qn) : NULL;
-        if (tgt && cbm_gbuf_insert_standin_edge(gbuf, src->id, tgt->id, e->type) > 0) {
-            loaded++;
-        }
-    }
-    cbm_ht_free(sources);
     return loaded;
 }
 
@@ -1982,12 +2073,12 @@ int cbm_delta_unlink_handlers(cbm_store_t *store, const char *project, const cha
                         "SELECT t.id" DELTA_OUT_OF_PATH
                         "(e.type = 'HANDLES' OR " DELTA_IS_REGISTRATION ")",
                         paths, path_count, NULL) &&
-        delta_flows_prepare(&h.q,
-                            "SELECT n.file_path, h.value FROM edges e"
-                            " JOIN nodes n ON n.id = e.source_id"
-                            " JOIN json_each(e.properties, '$.handlers') h"
-                            " WHERE e.project = ?1 AND e.target_id = ?2 AND " DELTA_IS_REGISTRATION,
-                            &h.registrars) &&
+        delta_flows_prepare(
+            &h.q,
+            "SELECT n.file_path, h.value FROM edges e JOIN nodes n ON n.id = e.source_id"
+            " JOIN " CBM_SQL_REGISTERED_HANDLERS " h"
+            " WHERE e.project = ?1 AND e.target_id = ?2 AND " DELTA_IS_REGISTRATION,
+            &h.registrars) &&
         delta_flows_prepare(&h.q,
                             "SELECT n.qualified_name, r.qualified_name, e.type, e.properties,"
                             " n.file_path, e.id, n.properties"

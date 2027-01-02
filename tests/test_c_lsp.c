@@ -17713,7 +17713,42 @@ TEST(clsp_issue1527_depth_failure_reports_all_entry_points) {
     PASS();
 }
 
+TEST(clsp_qualified_type_annotations_skip_dead_registry_lookup) {
+    enum { N = 500 };
+    size_t sz = (size_t)N * 128 + 512;
+    char *src = malloc(sz);
+    ASSERT_NOT_NULL(src);
+    size_t pos = (size_t)snprintf(src, sz,
+                                  "namespace ns {\n"
+                                  "struct Widget {\n"
+                                  "  void ping() {}\n"
+                                  "};\n"
+                                  "}\n");
+    for (int i = 0; i < N; i++) {
+        pos += (size_t)snprintf(src + pos, sz - pos,
+                                "void f%d(ns::Widget *w, test::ns::Widget *tw, std::string s) {\n"
+                                "  std::string tmp;\n"
+                                "  w->ping();\n"
+                                "  tw->ping();\n"
+                                "}\n",
+                                i);
+    }
+    (void)cbm_lsp_work_take();
+    CBMFileResult *r = extract_cpp(src);
+    uint64_t work = cbm_lsp_work_take();
+    free(src);
+    ASSERT_NOT_NULL(r);
+    int resolved = count_real_resolved(r, "ns.Widget.ping");
+    printf("    qualified_types (N=%d): work=%llu real=%d\n", N, (unsigned long long)work,
+           resolved);
+    ASSERT_EQ(resolved, 2 * N);
+    ASSERT_LT(work, (uint64_t)20000);
+    cbm_free_result(r);
+    PASS();
+}
+
 SUITE(c_lsp) {
+    RUN_TEST(clsp_qualified_type_annotations_skip_dead_registry_lookup);
     RUN_TEST(clsp_issue1527_depth_failure_reports_all_entry_points);
     RUN_TEST(scope_issue1527_recovery_sizes_from_all_bindings);
     RUN_TEST(clsp_issue1527_memo_allocation_failure_is_reported);

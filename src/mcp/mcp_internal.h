@@ -244,4 +244,12 @@ char *cbm_mcp_render_semantic_paging_for_testing(int total, int offset, int retu
                                                  bool total_exact, bool json_format);
 #endif
 
+/* Lists the ADR nodes of the project, the ADR files the repository already
+ * has, on `root`: "records" by file path (name, title, status, file,
+ * supersedes, superseded_by) and their counts. Adds nothing when there are
+ * none. Returns their total, or CBM_NOT_FOUND with "records_status" set when
+ * the store could not be read. */
+int cbm_mcp_adr_records_add(yyjson_mut_doc *doc, yyjson_mut_val *root, cbm_store_t *store,
+                            const char *project, int offset, int limit);
+
 #endif

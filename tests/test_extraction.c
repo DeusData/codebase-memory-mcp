@@ -377,6 +377,253 @@ TEST(extract_cpp_namespace_alias_call_is_named_by_its_target) {
     PASS();
 }
 
+/* #2388: namespace alias expansion must not stop after 16 aliases. Test the
+ * exact boundary (15..18) plus a 200-alias file (both LF and CRLF) with
+ * chained aliases and prefix/global-qualifier decoys that must stay untouched. */
+static int check_cpp_ns_alias_count(int n, const char *eol) {
+    size_t cap = (size_t)(n + 16) * 160;
+    char *src = (char *)malloc(cap);
+    ASSERT_NOT_NULL(src);
+    size_t pos = 0;
+    for (int i = 0; i < n; i++) {
+        int w = snprintf(src + pos, cap - pos, "namespace a%d = ns%d;%s", i, i, eol);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+        pos += (size_t)w;
+    }
+    int w = snprintf(src + pos, cap - pos,
+                     "namespace chain = a%d::sub;%s"
+                     "namespace bare_chain = a%d;%s"
+                     "int go() {%s",
+                     n - 1, eol, n - 1, eol, eol);
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+    pos += (size_t)w;
+    for (int i = 0; i < n; i++) {
+        w = snprintf(src + pos, cap - pos, "  a%d::target();%s", i, eol);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+        pos += (size_t)w;
+    }
+    w = snprintf(src + pos, cap - pos,
+                 "  chain::leaf();%s"
+                 "  bare_chain::direct();%s"
+                 "  a0_extra::target();%s"
+                 "  ::a0::target();%s"
+                 "  elsewhere::target();%s"
+                 "  return 0;%s}%s",
+                 eol, eol, eol, eol, eol, eol, eol);
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "proj", "src/many_aliases.cpp");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->calls.count, n + 5);
+    for (int i = 0; i < n; i++) {
+        char want[64];
+        char raw[64];
+        snprintf(want, sizeof(want), "ns%d::target", i);
+        snprintf(raw, sizeof(raw), "a%d::target", i);
+        ASSERT_EQ(count_calls_named(r, want), 1);
+        ASSERT_EQ(count_calls_named(r, raw), 0);
+    }
+    char want_chain[64];
+    char want_bare[64];
+    snprintf(want_chain, sizeof(want_chain), "ns%d::sub::leaf", n - 1);
+    snprintf(want_bare, sizeof(want_bare), "ns%d::direct", n - 1);
+    ASSERT_EQ(count_calls_named(r, want_chain), 1);
+    ASSERT_EQ(count_calls_named(r, "chain::leaf"), 0);
+    ASSERT_EQ(count_calls_named(r, want_bare), 1);
+    ASSERT_EQ(count_calls_named(r, "bare_chain::direct"), 0);
+    ASSERT_EQ(count_calls_named(r, "a0_extra::target"), 1);
+    ASSERT_EQ(count_calls_named(r, "::a0::target"), 1);
+    ASSERT_EQ(count_calls_named(r, "elsewhere::target"), 1);
+    cbm_free_result(r);
+    return 0;
+}
+
+TEST(extract_cpp_namespace_aliases_past_sixteen_boundary) {
+    static const int counts[] = {15, 16, 17, 18, 200};
+    for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); i++) {
+        if (check_cpp_ns_alias_count(counts[i], "\n") != 0) {
+            return 1;
+        }
+    }
+    if (check_cpp_ns_alias_count(200, "\r\n") != 0) {
+        return 1;
+    }
+    PASS();
+}
+
+/* Each `namespace a = a::b;` would name a longer target than the one before; the
+ * expanded name stops growing at a fixed length. */
+TEST(extract_cpp_self_extending_namespace_alias_stays_short) {
+    enum { N = 2000 };
+    size_t cap = (size_t)N * 20 + 128;
+    char *src = malloc(cap);
+    ASSERT_NOT_NULL(src);
+    size_t pos = 0;
+    for (int i = 0; i < N; i++) {
+        pos += (size_t)snprintf(src + pos, cap - pos, "namespace a = a::b;\n");
+    }
+    (void)snprintf(src + pos, cap - pos, "void f() { a::g(); }\n");
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "a.cpp");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(r->calls.count, 1);
+    ASSERT_LT((int)strlen(r->calls.items[0].callee_name), 1100);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_cpp_scoped_namespace_aliases_retire_and_restore_past_sixteen) {
+    enum { SEQ_FUNCS = 24, PAD_ALIASES = 18 };
+    size_t cap = 16384;
+    char *src = (char *)malloc(cap);
+    ASSERT_NOT_NULL(src);
+    size_t pos = 0;
+    int w = snprintf(src + pos, cap - pos, "namespace shared = outer_ns;\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+    pos += (size_t)w;
+    for (int i = 0; i < SEQ_FUNCS; i++) {
+        w = snprintf(src + pos, cap - pos,
+                     "int fn_%d() { namespace loc_%d = tgt_%d; return loc_%d::run(); }\n", i, i, i,
+                     i);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+        pos += (size_t)w;
+    }
+    for (int i = 0; i < PAD_ALIASES; i++) {
+        w = snprintf(src + pos, cap - pos, "namespace pad_%d = pns_%d;\n", i, i);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+        pos += (size_t)w;
+    }
+    w = snprintf(src + pos, cap - pos,
+                 "int leaked() { loc_0::run(); return loc_23::run(); }\n"
+                 "int shadowed() {\n"
+                 "  {\n"
+                 "    namespace shared = inner_ns;\n"
+                 "    shared::inner_hit();\n"
+                 "  }\n"
+                 "  shared::outer_restored();\n"
+                 "  {\n"
+                 "    namespace shared = shared::nested;\n"
+                 "    shared::self_hit();\n"
+                 "  }\n"
+                 "  shared::after_self();\n"
+                 "  {\n"
+                 "    namespace shared = grow_ns;\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+    pos += (size_t)w;
+    for (int i = 0; i < 40; i++) {
+        w = snprintf(src + pos, cap - pos, "    namespace blk_%d = bns_%d;\n", i, i);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+        pos += (size_t)w;
+    }
+    w = snprintf(src + pos, cap - pos,
+                 "    shared::during_grow();\n"
+                 "    blk_39::inside_grow();\n"
+                 "  }\n"
+                 "  shared::after_grow();\n"
+                 "  blk_39::after_grow();\n"
+                 "  return pad_17::done();\n"
+                 "}\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "proj", "src/scoped_aliases.cpp");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    for (int i = 0; i < SEQ_FUNCS; i++) {
+        char want[64];
+        snprintf(want, sizeof(want), "tgt_%d::run", i);
+        ASSERT_EQ(count_calls_named(r, want), 1);
+    }
+    ASSERT_EQ(count_calls_named(r, "loc_0::run"), 1);
+    ASSERT_EQ(count_calls_named(r, "loc_23::run"), 1);
+    ASSERT_EQ(count_calls_named(r, "inner_ns::inner_hit"), 1);
+    ASSERT_EQ(count_calls_named(r, "outer_ns::inner_hit"), 0);
+    ASSERT_EQ(count_calls_named(r, "outer_ns::outer_restored"), 1);
+    ASSERT_EQ(count_calls_named(r, "inner_ns::outer_restored"), 0);
+    ASSERT_EQ(count_calls_named(r, "outer_ns::nested::self_hit"), 1);
+    ASSERT_EQ(count_calls_named(r, "outer_ns::after_self"), 1);
+    ASSERT_EQ(count_calls_named(r, "grow_ns::during_grow"), 1);
+    ASSERT_EQ(count_calls_named(r, "bns_39::inside_grow"), 1);
+    ASSERT_EQ(count_calls_named(r, "outer_ns::after_grow"), 1);
+    ASSERT_EQ(count_calls_named(r, "grow_ns::after_grow"), 0);
+    ASSERT_EQ(count_calls_named(r, "blk_39::after_grow"), 1);
+    ASSERT_EQ(count_calls_named(r, "pns_17::done"), 1);
+    ASSERT_EQ(count_calls_named(r, "pad_17::done"), 0);
+    ASSERT_EQ(r->calls.count, SEQ_FUNCS + 11);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_cuda_namespace_aliases_past_sixteen) {
+    enum { N = 20 };
+    char src[4096];
+    size_t pos = 0;
+    for (int i = 0; i < N; i++) {
+        int w = snprintf(src + pos, sizeof(src) - pos, "namespace g%d = gpu%d;\n", i, i);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < sizeof(src));
+        pos += (size_t)w;
+    }
+    int w = snprintf(src + pos, sizeof(src) - pos,
+                     "namespace ch = g19::sub;\n"
+                     "__global__ void run() {\n"
+                     "  g0::launch();\n"
+                     "  g16::launch();\n"
+                     "  g19::launch();\n"
+                     "  ch::launch();\n"
+                     "  g19_other::launch();\n"
+                     "}\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < sizeof(src));
+    CBMFileResult *r = extract(src, CBM_LANG_CUDA, "proj", "src/kernel.cu");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->calls.count, 5);
+    ASSERT_EQ(count_calls_named(r, "gpu0::launch"), 1);
+    ASSERT_EQ(count_calls_named(r, "gpu16::launch"), 1);
+    ASSERT_EQ(count_calls_named(r, "gpu19::launch"), 1);
+    ASSERT_EQ(count_calls_named(r, "gpu19::sub::launch"), 1);
+    ASSERT_EQ(count_calls_named(r, "g19::launch"), 0);
+    ASSERT_EQ(count_calls_named(r, "g19_other::launch"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_cpp_namespace_alias_ignores_comments_and_broken_target) {
+    CBMFileResult *r = extract("namespace /* before */ c1 = target_one::sub;\n"
+                               "namespace c2 = target_two::sub /* after */;\n"
+                               "namespace /* a */ c3 /* b */ = /* c */ target_three // eol\n"
+                               ";\n"
+                               "namespace dup = first_ns;\n"
+                               "namespace dup = second_ns;\n"
+                               "int ok() {\n"
+                               "  c1::go();\n"
+                               "  c2::go();\n"
+                               "  c3::go();\n"
+                               "  dup::go();\n"
+                               "  return 0;\n"
+                               "}\n",
+                               CBM_LANG_CPP, "proj", "src/comment_alias.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->calls.count, 4);
+    ASSERT_EQ(count_calls_named(r, "target_one::sub::go"), 1);
+    ASSERT_EQ(count_calls_named(r, "target_two::sub::go"), 1);
+    ASSERT_EQ(count_calls_named(r, "target_three::go"), 1);
+    ASSERT_EQ(count_calls_named(r, "second_ns::go"), 1);
+    ASSERT_EQ(count_calls_named(r, "first_ns::go"), 0);
+    ASSERT_EQ(count_calls_named(r, "c1::go"), 0);
+    ASSERT_EQ(count_calls_named(r, "/* after */::go"), 0);
+    cbm_free_result(r);
+
+    CBMFileResult *broken = extract("namespace bad /* comment */ = ;\n"
+                                    "int keep() { return bad::go(); }\n",
+                                    CBM_LANG_CPP, "proj", "src/broken_alias.cpp");
+    ASSERT_NOT_NULL(broken);
+    ASSERT_EQ(count_calls_named(broken, "bad::go"), 1);
+    ASSERT_EQ(count_calls_named(broken, "/* comment */::go"), 0);
+    cbm_free_result(broken);
+    PASS();
+}
+
 TEST(extract_cpp_macros_issue375) {
     CBMFileResult *r = extract("#define MAX(a, b) ((a) > (b) ? (a) : (b))\n"
                                "#define PI 3.14159\n"
@@ -1953,6 +2200,43 @@ TEST(kotlin_class) {
     PASS();
 }
 
+/* Issue #1557: the grammar parses `interface X` as a class_declaration, told
+ * apart only by its keyword token. Every spelling of an interface is one; an
+ * annotation, enum, data, sealed or abstract class and an object are not, nor
+ * is a class that only holds an interface. */
+TEST(kotlin_interface_label) {
+    CBMFileResult *r = extract("interface Repo {\n    fun find(id: String): String\n}\n"
+                               "interface Marker\n"
+                               "fun interface Mapper {\n    fun map(x: Int): Int\n}\n"
+                               "sealed interface Shape\n"
+                               "internal interface Source<out T> : Marker {\n    fun next(): T\n}\n"
+                               "annotation class Fancy\n"
+                               "enum class Color { RED, GREEN }\n"
+                               "data class Point(val x: Int) : Shape\n"
+                               "sealed class Tree\n"
+                               "abstract class Base\n"
+                               "object Single : Marker\n"
+                               "class Outer {\n    interface Inner {\n        fun go()\n    }\n}\n",
+                               CBM_LANG_KOTLIN, "t", "Kinds.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const char *const interfaces[] = {"Repo",  "Marker", "Mapper",
+                                             "Shape", "Source", "Inner"};
+    for (size_t i = 0; i < sizeof(interfaces) / sizeof(interfaces[0]); i++) {
+        ASSERT(has_def(r, "Interface", interfaces[i]));
+        ASSERT_FALSE(has_def(r, "Class", interfaces[i]));
+    }
+    static const char *const classes[] = {"Fancy", "Color",  "Point", "Tree",
+                                          "Base",  "Single", "Outer"};
+    for (size_t i = 0; i < sizeof(classes) / sizeof(classes[0]); i++) {
+        ASSERT(has_def(r, "Class", classes[i]));
+        ASSERT_FALSE(has_def(r, "Interface", classes[i]));
+    }
+    ASSERT(has_def(r, "Method", "find"));
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Scala --- */
 TEST(scala_function) {
     CBMFileResult *r =
@@ -2208,6 +2492,62 @@ TEST(dart_mixin_members) {
     PASS();
 }
 
+/* #3011: Dart typedef declarations (modern `typedef Name = RHS;` and legacy
+ * function typedefs `typedef [Ret] Name<T>(...);`) are indexed as Type nodes,
+ * never misread as the return type, and do not emit a self-USAGE on the
+ * declared alias name while keeping RHS type references intact. */
+TEST(dart_typedef_extraction_issue3011) {
+    const char *src = "class Payload {}\n"
+                      "class Result {}\n"
+                      "/// Handles incoming messages.\n"
+                      "typedef Handler = void Function(String message);\n"
+                      "typedef JsonMap<T> = Map<String, T>;\n"
+                      "typedef PayloadList = List<Payload>;\n"
+                      "typedef void VoidCallback(String msg);\n"
+                      "typedef Result Transform<T>(Payload input, T extra);\n"
+                      "typedef BareCallback(int x);\n";
+    CBMFileResult *r = extract(src, CBM_LANG_DART, "t", "lib/repro.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+
+    static const char *const want_types[] = {
+        "Handler", "JsonMap", "PayloadList", "VoidCallback", "Transform", "BareCallback",
+    };
+    for (size_t i = 0; i < sizeof(want_types) / sizeof(want_types[0]); i++) {
+        ASSERT(has_def(r, "Type", want_types[i]));
+    }
+    /* Return types must never be emitted as typedef names. */
+    ASSERT_FALSE(has_def(r, "Type", "Result"));
+    ASSERT_FALSE(has_def(r, "Type", "void"));
+    ASSERT_FALSE(has_def(r, "Type", "int"));
+    /* Qualified names follow the file's module prefix. */
+    bool handler_qn_ok = false;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && strcmp(d->name, "Handler") == 0) {
+            ASSERT_STR_EQ(d->label, "Type");
+            ASSERT_STR_EQ(d->qualified_name, "t.lib.repro.Handler");
+            handler_qn_ok = true;
+        }
+    }
+    ASSERT_TRUE(handler_qn_ok);
+    /* Declared typedef names must not emit self-USAGE entries, while RHS
+     * references to Payload/Result remain present. */
+    bool payload_used = false;
+    for (int i = 0; i < r->usages.count; i++) {
+        const char *rn = r->usages.items[i].ref_name;
+        for (size_t k = 0; k < sizeof(want_types) / sizeof(want_types[0]); k++) {
+            ASSERT_FALSE(rn && strcmp(rn, want_types[k]) == 0);
+        }
+        if (rn && strcmp(rn, "Payload") == 0) {
+            payload_used = true;
+        }
+    }
+    ASSERT_TRUE(payload_used);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* The call named `callee` that starts on `line`, or NULL. */
 static const CBMCall *dart_call_at(const CBMFileResult *r, const char *callee, int line) {
     for (int i = 0; i < r->calls.count; i++) {
@@ -2367,11 +2707,7 @@ TEST(dart_call_bound_with_and_without_an_error) {
         uint64_t fallbacks = cbm_usage_slow_parent_fallback_test_count();
         ASSERT_NOT_NULL(r);
         ASSERT_EQ(r->tree_has_error, k == 1);
-        if (k == 0) {
-            ASSERT_EQ(fallbacks, 0);
-        } else {
-            ASSERT_TRUE(fallbacks > 0);
-        }
+        ASSERT_EQ(fallbacks, 0);
         for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
             const CBMCall *c = dart_call_at(r, want[i].callee, want[i].line);
             ASSERT_NOT_NULL(c);
@@ -4147,6 +4483,83 @@ TEST(bash_heredoc_line_starting_with_delimiter_is_content) {
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
     ASSERT_FALSE(r->parse_incomplete);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #1626: a block opened on the heredoc's own line starts after the heredoc. The
+ * grammar read the heredoc text as the block's commands and never closed the
+ * heredoc, so every later function was missing, often with no parse gap. */
+TEST(bash_heredoc_before_open_block_issue1626) {
+    static const char *const heads[] = {
+        "python3 <<PY | while IFS='|' read -r name value; do\n"
+        "for i in range(3):\n    print(f\"item{i}|{i}\")\nPY\n"
+        "  consume \"$name\"\ndone\n",
+        "cat <<'PY' | while read -r name\n$(ghost) it's\nPY\ndo\n  consume \"$name\"\ndone\n",
+        "cat <<PY | {\nghost (\nPY\n  consume x\n}\n",
+        "cat <<PY && {\nghost (\nPY\n  consume x\n}\n",
+        "cat <<PY || (\nghost (\nPY\n  consume x\n)\n",
+        "if cat <<PY; then\nghost (\nPY\n  consume x\nfi\n",
+        "cat <<PY | if read -r n; then\nghost (\nPY\n  consume x\nfi\n",
+        "cat <<PY |\nghost (\nPY\n  consume x\n",
+        "run() {\n\tcat <<-PY | while read -r n; do\n\t\tghost (\n\tPY\n\t\tconsume x\n\tdone\n}\n",
+        "cat <<PY 3<<\"B\" | while read n; do\nghost (\nPY\nghost )\nB\n  consume x\ndone\n",
+        "cat <<PY | while read -r n; do\r\nghost (\r\nPY\r\n  consume x\r\ndone\r\n",
+    };
+    for (size_t i = 0; i < sizeof(heads) / sizeof(heads[0]); i++) {
+        char source[1024];
+        snprintf(source, sizeof(source), "%safter() {\n  tail_call\n}\n", heads[i]);
+        CBMFileResult *r = extract(source, CBM_LANG_BASH, "t", "feed.sh");
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        ASSERT_FALSE(r->parse_incomplete);
+        ASSERT_FALSE(r->parse_unusable);
+        ASSERT(has_def(r, "Function", "after"));
+        ASSERT(has_call(r, "consume"));
+        ASSERT(has_call(r, "tail_call"));
+        ASSERT_FALSE(has_call(r, "ghost"));
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
+/* The heredoc view keeps what bash runs inside a body, and leaves heredocs that
+ * already parse, and `<<` that is only text, alone. */
+TEST(bash_heredoc_view_keeps_the_rest_issue1626) {
+    CBMFileResult *r = extract("# usage: cat <<EOF | feed.sh\n"
+                               "before() {\n"
+                               "  cat <<EOF\n"
+                               "plain $(in_plain)\n"
+                               "EOF\n"
+                               "}\n"
+                               "cat <<EOF | while read -r n; do\n"
+                               "text $(in_piped a) \\$(ghost) $((1 + 2)) $(outer \"$(inner)\")\n"
+                               "at ${BRACED}/x$PLAIN\n"
+                               "$FIRST\n"
+                               "EOF\n"
+                               "  consume \"$n\"\n"
+                               "done\n"
+                               "wc -c <<<\"$n\" | cat\n"
+                               "after() {\n"
+                               "  echo ok\n"
+                               "}\n",
+                               CBM_LANG_BASH, "t", "feed.sh");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT(has_def(r, "Function", "before"));
+    ASSERT(has_def(r, "Function", "after"));
+    ASSERT(has_call(r, "in_plain"));
+    ASSERT(has_call(r, "in_piped"));
+    ASSERT(has_call(r, "outer"));
+    ASSERT(has_call(r, "inner"));
+    ASSERT_FALSE(has_call(r, "ghost"));
+    ASSERT(count_usages_named(r, "BRACED"));
+    ASSERT(count_usages_named(r, "PLAIN"));
+    for (int i = 0; i < r->defs.count; i++) {
+        if (r->defs.items[i].name && strcmp(r->defs.items[i].name, "after") == 0) {
+            ASSERT_EQ(r->defs.items[i].start_line, 15);
+        }
+    }
     cbm_free_result(r);
     PASS();
 }
@@ -7885,6 +8298,38 @@ TEST(cpp_gtest_same_name_collision_issue1266) {
 }
 
 /* #1266: TEST_F fixture macro also produces unique names. */
+/* Below src/ the name test_* marks no test file, but what a file says itself
+ * does: a GoogleTest macro and Rust's #[test]. The function beside it is none. */
+TEST(test_marked_by_content_below_src) {
+    static const struct {
+        const char *source;
+        CBMLanguage language;
+        const char *path;
+        const char *test;
+        const char *other;
+    } files[] = {{"#include <gtest/gtest.h>\nint twice(int x) { return 2 * x; }\n"
+                  "TEST(Engine, Runs) { twice(1); }\n",
+                  CBM_LANG_CPP, "src/test_engine.cpp", "TEST_Engine_Runs", "twice"},
+                 {"fn twice(x: i32) -> i32 { 2 * x }\n\n#[test]\nfn runs() { twice(1); }\n",
+                  CBM_LANG_RUST, "src/test_utils.rs", "runs", "twice"}};
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        CBMFileResult *r = extract(files[i].source, files[i].language, "t", files[i].path);
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->is_test_file);
+        int tests = 0;
+        int others = 0;
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            tests += strcmp(def->name, files[i].test) == 0 && def->is_test;
+            others += strcmp(def->name, files[i].other) == 0 && !def->is_test;
+        }
+        ASSERT_EQ(tests, 1);
+        ASSERT_EQ(others, 1);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
 TEST(cpp_gtest_f_unique_name_issue1266) {
     CBMFileResult *r = extract("TEST_F(MyFixture, FirstTest) { doStuff(); }\n"
                                "TEST_F(MyFixture, SecondTest) { doOtherStuff(); }\n",
@@ -10220,6 +10665,38 @@ TEST(c_imports_inside_preprocessor_blocks) {
     ASSERT_EQ(r->imports.count, 2);
     ASSERT(has_import(r, "top.h"));
     ASSERT(has_import(r, "extra.h"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* `require` at any depth is an import beside `use` (issue #2949): a bare module
+ * name or a literal path, never a variable, a version or an interpolated path. */
+TEST(perl_use_and_require_imports) {
+    CBMFileResult *r = extract("package My::A;\n"
+                               "use My::Used;\n"
+                               "require My::Top;\n"
+                               "sub a {\n"
+                               "    require 'My/Path.pm';\n"
+                               "    eval { require My::Maybe; 1 } or die;\n"
+                               "    require My::Cond if $x;\n"
+                               "    require $class;\n"
+                               "    require 5.010;\n"
+                               "    require \"$dir/dyn.pl\";\n"
+                               "}\n"
+                               "package My::B { use My::Inner; }\n"
+                               "1;\n",
+                               CBM_LANG_PERL, "t", "A.pm");
+    ASSERT_NOT_NULL(r);
+    static const char *const want[][2] = {
+        {"Used", "My::Used"},   {"Top", "My::Top"},   {"Path", "My/Path.pm"},
+        {"Maybe", "My::Maybe"}, {"Cond", "My::Cond"}, {"Inner", "My::Inner"},
+    };
+    int n = (int)(sizeof(want) / sizeof(want[0]));
+    ASSERT_EQ(r->imports.count, n);
+    for (int i = 0; i < n; i++) {
+        ASSERT_STR_EQ(r->imports.items[i].local_name, want[i][0]);
+        ASSERT_STR_EQ(r->imports.items[i].module_path, want[i][1]);
+    }
     cbm_free_result(r);
     PASS();
 }
@@ -14244,6 +14721,160 @@ TEST(complexity_linear_scan_in_loop) {
     PASS();
 }
 
+/* orm_call_in_loop of `func` in `src`; -1 when the function is not extracted. */
+static int orm_calls_in_loop(const char *src, CBMLanguage lang, const char *path,
+                             const char *func) {
+    CBMFileResult *r = extract(src, lang, "t", path);
+    const CBMDefinition *d = r ? find_def(r, func) : NULL;
+    int n = d ? d->orm_call_in_loop : -1;
+    if (r) {
+        cbm_free_result(r);
+    }
+    return n;
+}
+
+/* #600: only a query in a loop BODY is repeated by the loop. One that ran before
+ * the loop, or that the loop iterates over, runs once. */
+TEST(complexity_orm_call_in_loop_python_issue600) {
+    const char *src = "def inside(pks):\n"
+                      "    for pk in pks:\n"
+                      "        obj = Model.objects.get(pk=pk)\n"
+                      "\n"
+                      "def outside(qs):\n"
+                      "    rows = list(qs.filter(active=True))\n"
+                      "    for r in rows:\n"
+                      "        do(r)\n"
+                      "\n"
+                      "def header(qs):\n"
+                      "    for r in qs.filter(active=True):\n"
+                      "        do(r)\n"
+                      "\n"
+                      "def after(pks):\n"
+                      "    for pk in pks:\n"
+                      "        do(pk)\n"
+                      "    return Model.objects.get(pk=1)\n"
+                      "\n"
+                      "def inner_header(parents):\n"
+                      "    for p in parents:\n"
+                      "        for c in Child.objects.filter(parent=p):\n"
+                      "            do(c)\n"
+                      "\n"
+                      "def chain(pks, qs):\n"
+                      "    for pk in pks:\n"
+                      "        Model.objects.filter(pk=pk).order_by('x').first()\n"
+                      "        qs.filter(pk=pk)\n";
+    ASSERT_EQ(orm_calls_in_loop(src, CBM_LANG_PYTHON, "a.py", "inside"), 1);
+    ASSERT_EQ(orm_calls_in_loop(src, CBM_LANG_PYTHON, "a.py", "outside"), 0);
+    ASSERT_EQ(orm_calls_in_loop(src, CBM_LANG_PYTHON, "a.py", "header"), 0);
+    ASSERT_EQ(orm_calls_in_loop(src, CBM_LANG_PYTHON, "a.py", "after"), 0);
+    /* The inner loop's header is in the outer loop's body. */
+    ASSERT_EQ(orm_calls_in_loop(src, CBM_LANG_PYTHON, "a.py", "inner_header"), 1);
+    /* A method chain is one query. */
+    ASSERT_EQ(orm_calls_in_loop(src, CBM_LANG_PYTHON, "a.py", "chain"), 2);
+    PASS();
+}
+
+/* #600: the receiver decides, not the method name alone. */
+TEST(complexity_orm_call_receiver_issue600) {
+    const char *py = "def orm(ids, session):\n"
+                     "    for i in ids:\n"
+                     "        session.query(User).filter_by(id=i).first()\n"
+                     "        self.db_session.execute(stmt)\n"
+                     "        session.get(User, i)\n"
+                     "\n"
+                     "def other(urls, session, cache):\n"
+                     "    for u in urls:\n"
+                     "        session.get(u)\n"
+                     "        session.get('https://example.com', timeout=3)\n"
+                     "        session.get(BASE_URL, timeout=3)\n"
+                     "        cache.get(u)\n"
+                     "        self.objects.get(u)\n"
+                     "        items.filter(u)\n"
+                     "        get(u)\n";
+    ASSERT_EQ(orm_calls_in_loop(py, CBM_LANG_PYTHON, "b.py", "orm"), 3);
+    ASSERT_EQ(orm_calls_in_loop(py, CBM_LANG_PYTHON, "b.py", "other"), 0);
+
+    const char *js = "async function orm(ids) {\n"
+                     "  for (const id of ids) {\n"
+                     "    await User.findByPk(id);\n"
+                     "    await prisma.post.findMany({ where: { id } });\n"
+                     "    await this.userRepository.findOne(id);\n"
+                     "  }\n"
+                     "}\n"
+                     "async function header() {\n"
+                     "  for (const u of await User.findAll()) {\n"
+                     "    use(u);\n"
+                     "  }\n"
+                     "}\n"
+                     "function other(ids) {\n"
+                     "  for (const id of ids) {\n"
+                     "    soup.findAll(id);\n"
+                     "    ids.find((x) => x === id);\n"
+                     "    Object.create(id);\n"
+                     "  }\n"
+                     "}\n";
+    ASSERT_EQ(orm_calls_in_loop(js, CBM_LANG_JAVASCRIPT, "b.js", "orm"), 3);
+    ASSERT_EQ(orm_calls_in_loop(js, CBM_LANG_JAVASCRIPT, "b.js", "header"), 0);
+    ASSERT_EQ(orm_calls_in_loop(js, CBM_LANG_JAVASCRIPT, "b.js", "other"), 0);
+
+    const char *java = "class S {\n"
+                       "  void orm(List<Long> ids) {\n"
+                       "    for (Long id : ids) { userRepository.findById(id); }\n"
+                       "  }\n"
+                       "  void header() {\n"
+                       "    for (User u : userRepository.findAll()) { use(u); }\n"
+                       "  }\n"
+                       "}\n";
+    ASSERT_EQ(orm_calls_in_loop(java, CBM_LANG_JAVA, "S.java", "orm"), 1);
+    ASSERT_EQ(orm_calls_in_loop(java, CBM_LANG_JAVA, "S.java", "header"), 0);
+
+    /* The Kotlin grammar names no loop body: the last child is the body. */
+    const char *kt = "fun orm(ids: List<Long>) {\n"
+                     "    for (id in ids) { userRepository.findById(id) }\n"
+                     "}\n"
+                     "fun header() {\n"
+                     "    for (u in userRepository.findAll()) { use(u) }\n"
+                     "}\n";
+    ASSERT_EQ(orm_calls_in_loop(kt, CBM_LANG_KOTLIN, "s.kt", "orm"), 1);
+    ASSERT_EQ(orm_calls_in_loop(kt, CBM_LANG_KOTLIN, "s.kt", "header"), 0);
+    PASS();
+}
+
+/* #600: the condition of `do { } while` stands behind the body, and the grammars
+ * of Kotlin and Swift name neither of the two a body. */
+TEST(complexity_orm_call_loop_that_ends_with_its_condition_issue600) {
+    const char *kt = "fun body(id: Long) {\n"
+                     "    do { userRepository.findById(id) } while (more())\n"
+                     "}\n"
+                     "fun noted(id: Long) {\n"
+                     "    do /* each */ { userRepository.findById(id) } while (more())\n"
+                     "}\n"
+                     "fun condition(id: Long) {\n"
+                     "    do { go() } while (userRepository.findById(id) != null)\n"
+                     "}\n";
+    ASSERT_EQ(orm_calls_in_loop(kt, CBM_LANG_KOTLIN, "d.kt", "body"), 1);
+    ASSERT_EQ(orm_calls_in_loop(kt, CBM_LANG_KOTLIN, "d.kt", "noted"), 1);
+    ASSERT_EQ(orm_calls_in_loop(kt, CBM_LANG_KOTLIN, "d.kt", "condition"), 0);
+
+    const char *swift = "func body(id: Int) {\n"
+                        "    repeat { User.findById(id) } while more()\n"
+                        "}\n"
+                        "func condition(id: Int) {\n"
+                        "    repeat { go() } while User.findById(id)\n"
+                        "}\n"
+                        "func bare(id: Int) {\n"
+                        "    repeat { } while User.findById(id)\n"
+                        "}\n"
+                        "func plain(ids: [Int]) {\n"
+                        "    for id in ids { User.findById(id) }\n"
+                        "}\n";
+    ASSERT_EQ(orm_calls_in_loop(swift, CBM_LANG_SWIFT, "d.swift", "body"), 1);
+    ASSERT_EQ(orm_calls_in_loop(swift, CBM_LANG_SWIFT, "d.swift", "condition"), 0);
+    ASSERT_EQ(orm_calls_in_loop(swift, CBM_LANG_SWIFT, "d.swift", "bare"), 0);
+    ASSERT_EQ(orm_calls_in_loop(swift, CBM_LANG_SWIFT, "d.swift", "plain"), 1);
+    PASS();
+}
+
 /* Self-call inside a loop, not guarded by any conditional → recursion_in_loop
  * and unguarded_recursion both set. */
 TEST(complexity_recursion_in_loop_unguarded) {
@@ -14971,8 +15602,10 @@ TEST(extract_flag_exempt_method_call_not_flagged_is_method) {
 /* Python receiver-aware flag (#1276; same intent as the Perl and TS/JS flags).
  * Pins BOTH directions: an unknown receiver (a parameter, or an attribute of
  * self) IS flagged so the resolver can suppress a weak short-name match, while
- * self/cls/super() and import-bound receivers — Python's canonical cross-file
- * call shape — are NOT, so their true edges survive. */
+ * self/cls and import-bound receivers — Python's canonical cross-file call
+ * shape — are NOT, so their true edges survive. super() is flagged: the LSP
+ * answers it for a base class of the project, and a base of a library has no
+ * member here. */
 TEST(extract_python_member_call_flags_is_method) {
     CBMFileResult *r = extract("from pkg import helper\n"
                                "import tools as toolkit\n"
@@ -15011,7 +15644,7 @@ TEST(extract_python_member_call_flags_is_method) {
             ASSERT_FALSE(r->calls.items[i].is_method);
         } else if (strstr(cn, "render") != NULL) {
             super_call++;
-            ASSERT_FALSE(r->calls.items[i].is_method);
+            ASSERT_TRUE(r->calls.items[i].is_method);
         } else if (strcmp(cn, "helper.compute") == 0) {
             imported_module++;
             ASSERT_FALSE(r->calls.items[i].is_method);
@@ -15112,6 +15745,70 @@ TEST(extract_python_bare_call_flags_locally_bound_callee) {
         }
         ASSERT_EQ(cases[c].seen, 1);
     }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #1355: a bare JS/TS call is flagged unbound when no scope around it binds the
+ * name in any form: a member can only be called bare through such a binding. */
+TEST(extract_ts_bare_call_flags_unbound_callee) {
+    CBMFileResult *r = extract(
+        "import { imported } from './lib';\n"
+        "const { modMember, sub: { deepMember } } = api;\n"
+        "const { required } = require('./other');\n"
+        "function here({ paramMember, dflt = 1 }, plain) {\n"
+        "  const { localMember, key: renamed, key2: other = 1, ...rest } = api;\n"
+        "  const alias = api.alias;\n"
+        "  for (const { loopMember } of api) { loopMember(); }\n"
+        "  try { imported(); } catch ({ caught }) { caught(); }\n"
+        "  modMember(); deepMember(); required(); paramMember(); dflt(); plain();\n"
+        "  localMember(); renamed(); other(); rest(); alias(); late();\n"
+        "  const { late } = api;\n"
+        "  describe?.('x'); it<string>('y');\n"
+        "  (0, api.commaMember)(); api.dotted(); api[0].indexed(); new Built();\n"
+        "}\n"
+        "function elsewhere() { gone(); const f = () => { const { gone } = api; }; return f; }\n",
+        CBM_LANG_TYPESCRIPT, "t", "use.ts");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    struct {
+        const char *callee;
+        bool unbound;
+        int seen;
+    } cases[] = {
+        {"imported", false, 0},    {"loopMember", false, 0}, {"caught", false, 0},
+        {"modMember", false, 0},   {"deepMember", false, 0}, {"required", false, 0},
+        {"paramMember", false, 0}, {"dflt", false, 0},       {"plain", false, 0},
+        {"localMember", false, 0}, {"renamed", false, 0},    {"other", false, 0},
+        {"rest", false, 0},        {"alias", false, 0},      {"late", false, 0},
+        {"api.dotted", false, 0},  {"Built", false, 0},      {"describe", true, 0},
+        {"it", true, 0},           {"gone", true, 0},
+    };
+    const int case_count = (int)(sizeof(cases) / sizeof(cases[0]));
+    int unbound = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *call = &r->calls.items[i];
+        unbound += call->js_callee_unbound;
+        for (int c = 0; c < case_count; c++) {
+            if (call->callee_name && strcmp(call->callee_name, cases[c].callee) == 0) {
+                cases[c].seen++;
+                if (call->js_callee_unbound != cases[c].unbound) {
+                    printf("  %s(): unbound is %d\n", call->callee_name, call->js_callee_unbound);
+                }
+                ASSERT_EQ(call->js_callee_unbound, cases[c].unbound);
+            }
+        }
+    }
+    int want_unbound = 0;
+    for (int c = 0; c < case_count; c++) {
+        want_unbound += cases[c].unbound;
+        if (cases[c].seen != 1) {
+            printf("  %s() extracted %d times\n", cases[c].callee, cases[c].seen);
+        }
+        ASSERT_EQ(cases[c].seen, 1);
+    }
+    /* No other call of the file (a comma, an index, a member) is flagged. */
+    ASSERT_EQ(unbound, want_unbound);
     cbm_free_result(r);
     PASS();
 }
@@ -19689,6 +20386,69 @@ TEST(extract_python_deep_default_parent_climbs_are_linear) {
     ASSERT_LTE(slow_parents[1], slow_parents[0] * 3U + 64U);
     PASS();
 }
+
+/* Recording a binding climbs from its name three times, to the function around it
+ * or to the root: is it a parameter, a function's name, a class's name? With
+ * ts_node_parent each step descends from the ROOT, so in a chain
+ * `n0 = n1 = ... = 1`, whose names stand each a level deeper than the one before,
+ * a line of 8.5 KB took 34 s and one of 31 KB did not end. The climb takes the
+ * walk's own path, with an error in the file too; the counter records every climb
+ * that does not. */
+TEST(extract_binding_climbs_use_the_walk_cursor) {
+    enum { NAMES = 200 };
+    static const struct {
+        CBMLanguage language;
+        const char *file;
+        const char *before;
+        const char *after;
+    } cases[] = {
+        {CBM_LANG_PYTHON, "chain.py", "def f():\n    ", " = 1\n    show(n0, n199)\n"},
+        {CBM_LANG_RUBY, "chain.rb", "def f\n  ", " = 1\n  show(n0, n199)\nend\n"},
+        {CBM_LANG_ELIXIR, "chain.ex", "defmodule A do\n  def f do\n    ",
+         " = 1\n    show(n0, n199)\n  end\nend\n"},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (int error = 0; error <= 1; error++) {
+            char source[4096];
+            size_t length = strlen(cases[i].before);
+            memcpy(source, cases[i].before, length);
+            for (int n = 0; n < NAMES; n++) {
+                char name[16];
+                size_t part = (size_t)snprintf(name, sizeof(name), "%sn%d", n ? " = " : "", n);
+                memcpy(source + length, name, part);
+                length += part;
+            }
+            const char *const tail[] = {cases[i].after, error ? "x = (\n" : ""};
+            for (int k = 0; k < 2; k++) {
+                memcpy(source + length, tail[k], strlen(tail[k]) + 1U);
+                length += strlen(tail[k]);
+            }
+            cbm_usage_field_lookup_test_reset();
+            CBMFileResult *r = cbm_extract_file(source, (int)length, cases[i].language, "proj",
+                                                cases[i].file, 0, NULL, NULL);
+            ASSERT_NOT_NULL(r);
+            uint64_t slow = cbm_usage_slow_parent_fallback_test_count();
+            /* Anti-vacuous: the chain's first and last name are bound here. */
+            int bound = 0;
+            for (int u = 0; u < r->usages.count; u++) {
+                const CBMUsage *usage = &r->usages.items[u];
+                bound +=
+                    usage->ref_name && usage->semantic_reference_local_shadow &&
+                    (strcmp(usage->ref_name, "n0") == 0 || strcmp(usage->ref_name, "n199") == 0);
+            }
+            bool ok = r->tree_has_error == (error != 0) && bound == 2 && slow == 0;
+            if (!ok) {
+                printf("  %s: error %d, bound %d, slow climbs %llu\n", cases[i].file,
+                       r->tree_has_error, bound, (unsigned long long)slow);
+                wrong++;
+            }
+            cbm_free_result(r);
+        }
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
 #endif
 
 /* ===================================================================
@@ -20579,6 +21339,52 @@ TEST(iris_export_xml_multi_class) {
     ASSERT(count == 2);
     ASSERT(strstr(udl[0], "Test.First") != NULL || strstr(udl[1], "Test.First") != NULL);
     ASSERT(strstr(udl[0], "Test.Second") != NULL || strstr(udl[1], "Test.Second") != NULL);
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+static __attribute__((noinline)) unsigned char iris_dirty_stack_for_test(void) {
+    unsigned char pad[24576];
+    volatile unsigned char *p = pad;
+    for (size_t i = 0; i < sizeof(pad); i++)
+        p[i] = 'Z';
+    return p[sizeof(pad) - 1];
+}
+
+TEST(iris_export_xml_long_property_parameter_nul_terminated) {
+    char body[301];
+    memset(body, 'A', 300);
+    body[300] = '\0';
+
+    char xml[1024];
+    int xml_len = snprintf(xml, sizeof(xml),
+                           "<?xml version=\"1.0\"?>\n"
+                           "<Export generator=\"Cache\" version=\"25\">\n"
+                           "<Class name=\"Test.LongParam\">\n"
+                           "<Property name=\"P\">\n"
+                           "<Parameter name=\"BIG\">%s</Parameter>\n"
+                           "</Property>\n"
+                           "</Class>\n"
+                           "</Export>\n",
+                           body);
+    ASSERT(xml_len > 0 && xml_len < (int)sizeof(xml));
+
+    ASSERT(iris_dirty_stack_for_test() == 'Z');
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    int count = 0;
+    char **udl = cbm_iris_export_to_udl(&arena, xml, xml_len, &count);
+    ASSERT_NOT_NULL(udl);
+    ASSERT(count == 1);
+
+    char val255[256];
+    memset(val255, 'A', 255);
+    val255[255] = '\0';
+    char expected[280];
+    snprintf(expected, sizeof(expected), "Property P(BIG = %s);", val255);
+    ASSERT(strstr(udl[0], expected) != NULL);
+
     cbm_arena_destroy(&arena);
     PASS();
 }
@@ -22553,6 +23359,296 @@ TEST(python_namespace_facts_distinguish_all_operations_and_unknowns) {
     if (empty)
         cbm_free_result(empty);
     ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* An import keeps its name past a statement that runs code when nothing in the
+ * module can take the name away (extract_imports.c, "Imports that keep their
+ * name"). Each source follows `from .m import F`; the answer is for F. */
+static int py_facts_settled(const CBMFileResult *r, CBMPyNamespaceFactKind kind, const char *name) {
+    for (int i = 0; r && i < r->py_namespace.count; i++) {
+        const CBMPyNamespaceFact *f = &r->py_namespace.items[i];
+        if (f->kind == kind && (!name || (f->local_name && strcmp(f->local_name, name) == 0)))
+            return (f->flags & CBM_PY_NS_SETTLED) != 0;
+    }
+    return -1;
+}
+
+TEST(python_namespace_facts_settled_imports) {
+    static const char *const kept[] = {
+        "logger = logging.getLogger(__name__)\n",
+        "class E(Exception):\n    F = 1\n",
+        "def g(x: Optional[int], F=None):\n    F = 1\n    return F\n",
+        "names = a + b\n__all__ = names + ['c']\n",
+        "for i in range(3):\n    print(i)\n",
+        "try:\n    import json\nexcept ImportError as e:\n    json = None\n",
+        "with open('x') as fh:\n    data = fh.read()\n",
+        "print(F=1)\nC.F = 1\n",
+        "x = [F for F in range(3)]\n",
+        "x = globals()['F'], globals().get('F'), 'F' in globals()\n",
+        "names = locals()\nfor n in __all__:\n    setattr(names[n], '__module__', 'p')\n",
+        "x = '%(F)s' % globals()\ny = dict(**globals())\nprint(sorted(globals()))\n",
+        "exec('F = 1', {})\n",
+        "x = sys.modules[__name__].F\ny = getattr(sys.modules[__name__], 'F')\n",
+        "x = sys.modules[__name__].__dict__['F']\n",
+        "x = sys._getframe(0).f_globals['F']\n",
+        "sys.modules['other'] = None\nsys.modules.setdefault('a.b', None)\n",
+        "class M(B):\n    locals()['F'] = 1\n    def g(self, k):\n        self.modules[k] = 1\n",
+        "x = importlib.import_module('other')\nx.F = 1\n",
+        ("print(1)\ndef g(globals=None):\n    ns = globals or f(1).f_globals\n"
+         "    n = ns and ns.get('n') or 'x'\n    print(f'{n}')\n"),
+        "print(1)\ndef g(o):\n    vars(o)['F'] = 1\n    locals()['F'] = 2\n",
+        "print(1)\ndef g():\n    global H\n    H = 1\n",
+        "print(1)\ndef __getattr__(name):\n    raise AttributeError(name)\n",
+        "print(1)\nF: object\n",
+        "def go(names):\n    pass\ngo(locals())\nlogger = f()\n", /* a call proved harmless */
+        "exec('F = 1', globals={})\n",
+        "x = inspect.getmembers(sys.modules[__name__])\ny = builtins.len(globals())\n",
+        "if x:\n    import pkg.sub as m\n    m.F = 1\n",
+        "from .m import modules, load as import_module\nmodules.a = import_module('x')\n",
+        "vars = f()\nprint(vars)\n",
+        "m = sys.modules\nx = m['other']\nx.F = 1\ndel m['a.b']\nprint(m[__name__].F)\n",
+        "from sys import modules as m\nm['other'].F = 1\nfor k in list(m):\n    print(k)\n",
+        "print(1)\nclass C:\n    def __init__(self, modules):\n        self.modules = modules\n",
+        "print(sys)\nclass C:\n    modules = app.modules\n",
+        "print(1)\ndef g(vars, c):\n    x = vars\n    return eval(c, {'x': x})\n",
+        /* a lazy import that keeps what it was asked for: never a name that is there */
+        ("print(1)\ndef __getattr__(name):\n    if name not in LAZY:\n"
+         "        raise AttributeError(name)\n    globals()[name] = v = load(name)\n    return "
+         "v\n"),
+        ("print(1)\ndef __getattr__(name):\n    def keep(v):\n        globals()[name] = v\n"
+         "    keep(load(name))\n"),
+        ("print(1)\ndef __getattr__(key: str):\n    v = load(key=LAZY[key]).key\n"
+         "    globals()[key] = v\n    return v\n"),
+    };
+    static const char *const open[] = {
+        "globals()['x'] = 1\n",
+        "globals().update({})\n",
+        "g(globals())\n",
+        "d = globals()\nd['x'] = 1\n",
+        "d = globals()\n(d or {})['x'] = 1\n",
+        "d = globals()\nd |= {'x': 1}\n",
+        "d = globals()\ne = d\ndel e['x']\n",
+        "a = b = globals()\n",
+        "x = [globals()]\n",
+        "locals()['x'] = 1\n",
+        "vars()['x'] = 1\n",
+        "vars(sys.modules[__name__])['x'] = 1\n",
+        "class C:\n    globals()['x'] = 1\n",
+        "print(1)\ndef g():\n    return globals()\n",
+        "print(1)\ndef g(ns=None):\n    ns = ns or globals()\n    ns['F'] = 1\n",
+        "print(1)\ndef g(ns=None):\n    (globals() if ns is None else ns)['F'] = 1\n",
+        "print(1)\ndef g(globals):\n    pass\nh = globals\n",
+        "exec('x = 1')\n",
+        "exec('x = 1', globals())\n",
+        "print(1)\ndef g(c):\n    eval(c)\n",
+        "setattr(sys.modules[__name__], 'x', 1)\n",
+        "sys.modules[__name__].__setattr__('x', 1)\n",
+        "getattr(sys.modules[__name__], '__dict__')['x'] = 1\n",
+        "getattr(sys.modules[__name__], name)('x', 1)\n",
+        "getattr(globals(), 'update')(x=1)\n",
+        "getattr(sys.modules[__name__])\n",
+        "sys.modules[__name__].x = 1\n",
+        "sys.modules[__name__] = object()\n",
+        "me = sys.modules[__name__]\nme.x = 1\n",
+        "g(sys.modules[__name__])\n",
+        "sys.modules[__name__].__dict__.update(x=1)\n",
+        "importlib.import_module(__name__).x = 1\n",
+        "sys._getframe(0).f_globals['x'] = 1\n",
+        "g.__globals__['x'] = 1\n",
+        "g = globals\ng()['x'] = 1\n",
+        "builtins.exec('x = 1')\n",
+        "six.exec_('x = 1')\n",
+        "inspect.getmodule(g).x = 1\n",
+        "sys.modules.get(__name__).x = 1\n",
+        "sys.modules.update(x)\n",
+        "importlib.import_module('a.pkg').x = 1\n",
+        "import pkg\npkg.x = 1\n",
+        "print(1)\ndef g():\n    global F\n    F = 1\n",
+        "print(1)\nF = None\n",
+        "print(1)\nF += 1\n",
+        "print(1)\ndel F\n",
+        "print(1)\nimport F\n",
+        "print(1)\nimport os as F\n",
+        "print(1)\nfrom .m import F\n",
+        "try:\n    from .m2 import F\nexcept ImportError:\n    pass\n",
+        "if x:\n    pass\nelse:\n    F = None\n",
+        "if x:\n    def F():\n        pass\n",
+        "if x:\n    from .m2 import *\n",
+        "for i, F in y:\n    pass\n",
+        "with y as F:\n    pass\n",
+        "with (y as F):\n    pass\n",
+        "with (y as F,):\n    pass\n",
+        "try:\n    pass\nexcept ValueError as F:\n    pass\n",
+        "print(F := 1)\n",
+        "x = [(F := i) for i in y]\n",
+        "match y:\n    case int() as F:\n        pass\n",
+        "match y:\n    case F:\n        pass\n",
+        "a, *F = y()\n",
+        "exec('x = 1', None)\n",
+        "exec('x = 1', locals={})\n",
+        "exec('x = 1', globals=None)\n",
+        "eval(c, *d)\n",
+        "v = vars\nv()['x'] = 1\n",
+        "v = locals\nv()['x'] = 1\n",
+        "m = sys.modules\nm[__name__].x = 1\n",
+        "from sys import modules as m\nm[__name__].x = 1\n",
+        "m = sys.modules\nn = m\nme = n[__name__]\nme.x = 1\n",
+        "m = sys.modules\nm.update(x)\n",
+        "m = sys.modules\nC.mods = m\nC.mods[__name__].x = 1\n",
+        "print(1)\nclass C:\n    mods = sys.modules\nC.mods[__name__].x = 1\n",
+        "print(1)\ndef g(o):\n    o.mods = sys.modules\n    o.mods[__name__].x = 1\n",
+        "from importlib import import_module as load\nload(__name__).x = 1\n",
+        "from builtins import globals as g\ng()['x'] = 1\n",
+        "sys.modules.__getitem__(__name__).x = 1\n",
+        "importlib.import_module(__package__).x = 1\n",
+        "importlib.import_module('.', __name__).x = 1\n",
+        "reader.dict(globals())\n",
+        "g.getattr(sys.modules[__name__], 'x')\n",
+        "if x:\n    import pkg\n    pkg.x = 1\n",
+        "try:\n    import pkg as me\nexcept ImportError:\n    me = None\nme.x = 1\n",
+        "print(1)\ndef g():\n    import pkg\n    pkg.x = 1\n",
+        "class C:\n    ns = globals()\nC.ns['x'] = 1\n",
+        "class C:\n    me = sys.modules[__name__]\nC.me.x = 1\n",
+        "import pkg.sub\npkg.x = 1\n",
+        "__import__('pkg.sub').x = 1\n",
+        /* no lazy import of what is asked for: another key, function or use */
+        "print(1)\ndef __getattr__(name):\n    globals()['x'] = 1\n",
+        "print(1)\ndef __getattr__(name):\n    del globals()[name]\n",
+        "print(1)\ndef __getattr__(name):\n    globals()[name].x = globals()\n",
+        "print(1)\ndef load(name):\n    globals()[name] = 1\n",
+        "print(1)\ndef __getattr__(a, name):\n    globals()[name] = 1\n",
+        "@once\ndef __getattr__(name):\n    globals()[name] = 1\n",
+        "class C:\n    def __getattr__(name):\n        globals()[name] = 1\n",
+        "print(1)\ndef __getattr__(name):\n    name = 'x'\n    globals()[name] = 1\n",
+        "print(1)\ndef __getattr__(name):\n    name += 'x'\n    globals()[name] = 1\n",
+        "print(1)\ndef __getattr__(name):\n    for name in LAZY:\n        globals()[name] = 1\n",
+        ("print(1)\ndef __getattr__(name):\n    def g():\n        nonlocal name\n"
+         "        name = 'x'\n    g()\n    globals()[name] = 1\n"),
+        ("print(1)\ndef __getattr__(name):\n    def put(name):\n        globals()[name] = 1\n"
+         "    put('x')\n"),
+        "print(1)\ndef __getattr__(name):\n    globals()[name] = 1\nload = __getattr__\n",
+    };
+    enum { KEPT = sizeof(kept) / sizeof(kept[0]), OPEN = sizeof(open) / sizeof(open[0]) };
+    int wrong = 0;
+    for (int i = 0; i < KEPT + OPEN; i++) {
+        const char *tail = i < KEPT ? kept[i] : open[i - KEPT];
+        char source[512];
+        snprintf(source, sizeof(source), "from .m import F\n%s", tail);
+        CBMFileResult *r = extract(source, CBM_LANG_PYTHON, "t", "pkg/__init__.py");
+        int got = py_facts_valid_complete(r)
+                      ? py_facts_settled(r, CBM_PY_NS_IMPORT_NAME, "F")
+                      : CBM_NOT_FOUND;
+        if (got != (i < KEPT)) {
+            printf("  settled %d, want %d after:\n%s", got, i < KEPT, tail);
+            wrong++;
+        }
+        if (r)
+            cbm_free_result(r);
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* What an import of the module itself is depends on the file's name. */
+TEST(python_namespace_facts_settled_by_file_name) {
+    static const struct {
+        const char *path;
+        const char *source;
+        const char *name;
+        int settled;
+    } cases[] = {
+        /* what is called is no module: this setup is not setup.py */
+        {"setup.py", "from setuptools import setup\nsetup(name='x')\n", "setup", 1},
+        /* a module redis.py that imports redis means another one */
+        {"lib/redis.py", "from .m import F\nimport redis\nredis.F = 1\n", "F", 1},
+        {"lib/redis/__init__.py", "from .m import F\nimport redis\nredis.F = 1\n", "F", 0},
+        /* own/__init__.py: `import own.sub` binds own; in own.py that is another */
+        {"lib/redis/__init__.py", "from .m import F\nimport redis.a\nredis.F = 1\n", "F", 0},
+        {"lib/redis.py", "from .m import F\nimport redis.a\nredis.F = 1\n", "F", 1},
+        {"lib/redis.py", "from .m import F\n__import__('redis.a').F = 1\n", "F", 1},
+        {"lib/redis/__init__.py", "from .m import F\n__import__('a.b').F = 1\n", "F", 1},
+        /* the package of a module is not the module */
+        {"lib/redis.py", "from .m import F\nimport_module(__package__).F = 1\n", "F", 1},
+        {"lib/mod.py", "from .m import F\nfrom lib import mod\nmod.F = 1\n", "F", 0},
+        {"lib/mod.py", "from .m import F\nimport lib.mod as me\nme.F = 1\n", "F", 0},
+        /* no import can name this file, nor its names */
+        {"lib/0001_initial.py", "from .m import F\nprint(1)\n", "F", 0},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CBMFileResult *r = extract(cases[i].source, CBM_LANG_PYTHON, "t", cases[i].path);
+        int got = py_facts_valid_complete(r)
+                      ? py_facts_settled(r, CBM_PY_NS_IMPORT_NAME, cases[i].name)
+                      : CBM_NOT_FOUND;
+        if (got != cases[i].settled) {
+            printf("  settled %d, want %d in %s:\n%s", got, cases[i].settled, cases[i].path,
+                   cases[i].source);
+            wrong++;
+        }
+        if (r)
+            cbm_free_result(r);
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* A star import lists what the module also binds in another way; a literal
+ * __all__ is settled while top-level assignments alone write it. */
+TEST(python_namespace_facts_settled_star_and_all) {
+    static const struct {
+        const char *source;
+        CBMPyNamespaceFactKind kind;
+        int settled;
+        const char *names; /* what the star leaves to the module, in order */
+    } cases[] = {
+        {"from .m import *\nprint(1)\n", CBM_PY_NS_IMPORT_STAR, 1, ""},
+        {"from .m import *\ntry:\n    from .m2 import F\nexcept ImportError:\n    F = None\n"
+         "def own():\n    pass\nx = 1\n",
+         CBM_PY_NS_IMPORT_STAR, 1, "F x"},
+        {"from .m import *\nglobals()['x'] = 1\n", CBM_PY_NS_IMPORT_STAR, 0, ""},
+        /* a name two imports bind: the later one after the star decides, after
+         * both the star does; a second star asks nothing new */
+        {"from .a import F\nfrom .m import *\nfrom .b import F\nprint(1)\n", CBM_PY_NS_IMPORT_STAR,
+         1, "F"},
+        {"from .a import F\nfrom .b import F\nfrom .m import *\nprint(1)\n", CBM_PY_NS_IMPORT_STAR,
+         1, ""},
+        {"from .m import *\nif TYPE_CHECKING:\n    from .a import F\nfrom .b import F\nprint(1)\n",
+         CBM_PY_NS_IMPORT_STAR, 1, "F"},
+        {"from .m import *\nfrom .a import F\nfrom .a import F\nfrom .n import *\nprint(1)\n",
+         CBM_PY_NS_IMPORT_STAR, 1, "F"},
+        {"from .m import *\nfrom .a import F\nprint(1)\n", CBM_PY_NS_IMPORT_STAR, 1, ""},
+        {"from .m import *\nx = 1\n", CBM_PY_NS_IMPORT_STAR, 0, ""}, /* nothing to outlive */
+        {"__all__ = ['a']\nprint(1)\n", CBM_PY_NS_ALL_SET, 1, NULL},
+        {"__all__ = ['a']\nprint(1)\n__all__ += ['b']\n", CBM_PY_NS_ALL_APPEND, 1, NULL},
+        {"__all__ = ['a']\nfor n in __all__:\n    print(n)\n", CBM_PY_NS_ALL_SET, 1, NULL},
+        {"__all__ = ['a']\n__all__.append('b')\n", CBM_PY_NS_ALL_SET, 0, NULL},
+        {"__all__ = ['a']\nextend(__all__)\n", CBM_PY_NS_ALL_SET, 0, NULL},
+        {"__all__ = ['a']\nif x:\n    __all__ += ['b']\n", CBM_PY_NS_ALL_SET, 0, NULL},
+        {"__all__ = ['a']\nprint(1)\ndef g(f):\n    __all__.append(f)\n", CBM_PY_NS_ALL_SET, 0, NULL},
+        {"__all__ = ['a']\nglobals()['x'] = 1\n", CBM_PY_NS_ALL_SET, 0, NULL},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CBMFileResult *r = extract(cases[i].source, CBM_LANG_PYTHON, "t", "pkg/__init__.py");
+        int got = py_facts_valid_complete(r) ? py_facts_settled(r, cases[i].kind, NULL)
+                                             : CBM_NOT_FOUND;
+        char names[64] = "";
+        const CBMPyNamespaceFact *f = got >= 0 ? r->py_namespace.items : NULL;
+        while (f && f->kind != cases[i].kind)
+            f++;
+        for (int k = 0; f && cases[i].names && k < f->name_count; k++)
+            snprintf(names + strlen(names), sizeof(names) - strlen(names), "%s%s", k ? " " : "",
+                     f->names[k]);
+        if (got != cases[i].settled || (cases[i].names && strcmp(names, cases[i].names) != 0)) {
+            printf("  settled %d (%s), want %d (%s) in:\n%s", got, names, cases[i].settled,
+                   cases[i].names ? cases[i].names : "", cases[i].source);
+            wrong++;
+        }
+        if (r)
+            cbm_free_result(r);
+    }
+    ASSERT_EQ(wrong, 0);
     PASS();
 }
 
@@ -24663,11 +25759,163 @@ TEST(grpc_go_client_carries_its_service_issue953) {
     PASS();
 }
 
+static const char *axios_base_url_of(const CBMFileResult *r, const char *name) {
+    if (!r) {
+        return NULL;
+    }
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && strcmp(d->name, name) == 0 && d->http_client) {
+            return d->http_base_url ? d->http_base_url : "";
+        }
+    }
+    return NULL;
+}
+
+/* #3366: a constant is known from its line on, however many stand between it and the
+ * client; one that is declared twice is not known, nor is one used before its line. */
+TEST(axios_baseurl_constants_in_file_order_issue3366) {
+    const char *src = "import axios from 'axios';\n"
+                      "const early = late;\n"
+                      "const late = '/late', c0 = '/c';\n"
+                      "const c1 = c0; const c2 = c1; const c3 = c2; const c4 = c3;\n"
+                      "const c5 = c4; const c6 = c5; const c7 = c6; const c8 = `${c7}/8`;\n"
+                      "const origin = `${process.env.HOST}/v1`;\n"
+                      "const twice = '/one';\n"
+                      "const twice = '/two';\n"
+                      "export const chain = axios.create({ baseURL: c8 });\n"
+                      "export const second = axios.create({ baseURL: late });\n"
+                      "export const before = axios.create({ baseURL: early });\n"
+                      "export const both = axios.create({ baseURL: twice });\n"
+                      "export const behind = axios.create({ baseURL: origin });\n"
+                      "export const inside = axios.create({ baseURL: `${origin}/x` });\n";
+    CBMFileResult *r = extract(src, CBM_LANG_TYPESCRIPT, "t", "src/order.ts");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(axios_base_url_of(r, "chain"), "/c/8");
+    ASSERT_STR_EQ(axios_base_url_of(r, "second"), "/late");
+    ASSERT_STR_EQ(axios_base_url_of(r, "before"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "both"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "behind"), "/v1");
+    ASSERT_STR_EQ(axios_base_url_of(r, "inside"), "/x");
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The work for N clients that name N constants, each made of the one before it, and of a
+ * long text that many constants name. */
+static uint64_t axios_base_url_work(int n) {
+    enum { LINE = 128, LONG = 4000 };
+    size_t cap = (size_t)n * LINE * 3 + LONG + LINE;
+    char *src = malloc(cap);
+    if (!src) {
+        return 0;
+    }
+    size_t at =
+        (size_t)snprintf(src, cap, "import axios from 'axios';\nconst c0 = '/v';\nconst big = '/");
+    memset(src + at, 'x', LONG);
+    at += LONG;
+    at += (size_t)snprintf(src + at, cap - at, "';\n");
+    for (int i = 1; i <= n; i++) {
+        at += (size_t)snprintf(src + at, cap - at,
+                               "const c%d = c%d;\nconst b%d = big + '';\n"
+                               "export const k%d = axios.create({ baseURL: c%d });\n",
+                               i, i - 1, i, i, i);
+    }
+    uint64_t before = cbm_extract_test_js_base_url_work();
+    CBMFileResult *r = extract(src, CBM_LANG_TYPESCRIPT, "t", "src/many.ts");
+    uint64_t work = cbm_extract_test_js_base_url_work() - before;
+    char last[32];
+    snprintf(last, sizeof(last), "k%d", n);
+    const char *url = axios_base_url_of(r, last);
+    bool ok = url && strcmp(url, "/v") == 0;
+    cbm_free_result(r);
+    free(src);
+    return ok ? work : 0;
+}
+
+/* Twice the clients and constants are twice the work: each constant is worked out once,
+ * and a text that is too long for a base URL is not read at all. */
+TEST(axios_baseurl_constants_are_read_once) {
+    uint64_t one = axios_base_url_work(200);
+    uint64_t two = axios_base_url_work(400);
+    printf("  [base url] work %llu, twice the file %llu\n", (unsigned long long)one,
+           (unsigned long long)two);
+    ASSERT_GT(one, 200);
+    ASSERT_LT(two, one * 5 / 2);
+    ASSERT_LT(one, 200 * 20);
+    PASS();
+}
+
+/* #3366: static baseURL resolution for axios.create({ baseURL: ... }). */
+TEST(axios_baseurl_static_expressions_issue3366) {
+    const char *src =
+        "import axios from 'axios';\n"
+        "const API_PREFIX = '/api';\n"
+        "export const ORIGIN = 'https://api.example.com';\n"
+        "const baseURL = '/shorthand';\n"
+        "let MUTABLE = '/mutable';\n"
+        "export const litClient = axios.create({ baseURL: '/api' });\n"
+        "export const tplPlain = axios.create({ baseURL: `/v1` });\n"
+        "export const tplEnv = axios.create({ baseURL: `${process.env.API_ORIGIN}/api` });\n"
+        "export const tplScheme = axios.create({ baseURL: `https://${host}/api/v2` });\n"
+        "export const tplHostPort = axios.create({ baseURL: `http://${host}:${port}/api` });\n"
+        "export const tplConst = axios.create({ baseURL: `${ORIGIN}/api` });\n"
+        "export const nullishClient = axios.create({ baseURL: process.env.API_BASE ?? '/api' });\n"
+        "export const orClient = axios.create({ baseURL: import.meta.env.VITE_API || '/v3' });\n"
+        "export const chainFallback = axios.create({ baseURL: process.env.A ?? process.env.B ?? "
+        "API_PREFIX });\n"
+        "export const constClient = axios.create({ baseURL: API_PREFIX });\n"
+        "export const shortClient = axios.create({ baseURL });\n"
+        "export const plusEnv = axios.create({ baseURL: process.env.API_ORIGIN + '/api' });\n"
+        "export const plusConst = axios.create({ baseURL: ORIGIN + '/v4' });\n"
+        "export const castClient = axios.create({ baseURL: (process.env.API_BASE ?? '/cast') as "
+        "string });\n"
+        "export const envOnly = axios.create({ baseURL: process.env.API_BASE_URL });\n"
+        "export const dynSlashOnly = axios.create({ baseURL: `${process.env.API_ORIGIN}/` });\n"
+        "export const dynNoSlash = axios.create({ baseURL: `${process.env.API_ORIGIN}api` });\n"
+        "export const dynTrailing = axios.create({ baseURL: `/api/${version}` });\n"
+        "export const dynMidPath = axios.create({ baseURL: `${host}/v1/${tenant}/items` });\n"
+        "export const letClient = axios.create({ baseURL: MUTABLE });\n"
+        "export const badFallback = axios.create({ baseURL: process.env.X ?? 'not-a-path' });\n"
+        "export const emptyFallback = axios.create({ baseURL: process.env.X ?? '' });\n";
+
+    CBMFileResult *r = extract(src, CBM_LANG_TYPESCRIPT, "t", "src/clients.ts");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(axios_base_url_of(r, "litClient"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "tplPlain"), "/v1");
+    ASSERT_STR_EQ(axios_base_url_of(r, "tplEnv"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "tplScheme"), "/api/v2");
+    ASSERT_STR_EQ(axios_base_url_of(r, "tplHostPort"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "tplConst"), "https://api.example.com/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "nullishClient"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "orClient"), "/v3");
+    ASSERT_STR_EQ(axios_base_url_of(r, "chainFallback"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "constClient"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "shortClient"), "/shorthand");
+    ASSERT_STR_EQ(axios_base_url_of(r, "plusEnv"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "plusConst"), "https://api.example.com/v4");
+    ASSERT_STR_EQ(axios_base_url_of(r, "castClient"), "/cast");
+    /* Negative controls: dynamic or invalid baseURLs must remain unset. */
+    ASSERT_STR_EQ(axios_base_url_of(r, "envOnly"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "dynSlashOnly"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "dynNoSlash"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "dynTrailing"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "dynMidPath"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "letClient"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "badFallback"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "emptyFallback"), "");
+    cbm_free_result(r);
+    PASS();
+}
+
 SUITE(extraction) {
     RUN_TEST(grpc_proto_service_carries_its_package_issue953);
     RUN_TEST(grpc_go_client_carries_its_service_issue953);
     RUN_TEST(go_kit_grpc_client_names_issue3537);
     RUN_TEST(go_constant_carries_its_grpc_service_issue3537);
+    RUN_TEST(axios_baseurl_static_expressions_issue3366);
+    RUN_TEST(axios_baseurl_constants_in_file_order_issue3366);
+    RUN_TEST(axios_baseurl_constants_are_read_once);
 #ifdef _WIN32
     RUN_TEST(extraction_marker_round_trips_non_ascii_environment_path);
 #endif
@@ -24684,6 +25932,9 @@ SUITE(extraction) {
     RUN_TEST(python_namespace_facts_preserve_order_and_import_provenance);
     RUN_TEST(python_namespace_facts_distinguish_all_operations_and_unknowns);
     RUN_TEST(python_namespace_facts_unknown_effects_and_body_stability);
+    RUN_TEST(python_namespace_facts_settled_imports);
+    RUN_TEST(python_namespace_facts_settled_by_file_name);
+    RUN_TEST(python_namespace_facts_settled_star_and_all);
     RUN_TEST(python_namespace_facts_parse_errors_are_complete_unknown);
     RUN_TEST(python_namespace_facts_type_checking_alternatives);
     RUN_TEST(python_namespace_facts_string_statements_and_future_imports);
@@ -24704,6 +25955,7 @@ SUITE(extraction) {
     RUN_TEST(extract_csharp_argument_values_use_the_walk_cursor);
     RUN_TEST(extract_rescript_let_bindings_use_the_walk_cursor);
     RUN_TEST(extract_python_deep_default_parent_climbs_are_linear);
+    RUN_TEST(extract_binding_climbs_use_the_walk_cursor);
 #endif
 
     /* Perl call-graph noise (#459 follow-up) */
@@ -24716,6 +25968,7 @@ SUITE(extraction) {
     RUN_TEST(extract_flag_exempt_method_call_not_flagged_is_method);
     RUN_TEST(extract_python_member_call_flags_is_method);
     RUN_TEST(extract_python_bare_call_flags_locally_bound_callee);
+    RUN_TEST(extract_ts_bare_call_flags_unbound_callee);
     RUN_TEST(extract_tsx_bare_call_flags_locally_bound_callee);
     RUN_TEST(extract_python_bare_call_flag_is_depth_independent);
     RUN_TEST(extract_go_selector_call_flags_is_method);
@@ -24835,6 +26088,7 @@ SUITE(extraction) {
     RUN_TEST(iris_export_xml_property_parameter_index);
     RUN_TEST(iris_export_xml_calls_extracted);
     RUN_TEST(iris_export_xml_multi_class);
+    RUN_TEST(iris_export_xml_long_property_parameter_nul_terminated);
 
     /* R box-module imports + member calls */
     RUN_TEST(extract_r_box_use_imports_issue218);
@@ -24845,6 +26099,11 @@ SUITE(extraction) {
     RUN_TEST(extract_c_macros_issue375);
     RUN_TEST(extract_cpp_inc_linkage_and_callback);
     RUN_TEST(extract_cpp_namespace_alias_call_is_named_by_its_target);
+    RUN_TEST(extract_cpp_namespace_aliases_past_sixteen_boundary);
+    RUN_TEST(extract_cpp_self_extending_namespace_alias_stays_short);
+    RUN_TEST(extract_cpp_scoped_namespace_aliases_retire_and_restore_past_sixteen);
+    RUN_TEST(extract_cuda_namespace_aliases_past_sixteen);
+    RUN_TEST(extract_cpp_namespace_alias_ignores_comments_and_broken_target);
     RUN_TEST(extract_cpp_macros_issue375);
     RUN_TEST(extract_cpp_functionlike_macro_type_arg_no_false_parse_partial_issue1071);
     RUN_TEST(extract_cpp_real_in_body_error_still_flagged_issue1071);
@@ -24905,6 +26164,7 @@ SUITE(extraction) {
     RUN_TEST(swift_protocol);
     RUN_TEST(kotlin_function);
     RUN_TEST(kotlin_class);
+    RUN_TEST(kotlin_interface_label);
     RUN_TEST(scala_function);
     RUN_TEST(scala_class);
     RUN_TEST(extract_scala_named_infix_call_names_its_receiver);
@@ -24915,6 +26175,7 @@ SUITE(extraction) {
     RUN_TEST(dart_class);
     RUN_TEST(dart_extension_members);
     RUN_TEST(dart_mixin_members);
+    RUN_TEST(dart_typedef_extraction_issue3011);
     RUN_TEST(dart_call_bare_shape);
     RUN_TEST(dart_call_locally_bound);
     RUN_TEST(dart_call_bound_with_and_without_an_error);
@@ -24966,6 +26227,8 @@ SUITE(extraction) {
     RUN_TEST(lua_function);
     RUN_TEST(bash_function);
     RUN_TEST(bash_heredoc_line_starting_with_delimiter_is_content);
+    RUN_TEST(bash_heredoc_before_open_block_issue1626);
+    RUN_TEST(bash_heredoc_view_keeps_the_rest_issue1626);
     RUN_TEST(perl_function);
     RUN_TEST(r_function);
 
@@ -25092,6 +26355,7 @@ SUITE(extraction) {
     RUN_TEST(cpp_function);
     RUN_TEST(cpp_gtest_same_name_collision_issue1266);
     RUN_TEST(cpp_gtest_f_unique_name_issue1266);
+    RUN_TEST(test_marked_by_content_below_src);
     RUN_TEST(cpp_gtest_body_caller_is_test_node);
     RUN_TEST(cpp_gtest_preprocessed_view_names_the_raw_test);
     RUN_TEST(cpp_gtest_preprocessed_view_one_line_pair);
@@ -25203,6 +26467,7 @@ SUITE(extraction) {
     RUN_TEST(rust_imports);
     RUN_TEST(c_imports);
     RUN_TEST(c_imports_inside_preprocessor_blocks);
+    RUN_TEST(perl_use_and_require_imports);
     RUN_TEST(ruby_imports);
     RUN_TEST(lua_imports);
     RUN_TEST(import_stress_go);
@@ -25334,6 +26599,9 @@ SUITE(extraction) {
     RUN_TEST(complexity_loop_with_branch);
     RUN_TEST(complexity_flat_no_loops);
     RUN_TEST(complexity_linear_scan_in_loop);
+    RUN_TEST(complexity_orm_call_in_loop_python_issue600);
+    RUN_TEST(complexity_orm_call_receiver_issue600);
+    RUN_TEST(complexity_orm_call_loop_that_ends_with_its_condition_issue600);
     RUN_TEST(complexity_recursion_in_loop_unguarded);
     RUN_TEST(complexity_guarded_recursion);
     RUN_TEST(complexity_super_only_not_recursive);

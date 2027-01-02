@@ -56,6 +56,10 @@ bool cbm_is_exported(const char *name, CBMLanguage lang);
 // Check if a file is a test file based on path and language.
 bool cbm_is_test_file(const char *rel_path, CBMLanguage lang);
 
+// `test_` in front of a file name marks a test, except below a source folder:
+// lib/test_bitmap.c is one, src/mcp/test_impact.c is code about tests.
+bool cbm_test_prefix_marks_test(const char *rel_path);
+
 // Find the rightmost occurrence of a path-bounded JVM source-set segment
 // (e.g. "src/main/", "src/test/", "src/integrationTest/") inside path[0..dir_end).
 const char *cbm_find_jvm_source_set(const char *path, size_t dir_end, const char *seg,
@@ -278,6 +282,11 @@ TSNode cbm_cpp_class_template_scope(TSNode scope, const char *source);
 
 bool cbm_cpp_namespace_listed(const char *list, const char *name, size_t len);
 size_t cbm_cpp_namespace_names_fill(const CBMExtractCtx *ctx, char *out, size_t cap);
+
+/* Java and Kotlin, `receiver.name`: whether the receiver is written like a type
+ * (names joined by dots, the last with a capital first letter) that is none of
+ * the classes around `scope_qn`, the definition it stands in. */
+bool cbm_jvm_other_type(const CBMExtractCtx *ctx, TSNode receiver, const char *scope_qn);
 bool cbm_cpp_file_declares_namespace(CBMExtractCtx *ctx, const char *name);
 /* The dotted path of every namespace the file opens, separated by spaces
  * (CBMFileResult.cpp_namespaces); NULL when the file opens no named namespace. */
@@ -303,6 +312,10 @@ TSNode cbm_find_child_by_kind(TSNode parent, const char *kind);
 // the grammar gives no `name` field: its first identifier child. A null node
 // for every other node and language.
 TSNode cbm_dart_mixin_name(CBMLanguage lang, TSNode node);
+/* Dart `type_alias` carries no `name` field. Return the declared alias
+ * `type_identifier` for both modern (`typedef Name<T> = RHS;`) and legacy
+ * function-typedef (`typedef [Ret] Name<T>(...);`) forms, else null. */
+TSNode cbm_dart_type_alias_name(CBMLanguage lang, TSNode node);
 
 // ObjectScript `Do obj.M()` / `Job obj.M()`: grammar v1.9.15+ hides the old
 // `method_call` wrapper, so its receiver and `oref_method` sit directly under

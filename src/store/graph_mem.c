@@ -9,6 +9,7 @@
 #include "foundation/mem_core.h"
 #include "foundation/platform.h"
 
+#include <limits.h>
 #include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -586,14 +587,27 @@ cbm_graph_mem_types_t cbm_graph_mem_type_mask(const cbm_graph_mem_t *g, const ch
     return mask;
 }
 
+size_t cbm_graph_mem_id_count(const cbm_graph_mem_t *g) {
+    return g ? g->n_ids : 0;
+}
+
 int cbm_graph_mem_degree(const cbm_graph_mem_t *g, int64_t id, bool inbound,
-                         cbm_graph_mem_types_t mask) {
+                         cbm_graph_mem_types_t mask, const uint8_t *excluded_sources) {
     if (!g || id < 0 || id >= (int64_t)g->n_ids) {
         return 0;
     }
     const uint32_t *off = inbound ? g->in_off : g->out_off;
     const uint8_t *type = inbound ? g->in_type : g->out_type;
     int n = 0;
+    if (inbound && excluded_sources) {
+        for (uint32_t e = off[id]; e < off[id + SKIP_ONE]; e++) {
+            uint32_t src = g->in_nbr[e];
+            if (!(excluded_sources[src / CHAR_BIT] & (CBM_GRAPH_MEM_LOW_BIT << (src % CHAR_BIT)))) {
+                n += (int)((mask >> type[e]) & CBM_GRAPH_MEM_LOW_BIT);
+            }
+        }
+        return n;
+    }
     for (uint32_t e = off[id]; e < off[id + 1]; e++) {
         n += (int)((mask >> type[e]) & 1U);
     }
