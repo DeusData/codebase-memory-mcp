@@ -5335,38 +5335,68 @@ static void filter_bindings_where(const cbm_where_clause_t *where, binding_t *vb
     *vcount = kept;
 }
 
-/* Build a key from a projected vbinding's value tuple (all WITH output items),
- * used to detect duplicate rows for WITH DISTINCT (#238). */
-static void with_proj_key(cbm_return_clause_t *wc, binding_t *b, char *key, size_t key_sz) {
-    int kl = 0;
-    key[0] = '\0';
-    char name_buf[CBM_SZ_256];
+/* Format node IDs separately from scalar values so both retain their identity. */
+static const char *with_proj_value(binding_t *b, const char *alias, char id[CBM_SZ_32]) {
+    const cbm_node_t *node = binding_get(b, alias);
+    if (node && node->id > 0) {
+        snprintf(id, CBM_SZ_32, "%lld", (long long)node->id);
+        return id;
+    }
+    return node ? value_or_empty(node->name) : binding_get_virtual(b, alias, NULL);
+}
+
+static const char *with_proj_key(cbm_return_clause_t *wc, binding_t *b, char **buf, size_t *cap) {
+    size_t used = 0;
     for (int ci = 0; ci < wc->count; ci++) {
+        char name_buf[CBM_SZ_256], id[CBM_SZ_32], prefix[CBM_SZ_32];
         const char *alias = resolve_item_alias(&wc->items[ci], name_buf, sizeof(name_buf));
-        const char *v = binding_get_virtual(b, alias, NULL);
-        int w = snprintf(key + kl, (kl < (int)key_sz) ? key_sz - (size_t)kl : 0, "%s|", v ? v : "");
-        if (w > 0) {
-            kl += w;
+        const char *value = with_proj_value(b, alias, id);
+        size_t len = strlen(value);
+        size_t prefix_len = (size_t)snprintf(prefix, sizeof(prefix), "%c%zu:",
+                                             value == id ? 'N' : 'S', len);
+        size_t need = used + prefix_len + len + 1;
+        if (need > *cap) {
+            char *grown = cbm_realloc(CBM_MEM_CLASS_OTHER, *buf, need);
+            if (!grown) {
+                return NULL;
+            }
+            *buf = grown;
+            *cap = need;
         }
-        if (kl >= (int)key_sz) {
-            break; /* buffer full */
+        memcpy(*buf + used, prefix, prefix_len);
+        used += prefix_len;
+        memcpy(*buf + used, value, len + 1);
+        used += len;
+    }
+    return used ? *buf : "";
+}
+
+static bool with_proj_equal(cbm_return_clause_t *wc, binding_t *a, binding_t *b) {
+    for (int ci = 0; ci < wc->count; ci++) {
+        char name_buf[CBM_SZ_256], aid[CBM_SZ_32], bid[CBM_SZ_32];
+        const char *alias = resolve_item_alias(&wc->items[ci], name_buf, sizeof(name_buf));
+        const char *av = with_proj_value(a, alias, aid);
+        const char *bv = with_proj_value(b, alias, bid);
+        if ((av == aid) != (bv == bid) || strcmp(av, bv) != 0) {
+            return false;
         }
     }
+    return true;
 }
 
 /* Apply WITH DISTINCT: drop projected rows whose value tuple duplicates an
  * earlier one, keeping first occurrence (#238 — previously silently ignored). */
 static void with_apply_distinct(cbm_return_clause_t *wc, binding_t *vbindings, int *vcount) {
     cypher_key_index_t seen = {0};
+    char *buf = NULL;
+    size_t cap = 0;
     int kept = 0;
     for (int i = 0; i < *vcount; i++) {
-        char key[CBM_SZ_1K];
-        with_proj_key(wc, &vbindings[i], key, sizeof(key));
+        const char *key = with_proj_key(wc, &vbindings[i], &buf, &cap);
+        seen.failed = seen.failed || !key;
         int found = key_index_find(&seen, key);
         for (int j = 0; found == KEY_INDEX_UNKNOWN && j < kept; j++) {
-            char pkey[CBM_SZ_1K];
-            with_proj_key(wc, &vbindings[j], pkey, sizeof(pkey));
-            if (strcmp(key, pkey) == 0) {
+            if (with_proj_equal(wc, &vbindings[i], &vbindings[j])) {
                 found = j;
             }
         }
@@ -5380,6 +5410,7 @@ static void with_apply_distinct(cbm_return_clause_t *wc, binding_t *vbindings, i
             kept++;
         }
     }
+    cbm_free(CBM_MEM_CLASS_OTHER, buf);
     *vcount = kept;
     key_index_free(&seen);
 }

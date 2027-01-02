@@ -5236,6 +5236,73 @@ TEST(cypher_issue2208_with_simple_carried_node_props) {
     PASS();
 }
 
+/* WITH DISTINCT keeps projected nodes distinct by identity, not display name:
+ * two CALLS to ProjectionA and one to ProjectionB all project as a node named
+ * ProjectionTwin, and must deduplicate to the two real definitions. */
+TEST(cypher_with_distinct_nodes_keep_identity) {
+    cbm_store_t *s = setup_issue2208_store();
+    cbm_cypher_result_t r = {0};
+    int rc = cbm_cypher_execute(s,
+                                "MATCH (caller)-[:CALLS]->(f:Function {name: 'ProjectionTwin'}) "
+                                "WITH DISTINCT f AS target "
+                                "RETURN target.qualified_name ORDER BY target.qualified_name",
+                                "test", 0, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r.row_count, 2);
+    ASSERT_STR_EQ(r.rows[0][0], "test.ProjectionA");
+    ASSERT_STR_EQ(r.rows[1][0], "test.ProjectionB");
+    cbm_cypher_result_free(&r);
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(cypher_with_distinct_scalar_boundaries) {
+    cbm_store_t *s = setup_cypher_store();
+    cbm_node_t n = {.project = "test", .label = "Tuple", .name = "a", .qualified_name = "x|Sy"};
+    ASSERT_TRUE(cbm_store_upsert_node(s, &n) > 0);
+    n.name = "a|Sx";
+    n.qualified_name = "y";
+    ASSERT_TRUE(cbm_store_upsert_node(s, &n) > 0);
+
+    cbm_cypher_result_t r = {0};
+    ASSERT_EQ(cbm_cypher_execute(s, "MATCH (n:Tuple) WITH DISTINCT n.name AS a, "
+                                    "n.qualified_name AS b RETURN a, b ORDER BY a",
+                                 "test", 0, &r), 0);
+    ASSERT_EQ(r.row_count, 2);
+    ASSERT_STR_EQ(r.rows[0][0], "a");
+    ASSERT_STR_EQ(r.rows[0][1], "x|Sy");
+    ASSERT_STR_EQ(r.rows[1][0], "a|Sx");
+    ASSERT_STR_EQ(r.rows[1][1], "y");
+    cbm_cypher_result_free(&r);
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(cypher_with_distinct_long_scalars) {
+    cbm_store_t *s = setup_cypher_store();
+    char name[1024];
+    memset(name, 'a', sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    cbm_node_t n = {.project = "test", .label = "LongScalar", .name = name, .qualified_name = "x"};
+    ASSERT_TRUE(cbm_store_upsert_node(s, &n) > 0);
+    name[sizeof(name) - 2] = 'b';
+    n.qualified_name = "y";
+    ASSERT_TRUE(cbm_store_upsert_node(s, &n) > 0);
+    n.qualified_name = "z";
+    ASSERT_TRUE(cbm_store_upsert_node(s, &n) > 0);
+
+    cbm_cypher_result_t r = {0};
+    ASSERT_EQ(cbm_cypher_execute(s, "MATCH (n:LongScalar) WITH DISTINCT n.name AS v "
+                                    "RETURN v ORDER BY v", "test", 0, &r), 0);
+    ASSERT_EQ(r.row_count, 2);
+    ASSERT_STR_EQ(r.rows[1][0], name);
+    name[sizeof(name) - 2] = 'a';
+    ASSERT_STR_EQ(r.rows[0][0], name);
+    cbm_cypher_result_free(&r);
+    cbm_store_close(s);
+    PASS();
+}
+
 TEST(cypher_exec_with_count) {
     cbm_store_t *s = setup_cypher_store();
     cbm_cypher_result_t r = {0};
@@ -7785,6 +7852,9 @@ SUITE(cypher) {
     RUN_TEST(cypher_issue2208_with_agg_carried_node_props);
     RUN_TEST(cypher_issue2208_with_agg_groups_by_node_identity);
     RUN_TEST(cypher_issue2208_with_simple_carried_node_props);
+    RUN_TEST(cypher_with_distinct_nodes_keep_identity);
+    RUN_TEST(cypher_with_distinct_scalar_boundaries);
+    RUN_TEST(cypher_with_distinct_long_scalars);
     RUN_TEST(cypher_exec_with_count);
     RUN_TEST(cypher_issue1111_with_type_count_group);
     RUN_TEST(cypher_issue1111_with_scalar_func_alias_no_node_leak);
