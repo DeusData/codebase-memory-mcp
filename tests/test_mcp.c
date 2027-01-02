@@ -13321,6 +13321,10 @@ TEST(tool_trace_path_possible_callees_yield_first_under_budget) {
             ASSERT_NOT_NULL(strstr(inner, "possible_callees_omitted: true"));
             ASSERT_NOT_NULL(strstr(inner, "has_more: false"));
             ASSERT_NOT_NULL(strstr(inner, "override_budget.Base"));
+            /* The advice is about the limit that was hit: no edge evidence was
+             * asked for here, and no traversal ceiling was reached. */
+            ASSERT_NOT_NULL(strstr(inner, "raise max_output_tokens"));
+            ASSERT_NULL(strstr(inner, "5000-edge ceiling"));
         }
         free(inner);
     }
