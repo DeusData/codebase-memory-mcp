@@ -963,11 +963,23 @@ static TSNode find_cpp_template_inner_node(TSNode node, CBMLanguage lang) {
     return null_node;
 }
 
-// Try arrow_function name via parent variable_declarator (top-level resolution)
-// or object-literal property (`pair` key) — the latter covers factory functions
-// that return an object of arrow methods (the Zustand actions-slice pattern, #341).
-static TSNode resolve_toplevel_arrow_name(TSNode node, const char *kind) {
-    if (strcmp(kind, "arrow_function") != 0) {
+/* #3774: a variable names an anonymous function expression too, in the languages
+ * whose walk also visits the functions inside a function. Where it does not (QML,
+ * CFML), the inner function has no node, and the calls in it must stay with the
+ * function around it. */
+static bool variable_names_function_expression(CBMLanguage lang, const char *kind) {
+    return (lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX ||
+            lang == CBM_LANG_ARKTS) &&
+           (strcmp(kind, "function_expression") == 0 || strcmp(kind, "generator_function") == 0);
+}
+
+// Try the name of an arrow_function or an anonymous function expression via parent
+// variable_declarator (top-level resolution). An arrow also via object-literal
+// property (`pair` key) — the latter covers factory functions that return an object
+// of arrow methods (the Zustand actions-slice pattern, #341).
+static TSNode resolve_toplevel_arrow_name(TSNode node, CBMLanguage lang, const char *kind) {
+    bool is_arrow = strcmp(kind, "arrow_function") == 0;
+    if (!is_arrow && !variable_names_function_expression(lang, kind)) {
         TSNode null_node = {0};
         return null_node;
     }
@@ -977,6 +989,10 @@ static TSNode resolve_toplevel_arrow_name(TSNode node, const char *kind) {
         return null_node;
     }
     const char *pk = ts_node_type(parent);
+    if (!is_arrow && strcmp(pk, "variable_declarator") != 0) {
+        TSNode null_node = {0};
+        return null_node;
+    }
     if (strcmp(pk, "variable_declarator") == 0 || strcmp(pk, "public_field_definition") == 0) {
         /* `const f = () => {}` and the class-field form `f = () => {}` both name
          * the arrow via the parent's `name` child (#new_ts_class_field_arrow):
@@ -1643,7 +1659,7 @@ TSNode cbm_resolve_func_name(TSNode node, CBMLanguage lang) {
         }
 
         {
-            TSNode r = resolve_toplevel_arrow_name(node, kind);
+            TSNode r = resolve_toplevel_arrow_name(node, lang, kind);
             if (!ts_node_is_null(r)) {
                 return r;
             }

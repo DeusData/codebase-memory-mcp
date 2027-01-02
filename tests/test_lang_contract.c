@@ -2182,6 +2182,105 @@ TEST(contract_edge_commonjs_anonymous_module_exports_parallel_issue3446) {
     return cjs_module_exports_case(true);
 }
 
+/* #3774: an anonymous function assigned to a variable is a Function with the
+ * variable's name, like the arrow form: top-level or nested, async or generator.
+ * A function with a name of its own keeps it, and an object member stays as it
+ * was. The same on both pipeline routes, in JavaScript and TypeScript. */
+static int js_function_value_case(const char *file, bool parallel) {
+    LangProj lp;
+    const LangFile f[] = {{file, "const leaf = (n) => n;\n"
+                                 "const anon = function (n) { return leaf(n); };\n"
+                                 "export const pub = function (n) { return leaf(n); };\n"
+                                 "var one = 1, second = function (n) { return leaf(n); };\n"
+                                 "let later = async function (n) { return leaf(n); };\n"
+                                 "var ids = function* (n) { yield leaf(n); };\n"
+                                 "const own = function inner(n) { return leaf(n); };\n"
+                                 "const opts = { member: function (n) { return leaf(n); },\n"
+                                 "               gen: function* (n) { yield leaf(n); } };\n"
+                                 "function outer(n) {\n"
+                                 "  const nested = function (m) { return leaf(m); };\n"
+                                 "  return nested(n);\n"
+                                 "}\n"
+                                 "function shadow(anon) { return anon(1); }\n"
+                                 "function user(n) { return [anon(n), later(n), ids(n)]; }\n"}};
+    cbm_store_t *store = parallel ? index_parallel_fixture(&lp, f, 1) : lang_index_files(&lp, f, 1);
+    ASSERT_TRUE(store != NULL);
+    static const struct {
+        const char *src, *tgt;
+        int want;
+    } links[] = {
+        {".anon", ".leaf", 1},   {".later", ".leaf", 1},  {".ids", ".leaf", 1},
+        {".inner", ".leaf", 1},  {".nested", ".leaf", 1}, {".outer", ".nested", 1},
+        {".user", ".anon", 1},   {".user", ".later", 1},  {".user", ".ids", 1},
+        {".outer", ".leaf", 0},  {".shadow", ".anon", 0}, {".own", NULL, 0},
+        {".member", NULL, 0},    {".gen", NULL, 0},       {".pub", ".leaf", 1},
+        {".second", ".leaf", 1},
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(links) / sizeof(links[0]); i++) {
+        int got = calls_pair_count(store, lp.project, links[i].src, "Function", links[i].tgt);
+        if (got != links[i].want) {
+            fprintf(stderr, "  [3774 %s %s] %s -> %s: got %d, want %d\n", file,
+                    parallel ? "parallel" : "sequential", links[i].src,
+                    links[i].tgt ? links[i].tgt : "*", got, links[i].want);
+            failures++;
+        }
+    }
+    lang_cleanup(&lp, store);
+    ASSERT_EQ(failures, 0);
+    PASS();
+}
+
+static int js_function_value_files(bool parallel) {
+    static const char *const files[] = {"src/values.js", "src/values.ts", "src/values.tsx",
+                                        "src/values.ets"};
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        if (js_function_value_case(files[i], parallel) != 0) {
+            return 1;
+        }
+    }
+    PASS();
+}
+
+TEST(contract_edge_js_ts_function_value_issue3774) {
+    return js_function_value_files(false);
+}
+
+TEST(contract_edge_js_ts_function_value_parallel_issue3774) {
+    return js_function_value_files(true);
+}
+
+/* #3774: CFML and QML do not record a function inside a function, so the calls
+ * in one stay with the function around it. */
+TEST(contract_edge_inner_function_value_keeps_caller_issue3774) {
+    static const LangFile files[] = {
+        {"Calc.cfc", "component {\n"
+                     "  function leaf(n) { return n; }\n"
+                     "  function outer() {\n"
+                     "    var inner = function(n) { return leaf(n); };\n"
+                     "    return inner(1);\n"
+                     "  }\n"
+                     "}\n"},
+        {"Calc.qml", "import QtQuick 2.0\n"
+                     "Item {\n"
+                     "  function leaf(n) { return n; }\n"
+                     "  function outer() {\n"
+                     "    var inner = function(n) { return leaf(n); };\n"
+                     "    return inner(1);\n"
+                     "  }\n"
+                     "}\n"},
+    };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        LangProj lp;
+        cbm_store_t *store = lang_index_files(&lp, &files[i], 1);
+        ASSERT_TRUE(store != NULL);
+        int got = calls_pair_count(store, lp.project, ".outer", "Function", ".leaf");
+        lang_cleanup(&lp, store);
+        ASSERT_EQ(got, 1);
+    }
+    PASS();
+}
+
 /* DEPENDS_ON — Helm Chart.yaml `dependencies:` -> per-dependency Chart node.
  * Basename must be exactly "Chart.yaml"; pass_k8s runs in both pipeline paths. */
 TEST(contract_edge_depends_on) {
@@ -2426,6 +2525,9 @@ SUITE(lang_contract) {
     RUN_TEST(contract_edge_commonjs_destructured_require_resolves_issue3406);
     RUN_TEST(contract_edge_commonjs_anonymous_module_exports_issue3446);
     RUN_TEST(contract_edge_commonjs_anonymous_module_exports_parallel_issue3446);
+    RUN_TEST(contract_edge_js_ts_function_value_issue3774);
+    RUN_TEST(contract_edge_js_ts_function_value_parallel_issue3774);
+    RUN_TEST(contract_edge_inner_function_value_keeps_caller_issue3774);
     RUN_TEST(contract_edge_depends_on);
     RUN_TEST(contract_edge_parallel_service_edges);
     RUN_TEST(contract_edge_file_changes_with);
