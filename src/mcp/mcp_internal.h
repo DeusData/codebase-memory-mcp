@@ -12,8 +12,8 @@
 
 /* A tool payload as text, NULL when out of memory; yyjson's block, free() it. */
 char *cbm_mcp_payload_to_str(yyjson_mut_doc *doc);
-/* The client gave the running request up. */
-bool cbm_mcp_request_cancelled(const cbm_mcp_server_t *srv);
+/* What a word of the body counts in BM25; one of the other columns counts 1. */
+#define CBM_MCP_BM25_BODY_WEIGHT 0.3
 
 typedef struct {
     int64_t id;
@@ -23,6 +23,7 @@ typedef struct {
     int start_line;
     int end_line;
     double rank;
+    int exact; /* its name is the query: 2, in another case: 1, or not: 0 */
 } cbm_mcp_bm25_row_t;
 
 enum {
@@ -46,6 +47,7 @@ typedef struct {
     const char *kind;
     const char *ns;
     double label_weight;
+    bool cut; /* `tokens` had no room for every word */
 } cbm_mcp_bm25_t;
 
 /* False when `query` holds no word to search for. Leaves `project` unset. */
@@ -59,10 +61,10 @@ int cbm_mcp_bm25_rank(struct sqlite3 *db, const cbm_mcp_bm25_t *q, int limit, in
 void cbm_mcp_bm25_rows_free(cbm_mcp_bm25_row_t *rows, int count);
 
 /* search_graph over every project of `cache_dir` (search_projects.c); NULL with
- * `*error` set when there is no answer. */
-char *cbm_mcp_search_projects(const cbm_mcp_server_t *srv, const char *cache_dir,
-                              const cbm_mcp_bm25_t *query, int limit, int offset, bool tree,
-                              size_t max_bytes, const char **error);
+ * `*error` set when there is no answer. Several threads ask `cancel`. */
+char *cbm_mcp_search_projects(cbm_store_cancel_fn cancel, void *cancel_context,
+                              const char *cache_dir, const cbm_mcp_bm25_t *query, int limit,
+                              int offset, bool tree, size_t max_bytes, const char **error);
 
 /* White-box fault injection for deterministic cross-platform quarantine
  * safety tests. This header is internal and is not part of the MCP API. */

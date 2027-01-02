@@ -4,13 +4,20 @@
  * Each project has its own database, and bm25() scores of two databases do not
  * compare: every one is relative to the words of its own project. Nor does the
  * place of a row within its project, as nearly every project has some row with
- * one of the words. What does compare is
- *   - which of the query's words a row has, a rare word counting for more;
- *   - how much the project as a whole is about them (the collection score of
- *     CORI, Callan 1995: how many of its symbols have a word, and how few
- *     projects have that word at all).
- * Rows are ordered by the product of the two, then by their place within the
- * project; generated code and .proto files come last.
+ * one of the words. Rows come in this order instead:
+ *   1. a symbol whose name is the query;
+ *   2. a symbol with every word of the query, two or more, in its name;
+ *   3. all others.
+ * Within 2 and 3 they go by words * (1 + project):
+ *   - words: which of the query's words a row has, a rare word counting for
+ *     more and a word found in a text alone for less, as in one project;
+ *   - project: how much the project as a whole is about them, from 0 for the
+ *     least to 1 for the most (the collection score of CORI, formulas 1 and 2 of
+ *     https://www.cs.cmu.edu/~callan/Papers/tois03-lsi.pdf: how many of its
+ *     symbols have a word, and how few projects have that word at all).
+ * Generated code and .proto files gain nothing from their project, which puts
+ * them behind other rows with the same words. Equal rows keep the places they
+ * have in their project.
  *
  * A project gives at most SP_PROJECT_ROWS rows whatever the page, so the order
  * does not depend on `offset`. Each thread has one database open at a time.
@@ -39,6 +46,7 @@ enum {
     SP_THREADS = 4,
     SP_WORDS = 32, /* bits of a row's word mask; later words only match */
     SP_BUSY_TIMEOUT_MS = 500,
+    SP_CANCEL_STEPS = 1000, /* of SQLite between two looks at `cancel` */
     SP_SKIPPED_SHOWN = 20,
     SP_COLS = 5,
 };
@@ -53,17 +61,23 @@ typedef struct {
     int total;
     bool saturated;
     uint32_t words[SP_PROJECT_ROWS]; /* of each row: bit i for word i */
+    uint32_t named[SP_PROJECT_ROWS]; /* ... found outside its text */
+    uint32_t whole[SP_PROJECT_ROWS]; /* not 0: its name has every word */
     int symbols;
     int with_word[SP_WORDS]; /* symbols that have word i */
     double fit;
 } sp_project_t;
 
 typedef struct {
-    const cbm_mcp_server_t *srv;
+    cbm_store_cancel_fn cancel;
+    void *cancel_context;
+    atomic_bool cancelled;
     const char *dir;
+    bool unreadable; /* dir */
     const cbm_mcp_bm25_t *query;
     char words[SP_WORDS][CBM_SZ_256];
     int word_count;
+    bool more_words; /* than those */
     sp_project_t *projects;
     int count;
     atomic_int next;
@@ -73,9 +87,20 @@ typedef struct {
     const sp_project_t *project;
     const cbm_mcp_bm25_row_t *row;
     int place;
+    int tier; /* see above, the highest first */
     bool generated;
     double score;
 } sp_hit_t;
+
+/* The client gave the request up. Once seen it holds: an interrupted store has
+ * no answer. Also SQLite's progress handler, which ends a statement on it. */
+static int sp_cancelled(void *search) {
+    sp_search_t *s = search;
+    if (!atomic_load(&s->cancelled) && s->cancel(s->cancel_context)) {
+        atomic_store(&s->cancelled, true);
+    }
+    return atomic_load(&s->cancelled);
+}
 
 /* ── One project ─────────────────────────────────────────────────── */
 
@@ -112,24 +137,57 @@ static char *sp_project_name(cbm_store_t *store) {
     return name;
 }
 
-/* Count the symbols that have word `w` and mark the rows that do. */
-static bool sp_count_word(sqlite3 *db, const sp_search_t *s, sp_project_t *p, int w) {
+/* Set `bit` of the rows that fit `match`; *count gets all symbols that do. */
+static bool sp_mark_rows(sqlite3 *db, const sp_project_t *p, const char *match, uint32_t bit,
+                         uint32_t *marks, int *count) {
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db, "SELECT rowid FROM nodes_fts WHERE nodes_fts MATCH ?1", -1, &st,
                            NULL) != SQLITE_OK) {
         return false;
     }
-    sqlite3_bind_text(st, 1, s->words[w], -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 1, match, -1, SQLITE_STATIC);
     while (sqlite3_step(st) == SQLITE_ROW) {
         int64_t id = sqlite3_column_int64(st, 0);
-        p->with_word[w]++;
+        ++*count;
         for (int i = 0; i < p->row_count; i++) {
             if (p->rows[i].id == id) {
-                p->words[i] |= UINT32_C(1) << w;
+                marks[i] |= bit;
             }
         }
     }
     return sqlite3_finalize(st) == SQLITE_OK;
+}
+
+/* Mark the rows by the words they have. */
+static bool sp_mark_words(sqlite3 *db, const sp_search_t *s, sp_project_t *p) {
+    char match[CBM_SZ_2K]; /* the words together are shorter than their MATCH expression */
+    bool every = s->word_count > 1 && !s->more_words;
+    int ignored = 0;
+    for (int w = 0; w < s->word_count; w++) {
+        uint32_t bit = UINT32_C(1) << w;
+        if (!sp_mark_rows(db, p, s->words[w], bit, p->words, &p->with_word[w])) {
+            return false;
+        }
+        if (p->with_word[w] == 0) {
+            every = false;
+            continue;
+        }
+        snprintf(match, sizeof(match), "{name qualified_name label file_path} : %s", s->words[w]);
+        if (!sp_mark_rows(db, p, match, bit, p->named, &ignored)) {
+            return false;
+        }
+    }
+    if (!every) {
+        return true;
+    }
+    size_t at = (size_t)snprintf(match, sizeof(match), "name : (%s", s->words[0]);
+    for (int w = 1; w < s->word_count && at < sizeof(match); w++) {
+        at += (size_t)snprintf(match + at, sizeof(match) - at, " AND %s", s->words[w]);
+    }
+    if (at + 1 < sizeof(match)) {
+        snprintf(match + at, sizeof(match) - at, ")");
+    }
+    return sp_mark_rows(db, p, match, 1, p->whole, &ignored);
 }
 
 static bool sp_count_symbols(sqlite3 *db, sp_project_t *p) {
@@ -144,9 +202,10 @@ static bool sp_count_symbols(sqlite3 *db, sp_project_t *p) {
     return sqlite3_finalize(st) == SQLITE_OK;
 }
 
-static void sp_search_store(const sp_search_t *s, sp_project_t *p, cbm_store_t *store) {
+static void sp_search_store(sp_search_t *s, sp_project_t *p, cbm_store_t *store) {
     sqlite3 *db = cbm_store_get_db(store);
     (void)sqlite3_busy_timeout(db, SP_BUSY_TIMEOUT_MS);
+    sqlite3_progress_handler(db, SP_CANCEL_STEPS, sp_cancelled, s);
     p->name = sp_project_name(store);
     if (!p->name) {
         /* An empty file, or one without a project, is no index of anything. */
@@ -163,17 +222,15 @@ static void sp_search_store(const sp_search_t *s, sp_project_t *p, cbm_store_t *
             cbm_mcp_bm25_rank(db, &query, SP_PROJECT_ROWS, 0, &p->rows, &p->total, &p->saturated);
         ok = p->row_count >= 0 && p->rows && !sp_failure(db);
     }
-    for (int w = 0; ok && w < s->word_count; w++) {
-        ok = sp_count_word(db, s, p, w);
-    }
+    ok = ok && sp_mark_words(db, s, p);
     p->searched = ok;
-    if (!ok) {
+    if (!ok && !sp_cancelled(s)) {
         const char *failure = sp_failure(db);
         p->skipped = failure ? failure : "damaged";
     }
 }
 
-static void sp_search_project(const sp_search_t *s, sp_project_t *p) {
+static void sp_search_project(sp_search_t *s, sp_project_t *p) {
     char path[CBM_SZ_2K];
     snprintf(path, sizeof(path), "%s/%s", s->dir, p->file);
     cbm_store_t *store = cbm_store_open_path_query(path);
@@ -190,7 +247,7 @@ static void *sp_worker(void *arg) {
     sp_search_t *s = arg;
     for (;;) {
         int i = atomic_fetch_add(&s->next, 1);
-        if (i >= s->count || cbm_mcp_request_cancelled(s->srv)) {
+        if (i >= s->count || sp_cancelled(s)) {
             return NULL;
         }
         sp_search_project(s, &s->projects[i]);
@@ -206,6 +263,7 @@ static int sp_by_file(const void *a, const void *b) {
 /* The databases of the cache folder, by file name. False when out of memory. */
 static bool sp_list(sp_search_t *s) {
     cbm_dir_t *dir = cbm_opendir(s->dir);
+    s->unreadable = !dir;
     int cap = 0;
     bool ok = true;
     for (cbm_dirent_t *e = dir ? cbm_readdir(dir) : NULL; ok && e; e = cbm_readdir(dir)) {
@@ -253,19 +311,18 @@ static void sp_run(sp_search_t *s) {
 /* The words of a MATCH expression "a OR b OR c", each once. */
 static void sp_split_words(sp_search_t *s, const char *tokens) {
     static const char sep[] = " OR ";
-    while (*tokens && s->word_count < SP_WORDS) {
+    while (*tokens) {
         const char *end = strstr(tokens, sep);
         size_t len = end ? (size_t)(end - tokens) : strlen(tokens);
-        char *word = s->words[s->word_count];
-        bool fresh = len < sizeof(s->words[0]);
-        if (fresh) {
-            memcpy(word, tokens, len);
-            word[len] = '\0';
-        }
+        bool fresh = true;
         for (int i = 0; fresh && i < s->word_count; i++) {
-            fresh = strcmp(s->words[i], word) != 0;
+            fresh = strlen(s->words[i]) != len || memcmp(s->words[i], tokens, len) != 0;
         }
-        s->word_count += fresh;
+        if (fresh && (s->word_count == SP_WORDS || len >= sizeof(s->words[0]))) {
+            s->more_words = true;
+        } else if (fresh) {
+            memcpy(s->words[s->word_count++], tokens, len); /* the rest is zero */
+        }
         tokens = end ? end + sizeof(sep) - 1 : tokens + len;
     }
 }
@@ -305,11 +362,14 @@ static void sp_score_projects(sp_search_t *s, int searched, double symbols) {
 static int sp_by_score(const void *left, const void *right) {
     const sp_hit_t *a = left;
     const sp_hit_t *b = right;
-    if (a->generated != b->generated) {
-        return a->generated ? 1 : -1;
+    if (a->tier != b->tier) {
+        return b->tier - a->tier;
     }
     if (a->score != b->score) {
         return a->score > b->score ? -1 : 1;
+    }
+    if (a->generated != b->generated) {
+        return a->generated ? 1 : -1;
     }
     if (a->place != b->place) {
         return a->place < b->place ? -1 : 1;
@@ -359,13 +419,19 @@ static sp_hit_t *sp_merge(sp_search_t *s, int *count_out) {
         for (int r = 0; r < p->row_count; r++) {
             double words = 0;
             for (int w = 0; w < s->word_count; w++) {
-                words += (p->words[r] >> w) & 1 ? weight[w] : 0;
+                double part = (p->named[r] >> w) & 1   ? 1
+                              : (p->words[r] >> w) & 1 ? CBM_MCP_BM25_BODY_WEIGHT
+                                                       : 0;
+                words += part * weight[w];
             }
+            bool generated = sp_is_generated(p->rows[r].file_path);
+            int exact = p->rows[r].exact;
             hits[at++] = (sp_hit_t){.project = p,
                                     .row = &p->rows[r],
                                     .place = r,
-                                    .generated = sp_is_generated(p->rows[r].file_path),
-                                    .score = words * (1 + p->fit)};
+                                    .tier = exact > 0 ? exact + 1 : p->whole[r] != 0,
+                                    .generated = generated,
+                                    .score = words * (1 + (generated ? 0 : p->fit))};
         }
     }
     qsort(hits, (size_t)count, sizeof(*hits), sp_by_score);
@@ -389,8 +455,9 @@ static void sp_add_row(yyjson_mut_doc *doc, yyjson_mut_val *table, const char *c
     yyjson_mut_arr_add_val(table, row);
 }
 
-static void sp_render_skipped(yyjson_mut_doc *doc, yyjson_mut_val *root, const sp_search_t *s,
-                              bool tree) {
+/* Returns how many there are. */
+static int sp_render_skipped(yyjson_mut_doc *doc, yyjson_mut_val *root, const sp_search_t *s,
+                             bool tree) {
     static const char *const cols[] = {"project", "reason"};
     yyjson_mut_val *table = yyjson_mut_arr(doc);
     int skipped = 0;
@@ -414,6 +481,7 @@ static void sp_render_skipped(yyjson_mut_doc *doc, yyjson_mut_val *root, const s
         yyjson_mut_obj_add_str(doc, root, "not_searched_hint",
                                "busy: try again; old_index, damaged: run index_repository on it");
     }
+    return skipped;
 }
 
 /* `returned` rows from `offset` of `count`; `cut` when the budget took some. */
@@ -469,7 +537,18 @@ static char *sp_render(const sp_search_t *s, const sp_hit_t *hits, int count, in
             "at most 50 rows of a project are listed; name the project for the rest");
     }
     yyjson_mut_obj_add_int(doc, root, "projects_searched", searched);
-    sp_render_skipped(doc, root, s, tree);
+    if (sp_render_skipped(doc, root, s, tree) == 0 && searched == 0) {
+        yyjson_mut_obj_add_str(doc, root, "projects_hint",
+                               s->unreadable
+                                   ? "the cache folder cannot be read"
+                                   : "no index in the cache folder: run index_repository");
+    }
+    if (s->more_words) {
+        char hint[CBM_SZ_128];
+        snprintf(hint, sizeof(hint), "only the first %d words of query set the order",
+                 s->word_count);
+        yyjson_mut_obj_add_strcpy(doc, root, "words_hint", hint);
+    }
     char *json = cbm_mcp_payload_to_str(doc);
     yyjson_mut_doc_free(doc);
     if (!tree || !json) {
@@ -495,15 +574,18 @@ static char *sp_answer(const sp_search_t *s, const sp_hit_t *hits, int count, in
     return text;
 }
 
-char *cbm_mcp_search_projects(const cbm_mcp_server_t *srv, const char *cache_dir,
-                              const cbm_mcp_bm25_t *query, int limit, int offset, bool tree,
-                              size_t max_bytes, const char **error) {
+char *cbm_mcp_search_projects(cbm_store_cancel_fn cancel, void *cancel_context,
+                              const char *cache_dir, const cbm_mcp_bm25_t *query, int limit,
+                              int offset, bool tree, size_t max_bytes, const char **error) {
     sp_search_t *s = cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*s));
     if (!s) {
         *error = "out of memory";
         return NULL;
     }
-    s->srv = srv;
+    s->cancel = cancel;
+    s->cancel_context = cancel_context;
+    atomic_init(&s->cancelled, false);
+    s->more_words = query->cut;
     s->dir = cache_dir;
     s->query = query;
     atomic_init(&s->next, 0);
@@ -514,7 +596,7 @@ char *cbm_mcp_search_projects(const cbm_mcp_server_t *srv, const char *cache_dir
         sp_run(s);
         int count = 0;
         sp_hit_t *hits = sp_merge(s, &count);
-        if (cbm_mcp_request_cancelled(srv)) {
+        if (sp_cancelled(s)) {
             *error = "search_graph cancelled for this request";
         } else if (hits) {
             text = sp_answer(s, hits, count, limit, offset, tree, max_bytes);

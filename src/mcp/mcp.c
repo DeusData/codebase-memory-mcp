@@ -2297,10 +2297,6 @@ static bool mcp_request_cancelled(const cbm_mcp_server_t *srv) {
     return srv && atomic_load_explicit(&srv->pipeline_cancel_requested, memory_order_acquire) != 0;
 }
 
-bool cbm_mcp_request_cancelled(const cbm_mcp_server_t *srv) {
-    return mcp_request_cancelled(srv);
-}
-
 void cbm_mcp_server_set_quarantine_test_hook(cbm_mcp_server_t *srv,
                                              cbm_mcp_quarantine_test_hook_fn hook, void *context) {
     if (!srv) {
@@ -4245,7 +4241,9 @@ enum {
  * to a label (#2386). Every candidate then carries that label, so a label hit
  * cannot tell them apart, and a zero weight keeps the added `label : "..."`
  * phrase from shifting BM25 order by row length. */
-#define BM25_WEIGHTS "bm25(nodes_fts, 1.0, 1.0, ?11, 1.0, 0.3)"
+#define BM25_TEXT_OF(number) #number
+#define BM25_TEXT(number) BM25_TEXT_OF(number)
+#define BM25_WEIGHTS "bm25(nodes_fts, 1.0, 1.0, ?11, 1.0, " BM25_TEXT(CBM_MCP_BM25_BODY_WEIGHT) ")"
 static const double BM25_LABEL_WEIGHT = 1.0;
 static const double BM25_LABEL_WEIGHT_SCOPED = 0.0;
 
@@ -4280,7 +4278,7 @@ static bool bm25_is_word_byte(char c) {
            (unsigned char)c >= 0x80;
 }
 
-static int bm25_build_match(const char *query, char *out, size_t out_size) {
+static int bm25_build_match(const char *query, char *out, size_t out_size, bool *cut) {
     if (!query || !out || out_size < BM25_MIN_BUF) {
         return 0;
     }
@@ -4305,6 +4303,7 @@ static int bm25_build_match(const char *query, char *out, size_t out_size) {
         const char *sep = (tokens > 0) ? " OR " : "";
         size_t sep_len = strlen(sep);
         if (pos + sep_len + tok_len + BM25_SEP_RESERVE >= out_size) {
+            *cut = true;
             break; /* out of room — stop cleanly, keep what we have */
         }
         memcpy(out + pos, sep, sep_len);
@@ -4649,7 +4648,7 @@ static int bm25_count_candidates(sqlite3 *db, const cbm_mcp_bm25_t *f, int inner
 bool cbm_mcp_bm25_prepare(cbm_mcp_bm25_t *q, const char *query, const char *file_pattern,
                           const char *label, const char *kind, const char *ns) {
     memset(q, 0, sizeof(*q));
-    if (bm25_build_match(query, q->tokens, sizeof(q->tokens)) == 0) {
+    if (bm25_build_match(query, q->tokens, sizeof(q->tokens), &q->cut) == 0) {
         return false;
     }
     /* One MATCH string for the ranked query, the count and the saturation
@@ -4765,7 +4764,11 @@ int cbm_mcp_bm25_rank(sqlite3 *db, const cbm_mcp_bm25_t *q, int limit, int offse
         const char *qn = (const char *)sqlite3_column_text(stmt, BM25_COL_QN);
         const char *row_label = (const char *)sqlite3_column_text(stmt, BM25_COL_LABEL);
         const char *file = (const char *)sqlite3_column_text(stmt, BM25_COL_FILE);
+        const char *name = (const char *)sqlite3_column_text(stmt, BM25_COL_NAME);
         rows[row_count].id = sqlite3_column_int64(stmt, BM25_COL_ID);
+        if (name && q->exact && sqlite3_stricmp(name, q->exact) == 0) {
+            rows[row_count].exact = strcmp(name, q->exact) == 0 ? 2 : 1;
+        }
         rows[row_count].qualified_name = heap_strdup(qn ? qn : "");
         rows[row_count].label = heap_strdup(row_label ? row_label : "");
         rows[row_count].file_path = heap_strdup(file ? file : "");
@@ -5788,6 +5791,10 @@ static void sg_set_in_degree(cbm_search_params_t *p, const char *args) {
     p->has_in_degree_filter = p->min_in_degree >= 0 || p->max_in_degree >= 0;
 }
 
+static bool search_all_cancelled(void *context) {
+    return mcp_request_cancelled((const cbm_mcp_server_t *)context);
+}
+
 /* project "*": one BM25 search over every indexed project (#3743). */
 static char *search_graph_all_projects(cbm_mcp_server_t *srv, const char *args) {
     char *query = cbm_mcp_get_string_arg(args, "query");
@@ -5802,8 +5809,9 @@ static char *search_graph_all_projects(cbm_mcp_server_t *srv, const char *args) 
     char *ns = cbm_mcp_get_string_arg(args, "namespace");
     cbm_mcp_bm25_t q = {0};
     char *text = NULL;
-    const char *error = "project \"*\" works with query only: send query, with no semantic_query, "
-                        "or name one project";
+    const char *error = "project \"*\" works with query: send words to search for, without "
+                        "semantic_query; label, file_pattern, kind and namespace may be added. "
+                        "For any other search name one project";
     if (!search_graph_semantic_query_present(args) &&
         cbm_mcp_bm25_prepare(&q, words, file_pattern, label, kind, ns)) {
         q.exact = query;
@@ -5813,9 +5821,10 @@ static char *search_graph_all_projects(cbm_mcp_server_t *srv, const char *args) 
         int tokens = cbm_mcp_get_int_arg(args, "max_output_tokens", 3200);
         limit = limit < 1 ? 1 : limit > 500 ? 500 : limit;
         tokens = tokens < 128 ? 128 : tokens > 1000000 ? 1000000 : tokens;
-        text = cbm_mcp_search_projects(
-            srv, cache_dir(dir, sizeof(dir)), &q, limit, offset > 0 ? offset : 0,
-            !mcp_wants_json(args), (size_t)tokens * MCP_OUTPUT_BYTES_PER_TOKEN_ESTIMATE, &error);
+        text =
+            cbm_mcp_search_projects(search_all_cancelled, srv, cache_dir(dir, sizeof(dir)), &q,
+                                    limit, offset > 0 ? offset : 0, !mcp_wants_json(args),
+                                    (size_t)tokens * MCP_OUTPUT_BYTES_PER_TOKEN_ESTIMATE, &error);
     }
     char *result = cbm_mcp_text_result(text ? text : error, text == NULL);
     safe_free(text);
@@ -6167,12 +6176,18 @@ static char *search_graph_checked(cbm_mcp_server_t *srv, const char *args) {
     } else if ((lo || hi) && query && query[0]) {
         error = "Omit query to filter by incoming degree.";
     }
+    /* ["*"] as in target_projects; any other list would be read as no project. */
+    yyjson_val *list = yyjson_obj_get(root, "project");
+    bool all = yyjson_arr_size(list) == 1 && yyjson_equals_str(yyjson_arr_get_first(list), "*");
+    if (!error && yyjson_is_arr(list) && !all) {
+        error = "project takes one name, or \"*\" for every project, not a list of names";
+    }
     yyjson_doc_free(doc);
     if (error) {
         return cbm_mcp_text_result(error, true);
     }
     char *project = named_project_arg(args);
-    bool all = project && strcmp(project, "*") == 0;
+    all = all || (project && strcmp(project, "*") == 0);
     safe_free(project);
     return all ? search_graph_all_projects(srv, args) : handle_search_graph(srv, args);
 }
