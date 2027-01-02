@@ -22325,6 +22325,8 @@ TEST(cli_config_cmd_set_rejects_values_the_readers_ignore) {
         {"auto_watch", "no", false},       {"auto_watch", "False", false},
         {"auto_watch", "", false},         {"auto_index_limit", "many", false},
         {"auto_index_limit", "5k", false}, {"doc_candidates", "maybe", false},
+        {"auto_index_limit", "4294967297", false},
+        {"auto_index_limit", "99999999999999999999", false},
         {"ui-lang", "de", false},          {"auto_watch", "off", true},
         {"auto_watch", "0", true},         {"install_hooks", "false", true},
         {"auto_index_limit", "0", true},   {"doc_candidates", "auto", true},

@@ -8669,8 +8669,9 @@ static bool config_parse_bool(const char *val, bool *parsed) {
 
 static bool config_parse_int(const char *val, int *parsed) {
     char *endptr;
+    errno = 0;
     long v = strtol(val, &endptr, CLI_STRTOL_BASE);
-    if (endptr == val || *endptr != '\0') {
+    if (endptr == val || *endptr != '\0' || errno == ERANGE || (long)(int)v != v) {
         return false;
     }
     *parsed = (int)v;
