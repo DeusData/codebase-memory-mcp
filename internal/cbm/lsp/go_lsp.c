@@ -2242,9 +2242,13 @@ recurse:;
             resolve_calls_in_node(ctx, init);
         }
         TSNode val = ts_node_child_by_field_name(node, "value", 5);
+        const CBMType *operand_type = NULL;
         if (!ts_node_is_null(val)) {
             resolve_calls_in_node(ctx, val);
+            operand_type = go_eval_expr_type(ctx, val);
         }
+        if (!operand_type)
+            operand_type = cbm_type_unknown();
         const char *switch_var = NULL;
         // Pass 1: find switch variable and operand type
         uint32_t nc2 = ts_node_child_count(node);
@@ -2273,45 +2277,60 @@ recurse:;
             }
         }
 
-        // Pass 2: process each type_case with narrowed scope
+        // Pass 2: process each type_case / default_case with narrowed scope.
+        // Per the Go spec, a clause listing exactly one type gives the switch
+        // variable that type; a clause listing several types (or nil) and the
+        // default clause leave it at the type of the switched expression.
         for (uint32_t i = 0; i < nc2; i++) {
             TSNode child = ts_node_child(node, i);
             if (ts_node_is_null(child) || !ts_node_is_named(child))
                 continue;
-            if (strcmp(ts_node_type(child), "type_case") != 0)
+            const char *case_kind = ts_node_type(child);
+            bool is_type_case = strcmp(case_kind, "type_case") == 0;
+            if (!is_type_case && strcmp(case_kind, "default_case") != 0)
                 continue;
 
             CBMScope *saved = ctx->current_scope;
             ctx->current_scope = cbm_scope_push(ctx->arena, ctx->current_scope);
 
-            // Find case type and bind switch variable
+            // The case's types are the named children before the ':' token;
+            // the body statements follow it.
             uint32_t cc_count = ts_node_child_count(child);
+            uint32_t body_start = cc_count;
+            uint32_t type_count = 0;
+            TSNode case_type = {0};
             for (uint32_t j = 0; j < cc_count; j++) {
                 TSNode cc_child = ts_node_child(child, j);
-                if (ts_node_is_null(cc_child) || !ts_node_is_named(cc_child))
+                if (ts_node_is_null(cc_child))
                     continue;
-                const char *cc_kind = ts_node_type(cc_child);
-                if (strcmp(cc_kind, "type_identifier") == 0 ||
-                    strcmp(cc_kind, "qualified_type") == 0 ||
-                    strcmp(cc_kind, "pointer_type") == 0 || strcmp(cc_kind, "slice_type") == 0) {
-                    if (switch_var) {
-                        cbm_scope_bind(ctx->current_scope, switch_var,
-                                       go_parse_type_node(ctx, cc_child));
+                if (!ts_node_is_named(cc_child)) {
+                    if (strcmp(ts_node_type(cc_child), ":") == 0) {
+                        body_start = j + 1;
+                        break;
                     }
-                    break;
+                    continue;
                 }
+                if (strcmp(ts_node_type(cc_child), "comment") == 0)
+                    continue;
+                if (type_count == 0)
+                    case_type = cc_child;
+                type_count++;
+            }
+
+            if (switch_var) {
+                const CBMType *bound = operand_type;
+                if (is_type_case && type_count == 1) {
+                    char *type_text = lsp_node_text(ctx, case_type);
+                    if (!type_text || strcmp(type_text, "nil") != 0)
+                        bound = go_parse_type_node(ctx, case_type);
+                }
+                cbm_scope_bind(ctx->current_scope, switch_var, bound);
             }
 
             // Recurse into case body statements
-            for (uint32_t j = 0; j < cc_count; j++) {
+            for (uint32_t j = body_start; j < cc_count; j++) {
                 TSNode cc_child = ts_node_child(child, j);
                 if (ts_node_is_null(cc_child) || !ts_node_is_named(cc_child))
-                    continue;
-                const char *cc_kind = ts_node_type(cc_child);
-                // Skip type nodes, process everything else (expression_statement, etc.)
-                if (strcmp(cc_kind, "type_identifier") == 0 ||
-                    strcmp(cc_kind, "qualified_type") == 0 ||
-                    strcmp(cc_kind, "pointer_type") == 0 || strcmp(cc_kind, "slice_type") == 0)
                     continue;
                 resolve_calls_in_node(ctx, cc_child);
             }
