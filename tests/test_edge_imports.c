@@ -2034,6 +2034,11 @@ TEST(ei_py_name_guess_does_not_lead_into_tests) {
         {"shop/db/sql.py", "from sqlalchemy.sql import pick_rows\n\n\n"                     \
                            "def own_rows():\n    return pick_rows()\n"},                    \
         {"shop/db/conn.py", "from . import sql\n"},                                         \
+        {"shop/clock/__init__.py", "from .registry import clock\n"},                        \
+        {"shop/clock/registry.py", "from vendored import lazy\n\n\nclass Clock:\n"          \
+                                   "    def tick_once(self):\n        return 1\n\n\n"       \
+                                   "clock = lazy(Clock)\n"},                                \
+        {"shop/again.py", "from shop.clock import clock\n"},                                \
         {"shop/postgres.py", "from . import five as pool\nfrom .db.conn import sql\n"},     \
         {"shop/compat.py", "import sys\n\nif sys.version_info < (3, 11):\n"                 \
                            "    import tomli as tomllib\nelse:\n    import tomllib\n"},     \
@@ -2057,7 +2062,8 @@ TEST(ei_py_import_of_the_project_says_where_the_name_is) {
     static const EILangFile files[] = {
         EI_IMPORT_GUARD_FILES,
         {"shop/app.py", "import shop.input\n"
-                        "from shop import compat, lazy, postgres, seven, wild\n"
+                        "from shop import again, compat, lazy, postgres, seven, wild\n"
+                        "from shop.clock import clock\n"
                         "from shop.config import HOST, hooks\n"
                         "from shop.db import sql\nfrom shop.stream import set_up\n\n\n"
                         "def from_library():\n    sql.pick_rows(1)\n\n\n"
@@ -2074,7 +2080,9 @@ TEST(ei_py_import_of_the_project_says_where_the_name_is) {
                         "def by_path():\n    shop.input.pick_rows(1)\n\n\n"
                         "def value_function():\n    HOST.name.strip_it()\n\n\n"
                         "def value_knows():\n    hooks.call_back()\n\n\n"
-                        "def value_method():\n    HOST.repo.fetch()\n"}};
+                        "def value_method():\n    HOST.repo.fetch()\n\n\n"
+                        "def name_of_package():\n    clock.tick_once()\n\n\n"
+                        "def name_of_package_handed_on():\n    again.clock.tick_once()\n"}};
     static const EIPkgCall want[] = {{"from_library", NULL},
                                      {"own", ".sql.own_rows"},
                                      {"handed_on", NULL},
@@ -2089,7 +2097,9 @@ TEST(ei_py_import_of_the_project_says_where_the_name_is) {
                                      {"by_path", ".input.pick_rows"},
                                      {"value_function", NULL},
                                      {"value_knows", ".tools.call_back"},
-                                     {"value_method", ".input.Repo.fetch"}};
+                                     {"value_method", ".input.Repo.fetch"},
+                                     {"name_of_package", ".Clock.tick_once"},
+                                     {"name_of_package_handed_on", ".Clock.tick_once"}};
     enum { FILES = sizeof(files) / sizeof(files[0]), WANTS = sizeof(want) / sizeof(want[0]) };
     bool seq = ei_pkgcall_case("import guard", files, FILES, want, WANTS, 0);
     bool par = ei_pkgcall_case("import guard", files, FILES, want, WANTS, EI_PKGCALL_PAD);

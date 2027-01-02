@@ -2405,10 +2405,10 @@ static bool python_import_may_lead(const py_import_walk_t *w, const cbm_gbuf_nod
         if (!to) {
             continue;
         }
-        /* a module of another name: under an alias, or the one that hands the
-         * name on */
-        bool other = !to->label || (python_node_is_module(to) && !python_node_named(to, rest, len));
-        if ((other && python_import_may_lead(w, to, rest, depth + SKIP_ONE)) ||
+        /* a module is the name itself, or the one that hands it on, also when both
+         * have the same name (`from django.apps import apps`) */
+        if (!to->label ||
+            (python_node_is_module(to) && python_import_may_lead(w, to, rest, depth + SKIP_ONE)) ||
             python_import_may_lead(w, to, next, depth + SKIP_ONE)) {
             return true;
         }
@@ -2474,7 +2474,11 @@ bool cbm_python_import_leads_elsewhere(const cbm_pipeline_ctx_t *ctx, const CBMI
             }
             char names[CBM_SZ_1K];
             const char *called = rest;
-            if (python_node_is_module(to) && !python_node_named(to, name, name_len)) {
+            /* `from django.apps import apps`: django.apps is m, not x */
+            bool twice = (size_t)(from_end - from) == name_len &&
+                         strncmp(from, name, name_len) == 0 &&
+                         !python_node_named(to, from, strlen(from));
+            if (python_node_is_module(to) && (twice || !python_node_named(to, name, name_len))) {
                 /* the edge leads to m, and x is a name in it */
                 if (from == from_end || !python_node_named(to, from, (size_t)(from_end - from))) {
                     return false;
