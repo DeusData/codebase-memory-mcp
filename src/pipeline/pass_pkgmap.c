@@ -2496,6 +2496,41 @@ static const char *python_top_package(const cbm_python_packages_t *t, const char
     }
 }
 
+/* Whether `name` is a module of the standard library (sys.stdlib_module_names of
+ * CPython 3.14 and the ones dropped since 3.8; not `test`, a usual name of a
+ * project's own package). */
+static bool python_is_stdlib_module(const char *name) {
+    static const char names[] =
+        " abc aifc annotationlib argparse array ast asynchat asyncio asyncore atexit audioop "
+        "base64 bdb binascii binhex bisect builtins bz2 cProfile calendar cgi cgitb chunk "
+        "cmath cmd code codecs codeop collections colorsys compileall compression concurrent "
+        "configparser contextlib contextvars copy copyreg crypt csv ctypes curses dataclasses "
+        "datetime dbm decimal difflib dis distutils doctest email encodings ensurepip enum "
+        "errno faulthandler fcntl filecmp fileinput fnmatch formatter fractions ftplib "
+        "functools gc genericpath getopt getpass gettext glob graphlib grp gzip hashlib heapq "
+        "hmac html http imaplib imghdr imp importlib inspect io ipaddress itertools json "
+        "keyword lib2to3 linecache locale logging lzma mailbox mailcap marshal math mimetypes "
+        "mmap modulefinder msilib msvcrt multiprocessing netrc nis nntplib nt ntpath "
+        "nturl2path numbers opcode operator optparse os ossaudiodev parser pathlib pdb pickle "
+        "pickletools pipes pkgutil platform plistlib poplib posix posixpath pprint profile "
+        "pstats pty pwd py_compile pyclbr pydoc pydoc_data pyexpat queue quopri random re "
+        "readline reprlib resource rlcompleter runpy sched secrets select selectors shelve "
+        "shlex shutil signal site smtpd smtplib sndhdr socket socketserver spwd sqlite3 "
+        "sre_compile sre_constants sre_parse ssl stat statistics string stringprep struct "
+        "subprocess sunau symbol symtable sys sysconfig syslog tabnanny tarfile telnetlib "
+        "tempfile termios textwrap threading time timeit tkinter token tokenize tomllib trace "
+        "traceback tracemalloc tty turtle types typing unicodedata unittest urllib uu uuid "
+        "venv warnings wave weakref webbrowser winreg winsound wsgiref xdrlib xml xmlrpc "
+        "zipapp zipfile zipimport zlib zoneinfo ";
+    size_t len = strlen(name);
+    for (const char *at = strstr(names, name); len > 0 && at; at = strstr(at + 1, name)) {
+        if (at > names && at[-1] == ' ' && at[len] == ' ') {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* `module_path` with the directory of its top-level package in place of the
  * package's name (python_top_package), into `path`. The shortest name that is a
  * package's counts: `app`, else `app.db`, whose app/ has no __init__.py. Returns
@@ -2514,6 +2549,11 @@ static size_t python_package_path(const cbm_python_packages_t *packages, const c
         }
         name[len] = '\0';
         const char *dir = len > 0 ? python_top_package(packages, source_rel, name) : NULL;
+        /* `import json` is the standard library's, though src/app/json is a
+         * package and src/app has no __init__.py. */
+        if (dir && strchr(dir, '/') && python_is_stdlib_module(name)) {
+            return 0;
+        }
         if (dir) {
             int n = snprintf(path, cap, "%s%s", dir, module_path + len);
             return n >= 0 && (size_t)n < cap ? strlen(dir) : 0;
@@ -2878,6 +2918,14 @@ static const cbm_gbuf_node_t *resolve_relative_file(const cbm_pipeline_ctx_t *ct
     return file && (!php_only || node_in_php_file(file)) ? file : NULL;
 }
 
+/* Whether `node` is a Python function or class. Found at a module's QN, it is one
+ * that shares the QN: `def layout` in pkg/__init__.py beside pkg/layout.py. */
+static bool python_def_at_module_qn(const cbm_gbuf_node_t *node) {
+    return (strcmp(node->label, "Function") == 0 || strcmp(node->label, "Class") == 0) &&
+           node->file_path &&
+           cbm_language_for_filename(path_basename(node->file_path)) == CBM_LANG_PYTHON;
+}
+
 /* Python/TS from-import of a member: module_path is often "pkg.mod.symbol"
  * while module resolution lands on the Module node "pkg.mod". Prefer the
  * member Function/Class when it exists — required for `from M import f as g`
@@ -2886,7 +2934,8 @@ static const cbm_gbuf_node_t *prefer_import_member(const cbm_pipeline_ctx_t *ctx
                                                    const CBMImport *imp,
                                                    const cbm_gbuf_node_t *target, bool php_only) {
     if (!target->label ||
-        (strcmp(target->label, "Module") != 0 && strcmp(target->label, "File") != 0)) {
+        (strcmp(target->label, "Module") != 0 && strcmp(target->label, "File") != 0 &&
+         !python_def_at_module_qn(target))) {
         return target;
     }
     char symbuf[256];

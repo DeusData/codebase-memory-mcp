@@ -1922,12 +1922,19 @@ static const ts_file_t py_tparam_files[] = {
     {"pkg/box.py", "from pkg.item import Item\n\n\n"
                    "def touch(i: Item) -> None:\n    i.save()\n\n\n"
                    "def wrap[Item](x: Item) -> Item:\n    return x\n"},
-    {"pkg/app.py", "from pkg.box import wrap\nfrom pkg.other import Other\n\n\n"
-                   "def go():\n    o = wrap(Other())\n    return o.save()\n"},
+    {"pkg/pz/__init__.py", "from pkg.item import Item\n"},
+    {"pkg/far.py", "from pkg.pz import Item\n\n\n"
+                   "def touch(i: Item) -> None:\n    i.save()\n\n\n"
+                   "def wrap_far[Item](x: Item) -> Item:\n    return x\n"},
+    {"pkg/app.py", "from pkg.box import wrap\nfrom pkg.far import wrap_far\n"
+                   "from pkg.other import Other\n\n\n"
+                   "def go():\n    o = wrap(Other())\n    return o.save()\n\n\n"
+                   "def go_far():\n    o = wrap_far(Other())\n    return o.save()\n"},
     {NULL, NULL}};
 
 static int py_tparam_check(cbm_store_t *s, const char *project, const char *label) {
-    int wrong = ts_calls_to(s, project, "go", "pkg.item.Item.save", NULL);
+    int wrong = ts_calls_to(s, project, "go", "pkg.item.Item.save", NULL) +
+                ts_calls_to(s, project, "go_far", "pkg.item.Item.save", NULL);
     printf("  python type parameter (%s): edge to pkg.item.Item.save=%d\n", label, wrong);
     return wrong != 0;
 }
@@ -2933,19 +2940,29 @@ static const ts_file_t py_layout_package[] = {
      "def by_module(t: pz.Team):\n    t.chat()\n\n\n"
      "def by_dotted():\n    my_app.pz.team.make()\n\n\n"
      "def found() -> Team:\n    return Team()\n\n\n"
-     "def by_own_result():\n    found().chat()\n"},
-    {"my_app/find.py", "from my_app.pz import Team\n\n\n"
+     "def by_own_result():\n    found().chat()\n\n\n"
+     "def by_alias_made():\n    T()\n"},
+    {"my_app/find.py", "from typing import overload\n\nfrom my_app.pz import Team\n\n\n"
                        "def find() -> Team | None:\n    return Team()\n\n\n"
+                       "class Box:\n    first: Team\n\n"
+                       "    def __init__(self, team: Team):\n        self.team = team\n\n"
+                       "    @overload\n    def pick(self, n: int) -> Team: ...\n\n"
+                       "    @overload\n    def pick(self, n: str) -> Team: ...\n\n"
+                       "    def pick(self, n) -> Team:\n        return Team()\n\n\n"
                        "held = Team()\n"},
-    {"my_app/ask.py", "from my_app.find import find, held\n\n\n"
+    {"my_app/ask.py", "from my_app.find import Box, find, held\n\n\n"
+                      "def by_far_overload(b: Box):\n    b.pick(1).chat()\n\n\n"
+                      "def by_far_field(b: Box):\n    b.team.chat()\n\n\n"
+                      "def by_far_declared(b: Box):\n    b.first.chat()\n\n\n"
                       "def by_far_result():\n    t = find()\n    if t:\n        t.chat()\n\n\n"
                       "def by_far_value():\n    held.chat()\n"},
     {NULL, NULL}};
 
 static int py_layout_check(cbm_store_t *s, const char *project, const char *label) {
-    static const char *const chat[] = {"by_param",      "by_alias",    "by_made",
-                                       "by_result",     "by_module",   "by_own_result",
-                                       "by_far_result", "by_far_value"};
+    static const char *const chat[] = {"by_param",      "by_alias",       "by_made",
+                                       "by_result",     "by_module",      "by_own_result",
+                                       "by_far_result", "by_far_value",   "by_far_overload",
+                                       "by_far_field",  "by_far_declared"};
     int bad = 0;
     for (size_t i = 0; i < sizeof(chat) / sizeof(chat[0]); i++) {
         bad += ts_calls_to(s, project, chat[i], "pz.team.Team.chat", TS_LSP) != 1;
@@ -2953,6 +2970,7 @@ static int py_layout_check(cbm_store_t *s, const char *project, const char *labe
     bad += ts_calls_to(s, project, "by_renamed", "pz.team.Crew.sail", TS_LSP) != 1;
     bad += ts_calls_to(s, project, "by_nested", "pz.deep.leaf.Leaf.fall", TS_LSP) != 1;
     bad += ts_calls_to(s, project, "by_dotted", "pz.team.make", TS_LSP) != 1;
+    bad += ts_calls_to(s, project, "by_alias_made", "pz.team.Team", TS_LSP) != 1;
     if (bad) {
         printf("  python layout (%s): %d calls missing\n", label, bad);
     }
@@ -3120,6 +3138,8 @@ static const ts_file_t py_namespace_files[] = {
     {"src/shop/cart/__init__.py", "from .basket import Basket\n"},
     {"src/shop/cart/basket.py", "class Basket:\n    def add(self):\n        return 1\n"},
     {"src/shop/pay/__init__.py", ""},
+    {"src/shop/json/__init__.py", "def load():\n    return 1\n"},
+    {"src/shop/store.py", "import json\n\n\ndef by_stdlib(f):\n    json.load(f)\n"},
     {"src/shop/pay/other.py", "class Basket:\n    def add(self):\n        return 2\n"},
     {"tests/test_cart.py", "from shop.cart import Basket\n\n\n"
                            "def by_param(b: Basket):\n    b.add()\n\n\n"
@@ -3129,8 +3149,10 @@ static const ts_file_t py_namespace_files[] = {
 static int py_namespace_check(cbm_store_t *s, const char *project, const char *label) {
     int param = ts_calls_to(s, project, "by_param", "shop.cart.basket.Basket.add", TS_LSP);
     int made = ts_calls_to(s, project, "by_made", "shop.cart.basket.Basket.add", TS_LSP);
-    printf("  python namespace package (%s): param=%d made=%d\n", label, param, made);
-    return !(param == 1 && made == 1);
+    int library = ts_calls_to(s, project, "by_stdlib", "shop.json.load", "import_map");
+    printf("  python namespace package (%s): param=%d made=%d library=%d\n", label, param, made,
+           library);
+    return !(param == 1 && made == 1 && library == 0);
 }
 
 TEST(type_scope_python_namespace_package) {

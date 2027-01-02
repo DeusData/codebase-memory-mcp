@@ -4259,6 +4259,13 @@ static void py_emit_call_for(PyLSPContext *ctx, TSNode call_node) {
                     }
                 }
 
+                /* The pass over the file alone cannot tell what a package hands on:
+                 * its guess would contest the class that the project pass finds. */
+                if (imported_alias && ctx->registry->module_count == 0 &&
+                    !cbm_registry_lookup_type(ctx->registry, qn) &&
+                    !cbm_registry_lookup_func(ctx->registry, qn)) {
+                    return;
+                }
                 if (imported_alias) {
                     py_emit_resolved_call_reason(ctx, qn, "lsp_import_alias", 0.85f, fname,
                                                  call_node);
@@ -8492,7 +8499,9 @@ static void py_split_field_defs(CBMArena *arena, const char *field_defs, const c
             continue;
         *colon = '\0'; /* pairs[i] is this call's own arena copy */
         names[kept] = pairs[i];
-        types[kept] = colon[1] ? cbm_type_named(arena, colon + 1) : cbm_type_unknown();
+        /* A bare name is an import the file alone cannot follow (py_ns_link_fields). */
+        types[kept] =
+            strchr(colon + 1, '.') ? cbm_type_named(arena, colon + 1) : cbm_type_unknown();
         kept++;
     }
     if (kept == 0)
@@ -8719,6 +8728,7 @@ typedef struct {
     const char *name;   /* short name (borrowed); NULL = empty slot */
     const char *target; /* definition QN, registry-owned */
     bool own;           /* the module's own definition: imports never replace it */
+    bool handed_on;     /* imported from a module that has it from another one */
 } PyNsSlot;
 
 typedef struct {
@@ -8804,6 +8814,7 @@ static void py_ns_put(CBMArena *scratch, PyNsMap *map, const char *name, const c
     s->name = name;
     s->target = target;
     s->own = own;
+    s->handed_on = false;
 }
 
 static int py_ns_module_index(const PyNsBuild *b, const char *scope) {
@@ -8976,6 +8987,9 @@ static void py_ns_compute(PyNsBuild *b, int m, int depth) {
             const char *target = qn ? py_ns_resolve(b, qn, depth + 1) : NULL;
             /* unresolved: the name is still rebound, to something unknown */
             py_ns_put(b->scratch, &mod->ns, d->short_name, target, false);
+            PyNsSlot *slot = target ? py_ns_find(&mod->ns, d->short_name) : NULL;
+            if (slot && slot->name && !slot->own)
+                slot->handed_on = strcmp(target, qn) != 0;
             continue;
         }
         if (src < 0) {
@@ -9181,15 +9195,30 @@ static void py_ns_link_bases(PyNsBuild *b, CBMTypeRegistry *reg) {
     }
 }
 
+/* Whether `names` ("T|K") has `name`. */
+static bool py_names_type_param(const char *names, const char *name) {
+    size_t len = strlen(name);
+    for (const char *p = names; p && *p;) {
+        size_t n = strcspn(p, "|");
+        if (n == len && strncmp(p, name, len) == 0)
+            return true;
+        p += n + (p[n] == '|');
+    }
+    return false;
+}
+
 /* Whether `name`, a word of `d`'s type, is the project's class that a package
  * hands on (`from pkg import Team`): the class, or NULL. The type scope knows the
- * file alone, and there pkg.Team is no definition. A name of the module's own or
- * of the method's class stays as it is. */
+ * file alone, and there pkg.Team is no definition. A name imported from where it
+ * is defined is the scope's to answer; one of the module's own, of the method's
+ * class or of a type parameter stays as it is, and so does a class that shares
+ * its QN with a module. */
 static const char *py_ns_handed_on(PyNsBuild *b, const PyNsModule *mod, const CBMLSPDef *d,
                                    const char *name) {
     const PyNsSlot *slot = py_ns_find(&mod->ns, name);
-    if (!slot || !slot->name || slot->own || !slot->target ||
-        !cbm_registry_lookup_type(b->reg, slot->target))
+    if (!slot || !slot->name || !slot->handed_on || !slot->target ||
+        !cbm_registry_lookup_type(b->reg, slot->target) ||
+        py_ns_module_index(b, slot->target) >= 0 || py_names_type_param(d->type_params, name))
         return NULL;
     const char *value = py_value_qn(b->scratch, mod->scope, name);
     const char *own = cbm_arena_sprintf(b->scratch, "%s.%s", mod->scope, name);
@@ -9231,8 +9260,8 @@ static const char *py_ns_linked_scope(PyNsBuild *b, const PyNsModule *mod, const
 }
 
 /* What a function returns and what a module's variable holds, by the imports of
- * the module (py_ns_link_bases does the same for a base class). An overloaded
- * function has no one result. */
+ * the module (py_ns_link_bases does the same for a base class). Overloads count
+ * when all of them return the same. */
 static void py_ns_link_types(PyNsBuild *b, CBMTypeRegistry *reg, int def_count,
                              const char *const *def_scope) {
     CBMHashTable *overloaded = cbm_ht_create(0);
@@ -9240,8 +9269,12 @@ static void py_ns_link_types(PyNsBuild *b, CBMTypeRegistry *reg, int def_count,
         const CBMLSPDef *d = &b->defs[i];
         for (int k = 0; def_scope[i] && d->qualified_name && d->decorators && d->decorators[k];
              k++) {
-            if (strstr(d->decorators[k], "overload"))
-                cbm_ht_set(overloaded, d->qualified_name, overloaded);
+            if (!strstr(d->decorators[k], "overload"))
+                continue;
+            const char *type = d->return_types ? d->return_types : "";
+            const char *other = (const char *)cbm_ht_get(overloaded, d->qualified_name);
+            cbm_ht_set(overloaded, d->qualified_name,
+                       (void *)(other && strcmp(other, type) != 0 ? "" : type));
         }
     }
     for (int i = 0; overloaded && i < def_count; i++) {
@@ -9254,7 +9287,8 @@ static void py_ns_link_types(PyNsBuild *b, CBMTypeRegistry *reg, int def_count,
         int m = py_ns_module_index(b, def_scope[i]);
         const char *scope =
             m >= 0 && b->mods[m].ns.count > 0 ? py_ns_linked_scope(b, &b->mods[m], d) : NULL;
-        if (!scope || cbm_ht_get(overloaded, d->qualified_name))
+        const char *common = scope ? (const char *)cbm_ht_get(overloaded, d->qualified_name) : NULL;
+        if (!scope || (common && strcmp(common, d->return_types) != 0))
             continue;
         const char *key =
             value ? py_value_qn(b->scratch, d->def_module_qn, d->short_name) : d->qualified_name;
@@ -9279,6 +9313,41 @@ static void py_ns_link_types(PyNsBuild *b, CBMTypeRegistry *reg, int def_count,
                 cbm_type_func(reg->arena, NULL, f->signature->data.func.param_types, types);
     }
     cbm_ht_free(overloaded);
+}
+
+/* The fields whose type a package hands on: field_defs has the name as the class
+ * spells it, "dao:Dao" (pxc_field_items). */
+static void py_ns_link_fields(PyNsBuild *b, CBMTypeRegistry *reg, int def_count,
+                              const char *const *def_scope) {
+    for (int i = 0; i < def_count; i++) {
+        const CBMLSPDef *d = &b->defs[i];
+        if (!def_scope[i] || !d->qualified_name || !d->field_defs)
+            continue;
+        const CBMRegisteredType *t = NULL;
+        for (const char *p = d->field_defs; *p;) {
+            size_t len = strcspn(p, "|");
+            const char *colon = memchr(p, ':', len);
+            const char *type = colon ? colon + 1 : p + len;
+            size_t type_len = (size_t)(p + len - type);
+            const char *field = p;
+            p += len + (p[len] == '|');
+            if (type_len == 0 || memchr(type, '.', type_len))
+                continue;
+            int m = py_ns_module_index(b, def_scope[i]);
+            const char *target =
+                m >= 0 && b->mods[m].ns.count > 0
+                    ? py_ns_handed_on(b, &b->mods[m], d,
+                                      cbm_arena_strndup(b->scratch, type, type_len))
+                    : NULL;
+            t = target && !t ? cbm_registry_lookup_type(reg, d->qualified_name) : t;
+            for (int k = 0; target && t && t->field_names && t->field_names[k]; k++) {
+                if (strncmp(t->field_names[k], field, (size_t)(colon - field)) == 0 &&
+                    t->field_names[k][colon - field] == '\0')
+                    ((const CBMType **)t->field_types)[k] =
+                        cbm_type_named(reg->arena, cbm_arena_strdup(reg->arena, target));
+            }
+        }
+    }
 }
 
 /* Build reg's module set and export table from defs[]. reg must be
@@ -9307,6 +9376,7 @@ static void py_build_module_namespaces(CBMTypeRegistry *reg, CBMLSPDef *defs, in
             py_ns_publish(&b, reg);
             py_ns_link_bases(&b, reg);
             py_ns_link_types(&b, reg, def_count, def_scope);
+            py_ns_link_fields(&b, reg, def_count, def_scope);
         }
     }
     cbm_ht_free(b.by_suffix);
