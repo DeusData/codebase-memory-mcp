@@ -1,4 +1,4 @@
-import { paren_list, wrapped_in_parenthesis } from "../helpers.js";
+import { comma_list, paren_list, wrapped_in_parenthesis } from "../helpers.js";
 
 export default {
 
@@ -31,6 +31,7 @@ export default {
         $.function_cost,
         $.function_rows,
         $.function_support,
+        $.function_setting,
       ),
     ),
     // ensure that there's only one function body -- other specifiers are less
@@ -47,6 +48,7 @@ export default {
         $.function_cost,
         $.function_rows,
         $.function_support,
+        $.function_setting,
       ),
     ),
   ),
@@ -242,5 +244,36 @@ export default {
     $.keyword_support,
     alias($._literal_string, $.literal),
   ),
+
+  // cbm fork (#1598): a function option, not a standalone SET statement.
+  // Use $._identifier (not $.identifier) so T-SQL `@var` parameters cannot
+  // match here, and lower dynamic precedence so a SET statement after a
+  // function body in a terminator-less WHILE block stays standalone.
+  function_setting: $ => prec.dynamic(-1, seq(
+    $.keyword_set,
+    alias($._identifier, $.identifier),
+    optional(seq('.', alias($._identifier, $.identifier))),
+    choice(
+      seq($.keyword_from, $.keyword_current),
+      seq(
+        choice($.keyword_to, '='),
+        choice(
+          $.keyword_default,
+          comma_list(
+            choice(
+              alias($._identifier, $.identifier),
+              alias($._double_quote_string, $.identifier),
+              alias($._single_quote_string, $.literal),
+              alias($._integer, $.literal),
+              alias($._decimal_number, $.literal),
+              $.keyword_on,
+              $.keyword_off,
+            ),
+            true,
+          ),
+        ),
+      ),
+    ),
+  )),
 
 };

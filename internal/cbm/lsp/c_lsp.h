@@ -7,6 +7,12 @@
 #include "../cbm.h"
 #include "go_lsp.h" // for CBMLSPDef, CBMResolvedCallArray
 
+/* The include_paths entry for an include_ns_qns that names no header but source
+ * files whose own classes the file may use: the module of one it includes as text,
+ * or the folder of the file, a header that a source file there may include after
+ * its classes. */
+#define CBM_C_SOURCE_INCLUDE "!"
+
 // CLSPContext holds state for C/C++ expression type evaluation within a file.
 typedef struct {
     CBMArena *arena;
@@ -19,11 +25,28 @@ typedef struct {
      * via cbm_registry_*_for_update; nothing behind ->fallback is written. */
     CBMTypeRegistry *registry_head;
     CBMScope *current_scope;
+    // The scope around the function that is walked, NULL outside of one: what it binds,
+    // a member of the class goes before.
+    const CBMScope *outer_scope;
 
     // Include map: header_path -> namespace QN prefix
     const char **include_paths;
     const char **include_ns_qns;
     int include_count;
+    // The modules of include_ns_qns as a hash set (c_includes_module), filled when
+    // asked: include_set_seen of them are in it. And the classes the file names
+    // without defining them, `class Counter;`. Same shape and ownership as neg_memo
+    // below.
+    uint64_t *include_set;
+    int include_set_cap;
+    int include_set_count;
+    int include_set_seen;
+    // The classes that neither are a scope nor derive from it (c_class_has_scope), as
+    // hashes of the two. Same shape and ownership.
+    uint64_t *scope_misses;
+    int scope_misses_cap;
+    int scope_misses_count;
+    bool scope_cut; // such a search ended at its depth limit
 
     // Namespace state
     const char *current_namespace; // current namespace QN (e.g., "proj.ns1.ns2")
@@ -71,6 +94,22 @@ typedef struct {
     uint64_t *field_ref_seen;
     int field_ref_seen_cap;
     int field_ref_seen_count;
+
+    // Who declares a member named without an object, by (class, name): the names of
+    // a method body are asked for at every occurrence. An entry with an empty name
+    // says whether the class and its bases are all known. Same ownership.
+    struct CMemberOwner *member_owners;
+    int member_owner_cap; // power-of-two; 0 until the first entry
+    int member_owner_count;
+    // The end of the qualified name being walked: `width` in `Defaults::width` is no
+    // member of the enclosing class.
+    uint32_t qualified_end;
+    bool member_owner_cut; // a search for an owner stopped at its depth limit
+    const CBMType *member_type; // of the member whose owner was found last; NULL: not known
+    // See CBMFileResult.open_type_names: the names, joined, in `open_types_cap` bytes.
+    char *open_types;
+    size_t open_types_len;
+    size_t open_types_cap;
 
     // The type an initializer_list is about to initialize, handed from the
     // declarator / compound literal / enclosing list that knows it to the walk
@@ -167,6 +206,10 @@ void c_lsp_add_include(CLSPContext *ctx, const char *header_path, const char *ns
 
 void c_lsp_process_file(CLSPContext *ctx, TSNode root);
 
+// Free the tables that lookups fill. c_lsp_process_file does it at its end; a caller that
+// only asks (c_lookup_member, c_lookup_call_target) does it itself.
+void c_lsp_release(CLSPContext *ctx);
+
 const CBMType *c_eval_expr_type(CLSPContext *ctx, TSNode node);
 const CBMType *c_parse_type_node(CLSPContext *ctx, TSNode node);
 void c_process_statement(CLSPContext *ctx, TSNode node);
@@ -174,6 +217,9 @@ void c_process_statement(CLSPContext *ctx, TSNode node);
 // Look up a member (method/field) on a type, traversing base classes.
 const CBMRegisteredFunc *c_lookup_member(CLSPContext *ctx, const char *type_qn,
                                          const char *member_name);
+// The same for a call to bind: a class the written type name cannot mean is no answer.
+const CBMRegisteredFunc *c_lookup_call_target(CLSPContext *ctx, const char *type_qn,
+                                              const char *member_name);
 
 // Type simplification: unwrap refs, aliases, pointers (like clangd simplifyType).
 const CBMType *c_simplify_type(CLSPContext *ctx, const CBMType *t, bool unwrap_pointer);

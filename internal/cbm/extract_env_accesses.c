@@ -45,15 +45,14 @@ static const char *extract_env_key_from_call(CBMExtractCtx *ctx, TSNode node,
     if (ts_node_is_null(func_node)) {
         return NULL;
     }
-    char *callee = cbm_node_text(ctx->arena, func_node, ctx->source);
-    if (!callee) {
-        return NULL;
-    }
 
-    // Check if callee matches any env access function
+    // Check if callee matches any env access function. Compared in the source: a copy
+    // for every call adds up to the square of a long chain of calls.
+    const char *callee = ctx->source + ts_node_start_byte(func_node);
+    size_t length = ts_node_end_byte(func_node) - ts_node_start_byte(func_node);
     bool match = false;
     for (const char **ef = spec->env_access_functions; *ef; ef++) {
-        if (strcmp(callee, *ef) == 0) {
+        if (strlen(*ef) == length && memcmp(callee, *ef, length) == 0) {
             match = true;
             break;
         }

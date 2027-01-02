@@ -34,6 +34,7 @@
 #ifdef __APPLE__
 #include <paths.h>
 #include <libproc.h>
+#include <sys/sysctl.h> /* the states of a process group's members */
 #include <spawn.h>
 #endif
 extern char **environ;
@@ -2234,11 +2235,114 @@ static int cbm_subprocess_spawn_posix(cbm_subprocess_t *process) {
     return 0;
 }
 
-static bool cbm_posix_group_active(cbm_subprocess_t *process) {
-    if (kill(-process->pgid, 0) == 0) {
-        return true;
+#ifdef CBM_ENABLE_TEST_SEAMS
+static atomic_bool g_group_states_hidden;
+
+void cbm_subprocess_hide_group_states_for_testing(bool hide) {
+    atomic_store_explicit(&g_group_states_hidden, hide, memory_order_release);
+}
+#endif
+
+#if defined(__APPLE__)
+/* Whether the group has members and every one of them is a zombie. */
+static bool cbm_posix_group_lists_only_zombies(pid_t pgid) {
+    enum { SPARE = 16 }; /* members that join between the two calls */
+    int name[] = {CTL_KERN, KERN_PROC, KERN_PROC_PGRP, (int)pgid};
+    const u_int name_len = sizeof(name) / sizeof(name[0]);
+    size_t size = 0;
+    if (sysctl(name, name_len, NULL, &size, NULL, 0) != 0) {
+        return false;
     }
-    return errno != ESRCH; /* EPERM/other errors fail closed as still active */
+    size += SPARE * sizeof(struct kinfo_proc);
+    struct kinfo_proc *members = cbm_alloc(CBM_MEM_CLASS_OTHER, size);
+    bool known = members && sysctl(name, name_len, members, &size, NULL, 0) == 0;
+    size_t count = known ? size / sizeof(*members) : 0;
+    bool only_zombies = count > 0;
+    for (size_t i = 0; i < count && only_zombies; i++) {
+        only_zombies = members[i].kp_proc.p_stat == SZOMB;
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, members);
+    return only_zombies;
+}
+#else
+/* State, group and thread count of one /proc/<pid>/stat line (fields 3, 5, 20). */
+static bool cbm_linux_stat_state(const char *line, char *state, pid_t *group, long *threads) {
+    const char *command_end = strrchr(line, ')');
+    long group_value = 0;
+    if (!command_end ||
+        sscanf(command_end + 1,
+               " %c %*s %ld %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %ld", state,
+               &group_value, threads) != 3) {
+        return false;
+    }
+    *group = (pid_t)group_value;
+    return true;
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+bool cbm_subprocess_linux_stat_state_for_testing(const char *line, char *state, long *group,
+                                                 long *threads) {
+    pid_t pgid = 0;
+    bool read = cbm_linux_stat_state(line, state, &pgid, threads);
+    *group = (long)pgid;
+    return read;
+}
+#endif
+
+/* Whether the group has members and every one of them is a zombie. A zombie with
+ * other threads is a process whose first thread has ended, not a dead one. */
+static bool cbm_posix_group_lists_only_zombies(pid_t pgid) {
+    DIR *proc = opendir("/proc");
+    if (!proc) {
+        return false;
+    }
+    bool seen = false;
+    bool only_zombies = true;
+    struct dirent *entry;
+    errno = 0;
+    while (only_zombies && (entry = readdir(proc)) != NULL) {
+        char line[4096];
+        char state = '\0';
+        pid_t group = 0;
+        long threads = 0;
+        if (cbm_proc_pid_name(entry->d_name)) {
+            cbm_linux_stat_t status =
+                cbm_linux_proc_stat_line(entry->d_name, true, line, sizeof(line));
+            if (status == CBM_LINUX_STAT_OK &&
+                cbm_linux_stat_state(line, &state, &group, &threads)) {
+                only_zombies = group != pgid || ((state == 'Z' || state == 'X') && threads <= 1);
+                seen = seen || group == pgid;
+            } else {
+                only_zombies = status == CBM_LINUX_STAT_GONE; /* unknown: its group may be ours */
+            }
+        }
+        errno = 0;
+    }
+    bool ended = only_zombies && seen && errno == 0; /* errno: the listing is complete */
+    (void)closedir(proc);
+    return ended;
+}
+#endif
+
+/* Nothing in the group runs any more: its members have ended and only wait for
+ * their parents to collect them, which may never happen. Unknown is "no". */
+static bool cbm_posix_group_ended(const cbm_subprocess_t *process) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (atomic_load_explicit(&g_group_states_hidden, memory_order_acquire)) {
+        return false;
+    }
+#endif
+    return cbm_posix_group_lists_only_zombies(process->pgid);
+}
+
+/* kill() counts a zombie as a member (Linux: success, macOS: EPERM). The members'
+ * states are asked only once the forced kill is out: no member can fork after it,
+ * so a list without a live one is the whole group. */
+static bool cbm_posix_group_active(const cbm_subprocess_t *process) {
+    if (kill(-process->pgid, 0) != 0 && errno == ESRCH) {
+        return false;
+    }
+    return !(process->force_sent && process->root_reaped && cbm_posix_group_ended(process));
 }
 
 static void cbm_posix_begin_termination(cbm_subprocess_t *process, uint64_t now) {
@@ -2260,8 +2364,8 @@ static void cbm_posix_force_tree(cbm_subprocess_t *process, uint64_t now) {
     if (kill(-process->pgid, SIGKILL) == 0) {
         process->result.forced = true;
         process->force_sent = true;
-    } else if (errno == ESRCH) {
-        process->force_sent = true;
+    } else if (errno == ESRCH || (errno == EPERM && cbm_posix_group_ended(process))) {
+        process->force_sent = true; /* nobody left to kill */
     } else {
         process->containment_failed = true;
     }

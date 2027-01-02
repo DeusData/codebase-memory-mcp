@@ -1036,6 +1036,91 @@ static bool is_dart_member_half(CBMExtractCtx *ctx, WalkState *state, TSNode nod
            strcmp(kind, "cascade_selector") == 0;
 }
 
+/* Java: a local name declared outside a declarator or a parameter list: the
+ * variable of a for-each loop, a catch parameter, a resource of a try, and the
+ * variable of a pattern (`o instanceof T x`, `case T x`, a record's component).
+ * A resource that is only named (`try (reader)`) declares nothing. */
+static bool is_java_local_binding(TSNode node, WalkState *state) {
+    if (strcmp(ts_node_type(node), "identifier") != 0) {
+        return false;
+    }
+    TSTreeCursor *cursor = reset_occurrence_cursor(state, node);
+    TSNode parent;
+    const char *field = NULL;
+    if (!occurrence_parent(cursor, node, &parent, &field)) {
+        return false;
+    }
+    static const char *const named[] = {"enhanced_for_statement", "catch_formal_parameter",
+                                        "resource", "instanceof_expression", NULL};
+    const char *kind = ts_node_type(parent);
+    if (kind_in_exact_set(kind, named)) {
+        return field && strcmp(field, "name") == 0;
+    }
+    /* The type in front is no identifier. */
+    return strcmp(kind, "type_pattern") == 0 || strcmp(kind, "record_pattern_component") == 0;
+}
+
+/* Where such a name holds, `to` 0 when as long as the block around it. False for
+ * the variable of a pattern: its condition has bound it (cbm_walk_java_patterns). */
+static bool java_local_range(WalkState *state, TSNode node, uint32_t *from, uint32_t *to) {
+    TSTreeCursor *cursor = reset_occurrence_cursor(state, node);
+    TSNode owner = climb_parent(cursor, node);
+    const char *kind = ts_node_is_null(owner) ? "" : ts_node_type(owner);
+    *from = ts_node_end_byte(node);
+    *to = 0;
+    if (strcmp(kind, "catch_formal_parameter") == 0) {
+        return true;
+    }
+    bool resource = strcmp(kind, "resource") == 0;
+    if (!resource && strcmp(kind, "enhanced_for_statement") != 0) {
+        return false;
+    }
+    if (resource) { /* under the specification, under the try */
+        owner = climb_parent(cursor, climb_parent(cursor, owner));
+    }
+    TSNode body =
+        ts_node_is_null(owner) ? owner : ts_node_child_by_field_name(owner, TS_FIELD("body"));
+    if (!ts_node_is_null(body)) {
+        *to = ts_node_end_byte(body);
+        /* `for (T x : x.all())`: the header reads another x. */
+        *from = resource ? *from : ts_node_start_byte(body);
+    }
+    return true;
+}
+
+/* Java: the class that declares `node` as the name of a field or of a record's
+ * component; null for any other name. */
+static TSNode java_member_class(WalkState *state, TSNode node) {
+    TSTreeCursor *cursor = reset_occurrence_cursor(state, node);
+    TSNode owner = climb_parent(cursor, node);
+    const char *kind = ts_node_is_null(owner) ? "" : ts_node_type(owner);
+    bool component = strcmp(kind, "formal_parameter") == 0;
+    if (!component && strcmp(kind, "variable_declarator") != 0) {
+        return (TSNode){0};
+    }
+    owner = climb_parent(cursor, owner);
+    kind = ts_node_is_null(owner) ? "" : ts_node_type(owner);
+    TSNode around = climb_parent(cursor, owner);
+    bool member =
+        component
+            ? !ts_node_is_null(around) && strcmp(ts_node_type(around), "record_declaration") == 0
+            : strcmp(kind, "field_declaration") == 0 || strcmp(kind, "constant_declaration") == 0;
+    return member ? around : (TSNode){0};
+}
+
+/* Java: whose x the field half of `this.x` and its like names (CBMJavaOwner). */
+static uint8_t java_member_owner(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
+    if (ctx->language != CBM_LANG_JAVA) {
+        return CBM_JAVA_OWNER_NONE;
+    }
+    TSNode access;
+    const char *field = NULL;
+    return occurrence_parent(reset_occurrence_cursor(state, node), node, &access, &field) &&
+                   field && strcmp(field, "field") == 0
+               ? cbm_walk_java_owner(ctx, state, access)
+               : CBM_JAVA_OWNER_NONE;
+}
+
 /* Java and Kotlin: the f of `X.f`, where X is a type other than the classes
  * around it (cbm_jvm_other_type). */
 static bool is_member_of_other_type(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
@@ -1100,6 +1185,8 @@ static bool is_exact_language_binding(CBMExtractCtx *ctx, TSNode node, WalkState
         return is_perl_lexical_declaration_binding(node, binding_climb_cursor(ctx, state, node));
     case CBM_LANG_DART:
         return is_dart_local_binding(ctx, node, state);
+    case CBM_LANG_JAVA:
+        return is_java_local_binding(node, state);
     case CBM_LANG_CMAKE:
         return is_cmake_function_parameter(node);
     case CBM_LANG_FISH:
@@ -1991,6 +2078,7 @@ static bool lexical_identifier_case_insensitive(CBMLanguage language) {
     case CBM_LANG_COBOL:
     case CBM_LANG_VHDL:
     case CBM_LANG_VB6:
+    case CBM_LANG_VISUALBASIC:
         return true;
     default:
         return false;
@@ -2434,6 +2522,127 @@ static bool js_binding_names_no_definition(CBMExtractCtx *ctx, TSNode node, bool
            js_value_makes_value(ctx, value);
 }
 
+/* `value` without the parentheses, casts and `!` around it. */
+static TSNode js_bare_value(TSNode value) {
+    static const char *const wrappers[] = {"parenthesized_expression", "as_expression",
+                                           "satisfies_expression", "non_null_expression", NULL};
+    while (!ts_node_is_null(value) && kind_in_exact_set(ts_node_type(value), wrappers)) {
+        value = ts_node_named_child(value, 0);
+    }
+    return value;
+}
+
+static bool js_next_node(TSTreeCursor *cursor, bool descend);
+
+static bool js_same_text(const CBMExtractCtx *ctx, TSNode a, TSNode b) {
+    uint32_t length = ts_node_end_byte(a) - ts_node_start_byte(a);
+    return ts_node_end_byte(b) - ts_node_start_byte(b) == length &&
+           memcmp(ctx->source + ts_node_start_byte(a), ctx->source + ts_node_start_byte(b),
+                  length) == 0;
+}
+
+/* Whether the constant `name` is a component of its own: its value is a function or a class, or
+ * wraps or chooses one of that same name, which the graph holds under it
+ * (`const Row = memo(forwardRef(function Row() {..}))`). One pass over the calls of the value
+ * and their arguments, at any depth, into no body. */
+static bool js_value_is_component(CBMExtractCtx *ctx, TSNode value, TSNode name) {
+    static const char *const components[] = {"arrow_function", "function_expression",
+                                             "generator_function", "class", NULL};
+    static const char *const calls[] = {"call_expression",
+                                        "arguments",
+                                        "parenthesized_expression",
+                                        "as_expression",
+                                        "satisfies_expression",
+                                        "non_null_expression",
+                                        "ternary_expression",
+                                        "binary_expression",
+                                        NULL};
+    value = js_bare_value(value);
+    if (ts_node_is_null(value) || kind_in_exact_set(ts_node_type(value), components)) {
+        return !ts_node_is_null(value);
+    }
+    TSTreeCursor cursor = ts_tree_cursor_new(value);
+    bool found = false;
+    for (bool more = true; more && !found;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        const char *kind = ts_node_type(node);
+        if (kind_in_exact_set(kind, components)) {
+            TSNode own = ts_node_child_by_field_name(node, TS_FIELD("name"));
+            found = !ts_node_is_null(own) && js_same_text(ctx, own, name);
+        }
+        more = js_next_node(&cursor, kind_in_exact_set(kind, calls));
+    }
+    ts_tree_cursor_delete(&cursor);
+    return found;
+}
+
+static const char *const js_patterns[] = {"object_pattern",
+                                          "array_pattern",
+                                          "pair_pattern",
+                                          "assignment_pattern",
+                                          "object_assignment_pattern",
+                                          "rest_pattern",
+                                          NULL};
+
+static bool js_has_elements(const CBMExtractCtx *ctx) {
+    return ctx->language == CBM_LANG_TSX || ctx->language == CBM_LANG_JAVASCRIPT;
+}
+
+/* JSX files: say on `binding`, the one of `node`, whether it gives the name to something that is
+ * no component of the project. A parameter, a name out of a pattern (with a default too), and the
+ * variable of a loop or a catch hide whatever else has the name. A constant is its value
+ * (js_value_is_component), and what comes out of `require('./row')` is an import. */
+static void js_note_component(CBMExtractCtx *ctx, WalkState *state, TSNode node, bool parameter,
+                              CBMLexicalBinding *binding) {
+    static const char *const names[] = {"identifier", "shorthand_property_identifier_pattern",
+                                        NULL};
+    static const char *const classes[] = {"class_declaration", "abstract_class_declaration", NULL};
+    static const char *const parameters[] = {"formal_parameters", "required_parameter",
+                                             "optional_parameter", "arrow_function", NULL};
+    if (!js_has_elements(ctx)) {
+        return;
+    }
+    TSTreeCursor *cursor = binding_climb_cursor(ctx, state, node);
+    TSNode parent = climb_parent(cursor, node);
+    /* `type Row = ..`, `(p: Row)` and `{ Row: r }` bind no value named Row, a class does */
+    binding->js_no_value =
+        !kind_in_exact_set(ts_node_type(node), names) &&
+        (ts_node_is_null(parent) || !kind_in_exact_set(ts_node_type(parent), classes));
+    if (binding->js_no_value) {
+        return;
+    }
+    bool pattern = false;
+    while (!ts_node_is_null(parent) && kind_in_exact_set(ts_node_type(parent), js_patterns)) {
+        pattern = true;
+        parent = climb_parent(cursor, parent);
+    }
+    if (ts_node_is_null(parent)) {
+        return;
+    }
+    const char *kind = ts_node_type(parent);
+    if (parameter) {
+        binding->js_no_value = !kind_in_exact_set(kind, parameters); /* `(p: typeof Row)` */
+        binding->js_no_component = binding->js_no_namespace = !binding->js_no_value;
+        return;
+    }
+    if (strcmp(kind, "for_in_statement") == 0 || strcmp(kind, "catch_clause") == 0) {
+        binding->js_no_component = binding->js_no_namespace = true;
+    }
+    if (strcmp(kind, "variable_declarator") != 0) {
+        return;
+    }
+    TSNode value = ts_node_child_by_field_name(parent, TS_FIELD("value"));
+    TSNode loaded = js_bare_value(value);
+    while (!ts_node_is_null(loaded) && strcmp(ts_node_type(loaded), "member_expression") == 0) {
+        loaded = js_bare_value(ts_node_child_by_field_name(loaded, TS_FIELD("object")));
+    }
+    if (ts_node_is_null(value) || js_loader_call(ctx, loaded)) {
+        return;
+    }
+    binding->js_no_namespace = pattern;
+    binding->js_no_component = pattern || !js_value_is_component(ctx, value, node);
+}
+
 static bool import_kind_matches(TSNode node, const CBMLangSpec *spec) {
     /* Like the unified walker, preserve ordinary expressions in CFML tags. */
     return spec->language != CBM_LANG_CFML &&
@@ -2723,9 +2932,83 @@ static void append_lexical_binding(WalkState *state, uint32_t scope_id, uint32_t
     binding->hides_reads = hides_reads;
     binding->hides_members = hides_members;
     binding->names_no_definition = false;
+    binding->names_local_value = false;
+    binding->names_definition = false;
     binding->js_name_byte = 0;
     binding->js_local_target = false;
     binding->js_loader = false;
+    binding->js_no_component = false;
+    binding->js_no_namespace = false;
+    binding->js_no_value = false;
+    binding->js_elements_only = false;
+}
+
+/* Java: the scope around a class inside a block, 0 for any other class. */
+static uint32_t java_scope_around(const WalkState *state, uint32_t scope_id, TSNode class_node) {
+    uint32_t start = ts_node_is_null(class_node) ? 0 : ts_node_start_byte(class_node);
+    const CBMLexicalScope *scope = start ? usage_lexical_scope(state, scope_id) : NULL;
+    while (scope && scope->start_byte >= start) {
+        scope = usage_lexical_scope(state, scope->parent_id);
+    }
+    return scope ? lexical_ancestor_of_kind(state, scope->id, true, true) : 0;
+}
+
+/* Java: `name` is a member of a class inside the scope `around`. In that class it
+ * is what the bare name means. Behind it `t.x` may be that member,
+ * too, with `t` an object of the class, so there ".x" is bound. */
+static void java_bind_inner_member(WalkState *state, uint32_t around, TSNode class_node,
+                                   const char *name) {
+    uint32_t end = ts_node_end_byte(class_node);
+    append_lexical_binding(state, around, ts_node_start_byte(class_node), end, name, true, true);
+    const char *of_object = cbm_arena_sprintf(state->arena, ".%s", name);
+    if (of_object) {
+        append_lexical_binding(state, around, end, 0, of_object, true, true);
+        state->java_inner_members = true;
+    }
+}
+
+/* Fortran: whether the declaration of `node` gives it dimensions, on the name
+ * (`integer :: level(3)`) or on the whole statement (`integer, dimension(3) ::
+ * level`). Without any, `INTEGER TAX` may just as well state the result type of
+ * an external function, and `TAX(I)` calls it. */
+static bool fortran_declares_array(CBMExtractCtx *ctx, TSNode node) {
+    TSNode declarator = ts_node_parent(node);
+    if (ts_node_is_null(declarator)) {
+        return false;
+    }
+    if (strcmp(ts_node_type(declarator), "sized_declarator") == 0) {
+        /* `level(n)`: the name comes first, `n` is a read */
+        return ts_node_eq(ts_node_named_child(declarator, 0), node);
+    }
+    TSNode declaration = node;
+    enum { FORTRAN_DECLARATOR_DEPTH = 4 };
+    for (int depth = 0; depth < FORTRAN_DECLARATOR_DEPTH && !ts_node_is_null(declaration) &&
+                        strcmp(ts_node_type(declaration), "variable_declaration") != 0;
+         depth++) {
+        declaration = ts_node_parent(declaration);
+    }
+    if (ts_node_is_null(declaration) ||
+        strcmp(ts_node_type(declaration), "variable_declaration") != 0) {
+        return false;
+    }
+    /* The qualifiers stand before the names: stop at the first declarator,
+     * so `integer :: a, b, c` does not cost names times names. */
+    bool dimension = false;
+    TSTreeCursor cursor = ts_tree_cursor_new(declaration);
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more && !dimension;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        const char *field = ts_tree_cursor_current_field_name(&cursor);
+        if (field && strcmp(field, "declarator") == 0) {
+            break;
+        }
+        TSNode child = ts_tree_cursor_current_node(&cursor);
+        if (strcmp(ts_node_type(child), "type_qualifier") == 0) {
+            const char *text = cbm_node_text(ctx->arena, child, ctx->source);
+            dimension = text && strncasecmp(text, "dimension", sizeof("dimension") - 1) == 0;
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    return dimension;
 }
 
 static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode node,
@@ -2734,7 +3017,10 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
     if (!ctx || !state || !raw_name || !raw_name[0] || state->lexical_binding_tracking_failed) {
         return;
     }
-    bool parameter = binding_is_parameter(ctx, node, spec, binding_climb_cursor(ctx, state, node));
+    /* Java: no parameter and no function's or class's name: nothing to climb for. */
+    bool java_local = ctx->language == CBM_LANG_JAVA && is_java_local_binding(node, state);
+    bool parameter = !java_local &&
+                     binding_is_parameter(ctx, node, spec, binding_climb_cursor(ctx, state, node));
     if (ctx->language == CBM_LANG_VIMSCRIPT && parameter && !strchr(raw_name, ':')) {
         raw_name = cbm_arena_sprintf(ctx->arena, "a:%s", raw_name);
         if (!raw_name) {
@@ -2760,15 +3046,38 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
      * local function's name inside that local function. */
     bool hides_reads = !(dart && parameter && strcmp(ts_node_type(node), "type_identifier") == 0);
     bool hides_members = !(dart && is_dart_local_binding(ctx, node, state));
+    if (ctx->language == CBM_LANG_JAVA && !java_local) {
+        /* A method's name hides no field (JLS 6.4.1). */
+        TSNode declared = climb_parent(reset_occurrence_cursor(state, node), node);
+        if (!ts_node_is_null(declared) &&
+            strcmp(ts_node_type(declared), "method_declaration") == 0) {
+            return;
+        }
+        /* A member of a class inside a block holds in that class. */
+        TSNode java_class = java_member_class(state, node);
+        uint32_t around = java_scope_around(state, active_lexical_scope_id(state), java_class);
+        if (around != 0) {
+            java_bind_inner_member(state, around, java_class, name);
+            return;
+        }
+        hides_members = false;
+    } else if (java_local) {
+        hides_members = false;
+    }
 
     uint32_t current_id = active_lexical_scope_id(state);
     uint32_t scope_id = 0;
+    uint32_t active_start = ts_node_end_byte(node);
     uint32_t active_end = 0;
     bool whole_scope = false;
-    TSNode function_declaration =
-        declared_function_name_owner(node, spec, binding_climb_cursor(ctx, state, node));
-    TSNode class_declaration =
-        declared_class_name_owner(node, spec, binding_climb_cursor(ctx, state, node));
+    TSNode function_declaration = {0};
+    TSNode class_declaration = {0};
+    if (!java_local) {
+        function_declaration =
+            declared_function_name_owner(node, spec, binding_climb_cursor(ctx, state, node));
+        class_declaration =
+            declared_class_name_owner(node, spec, binding_climb_cursor(ctx, state, node));
+    }
 
     CBMPythonDirectiveKind scope_directive =
         ctx->language == CBM_LANG_PYTHON ? python_scope_directive_kind(ctx, state, node) : 0;
@@ -2878,6 +3187,9 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
         if (scope_id == 0) {
             scope_id = state->root_lexical_scope_id;
         }
+        if (java_local && !java_local_range(state, node, &active_start, &active_end)) {
+            return;
+        }
     }
     const CBMLexicalScope *scope = usage_lexical_scope(state, scope_id);
     if (!scope || (!hides_reads && !hides_members)) {
@@ -2885,14 +3197,29 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
     }
     /* An active end of zero means "the finalized end of this concrete scope".
      * Split signature/body languages extend the scope after parameters are
-     * seen. Dart ends some bindings earlier (dart_local_binding_scope). */
+     * seen. Dart and Java end some bindings earlier (dart_local_binding_scope,
+     * java_local_range). */
     int count_before = state->lexical_binding_count;
-    append_lexical_binding(state, scope_id,
-                           whole_scope ? scope->start_byte : ts_node_end_byte(node), active_end,
-                           name, hides_reads, hides_members);
+    append_lexical_binding(state, scope_id, whole_scope ? scope->start_byte : active_start,
+                           active_end, name, hides_reads, hides_members);
+    if (state->lexical_binding_count > count_before &&
+        cbm_lang_indexes_with_parens(ctx->language)) {
+        CBMLexicalBinding *binding = &state->lexical_bindings[count_before];
+        binding->names_definition =
+            import_binding || !ts_node_is_null(function_declaration) ||
+            (!ts_node_is_null(class_declaration) &&
+             /* Ada lists its variables among the class kinds */
+             strcmp(ts_node_type(class_declaration), "object_declaration") != 0);
+        binding->names_local_value =
+            !binding->names_definition &&
+            (ctx->language != CBM_LANG_FORTRAN || fortran_declares_array(ctx, node));
+    }
     if (state->lexical_binding_count > count_before && js_family_language(ctx->language)) {
         CBMLexicalBinding *binding = &state->lexical_bindings[count_before];
         binding->js_name_byte = ts_node_start_byte(node) + 1;
+        if (!import_binding && ts_node_is_null(function_declaration)) {
+            js_note_component(ctx, state, node, parameter, binding);
+        }
         binding->names_no_definition = !import_binding && ts_node_is_null(function_declaration) &&
                                        js_binding_names_no_definition(ctx, node, parameter);
         if (binding->names_no_definition && !parameter) {
@@ -2926,13 +3253,65 @@ static void js_note_destructured_member(CBMExtractCtx *ctx, WalkState *state, TS
         return;
     }
     uint32_t current_id = active_lexical_scope_id(state);
-    uint32_t scope_id =
-        binding_is_parameter(ctx, node, spec, binding_climb_cursor(ctx, state, node))
-            ? lexical_ancestor_of_kind(state, current_id, true, false)
-            : js_binding_scope(state, current_id, js_var_binding(node));
+    bool parameter = binding_is_parameter(ctx, node, spec, binding_climb_cursor(ctx, state, node));
+    uint32_t scope_id = parameter ? lexical_ancestor_of_kind(state, current_id, true, false)
+                                  : js_binding_scope(state, current_id, js_var_binding(node));
     const CBMLexicalScope *scope = usage_lexical_scope(state, scope_id);
+    int count_before = state->lexical_binding_count;
     if (scope) {
         append_lexical_binding(state, scope_id, scope->start_byte, 0, name, false, false);
+    }
+    if (state->lexical_binding_count > count_before) {
+        js_note_component(ctx, state, node, parameter, &state->lexical_bindings[count_before]);
+    }
+}
+
+/* JSX files: `Row` of `for (const Row of rows)` and of `catch (Row)`, also out of a pattern. It is
+ * noted for the elements alone; what a plain call makes of such a name stays as it is. Only an
+ * upper-case name can be an element's. */
+static void js_note_loop_variable(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
+    if (!js_has_elements(ctx) || strcmp(ts_node_type(node), "identifier") != 0) {
+        return;
+    }
+    char first = ctx->source[ts_node_start_byte(node)];
+    if (first < 'A' || first > 'Z') {
+        return;
+    }
+    TSTreeCursor *cursor = binding_climb_cursor(ctx, state, node);
+    TSNode inner = node;
+    TSNode parent = climb_parent(cursor, node);
+    while (!ts_node_is_null(parent) && kind_in_exact_set(ts_node_type(parent), js_patterns)) {
+        /* not the key of `{ key: Row }`, nor the default of `Row = Other` */
+        TSNode key = ts_node_child_by_field_name(parent, TS_FIELD("key"));
+        TSNode other = ts_node_child_by_field_name(parent, TS_FIELD("right"));
+        if ((!ts_node_is_null(key) && ts_node_eq(key, inner)) ||
+            (!ts_node_is_null(other) && ts_node_eq(other, inner))) {
+            return;
+        }
+        inner = parent;
+        parent = climb_parent(cursor, parent);
+    }
+    const char *kind = ts_node_is_null(parent) ? "" : ts_node_type(parent);
+    TSNode variable = {0};
+    if (strcmp(kind, "catch_clause") == 0) {
+        variable = ts_node_child_by_field_name(parent, TS_FIELD("parameter"));
+    } else if (strcmp(kind, "for_in_statement") == 0 &&
+               !ts_node_is_null(ts_node_child_by_field_name(parent, TS_FIELD("kind")))) {
+        variable = ts_node_child_by_field_name(parent, TS_FIELD("left"));
+    }
+    if (ts_node_is_null(variable) || !ts_node_eq(variable, inner)) {
+        return;
+    }
+    uint32_t scope_id = js_binding_scope(state, active_lexical_scope_id(state), false);
+    const CBMLexicalScope *scope = usage_lexical_scope(state, scope_id);
+    const char *name = cbm_node_text(ctx->arena, node, ctx->source);
+    int count_before = state->lexical_binding_count;
+    if (scope && name) {
+        append_lexical_binding(state, scope_id, scope->start_byte, 0, name, false, false);
+    }
+    if (state->lexical_binding_count > count_before) {
+        CBMLexicalBinding *binding = &state->lexical_bindings[count_before];
+        binding->js_no_component = binding->js_no_namespace = binding->js_elements_only = true;
     }
 }
 
@@ -2953,6 +3332,151 @@ static int compare_lexical_bindings(const void *left_ptr, const void *right_ptr)
         return left->active_end < right->active_end ? -1 : 1;
     }
     return 0;
+}
+
+/* Whether the class `node` is declared among statements. */
+static bool java_class_is_local(const char *parent_kind) {
+    return strcmp(parent_kind, "block") == 0 || strcmp(parent_kind, "constructor_body") == 0 ||
+           strcmp(parent_kind, "switch_block_statement_group") == 0 ||
+           strstr(parent_kind, "_statement") != NULL;
+}
+
+uint32_t cbm_walk_java_class(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
+    static const char *const named[] = {
+        "class_declaration",  "interface_declaration",       "enum_declaration",
+        "record_declaration", "annotation_type_declaration", NULL};
+    bool body = strcmp(ts_node_type(node), "class_body") == 0;
+    if (!body && !kind_in_exact_set(ts_node_type(node), named)) {
+        return state->java_class;
+    }
+    TSNode parent = climb_parent(reset_occurrence_cursor(state, node), node);
+    const char *around = ts_node_is_null(parent) ? "" : ts_node_type(parent);
+    bool anonymous = body && (strcmp(around, "object_creation_expression") == 0 ||
+                              strcmp(around, "enum_constant") == 0);
+    if (body && !anonymous) {
+        return state->java_class; /* its declaration has made it */
+    }
+    if (state->java_class_count == state->java_class_cap) {
+        uint32_t cap = state->java_class_cap ? state->java_class_cap * 2 : 16;
+        CBMJavaClass *grown = cbm_arena_alloc(ctx->arena, (size_t)cap * sizeof(*grown));
+        if (!grown) {
+            return state->java_class;
+        }
+        if (state->java_class_count > 0) {
+            memcpy(grown, state->java_classes, (size_t)state->java_class_count * sizeof(*grown));
+        }
+        state->java_classes = grown;
+        state->java_class_cap = cap;
+    }
+    TSNode name = anonymous ? (TSNode){0} : ts_node_child_by_field_name(node, TS_FIELD("name"));
+    bool outer_known =
+        state->java_class == 0 || state->java_classes[state->java_class - 1].in_graph;
+    state->java_classes[state->java_class_count] =
+        (CBMJavaClass){.name_start = ts_node_is_null(name) ? 0 : ts_node_start_byte(name),
+                       .name_end = ts_node_is_null(name) ? 0 : ts_node_end_byte(name),
+                       .outer = state->java_class,
+                       .in_graph = !anonymous && outer_known && !java_class_is_local(around)};
+    return ++state->java_class_count;
+}
+
+/* The innermost class around that has the name in [start, end), 0 for none. */
+static uint32_t java_class_named(const CBMExtractCtx *ctx, const WalkState *state, uint32_t start,
+                                 uint32_t end) {
+    uint32_t at = state->java_class;
+    while (at != 0) {
+        const CBMJavaClass *java_class = &state->java_classes[at - 1];
+        if (java_class->name_end - java_class->name_start == end - start && end > start &&
+            memcmp(ctx->source + java_class->name_start, ctx->source + start, end - start) == 0) {
+            break;
+        }
+        at = java_class->outer;
+    }
+    return at;
+}
+
+uint8_t cbm_walk_java_owner(CBMExtractCtx *ctx, const WalkState *state, TSNode access) {
+    if (ctx->language != CBM_LANG_JAVA || ts_node_is_null(access) ||
+        strcmp(ts_node_type(access), "field_access") != 0) {
+        return CBM_JAVA_OWNER_NONE;
+    }
+    TSNode object = ts_node_child_by_field_name(access, TS_FIELD("object"));
+    while (!ts_node_is_null(object) &&
+           strcmp(ts_node_type(object), "parenthesized_expression") == 0) {
+        object = ts_node_named_child(object, 0);
+    }
+    if (ts_node_is_null(object)) {
+        return CBM_JAVA_OWNER_NONE;
+    }
+    const char *kind = ts_node_type(object);
+    /* `T.super.x`: the `super` stands beside the T. */
+    TSNode second = ts_node_named_child(access, 1);
+    bool inherited = strcmp(kind, "super") == 0 ||
+                     (!ts_node_is_null(second) && strcmp(ts_node_type(second), "super") == 0);
+    uint32_t owner = state->java_class;
+    if (strcmp(kind, "this") != 0 && strcmp(kind, "super") != 0) {
+        TSNode type = object;
+        if (strcmp(kind, "field_access") == 0) {
+            TSNode own = ts_node_child_by_field_name(object, TS_FIELD("field"));
+            if (ts_node_is_null(own) || strcmp(ts_node_type(own), "this") != 0) {
+                return CBM_JAVA_OWNER_NONE;
+            }
+            type = ts_node_child_by_field_name(object, TS_FIELD("object")); /* `A.T.this.x` */
+            TSNode last = ts_node_is_null(type) || strcmp(ts_node_type(type), "field_access") != 0
+                              ? type
+                              : ts_node_child_by_field_name(type, TS_FIELD("field"));
+            type = last;
+        }
+        if (ts_node_is_null(type) || strcmp(ts_node_type(type), "identifier") != 0) {
+            return CBM_JAVA_OWNER_NONE;
+        }
+        owner = java_class_named(ctx, state, ts_node_start_byte(type), ts_node_end_byte(type));
+        if (owner == 0) {
+            return CBM_JAVA_OWNER_NONE; /* an object, or another type (of_other_type) */
+        }
+    }
+    if (owner == 0) {
+        return inherited ? CBM_JAVA_OWNER_SUPER : CBM_JAVA_OWNER_THIS;
+    }
+    if (!state->java_classes[owner - 1].in_graph) {
+        return CBM_JAVA_OWNER_UNKNOWN;
+    }
+    uint32_t farther = 0;
+    for (uint32_t at = state->java_class; at != owner; at = state->java_classes[at - 1].outer) {
+        farther += state->java_classes[at - 1].in_graph;
+    }
+    if (inherited) {
+        return farther == 0 ? CBM_JAVA_OWNER_SUPER : CBM_JAVA_OWNER_UNKNOWN;
+    }
+    return farther <= CBM_JAVA_OWNER_FARTHEST - CBM_JAVA_OWNER_THIS
+               ? (uint8_t)(CBM_JAVA_OWNER_THIS + farther)
+               : CBM_JAVA_OWNER_UNKNOWN;
+}
+
+typedef struct {
+    CBMExtractCtx *ctx;
+    WalkState *state;
+    uint32_t scope_id;
+} java_range_sink_t;
+
+static void java_bind_range(void *context, const cbm_java_pattern_var_t *var, uint32_t from,
+                            uint32_t to) {
+    java_range_sink_t *sink = context;
+    char *raw = cbm_node_text(sink->ctx->arena, var->name, sink->ctx->source);
+    const char *name = raw ? lexical_binding_key(sink->ctx, sink->state, raw) : NULL;
+    if (name && name[0]) {
+        append_lexical_binding(sink->state, sink->scope_id, from, to, name, true, false);
+    }
+}
+
+void cbm_walk_java_patterns(CBMExtractCtx *ctx, WalkState *state, TSNode place,
+                            uint32_t block_end) {
+    java_range_sink_t sink = {
+        ctx, state, lexical_ancestor_of_kind(state, active_lexical_scope_id(state), true, true)};
+    if (sink.scope_id == 0) {
+        sink.scope_id = state->root_lexical_scope_id;
+    }
+    state->java_scope.arena = ctx->arena;
+    cbm_java_pattern_ranges(&state->java_scope, place, block_end, java_bind_range, &sink);
 }
 
 static int compare_binding_key(const CBMLexicalBinding *binding, uint32_t scope_id,
@@ -2978,27 +3502,46 @@ static int lexical_binding_lower_bound(const WalkState *state, uint32_t scope_id
     return low;
 }
 
+/* After the sort: how far the bindings of one scope and name reach, so that a
+ * lookup reads one of them, however many there are. */
+static void note_binding_ends(WalkState *state) {
+    for (int i = 0; i < state->lexical_binding_count; i++) {
+        CBMLexicalBinding *binding = &state->lexical_bindings[i];
+        const CBMLexicalBinding *before = i > 0 ? binding - 1 : NULL;
+        if (before && compare_binding_key(before, binding->scope_id, binding->name) != 0) {
+            before = NULL;
+        }
+        binding->reads_hidden_to = before ? before->reads_hidden_to : 0;
+        binding->members_hidden_to = before ? before->members_hidden_to : 0;
+        const CBMLexicalScope *scope = usage_lexical_scope(state, binding->scope_id);
+        uint32_t end = binding->active_end ? binding->active_end : scope ? scope->end_byte : 0;
+        if (binding->hides_reads && end > binding->reads_hidden_to) {
+            binding->reads_hidden_to = end;
+        }
+        if (binding->hides_members && end > binding->members_hidden_to) {
+            binding->members_hidden_to = end;
+        }
+    }
+}
+
 static bool lexical_binding_active_at(const WalkState *state, uint32_t scope_id, const char *name,
                                       uint32_t position, bool member_access) {
-    const CBMLexicalScope *scope = usage_lexical_scope(state, scope_id);
-    if (!scope) {
-        return false;
-    }
-    int index = lexical_binding_lower_bound(state, scope_id, name);
-    while (index < state->lexical_binding_count) {
-        const CBMLexicalBinding *binding = &state->lexical_bindings[index++];
-        if (binding->scope_id != scope_id || strcmp(binding->name, name) != 0) {
-            break;
-        }
-        if (member_access ? !binding->hides_members : !binding->hides_reads) {
-            continue;
-        }
-        uint32_t active_end = binding->active_end ? binding->active_end : scope->end_byte;
-        if (binding->active_start <= position && position < active_end) {
-            return true;
+    /* The last binding of the name in the scope that starts at or before the position. */
+    int low = 0;
+    int high = state->lexical_binding_count;
+    while (low < high) {
+        int middle = low + (high - low) / PAIR_LEN;
+        const CBMLexicalBinding *binding = &state->lexical_bindings[middle];
+        int order = compare_binding_key(binding, scope_id, name);
+        if (order < 0 || (order == 0 && binding->active_start <= position)) {
+            low = middle + 1;
+        } else {
+            high = middle;
         }
     }
-    return false;
+    const CBMLexicalBinding *last = low > 0 ? &state->lexical_bindings[low - 1] : NULL;
+    return last && compare_binding_key(last, scope_id, name) == 0 &&
+           position < (member_access ? last->members_hidden_to : last->reads_hidden_to);
 }
 
 /* The scope whose binding of `name` hides an occurrence at `position` in the
@@ -3642,6 +4185,39 @@ static void js_note_local_targets(CBMExtractCtx *ctx, const WalkState *state,
     }
 }
 
+/* `<Row />`, `<Row.Cell />`: whether the nearest scope that binds Row binds it to nothing an
+ * element of the project could mean (js_note_component). */
+static void flag_js_element(CBMExtractCtx *ctx, const WalkState *state, CBMCall *call) {
+    const char *name = call->callee_name;
+    size_t length = name ? strcspn(name, ".") : 0;
+    bool dotted = length > 0 && name[length] == '.';
+    const char *head = dotted ? cbm_arena_strndup(ctx->arena, name, length) : name;
+    if (length == 0 || !head) {
+        return;
+    }
+    uint32_t scope_id = lexical_scope_at(state, call->site_start_byte);
+    for (int remaining = state->lexical_scope_count; scope_id != 0 && remaining > 0; remaining--) {
+        bool bound = false;
+        bool none = true;
+        for (int b = lexical_binding_lower_bound(state, scope_id, head);
+             b < state->lexical_binding_count &&
+             compare_binding_key(&state->lexical_bindings[b], scope_id, head) == 0;
+             b++) {
+            const CBMLexicalBinding *binding = &state->lexical_bindings[b];
+            if (!binding->js_no_value) {
+                bound = true;
+                none = none && (dotted ? binding->js_no_namespace : binding->js_no_component);
+            }
+        }
+        if (bound) {
+            call->callee_is_locally_bound = none;
+            return;
+        }
+        const CBMLexicalScope *scope = usage_lexical_scope(state, scope_id);
+        scope_id = scope ? scope->lookup_parent_id : 0;
+    }
+}
+
 /* JS/TS: flag every bare call `name()` whose nearest binding of `name` is a
  * local one that names no definition (js_binding_names_no_definition). The
  * resolver then refuses a weak short-name match for it, as it does for a
@@ -3665,6 +4241,10 @@ static void flag_js_locally_bound_callees(CBMExtractCtx *ctx, const WalkState *s
     for (int i = state->call_start_index; i < ctx->result->calls.count; i++) {
         CBMCall *call = &ctx->result->calls.items[i];
         const char *name = call->callee_name;
+        if (call->requires_lsp_resolution) {
+            flag_js_element(ctx, state, call);
+            continue;
+        }
         if (!name || !name[0] || strchr(name, '.') || call->site_end_byte == 0) {
             continue;
         }
@@ -3682,6 +4262,9 @@ static void flag_js_locally_bound_callees(CBMExtractCtx *ctx, const WalkState *s
                 const CBMLexicalBinding *binding = &state->lexical_bindings[b];
                 if (binding->scope_id != scope_id || strcmp(binding->name, name) != 0) {
                     break;
+                }
+                if (binding->js_elements_only) {
+                    continue;
                 }
                 uint32_t active_end = binding->active_end ? binding->active_end : scope->end_byte;
                 if (binding->active_start <= call->site_start_byte &&
@@ -3727,6 +4310,21 @@ static const CBMLexicalScope *lexical_binding_scope_for_usage(const WalkState *s
                                     member_access);
 }
 
+/* Java: the scope that binds the x of `t.x` (java_bind_inner_member). */
+static const CBMLexicalScope *java_inner_member_scope(CBMExtractCtx *ctx, WalkState *state,
+                                                      const CBMUsage *usage, const char *name) {
+    if (!state->java_inner_members) {
+        return NULL;
+    }
+    uint32_t at = usage->site_start_byte;
+    while (at > 0 && isspace((unsigned char)ctx->source[at - 1])) {
+        at--;
+    }
+    const char *of_object =
+        at > 0 && ctx->source[at - 1] == '.' ? cbm_arena_sprintf(ctx->arena, ".%s", name) : NULL;
+    return of_object ? lexical_binding_scope_for_usage(state, usage, of_object, false) : NULL;
+}
+
 /* Dart: a bare call whose name a local binding hides at the call is locally
  * bound (CBMCall.callee_is_locally_bound); a binding of the module is none.
  * When binding tracking failed (an allocation or a push failed, or too many
@@ -3759,10 +4357,46 @@ static void dart_finalize_call_bindings(CBMExtractCtx *ctx, WalkState *state) {
     }
 }
 
+/* Languages that index with parentheses: whether the nearest scope that binds
+ * `name` at `position` binds it to a variable or a parameter. A nested function
+ * or an import of that name is a target, so the call keeps its edge. VB6 has
+ * neither and is answered by name_locally_bound. */
+static bool paren_index_names_value(CBMExtractCtx *ctx, WalkState *state, const char *name,
+                                    uint32_t position) {
+    const char *key = lexical_binding_key(ctx, state, name);
+    uint32_t scope_id = key ? lexical_scope_at(state, position) : 0;
+    int remaining = state->lexical_scope_count;
+    while (scope_id != 0 && remaining-- > 0) {
+        const CBMLexicalScope *scope = usage_lexical_scope(state, scope_id);
+        if (!scope || scope->kind == CBM_LEXICAL_SCOPE_MODULE) {
+            return false;
+        }
+        bool value = false;
+        for (int b = lexical_binding_lower_bound(state, scope_id, key);
+             b < state->lexical_binding_count; b++) {
+            const CBMLexicalBinding *binding = &state->lexical_bindings[b];
+            if (binding->scope_id != scope_id || strcmp(binding->name, key) != 0) {
+                break;
+            }
+            if (binding->names_definition) {
+                return false;
+            }
+            uint32_t end = binding->active_end ? binding->active_end : scope->end_byte;
+            value = value || (binding->names_local_value && binding->active_start <= position &&
+                              position < end);
+        }
+        if (value) {
+            return true;
+        }
+        scope_id = scope->lookup_parent_id;
+    }
+    return false;
+}
+
 /* VB6: whether a local or a parameter of the enclosing procedure binds `name`
  * at `position` (a module-level declaration does not). */
-static bool vb6_locally_bound(CBMExtractCtx *ctx, WalkState *state, const char *name,
-                              uint32_t position) {
+static bool name_locally_bound(CBMExtractCtx *ctx, WalkState *state, const char *name,
+                               uint32_t position) {
     const char *key = lexical_binding_key(ctx, state, name);
     if (!key) {
         return false;
@@ -3772,16 +4406,51 @@ static bool vb6_locally_bound(CBMExtractCtx *ctx, WalkState *state, const char *
     return scope && scope->kind != CBM_LEXICAL_SCOPE_MODULE;
 }
 
+/* Java: whether the x of `this.x` in an anonymous or a local class cannot be one that
+ * the class inherits from a class of the graph, because it declares x itself. Its
+ * methods have no node, the file makes their references, and there nothing tells the
+ * classes around from the others: then a field x of any class in the file counts. */
+static bool java_inherits_no(CBMExtractCtx *ctx, WalkState *state, const char *name,
+                             uint32_t position, const char *enclosing_qn) {
+    const char *key = lexical_binding_key(ctx, state, name);
+    const CBMLexicalScope *own =
+        key ? lexical_binding_scope_at(state, lexical_scope_at(state, position), key, position,
+                                       true)
+            : NULL;
+    if (own && own->kind != CBM_LEXICAL_SCOPE_MODULE) {
+        return true;
+    }
+    const CBMLexicalScope *file = usage_lexical_scope(state, state->root_lexical_scope_id);
+    bool of_file = enclosing_qn && ctx->module_qn && strcmp(enclosing_qn, ctx->module_qn) == 0;
+    return key && of_file && file && file->end_byte > 0 &&
+           lexical_binding_active_at(state, state->root_lexical_scope_id, key, file->end_byte - 1,
+                                     false);
+}
+
+/* Whether a call's occurrence starts with its bare callee: `level(i)`. A
+ * constructor (`New Level()`) and a member call on the own object
+ * (`Me.Level()`) carry the bare word as their callee too, but their
+ * occurrence starts with `New` or `Me`, and a local of the same name, which
+ * VB.NET compares without case, says nothing about them. */
+static bool paren_index_site_is_bare_name(const CBMExtractCtx *ctx, const CBMCall *call) {
+    size_t n = strlen(call->callee_name);
+    size_t at = call->site_start_byte;
+    if (!ctx->source || ctx->source_len < 0 || at + n > (size_t)ctx->source_len ||
+        strncasecmp(ctx->source + at, call->callee_name, n) != 0) {
+        return false;
+    }
+    char next = at + n < (size_t)ctx->source_len ? ctx->source[at + n] : '\0';
+    return !isalnum((unsigned char)next) && next != '_';
+}
+
 /* VB6: a bare call whose name a local or a parameter binds (`Dim DayState()
  * As Long` ... `DayState(1)`) indexes or reads that local and calls nothing
- * (CBMCall.callee_is_locally_bound). A write to such a name (`Dim FontName`
- * ... `FontName = x`) writes the local, never a module member
- * (CBMReadWrite.local_shadow). A procedure's own name on the left of its body
- * (`Load = x` in Function Load) is its return value: no local binds it, so
- * that write is left as it was. When binding tracking failed nothing is
+ * (CBMCall.callee_is_locally_bound). A procedure's own name on the left of its
+ * body (`Load = x` in Function Load) is its return value: no local binds it, so
+ * that write is left as it was (flag_local_writes). When binding tracking failed nothing is
  * flagged: the resolver then answers as before. */
-static void vb6_flag_local_bindings(CBMExtractCtx *ctx, WalkState *state) {
-    if (ctx->language != CBM_LANG_VB6 || state->lexical_binding_tracking_failed) {
+static void flag_paren_index_bindings(CBMExtractCtx *ctx, WalkState *state) {
+    if (!cbm_lang_indexes_with_parens(ctx->language) || state->lexical_binding_tracking_failed) {
         return;
     }
     for (int i = state->call_start_index; i < ctx->result->calls.count; i++) {
@@ -3789,13 +4458,56 @@ static void vb6_flag_local_bindings(CBMExtractCtx *ctx, WalkState *state) {
         const char *name = call->callee_name;
         if (name && name[0] && !strchr(name, '.') && call->site_end_byte != 0) {
             call->callee_is_locally_bound =
-                vb6_locally_bound(ctx, state, name, call->site_start_byte);
+                ctx->language == CBM_LANG_VB6
+                    ? name_locally_bound(ctx, state, name, call->site_start_byte)
+                    : paren_index_site_is_bare_name(ctx, call) &&
+                          paren_index_names_value(ctx, state, name, call->site_start_byte);
         }
+    }
+}
+
+/* VB6 and Java: a write to a name that a local or a parameter binds there
+ * (`int n; n = 3;`) writes that, never a member of the class
+ * (CBMReadWrite.local_shadow). `this.n = 3` writes the member. */
+static void flag_local_writes(CBMExtractCtx *ctx, WalkState *state) {
+    if ((ctx->language != CBM_LANG_VB6 && ctx->language != CBM_LANG_JAVA) ||
+        state->lexical_binding_tracking_failed) {
+        return;
     }
     for (int i = 0; i < ctx->result->rw.count; i++) {
         CBMReadWrite *rw = &ctx->result->rw.items[i];
-        if (rw->var_name && rw->var_name[0] && !rw->is_member_access && rw->site_start_byte != 0) {
-            rw->local_shadow = vb6_locally_bound(ctx, state, rw->var_name, rw->site_start_byte);
+        bool unknown = rw->java_owner == CBM_JAVA_OWNER_UNKNOWN;
+        if (rw->var_name && rw->var_name[0] && (unknown || !rw->is_member_access) &&
+            rw->site_start_byte != 0) {
+            rw->local_shadow =
+                unknown ? java_inherits_no(ctx, state, rw->var_name, rw->site_start_byte,
+                                           rw->enclosing_func_qn)
+                        : name_locally_bound(ctx, state, rw->var_name, rw->site_start_byte);
+        }
+    }
+}
+
+/* A parameter or a local that hides an imported constant is not that constant
+ * (#1147): the URL that names it is dropped. */
+static void drop_hidden_url_refs(CBMExtractCtx *ctx, const WalkState *state) {
+    for (int i = 0; i < ctx->result->call_url_refs.count; i++) {
+        CBMCallUrlRef *ref = &ctx->result->call_url_refs.items[i];
+        if (ref->call_index < (uint32_t)state->call_start_index) {
+            continue;
+        }
+        uint32_t pos = ctx->result->calls.items[ref->call_index].site_start_byte;
+        const char *p = ref->url;
+        while (p && (p = strstr(p, "{@")) != NULL) {
+            p += PAIR_LEN;
+            const char *name = cbm_arena_strndup(ctx->arena, p, strcspn(p, ".}"));
+            const CBMLexicalScope *scope =
+                name ? lexical_binding_scope_at(state, lexical_scope_at(state, pos), name, pos,
+                                                false)
+                     : NULL;
+            if (scope && scope->kind != CBM_LEXICAL_SCOPE_MODULE) {
+                ref->url = NULL;
+                break;
+            }
         }
     }
 }
@@ -3814,6 +4526,7 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
         qsort(state->lexical_bindings, (size_t)state->lexical_binding_count,
               sizeof(*state->lexical_bindings), compare_lexical_bindings);
     }
+    note_binding_ends(state);
     if (js_family_language(ctx->language)) {
         if (state->lexical_binding_tracking_failed) {
             for (int i = state->call_start_index; i < ctx->result->calls.count; ++i) {
@@ -3822,11 +4535,24 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
             }
         } else {
             flag_js_locally_bound_callees(ctx, state);
+            drop_hidden_url_refs(ctx, state);
         }
     }
     for (int i = state->usage_start_index; i < ctx->result->usages.count; i++) {
         CBMUsage *usage = &ctx->result->usages.items[i];
         if (!usage->ref_name || !usage->ref_name[0] || usage_is_element_part(usage)) {
+            continue;
+        }
+        if (usage->java_owner == CBM_JAVA_OWNER_UNKNOWN &&
+            java_inherits_no(ctx, state, usage->ref_name, usage->site_start_byte,
+                             usage->enclosing_func_qn)) {
+            usage->semantic_reference_blocked = true;
+            usage->semantic_reference_local_shadow = true;
+        }
+        /* VB.NET: `M.Attachments` reads a member, whatever local a name
+         * without case matches (a parameter `attachments`). Java: `this.x`. */
+        if ((ctx->language == CBM_LANG_VISUALBASIC || ctx->language == CBM_LANG_JAVA) &&
+            usage->is_member_access) {
             continue;
         }
         const char *name = lexical_binding_key(ctx, state, usage->ref_name);
@@ -3835,6 +4561,8 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
         }
         const CBMLexicalScope *binding_scope = lexical_binding_scope_for_usage(
             state, usage, name, ctx->language == CBM_LANG_DART && usage->is_member_access);
+        const CBMLexicalScope *inner = java_inner_member_scope(ctx, state, usage, name);
+        binding_scope = inner ? inner : binding_scope;
         if (!binding_scope) {
             continue;
         }
@@ -3843,7 +4571,8 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
     }
 
     dart_finalize_call_bindings(ctx, state);
-    vb6_flag_local_bindings(ctx, state);
+    flag_paren_index_bindings(ctx, state);
+    flag_local_writes(ctx, state);
 
     /* Allocation failure must never widen textual fallback. Exact semantic
      * occurrence proof still runs first, but every unproven value fails closed
@@ -4072,7 +4801,8 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
     bool exact_callee =
         (!ts_node_is_null(state->callee_expr) && ts_node_eq(node, state->callee_expr)) ||
         (!ts_node_is_null(state->callee_leaf) && ts_node_eq(node, state->callee_leaf));
-    if (exact_callee) {
+    bool element_name = exact_callee && state->invocation_kind == CBM_INVOCATION_ELEMENT_NAME;
+    if (exact_callee && !element_name) {
         if (state->invocation_kind == CBM_INVOCATION_ELEMENT &&
             ts_node_eq(node, state->callee_leaf)) {
             /* `Part` of `<Ns.Part />`: a use where the resolver knows its definition,
@@ -4149,6 +4879,7 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
         js_renamed_member(node, binding_climb_cursor(ctx, state, node))) {
         js_note_destructured_member(ctx, state, node, spec);
     }
+    js_note_loop_variable(ctx, state, node);
     if (is_write_occurrence(ctx, node, spec, state)) {
         if (ctx->language == CBM_LANG_OBJECTSCRIPT_UDL ||
             ctx->language == CBM_LANG_OBJECTSCRIPT_ROUTINE) {
@@ -4175,8 +4906,10 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
          * (field_identifier); record that shape — the name alone cannot carry
          * it, and the Go Field guard keys on it (#1962). Dart's member half is
          * the identifier of a `.x`, `?.x` or `..x` selector. */
+        usage.java_owner = java_member_owner(ctx, state, node);
         usage.is_member_access = strcmp(ts_node_type(node), "field_identifier") == 0 ||
-                                 is_dart_member_half(ctx, state, node);
+                                 is_dart_member_half(ctx, state, node) ||
+                                 usage.java_owner != CBM_JAVA_OWNER_NONE;
         usage.of_other_type = is_member_of_other_type(ctx, state, node);
         /* VB.NET: the member half of a member_access_expression
          * (`x.Count`, `list.Add`) — with the receiver's source text, so the
@@ -4206,6 +4939,7 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
             }
         }
         stamp_usage_site(ctx, &usage, node, name, state);
+        usage.element_name = element_name;
         /* The usage first, then its side entry: a failed usages push (OOM)
          * must not leave the member evidence to the NEXT usage. */
         int vb_usages_before = ctx->result->usages.count;

@@ -1866,6 +1866,105 @@ TEST(cypher_func_size_reverse) {
     PASS();
 }
 
+TEST(cypher_func_utf8_strings) {
+    cbm_store_t *s = cbm_store_open_memory();
+    cbm_store_upsert_project(s, "test", "/tmp/test");
+    cbm_node_t node = {.project = "test",
+                       .label = "Function",
+                       .name = "café",
+                       .qualified_name = "test.café",
+                       .file_path = "test.py"};
+    cbm_store_upsert_node(s, &node);
+    cbm_cypher_result_t r = {0};
+    int rc = cbm_cypher_execute(
+        s,
+        "MATCH (f:Function) RETURN size(f.name), "
+        "substring(f.name, 3, 1), right(f.name, 1), reverse(f.name), left(f.name, 4)",
+        "test", 0, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r.row_count, 1);
+    ASSERT_STR_EQ(r.rows[0][0], "4");
+    ASSERT_STR_EQ(r.rows[0][1], "é");
+    ASSERT_STR_EQ(r.rows[0][2], "é");
+    ASSERT_STR_EQ(r.rows[0][3], "éfac");
+    ASSERT_STR_EQ(r.rows[0][4], "café");
+    cbm_cypher_result_free(&r);
+    node.name = "中😀";
+    cbm_store_upsert_node(s, &node);
+    memset(&r, 0, sizeof(r));
+    rc = cbm_cypher_execute(s,
+                            "MATCH (f:Function) WHERE f.name = \"中😀\" "
+                            "RETURN size(f.name), substring(f.name, 0, 1), reverse(f.name)",
+                            "test", 0, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r.row_count, 1);
+    ASSERT_STR_EQ(r.rows[0][0], "2");
+    ASSERT_STR_EQ(r.rows[0][1], "中");
+    ASSERT_STR_EQ(r.rows[0][2], "😀中");
+    cbm_cypher_result_free(&r);
+
+    char name[515];
+    memset(name, 'a', 510);
+    memcpy(name + 510, "😀", 5);
+    node.name = name;
+    cbm_store_upsert_node(s, &node);
+    memset(&r, 0, sizeof(r));
+    rc = cbm_cypher_execute(s,
+                            "MATCH (f:Function) RETURN size(f.name), substring(f.name, 0), "
+                            "left(f.name, 511), right(f.name, 511), reverse(f.name)",
+                            "test", 0, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r.row_count, 1);
+    ASSERT_STR_EQ(r.rows[0][0], "511");
+    ASSERT_EQ(strlen(r.rows[0][1]), 510);
+    ASSERT_EQ(strlen(r.rows[0][2]), 510);
+    ASSERT_EQ(strlen(r.rows[0][3]), 511);
+    ASSERT_STR_EQ(r.rows[0][3] + 507, "😀");
+    ASSERT_EQ(strlen(r.rows[0][4]), 510);
+    cbm_cypher_result_free(&r);
+
+    node.name = "é\xC3X";
+    cbm_store_upsert_node(s, &node);
+    memset(&r, 0, sizeof(r));
+    rc = cbm_cypher_execute(s,
+                            "MATCH (f:Function) RETURN size(f.name), substring(f.name, 1, 1), "
+                            "left(f.name, 2), right(f.name, 2), reverse(f.name)",
+                            "test", 0, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r.row_count, 1);
+    ASSERT_STR_EQ(r.rows[0][0], "4");
+    ASSERT_STR_EQ(r.rows[0][1], "\xA9");
+    ASSERT_STR_EQ(r.rows[0][2], "é");
+    ASSERT_STR_EQ(r.rows[0][3], "\xC3X");
+    ASSERT_STR_EQ(r.rows[0][4], "X\xC3\xA9\xC3");
+    cbm_cypher_result_free(&r);
+
+    const struct {
+        const char *input;
+        const char *size;
+        const char *reversed;
+    } cases[] = {
+        {"\xE2\x82", "2", "\x82\xE2"},
+        {"\xC0\xAF", "2", "\xAF\xC0"},
+        {"\xED\xA0\x80", "3", "\x80\xA0\xED"},
+        {"\xF4\x90\x80\x80", "4", "\x80\x80\x90\xF4"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        node.name = cases[i].input;
+        cbm_store_upsert_node(s, &node);
+        memset(&r, 0, sizeof(r));
+        rc = cbm_cypher_execute(s, "MATCH (f:Function) RETURN size(f.name), reverse(f.name)",
+                                "test", 0, &r);
+        ASSERT_EQ(rc, 0);
+        ASSERT_EQ(r.row_count, 1);
+        ASSERT_STR_EQ(r.rows[0][0], cases[i].size);
+        ASSERT_STR_EQ(r.rows[0][1], cases[i].reversed);
+        cbm_cypher_result_free(&r);
+    }
+    cbm_store_close(s);
+    PASS();
+}
+
 TEST(cypher_func_multiarg) {
     cbm_store_t *s = setup_cypher_store();
     cbm_cypher_result_t r = {0};
@@ -4326,7 +4425,7 @@ TEST(cypher_wide_edge_pattern_refused) {
     PASS();
 }
 
-TEST(cypher_unnamed_head_takes_a_slot) {
+TEST(cypher_unnamed_node_takes_a_slot) {
     /* The head of the first pattern is bound whether the query names it or not:
      * execute_single falls back to the synthetic name "_n0". So an unnamed head
      * plus CYP_MAX_VARS (16) named nodes needs 17 slots and only 16 exist. Before
@@ -4345,6 +4444,22 @@ TEST(cypher_unnamed_head_takes_a_slot) {
     ASSERT_NOT_NULL(wide.error);
     ASSERT_TRUE(strstr(wide.error, "node") != NULL);
     cbm_cypher_result_free(&wide);
+
+    /* The same for an unnamed node in the middle, and for one that starts a later
+     * pattern: 16 named nodes and one more. */
+    static const char *const unnamed[] = {"MATCH (a0:NoSuchLabelXYZ)-[:CALLS]->()",
+                                          "MATCH (a0:NoSuchLabelXYZ) MATCH ()"};
+    for (size_t u = 0; u < sizeof(unnamed) / sizeof(unnamed[0]); u++) {
+        off = snprintf(query, sizeof(query), "%s", unnamed[u]);
+        for (int i = 1; i < 16; i++) {
+            off += snprintf(query + off, sizeof(query) - (size_t)off, "-[:CALLS]->(a%d)", i);
+        }
+        snprintf(query + off, sizeof(query) - (size_t)off, " RETURN a0.name");
+        memset(&wide, 0, sizeof(wide));
+        ASSERT_TRUE(cbm_cypher_execute(s, query, "test", 0, &wide) != 0);
+        ASSERT_NOT_NULL(wide.error);
+        cbm_cypher_result_free(&wide);
+    }
 
     /* One name fewer fits exactly, so the guard still refuses only what a
      * binding genuinely cannot hold. */
@@ -5116,6 +5231,102 @@ TEST(cypher_issue2208_with_simple_carried_node_props) {
     ASSERT_EQ(r.row_count, 1);
     ASSERT_STR_EQ(r.rows[0][0], "test.ProjectionC");
     ASSERT_STR_EQ(r.rows[0][1], "20");
+    cbm_cypher_result_free(&r);
+    cbm_store_close(s);
+    PASS();
+}
+
+/* WITH DISTINCT keeps projected nodes distinct by identity, not display name:
+ * two CALLS to ProjectionA and one to ProjectionB all project as a node named
+ * ProjectionTwin, and must deduplicate to the two real definitions. */
+TEST(cypher_with_distinct_nodes_keep_identity) {
+    cbm_store_t *s = setup_issue2208_store();
+    cbm_cypher_result_t r = {0};
+    int rc = cbm_cypher_execute(s,
+                                "MATCH (caller)-[:CALLS]->(f:Function {name: 'ProjectionTwin'}) "
+                                "WITH DISTINCT f AS target "
+                                "RETURN target.qualified_name ORDER BY target.qualified_name",
+                                "test", 0, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r.row_count, 2);
+    ASSERT_STR_EQ(r.rows[0][0], "test.ProjectionA");
+    ASSERT_STR_EQ(r.rows[1][0], "test.ProjectionB");
+    cbm_cypher_result_free(&r);
+    cbm_store_close(s);
+    PASS();
+}
+
+/* A target that an OPTIONAL MATCH did not find is one value of its own, however many rows
+ * have it: ProjectionC has no caller, and none of the three calls anything. */
+TEST(cypher_with_distinct_counts_a_missing_target_once) {
+    cbm_store_t *s = setup_issue2208_store();
+    cbm_cypher_result_t r = {0};
+    ASSERT_EQ(cbm_cypher_execute(s,
+                                 "MATCH (t:Function {name: 'ProjectionTwin'}) "
+                                 "OPTIONAL MATCH (c)-[:CALLS]->(t) "
+                                 "WITH DISTINCT c RETURN c.name ORDER BY c.name",
+                                 "test", 0, &r),
+              0);
+    ASSERT_EQ(r.row_count, 3);
+    ASSERT_STR_EQ(r.rows[0][0], "");
+    ASSERT_STR_EQ(r.rows[1][0], "HandleOrder");
+    ASSERT_STR_EQ(r.rows[2][0], "ValidateOrder");
+    cbm_cypher_result_free(&r);
+    ASSERT_EQ(cbm_cypher_execute(s,
+                                 "MATCH (t:Function {name: 'ProjectionTwin'}) "
+                                 "OPTIONAL MATCH (t)-[:CALLS]->(g) "
+                                 "WITH DISTINCT g RETURN g.name",
+                                 "test", 0, &r),
+              0);
+    ASSERT_EQ(r.row_count, 1);
+    ASSERT_STR_EQ(r.rows[0][0], "");
+    cbm_cypher_result_free(&r);
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(cypher_with_distinct_scalar_boundaries) {
+    cbm_store_t *s = setup_cypher_store();
+    cbm_node_t n = {.project = "test", .label = "Tuple", .name = "a", .qualified_name = "x|Sy"};
+    ASSERT_TRUE(cbm_store_upsert_node(s, &n) > 0);
+    n.name = "a|Sx";
+    n.qualified_name = "y";
+    ASSERT_TRUE(cbm_store_upsert_node(s, &n) > 0);
+
+    cbm_cypher_result_t r = {0};
+    ASSERT_EQ(cbm_cypher_execute(s, "MATCH (n:Tuple) WITH DISTINCT n.name AS a, "
+                                    "n.qualified_name AS b RETURN a, b ORDER BY a",
+                                 "test", 0, &r), 0);
+    ASSERT_EQ(r.row_count, 2);
+    ASSERT_STR_EQ(r.rows[0][0], "a");
+    ASSERT_STR_EQ(r.rows[0][1], "x|Sy");
+    ASSERT_STR_EQ(r.rows[1][0], "a|Sx");
+    ASSERT_STR_EQ(r.rows[1][1], "y");
+    cbm_cypher_result_free(&r);
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(cypher_with_distinct_long_scalars) {
+    cbm_store_t *s = setup_cypher_store();
+    char name[1024];
+    memset(name, 'a', sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    cbm_node_t n = {.project = "test", .label = "LongScalar", .name = name, .qualified_name = "x"};
+    ASSERT_TRUE(cbm_store_upsert_node(s, &n) > 0);
+    name[sizeof(name) - 2] = 'b';
+    n.qualified_name = "y";
+    ASSERT_TRUE(cbm_store_upsert_node(s, &n) > 0);
+    n.qualified_name = "z";
+    ASSERT_TRUE(cbm_store_upsert_node(s, &n) > 0);
+
+    cbm_cypher_result_t r = {0};
+    ASSERT_EQ(cbm_cypher_execute(s, "MATCH (n:LongScalar) WITH DISTINCT n.name AS v "
+                                    "RETURN v ORDER BY v", "test", 0, &r), 0);
+    ASSERT_EQ(r.row_count, 2);
+    ASSERT_STR_EQ(r.rows[1][0], name);
+    name[sizeof(name) - 2] = 'a';
+    ASSERT_STR_EQ(r.rows[0][0], name);
     cbm_cypher_result_free(&r);
     cbm_store_close(s);
     PASS();
@@ -6336,6 +6547,15 @@ TEST(cypher_exec_optional_where_null_is_not_negated_to_true) {
             printf("  where: %s\n", cases[i].where);
         }
         ASSERT_EQ(rc, 0);
+        /* and a WITH carries the null on */
+        snprintf(query, sizeof(query),
+                 "OPTIONAL MATCH (f)-[r:CALLS]->(g) WITH f, r, g WHERE %s RETURN f.name",
+                 cases[i].where);
+        rc = assert_name_set(s, query, cases[i].expected, cases[i].count);
+        if (rc != 0) {
+            printf("  after WITH, where: %s\n", cases[i].where);
+        }
+        ASSERT_EQ(rc, 0);
     }
 
     cbm_cypher_result_t cr = {0};
@@ -6348,6 +6568,283 @@ TEST(cypher_exec_optional_where_null_is_not_negated_to_true) {
     ASSERT_EQ(cr.row_count, 1);
     ASSERT_STR_EQ(cr.rows[0][0], "none");
     cbm_cypher_result_free(&cr);
+    cbm_store_close(s);
+    PASS();
+}
+
+/* The rows of `query` in `got`: the columns joined with '|', the rows in strcmp order
+ * joined with ';'. False when the query fails or gives more rows than fit. */
+enum { ROWS_MAX = 64, ROW_LEN = 128, ALL_LEN = 2048 };
+static bool rows_text(cbm_store_t *s, const char *query, char got[ALL_LEN]) {
+    cbm_cypher_result_t r = {0};
+    int rc = cbm_cypher_execute(s, query, "test", 0, &r);
+    char rows[ROWS_MAX][ROW_LEN];
+    const char *sorted[ROWS_MAX];
+    got[0] = '\0';
+    bool fits = rc == 0 && r.row_count <= ROWS_MAX;
+    for (int i = 0; fits && i < r.row_count; i++) {
+        rows[i][0] = '\0';
+        for (int c = 0; c < r.col_count; c++) {
+            size_t at = strlen(rows[i]);
+            snprintf(rows[i] + at, ROW_LEN - at, "%s%s", c ? "|" : "", r.rows[i][c]);
+        }
+        sorted[i] = rows[i];
+    }
+    if (fits && r.row_count > 0) {
+        qsort(sorted, (size_t)r.row_count, sizeof(sorted[0]), cmp_cstr);
+    }
+    for (int i = 0; fits && i < r.row_count; i++) {
+        size_t at = strlen(got);
+        snprintf(got + at, ALL_LEN - at, "%s%s", i ? ";" : "", sorted[i]);
+    }
+    if (!fits) {
+        printf("  %s\n  rc %d, %d rows: %s\n", query, rc, r.row_count, r.error ? r.error : "");
+    }
+    cbm_cypher_result_free(&r);
+    return fits;
+}
+
+/* Checks the rows of `query` (rows_text). */
+static int assert_rows(cbm_store_t *s, const char *query, const char *expected) {
+    char got[ALL_LEN];
+    if (!rows_text(s, query, got)) {
+        return -1;
+    }
+    if (strcmp(got, expected) != 0) {
+        printf("  %s\n  rows: %s\n", query, got);
+        return -1;
+    }
+    return 0;
+}
+
+typedef struct {
+    const char *query;
+    const char *rows;
+} cypher_rows_case_t;
+
+static int assert_all_rows(const cypher_rows_case_t *cases, size_t count) {
+    cbm_store_t *s = setup_cypher_store();
+    int failed = 0;
+    for (size_t i = 0; i < count; i++) {
+        failed += assert_rows(s, cases[i].query, cases[i].rows) != 0;
+    }
+    cbm_store_close(s);
+    return failed;
+}
+
+/* What a WITH makes of a missing node is missing as well: the node under a new name,
+ * its properties, a function of them, and the group of an aggregation. count() skips
+ * it, coalesce replaces it, and it may pass through several WITH. */
+TEST(cypher_with_keeps_a_missing_target_missing) {
+#define MISSING "MATCH (f) OPTIONAL MATCH (f)-[:CALLS]->(g) "
+    static const cypher_rows_case_t cases[] = {
+        {MISSING "WITH f, g AS callee WHERE callee.name <> 'ValidateOrder' RETURN f.name, "
+                 "callee.name",
+         "HandleOrder|LogError;ValidateOrder|SubmitOrder"},
+        {MISSING "WITH f, g.name AS n WHERE n <> 'ValidateOrder' RETURN f.name, n",
+         "HandleOrder|LogError;ValidateOrder|SubmitOrder"},
+        {MISSING "WITH f, toLower(g.name) AS n WHERE NOT (n = 'nobody') RETURN f.name, n",
+         "HandleOrder|logerror;HandleOrder|validateorder;ValidateOrder|submitorder"},
+        {MISSING "WITH f, coalesce(g.name, 'none') AS n WHERE n = 'none' RETURN f.name, n",
+         "LogError|none;SubmitOrder|none;main|none"},
+        {MISSING "WITH f, g WITH f, g.name AS n WITH f, n WHERE n <> 'ValidateOrder' "
+                 "RETURN f.name, n",
+         "HandleOrder|LogError;ValidateOrder|SubmitOrder"},
+        {MISSING "WITH f, g WHERE g IS NULL RETURN f.name, g.name", "LogError|;SubmitOrder|;main|"},
+        {MISSING "WITH f, g RETURN f.name, CASE WHEN NOT (g.name = 'X') THEN 'calls' ELSE 'none' "
+                 "END AS c",
+         "HandleOrder|calls;HandleOrder|calls;LogError|none;SubmitOrder|none;"
+         "ValidateOrder|calls;main|none"},
+        {MISSING "WITH f, g RETURN count(g)", "3"},
+        {MISSING "WITH f, g RETURN count(*)", "6"},
+        {MISSING "WITH f, g WITH f, count(g) AS n RETURN f.name, n",
+         "HandleOrder|2;LogError|0;SubmitOrder|0;ValidateOrder|1;main|0"},
+        {MISSING "WITH g, count(f) AS n RETURN g.name, n",
+         "LogError|1;SubmitOrder|1;ValidateOrder|1;|3"},
+        {MISSING "WITH g, count(f) AS n WHERE g.name <> 'X' RETURN g.name, n",
+         "LogError|1;SubmitOrder|1;ValidateOrder|1"},
+        {MISSING "WITH g.name AS callee, count(f) AS n WHERE NOT (callee = 'X') RETURN callee, n",
+         "LogError|1;SubmitOrder|1;ValidateOrder|1"},
+        {MISSING "WITH DISTINCT g WHERE g.name <> 'X' RETURN g.name",
+         "LogError;SubmitOrder;ValidateOrder"},
+        {MISSING "WITH f, g ORDER BY f.name LIMIT 3 WHERE g.name <> 'X' RETURN f.name",
+         "HandleOrder;HandleOrder"},
+        /* a property that the node does not have is no missing node */
+        {"MATCH (f) WITH f.file_path AS path, count(f) AS n WHERE path <> 'X' RETURN path, n",
+         "handler.go|1;log.go|1;submit.go|1;validate.go|1;|1"},
+        {MISSING "WITH g.file_path AS path, count(*) AS n RETURN path, n",
+         "log.go|1;submit.go|1;validate.go|1;|3"},
+        /* the callers of HandleOrder and main are missing, two callers lack the property:
+         * one group, and it is not null */
+        {"MATCH (f) OPTIONAL MATCH (f)<-[:CALLS]-(g) WITH g.loop_count AS loops, count(*) AS n "
+         "WHERE loops <> 'X' RETURN loops, n",
+         "0|1;|4"}};
+#undef MISSING
+    ASSERT_EQ(assert_all_rows(cases, sizeof(cases) / sizeof(cases[0])), 0);
+    PASS();
+}
+
+/* A missing node has no relationships. An OPTIONAL MATCH that starts or ends at it
+ * keeps the row and finds nothing, a MATCH drops the row, and neither looks for the
+ * name in the whole graph, whether or not the first row has the node. */
+TEST(cypher_match_from_a_missing_node) {
+#define FROM(name) "MATCH (f) WHERE f.name = '" name "' OPTIONAL MATCH (f)-[:CALLS]->(g) "
+    static const char all[] = "HandleOrder|LogError|;HandleOrder|ValidateOrder|SubmitOrder;"
+                              "LogError||;SubmitOrder||;ValidateOrder|SubmitOrder|;main||";
+    static const cypher_rows_case_t cases[] = {
+        {FROM("LogError") "OPTIONAL MATCH (g)-[:CALLS]->(h) RETURN f.name, g.name, h.name",
+         "LogError||"},
+        {FROM("LogError") "OPTIONAL MATCH (g)-[:CALLS*1..3]->(h) RETURN f.name, g.name, h.name",
+         "LogError||"},
+        {FROM("LogError") "OPTIONAL MATCH (h)-[:CALLS]->(g) RETURN f.name, g.name, h.name",
+         "LogError||"},
+        {FROM("LogError") "OPTIONAL MATCH (h)<-[:CALLS]-(g) RETURN f.name, g.name, h.name",
+         "LogError||"},
+        {FROM("LogError") "OPTIONAL MATCH (f)-[:CALLS]->(g) RETURN f.name, g.name", "LogError|"},
+        {FROM("LogError") "OPTIONAL MATCH (f)-[:CALLS*1..3]->(g) RETURN f.name, g.name",
+         "LogError|"},
+        /* main calls nothing and defines HandleOrder, which is not the missing g */
+        {FROM("main") "OPTIONAL MATCH (f)-[:DEFINES]->(g) RETURN f.name, g.name", "main|"},
+        {FROM("main") "OPTIONAL MATCH (f)-[:DEFINES*1..2]->(g) RETURN f.name, g.name", "main|"},
+        {FROM("main") "MATCH (f)-[:DEFINES]->(g) RETURN f.name, g.name", ""},
+        /* nobody calls main, and then from there */
+        {"MATCH (f) WHERE f.name = 'main' OPTIONAL MATCH (h)-[:CALLS]->(f) "
+         "OPTIONAL MATCH (h)-[:CALLS]->(i) RETURN f.name, h.name, i.name",
+         "main||"},
+        {FROM("LogError") "MATCH (g)-[:CALLS]->(h) RETURN f.name, g.name, h.name", ""},
+        {FROM("LogError") "MATCH (h)-[:CALLS]->(g) RETURN f.name, g.name, h.name", ""},
+        {FROM("LogError") "OPTIONAL MATCH (g)-[:CALLS]->(h) OPTIONAL MATCH (h)-[:CALLS]->(i) "
+                          "RETURN f.name, g.name, h.name, i.name",
+         "LogError|||"},
+        {"MATCH (f) WHERE f.name = 'LogError' OPTIONAL MATCH (f)-[:CALLS]->(g)-[:CALLS]->(h) "
+         "RETURN f.name, g.name, h.name",
+         "LogError||"},
+        {"MATCH (f) OPTIONAL MATCH (f)-[:CALLS]->(g) OPTIONAL MATCH (g)-[:CALLS]->(h) "
+         "RETURN f.name, g.name, h.name",
+         all},
+        {"MATCH (f) OPTIONAL MATCH (g)<-[:CALLS]-(f) OPTIONAL MATCH (h)<-[:CALLS]-(g) "
+         "RETURN f.name, g.name, h.name",
+         all},
+        /* callers of the callee; the first row has a callee */
+        {"MATCH (f:Function) OPTIONAL MATCH (f)-[:CALLS]->(g) OPTIONAL MATCH (h)-[:CALLS]->(g) "
+         "RETURN f.name, g.name, h.name",
+         "HandleOrder|LogError|HandleOrder;HandleOrder|ValidateOrder|HandleOrder;LogError||;"
+         "SubmitOrder||;ValidateOrder|SubmitOrder|ValidateOrder"},
+        {"MATCH (f) OPTIONAL MATCH (f)-[:CALLS]->(g) MATCH (g)-[:CALLS]->(h) "
+         "RETURN f.name, g.name, h.name",
+         "HandleOrder|ValidateOrder|SubmitOrder"},
+        /* the far end is known and there is no such call: the row stays as it is */
+        {FROM("HandleOrder") "OPTIONAL MATCH (g)-[:CALLS]->(f) RETURN f.name, g.name",
+         "HandleOrder|LogError;HandleOrder|ValidateOrder"},
+        /* no node of the label, and then from there */
+        {"MATCH (f) WHERE f.name = 'LogError' OPTIONAL MATCH (x:Nothing)-[:CALLS]->(y) "
+         "OPTIONAL MATCH (y)-[:CALLS]->(z) RETURN f.name, x.name, y.name, z.name",
+         "LogError|||"},
+        {"MATCH (f) WHERE f.name = 'LogError' OPTIONAL MATCH (x:Nothing) "
+         "OPTIONAL MATCH (x)-[:CALLS]->(y) RETURN f.name, x.name, y.name",
+         "LogError||"}};
+#undef FROM
+    ASSERT_EQ(assert_all_rows(cases, sizeof(cases) / sizeof(cases[0])), 0);
+    PASS();
+}
+
+/* `()` is any node, each time another one: a query gives the rows that it gives with a
+ * name of its own for every node. */
+TEST(cypher_nodes_without_a_name_are_their_own) {
+    static const struct {
+        const char *unnamed;
+        const char *named;
+    } pairs[] = {
+        {"MATCH (f)-[:CALLS]->()-[:CALLS]->() RETURN f.name",
+         "MATCH (f)-[:CALLS]->(a)-[:CALLS]->(b) RETURN f.name"},
+        {"MATCH (f)<-[:CALLS]-()<-[:CALLS]-() RETURN f.name",
+         "MATCH (f)<-[:CALLS]-(a)<-[:CALLS]-(b) RETURN f.name"},
+        {"MATCH (f)-[:CALLS]->()-[:CALLS]->(h) RETURN f.name, h.name",
+         "MATCH (f)-[:CALLS]->(a)-[:CALLS]->(h) RETURN f.name, h.name"},
+        {"MATCH ()-[:CALLS]->()-[:CALLS]->() RETURN count(*)",
+         "MATCH (a)-[:CALLS]->(b)-[:CALLS]->(c) RETURN count(*)"},
+        {"MATCH (f)-[:CALLS*1..2]->()-[:CALLS]->() RETURN f.name",
+         "MATCH (f)-[:CALLS*1..2]->(a)-[:CALLS]->(b) RETURN f.name"},
+        {"MATCH (f)-[:CALLS]->()-[:CALLS*1..2]->() RETURN f.name",
+         "MATCH (f)-[:CALLS]->(a)-[:CALLS*1..2]->(b) RETURN f.name"},
+        {"MATCH (f)-[:CALLS]->(:Function)-[:CALLS]->(:Function) RETURN f.name",
+         "MATCH (f)-[:CALLS]->(a:Function)-[:CALLS]->(b:Function) RETURN f.name"},
+        /* in two patterns */
+        {"MATCH (f)-[:CALLS]->() MATCH (k)-[:CALLS]->() RETURN f.name, k.name",
+         "MATCH (f)-[:CALLS]->(a) MATCH (k)-[:CALLS]->(b) RETURN f.name, k.name"},
+        {"MATCH (f)-[:CALLS]->() MATCH (f)-[:CALLS]->() RETURN f.name",
+         "MATCH (f)-[:CALLS]->(a) MATCH (f)-[:CALLS]->(b) RETURN f.name"},
+        {"MATCH (f:Function) MATCH ()-[:CALLS]->(f) MATCH ()-[:CALLS]->(g) RETURN f.name, g.name",
+         "MATCH (f:Function) MATCH (a)-[:CALLS]->(f) MATCH (b)-[:CALLS]->(g) "
+         "RETURN f.name, g.name"},
+        {"MATCH (f:Function) MATCH ()-[:CALLS]->(f) OPTIONAL MATCH ()-[:DEFINES]->(f) "
+         "RETURN f.name",
+         "MATCH (f:Function) MATCH (a)-[:CALLS]->(f) OPTIONAL MATCH (b)-[:DEFINES]->(f) "
+         "RETURN f.name"},
+        /* the unnamed node of the first pattern is not the one the second starts from */
+        {"MATCH (m)-[:DEFINES]->() OPTIONAL MATCH (m)-[:CALLS]->()-[:CALLS]->(h) "
+         "RETURN m.name, h.name",
+         "MATCH (m)-[:DEFINES]->(a) OPTIONAL MATCH (m)-[:CALLS]->(b)-[:CALLS]->(h) "
+         "RETURN m.name, h.name"},
+        {"MATCH (m)-[:DEFINES]->() OPTIONAL MATCH (m)-[:CALLS]->()-[:CALLS]->() RETURN m.name",
+         "MATCH (m)-[:DEFINES]->(a) OPTIONAL MATCH (m)-[:CALLS]->(b)-[:CALLS]->(c) "
+         "RETURN m.name"},
+        {"MATCH (f) OPTIONAL MATCH (f)-[:CALLS]->() OPTIONAL MATCH (f)-[:DEFINES]->() "
+         "RETURN f.name",
+         "MATCH (f) OPTIONAL MATCH (f)-[:CALLS]->(a) OPTIONAL MATCH (f)-[:DEFINES]->(b) "
+         "RETURN f.name"}};
+    cbm_store_t *s = setup_cypher_store();
+    /* so that the two cannot be wrong alike */
+    int failed = assert_rows(s, pairs[0].unnamed, "HandleOrder") != 0;
+    failed +=
+        assert_rows(s, "MATCH (f)-[:CALLS]->() MATCH (k)-[:CALLS]->() RETURN count(*)", "9") != 0;
+    for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
+        char expected[ALL_LEN];
+        ASSERT_TRUE(rows_text(s, pairs[i].named, expected));
+        ASSERT_TRUE(expected[0] != '\0');
+        failed += assert_rows(s, pairs[i].unnamed, expected) != 0;
+    }
+    cbm_store_close(s);
+    ASSERT_EQ(failed, 0);
+    PASS();
+}
+
+/* A computed value holds 511 bytes. One that is longer ends on a whole character:
+ * here the 511th byte is the first of four. */
+TEST(cypher_long_values_end_on_a_whole_character) {
+    enum { LETTERS = 510 };
+    char name[LETTERS + 8];
+    memset(name, 'a', LETTERS);
+    memcpy(name + LETTERS, "\xF0\x9F\x98\x80", 5);
+    char props[LETTERS + 64];
+    snprintf(props, sizeof(props), "{\"text\":\"%s\",\"list\":[\"%s\"]}", name, "b");
+    cbm_store_t *s = cbm_store_open_memory();
+    cbm_store_upsert_project(s, "test", "/tmp/test");
+    cbm_node_t node = {.project = "test",
+                       .label = "Function",
+                       .name = name,
+                       .qualified_name = "test.long",
+                       .file_path = "test.py",
+                       .properties_json = props};
+    cbm_store_upsert_node(s, &node);
+    cbm_cypher_result_t r = {0};
+    int rc = cbm_cypher_execute(s,
+                                "MATCH (f:Function) RETURN toLower(f.name), toUpper(f.name), "
+                                "trim(f.name), replace(f.name, 'x', 'y'), "
+                                "replace(f.name, '', 'y'), replace(f.name, 'aa', 'a'), f.text",
+                                "test", 0, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r.row_count, 1);
+    for (int c = 0; c < r.col_count; c++) {
+        size_t len = strlen(r.rows[0][c]);
+        if (c == 5) { /* half as long, and nothing is cut */
+            ASSERT_STR_EQ(r.rows[0][c] + LETTERS / 2, "\xF0\x9F\x98\x80");
+        } else {
+            ASSERT_EQ(len, LETTERS);
+            ASSERT_NOT_NULL(strchr("aA", r.rows[0][c][len - 1]));
+        }
+    }
+    cbm_cypher_result_free(&r);
     cbm_store_close(s);
     PASS();
 }
@@ -7228,6 +7725,7 @@ SUITE(cypher) {
     RUN_TEST(cypher_func_properties);
     RUN_TEST(cypher_func_tointeger_tofloat);
     RUN_TEST(cypher_func_size_reverse);
+    RUN_TEST(cypher_func_utf8_strings);
     RUN_TEST(cypher_func_multiarg);
     RUN_TEST(cypher_issue874_where_coalesce_numeric);
     RUN_TEST(cypher_issue874_where_coalesce_string);
@@ -7326,6 +7824,10 @@ SUITE(cypher) {
     RUN_TEST(cypher_exec_where_is_not_null);
     RUN_TEST(cypher_exec_optional_where_unbound_target);
     RUN_TEST(cypher_exec_optional_where_null_is_not_negated_to_true);
+    RUN_TEST(cypher_with_keeps_a_missing_target_missing);
+    RUN_TEST(cypher_match_from_a_missing_node);
+    RUN_TEST(cypher_nodes_without_a_name_are_their_own);
+    RUN_TEST(cypher_long_values_end_on_a_whole_character);
     RUN_TEST(cypher_exec_rejects_reading_the_relationship_of_a_path);
     RUN_TEST(cypher_exec_return_star);
     RUN_TEST(cypher_return_star_dedups_repeated_pattern_var);
@@ -7333,7 +7835,7 @@ SUITE(cypher) {
     RUN_TEST(cypher_wide_with_refused_not_truncated);
     RUN_TEST(cypher_wide_pattern_refused);
     RUN_TEST(cypher_wide_edge_pattern_refused);
-    RUN_TEST(cypher_unnamed_head_takes_a_slot);
+    RUN_TEST(cypher_unnamed_node_takes_a_slot);
     RUN_TEST(cypher_scope_check_survives_wide_pattern);
     RUN_TEST(cypher_parse_neq);
     RUN_TEST(cypher_parse_in);
@@ -7379,6 +7881,10 @@ SUITE(cypher) {
     RUN_TEST(cypher_issue2208_with_agg_carried_node_props);
     RUN_TEST(cypher_issue2208_with_agg_groups_by_node_identity);
     RUN_TEST(cypher_issue2208_with_simple_carried_node_props);
+    RUN_TEST(cypher_with_distinct_nodes_keep_identity);
+    RUN_TEST(cypher_with_distinct_counts_a_missing_target_once);
+    RUN_TEST(cypher_with_distinct_scalar_boundaries);
+    RUN_TEST(cypher_with_distinct_long_scalars);
     RUN_TEST(cypher_exec_with_count);
     RUN_TEST(cypher_issue1111_with_type_count_group);
     RUN_TEST(cypher_issue1111_with_scalar_func_alias_no_node_leak);

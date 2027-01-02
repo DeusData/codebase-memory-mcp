@@ -114,6 +114,13 @@ const char *cbm_scala_object_qn(CBMExtractCtx *ctx, TSNode node, TSNode scope,
 // form, X`2; the def walk and the scope walk both name types through it, so a
 // type, its members and the types nested in it agree on both sides (#3357).
 int cbm_csharp_type_arity(TSNode node);
+/* The last operand of a C# operator, cast, `await` or range: `n` in `a + n`, `(T)n` and
+ * `-n`. A null node for any other expression. */
+TSNode cbm_csharp_last_operand(TSNode op);
+/* The `a` of a C# `a?.B` (conditional_access_expression). The grammar binds `?.` weaker
+ * than an operator and reads `x ?? a?.B()` as `(x ?? a)?.B()`: then it is the
+ * operator's last operand, as C# has it. */
+TSNode cbm_csharp_null_conditional_receiver(TSNode access);
 
 // C#: a generic base is recorded with its arity (`List<Order>` is List`1). The
 // length of its plain name (List) when `base` ends in an arity suffix, else 0.
@@ -372,6 +379,10 @@ bool cbm_is_call_site(CBMLanguage lang, TSNode node, const char **call_types);
  * turning their children into class methods. Shared by definition and unified
  * walks so TS/TSX scope attribution cannot drift. */
 bool cbm_is_namespace_scope_kind(CBMLanguage lang, const char *kind);
+/* The QN segments a C++ namespace_definition's `name` text opens: `a::b` and
+ * `a::inline b` are `a.b`, as `namespace a { namespace b {} }` spells it. A
+ * name without "::" is returned as it is. */
+char *cbm_cpp_namespace_segments(CBMArena *a, char *name);
 /* OCaml module_binding: its module_name child (null node otherwise). */
 TSNode cbm_ocaml_module_binding_name(CBMLanguage lang, TSNode node);
 
@@ -506,5 +517,13 @@ char *cbm_fqn_folder(CBMArena *a, const char *project, const char *rel_dir);
  * client-side URLs built from template literals share the canonical parameter
  * shape that server-side route paths already use. NULL when empty/oversized. */
 const char *cbm_template_string_text(CBMArena *a, TSNode node, const char *source);
+
+/* The path FastAPI serves for a registration on a router with its own prefix:
+ * `router = APIRouter(prefix="/users")` and `@router.get("/{id}")` give
+ * "/users/{id}" (#678). `call` is the registering call, `path` the path it
+ * names, or NULL when no path was read from it; an empty string argument then
+ * stands for the prefix itself. Returns `path` when the router has no prefix or
+ * the source does not state it as a plain string. */
+const char *cbm_py_router_route_path(CBMExtractCtx *ctx, TSNode call, const char *path);
 
 #endif // CBM_HELPERS_H

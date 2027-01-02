@@ -504,6 +504,9 @@ static bool push_scope(WalkState *state, uint8_t kind, uint32_t depth, const cha
     f->prev_vb6_with_other = state->vb6_with_other;
     f->prev_vb6_with_outer = state->vb6_with_outer;
     f->prev_vb6_with_value_end = state->vb6_with_value_end;
+    f->prev_java_block_end = state->java_block_end;
+    f->prev_java_condition_read = state->java_condition_read;
+    f->prev_java_class = state->java_class;
     switch (kind) {
     case SCOPE_FUNC:
         state->enclosing_func_qn = qn;
@@ -689,6 +692,9 @@ static void pop_expired_scopes(WalkState *state, uint32_t cur_depth) {
         state->vb6_with_other = f->prev_vb6_with_other;
         state->vb6_with_outer = f->prev_vb6_with_outer;
         state->vb6_with_value_end = f->prev_vb6_with_value_end;
+        state->java_block_end = f->prev_java_block_end;
+        state->java_condition_read = f->prev_java_condition_read;
+        state->java_class = f->prev_java_class;
         py_param_unwind_to(state, f->prev_py_param_stack_count);
     }
 }
@@ -1585,6 +1591,10 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const WalkS
         if (lt) {
             *lt = '\0';
         }
+    }
+
+    if (cbm_is_namespace_scope_kind(ctx->language, ts_node_type(node))) {
+        name = cbm_cpp_namespace_segments(ctx->arena, name);
     }
 
     /* C#: a generic type's QN carries its arity (X`1), as the def walk names
@@ -2999,6 +3009,43 @@ static void vb6_enter_with(CBMExtractCtx *ctx, TSNode node, WalkState *state, ui
     state->vb6_with_value_end = ts_node_is_null(value) ? 0 : ts_node_end_byte(value);
 }
 
+/* Java: bind the variables of the patterns in the condition that starts here to
+ * the ranges they hold in (java_scope.h). A condition is read from its outermost
+ * node, once; what stands in it below another expression, such as an argument,
+ * is a condition of its own. */
+static void java_enter_place(CBMExtractCtx *ctx, TSNode node, WalkState *state, uint32_t depth) {
+    if (ctx->language != CBM_LANG_JAVA || !ts_node_is_named(node)) {
+        return;
+    }
+    const char *kind = ts_node_type(node);
+    bool joins = cbm_java_joins_conditions(node);
+    bool read = joins && state->java_condition_read;
+    if (!read && cbm_java_is_pattern_place(node)) {
+        cbm_walk_java_patterns(ctx, state, node, state->java_block_end);
+        read = true;
+    }
+    uint32_t block_end = state->java_block_end;
+    if (strcmp(kind, "block") == 0 || strcmp(kind, "constructor_body") == 0 ||
+        strcmp(kind, "switch_block_statement_group") == 0) {
+        block_end = ts_node_end_byte(node);
+    } else if (strcmp(kind, "labeled_statement") == 0) {
+        state->java_scope.arena = ctx->arena;
+        if (ts_node_is_null(cbm_java_without_labels(&state->java_scope, node))) {
+            block_end = 0;
+        }
+    } else if (strstr(kind, "_statement")) {
+        block_end = 0;
+    }
+    uint32_t java_class = cbm_walk_java_class(ctx, state, node);
+    if ((read != state->java_condition_read || block_end != state->java_block_end ||
+         java_class != state->java_class) &&
+        push_scope(state, SCOPE_JAVA_PLACE, depth, NULL)) {
+        state->java_class = java_class;
+        state->java_condition_read = read;
+        state->java_block_end = block_end;
+    }
+}
+
 bool cbm_walk_vb6_with_member(const WalkState *state, uint32_t position) {
     if (!state) {
         return false;
@@ -3023,7 +3070,14 @@ static void push_lexical_boundary(TSNode node, WalkState *state, uint32_t depth)
     CBMLexicalScopeKind kind;
     /* VB6: a local (`Dim`, `Static`, `Const`) holds for the whole procedure,
      * so a block (a With, For, Do, Select Case or If body) opens no scope. */
-    if (!node_already_has_lexical_scope(state, node) && lexical_boundary_kind(node, &kind) &&
+    /* Java: the locals of an old-style `switch` are one scope for all its cases. */
+    bool java_switch =
+        state->language == CBM_LANG_JAVA && strcmp(ts_node_type(node), "switch_block") == 0;
+    if (java_switch) {
+        kind = CBM_LEXICAL_SCOPE_BLOCK;
+    }
+    if (!node_already_has_lexical_scope(state, node) &&
+        (java_switch || lexical_boundary_kind(node, &kind)) &&
         !(state->language == CBM_LANG_VB6 && kind == CBM_LEXICAL_SCOPE_BLOCK)) {
         (void)push_lexical_scope(state, SCOPE_LEXICAL, depth, NULL, node, kind);
     }
@@ -3529,6 +3583,8 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
         }
     }
 
+    /* Before the scope of a `for`: what it hands on holds around it. */
+    java_enter_place(ctx, node, state, depth);
     push_lexical_boundary(node, state, depth);
     py_bind_scope_parameters(ctx, node, state);
     amd_track_bindings(ctx, node, state, depth);

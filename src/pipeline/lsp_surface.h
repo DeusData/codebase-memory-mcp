@@ -99,16 +99,19 @@ int cbm_lsp_surface_python_change(const char *old_json, const char *new_json);
 /* Whether two surface rows' values under `key` differ: "vb", the VB.NET
  * declared-type payload (Field and Property return types, <Extension()>
  * receiver types — review #3402), "grpc", the gRPC services Go code is
- * generated for or serves, or "pkg", the package a .proto or Groovy file
- * declares. Returns 1 when they differ or exactly one row carries the key,
+ * generated for or serves, "pkg", the package a .proto or Groovy file
+ * declares, or "shared", the JS/TS object members no lookup by name finds (cbm.h
+ * CBM_PROP_SHARED_MEMBER). Returns 1 when they differ or exactly one row carries the key,
  * 0 when both are absent or equal, -1 when either row is unreadable. */
 int cbm_lsp_surface_key_changed(const char *old_json, const char *new_json, const char *key);
 
-/* Whether two rows of one JS/TS file declare the same, though their hashes
- * differ: the closure plan reads a changed file alone, where the types that come
- * from other files have no resolved name, so after an edit of a body or a comment
- * its row is not the stored one. False for every other language, and when a row
- * cannot be read. */
+/* Whether two rows of one JS/TS, Python or Rust file declare the same, though
+ * their hashes differ: the closure plan reads a changed file alone, where the
+ * types that come from other files have no resolved name (a Python base is
+ * `Base`, where the stored row says `p.pkg.base.Base`; a Rust parameter type is
+ * written as in the source), so after an edit of a body or a comment its row is
+ * not the stored one. False for every other language, and when a row cannot be
+ * read. */
 bool cbm_lsp_surface_same_declarations(const char *old_json, const char *new_json);
 
 /* Why a repair cannot follow a change of a Go interface, or NULL when it can. A
@@ -122,6 +125,16 @@ bool cbm_lsp_surface_same_declarations(const char *old_json, const char *new_jso
 const char *cbm_lsp_surface_go_interface_decline(const char *old_json, const char *new_json,
                                                  const cbm_lsp_surface_row_t *stored,
                                                  int stored_count);
+
+/* Why a repair cannot follow a change of a PHP type's properties, or NULL when it can. A
+ * call follows property types from type to type (`$b->solo->conn->ask()`), and its file
+ * need not have an edge to a file in the middle of that way. So a repair would miss such
+ * a call when a type other types can read a property of gets another property type, or
+ * goes, whether or not something inherits from it. (A changed base or trait rebuilds as
+ * it is: the file's doc-link scope lists them.) `old_json[i]` and `new_json[i]` are the
+ * rows of one changed file, `new_json[i]` NULL when it is deleted. */
+const char *cbm_lsp_surface_php_property_decline(const char *const *old_json,
+                                                 const char *const *new_json, int count);
 
 /* Why a repair cannot follow a change of a Go struct's fields that hold an HTTP
  * handler, or NULL when it can. A gorilla/mux route in any file is given the one

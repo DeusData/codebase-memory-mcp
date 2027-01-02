@@ -441,6 +441,7 @@ EXTRACTION_SRCS = \
     $(CBM_DIR)/sql_values.c \
     $(CBM_DIR)/php_inline_html.c \
     $(CBM_DIR)/helpers.c \
+    $(CBM_DIR)/java_scope.c \
     $(CBM_DIR)/cpp_branch_views.c \
     $(CBM_DIR)/result_compact.c \
     $(CBM_DIR)/result_spill.c \
@@ -450,6 +451,7 @@ EXTRACTION_SRCS = \
     $(CBM_DIR)/service_patterns.c \
     $(CBM_DIR)/spawn_patterns.c \
     $(CBM_DIR)/resolve_stats.c \
+    $(CBM_DIR)/extract_literals.c \
     $(CBM_DIR)/extract_scope.c
 
 # LSP resolvers (compiled as one unity TU via lsp_all.c; its #included lsp/*.c,

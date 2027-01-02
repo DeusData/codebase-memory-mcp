@@ -2058,6 +2058,77 @@ TEST(ei_py_external_base_never_inherits_project_class) {
     PASS();
 }
 
+/* Several headers end with the text of an #include. `pads` more files take the
+ * parallel route. */
+static int ei_c_include_copies_case(int pads) {
+    static const EILangFile base[] = {
+        /* quoted: the file beside the includer; angled: the include path above it */
+        {"src/config.h", "#define OUTER 1\n"},
+        {"src/app/config.h", "#define INNER 1\n"},
+        {"src/util/time.h", "int outer_time(void);\n"},
+        {"src/app/util/time.h", "int inner_time(void);\n"},
+        {"src/app/quoted.c", "#include \"config.h\"\n"},
+        {"src/app/quoted_path.c", "#include \"util/time.h\"\n"},
+        {"src/app/angled.c", "#include <config.h>\n"},
+        {"src/app/angled_path.c", "#include <util/time.h>\n"},
+        /* an include path above the file goes before one that lies aside, however
+         * many folders that one shares with the file */
+        {"src/check.h", "int check(void);\n"},
+        {"src/app/mock/check.h", "int mock_check(void);\n"},
+        {"src/app/above.c", "#include <check.h>\n"},
+        /* fewest folders aside: include/ before ext/php/ */
+        {"include/rpc/buf.h", "int buf(void);\n"},
+        {"src/ext/php/rpc/buf.h", "int php_buf(void);\n"},
+        {"src/core/lib/aside.c", "#include <rpc/buf.h>\n"},
+        /* equally many aside: the one sharing most folders with the file */
+        {"include/asm/io.h", "int io(void);\n"},
+        {"arch/alpha/include/asm/io.h", "int alpha_io(void);\n"},
+        {"arch/x86/include/asm/io.h", "int x86_io(void);\n"},
+        {"arch/x86/kernel/near.c", "#include <asm/io.h>\n"},
+        /* nothing tells the two apart: the smaller path */
+        {"two/include/tie.h", "int two(void);\n"},
+        {"one/include/tie.h", "int one(void);\n"},
+        {"far/tie.c", "#include <tie.h>\n"},
+        /* the whole path as written: data/clock.h is no a/clock.h */
+        {"data/clock.h", "int data_clock(void);\n"},
+        {"lib/deep/a/clock.h", "int clock(void);\n"},
+        {"whole.c", "#include \"a/clock.h\"\n"},
+        {"data/alone.h", "int alone(void);\n"},
+        {"none.c", "#include \"a/alone.h\"\n"},
+    };
+    static const EIFileEdgeExpect want[] = {
+        {"src/app/quoted.c", "src/app/config.h"},
+        {"src/app/quoted_path.c", "src/app/util/time.h"},
+        {"src/app/angled.c", "src/config.h"},
+        {"src/app/angled_path.c", "src/util/time.h"},
+        {"src/app/above.c", "src/check.h"},
+        {"src/core/lib/aside.c", "include/rpc/buf.h"},
+        {"arch/x86/kernel/near.c", "arch/x86/include/asm/io.h"},
+        {"far/tie.c", "one/include/tie.h"},
+        {"whole.c", "lib/deep/a/clock.h"},
+    };
+    enum { BASE = sizeof(base) / sizeof(base[0]), WANT = sizeof(want) / sizeof(want[0]) };
+    static EILangFile files[BASE + 60];
+    static char names[60][32];
+    memcpy(files, base, sizeof(base));
+    for (int i = 0; i < pads; i++) {
+        snprintf(names[i], sizeof(names[i]), "pad/pad_%d.c", i);
+        files[BASE + i] = (EILangFile){names[i], "int pad;\n"};
+    }
+    return ei_file_edges_match(files, BASE + pads, want, WANT, WANT, "File");
+}
+
+/* Which of several headers of one name an #include takes: as a compiler, the one
+ * beside the file when it is quoted; else the one whose include path is the most
+ * likely, judged by where it lies. */
+TEST(ei_c_include_takes_the_likely_copy) {
+    int sequential_ok = ei_c_include_copies_case(0);
+    int parallel_ok = ei_c_include_copies_case(60);
+    ASSERT_TRUE(sequential_ok);
+    ASSERT_TRUE(parallel_ok);
+    PASS();
+}
+
 /* C++: header include should resolve to the header file node, not the same-stem
  * source node. Also exercises angle-bracket include resolution. */
 TEST(ei_cpp_header_include_targets_header_file) {
@@ -2537,6 +2608,294 @@ TEST(ei_own_members_go_before_imported_ones) {
 TEST(ei_own_members_go_before_imported_ones_parallel) {
     ASSERT_TRUE(ei_edge_table("own-member", ei_own_files, EI_COUNT(ei_own_files), ei_own_rows,
                               EI_COUNT(ei_own_rows), 60));
+    PASS();
+}
+
+static const EILangFile ei_cpp_field_files[] = {
+    {"cpp/verbs.hpp",
+     "#pragma once\nstruct Command { int count; };\n"
+     "class AlphaVerb { public: void wire(); private: Command* command; };\n"
+     "class BuildVerb { public: void wire(); int shadow(); private: Command* command; };\n"
+     "class RunVerb { public: void wire(); int read() const; private: Command* command; };\n"},
+    {"cpp/verbs.cpp", "#include \"verbs.hpp\"\nvoid AlphaVerb::wire() { command = nullptr; }\n"
+                      "void BuildVerb::wire() { command = nullptr; }\n"
+                      "int BuildVerb::shadow() { int command = 1; return command; }\n"
+                      "void RunVerb::wire() { this->command = nullptr; }\n"
+                      "int RunVerb::read() const { return command->count; }\n"},
+    {"cpp/include/area.hpp", "#pragma once\nstruct Area { int revision; int total; };\n"
+                             "struct Track { int revision; };\nstruct Lap { int second; };\n"
+                             "struct Word { int text; };\n"},
+    {"cpp/include/deck.hpp", "#pragma once\n#include \"area.hpp\"\nnamespace app {\n"
+                             "class Base { protected: int total; };\n"
+                             "class Deck : public Base {\n  public:\n    void sync(const Track& track);\n"
+                             "    int sum() const;\n  private:\n    int revision;\n};\n}\n"},
+    {"cpp/src/ops.cpp", "#include <list>\n#include <utility>\n#include \"../include/deck.hpp\"\nnamespace app {\n"
+                        "void Deck::sync(const Track& track) { revision = track.revision; }\n"
+                        "int Deck::sum() const { return total; }\n"
+                        "int gap_of(const std::pair<int, int>& gap) { return gap.second; }\n"
+                        "int lap_of(const Lap& lap) { return lap.second; }\n"
+                        "int text_of() {\n  for (const auto& list : unseen().lists) {\n    return list.text;\n  }\n  return 0;\n}\n}\n"},
+};
+static const EIEdgeRow ei_cpp_field_rows[] = {
+    {"WRITES", "cpp.verbs.AlphaVerb.wire", "cpp.verbs.AlphaVerb.command", false},
+    {"WRITES", "cpp.verbs.BuildVerb.wire", "cpp.verbs.BuildVerb.command", false},
+    {"WRITES", "cpp.verbs.BuildVerb.wire", "cpp.verbs.AlphaVerb.command", true},
+    {"USAGE", "cpp.verbs.BuildVerb.shadow", "cpp.verbs.BuildVerb.command", true},
+    {"USAGE", "cpp.verbs.BuildVerb.shadow", "cpp.verbs.AlphaVerb.command", true},
+    {"WRITES", "cpp.verbs.RunVerb.wire", "cpp.verbs.RunVerb.command", false},
+    {"WRITES", "cpp.verbs.RunVerb.wire", "cpp.verbs.AlphaVerb.command", true},
+    {"USAGE", "cpp.verbs.RunVerb.read", "cpp.verbs.RunVerb.command", false},
+    {"USAGE", "cpp.verbs.RunVerb.read", "cpp.verbs.AlphaVerb.command", true},
+    {"USAGE", "cpp.verbs.RunVerb.read", "cpp.verbs.Command.count", false},
+    {"WRITES", "cpp.src.ops.app.Deck.sync", "cpp.include.deck.app.Deck.revision", false},
+    {"WRITES", "cpp.src.ops.app.Deck.sync", "cpp.include.area.Area.revision", true},
+    {"WRITES", "cpp.src.ops.app.Deck.sync", "cpp.include.area.Track.revision", true},
+    {"USAGE", "cpp.src.ops.app.Deck.sync", "cpp.include.area.Track.revision", false},
+    {"USAGE", "cpp.src.ops.app.Deck.sync", "cpp.include.area.Area.revision", true},
+    {"USAGE", "cpp.src.ops.app.Deck.sum", "cpp.include.deck.app.Base.total", false},
+    {"USAGE", "cpp.src.ops.app.Deck.sum", "cpp.include.area.Area.total", true},
+    {"USAGE", "cpp.src.ops.app.gap_of", "cpp.include.area.Lap.second", true},
+    {"USAGE", "cpp.src.ops.app.lap_of", "cpp.include.area.Lap.second", false},
+    {"USAGE", "cpp.src.ops.app.text_of", "cpp.include.area.Word.text", false},
+};
+
+TEST(ei_cpp_fields_bind_by_object_type) {
+    ASSERT_TRUE(ei_edge_table("cpp-field", ei_cpp_field_files, EI_COUNT(ei_cpp_field_files),
+                              ei_cpp_field_rows, EI_COUNT(ei_cpp_field_rows), 0));
+    PASS();
+}
+
+TEST(ei_cpp_fields_bind_by_object_type_parallel) {
+    ASSERT_TRUE(ei_edge_table("cpp-field", ei_cpp_field_files, EI_COUNT(ei_cpp_field_files),
+                              ei_cpp_field_rows, EI_COUNT(ei_cpp_field_rows), 60));
+    PASS();
+}
+
+/* Several objects with the same member in one function, and names that look like a
+ * member of the class: each access goes to its own field. */
+static const EILangFile ei_cpp_access_files[] = {
+    {"cpp/deck.h", "#pragma once\nstruct Area { int revision; };\n"
+                   "struct Deck {\n  int revision;\n"
+                   "  void push(Area& a) { a.revision = revision; }\n};\n"
+                   "struct Card {\n  int suit;\n  Card(Card&& other) : suit(other.suit) {"
+                   " other.suit = 0; }\n};\nstruct Suit { int suit; };\n"
+                   "struct Rank {\n  int suit;\n"
+                   "  void take(Unseen& u) { u.suit = suit; }\n};\n"
+                   "struct Limits { static int most; };\nstruct Most { int most; };\n"
+                   "inline void raise() { unseen()->most = Limits::most; }\n"},
+    {"cpp/zone.cpp",
+     "template <class T> struct Arr { T& operator()(int i); };\n"
+     "struct Zone { Arr<double> grid; void (*fire)(int); };\n"
+     "class Pane {\n  Arr<double> grid;\n  void (*fire)(int);\n"
+     "  void step(Zone& o) { grid(0); o.grid(1); }\n"
+     "  void call(Zone& o) { if (fire) o.fire(1); }\n};\n"
+     "struct Inner { int x; };\nstruct Outer { Inner x; };\n"
+     "void put(Outer& a) { a.x.x = 1; }\n"},
+    {"cpp/params.cpp",
+     "struct Par {\n  int width;\n  char buf[4];\n"
+     "  int plain() { return width; }\n"
+     "  int dflt(int width = 0) { return width; }\n"
+     "  int list(int width[]) { return width[0]; }\n"
+     "  char sized(char buf[16]) { return buf[0]; }\n"
+     "  int fixed(int (&width)[3]) { return width[1]; }\n"
+     "  int handle(int*& width) { return *width; }\n"
+     "  template <class... A> int pack(A&&... width) { return sum(width...); }\n"
+     "  void set(int width = 0) { this->width = width; }\n};\n"
+     "struct Lamp { void lit() {} };\nstruct Wick { void lit() {} };\n"
+     "void burn(Lamp* lamp = nullptr) { lamp->lit(); }\n"},
+    {"cpp/names.cpp",
+     "struct Defaults { static int width; };\nstruct Bar { int height; };\n"
+     "struct Frame { int height; };\n"
+     "template <class T> struct Traits { typedef void (*Callback)(int); };\n"
+     "class View : public Frame {\n  int width;\n  int height;\n  Traits<int>::Callback done;\n"
+     "  void reset() { width = Defaults::width; }\n"
+     "  int inherited() { return Frame::height; }\n"
+     "  void finish() { done(1); }\n};\n"},
+    {"cpp/base.h", "#pragma once\nstruct Base { int total; };\n"},
+    {"cpp/a/other.h", "#pragma once\nstruct Other { int total; };\n"},
+    {"cpp/sum.h", "#pragma once\n#include \"base.h\"\n"
+                  "struct Sum : Base { int get() const; void put(); };\n"},
+    /* nothing but names without an object */
+    {"cpp/sum.cpp", "#include \"sum.h\"\nint Sum::get() const { return total; }\n"
+                    "void Sum::put() { total = 1; }\n"},
+};
+static const EIEdgeRow ei_cpp_access_rows[] = {
+    {"WRITES", "cpp.deck.Deck.push", "cpp.deck.Area.revision", false},
+    {"WRITES", "cpp.deck.Deck.push", "cpp.deck.Deck.revision", true},
+    {"USAGE", "cpp.deck.Deck.push", "cpp.deck.Deck.revision", false},
+    {"USAGE", "cpp.deck.Card.Card", "cpp.deck.Card.suit", false},
+    {"USAGE", "cpp.deck.Rank.take", "cpp.deck.Rank.suit", false},
+    {"WRITES", "cpp.deck.Rank.take", "cpp.deck.Rank.suit", true},
+    {"USAGE", "cpp.zone.Pane.step", "cpp.zone.Pane.grid", false},
+    {"USAGE", "cpp.zone.Pane.step", "cpp.zone.Zone.grid", false},
+    {"CALLS", "cpp.zone.Pane.call", "cpp.zone.Zone.fire", false},
+    {"CALLS", "cpp.zone.Pane.call", "cpp.zone.Pane.fire", true},
+    {"WRITES", "cpp.zone.put", "cpp.zone.Inner.x", false},
+    {"WRITES", "cpp.zone.put", "cpp.zone.Outer.x", true},
+    {"WRITES", "cpp.deck.raise", "cpp.deck.Limits.most", true},
+    {"USAGE", "cpp.deck.raise", "cpp.deck.Limits.most", false},
+    {"USAGE", "cpp.params.Par.plain", "cpp.params.Par.width", false},
+    {"USAGE", "cpp.params.Par.dflt", "cpp.params.Par.width", true},
+    {"USAGE", "cpp.params.Par.list", "cpp.params.Par.width", true},
+    {"USAGE", "cpp.params.Par.sized", "cpp.params.Par.buf", true},
+    {"USAGE", "cpp.params.Par.fixed", "cpp.params.Par.width", true},
+    {"USAGE", "cpp.params.Par.handle", "cpp.params.Par.width", true},
+    {"USAGE", "cpp.params.Par.pack", "cpp.params.Par.width", true},
+    {"USAGE", "cpp.params.Par.set", "cpp.params.Par.width", true},
+    {"WRITES", "cpp.params.Par.set", "cpp.params.Par.width", false},
+    {"CALLS", "cpp.params.burn", "cpp.params.Lamp.lit", false},
+    {"CALLS", "cpp.params.burn", "cpp.params.Wick.lit", true},
+    {"USAGE", "cpp.names.View.reset", "cpp.names.Defaults.width", false},
+    {"USAGE", "cpp.names.View.reset", "cpp.names.View.width", true},
+    {"WRITES", "cpp.names.View.reset", "cpp.names.View.width", false},
+    {"USAGE", "cpp.names.View.inherited", "cpp.names.Frame.height", false},
+    {"USAGE", "cpp.names.View.inherited", "cpp.names.View.height", true},
+    {"USAGE", "cpp.names.View.inherited", "cpp.names.Bar.height", true},
+    {"CALLS", "cpp.names.View.finish", "cpp.names.View.done", false},
+    {"USAGE", "cpp.sum.Sum.get", "cpp.base.Base.total", false},
+    {"USAGE", "cpp.sum.Sum.get", "cpp.a.other.Other.total", true},
+    {"WRITES", "cpp.sum.Sum.put", "cpp.base.Base.total", false},
+    {"WRITES", "cpp.sum.Sum.put", "cpp.a.other.Other.total", true},
+};
+
+TEST(ei_cpp_each_access_has_its_own_field) {
+    ASSERT_TRUE(ei_edge_table("cpp-access", ei_cpp_access_files, EI_COUNT(ei_cpp_access_files),
+                              ei_cpp_access_rows, EI_COUNT(ei_cpp_access_rows), 0));
+    PASS();
+}
+
+TEST(ei_cpp_each_access_has_its_own_field_parallel) {
+    ASSERT_TRUE(ei_edge_table("cpp-access", ei_cpp_access_files, EI_COUNT(ei_cpp_access_files),
+                              ei_cpp_access_rows, EI_COUNT(ei_cpp_access_rows), 60));
+    PASS();
+}
+
+/* Calls and accesses through a data member named without `this->`, whose class and whose
+ * type stand in other files. */
+static const EILangFile ei_cpp_member_files[] = {
+    {"cpp/node.h", "#pragma once\nstruct Node {\n  int left;\n  void run() {}\n};\n"},
+    {"cpp/a/decoy.h", "#pragma once\nstruct Decoy {\n  int left;\n  void run() {}\n};\n"},
+    {"cpp/list.h", "#pragma once\n#include \"node.h\"\nstruct Root { Node deep; };\n"
+                   "class List : public Root {\n  Node head;\n  Node* tail;\n public:\n"
+                   "  void go();\n  int count();\n  void far();\n"
+                   "  void here() { head.run(); }\n};\n"},
+    {"cpp/list.cpp", "#include \"list.h\"\nvoid List::go() { head.run(); }\n"
+                     "int List::count() { return tail->left; }\n"
+                     "void List::far() { deep.run(); }\n"},
+    /* The class only declares `next()`, which hides the pointer of its base. */
+    {"cpp/chain.h", "#pragma once\n#include \"node.h\"\nstruct Chain { Node* next; };\n"
+                    "struct Link : Chain { Other* next(); void walk(); void step(); };\n"},
+    {"cpp/chain.cpp", "#include \"chain.h\"\nvoid Link::walk() { next()->run(); }\n"
+                      "void Link::step() { for (Other* next : all()) next->run(); }\n"},
+};
+static const EIEdgeRow ei_cpp_member_rows[] = {
+    {"CALLS", "cpp.chain.Link.walk", "cpp.node.Node.run", true},
+    {"CALLS", "cpp.chain.Link.step", "cpp.node.Node.run", true},
+    {"CALLS", "cpp.list.List.go", "cpp.node.Node.run", false},
+    {"CALLS", "cpp.list.List.go", "cpp.a.decoy.Decoy.run", true},
+    {"CALLS", "cpp.list.List.far", "cpp.node.Node.run", false},
+    {"CALLS", "cpp.list.List.far", "cpp.a.decoy.Decoy.run", true},
+    {"CALLS", "cpp.list.List.here", "cpp.node.Node.run", false},
+    {"CALLS", "cpp.list.List.here", "cpp.a.decoy.Decoy.run", true},
+    {"USAGE", "cpp.list.List.count", "cpp.node.Node.left", false},
+    {"USAGE", "cpp.list.List.count", "cpp.a.decoy.Decoy.left", true},
+};
+
+TEST(ei_cpp_member_without_this_has_its_type) {
+    ASSERT_TRUE(ei_edge_table("cpp-member", ei_cpp_member_files, EI_COUNT(ei_cpp_member_files),
+                              ei_cpp_member_rows, EI_COUNT(ei_cpp_member_rows), 0));
+    PASS();
+}
+
+TEST(ei_cpp_member_without_this_has_its_type_parallel) {
+    ASSERT_TRUE(ei_edge_table("cpp-member", ei_cpp_member_files, EI_COUNT(ei_cpp_member_files),
+                              ei_cpp_member_rows, EI_COUNT(ei_cpp_member_rows), 60));
+    PASS();
+}
+
+/* A field that only a literal names, of a type of another file. */
+static const EILangFile ei_rust_named_files[] = {
+    {"Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+    {"src/lib.rs", "pub mod area;\npub mod deck;\npub mod make;\n"},
+    {"src/area.rs", "pub struct Area {\n    pub total: i32,\n}\n"},
+    {"src/deck.rs", "pub struct Deck {\n    pub total: i32,\n}\n"},
+    {"src/make.rs", "use crate::deck::Deck;\n\npub fn make(total: i32) -> Deck {\n    Deck { total }\n}\n"},
+};
+static const EIEdgeRow ei_rust_named_rows[] = {
+    {"USAGE", "src.make.make", "src.deck.Deck.total", false},
+    {"USAGE", "src.make.make", "src.area.Area.total", true},
+};
+
+TEST(ei_rust_named_fields_of_other_files) {
+    ASSERT_TRUE(ei_edge_table("rust-named", ei_rust_named_files, EI_COUNT(ei_rust_named_files),
+                              ei_rust_named_rows, EI_COUNT(ei_rust_named_rows), 0));
+    PASS();
+}
+
+TEST(ei_rust_named_fields_of_other_files_parallel) {
+    ASSERT_TRUE(ei_edge_table("rust-named", ei_rust_named_files, EI_COUNT(ei_rust_named_files),
+                              ei_rust_named_rows, EI_COUNT(ei_rust_named_rows), 60));
+    PASS();
+}
+
+static const EILangFile ei_rust_field_files[] = {
+    {"Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+    {"src/lib.rs", "pub mod deck;\npub mod gate;\npub mod track;\n"},
+    {"src/gate.rs", "pub struct Door {\n    pub open: bool,\n}\n\npub struct Gate {\n    open: bool,\n}\n\n"
+                    "impl Gate {\n    pub fn open(&self) -> bool {\n        self.open\n    }\n"
+                    "    pub fn ready(&self) -> bool {\n        self.open()\n    }\n}\n"},
+    {"src/track.rs", "pub struct Lane {\n    pub revision: u32,\n}\n\n"
+                     "pub struct Track {\n    pub revision: u32,\n}\n\nimpl Track {\n"
+                     "    pub fn current(&self) -> u32 {\n        self.revision\n    }\n}\n"},
+    {"src/deck.rs", "use crate::track::Track;\n\npub struct Area {\n    pub revision: u32,\n}\n\n"
+                    "pub struct Deck {\n    pub revision: u32,\n"
+                    "    pub track: Track,\n}\n\nimpl Deck {\n"
+                    "    pub fn sync(&mut self, track: &Track) {\n"
+                    "        self.revision = track.revision;\n    }\n"
+                    "    pub fn nested(&self) -> u32 {\n        self.track.revision\n    }\n"
+                    "    pub fn log(&self) {\n        println!(\"{}\", self.revision);\n    }\n"
+                    "    pub fn fresh(revision: u32) -> Deck {\n"
+                    "        Deck { revision, track: Track { revision: 1 } }\n    }\n"
+                    "    pub fn split(track: &Track) -> u32 {\n"
+                    "        let Track { revision } = track;\n        *revision\n    }\n"
+                    "    pub fn next(&self) -> Deck {\n"
+                    "        Deck { revision: 2, ..Deck::fresh(1) }\n    }\n}\n"},
+};
+static const EIEdgeRow ei_rust_field_rows[] = {
+    {"USAGE", "src.gate.Gate.open", "src.gate.Gate.open#field", false},
+    {"USAGE", "src.gate.Gate.open", "src.gate.Door.open", true},
+    {"CALLS", "src.gate.Gate.ready", "src.gate.Gate.open", false},
+    {"USAGE", "src.gate.Gate.ready", "src.gate.Gate.open#field", true},
+    {"USAGE", "src.track.Track.current", "src.track.Track.revision", false},
+    {"USAGE", "src.track.Track.current", "src.track.Lane.revision", true},
+    {"WRITES", "src.deck.Deck.sync", "src.deck.Deck.revision", false},
+    {"WRITES", "src.deck.Deck.sync", "src.deck.Area.revision", true},
+    {"WRITES", "src.deck.Deck.sync", "src.track.Track.revision", true},
+    {"USAGE", "src.deck.Deck.sync", "src.track.Track.revision", false},
+    {"USAGE", "src.deck.Deck.sync", "src.deck.Area.revision", true},
+    {"USAGE", "src.deck.Deck.nested", "src.deck.Deck.track", false},
+    {"USAGE", "src.deck.Deck.nested", "src.track.Track.revision", false},
+    {"USAGE", "src.deck.Deck.nested", "src.deck.Area.revision", true},
+    {"USAGE", "src.deck.Deck.log", "src.deck.Deck.revision", false},
+    {"USAGE", "src.deck.Deck.log", "src.deck.Area.revision", true},
+    {"USAGE", "src.deck.Deck.fresh", "src.deck.Deck.revision", false},
+    {"USAGE", "src.deck.Deck.fresh", "src.track.Track.revision", false},
+    {"USAGE", "src.deck.Deck.fresh", "src.deck.Area.revision", true},
+    {"USAGE", "src.deck.Deck.split", "src.track.Track.revision", false},
+    {"USAGE", "src.deck.Deck.split", "src.deck.Area.revision", true},
+    {"USAGE", "src.deck.Deck.next", "src.deck.Deck.revision", false},
+    {"USAGE", "src.deck.Deck.next", "src.deck.Area.revision", true},
+};
+
+TEST(ei_rust_fields_bind_by_object_type) {
+    ASSERT_TRUE(ei_edge_table("rust-field", ei_rust_field_files, EI_COUNT(ei_rust_field_files),
+                              ei_rust_field_rows, EI_COUNT(ei_rust_field_rows), 0));
+    PASS();
+}
+
+TEST(ei_rust_fields_bind_by_object_type_parallel) {
+    ASSERT_TRUE(ei_edge_table("rust-field", ei_rust_field_files, EI_COUNT(ei_rust_field_files),
+                              ei_rust_field_rows, EI_COUNT(ei_rust_field_rows), 60));
     PASS();
 }
 
@@ -4114,6 +4473,425 @@ TEST(ei_ts_every_change_that_importers_see_counts) {
     }
     ei_cleanup(&lp, store);
     ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* The edits of one file and whether the update has to see them: the loop the
+ * Python and Rust tests below share with the TypeScript one above. */
+typedef struct {
+    const char *what;
+    const char *before;
+    const char *after;
+    bool seen;
+} EIDeclEdit;
+
+static int ei_declared_edits(const char *lang, const EILangFile *files, int nfiles,
+                             const char *path, const EIDeclEdit *edits, int nedits) {
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, nfiles);
+    if (!store) {
+        return -1;
+    }
+    const char *now = NULL;
+    for (int i = 0; i < nfiles; i++) {
+        if (strcmp(files[i].name, path) == 0) {
+            now = files[i].content;
+        }
+    }
+    int wrong = 0;
+    for (int i = 0; i < nedits && store; i++) {
+        if (!now || strcmp(now, edits[i].before) != 0) {
+            const EILangFile before = {path, edits[i].before};
+            store = ei_rewrite_and_reindex(&lp, store, &before);
+        }
+        const EILangFile after = {path, edits[i].after};
+        store = ei_rewrite_and_reindex(&lp, store, &after);
+        now = edits[i].after;
+        cbm_incremental_closure_plan_t plan = cbm_pipeline_incremental_test_last_closure_plan();
+        bool seen = plan.decline != NULL || plan.surface_changed == 1;
+        if (seen != edits[i].seen || (!seen && plan.files != 1)) {
+            printf("  [%s/seen] %s: %s, surface changed %d, %d files read\n", lang, edits[i].what,
+                   plan.decline ? plan.decline : "repaired", plan.surface_changed, plan.files);
+            wrong++;
+        }
+    }
+    if (!store) {
+        wrong = -1;
+    }
+    ei_cleanup(&lp, store);
+    return wrong;
+}
+
+/* Python: class E has bases and annotations from another file, which a full index
+ * writes as the project's QNs and the update, looking at a.py alone, as
+ * spelled. Every edit that can change what a call in another file reaches has to
+ * count (here: a full index); a body or a comment reads a.py alone. */
+TEST(ei_py_every_change_that_importers_see_counts) {
+#define EI_PYCLASS(imp, deco, bases, field, attr, dep, param, ret, method, body, extra)      \
+    imp "\n\n" deco "\nclass E(" bases "):\n    part: " field "\n    " attr                  \
+        " = 1\n\n    def __init__(self, dep: " dep "):\n        self.dep: " dep " = dep\n\n" \
+        "    def " method "(self, x: " param ") -> " ret ":\n        " body "\n" extra       \
+        "\n\ndef helper(x: Base) -> Base:\n    return x\n\n\nVALUE = 1\n"
+#define EI_PYIMP "from .base import Base, Other, Mixin, deco, other"
+    static const char whole[] = EI_PYCLASS(EI_PYIMP, "@deco", "Base", "Base", "size", "Base",
+                                           "Base", "Base", "go", "return x", "");
+    static const EIDeclEdit edits[] = {
+        {"base class", whole,
+         EI_PYCLASS(EI_PYIMP, "@deco", "Other", "Base", "size", "Base", "Base", "Base", "go",
+                    "return x", ""),
+         true},
+        {"one more base", whole,
+         EI_PYCLASS(EI_PYIMP, "@deco", "Base, Mixin", "Base", "size", "Base", "Base", "Base", "go",
+                    "return x", ""),
+         true},
+        {"decorator", whole,
+         EI_PYCLASS(EI_PYIMP, "@other", "Base", "Base", "size", "Base", "Base", "Base", "go",
+                    "return x", ""),
+         true},
+        {"class field annotation", whole,
+         EI_PYCLASS(EI_PYIMP, "@deco", "Base", "Other", "size", "Base", "Base", "Base", "go",
+                    "return x", ""),
+         true},
+        {"class attribute", whole,
+         EI_PYCLASS(EI_PYIMP, "@deco", "Base", "Base", "width", "Base", "Base", "Base", "go",
+                    "return x", ""),
+         true},
+        {"field annotation in __init__", whole,
+         EI_PYCLASS(EI_PYIMP, "@deco", "Base", "Base", "size", "Other", "Base", "Base", "go",
+                    "return x", ""),
+         true},
+        {"parameter annotation", whole,
+         EI_PYCLASS(EI_PYIMP, "@deco", "Base", "Base", "size", "Base", "Other", "Base", "go",
+                    "return x", ""),
+         true},
+        {"return annotation", whole,
+         EI_PYCLASS(EI_PYIMP, "@deco", "Base", "Base", "size", "Base", "Base", "Other", "go",
+                    "return x", ""),
+         true},
+        {"method name", whole,
+         EI_PYCLASS(EI_PYIMP, "@deco", "Base", "Base", "size", "Base", "Base", "Base", "run",
+                    "return x", ""),
+         true},
+        {"one more method", whole,
+         EI_PYCLASS(EI_PYIMP, "@deco", "Base", "Base", "size", "Base", "Base", "Base", "go",
+                    "return x", "\n    def more(self) -> Base:\n        return self.dep\n"),
+         true},
+        {"import", whole,
+         EI_PYCLASS("from .base import Other as Base, Mixin, deco, other", "@deco", "Base", "Base",
+                    "size", "Base", "Base", "Base", "go", "return x", ""),
+         true},
+        {"field of object gets a class",
+         EI_PYCLASS(EI_PYIMP, "@deco", "Base", "object", "size", "Base", "Base", "Base", "go",
+                    "return x", ""),
+         whole, true},
+        {"method's body", whole,
+         EI_PYCLASS(EI_PYIMP, "@deco", "Base", "Base", "size", "Base", "Base", "Base", "go",
+                    "return self.dep", ""),
+         false},
+        {"comment", whole,
+         EI_PYCLASS(EI_PYIMP "  # the bases", "@deco", "Base", "Base", "size", "Base", "Base",
+                    "Base", "go", "return x", ""),
+         false},
+        {"statement in a body", whole,
+         EI_PYCLASS(EI_PYIMP, "@deco", "Base", "Base", "size", "Base", "Base", "Base", "go",
+                    "y = x\n        return y", ""),
+         false},
+    };
+#undef EI_PYCLASS
+#undef EI_PYIMP
+    static const EILangFile f[] = {
+        {"pkg/__init__.py", ""},
+        {"pkg/base.py", "class Base:\n    def base(self):\n        return self\n\n\n"
+                        "class Other:\n    def other(self):\n        return 2\n\n\n"
+                        "class Mixin:\n    def mix(self):\n        return 3\n\n\n"
+                        "def deco(f):\n    return f\n\n\ndef other(f):\n    return f\n"},
+        {"pkg/a.py", whole},
+        {"pkg/app.py", "from .a import E, helper\n\n\ndef run(e: E):\n    e.go(e.part)\n"
+                       "    return helper(e.dep).base()\n"},
+    };
+    ASSERT_EQ(ei_declared_edits("py", f, (int)(sizeof(f) / sizeof(f[0])), "pkg/a.py", edits,
+                                (int)(sizeof(edits) / sizeof(edits[0]))),
+              0);
+    PASS();
+}
+
+/* Rust: struct E, its impl blocks and functions name types of another module,
+ * which a full index resolves through the `use` line and the update, looking at
+ * a.rs alone, keeps as spelled. */
+TEST(ei_rust_every_change_that_importers_see_counts) {
+#define EI_RSFILE(use, derive, field, fname, trait, param, ret, method, body, extra)            \
+    use "\n\n#[derive(" derive ")]\npub struct E {\n    pub " fname ": " field                  \
+        ",\n}\n\nimpl " trait " for E {\n    fn a(&self) {}\n}\n\nimpl E {\n    pub fn " method \
+        "(&self, x: " param ") -> " ret " {\n        " body "\n    }\n" extra                   \
+        "}\n\npub fn helper(x: Base) -> Base {\n    x\n}\n\npub const VALUE: u32 = 1;\n"
+#define EI_RSUSE "use crate::base::{Base, Other, Shape, Form};"
+    static const char whole[] =
+        EI_RSFILE(EI_RSUSE, "Debug", "Base", "part", "Shape", "Base", "Base", "go", "x", "");
+    static const EIDeclEdit edits[] = {
+        {"field type", whole,
+         EI_RSFILE(EI_RSUSE, "Debug", "Other", "part", "Shape", "Base", "Base", "go", "x", ""),
+         true},
+        {"field name", whole,
+         EI_RSFILE(EI_RSUSE, "Debug", "Base", "piece", "Shape", "Base", "Base", "go", "x", ""),
+         true},
+        {"impl trait", whole,
+         EI_RSFILE(EI_RSUSE, "Debug", "Base", "part", "Form", "Base", "Base", "go", "x", ""), true},
+        {"parameter type", whole,
+         EI_RSFILE(EI_RSUSE, "Debug", "Base", "part", "Shape", "Other", "Base", "go", "x", ""),
+         true},
+        {"return type", whole,
+         EI_RSFILE(EI_RSUSE, "Debug", "Base", "part", "Shape", "Base", "Other", "go", "x", ""),
+         true},
+        {"method name", whole,
+         EI_RSFILE(EI_RSUSE, "Debug", "Base", "part", "Shape", "Base", "Base", "run", "x", ""),
+         true},
+        {"one more method", whole,
+         EI_RSFILE(EI_RSUSE, "Debug", "Base", "part", "Shape", "Base", "Base", "go", "x",
+                   "    pub fn more(&self) -> Other {\n        Other\n    }\n"),
+         true},
+        {"use line", whole,
+         EI_RSFILE("use crate::base::{Other as Base, Shape, Form};", "Debug", "Base", "part",
+                   "Shape", "Base", "Base", "go", "x", ""),
+         true},
+        {"field of u32 gets a type of the project",
+         EI_RSFILE(EI_RSUSE, "Debug", "u32", "part", "Shape", "Base", "Base", "go", "x", ""), whole,
+         true},
+        {"method's body", whole,
+         EI_RSFILE(EI_RSUSE, "Debug", "Base", "part", "Shape", "Base", "Base", "go",
+                   "let y = x;\n        y", ""),
+         false},
+        {"comment", whole,
+         EI_RSFILE(EI_RSUSE " // the types", "Debug", "Base", "part", "Shape", "Base", "Base", "go",
+                   "x", ""),
+         false},
+    };
+#undef EI_RSFILE
+#undef EI_RSUSE
+    static const EILangFile f[] = {
+        {"Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+        {"src/lib.rs", "pub mod base;\npub mod a;\npub mod app;\n"},
+        {"src/base.rs", "pub struct Base;\nimpl Base {\n    pub fn base(&self) -> u32 { 1 }\n}\n"
+                        "pub struct Other;\nimpl Other {\n    pub fn other(&self) -> u32 { 2 }\n}\n"
+                        "pub trait Shape {\n    fn a(&self);\n}\npub trait Form {\n"
+                        "    fn a(&self);\n}\n"},
+        {"src/a.rs", whole},
+        {"src/app.rs", "use crate::a::{helper, E};\n\npub fn run(e: &E) -> u32 {\n"
+                       "    let b = e.go(helper(crate::base::Base));\n    b.base()\n}\n"},
+    };
+    ASSERT_EQ(ei_declared_edits("rust", f, (int)(sizeof(f) / sizeof(f[0])), "src/a.rs", edits,
+                                (int)(sizeof(edits) / sizeof(edits[0]))),
+              0);
+    PASS();
+}
+
+/* Edits that no other value of the row shows: each changes what a call in app.py
+ * reaches. */
+TEST(ei_py_edits_that_only_the_declared_text_shows) {
+#define EI_PYLOCAL(imported)                                                        \
+    "class E(Base):\n    part: Base\n\n\ndef f():\n    from .base import " imported \
+    "\n    return Base()\n"
+#define EI_PYPLAIN(more) \
+    "from .base import Base, Other\n\n\ndef f(x: Base) -> Base:\n    return x\n\n\n" more "\n"
+#define EI_PYFIELD(type) \
+    "from typing import Optional\nfrom .base import Base, Other\n\n\nclass E:\n    part: " type "\n"
+    static const EIDeclEdit edits[] = {
+        {"import in a function of a file with a base", EI_PYLOCAL("Base"),
+         EI_PYLOCAL("Other as Base"), true},
+        {"name of a global", EI_PYPLAIN("def g():\n    global Other\n    Other = 1"),
+         EI_PYPLAIN("def g():\n    global Base\n    Base = 1"), true},
+        {"name of a type parameter", EI_PYPLAIN("def g[T](y):\n    return y"),
+         EI_PYPLAIN("def g[Base](y):\n    return y"), true},
+        {"class of an optional field", EI_PYFIELD("Optional[Base]"), EI_PYFIELD("Optional[Other]"),
+         true},
+        {"the same as a union", EI_PYFIELD("Base | None"), EI_PYFIELD("Other | None"), true},
+    };
+#undef EI_PYLOCAL
+#undef EI_PYPLAIN
+#undef EI_PYFIELD
+    static const EILangFile f[] = {
+        {"pkg/__init__.py", ""},
+        {"pkg/base.py", "class Base:\n    def go(self):\n        return 1\n\n\n"
+                        "class Other:\n    def go(self):\n        return 2\n"},
+        {"pkg/a.py", "VALUE = 1\n"},
+        {"pkg/app.py", "from .a import E, f\n\n\ndef run(e: E):\n    e.go()\n    e.part.go()\n"
+                       "    return f(1).go()\n"},
+    };
+    ASSERT_EQ(ei_declared_edits("py-declared", f, (int)(sizeof(f) / sizeof(f[0])), "pkg/a.py",
+                                edits, (int)(sizeof(edits) / sizeof(edits[0]))),
+              0);
+    PASS();
+}
+
+/* The same for types written through their module: a full index finds the class
+ * by the imports, the update keeps `models.User` as spelled. A field whose type
+ * names no class is in the row by its name. */
+TEST(ei_py_types_through_a_module_count_as_written) {
+#define EI_PYMOD(imp, count, field, param, made, body)                          \
+    imp "\nimport pkg.models as m\n\n\nclass Shop:\n    owner: " field          \
+        "\n\n    def __init__(self):\n        self." count ": list[int] = []\n" \
+        "\n    def go(self, x: " param "):\n        " body "\n\n\nfirst = " made "()\n"
+#define EI_PYIMP "from pkg import models"
+    static const char whole[] =
+        EI_PYMOD(EI_PYIMP, "count", "m.User", "models.User", "models.User", "return x.save()");
+    static const EIDeclEdit edits[] = {
+        {"comment", whole,
+         EI_PYMOD(EI_PYIMP "  # the models", "count", "m.User", "models.User", "models.User",
+                  "return x.save()"),
+         false},
+        {"method's body", whole,
+         EI_PYMOD(EI_PYIMP, "count", "m.User", "models.User", "models.User",
+                  "return self.owner.save()"),
+         false},
+        {"parameter type", whole,
+         EI_PYMOD(EI_PYIMP, "count", "m.User", "models.Order", "models.User", "return x.save()"),
+         true},
+        {"field type", whole,
+         EI_PYMOD(EI_PYIMP, "count", "m.Order", "models.User", "models.User", "return x.save()"),
+         true},
+        {"name of a field without a class", whole,
+         EI_PYMOD(EI_PYIMP, "size", "m.User", "models.User", "models.User", "return x.save()"),
+         true},
+        {"class of a variable", whole,
+         EI_PYMOD(EI_PYIMP, "count", "m.User", "models.User", "models.Order", "return x.save()"),
+         true},
+        {"import", whole,
+         EI_PYMOD("from other import models", "count", "m.User", "models.User", "models.User",
+                  "return x.save()"),
+         true},
+    };
+#undef EI_PYMOD
+#undef EI_PYIMP
+    static const EILangFile f[] = {
+        {"pkg/__init__.py", ""},
+        {"other/__init__.py", ""},
+        {"pkg/models.py", "class User:\n    def save(self):\n        return 1\n\n\n"
+                          "class Order:\n    def save(self):\n        return 2\n"},
+        {"other/models.py", "class User:\n    def save(self):\n        return 3\n"},
+        {"pkg/shop.py", whole},
+        {"pkg/app.py", "from pkg.shop import Shop, first\n\n\ndef run(s: Shop):\n"
+                       "    s.go(first)\n    return s.owner.save()\n"},
+    };
+    ASSERT_EQ(ei_declared_edits("py-module", f, (int)(sizeof(f) / sizeof(f[0])), "pkg/shop.py",
+                                edits, (int)(sizeof(edits) / sizeof(edits[0]))),
+              0);
+    PASS();
+}
+
+/* An edit that the old rule calls a body edit (a parameter's name, a default
+ * value) stays one: the fingerprint holds no parameter names and no defaults. */
+TEST(ei_py_edits_the_old_rule_passed_stay_body_edits) {
+    static const char whole[] = "def f(x, y=1):\n    return x\n";
+    static const EIDeclEdit edits[] = {
+        {"parameter name", whole, "def f(z, y=1):\n    return z\n", false},
+        {"default value", whole, "def f(x, y=2):\n    return x\n", false},
+        {"comment", whole, "def f(x, y=1):  # a remark\n    return x\n", false},
+        {"import in a function", whole, "def f(x, y=1):\n    import os\n    return x\n", false},
+        {"parameter annotation", whole, "def f(x: int, y=1):\n    return x\n", true},
+    };
+    static const EILangFile f[] = {
+        {"pkg/__init__.py", ""},
+        {"pkg/util.py", whole},
+        {"pkg/app.py", "from .util import f\n\n\ndef run():\n    return f(1)\n"},
+    };
+    ASSERT_EQ(ei_declared_edits("py-plain", f, (int)(sizeof(f) / sizeof(f[0])), "pkg/util.py",
+                                edits, (int)(sizeof(edits) / sizeof(edits[0]))),
+              0);
+    PASS();
+}
+
+/* What an update hides of a changed Python or Rust file is the list of values
+ * that other files decide (surface_other_files_decide): bases, field types and
+ * identities, and for Rust the types of a signature. Any other value counts:
+ * a row with one of each kind that the writer can give a definition, and a key
+ * that no row has yet. */
+static int ei_every_value_counts(CBMLanguage lang, const char *path, const char *src,
+                                 const char *const *hidden_keys) {
+    CBMFileResult *result = cbm_extract_file(src, (int)strlen(src), lang, "p", path, 0, NULL, NULL);
+    if (!result) {
+        return -1;
+    }
+    static const char *types[] = {"Base"};
+    static const char *decorators[] = {"@deco", NULL};
+    CBMLSPDef defs[] = {{.qualified_name = "p.a.E",
+                         .short_name = "E",
+                         .label = "Class",
+                         .receiver_type = "p.a",
+                         .def_module_qn = "p.a",
+                         .return_types = "Base",
+                         .embedded_types = "Base",
+                         .field_defs = "part:p.base.Base",
+                         .method_names_str = "go",
+                         .signature_param_types = types,
+                         .signature_param_count = 1,
+                         .signature_param_marks = "p",
+                         .lang = lang,
+                         .namespace_name = "n",
+                         .trait_qn = "t",
+                         .decorators = decorators,
+                         .alias_target = "a",
+                         .is_override = true,
+                         .mixin_refs = "i:M",
+                         .type_scope = "Base=p.base.Base",
+                         .supertype_kinds = "e",
+                         .member_rules = "r",
+                         .members_unread = true,
+                         .type_params = "T"}};
+    CBMFileResult *cache[] = {result};
+    char rel[CBM_SZ_64];
+    snprintf(rel, sizeof(rel), "%s", path);
+    const cbm_file_info_t files[] = {{.rel_path = rel, .language = lang}};
+    const int starts[] = {0, 1};
+    cbm_lsp_surface_row_t *rows = NULL;
+    int count = 0;
+    int rc = cbm_lsp_surface_build_rows(NULL, "p", cache, files, 1, defs, starts, &rows, &count);
+    const char *row = rc == 0 && count == 1 ? rows[0].defs_json : NULL;
+    yyjson_doc *doc = row ? yyjson_read(row, strlen(row), 0) : NULL;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *of[] = {root, yyjson_arr_get_first(yyjson_obj_get(root, "lsp"))};
+    int wrong =
+        row && yyjson_obj_get(root, "see") && cbm_lsp_surface_same_declarations(row, row) ? 0 : 1;
+    for (int part = 0; part < 2 && row; part++) {
+        yyjson_obj_iter it = yyjson_obj_iter_with(of[part]);
+        yyjson_val *key = NULL;
+        do {
+            key = yyjson_obj_iter_next(&it);
+            const char *name = key ? yyjson_get_str(key) : "one that no row has yet";
+            bool hidden = false;
+            for (int h = 0; part == 1 && hidden_keys[h]; h++) {
+                hidden = hidden || strcmp(name, hidden_keys[h]) == 0;
+            }
+            char *changed = ei_row_with(row, part == 1, name);
+            if (!changed || cbm_lsp_surface_same_declarations(row, changed) != hidden ||
+                cbm_lsp_surface_same_declarations(changed, row) != hidden) {
+                printf("  [%d/row] %s of the %s: %s\n", (int)lang, name,
+                       part ? "definition" : "row", hidden ? "counts" : "is hidden");
+                wrong++;
+            }
+            free(changed);
+        } while (key);
+    }
+    yyjson_doc_free(doc);
+    cbm_store_free_lsp_surfaces(rows, count);
+    cbm_free_result(result);
+    return wrong;
+}
+
+TEST(ei_py_rust_every_value_of_a_row_counts) {
+    static const char *const py_hidden[] = {"emb", "fd", "ty", NULL};
+    static const char *const rs_hidden[] = {"emb", "fd", "spt", "ret", NULL};
+    ASSERT_EQ(ei_every_value_counts(CBM_LANG_PYTHON, "a.py",
+                                    "from .base import Base\n\n\nclass E(Base):\n"
+                                    "    part: Base\n\n    def go(self, x: Base) -> Base:\n"
+                                    "        return x\n",
+                                    py_hidden),
+              0);
+    ASSERT_EQ(
+        ei_every_value_counts(CBM_LANG_RUST, "src/a.rs",
+                              "use crate::base::Base;\n\npub struct E {\n    pub part: Base,\n}\n"
+                              "\nimpl E {\n    pub fn go(&self, x: Base) -> Base {\n        x\n"
+                              "    }\n}\n",
+                              rs_hidden),
+        0);
     PASS();
 }
 
@@ -5899,6 +6677,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_py_name_guess_does_not_lead_into_tests);
     RUN_TEST(ei_py_name_guess_into_tests_keeps_the_route);
     RUN_TEST(ei_cpp_header_include_targets_header_file);
+    RUN_TEST(ei_c_include_takes_the_likely_copy);
 
     /* ── GREEN GUARDS — Scala package-aware resolution ── */
     RUN_TEST(ei_scala_package_imports_ignore_physical_layout);
@@ -5911,6 +6690,16 @@ SUITE(edge_imports) {
     RUN_TEST(ei_java_import_decides_among_same_named_calls_parallel);
     RUN_TEST(ei_own_members_go_before_imported_ones);
     RUN_TEST(ei_own_members_go_before_imported_ones_parallel);
+    RUN_TEST(ei_cpp_fields_bind_by_object_type);
+    RUN_TEST(ei_cpp_fields_bind_by_object_type_parallel);
+    RUN_TEST(ei_cpp_each_access_has_its_own_field);
+    RUN_TEST(ei_cpp_each_access_has_its_own_field_parallel);
+    RUN_TEST(ei_cpp_member_without_this_has_its_type);
+    RUN_TEST(ei_cpp_member_without_this_has_its_type_parallel);
+    RUN_TEST(ei_rust_named_fields_of_other_files);
+    RUN_TEST(ei_rust_named_fields_of_other_files_parallel);
+    RUN_TEST(ei_rust_fields_bind_by_object_type);
+    RUN_TEST(ei_rust_fields_bind_by_object_type_parallel);
     RUN_TEST(ei_import_reaches_whole_names);
     RUN_TEST(ei_import_reaches_whole_names_parallel);
     RUN_TEST(ei_kotlin_calls_follow_the_import);
@@ -5929,6 +6718,12 @@ SUITE(edge_imports) {
     RUN_TEST(ei_ts_every_value_of_a_row_counts);
     RUN_TEST(ei_ts_field_types_follow_an_update_however_they_are_found);
     RUN_TEST(ei_ts_every_change_that_importers_see_counts);
+    RUN_TEST(ei_py_every_change_that_importers_see_counts);
+    RUN_TEST(ei_rust_every_change_that_importers_see_counts);
+    RUN_TEST(ei_py_types_through_a_module_count_as_written);
+    RUN_TEST(ei_py_edits_that_only_the_declared_text_shows);
+    RUN_TEST(ei_py_edits_the_old_rule_passed_stay_body_edits);
+    RUN_TEST(ei_py_rust_every_value_of_a_row_counts);
     RUN_TEST(ei_typescript_long_reexport_names_keep_whole_properties);
 
     /* ── RED REPRODUCTIONS — Rust (expected to FAIL until pipeline fixed) ── */

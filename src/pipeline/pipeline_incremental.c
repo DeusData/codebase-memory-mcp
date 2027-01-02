@@ -1376,9 +1376,8 @@ static void free_mode_skipped(cbm_file_hash_t *ms, int count) {
  *   - Only edges whose target is in a changed file and whose source is NOT
  *     are snapshotted; edges out of a changed file are regenerated when that
  *     file is re-resolved.
- *   - Edge types recomputed wholesale by post-passes (SIMILAR_TO,
- *     SEMANTICALLY_RELATED) are skipped — re-linking a stale snapshot could
- *     add edges a full reindex would not produce.
+ *   - SIMILAR_TO and SEMANTICALLY_RELATED are skipped — re-linking a stale
+ *     snapshot could add edges a full reindex would not produce.
  *   - cbm_gbuf_insert_edge dedups, so re-linking an edge the resolver already
  *     recreated is a harmless no-op.
  *   - A target whose qualified_name no longer exists (symbol deleted or
@@ -1398,8 +1397,10 @@ typedef struct {
  * full reindex (re)computes them via a pass whose result can differ from the
  * snapshot — restoring a stale copy could leave wrong properties or even an
  * edge a full reindex would not produce:
- *   - SIMILAR_TO / SEMANTICALLY_RELATED: rebuilt wholesale by the incremental
- *     post-passes (similarity / semantic_edges) over a drifting corpus.
+ *   - SIMILAR_TO: made again for the whole project, here by the post-pass, after
+ *     a closure repair from the stored fingerprints.
+ *   - SEMANTICALLY_RELATED: made again by the post-pass; a closure repair keeps
+ *     those of unchanged functions (cbm_delta_related_relink).
  *   - FILE_CHANGES_WITH (git-history coupling): produced only by the
  *     full-pipeline githistory pass, which does NOT run during incremental;
  *     it remains a known incremental limitation rather than something to
@@ -1635,6 +1636,9 @@ static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
                    cbm_registry_test_double_path(node->file_path);
     cbm_registry_add_lang_in_module(seed->registry, node->name, node->qualified_name, node->label,
                                     lang, prefix_len, is_test);
+    if (cbm_node_props_shared_member(node->properties_json)) {
+        cbm_registry_note_shared_member(seed->registry, node->qualified_name);
+    }
     if (node->properties_json) {
         const char *mask = strstr(node->properties_json, "\"param_default_mask\":\"");
         const char *count = strstr(node->properties_json, "\"selector_param_count\":");
@@ -2630,7 +2634,11 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
  * PROXY buffer — cbm_delta_preseed fills it with id/label/name/qn/file_path
  * and no project-wide edges, so an in-memory score there would read a
  * near-zero in-degree and cbm_delta_patch would persist it. That route scores
- * in SQL instead, after the patch; see cbm_pipeline_importance_recompute_store. */
+ * in SQL instead, after the patch; see cbm_pipeline_importance_recompute_store.
+ * The same buffer knows neither the fingerprints nor the words of the unchanged
+ * functions, so it makes no SIMILAR_TO and no SEMANTICALLY_RELATED edge either:
+ * the first are made again from the stored fingerprints, the others kept
+ * (cbm_pipeline_similarity_recompute_store, cbm_delta_related_relink). */
 static int run_postpasses(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_files, int ci,
                           const char *project, bool score_importance) {
     struct timespec t;
@@ -2695,7 +2703,8 @@ static int run_postpasses(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_file
     /* SIMILAR_TO + SEMANTICALLY_RELATED edges only in moderate/full modes.
      * Fast mode runs the semantic pass only for doc -> code candidates
      * (doc_candidates explicitly on), doc-only: no edges. */
-    if (ctx->mode <= CBM_MODE_MODERATE) {
+    bool whole_graph = score_importance;
+    if (ctx->mode <= CBM_MODE_MODERATE && whole_graph) {
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
         rc = cbm_pipeline_pass_similarity(ctx);
         cbm_log_info("pass.timing", "pass", "incr_similarity", "elapsed_ms",
@@ -2706,6 +2715,7 @@ static int run_postpasses(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_file
     }
     if (ctx->mode <= CBM_MODE_MODERATE || cbm_pipeline_doc_candidates_enabled(ctx->pipeline)) {
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+        ctx->keep_related_edges = !whole_graph;
         rc = cbm_pipeline_pass_semantic_edges(ctx);
         cbm_log_info("pass.timing", "pass", "incr_semantic_edges", "elapsed_ms",
                      itoa_buf((int)elapsed_ms(t)));
@@ -2799,6 +2809,10 @@ static void *rehydrate_worker(void *arg) {
     for (int i = w->worker_id; i < w->row_count; i += w->worker_count) {
         CBMLSPDef *defs = NULL;
         int count = cbm_lsp_surface_defs_from_json(w->arena, w->rows[i]->defs_json, &defs);
+        const bool in_source_file = cbm_pxc_is_c_source_file(w->rows[i]->rel_path);
+        for (int d = 0; d < count; d++) {
+            defs[d].in_source_file = in_source_file;
+        }
         w->row_defs[i] = defs;
         w->row_counts[i] = count;
     }
@@ -3743,15 +3757,17 @@ static const char *closure_stem_mark_decline(const char *project, const cbm_file
 }
 
 /* A Python file whose namespace metadata changed, or is unreadable, declines
- * the closure before any hash cutoff: its importers' bindings follow the
- * namespace order. A deleted file passes NULL for fresh_json. */
-static const char *closure_python_namespace_decline(const char *stored_json,
-                                                    const char *fresh_json) {
+ * the closure: its importers' bindings follow the namespace order. Unreadable
+ * metadata declines before any hash cutoff; a change does not when the file
+ * keeps its declarations, since read alone its row lacks what the project
+ * resolved. A deleted file passes NULL for fresh_json. */
+static const char *closure_python_namespace_decline(const char *stored_json, const char *fresh_json,
+                                                    bool same_declarations) {
     int change = cbm_lsp_surface_python_change(stored_json, fresh_json);
     if (change < 0) {
         return "python_namespace_metadata_invalid";
     }
-    return change > 0 ? "python_namespace_changed" : NULL;
+    return change > 0 && !same_declarations ? "python_namespace_changed" : NULL;
 }
 
 /* A changed VB.NET file whose declared-type payload changed (a Field's or
@@ -3779,6 +3795,42 @@ static const CBMLSPDef *closure_next_csharp_type(const CBMLSPDef *defs, int coun
 
 static bool closure_same_text(const char *a, const char *b) {
     return strcmp(a ? a : "", b ? b : "") == 0;
+}
+
+/* Is the extension method `d` among the definitions from `*at` on, as it is? */
+static bool closure_has_csharp_extension(const CBMLSPDef *defs, int count, int *at,
+                                         const CBMLSPDef *d) {
+    while (*at < count) {
+        const CBMLSPDef *o = &defs[(*at)++];
+        bool same = o->is_extension && o->is_conditional == d->is_conditional &&
+                    closure_same_text(o->qualified_name, d->qualified_name) &&
+                    closure_same_text(o->extension_bound, d->extension_bound) &&
+                    closure_same_text(o->type_params, d->type_params) &&
+                    closure_same_text(o->usings, d->usings) &&
+                    o->signature_param_count == d->signature_param_count;
+        for (int i = 0; same && i < d->signature_param_count; i++) {
+            same = closure_same_text(o->signature_param_types ? o->signature_param_types[i] : NULL,
+                                     d->signature_param_types ? d->signature_param_types[i] : NULL);
+        }
+        if (same) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Does the file lack an extension method that it had? Where two fit a call alike it has
+ * no link into either file, so no dependent tells that the other one is right now. */
+static bool closure_csharp_extension_gone(const CBMLSPDef *stored, int stored_count,
+                                          const CBMLSPDef *fresh, int fresh_count) {
+    int at = 0;
+    for (int i = 0; i < stored_count; i++) {
+        if (stored[i].is_extension &&
+            !closure_has_csharp_extension(fresh, fresh_count, &at, &stored[i])) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* The same for C#: a call can go through a member without an edge into the file
@@ -3813,6 +3865,7 @@ static bool closure_csharp_types_decline(const char *rel_path, const char *store
                (!is->field_defs || closure_same_text(was->usings, is->usings)) &&
                closure_same_text(was->signature_param_marks, is->signature_param_marks);
     }
+    same = same && !closure_csharp_extension_gone(stored, stored_count, fresh, fresh_count);
     cbm_arena_destroy(&a);
     return !same;
 }
@@ -4634,12 +4687,20 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
             why = "missing_surface_row";
             break;
         }
-        why = closure_python_namespace_decline(stored_row->defs_json, fresh_row->defs_json);
+        /* Same declarations: a body or a comment. A Python file's namespace
+         * facts are part of the row the comparison holds equal, its bases and
+         * field types resolved by the project are not: read alone, its row
+         * differs from the stored one, and only an edit that changes what it
+         * declares counts as a namespace change. */
+        bool same_declarations =
+            strcmp(stored_row->surface_sha, fresh_row->surface_sha) == 0 ||
+            cbm_lsp_surface_same_declarations(stored_row->defs_json, fresh_row->defs_json);
+        why = closure_python_namespace_decline(stored_row->defs_json, fresh_row->defs_json,
+                                               same_declarations);
         if (why) {
             break;
         }
-        if (strcmp(stored_row->surface_sha, fresh_row->surface_sha) == 0 ||
-            cbm_lsp_surface_same_declarations(stored_row->defs_json, fresh_row->defs_json)) {
+        if (same_declarations) {
             /* body edit: the file re-resolves, and of the others only the
              * documents bound to its lines (below) */
             body_targets[body_target_count++] = changed_paths[i];
@@ -4649,6 +4710,10 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         if (surface_added_names(stored_row->defs_json, fresh_row->defs_json, &added) != 0 ||
             added) {
             why = "added_definition_names";
+        } else if (cbm_lsp_surface_key_changed(stored_row->defs_json, fresh_row->defs_json,
+                                               "shared") != 0) {
+            /* A call that was refused has no edge that leads to its file. */
+            why = "shared_members_changed";
         } else if (!doc_scope_repairable(stored_row->defs_json, fresh_row->defs_json,
                                          removed_names)) {
             why = "doc_scope_changed";
@@ -4685,8 +4750,12 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
     bool gone_scope_changed = false; /* a deleted file takes its declarations along */
     for (int i = 0; i < n_deleted && !why; i++) {
         const cbm_lsp_surface_row_t *gone = cbm_ht_get(rows_by_path, changed_paths[n_changed + i]);
-        why = closure_python_namespace_decline(gone ? gone->defs_json : NULL, NULL);
+        why = closure_python_namespace_decline(gone ? gone->defs_json : NULL, NULL, false);
         if (why) {
+            break;
+        }
+        if (gone && cbm_lsp_surface_key_changed(gone->defs_json, "{}", "shared") != 0) {
+            why = "shared_members_changed";
             break;
         }
         dep_targets[dep_target_count++] = changed_paths[n_changed + i];
@@ -4705,6 +4774,9 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
     if (!why && identity_count > 0) {
         why = cbm_lsp_surface_identity_decline(identity_old, identity_new, identity_count,
                                                plan->stored_rows, plan->stored_count, NULL);
+    }
+    if (!why && identity_count > 0) {
+        why = cbm_lsp_surface_php_property_decline(identity_old, identity_new, identity_count);
     }
 
     /* A body edit keeps a file's names but moves its lines: a document that
@@ -4989,6 +5061,8 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_store_t *staging = NULL;
     cbm_delta_saved_edge_t *snapshot = NULL;
     int snapshot_count = 0;
+    cbm_delta_related_t *related = NULL;
+    int related_count = 0;
     cbm_delta_handlers_t handlers = {0};
     cbm_gbuf_t *gbuf = NULL;
     cbm_registry_t *registry = NULL;
@@ -5059,8 +5133,14 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_log_info("delta.purge.start", "files", itoa_buf(ci), "deleted", itoa_buf(deleted_count));
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     if (cbm_delta_unlink_handlers(staging, project, purge_paths, purge_count, &handlers) != 0 ||
+        cbm_delta_release_routes(staging, project, purge_paths, purge_count) != 0 ||
         cbm_delta_snapshot_inbound(staging, project, purge_paths, purge_count, &snapshot,
                                    &snapshot_count) != 0) {
+        goto out;
+    }
+    related_count = cbm_delta_related_snapshot(staging, project, purge_paths, purge_count,
+                                               &decl_arena, &related);
+    if (related_count < 0) {
         goto out;
     }
     if (cbm_delta_purge(staging, project, purge_paths, purge_count) != 0) {
@@ -5355,6 +5435,9 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
                                         CBM_ENVJOIN_EDGE_SOURCE) < 0) {
         goto out;
     }
+    /* The files of the Routes this run made, before the patch writes them and
+     * their full-text rows; the patched graph has the last word below. */
+    cbm_pipeline_attribute_routes(gbuf);
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     if (cbm_delta_patch(staging, project, gbuf, max_db_id, snapshot, snapshot_count) != 0) {
         goto out;
@@ -5374,7 +5457,8 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         cbm_delta_drop_unreferenced(staging, project, "Image", DK_IMAGE_EDGES) < 0 ||
         cbm_delta_unlink_grpc_short_routes(staging, project) < 0 ||
         cbm_delta_drop_edgeless(staging, project, "Route") < 0 ||
-        cbm_delta_link_grpc_short_routes(staging, project) < 0) {
+        cbm_delta_link_grpc_short_routes(staging, project) < 0 ||
+        cbm_delta_attribute_routes(staging, project) < 0) {
         goto out;
     }
 
@@ -5393,6 +5477,19 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     }
     cbm_log_info("pass.timing", "pass", "delta_data_flows", "elapsed_ms",
                  itoa_buf((int)elapsed_ms(t)));
+
+    /* The edges between similar functions: only the patched graph holds the
+     * fingerprints of all of them. A fast index has none. */
+    if (ctx.mode <= CBM_MODE_MODERATE) {
+        cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+        if (cbm_pipeline_similarity_recompute_store(staging, project) < 0 ||
+            cbm_delta_related_relink(staging, project, related, related_count) < 0) {
+            cbm_log_error("delta.err", "phase", "similarity");
+            goto out;
+        }
+        cbm_log_info("pass.timing", "pass", "delta_similarity", "elapsed_ms",
+                     itoa_buf((int)elapsed_ms(t)));
+    }
 
     /* Importance, in SQL, over the now-complete staging graph. This is the
      * FIRST point on this route where the whole project is queryable: the
@@ -6104,6 +6201,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
             for (int i = 0; i < deleted_count; i++) {
                 purge_paths[ci + i] = deleted[i];
             }
+            cbm_pipeline_release_routes(existing, purge_paths, purge_total);
             purged = cbm_gbuf_delete_by_files(existing, purge_paths, purge_total) >= 0;
             cbm_free(CBM_MEM_CLASS_OTHER, purge_paths);
             if (purged) {
@@ -6370,6 +6468,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     cbm_log_info("incremental.edge_relink", "relinked", itoa_buf(relinked), "captured",
                  itoa_buf(edge_cap.count), "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
     incr_free_edge_capture(&edge_cap);
+    cbm_pipeline_attribute_routes(existing);
 
     /* DATA_FLOWS with an end in a re-parsed file, which the purge dropped
      * (cbm_delta_data_flows on the closure route); this buffer holds the

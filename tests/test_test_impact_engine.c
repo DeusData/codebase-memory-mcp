@@ -1233,6 +1233,54 @@ TEST(test_impact_engine_parse_gaps_name_only_reached_functions) {
     PASS();
 }
 
+/* A suite whose one test calls a helper that uses `macro`, a macro of
+ * src/limits.c, only on a line the parser cannot read. */
+static void tie_macro_gap_suite(char *out, size_t cap, const char *suite, const char *macro) {
+    snprintf(out, cap,
+             "#include \"../src/limits.c\"\n"
+             "static int %s_helper(void) {\n"
+             "    int x = 0;\n"
+             "    x = (%s ;\n"
+             "    return x;\n"
+             "}\n"
+             "TEST(%s_calls) {\n"
+             "    return %s_helper();\n"
+             "}\n"
+             "SUITE(%s) {\n"
+             "    RUN_TEST(%s_calls);\n"
+             "}\n",
+             suite, macro, suite, suite, suite, suite);
+}
+
+/* A macro's qualified name ends in a fence (`<module>.LIB_LIMIT#macro`) that no
+ * source line spells: a gap names the macro by its written name. A gap that
+ * names another macro of the same file reaches nothing. */
+TEST(test_impact_engine_parse_gaps_name_a_reached_macro) {
+    static const char limits[] = "#define LIB_LIMIT 3\n#define LIB_OTHER 4\n";
+    static const char changed[] = "#define LIB_LIMIT 5\n#define LIB_OTHER 4\n";
+    char beta[512];
+    char gamma[512];
+    tie_macro_gap_suite(beta, sizeof(beta), "beta", "LIB_LIMIT");
+    tie_macro_gap_suite(gamma, sizeof(gamma), "gamma", "LIB_OTHER");
+    const char *const files[] = {"tests/test_main.c",  tie_gaps_main, "tests/test_beta.c", beta,
+                                 "tests/test_gamma.c", gamma,         "src/limits.c",      limits};
+    tie_fixture_t fx;
+    ASSERT_TRUE(tie_open_files(&fx, files, 4));
+    ASSERT_TRUE(tie_write(&fx, "src/limits.c", changed));
+    ASSERT_TRUE(tie_commit(&fx, "change LIB_LIMIT"));
+    char *json = tie_answer(&fx);
+    ASSERT_NOT_NULL(json);
+    bool want = tie_suite_has(json, "beta", "STATIC") && !tie_suite_has(json, "gamma", "STATIC");
+    if (!want) {
+        printf("  note: %s\n  %.2400s\n", tie_last_note, json);
+    }
+    ASSERT_TRUE(tie_suite_has(json, "beta", "STATIC"));
+    ASSERT_FALSE(tie_suite_has(json, "gamma", "STATIC"));
+    free(json);
+    tie_close(&fx);
+    PASS();
+}
+
 /* The base commit's object id, read from the branch ref (never packed here). */
 static bool tie_base_sha(tie_fixture_t *fx, char sha[65]) {
     char path[1200];
@@ -1566,6 +1614,7 @@ SUITE(test_impact_engine) {
     RUN_TEST(test_impact_engine_role_started_by_a_role_selects_its_spawners);
     RUN_TEST(test_impact_engine_parse_gaps_reach_what_they_name);
     RUN_TEST(test_impact_engine_parse_gaps_name_only_reached_functions);
+    RUN_TEST(test_impact_engine_parse_gaps_name_a_reached_macro);
     RUN_TEST(test_impact_engine_admitted_coverage_narrows_only_when_verified);
     RUN_TEST(test_impact_engine_coverage_reaches_unmapped_code_through_mapped_callers);
 }

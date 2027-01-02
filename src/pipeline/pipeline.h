@@ -431,6 +431,14 @@ bool cbm_def_props_typed_only(const char *const *extra_props);
 /* The stored-node twin, for the incremental registry seeds. Pure. */
 bool cbm_node_props_typed_only(const char *properties_json);
 
+/* A definition or node with CBM_PROP_SHARED_MEMBER (cbm.h) is registered like any
+ * other and noted here. A name rule's answer that it is, by the mark of the node in
+ * `graph`, is refused. */
+void cbm_registry_note_shared_member(cbm_registry_t *r, const char *qualified_name);
+bool cbm_registry_is_shared_member(const cbm_registry_t *r, const cbm_gbuf_t *graph,
+                                   const char *qualified_name);
+bool cbm_node_props_shared_member(const char *properties_json);
+
 /* The same two for a member signature (`generated: signature`). Pure. */
 bool cbm_def_props_signature(const char *const *extra_props);
 bool cbm_node_props_signature(const char *properties_json);
@@ -562,10 +570,11 @@ bool cbm_fsharp_suppress_dotnet_member(bool enabled, const char *callee_name, co
 
 /* The answer's label proves another kind than the call's syntax can name (a
  * CBMCallForm): a Method or Field for `f()`, a Function for `$x->m()` and `X::m()` in
- * PHP. False for every other label and for a call without a form. Asked of the name
- * chain's answers only, never of an engine's. Both resolvers MUST apply it the same
- * way, and look the label up only for a call that has a form. */
-bool cbm_call_names_other_kind(uint8_t call_form, const char *target_label);
+ * PHP, a Function or Field for `x.f()` and `T::f()` in Rust. False for every other label,
+ * for a call without a form, and where the project shows that a path in Rust leads through
+ * a type in lower case or a module in upper case. Asked of the name chain's answers only,
+ * never of an engine's. Both resolvers MUST apply it the same way. */
+bool cbm_call_names_other_kind(const cbm_registry_t *r, const CBMCall *call, const char *target_qn);
 
 /* After an LSP answer that named the caller itself: true when the name
  * chain's answer (its strategy) is explained by an import, a qualified path,
@@ -602,6 +611,10 @@ bool cbm_weak_member_unique_name_exempt(bool is_python, bool receiver_is_self_at
  * cannot diverge. Pure; unit-tested in test_registry.c. */
 bool cbm_suppress_weak_local_binding_call(bool enabled, bool callee_is_locally_bound,
                                           const char *strategy);
+
+/* An element read `level(i)` of a local, in a language that indexes with
+ * parentheses (cbm_lang_indexes_with_parens): never a call. */
+bool cbm_suppress_paren_index_call(CBMLanguage lang, bool callee_is_locally_bound);
 /* The languages whose CBMCall.callee_is_locally_bound the guard reads: Python
  * (a parameter) and JS/TS/TSX/ArkTS (a parameter, or a local that names no
  * definition). Dart sets the flag for its site hook only. Pure; unit-tested in
@@ -713,6 +726,15 @@ bool cbm_vb6_same_file_ref(CBMLanguage caller_lang, const char *caller_rel,
  * which every `.h` is parsed as) legitimately reference their own members
  * bare inside method bodies. Pure; unit-tested in test_registry.c. */
 bool cbm_suppress_bare_field_ref(CBMLanguage lang, bool is_member_access, const char *target_label);
+
+/* False when `type_text`, the declared type of a C++ data member, says that
+ * the member cannot be a function: a number, or a class template such as
+ * `Array1D<double>`. `grid(i)` on such a member reads an element through
+ * operator(), as VB indexing does; it does not call the member. True for a
+ * function pointer, for `std::function<...>` and its kin, and for a plain type
+ * name, `Traits<T>::Callback` among them, which may be a typedef of either. Pure; unit-tested in
+ * test_registry.c. */
+bool cbm_cpp_field_type_callable(const char *type_text);
 
 /* What to do with a call whose registry resolution landed on a Field node.
  * Pure; unit-tested in test_registry.c. */
@@ -831,6 +853,19 @@ int cbm_registry_find_by_name(const cbm_registry_t *r, const char *name, const c
                               int *count);
 
 bool cbm_registry_has_type_named(const cbm_registry_t *r, const char *name);
+
+/* Whether a method that no PHP class named `class_name` declares can only come
+ * from outside the project: every such class extends a class the project does
+ * not have (an Eloquent model), or there is none. A class with a project
+ * parent, or with no parent at all, answers false, and so does a name in lower
+ * case that no class has. The answer is one for all methods. */
+bool cbm_registry_php_class_outside(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                    const char *class_name);
+
+/* Whether a PHP type named `class_name` declares the method. Looked up by the
+ * method's name, so many classes of one name cost nothing. */
+bool cbm_registry_php_class_declares(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                     const char *class_name, const char *method);
 
 /* Return total number of entries. */
 int cbm_registry_size(const cbm_registry_t *r);
