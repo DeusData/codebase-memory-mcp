@@ -686,10 +686,18 @@ static const char *go_field_unowned_names(CBMArena *arena, const cbm_go_field_fu
     char *names = cbm_arena_alloc(arena, size);
     char *at = names;
     for (int i = from; names && i < to; i++) {
-        if (cbm_ht_get(held, f->rows[i].field)) {
-            at += snprintf(at, size - (size_t)(at - names), "%s\"%s\"", at > names ? "," : "",
-                           f->rows[i].field);
+        const char *name = f->rows[i].field;
+        const size_t len = strlen(name);
+        if (!cbm_ht_get(held, name)) {
+            continue;
         }
+        if (at > names) {
+            *at++ = ',';
+        }
+        *at++ = '"';
+        memcpy(at, name, len);
+        at += len;
+        *at++ = '"';
     }
     if (names) {
         *at = '\0';
