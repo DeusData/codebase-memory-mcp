@@ -1116,6 +1116,53 @@ TEST(rubylsp_block_param_shadows_local) {
     PASS();
 }
 
+/* `rescue Error => e` and `for a in xs` rebind an existing local, so a
+ * constructor type given to it earlier no longer holds afterwards. */
+TEST(rubylsp_rescue_and_for_rebind_local) {
+    const char *src = "class Foo\n"
+                      "  def bar\n"
+                      "    1\n"
+                      "  end\n"
+                      "end\n"
+                      "class Worker\n"
+                      "  def rescued\n"
+                      "    e = Foo.new\n"
+                      "    begin\n"
+                      "      work\n"
+                      "    rescue StandardError => e\n"
+                      "      e.bar\n"
+                      "    end\n"
+                      "  end\n"
+                      "  def looped(xs)\n"
+                      "    a = Foo.new\n"
+                      "    for a in xs\n"
+                      "      a.bar\n"
+                      "    end\n"
+                      "  end\n"
+                      "  def looped_multi(xs)\n"
+                      "    a = Foo.new\n"
+                      "    for a, b in xs\n"
+                      "      a.bar\n"
+                      "    end\n"
+                      "  end\n"
+                      "  def kept\n"
+                      "    a = Foo.new\n"
+                      "    a.bar\n"
+                      "  end\n"
+                      "end\n";
+    CBMFileResult *r = extract_ruby(src);
+    ASSERT(r);
+    if (find_resolved(r, "Worker.rescued", "Foo.bar") >= 0 ||
+        find_resolved(r, "Worker.looped", "Foo.bar") >= 0 ||
+        count_resolved_exact(r, "test.main.Worker.kept", "test.main.Foo.bar") != 1)
+        dump_resolved(r);
+    ASSERT(find_resolved(r, "Worker.rescued", "Foo.bar") < 0);
+    ASSERT(find_resolved(r, "Worker.looped", "Foo.bar") < 0);
+    ASSERT(count_resolved_exact(r, "test.main.Worker.kept", "test.main.Foo.bar") == 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Reassigning a typed local to anything the resolver cannot type must drop
  * the old type. `a = Foo.new; a = x; a.bar` is NOT a call on Foo. Covers
  * plain reassignment, multiple assignment, `||=` and other compound forms. */
@@ -2522,6 +2569,7 @@ void suite_ruby_lsp(void) {
     RUN_TEST(rubylsp_def_is_scope_gate);
     RUN_TEST(rubylsp_block_param_shadows_local);
     RUN_TEST(rubylsp_untyped_reassignment_drops_type);
+    RUN_TEST(rubylsp_rescue_and_for_rebind_local);
     RUN_TEST(rubylsp_send_no_edge);
     RUN_TEST(rubylsp_dynamic_dispatch_family_no_edge);
     RUN_TEST(rubylsp_self_rebinding_blocks_no_edge);
