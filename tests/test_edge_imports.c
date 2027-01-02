@@ -2025,6 +2025,76 @@ TEST(ei_py_name_guess_does_not_lead_into_tests) {
     PASS();
 }
 
+/* `self.order.keep_order()` calls what the object has. A function of a module is
+ * that only if somebody put it, or its module, there, and then the file names
+ * one of the two: by an import in any form, or because the function is its own.
+ * A method is found by its name as before. */
+TEST(ei_py_self_call_reaches_a_function_the_file_names) {
+    static const EILangFile files[] = {
+        {"shop/__init__.py", ""},
+        {"shop/views.py", "def keep_order(request):\n    return request\n"},
+        {"shop/models.py", "from vendor import Model\n\n\n"
+                           "class Order(Model):\n    def finish(self):\n"
+                           "        self.keep_order()\n\n    def mark_paid(self):\n"
+                           "        return 1\n"},
+        {"shop/desk.py", "from shop.models import Order\n\n\n"
+                         "class Desk:\n    def prepare(self, order):\n"
+                         "        self.order = order\n\n"
+                         "    def close(self):\n        self.order.keep_order()\n\n"
+                         "    def settle(self):\n        self.order.mark_paid()\n"},
+        {"shop/courier.py", "def call_courier(order):\n    return order\n"},
+        {"shop/depot/__init__.py", "def pack_box(order):\n    return order\n"},
+        {"shop/by_module.py", "from shop import courier\n\n\n"
+                              "class ByModule:\n    tools = courier\n\n"
+                              "    def from_body(self):\n        self.tools.call_courier(1)\n\n\n"
+                              "class InInit:\n    def __init__(self):\n"
+                              "        self.tools = courier\n\n"
+                              "    def from_init(self):\n        self.tools.call_courier(1)\n\n\n"
+                              "class Given:\n    def __init__(self, tools):\n"
+                              "        self.tools = tools\n\n"
+                              "    def from_argument(self):\n"
+                              "        self.tools.call_courier(1)\n\n\n"
+                              "GIVEN = Given(courier)\n"},
+        {"shop/by_alias.py", "from shop import courier as api\n\n\n"
+                             "class ByAlias:\n    tools = api\n\n"
+                             "    def from_alias(self):\n        self.tools.call_courier(1)\n"},
+        {"shop/by_path.py", "import shop.courier as api\n\n\n"
+                            "class ByPath:\n    tools = api\n\n"
+                            "    def from_path(self):\n        self.tools.call_courier(1)\n"},
+        {"shop/by_package.py", "from shop import depot\n\n\n"
+                               "class ByPackage:\n    tools = depot\n\n"
+                               "    def from_package(self):\n        self.tools.pack_box(1)\n"},
+        {"shop/by_function.py",
+         "from shop.courier import call_courier\n\n\n"
+         "class Hooks:\n    call_courier = call_courier\n\n\n"
+         "class ByHooks:\n    def __init__(self):\n        self.hooks = Hooks()\n\n"
+         "    def from_hooks(self):\n        self.hooks.call_courier()\n\n\n"
+         "class Patched:\n    def from_patch(self):\n        self.call_courier()\n\n\n"
+         "Patched.call_courier = call_courier\n"},
+        {"shop/by_own.py", "def weigh_box(order):\n    return order\n\n\n"
+                           "class ByOwn:\n    def from_own(self):\n"
+                           "        self.scale.weigh_box()\n\n\n"
+                           "class Scale:\n    weigh_box = weigh_box\n"}};
+    static const EIPkgCall want[] = {{"finish", NULL},
+                                     {"close", NULL},
+                                     {"settle", ".Order.mark_paid"},
+                                     {"from_body", ".courier.call_courier"},
+                                     {"from_init", ".courier.call_courier"},
+                                     {"from_argument", ".courier.call_courier"},
+                                     {"from_alias", ".courier.call_courier"},
+                                     {"from_path", ".courier.call_courier"},
+                                     {"from_package", ".depot.pack_box"},
+                                     {"from_hooks", ".courier.call_courier"},
+                                     {"from_patch", ".courier.call_courier"},
+                                     {"from_own", ".by_own.weigh_box"}};
+    enum { FILES = sizeof(files) / sizeof(files[0]), WANTS = sizeof(want) / sizeof(want[0]) };
+    bool seq = ei_pkgcall_case("self call", files, FILES, want, WANTS, 0);
+    bool par = ei_pkgcall_case("self call", files, FILES, want, WANTS, EI_PKGCALL_PAD);
+    ASSERT_TRUE(seq);
+    ASSERT_TRUE(par);
+    PASS();
+}
+
 /* The refused guess takes only its CALLS edge: a request built by an outside
  * library still names its Route. The parallel route alone reads a URL that is
  * not the first argument. */
@@ -5897,6 +5967,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_py_external_base_never_inherits_project_class);
     RUN_TEST(ei_import_aliases_and_lists_lead_where_they_say);
     RUN_TEST(ei_py_name_guess_does_not_lead_into_tests);
+    RUN_TEST(ei_py_self_call_reaches_a_function_the_file_names);
     RUN_TEST(ei_py_name_guess_into_tests_keeps_the_route);
     RUN_TEST(ei_cpp_header_include_targets_header_file);
 
