@@ -1450,6 +1450,9 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
      * Go struct or a Python class serves (CBM_PROP_GRPC_SERVES): a re-parsed
      * file's methods get their HANDLES by it (create_grpc_handles).
      *
+     * And the imports of a Python module that may have no edge
+     * (CBM_PROP_IMPORT_PATHS): a re-resolved call follows a name through them.
+     *
      * And the type of a Go field that may hold an HTTP handler: a re-resolved
      * route finds its handler by it (go_handler_field). */
     sqlite3_stmt *stmt = NULL;
@@ -1484,6 +1487,9 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
             " json_extract(properties, '$." CBM_PROP_GRPC_SERVES "'))"
             " WHEN instr(properties, '\"base_classes\"') > 0"
             " THEN json_object('base_classes', json_extract(properties, '$.base_classes'))"
+            " WHEN label = 'Module' AND instr(properties, '\"" CBM_PROP_IMPORT_PATHS "\"') > 0"
+            " THEN json_object('" CBM_PROP_IMPORT_PATHS "',"
+            " json_extract(properties, '$." CBM_PROP_IMPORT_PATHS "'))"
             " WHEN label IN ('Field','Variable','Property') AND file_path LIKE '%.vb'"
             " AND instr(properties, '\"return_type\"') > 0"
             " THEN json_object('return_type', json_extract(properties, '$.return_type'),"

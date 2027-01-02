@@ -2142,6 +2142,47 @@ TEST(ei_py_import_of_the_project_after_an_update) {
     PASS();
 }
 
+/* Only the caller changes. The modules in between are not read again: their edges
+ * and the list of their imports come from the store, where the import of a name that
+ * a package hands on leads to the class already. */
+TEST(ei_py_import_of_the_project_after_an_edit_of_the_caller) {
+#define EI_CALLER                                                     \
+    "from shop import mid, wild\nfrom shop.config import hooks\n\n\n" \
+    "def handed_on():\n    mid.Repo.strip_it()\n\n\n"                 \
+    "def alias():\n    mid.Crew.strip_it()\n\n\n"                     \
+    "def by_star():\n    wild.strip_it(1)\n\n\n"                      \
+    "def value_knows():\n    hooks.call_back()\n"
+    static const EILangFile files[] = {
+        {"shop/__init__.py", ""},
+        {"shop/more.py", "def strip_it(text):\n    return text\n"},
+        {"shop/tools.py", "def call_back(text):\n    return text\n"},
+        {"shop/config.py", "from .tools import call_back\n\nhooks = [call_back]\n"},
+        {"shop/wild.py", "from vendored import *\n"},
+        {"shop/impl.py", "from outside import Base\n\n\nclass Repo(Base):\n    pass\n\n\n"
+                         "class Team(Base):\n    pass\n"},
+        {"shop/star/__init__.py", "from shop.impl import *\n"},
+        {"shop/mid.py", "from shop.star import Repo\nfrom shop.star import Team as Crew\n"},
+        {"shop/app.py", EI_CALLER}};
+    static const EILangFile edit = {"shop/app.py", EI_CALLER "    return 1\n"};
+#undef EI_CALLER
+    static const EIPkgCall want[] = {{"handed_on", NULL},
+                                     {"alias", NULL},
+                                     {"by_star", ".more.strip_it"},
+                                     {"value_knows", ".tools.call_back"}};
+    enum { WANTS = sizeof(want) / sizeof(want[0]) };
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, sizeof(files) / sizeof(files[0]));
+    ASSERT_NOT_NULL(store);
+    bool full = ei_pkgcall_right(store, lp.project, "full", 0, want, WANTS);
+    store = ei_rewrite_and_reindex(&lp, store, &edit);
+    ASSERT_NOT_NULL(store);
+    bool update = ei_pkgcall_right(store, lp.project, "caller edited", 0, want, WANTS);
+    ei_cleanup(&lp, store);
+    ASSERT_TRUE(full);
+    ASSERT_TRUE(update);
+    PASS();
+}
+
 /* The refused guess takes only its CALLS edge: a request built by an outside
  * library still names its Route. The parallel route alone reads a URL that is
  * not the first argument. */
@@ -6016,6 +6057,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_py_name_guess_does_not_lead_into_tests);
     RUN_TEST(ei_py_import_of_the_project_says_where_the_name_is);
     RUN_TEST(ei_py_import_of_the_project_after_an_update);
+    RUN_TEST(ei_py_import_of_the_project_after_an_edit_of_the_caller);
     RUN_TEST(ei_py_name_guess_into_tests_keeps_the_route);
     RUN_TEST(ei_cpp_header_include_targets_header_file);
 

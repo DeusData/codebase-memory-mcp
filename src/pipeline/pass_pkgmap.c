@@ -2219,6 +2219,7 @@ bool cbm_python_import_binding_contradicts(const CBMImportArray *imports, const 
 typedef struct {
     const cbm_gbuf_t *gbuf;
     const char *project;
+    const cbm_python_imports_t *answers;
     const cbm_gbuf_node_t *target;
 } py_import_walk_t;
 
@@ -2240,6 +2241,16 @@ static int python_file_imports(const py_import_walk_t *w, const char *rel_path,
                : 0;
 }
 
+static int64_t python_import_answer(const cbm_python_imports_t *t, int64_t edge_id);
+
+/* Where an IMPORTS edge leads once the calls are resolved: an update reads the
+ * edges of the unchanged files like that. */
+static const cbm_gbuf_node_t *python_import_end(const py_import_walk_t *w,
+                                                const cbm_gbuf_edge_t *edge) {
+    int64_t def_id = python_import_answer(w->answers, edge->id);
+    return cbm_gbuf_find_by_id(w->gbuf, def_id ? def_id : edge->target_id);
+}
+
 /* The node under which an import is stored in the file, when it is of `name`. */
 static const cbm_gbuf_node_t *python_import_of(const py_import_walk_t *w,
                                                const cbm_gbuf_edge_t *edge, const char *name,
@@ -2247,9 +2258,7 @@ static const cbm_gbuf_node_t *python_import_of(const py_import_walk_t *w,
     static const char key[] = "\"local_name\":\"";
     const char *at = edge->properties_json ? strstr(edge->properties_json, key) : NULL;
     at = at ? at + sizeof(key) - SKIP_ONE : NULL;
-    return at && strncmp(at, name, len) == 0 && at[len] == '"'
-               ? cbm_gbuf_find_by_id(w->gbuf, edge->target_id)
-               : NULL;
+    return at && strncmp(at, name, len) == 0 && at[len] == '"' ? python_import_end(w, edge) : NULL;
 }
 
 /* The last name of a node's QN is `name` (a package: its directory). */
@@ -2279,7 +2288,7 @@ static bool python_definition_may_lead(const py_import_walk_t *w, const cbm_gbuf
     const cbm_gbuf_edge_t **edges = NULL;
     int count = python_file_imports(w, node->file_path, &edges);
     for (int i = 0; i < count; i++) {
-        const cbm_gbuf_node_t *to = cbm_gbuf_find_by_id(w->gbuf, edges[i]->target_id);
+        const cbm_gbuf_node_t *to = python_import_end(w, edges[i]);
         if (to && to->file_path && strcmp(to->file_path, w->target->file_path) == 0) {
             return true;
         }
@@ -2396,11 +2405,10 @@ static bool python_import_may_lead(const py_import_walk_t *w, const cbm_gbuf_nod
         if (!to) {
             continue;
         }
-        /* an edge to another name: a module under an alias, or the one that
-         * hands the name on */
-        bool other = !python_node_named(to, rest, len);
-        if ((other && (!to->label || !python_node_is_module(to) ||
-                       python_import_may_lead(w, to, rest, depth + SKIP_ONE))) ||
+        /* a module of another name: under an alias, or the one that hands the
+         * name on */
+        bool other = !to->label || (python_node_is_module(to) && !python_node_named(to, rest, len));
+        if ((other && python_import_may_lead(w, to, rest, depth + SKIP_ONE)) ||
             python_import_may_lead(w, to, next, depth + SKIP_ONE)) {
             return true;
         }
@@ -2417,16 +2425,17 @@ static bool python_import_may_lead(const py_import_walk_t *w, const cbm_gbuf_nod
     return cbm_gbuf_find_by_qn(w->gbuf, qn) || (next && strcmp(w->target->label, "Method") == 0);
 }
 
-bool cbm_python_import_leads_elsewhere(const CBMImportArray *imports, const char *callee_name,
-                                       const cbm_resolution_t *res, const cbm_gbuf_t *gbuf,
-                                       const char *project_name, const char *rel_path) {
+bool cbm_python_import_leads_elsewhere(const cbm_pipeline_ctx_t *ctx, const CBMImportArray *imports,
+                                       const char *callee_name, const cbm_resolution_t *res,
+                                       const char *rel_path) {
     bool guess = cbm_suppress_weak_import_bound_call(true, true, res->strategy) ||
                  (res->strategy && strcmp(res->strategy, "import_map_suffix") == 0);
     if (!guess) {
         return false;
     }
-    py_import_walk_t w = {.gbuf = gbuf, .project = project_name};
-    w.target = gbuf && res->qualified_name ? cbm_gbuf_find_by_qn(gbuf, res->qualified_name) : NULL;
+    py_import_walk_t w = {
+        .gbuf = ctx->gbuf, .project = ctx->project_name, .answers = ctx->python_imports};
+    w.target = res->qualified_name ? cbm_gbuf_find_by_qn(w.gbuf, res->qualified_name) : NULL;
     if (!imports || !callee_name || !rel_path || !w.target || !w.target->label ||
         !w.target->file_path) {
         return false;
@@ -2465,10 +2474,9 @@ bool cbm_python_import_leads_elsewhere(const CBMImportArray *imports, const char
             }
             char names[CBM_SZ_1K];
             const char *called = rest;
-            if (!python_node_named(to, name, name_len)) {
+            if (python_node_is_module(to) && !python_node_named(to, name, name_len)) {
                 /* the edge leads to m, and x is a name in it */
-                if (!python_node_is_module(to) || from == from_end ||
-                    !python_node_named(to, from, (size_t)(from_end - from))) {
+                if (from == from_end || !python_node_named(to, from, (size_t)(from_end - from))) {
                     return false;
                 }
                 snprintf(names, sizeof(names), "%s%s%s", name, rest ? "." : "", rest ? rest : "");
@@ -5150,13 +5158,20 @@ typedef struct {
     int64_t source_id;
     int64_t target_id; /* the package or module */
     int64_t def_id;    /* what it hands on, 0: unknown */
+    int64_t edge_id;
     const char *member;
     const char *props; /* the edge's */
 } python_import_t;
 
+typedef struct {
+    int64_t edge_id;
+    int64_t def_id;
+} python_answer_t;
+
 struct cbm_python_imports {
     CBMArena arena;
     CBM_DYN_ARRAY(python_import_t) items;
+    CBM_DYN_ARRAY(python_answer_t) answers;       /* by edge_id */
     CBM_DYN_ARRAY(const cbm_gbuf_edge_t *) moved; /* the edges to take out */
 };
 
@@ -5171,6 +5186,7 @@ cbm_python_imports_t *cbm_python_imports_new(void) {
 void cbm_python_imports_free(cbm_python_imports_t *t) {
     if (t) {
         cbm_da_free(&t->items);
+        cbm_da_free(&t->answers);
         cbm_da_free(&t->moved);
         cbm_arena_destroy(&t->arena);
         cbm_free(CBM_MEM_CLASS_OTHER, t);
@@ -5189,7 +5205,7 @@ static bool last_segment_twice(const char *path) {
  * itself: its last segment is no name in there. */
 static void python_import_note(cbm_python_imports_t *t, const char *rel, const CBMImport *imp,
                                const cbm_gbuf_node_t *source, const cbm_gbuf_node_t *target,
-                               const char *props) {
+                               const char *props, int64_t edge_id) {
     if (!t || !target->label || !target->qualified_name ||
         (strcmp(target->label, "Folder") != 0 && strcmp(target->label, "Module") != 0) ||
         cbm_language_for_filename(path_basename(rel)) != CBM_LANG_PYTHON) {
@@ -5203,11 +5219,19 @@ static void python_import_note(cbm_python_imports_t *t, const char *rel, const C
     }
     python_import_t one = {.source_id = source->id,
                            .target_id = target->id,
+                           .edge_id = edge_id,
                            .member = cbm_arena_strdup(&t->arena, member),
                            .props = cbm_arena_strdup(&t->arena, props)};
     if (one.member && one.props) {
         cbm_da_push(&t->items, one);
     }
+}
+
+static int python_answer_cmp(const void *a, const void *b) {
+    const python_answer_t *x = a;
+    const python_answer_t *y = b;
+    int order = (x->edge_id > y->edge_id) - (x->edge_id < y->edge_id);
+    return order ? order : (x->def_id > y->def_id) - (x->def_id < y->def_id);
 }
 
 void cbm_python_imports_answer(const cbm_pipeline_ctx_t *ctx, const CBMTypeRegistry *reg) {
@@ -5226,8 +5250,31 @@ void cbm_python_imports_answer(const cbm_pipeline_ctx_t *ctx, const CBMTypeRegis
         if (def && import_targetable_label(def->label) && strcmp(def->label, "Module") != 0 &&
             strcmp(def->label, "File") != 0) {
             one->def_id = def->id;
+            python_answer_t answer = {one->edge_id, def->id};
+            cbm_da_push(&t->answers, answer);
         }
     }
+    if (t && t->answers.count > 0) {
+        qsort(t->answers.items, (size_t)t->answers.count, sizeof(*t->answers.items),
+              python_answer_cmp);
+    }
+}
+
+/* The definition that the import of an edge leads to by _answer, 0: unknown. */
+static int64_t python_import_answer(const cbm_python_imports_t *t, int64_t edge_id) {
+    int lo = 0;
+    int hi = t ? t->answers.count : 0;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / PAIR_LEN;
+        if (t->answers.items[mid].edge_id < edge_id) {
+            lo = mid + SKIP_ONE;
+        } else {
+            hi = mid;
+        }
+    }
+    return t && lo < t->answers.count && t->answers.items[lo].edge_id == edge_id
+               ? t->answers.items[lo].def_id
+               : 0;
 }
 
 void cbm_python_imports_apply(const cbm_pipeline_ctx_t *ctx) {
@@ -5274,8 +5321,10 @@ void cbm_pipeline_insert_import_edge(const cbm_pipeline_ctx_t *ctx, const char *
         import_props_write(props, size, imp, local, member);
     }
     /* Out of memory: the dependency alone, without its names. */
-    cbm_gbuf_insert_edge(ctx->gbuf, source->id, target->id, "IMPORTS", props ? props : "{}");
-    python_import_note(ctx->python_imports, rel, imp, source, target, props ? props : "{}");
+    int64_t edge_id =
+        cbm_gbuf_insert_edge(ctx->gbuf, source->id, target->id, "IMPORTS", props ? props : "{}");
+    python_import_note(ctx->python_imports, rel, imp, source, target, props ? props : "{}",
+                       edge_id);
     if (props != small) {
         cbm_free(CBM_MEM_CLASS_OTHER, props);
     }

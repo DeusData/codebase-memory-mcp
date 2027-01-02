@@ -4449,8 +4449,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                                    rc->project_name, rel)) ||
             /* MUST match pass_calls.c exactly. */
             (lang == CBM_LANG_PYTHON &&
-             cbm_python_import_leads_elsewhere(&result->imports, call->callee_name, &res,
-                                               rc->main_gbuf, rc->project_name, rel)) ||
+             cbm_python_import_leads_elsewhere(rc->pctx, &result->imports, call->callee_name, &res,
+                                               rel)) ||
             /* MUST match pass_calls.c exactly. */
             (lang == CBM_LANG_PYTHON &&
              cbm_pipeline_python_module_has_no_method(&lsp_index, &result->resolved_calls, call,
@@ -5933,6 +5933,8 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
     cbm_scale_end(&rc.scale);
     CBM_PROF_END_N("parallel_resolve", "1_dispatch_workers_parallel", t_resolve_dispatch,
                    file_count);
+    /* The workers read them (pipeline_incremental.c, incr_load_python_imports). */
+    cbm_gbuf_drop_standin_edges(ctx->gbuf);
     for (int i = 0; i < file_count; i++) {
         if (lsp_failures[i] && ctx->pipeline)
             cbm_pipeline_add_file_error(ctx->pipeline, files[i].rel_path, lsp_failures[i],

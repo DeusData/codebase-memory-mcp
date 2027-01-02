@@ -1482,9 +1482,9 @@ bool cbm_python_import_binding_contradicts(const CBMImportArray *imports, const 
  * tell, and for a method called on a value, which the value's type decides.
  * cbm_python_import_binding_contradicts judges the imports the project does not
  * hold. */
-bool cbm_python_import_leads_elsewhere(const CBMImportArray *imports, const char *callee_name,
-                                       const cbm_resolution_t *res, const cbm_gbuf_t *gbuf,
-                                       const char *project_name, const char *rel_path);
+bool cbm_python_import_leads_elsewhere(const cbm_pipeline_ctx_t *ctx, const CBMImportArray *imports,
+                                       const char *callee_name, const cbm_resolution_t *res,
+                                       const char *rel_path);
 
 /* #1128: true when a JS/TS-family member call resolved by `same_module` only
  * through the lookup that drops its receiver (`resolved_qn` does not end in the

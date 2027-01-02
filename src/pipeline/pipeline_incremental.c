@@ -2293,6 +2293,36 @@ static void closure_build_registries(CBMArena *arena, const cbm_file_info_t *fil
     }
 }
 
+/* The unchanged Python files' IMPORTS edges, which this graph lacks: a call in a
+ * changed file reads where a name leads through them, as in a full build
+ * (cbm_python_import_leads_elsewhere). The caller takes them out after the calls. */
+static void incr_load_python_imports(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *changed,
+                                     int ci) {
+    static const char *const types[] = {"IMPORTS", NULL};
+    bool python = false;
+    for (int i = 0; i < ci && !python; i++) {
+        python = changed[i].language == CBM_LANG_PYTHON;
+    }
+    const cbm_gbuf_node_t **nodes = NULL;
+    int count = 0;
+    if (!python || !ctx->load_standin_edges ||
+        cbm_gbuf_find_by_label(ctx->gbuf, "File", &nodes, &count) != 0 || count == 0) {
+        return;
+    }
+    int64_t *ids = cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)count * sizeof(*ids));
+    int n = 0;
+    for (int i = 0; ids && i < count; i++) {
+        const char *path = nodes[i]->file_path;
+        if (path && cbm_language_for_filename(path) == CBM_LANG_PYTHON) {
+            ids[n++] = nodes[i]->id;
+        }
+    }
+    if (!ids || ctx->load_standin_edges(ctx->standin_ud, ctx->gbuf, types, ids, n) < 0) {
+        ctx->standin_failed = true;
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, ids);
+}
+
 /* Run parallel or sequential extract+resolve for changed files. Any failure
  * aborts before persistence: the caller discards this in-memory graph and
  * preserves the old on-disk database and its retryable hashes. */
@@ -2360,6 +2390,7 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
             return rc;
         }
 
+        incr_load_python_imports(ctx, changed_files, ci);
         /* Registry construction can materialize serial resource nodes after
          * extraction established the workers' shared allocator. Hand the main
          * buffer's monotonic watermark back to the workers before resolve-time
@@ -2579,7 +2610,9 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
             rc = cbm_pipeline_pass_lsp_cross(ctx, changed_files, ci, cache);
         }
         if (rc == 0) {
+            incr_load_python_imports(ctx, changed_files, ci);
             rc = cbm_pipeline_pass_calls(ctx, changed_files, ci);
+            cbm_gbuf_drop_standin_edges(ctx->gbuf);
         }
         if (rc == 0) {
             rc = cbm_pipeline_check_cancel(ctx);
