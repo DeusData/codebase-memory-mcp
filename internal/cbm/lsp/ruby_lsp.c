@@ -1640,6 +1640,12 @@ static void ruby_resolve_calls_in_node_inner(RubyLSPContext *ctx, TSNode node) {
         ruby_process_assignment(ctx, node);
     else if (strcmp(k, "operator_assignment") == 0)
         ruby_process_operator_assignment(ctx, node);
+    else if (strcmp(k, "for") == 0)
+        /* `for a in xs` rebinds `a` in the enclosing scope. */
+        ruby_unbind_assignment_list(ctx, ts_node_child_by_field_name(node, "pattern", 7));
+    else if (strcmp(k, "exception_variable") == 0)
+        /* `rescue Error => e` rebinds `e` to the rescued exception. */
+        ruby_unbind_assignment_list(ctx, ts_node_named_child(node, 0));
 
     if (strcmp(k, "call") == 0) {
         TSNode meth = ts_node_child_by_field_name(node, "method", 6);
