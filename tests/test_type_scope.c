@@ -1564,6 +1564,57 @@ TEST(type_scope_python_wrapper_imported_for_types_only) {
     return ts_twins("pywrap", py_wrapper_files, CBM_LANG_PYTHON, py_wrapper_check);
 }
 
+/* Python: a package hands on a module of its own under another name (`from .
+ * import _table as table`): imported from the package, reached through it, and
+ * handed on by a second package. A name the package binds itself stands before
+ * the module of that name. */
+static const ts_file_t py_remod_files[] = {
+    {"pkg/__init__.py", "from pkg.parts import table\n"},
+    {"pkg/parts/__init__.py", "from . import _table as table\nfrom . import plain\n"
+                              "from .real import shadow\nfrom . import shadow as shown\n"},
+    {"pkg/parts/_table.py", "class Table:\n    def render(self):\n        return 1\n\n\n"
+                            "class Column:\n    def __init__(self):\n        self.name = ''\n"},
+    {"pkg/parts/plain.py", "def draw():\n    return 1\n"},
+    {"pkg/parts/shadow.py", "def go():\n    return 1\n"},
+    {"pkg/parts/real.py", "class shadow:\n    @staticmethod\n    def go():\n        return 2\n"},
+    {"pkg/decoy.py", "class Table:\n    def render(self):\n        return 0\n"},
+    {"pkg/app.py", "from pkg import parts, table as again\n"
+                   "from pkg.parts import plain, shown, table\n\n\n"
+                   "def by_name():\n    return table.Table().render()\n\n\n"
+                   "def by_package():\n    return parts.table.Table().render()\n\n\n"
+                   "def by_annotation(t: parts.table.Table):\n    return t.render()\n\n\n"
+                   "def by_chain():\n    return again.Table().render()\n\n\n"
+                   "def by_plain():\n    return plain.draw()\n\n\n"
+                   "def by_shadow():\n    return shown.go()\n\n\n"
+                   "class Mine(table.Table):\n    def by_base(self):\n"
+                   "        return self.render()\n"},
+    {"pkg/shop/__init__.py", ""},
+    {"web/api.py", "def parts():\n    return 0\n"},
+    {"pkg/shop/app.py", "from ..parts import table\n\n\n"
+                        "def by_dots():\n    return table.Table().render()\n"},
+    {NULL, NULL}};
+
+static int py_remod_check(cbm_store_t *s, const char *project, const char *label) {
+    int name = ts_calls_to(s, project, "by_name", "pkg.parts._table.Table.render", TS_LSP);
+    int package = ts_calls_to(s, project, "by_package", "pkg.parts._table.Table.render", TS_LSP);
+    int annotation =
+        ts_calls_to(s, project, "by_annotation", "pkg.parts._table.Table.render", TS_LSP);
+    int chain = ts_calls_to(s, project, "by_chain", "pkg.parts._table.Table.render", TS_LSP);
+    int plain = ts_calls_to(s, project, "by_plain", "pkg.parts.plain.draw", TS_LSP);
+    int shadow = ts_calls_to(s, project, "by_shadow", "pkg.parts.real.shadow.go", TS_LSP);
+    int dots = ts_calls_to(s, project, "by_dots", "pkg.parts._table.Table.render", TS_LSP);
+    int base = ts_calls_to(s, project, "by_base", "pkg.parts._table.Table.render", TS_LSP);
+    printf("  python module handed on (%s): name=%d package=%d annotation=%d chain=%d "
+           "plain=%d shadow=%d base=%d dots=%d\n",
+           label, name, package, annotation, chain, plain, shadow, base, dots);
+    return !(name == 1 && package == 1 && annotation == 1 && chain == 1 && plain == 1 &&
+             shadow == 1 && base == 1 && dots == 1);
+}
+
+TEST(type_scope_python_reexported_module) {
+    return ts_twins("pyremod", py_remod_files, CBM_LANG_PYTHON, py_remod_check);
+}
+
 /* Finding 3: `def cfg(self) -> Config` in a class with a nested `Config`
  * names Model.Config, never the module-level Config. */
 static const ts_file_t py_nested_files[] = {
@@ -3490,6 +3541,7 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_python_rebound_module_variables);
     RUN_TEST(type_scope_python_library_type_argument);
     RUN_TEST(type_scope_python_wrapper_imported_for_types_only);
+    RUN_TEST(type_scope_python_reexported_module);
     RUN_TEST(type_scope_python_nested_class_is_not_the_module_class);
     RUN_TEST(type_scope_python_class_body_bindings_shadow_the_module);
     RUN_TEST(type_scope_python_class_and_module_of_one_qn);

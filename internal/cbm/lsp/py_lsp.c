@@ -270,12 +270,14 @@ typedef enum { PY_LOCAL_DEFS_BIND, PY_LOCAL_DEFS_PROCESS } PyLocalDefsMode;
 static void py_visit_local_defs(PyLSPContext *ctx, TSNode block, PyLocalDefsMode mode, int depth);
 
 /* A name looked up in a module namespace: the module's own function, class or
- * variable, or what the module re-exports under that name. At most one of
- * func/type/value is set; value is the type of the variable. */
+ * variable, or what the module re-exports under that name, which may be another
+ * module. At most one of func/type/value/module is set; value is the type of
+ * the variable. */
 typedef struct {
     const CBMRegisteredFunc *func;
     const CBMRegisteredType *type;
     const CBMType *value;
+    const char *module;
 } PyModuleMember;
 static const CBMType *py_module_value(PyLSPContext *ctx, const char *module_qn, const char *name);
 static const CBMType *py_value_type(PyLSPContext *ctx, const CBMRegisteredFunc *value);
@@ -1044,6 +1046,8 @@ static const CBMType *py_canonical_named_import(PyLSPContext *ctx, int index, co
             value = py_value_type(ctx, f);
             return value ? value : named;
         }
+        if (target && cbm_registry_is_module(reg, target))
+            return cbm_type_module(ctx->arena, target);
         if (target) {
             *qn_io = target;
             ctx->import_module_qns[index] = target;
@@ -1053,6 +1057,12 @@ static const CBMType *py_canonical_named_import(PyLSPContext *ctx, int index, co
     /* a package with an empty __init__.py is known by what lies below it */
     if (cbm_registry_is_module(reg, qn) || py_names_submodule(ctx, qn))
         return cbm_type_module(ctx->arena, qn);
+    /* A relative import (`from ..parts import table`) may come with another
+     * `parts` of the project; the names of this module have the right one. */
+    const char *own =
+        cbm_registry_lookup_export(reg, ctx->module_qn, ctx->import_local_names[index]);
+    if (own && cbm_registry_is_module(reg, own))
+        return cbm_type_module(ctx->arena, own);
     return named;
 }
 
@@ -2071,6 +2081,8 @@ static PyModuleMember py_module_member_exact(PyLSPContext *ctx, const char *modu
             m.func = NULL;
         } else if (!m.func)
             m.type = cbm_registry_lookup_type(ctx->registry, target);
+        if (!m.func && !m.type && cbm_registry_is_module(ctx->registry, target))
+            m.module = target;
     }
     return m;
 }
@@ -2093,7 +2105,7 @@ static PyModuleMember py_module_member(PyLSPContext *ctx, const char *module_qn,
     if (!ctx || !ctx->registry || !module_qn || !name)
         return none;
     PyModuleMember m = py_module_member_exact(ctx, module_qn, name);
-    if (m.func || m.type || m.value || !ctx->file_module_qn)
+    if (m.func || m.type || m.value || m.module || !ctx->file_module_qn)
         return m;
     const char *file_mod = ctx->file_module_qn;
     const char *last_dot = strrchr(file_mod, '.');
@@ -2102,7 +2114,7 @@ static PyModuleMember py_module_member(PyLSPContext *ctx, const char *module_qn,
         const char *qual =
             py_qualify_module(ctx, file_mod, (size_t)(last_dot - file_mod), module_qn);
         m = qual ? py_module_member_exact(ctx, qual, name) : none;
-        if (m.func || m.type || m.value)
+        if (m.func || m.type || m.value || m.module)
             return m;
     }
     if (first_dot && first_dot != last_dot) {
@@ -3052,6 +3064,8 @@ static const CBMType *py_eval_expr_type_uncached(PyLSPContext *ctx, TSNode node)
                 return cbm_type_named(ctx->arena, mm.type->qualified_name);
             if (mm.value)
                 return mm.value;
+            if (mm.module)
+                return cbm_type_module(ctx->arena, mm.module);
             const char *qn = cbm_arena_sprintf(ctx->arena, "%s.%s", mod, attr_name);
             if (qn && cbm_registry_is_module(ctx->registry, qn))
                 return cbm_type_module(ctx->arena, qn);
@@ -5678,6 +5692,8 @@ static const CBMType *py_dotted_class(PyLSPContext *ctx, const char *ann) {
             member.type = cbm_registry_lookup_type(ctx->registry, qn);
         if (member.type)
             at = cbm_type_named(ctx->arena, member.type->qualified_name);
+        else if (member.module)
+            at = cbm_type_module(ctx->arena, member.module);
         else if (module && qn &&
                  (cbm_registry_is_module(ctx->registry, qn) || py_names_submodule(ctx, qn)))
             at = cbm_type_module(ctx->arena, qn);
@@ -8839,7 +8855,11 @@ static const char *py_ns_resolve(PyNsBuild *b, const char *qn, int depth) {
         return NULL;
     py_ns_compute(b, m, depth + 1);
     const PyNsSlot *s = py_ns_find(&b->mods[m].ns, dot + 1);
-    return s && s->name ? s->target : NULL; /* NULL target = tombstone */
+    if (s && s->name)
+        return s->target; /* NULL target = tombstone */
+    /* `from . import _table as table`: the package binds no such name, so it is
+     * the module of the package. */
+    return py_ns_module_index(b, qn) >= 0 ? cbm_arena_strdup(b->reg->arena, qn) : NULL;
 }
 
 /* The parent of a dotted scope ("a.b.c" -> "a.b"), or NULL at the root. */
@@ -9132,16 +9152,17 @@ static void py_ns_publish(PyNsBuild *b, CBMTypeRegistry *reg) {
 
 /* What a base class spelled by one name is, by the imports of the module the
  * class is in: the class itself where a package re-exports it (`from pkg import
- * Base`), so that what it declares is inherited. A name of the module's own, or
- * one that leads outside the project, stays as it is. So does one that seems to
- * lead to the class itself: `from collections import OrderedDict as _Base` in a
- * collections.py of the project, for its own `class OrderedDict(_Base)`. */
+ * Base`), so that what it declares is inherited; `table.Base` by the module that
+ * `table` is. A name of the module's own, or one that leads outside the project,
+ * stays as it is. So does one that seems to lead to the class itself: `from
+ * collections import OrderedDict as _Base` in a collections.py of the project,
+ * for its own `class OrderedDict(_Base)`. */
 static void py_ns_link_bases(PyNsBuild *b, CBMTypeRegistry *reg) {
     for (int i = 0; i < reg->type_count; i++) {
         const char **bases = reg->types[i].embedded_types;
         int module = -1;
         for (int k = 0; bases && bases[k]; k++) {
-            if (strchr(bases[k], '.'))
+            if (strchr(bases[k], '.') && cbm_registry_lookup_type(reg, bases[k]))
                 continue;
             /* the enclosing names, the nearest first: one copy, cut at each dot */
             char *scope =
@@ -9156,11 +9177,19 @@ static void py_ns_link_bases(PyNsBuild *b, CBMTypeRegistry *reg) {
             }
             if (module < 0)
                 break;
-            const PyNsSlot *slot = py_ns_find(&b->mods[module].ns, bases[k]);
-            if (slot && slot->name && !slot->own && slot->target &&
-                strcmp(slot->target, reg->types[i].qualified_name) != 0 &&
-                cbm_registry_lookup_type(reg, slot->target))
-                bases[k] = cbm_arena_strdup(reg->arena, slot->target);
+            size_t head = strcspn(bases[k], ".");
+            const char *local = cbm_arena_strndup(b->scratch, bases[k], head);
+            const PyNsSlot *slot = local ? py_ns_find(&b->mods[module].ns, local) : NULL;
+            if (!slot || !slot->name || slot->own || !slot->target)
+                continue;
+            const char *target = slot->target;
+            if (bases[k][head]) {
+                const char *qn = cbm_arena_sprintf(b->scratch, "%s%s", target, bases[k] + head);
+                target = qn && py_ns_module_index(b, target) >= 0 ? py_ns_resolve(b, qn, 0) : NULL;
+            }
+            if (target && strcmp(target, reg->types[i].qualified_name) != 0 &&
+                cbm_registry_lookup_type(reg, target))
+                bases[k] = cbm_arena_strdup(reg->arena, target);
         }
     }
 }
