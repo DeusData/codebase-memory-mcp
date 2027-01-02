@@ -511,6 +511,74 @@ TEST(phplsp_constructor_body_inference) {
     PASS();
 }
 
+/* A property without a type whose constructor creates the object (#953). */
+TEST(phplsp_constructor_new_types_property_issue953) {
+    const char *src = "<?php\n"
+                      "class W { public function ping(): string { return 'w'; } }\n"
+                      "class C {\n"
+                      "    private $w;\n"
+                      "    public function __construct() { $this->w = new W(); }\n"
+                      "    public function run(): void { $this->w->ping(); }\n"
+                      "}\n";
+    CBMFileResult *r = extract_php(src);
+    ASSERT(r);
+    ASSERT(require_resolved(r, "C.run", "W.ping") >= 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* What the constructor creates is no proof when it may hold something else: a
+ * parameter's type goes first, two classes or an unknown value give no type, and
+ * the object of a nested anonymous class is another `$this`. */
+TEST(phplsp_constructor_new_needs_one_class_issue953) {
+    const char *src = "<?php\n"
+                      "interface L { public function log(): void; }\n"
+                      "class NullL implements L { public function log(): void {} }\n"
+                      "class A { public function go(): void {} }\n"
+                      "class B { public function go(): void {} }\n"
+                      "class Fallback {\n"
+                      "    private $l;\n"
+                      "    public function __construct(?L $l = null) {\n"
+                      "        $this->l = $l;\n"
+                      "        if (!$l) { $this->l = new NullL(); }\n"
+                      "    }\n"
+                      "    public function run(): void { $this->l->log(); }\n"
+                      "}\n"
+                      "class Unknown {\n"
+                      "    private $l;\n"
+                      "    public function __construct($l = null) {\n"
+                      "        $this->l = $l;\n"
+                      "        if (!$l) { $this->l = new NullL(); }\n"
+                      "    }\n"
+                      "    public function run(): void { $this->l->log(); }\n"
+                      "}\n"
+                      "class Either {\n"
+                      "    private $x;\n"
+                      "    public function __construct(bool $b) {\n"
+                      "        if ($b) { $this->x = new A(); } else { $this->x = new B(); }\n"
+                      "    }\n"
+                      "    public function run(): void { $this->x->go(); }\n"
+                      "}\n"
+                      "class Outer {\n"
+                      "    private $y;\n"
+                      "    public function __construct() {\n"
+                      "        $o = new class { private $y;\n"
+                      "            public function __construct() { $this->y = new A(); } };\n"
+                      "    }\n"
+                      "    public function run(): void { $this->y->go(); }\n"
+                      "}\n";
+    CBMFileResult *r = extract_php(src);
+    ASSERT(r);
+    ASSERT(require_resolved(r, "Fallback.run", "L.log") >= 0);
+    ASSERT(find_resolved(r, "Fallback.run", "NullL.log") < 0);
+    ASSERT(find_resolved(r, "Unknown.run", "NullL.log") < 0);
+    ASSERT(find_resolved(r, "Either.run", "A.go") < 0);
+    ASSERT(find_resolved(r, "Either.run", "B.go") < 0);
+    ASSERT(find_resolved(r, "Outer.run", "A.go") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── 19. Type narrowing — instanceof ───────────────────────────── */
 
 TEST(phplsp_narrow_instanceof) {
@@ -6112,6 +6180,8 @@ SUITE(php_lsp) {
     RUN_TEST(phplsp_constructor_property_promotion);
     RUN_TEST(phplsp_typed_property_declaration);
     RUN_TEST(phplsp_constructor_body_inference);
+    RUN_TEST(phplsp_constructor_new_types_property_issue953);
+    RUN_TEST(phplsp_constructor_new_needs_one_class_issue953);
     RUN_TEST(phplsp_narrow_instanceof);
     RUN_TEST(phplsp_narrow_assert_instanceof);
     RUN_TEST(phplsp_phpdoc_property_class_tag);
