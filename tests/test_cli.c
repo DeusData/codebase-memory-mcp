@@ -22305,6 +22305,62 @@ TEST(cli_config_cmd_get_prints_defaults_and_rejects_unknown_keys) {
     PASS();
 }
 
+/* `set` refuses a value the readers would replace with the default: it used to
+ * print "auto_watch = no", and the watcher went on running. Every spelling the
+ * readers understand is still stored as given. */
+TEST(cli_config_cmd_set_rejects_values_the_readers_ignore) {
+    char tmpdir[512];
+    snprintf(tmpdir, sizeof(tmpdir), "%s/cli-cfg-values-XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+    const char *prior = getenv("CBM_CACHE_DIR");
+    char *saved_cache = prior ? strdup(prior) : NULL;
+    cbm_setenv("CBM_CACHE_DIR", tmpdir, 1);
+
+    static const struct {
+        char *key;
+        char *value;
+        bool accepted;
+    } cases[] = {
+        {"auto_watch", "no", false},       {"auto_watch", "False", false},
+        {"auto_watch", "", false},         {"auto_index_limit", "many", false},
+        {"auto_index_limit", "5k", false}, {"doc_candidates", "maybe", false},
+        {"ui-lang", "de", false},          {"auto_watch", "off", true},
+        {"auto_watch", "0", true},         {"install_hooks", "false", true},
+        {"auto_index_limit", "0", true},   {"doc_candidates", "auto", true},
+        {"doc_candidates", "false", true}, {"ui-lang", "zh", true},
+        {"ui-lang", "auto", true},         {"index_max_files", "off", true},
+    };
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char out[512];
+        char before[512];
+        char after[512];
+        char *get[] = {"get", cases[i].key};
+        char *set[] = {"set", cases[i].key, cases[i].value};
+        (void)cli_config_cmd_capture(2, get, before, sizeof(before));
+        bool accepted = cli_config_cmd_capture(3, set, out, sizeof(out)) == 0;
+        (void)cli_config_cmd_capture(2, get, after, sizeof(after));
+        char stored[512];
+        snprintf(stored, sizeof(stored), "%s\n", cases[i].value);
+        if (accepted != cases[i].accepted || strcmp(after, accepted ? stored : before) != 0) {
+            printf("  %s = '%s': accepted %d, get prints %s", cases[i].key, cases[i].value,
+                   accepted, after);
+            ok = false;
+        }
+    }
+
+    if (saved_cache) {
+        cbm_setenv("CBM_CACHE_DIR", saved_cache, 1);
+        free(saved_cache);
+    } else {
+        cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    test_rmdir_r(tmpdir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 typedef struct {
     cbm_config_t *config;
     const char *key;
@@ -24831,6 +24887,7 @@ SUITE(cli_b) {
     RUN_TEST(cli_config_open_close);
     RUN_TEST(cli_config_get_set);
     RUN_TEST(cli_config_cmd_get_prints_defaults_and_rejects_unknown_keys);
+    RUN_TEST(cli_config_cmd_set_rejects_values_the_readers_ignore);
     RUN_TEST(cli_config_get_result_storage_is_per_thread);
     RUN_TEST(cli_config_get_bool);
     RUN_TEST(cli_config_get_int);
