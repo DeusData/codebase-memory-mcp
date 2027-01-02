@@ -82,20 +82,28 @@ extern const TSLanguage *tree_sitter_c(void);
 extern const TSLanguage *tree_sitter_cpp(void);
 
 // --- Smart pointer names for deref ---
+static bool c_smart_ptr_name(const char *name) {
+    const char *short_name = name ? strrchr(name, '.') : NULL;
+    short_name = short_name ? short_name + 1 : name;
+    return short_name &&
+           (strcmp(short_name, "unique_ptr") == 0 || strcmp(short_name, "shared_ptr") == 0 ||
+            strcmp(short_name, "weak_ptr") == 0 || strcmp(short_name, "auto_ptr") == 0 ||
+            strcmp(short_name, "scoped_ptr") == 0);
+}
+
 // Checks suffix: "std.shared_ptr", "test.main.std.shared_ptr" both match
 static bool is_smart_ptr(const char *name) {
-    if (!name)
-        return false;
-    // Extract short name after last dot (or use full name)
-    const char *short_name = strrchr(name, '.');
-    short_name = short_name ? short_name + 1 : name;
-    // Check if the short name is a smart pointer type AND the QN contains "std"
-    if (strcmp(short_name, "unique_ptr") == 0 || strcmp(short_name, "shared_ptr") == 0 ||
-        strcmp(short_name, "weak_ptr") == 0 || strcmp(short_name, "auto_ptr") == 0 ||
-        strcmp(short_name, "scoped_ptr") == 0) {
-        return strstr(name, "std") != NULL || strstr(name, "boost") != NULL;
-    }
-    return false;
+    return c_smart_ptr_name(name) && (strstr(name, "std") != NULL || strstr(name, "boost") != NULL);
+}
+
+/* What a smart pointer points to, NULL for another type. A project that wraps
+ * `std::unique_ptr` in a class of that name writes what its operators return in terms of
+ * the wrapped class. */
+static const CBMType *c_smart_pointee(const CBMType *t) {
+    return c_smart_ptr_name(t->data.template_type.template_name) &&
+                   t->data.template_type.arg_count > 0
+               ? t->data.template_type.template_args[0]
+               : NULL;
 }
 
 // --- Helper: get node text ---
@@ -1112,8 +1120,7 @@ static const char *c_module_bare_name(const CLSPContext *ctx, const char *type_q
     return type_qn + mlen + 1;
 }
 
-static bool c_same_origin_class(const CLSPContext *ctx, const char *receiver,
-                                const char *type_qn) {
+static bool c_same_origin_class(const CLSPContext *ctx, const char *receiver, const char *type_qn) {
     const char *dot = strrchr(type_qn, '.');
     if (!receiver || !dot) {
         return false;
@@ -1257,14 +1264,7 @@ const CBMType *c_parse_type_node(CLSPContext *ctx, TSNode node) {
                     TSNode arg = ts_node_named_child(tmpl_args, i);
                     if (ts_node_is_null(arg))
                         continue;
-                    const char *ak = ts_node_type(arg);
-                    if (strcmp(ak, "type_descriptor") == 0) {
-                        if (ts_node_named_child_count(arg) > 0)
-                            targs[targ_count++] =
-                                c_parse_type_node(ctx, ts_node_named_child(arg, 0));
-                    } else {
-                        targs[targ_count++] = c_parse_type_node(ctx, arg);
-                    }
+                    targs[targ_count++] = c_parse_type_node(ctx, arg);
                 }
             }
 
@@ -1357,15 +1357,7 @@ const CBMType *c_parse_type_node(CLSPContext *ctx, TSNode node) {
                 TSNode arg = ts_node_named_child(args_node, i);
                 if (ts_node_is_null(arg))
                     continue;
-                const char *ak = ts_node_type(arg);
-                if (strcmp(ak, "type_descriptor") == 0) {
-                    // type_descriptor wraps a type node
-                    if (ts_node_named_child_count(arg) > 0) {
-                        targs[targ_count++] = c_parse_type_node(ctx, ts_node_named_child(arg, 0));
-                    }
-                } else {
-                    targs[targ_count++] = c_parse_type_node(ctx, arg);
-                }
+                targs[targ_count++] = c_parse_type_node(ctx, arg);
             }
         }
 
@@ -1548,6 +1540,10 @@ const CBMType *c_simplify_type(CLSPContext *ctx, const CBMType *t, bool unwrap_p
         if (t->kind == CBM_TYPE_TEMPLATE) {
             const char *tqn = t->data.template_type.template_name;
             const CBMRegisteredFunc *op = c_lookup_member(ctx, tqn, "operator->");
+            if (op && c_smart_pointee(t)) {
+                t = c_smart_pointee(t);
+                break;
+            }
             if (op && op->signature && op->signature->kind == CBM_TYPE_FUNC &&
                 op->signature->data.func.return_types && op->signature->data.func.return_types[0]) {
                 const CBMType *ret = op->signature->data.func.return_types[0];
@@ -1926,13 +1922,7 @@ static const CBMType *c_func_with_explicit_args(CLSPContext *ctx, const CBMRegis
             TSNode arg = ts_node_named_child(args_node, i);
             if (ts_node_is_null(arg))
                 continue;
-            const char *ak = ts_node_type(arg);
-            if (strcmp(ak, "type_descriptor") == 0) {
-                if (ts_node_named_child_count(arg) > 0)
-                    targs[targ_count++] = c_parse_type_node(ctx, ts_node_named_child(arg, 0));
-            } else {
-                targs[targ_count++] = c_parse_type_node(ctx, arg);
-            }
+            targs[targ_count++] = c_parse_type_node(ctx, arg);
         }
     }
 
@@ -1973,7 +1963,19 @@ static const CBMType *c_bare_member_type(CLSPContext *ctx, const char *name) {
     if (!ctx->enclosing_class_qn || c_local_binding(ctx, name)) {
         return NULL;
     }
-    return c_member_owner(ctx, ctx->enclosing_class_qn, name, 0) ? ctx->member_type : NULL;
+    const CBMType *type =
+        c_member_owner(ctx, ctx->enclosing_class_qn, name, 0) ? ctx->member_type : NULL;
+    /* `using Ptr = std::unique_ptr<Gear>; Ptr gear_;`: what Ptr stands for is known where
+     * it is in scope, the registry has the name alone. */
+    const char *alias = type && type->kind == CBM_TYPE_NAMED
+                            ? c_module_bare_name(ctx, type->data.named.qualified_name)
+                            : NULL;
+    const CBMType *stands_for = alias ? cbm_scope_lookup(ctx->current_scope, alias) : NULL;
+    if (stands_for && stands_for->kind == CBM_TYPE_ALIAS) {
+        stands_for = cbm_type_resolve_alias(stands_for);
+        type = stands_for && !cbm_type_is_unknown(stands_for) ? stands_for : type;
+    }
+    return type;
 }
 
 /* A name that no local and no data member has: a function, or a type to construct. */
@@ -2000,9 +2002,8 @@ static const CBMType *c_eval_callee(CLSPContext *ctx, TSNode func_node) {
     if (!member || cbm_type_is_unknown(member)) {
         return c_eval_expr_type(ctx, func_node);
     }
-    const char *type_qn = member->kind == CBM_TYPE_POINTER
-                              ? NULL
-                              : type_to_qn(c_simplify_type(ctx, member, false));
+    const char *type_qn =
+        member->kind == CBM_TYPE_POINTER ? NULL : type_to_qn(c_simplify_type(ctx, member, false));
     const CBMRegisteredFunc *op = type_qn ? c_lookup_member(ctx, type_qn, "operator()") : NULL;
     return op && op->signature ? op->signature : c_eval_free_name(ctx, name);
 }
@@ -2226,14 +2227,7 @@ static const CBMType *c_eval_expr_type_inner(CLSPContext *ctx, TSNode node) {
                     TSNode targ = ts_node_named_child(qi_tmpl_args, ti);
                     if (ts_node_is_null(targ))
                         continue;
-                    const char *tak = ts_node_type(targ);
-                    if (strcmp(tak, "type_descriptor") == 0) {
-                        if (ts_node_named_child_count(targ) > 0)
-                            targs[targ_count++] =
-                                c_parse_type_node(ctx, ts_node_named_child(targ, 0));
-                    } else {
-                        targs[targ_count++] = c_parse_type_node(ctx, targ);
-                    }
+                    targs[targ_count++] = c_parse_type_node(ctx, targ);
                 }
                 if (targ_count > 0) {
                     const char **tpn = f->type_param_names;
@@ -2731,6 +2725,9 @@ static const CBMType *c_eval_expr_type_inner(CLSPContext *ctx, TSNode node) {
                     if (inner && inner->kind == CBM_TYPE_TEMPLATE) {
                         const char *tqn = inner->data.template_type.template_name;
                         const CBMRegisteredFunc *opf = c_lookup_member(ctx, tqn, "operator*");
+                        if (opf && c_smart_pointee(inner)) {
+                            return c_smart_pointee(inner);
+                        }
                         if (opf && opf->signature && opf->signature->kind == CBM_TYPE_FUNC &&
                             opf->signature->data.func.return_types &&
                             opf->signature->data.func.return_types[0]) {
@@ -2795,6 +2792,9 @@ static const CBMType *c_eval_expr_type_inner(CLSPContext *ctx, TSNode node) {
                     if (inner && inner->kind == CBM_TYPE_TEMPLATE) {
                         const char *tqn = inner->data.template_type.template_name;
                         const CBMRegisteredFunc *opf = c_lookup_member(ctx, tqn, "operator*");
+                        if (opf && c_smart_pointee(inner)) {
+                            return c_smart_pointee(inner);
+                        }
                         if (opf && opf->signature && opf->signature->kind == CBM_TYPE_FUNC &&
                             opf->signature->data.func.return_types &&
                             opf->signature->data.func.return_types[0]) {
@@ -3258,8 +3258,7 @@ static bool c_class_has_scope(CLSPContext *ctx, const char *qn, const char *scop
     }
     /* One entry for a full search, one for each depth a cut one began at. */
     for (int from = -1; from <= depth; from++) {
-        if (c_u64_set_contains(ctx->scope_misses, ctx->scope_misses_cap,
-                               C_SCOPE_MISS(key, from))) {
+        if (c_u64_set_contains(ctx->scope_misses, ctx->scope_misses_cap, C_SCOPE_MISS(key, from))) {
             ctx->scope_cut |= from >= 0;
             return false;
         }
@@ -4078,9 +4077,26 @@ static bool c_names_a_value(CLSPContext *ctx, const char *name) {
            c_lookup_field_type(ctx, ctx->enclosing_class_qn, name, 0) != NULL;
 }
 
-/* `Widget w(size);` has the syntax of a prototype, so the grammar reports `size`
- * as a parameter type. A prototype lists types only: one argument that names a
- * value settles that this is a variable with constructor arguments. */
+/* `Color::kRed` in a function, a name inside of a class that is no type of this class. Not
+ * every type a class declares is known, and the prototypes stand outside of functions. */
+static bool c_names_a_class_value(CLSPContext *ctx, TSNode node) {
+    TSNode scope = ts_node_child_by_field_name(node, "scope", 5);
+    TSNode last = ts_node_child_by_field_name(node, "name", 4);
+    if (!ctx->outer_scope || ts_node_is_null(scope) || ts_node_is_null(last) ||
+        strcmp(ts_node_type(last), "type_identifier") != 0) {
+        return false;
+    }
+    const char *scope_qn = type_to_qn(c_resolve_name_to_type(ctx, c_node_text(ctx, scope)));
+    const CBMRegisteredType *cls = scope_qn ? c_resolve_field_owner_type(ctx, scope_qn) : NULL;
+    const char *name = c_node_text(ctx, last);
+    return cls && name &&
+           !cbm_registry_lookup_type(
+               ctx->registry, cbm_arena_sprintf(ctx->arena, "%s.%s", cls->qualified_name, name));
+}
+
+/* `Widget w(size);` and `Widget w(Color::kRed);` have the syntax of a prototype, so the
+ * grammar reports the argument as a parameter type. A prototype lists types only: one
+ * argument that names a value settles that this is a variable with constructor arguments. */
 static bool c_declares_constructed_variable(CLSPContext *ctx, TSNode function_declarator) {
     TSNode name = ts_node_child_by_field_name(function_declarator, "declarator", 10);
     TSNode params = ts_node_child_by_field_name(function_declarator, "parameters", 10);
@@ -4091,8 +4107,13 @@ static bool c_declares_constructed_variable(CLSPContext *ctx, TSNode function_de
     uint32_t count = ts_node_named_child_count(params);
     for (uint32_t i = 0; i < count; i++) {
         TSNode type = ts_node_child_by_field_name(ts_node_named_child(params, i), "type", 4);
-        if (!ts_node_is_null(type) && strcmp(ts_node_type(type), "type_identifier") == 0 &&
-            c_names_a_value(ctx, c_node_text(ctx, type))) {
+        if (ts_node_is_null(type)) {
+            continue;
+        }
+        const char *kind = ts_node_type(type);
+        if ((strcmp(kind, "type_identifier") == 0 &&
+             c_names_a_value(ctx, c_node_text(ctx, type))) ||
+            (strcmp(kind, "qualified_identifier") == 0 && c_names_a_class_value(ctx, type))) {
             return true;
         }
     }
@@ -4696,7 +4717,8 @@ void c_process_statement(CLSPContext *ctx, TSNode node) {
 
         const CBMType *elem_type = cbm_type_unknown();
         if (!ts_node_is_null(right)) {
-            const CBMType *container_type = c_eval_expr_type(ctx, right);
+            const CBMType *container_type =
+                c_simplify_type(ctx, c_eval_expr_type(ctx, right), false);
             // Deduce element type: container's begin()->operator* or element type
             if (container_type) {
                 if (container_type->kind == CBM_TYPE_SLICE) {
@@ -5120,10 +5142,9 @@ static void c_emit_field_reference(CLSPContext *ctx, TSNode node) {
     char *field_name = c_node_text(ctx, field_node);
     if (!field_name || !field_name[0])
         return;
-    const CBMVarBinding *local =
-        ctx->cpp_mode && strcmp(ts_node_type(arg_node), "identifier") == 0
-            ? c_local_binding(ctx, c_node_text(ctx, arg_node))
-            : NULL;
+    const CBMVarBinding *local = ctx->cpp_mode && strcmp(ts_node_type(arg_node), "identifier") == 0
+                                     ? c_local_binding(ctx, c_node_text(ctx, arg_node))
+                                     : NULL;
     if (local && cbm_type_is_unknown(local->type))
         return;
 
@@ -5290,11 +5311,11 @@ static bool c_class_hides_field(const CLSPContext *ctx, const CBMRegisteredType 
 }
 
 /* The class that declares the data member `name` of the class `type_qn`: itself or the
- * first base that has it, unless a class on the way has another member of the name. For the empty name: the class if it and all its bases are
- * known here; those that are not are noted. Each class is asked once for a name,
- * however many derive from it, and again only when a search that had stopped at its
- * limit now comes by a shorter way; one that derives from itself finds its own
- * open entry. */
+ * first base that has it, unless a class on the way has another member of the name. For
+ * the empty name: the class if it and all its bases are known here; those that are not
+ * are noted. Each class is asked once for a name, however many derive from it, and again
+ * only when a search that had stopped at its limit now comes by a shorter way; one that
+ * derives from itself finds its own open entry. */
 static const CBMRegisteredType *c_member_owner(CLSPContext *ctx, const char *type_qn,
                                                const char *name, int depth) {
     if (depth > C_MEMBER_BASES_DEEP) {
@@ -5332,9 +5353,8 @@ static const CBMRegisteredType *c_member_owner(CLSPContext *ctx, const char *typ
             CBM_LSP_WORK(1);
             owner = strcmp(*field, name) == 0 ? type : NULL;
         }
-        ctx->member_type = owner && type->field_types
-                               ? type->field_types[field - type->field_names - 1]
-                               : NULL;
+        ctx->member_type =
+            owner && type->field_types ? type->field_types[field - type->field_names - 1] : NULL;
         const char **base = type->embedded_types;
         if (base && *base && !owner && c_class_hides_field(ctx, type, name)) {
             base = NULL;
@@ -5528,9 +5548,8 @@ static void c_walk_initializer_list(CLSPContext *ctx, TSNode list) {
             continue;
         }
         if (strcmp(ck, "initializer_list") == 0) {
-            c_hint_initializer_list(ctx, child,
-                                    elem_type ? elem_type
-                                              : c_struct_field_type_at(record, position));
+            c_hint_initializer_list(
+                ctx, child, elem_type ? elem_type : c_struct_field_type_at(record, position));
         }
         position++;
         c_resolve_calls_in_node(ctx, child);
@@ -7733,12 +7752,14 @@ static void c_rewrite_proved_destructor_candidates(CBMFileResult *result) {
 /* Every configured owner must have been visited in this exact raw tree.
  * A stale/mismatched cached tree cannot quietly fall back to bare macro QNs. */
 static bool c_test_owners_complete(const CLSPContext *ctx) {
-    if (ctx->test_owner_error) return false;
-    if (!ctx->test_definition_owners ||
-        !ctx->test_definition_owners->has_test_definition_owners) return true;
+    if (ctx->test_owner_error)
+        return false;
+    if (!ctx->test_definition_owners || !ctx->test_definition_owners->has_test_definition_owners)
+        return true;
     int expected = 0;
     for (int i = 0; i < ctx->test_definition_owners->defs.count; i++)
-        if (ctx->test_definition_owners->defs.items[i].test_role != CBM_TEST_ROLE_NONE) expected++;
+        if (ctx->test_definition_owners->defs.items[i].test_role != CBM_TEST_ROLE_NONE)
+            expected++;
     return expected == ctx->test_owner_seen_count;
 }
 
@@ -7875,7 +7896,8 @@ static bool c_lsp_file_run(CBMArena *arena, CBMFileResult *result, const char *s
     if ((test_owners && test_owners->has_test_definition_owners &&
          source_origin != CBM_SOURCE_ORIGIN_RAW) ||
         !cbm_test_definition_owners_match(test_owners, source, source_len, cpp_mode,
-                                          result->module_qn)) return false;
+                                          result->module_qn))
+        return false;
 
     /* An earlier walk of this file stopped on a memo or depth failure
      * (#1527) and is not repeated. The failure is already reported through
@@ -7890,7 +7912,8 @@ static bool c_lsp_file_run(CBMArena *arena, CBMFileResult *result, const char *s
     TSTree *owner_tree = NULL;
     if (test_owners && test_owners->has_test_definition_owners) {
         TSParser *parser = ts_parser_new();
-        if (!parser) return false;
+        if (!parser)
+            return false;
         const TSLanguage *ts_lang = cpp_mode ? tree_sitter_cpp() : tree_sitter_c();
         if (!ts_parser_set_language(parser, ts_lang)) {
             ts_parser_delete(parser);
@@ -7898,7 +7921,8 @@ static bool c_lsp_file_run(CBMArena *arena, CBMFileResult *result, const char *s
         }
         owner_tree = ts_parser_parse_string(parser, NULL, source, (uint32_t)source_len);
         ts_parser_delete(parser);
-        if (!owner_tree) return false;
+        if (!owner_tree)
+            return false;
         root = ts_tree_root_node(owner_tree);
     }
 
@@ -8835,8 +8859,8 @@ static bool c_lsp_cross_with_registry_run(
     source = cbm_c_mask_crlf_splices(arena, source, source_len);
     if ((test_owners && test_owners->has_test_definition_owners &&
          source_origin != CBM_SOURCE_ORIGIN_RAW) ||
-        !cbm_test_definition_owners_match(test_owners, source, source_len, cpp_mode,
-                                          module_qn)) return false;
+        !cbm_test_definition_owners_match(test_owners, source, source_len, cpp_mode, module_qn))
+        return false;
 
     if (!source || source_len == 0 || !out || !reg)
         return false;
@@ -8936,8 +8960,8 @@ static bool c_lsp_cross_run(CBMArena *arena, const char *source, int source_len,
     source = cbm_c_mask_crlf_splices(arena, source, source_len);
     if ((test_owners && test_owners->has_test_definition_owners &&
          source_origin != CBM_SOURCE_ORIGIN_RAW) ||
-        !cbm_test_definition_owners_match(test_owners, source, source_len, cpp_mode,
-                                          module_qn)) return false;
+        !cbm_test_definition_owners_match(test_owners, source, source_len, cpp_mode, module_qn))
+        return false;
 
     if (!source || source_len == 0 || !out)
         return false;

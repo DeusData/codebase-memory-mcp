@@ -282,25 +282,26 @@ TEST(clsp_class_template_out_of_line_method_resolves_its_members) {
 }
 
 TEST(clsp_scoped_nested_type_resolves_its_own_class) {
-    CBMFileResult *r = extract_cpp("\n"
-                                   "namespace m {\n"
-                                   "class Table {\n"
-                                   "public:\n"
-                                   "    class ExecInput {\n"
-                                   "    public:\n"
-                                   "        int GetCount() const { return 1; }\n"
-                                   "    };\n"
-                                   "};\n"
-                                   "class Scalar {\n"
-                                   "public:\n"
-                                   "    class ExecInput {\n"
-                                   "    public:\n"
-                                   "        int GetCount() const { return 2; }\n"
-                                   "    };\n"
-                                   "};\n"
-                                   "}\n"
-                                   "using namespace m;\n"
-                                   "int count_scalar_rows(Scalar::ExecInput &input) { return input.GetCount(); }\n");
+    CBMFileResult *r = extract_cpp(
+        "\n"
+        "namespace m {\n"
+        "class Table {\n"
+        "public:\n"
+        "    class ExecInput {\n"
+        "    public:\n"
+        "        int GetCount() const { return 1; }\n"
+        "    };\n"
+        "};\n"
+        "class Scalar {\n"
+        "public:\n"
+        "    class ExecInput {\n"
+        "    public:\n"
+        "        int GetCount() const { return 2; }\n"
+        "    };\n"
+        "};\n"
+        "}\n"
+        "using namespace m;\n"
+        "int count_scalar_rows(Scalar::ExecInput &input) { return input.GetCount(); }\n");
     ASSERT_NOT_NULL(r);
     ASSERT_GTE(find_resolved(r, "count_scalar_rows", "Scalar.ExecInput.GetCount"), 0);
     ASSERT_EQ(find_resolved(r, "count_scalar_rows", "Table.ExecInput.GetCount"), -1);
@@ -16839,15 +16840,14 @@ static int assert_cpp_family_preprocessed_collision_isolated(CBMLanguage languag
      * below, raw alpha.render and the macro-hidden expanded bravo.render both
      * land at numeric span 162:180, even though those offsets refer to
      * different source texts. */
-    static const char source[] =
-        "struct Alpha { int render(){return 1;} };\n"
-        "struct Bravo { int render(){return 2;} };\n"
-        "int occurrence_probe(){\n"
-        " Alpha alpha; Bravo bravo;\n"
-        " /*xxxxxxxxxxxxxxxxxxxxx*/ alpha . render ( );\n"
-        "#define HIDDEN_RENDER(x) x.render()\n"
-        " return HIDDEN_RENDER(bravo);\n"
-        "}\n";
+    static const char source[] = "struct Alpha { int render(){return 1;} };\n"
+                                 "struct Bravo { int render(){return 2;} };\n"
+                                 "int occurrence_probe(){\n"
+                                 " Alpha alpha; Bravo bravo;\n"
+                                 " /*xxxxxxxxxxxxxxxxxxxxx*/ alpha . render ( );\n"
+                                 "#define HIDDEN_RENDER(x) x.render()\n"
+                                 " return HIDDEN_RENDER(bravo);\n"
+                                 "}\n";
     const uint32_t collision_start = 162;
     const uint32_t collision_end = 180;
     ASSERT_EQ((uint32_t)(strstr(source, "alpha . render ( )") - source), collision_start);
@@ -16914,15 +16914,14 @@ TEST(clsp_c_preprocessed_coordinate_collision_isolated) {
     /* The raw fp call and macro-hidden expanded fp call both occupy 180:186
      * (comment payload sized against the preprocessed buffer's spacing), but
      * data flow resolves them to different targets. */
-    static const char source[] =
-        "static int alpha_target(void){return 1;}\n"
-        "static int bravo_target(void){return 2;}\n"
-        "int occurrence_probe(void){\n"
-        " int (*fp)(void) = alpha_target;\n"
-        " /*xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx*/ fp ( );\n"
-        "#define HIDDEN_FP_CALL() (fp = bravo_target, fp())\n"
-        " return HIDDEN_FP_CALL();\n"
-        "}\n";
+    static const char source[] = "static int alpha_target(void){return 1;}\n"
+                                 "static int bravo_target(void){return 2;}\n"
+                                 "int occurrence_probe(void){\n"
+                                 " int (*fp)(void) = alpha_target;\n"
+                                 " /*xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx*/ fp ( );\n"
+                                 "#define HIDDEN_FP_CALL() (fp = bravo_target, fp())\n"
+                                 " return HIDDEN_FP_CALL();\n"
+                                 "}\n";
     const uint32_t collision_start = 180;
     const uint32_t collision_end = 186;
     const char *raw_probe = strstr(source, "occurrence_probe");
@@ -17818,9 +17817,9 @@ TEST(clsp_duplicate_receiver_include_selection) {
         c_lsp_add_include(&ctx, "mirror/fixture_latch.h", "test.mirror.fixture_latch");
         f = c_lookup_member(&ctx, "test.caller.FixtureLatch", "Acquire");
         ASSERT_NOT_NULL(f);
-        ASSERT_TRUE(
-            strcmp(f->qualified_name, "test.fixture_latch.FixtureLatch.Acquire") == 0 ||
-            strcmp(f->qualified_name, "test.mirror.fixture_latch.FixtureLatch.Acquire") == 0);
+        ASSERT_TRUE(strcmp(f->qualified_name, "test.fixture_latch.FixtureLatch.Acquire") == 0 ||
+                    strcmp(f->qualified_name, "test.mirror.fixture_latch.FixtureLatch.Acquire") ==
+                        0);
         cbm_arena_destroy(&arena);
     }
     PASS();
@@ -17858,8 +17857,7 @@ TEST(clsp_short_name_alone_prefers_no_member) {
         CLSPContext ctx;
         CBMResolvedCallArray out = {0};
         c_lsp_init(&ctx, &arena, "", 0, &reg, "test.caller", true, &out);
-        const CBMRegisteredFunc *step =
-            c_lookup_call_target(&ctx, "test.context.iterator", "step");
+        const CBMRegisteredFunc *step = c_lookup_call_target(&ctx, "test.context.iterator", "step");
         ASSERT_EQ(step == NULL, reverse == 1);
 
         ctx.registry_shared = true;
@@ -18164,8 +18162,8 @@ TEST(clsp_long_way_to_a_base_does_not_hide_the_short_one) {
                     "struct Mid : L%d, Plain {};\nstruct F0 : L%d {};\nstruct S0 : Mid {};\n",
                     LEVELS - 1, LEVELS - 1);
     for (int i = 1; i < SECOND; i++) {
-        pos += snprintf(src + pos, (size_t)(CAP - pos), "struct F%d : F%d {};\nstruct S%d : S%d {};\n",
-                        i, i - 1, i, i - 1);
+        pos += snprintf(src + pos, (size_t)(CAP - pos),
+                        "struct F%d : F%d {};\nstruct S%d : S%d {};\n", i, i - 1, i, i - 1);
     }
     (void)snprintf(src + pos, (size_t)(CAP - pos),
                    "struct One : F%d { int one() { return root; } };\n"
@@ -18189,8 +18187,8 @@ static uint64_t member_search_steps(int alone, int shared) {
     int pos = snprintf(src, CAP, "struct A0 { int a; };\nstruct B0 { int b; };\n");
     for (int i = 1; i < shared; i++) {
         pos += snprintf(src + pos, (size_t)(CAP - pos),
-                        "struct A%d : A%d, B%d {};\nstruct B%d : A%d, B%d {};\n", i, i - 1, i - 1, i,
-                        i - 1, i - 1);
+                        "struct A%d : A%d, B%d {};\nstruct B%d : A%d, B%d {};\n", i, i - 1, i - 1,
+                        i, i - 1, i - 1);
     }
     pos += snprintf(src + pos, (size_t)(CAP - pos), "struct C0 : A%d, B%d {};\n", shared - 1,
                     shared - 1);
@@ -18212,13 +18210,14 @@ static uint64_t member_search_steps(int alone, int shared) {
 static uint64_t scope_search_steps(int shared) {
     enum { CAP = 20000 };
     char *src = malloc(CAP);
-    int pos = snprintf(src, CAP, "struct One { struct Item { void go() {} }; };\n"
-                                 "struct Two { struct Item { void go() {} }; };\n"
-                                 "struct A0 {};\nstruct B0 {};\n");
+    int pos = snprintf(src, CAP,
+                       "struct One { struct Item { void go() {} }; };\n"
+                       "struct Two { struct Item { void go() {} }; };\n"
+                       "struct A0 {};\nstruct B0 {};\n");
     for (int i = 1; i < shared; i++) {
         pos += snprintf(src + pos, (size_t)(CAP - pos),
-                        "struct A%d : A%d, B%d {};\nstruct B%d : A%d, B%d {};\n", i, i - 1, i - 1, i,
-                        i - 1, i - 1);
+                        "struct A%d : A%d, B%d {};\nstruct B%d : A%d, B%d {};\n", i, i - 1, i - 1,
+                        i, i - 1, i - 1);
     }
     (void)snprintf(src + pos, (size_t)(CAP - pos),
                    "struct Top : A%d, B%d { void top(Item &i) { i.go(); } };\n", shared - 1,
@@ -18258,20 +18257,20 @@ TEST(clsp_many_levels_of_shared_bases) {
 
 /* Every form of a parameter hides the member of its name. */
 TEST(clsp_parameters_hide_the_member) {
-    CBMFileResult *r = extract_cpp(
-        "struct Par {\n  int width;\n  int plain() { return width; }\n"
-        "  int hid1(int width = 0) { return width; }\n"
-        "  int hid2(int width[]) { return width[0]; }\n"
-        "  int hid3(int (&width)[3]) { return width[1]; }\n"
-        "  int hid4(int*& width) { return *width; }\n"
-        "  int hid5(int (*width)(int)) { return use(width); }\n"
-        "  template <class... A> int hid6(A&&... width) { return use(width...); }\n"
-        "  int hid7(int Par::*width) { return use(width); }\n"
-        "  int hid8(int (Par::*width)(int)) { return use(width); }\n"
-        "  int hid9(int lib::Par::*const width) { return use(width); }\n"
-        "  int hid10() { int Par::*width = 0; return use(width); }\n"
-        "  int hid11() { int (Par::*width)(int); return use(width); }\n"
-        "  int hid12() { int Par::**width = nullptr; return use(width); }\n};\n");
+    CBMFileResult *r =
+        extract_cpp("struct Par {\n  int width;\n  int plain() { return width; }\n"
+                    "  int hid1(int width = 0) { return width; }\n"
+                    "  int hid2(int width[]) { return width[0]; }\n"
+                    "  int hid3(int (&width)[3]) { return width[1]; }\n"
+                    "  int hid4(int*& width) { return *width; }\n"
+                    "  int hid5(int (*width)(int)) { return use(width); }\n"
+                    "  template <class... A> int hid6(A&&... width) { return use(width...); }\n"
+                    "  int hid7(int Par::*width) { return use(width); }\n"
+                    "  int hid8(int (Par::*width)(int)) { return use(width); }\n"
+                    "  int hid9(int lib::Par::*const width) { return use(width); }\n"
+                    "  int hid10() { int Par::*width = 0; return use(width); }\n"
+                    "  int hid11() { int (Par::*width)(int); return use(width); }\n"
+                    "  int hid12() { int Par::**width = nullptr; return use(width); }\n};\n");
     ASSERT_NOT_NULL(r);
     int plain = count_field_rows(r, "Par.plain", "Par.width");
     int hidden = count_field_rows(r, "Par.hid", "Par.width");
@@ -18309,26 +18308,26 @@ static int count_calls_from(const CBMFileResult *r, const char *caller, const ch
 
 /* `head.run()` in a method is `this->head.run()`, unless a local has the name. */
 TEST(clsp_bare_member_has_its_type) {
-    CBMFileResult *r = extract_cpp(
-        "struct Other { void run() {} int left; };\n"
-        "struct Node { void run() {} int left; Node *next; };\n"
-        "struct Root { Node deep; };\n"
-        "Other peek();\n"
-        "struct List : Root {\n  Node head;\n  Node *tail;\n  Node peek;\n"
-        "  void own() { head.run(); }\n"
-        "  void arrow() { tail->next->run(); }\n"
-        "  void base() { deep.run(); }\n"
-        "  void inner() { auto f = [this] { head.run(); }; f(); }\n"
-        "  void field() { use(head.left); }\n"
-        "  void twin() { peek.run(); }\n"
-        "  void local() { Other head; head.run(); }\n"
-        "  void param(Other head) { head.run(); }\n"
-        "  void blind() { auto head = unseen(); head.run(); }\n"
-        "  template <class... A> void pack(A... head) { use(head.run()...); }\n"
-        "  void each() { for (auto &head : unseen()) head.run(); }\n"
-        "  void later();\n};\n"
-        "void List::later() { head.run(); }\n"
-        "void loose() { head.run(); }\n");
+    CBMFileResult *r =
+        extract_cpp("struct Other { void run() {} int left; };\n"
+                    "struct Node { void run() {} int left; Node *next; };\n"
+                    "struct Root { Node deep; };\n"
+                    "Other peek();\n"
+                    "struct List : Root {\n  Node head;\n  Node *tail;\n  Node peek;\n"
+                    "  void own() { head.run(); }\n"
+                    "  void arrow() { tail->next->run(); }\n"
+                    "  void base() { deep.run(); }\n"
+                    "  void inner() { auto f = [this] { head.run(); }; f(); }\n"
+                    "  void field() { use(head.left); }\n"
+                    "  void twin() { peek.run(); }\n"
+                    "  void local() { Other head; head.run(); }\n"
+                    "  void param(Other head) { head.run(); }\n"
+                    "  void blind() { auto head = unseen(); head.run(); }\n"
+                    "  template <class... A> void pack(A... head) { use(head.run()...); }\n"
+                    "  void each() { for (auto &head : unseen()) head.run(); }\n"
+                    "  void later();\n};\n"
+                    "void List::later() { head.run(); }\n"
+                    "void loose() { head.run(); }\n");
     ASSERT_NOT_NULL(r);
     int typed = count_calls_from(r, "List.own", "Node.run") +
                 count_calls_from(r, "List.arrow", "Node.run") +
@@ -18369,7 +18368,7 @@ TEST(clsp_every_local_hides_the_member) {
         {"Other kid(int); use(kid(1));", false},
         {"Other *child{nullptr}; child->run();", true},
         {"Other *&child = given; child->run();", true},
-        {"auto *&child = given; child->run();", false},
+        {"auto *&child = given; child->run();", true},
         {"auto *child = get(); child->run();", true},
         {"Other *other = get(), *child = other; child->run();", true},
         {"static Other *child = get(); child->run();", true},
@@ -18405,17 +18404,19 @@ TEST(clsp_every_local_hides_the_member) {
     enum { SHAPES = sizeof(shapes) / sizeof(shapes[0]), CAP = 16384 };
     char *src = malloc(CAP);
     ASSERT_NOT_NULL(src);
-    int pos = snprintf(src, CAP,
-                       "struct Node { void run() {} };\nstruct Other { void run() {} };\n"
-                       "struct Pair { Other *first; Other *second; };\nOther *get();\n"
-                       "extern Other *given;\nextern Other one;\nextern Other many[2];\n"
-                       "Other *named;\nOther *row[2];\n"
-                       "struct List {\n  Node *child;\n  Node kid;\n  Node *named;\n  Node *row[2];\n"
-                       "  void proto() { Other *make(int); child->run(); }\n"
-                       "  void global() { named->run(); }\n  void globals() { row[0]->run(); }\n"
-                       "  void after() { { Other *child = get(); } child->run(); }\n");
+    int pos =
+        snprintf(src, CAP,
+                 "struct Node { void run() {} };\nstruct Other { void run() {} };\n"
+                 "struct Pair { Other *first; Other *second; };\nOther *get();\n"
+                 "extern Other *given;\nextern Other one;\nextern Other many[2];\n"
+                 "Other *named;\nOther *row[2];\n"
+                 "struct List {\n  Node *child;\n  Node kid;\n  Node *named;\n  Node *row[2];\n"
+                 "  void proto() { Other *make(int); child->run(); }\n"
+                 "  void global() { named->run(); }\n  void globals() { row[0]->run(); }\n"
+                 "  void after() { { Other *child = get(); } child->run(); }\n");
     for (int i = 0; i < SHAPES; i++) {
-        pos += snprintf(src + pos, (size_t)(CAP - pos), "  void s%d_() { %s }\n", i, shapes[i].body);
+        pos +=
+            snprintf(src + pos, (size_t)(CAP - pos), "  void s%d_() { %s }\n", i, shapes[i].body);
     }
     (void)snprintf(src + pos, (size_t)(CAP - pos), "};\n");
     CBMFileResult *r = extract_cpp(src);
@@ -18428,7 +18429,8 @@ TEST(clsp_every_local_hides_the_member) {
         const int member = count_calls_from(r, caller, "Node.run");
         const int local = count_calls_from(r, caller, "Other.run");
         if (member != 0 || local != shapes[i].typed) {
-            printf("    %s: %d calls of the member, %d of the local\n", shapes[i].body, member, local);
+            printf("    %s: %d calls of the member, %d of the local\n", shapes[i].body, member,
+                   local);
             bad++;
         }
     }
@@ -18441,6 +18443,67 @@ TEST(clsp_every_local_hides_the_member) {
     PASS();
 }
 
+/* The type of a name that is known only behind one more step: a smart pointer class of
+ * the project, `const` in a template argument, a loop over a reference, an alias for the
+ * type of a member, and `Gear g(Gear::kSmall)`, which reads like a prototype. */
+TEST(clsp_types_one_step_further) {
+    static const char *const calls[] = {
+        "gear_->run();",
+        "(*gear_).run();",
+        "unique_ptr<Gear> own; own->run();",
+        "std::vector<const Gear *> all; for (const auto *g : all) g->run();",
+        "std::vector<const Gear *> all; for (auto g : all) g->run();",
+        "std::vector<const Gear> all; for (const auto &g : all) g.run();",
+        "std::vector<Gear *> v; const std::vector<Gear *> &all = v; for (auto *g : all) g->run();",
+        "for (auto *g : given) g->run();",
+        "for (auto *g : kept()) g->run();",
+        "named_->run();",
+        "Gear g(Gear::kSmall); g.run();",
+        "Gear g(1, Gear::kSmall); g.run();",
+        "Gear g(Other::kOne); g.run();",
+        "made(1).run();",
+    };
+    enum { CALLS = sizeof(calls) / sizeof(calls[0]), CAP = 8192 };
+    char *src = malloc(CAP);
+    ASSERT_NOT_NULL(src);
+    int pos = snprintf(
+        src, CAP,
+        "#include <vector>\n"
+        "template <class T> class unique_ptr : public base::unique_ptr<T> {\n public:\n"
+        "  using original = base::unique_ptr<T>;\n"
+        "  typename original::pointer operator->() const { return original::get(); }\n"
+        "  typename std::add_lvalue_reference<T>::type operator*() const { return *this; }\n};\n"
+        "struct Gear {\n  enum Size { kSmall };\n  void run() const {}\n};\n"
+        "struct Other {\n  enum Size { kOne };\n  struct Inner {};\n  typedef int Kind;\n  void "
+        "run() const {}\n};\n"
+        "Gear made(Other::Kind);\n"
+        "const std::vector<const Gear *> &kept();\n"
+        "struct Box {\n  using Ptr = std::unique_ptr<Gear>;\n  unique_ptr<Gear> gear_;\n"
+        "  Ptr named_;\n  void proto() { Gear other(Other::Inner); other.run(); }\n");
+    for (int i = 0; i < CALLS; i++) {
+        pos += snprintf(src + pos, (size_t)(CAP - pos),
+                        "  void s%d_(const std::vector<Gear *> &given) { %s }\n", i, calls[i]);
+    }
+    (void)snprintf(src + pos, (size_t)(CAP - pos), "};\n");
+    CBMFileResult *r = extract_cpp(src);
+    free(src);
+    ASSERT_NOT_NULL(r);
+    int bad = 0;
+    for (int i = 0; i < CALLS; i++) {
+        char caller[32];
+        snprintf(caller, sizeof(caller), "Box.s%d_", i);
+        if (count_calls_from(r, caller, "Gear.run") != 1) {
+            printf("    %s: no call of the class\n", calls[i]);
+            bad++;
+        }
+    }
+    const int proto = count_calls_from(r, "Box.proto", "Gear.run");
+    cbm_free_result(r);
+    ASSERT_EQ(bad, 0);
+    ASSERT_EQ(proto, 0);
+    PASS();
+}
+
 /* A method or a class of the nearer class hides the data member of a base, and what is
  * called in `told()` is no data member that cannot be called. */
 TEST(clsp_nearer_member_hides_the_field_of_a_base) {
@@ -18448,7 +18511,8 @@ TEST(clsp_nearer_member_hides_the_field_of_a_base) {
         "struct Node { void run() {} };\nstruct Other { void run() {} };\n"
         "struct Call { Other operator()(int) { return Other(); } };\n"
         "struct Deep { Node *next; Node size; Node item; Node told; Node kept; };\n"
-        "struct Mid : Deep {\n  Other *next() { return nullptr; }\n  Other size() { return Other(); }\n"
+        "struct Mid : Deep {\n  Other *next() { return nullptr; }\n  Other size() { return "
+        "Other(); }\n"
         "  struct item { void run() {} };\n  Other told();\n  Call fun;\n"
         "  void by_next() { next()->run(); }\n  void by_size() { size().run(); }\n"
         "  void by_item() { item().run(); }\n  void by_told() { told().run(); }\n"
@@ -18495,11 +18559,12 @@ TEST(clsp_scope_of_a_class_after_a_longer_search) {
 
 /* A capture with an initializer is a local of the lambda, whatever its type. */
 TEST(clsp_init_capture_hides_the_member) {
-    CBMFileResult *r = extract_cpp("struct Pane {\n  int grid;\n"
-                                   "  void go(Unseen& u) { auto f = [grid = u.copy()] { use(grid); }; f(); }\n"
-                                   "  void plain() { auto f = [this] { use(grid); }; f(); }\n};\n"
-                                   "struct Timer { int left; };\n"
-                                   "void start(Timer t) { auto f = [t = t.copy()] { use(t.left); }; f(); }\n");
+    CBMFileResult *r =
+        extract_cpp("struct Pane {\n  int grid;\n"
+                    "  void go(Unseen& u) { auto f = [grid = u.copy()] { use(grid); }; f(); }\n"
+                    "  void plain() { auto f = [this] { use(grid); }; f(); }\n};\n"
+                    "struct Timer { int left; };\n"
+                    "void start(Timer t) { auto f = [t = t.copy()] { use(t.left); }; f(); }\n");
     ASSERT_NOT_NULL(r);
     int moved = count_field_rows(r, "start", "Timer.left");
     int hidden = count_field_rows(r, "Pane.go", "Pane.grid");
@@ -18529,6 +18594,7 @@ SUITE(c_lsp) {
     RUN_TEST(clsp_notes_the_types_of_other_files);
     RUN_TEST(clsp_bare_member_has_its_type);
     RUN_TEST(clsp_every_local_hides_the_member);
+    RUN_TEST(clsp_types_one_step_further);
     RUN_TEST(clsp_nearer_member_hides_the_field_of_a_base);
     RUN_TEST(clsp_init_capture_hides_the_member);
     RUN_TEST(clsp_qualified_type_annotations_skip_dead_registry_lookup);
