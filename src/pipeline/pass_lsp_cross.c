@@ -5301,14 +5301,23 @@ struct pxc_engine {
 
 /* ── Go ── */
 
-/* The sets of fields whose struct, or whose fields, the per-file run did not
- * know: the run over the project reads the same places and knows more of them. */
-static void pxc_go_drop_unread_sets(CBMResolvedCallArray *calls) {
+/* Whether the run over the project, which knows more types, answers for the row:
+ * a set of a field whose struct, or whose fields, the per-file run did not know,
+ * or a handler handed on beside values of types it did not know. */
+static bool pxc_go_row_is_open(const CBMResolvedCall *row) {
+    if (row->kind == CBM_RESOLVED_FIELD_FUNC_USE) {
+        return strcmp(row->strategy, "lsp_field_argument") == 0;
+    }
+    return row->kind == CBM_RESOLVED_FIELD_FUNC_SET &&
+           (!strchr(row->callee_qn, '.') || strcmp(row->strategy, CBM_GO_UNREAD_FIELD) == 0 ||
+            strcmp(row->strategy, CBM_GO_UNREAD_STRUCT) == 0);
+}
+
+static void pxc_go_drop_open_rows(CBMResolvedCallArray *calls) {
     int kept = 0;
     for (int i = 0; i < calls->count; i++) {
         const CBMResolvedCall *row = &calls->items[i];
-        if (row->kind != CBM_RESOLVED_FIELD_FUNC_SET ||
-            (strchr(row->callee_qn, '.') && strcmp(row->strategy, CBM_GO_UNREAD_FIELD) != 0)) {
+        if (!pxc_go_row_is_open(row)) {
             calls->items[kept++] = *row;
         }
     }
@@ -5316,7 +5325,7 @@ static void pxc_go_drop_unread_sets(CBMResolvedCallArray *calls) {
 }
 
 static bool pxc_go_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
-    pxc_go_drop_unread_sets(&f->result->resolved_calls);
+    pxc_go_drop_open_rows(&f->result->resolved_calls);
     /* Tier 3 (metadata-driven): pure lookup over the Tier-1 lsp_unresolved
      * entries -- no parse, no AST walk -- then the AST walk against the
      * overlay (chained to the sealed base). */
@@ -5329,7 +5338,7 @@ static bool pxc_go_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
 }
 
 static bool pxc_go_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
-    pxc_go_drop_unread_sets(&f->result->resolved_calls);
+    pxc_go_drop_open_rows(&f->result->resolved_calls);
     cbm_run_go_lsp_cross(w->scratch, f->source, f->source_len, f->module_qn, f->rel_path, w->defs,
                          w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
                          f->result->cached_tree, w->out);

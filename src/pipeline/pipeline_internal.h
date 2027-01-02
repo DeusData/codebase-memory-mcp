@@ -1104,10 +1104,10 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_route_handler(
  * and, when the registration names one the project has, `handler` HANDLES it.
  * The CALLS edge names each such handler too (`handlers`,
  * cbm_gbuf_note_handler): an update learns from it which file a HANDLES edge
- * comes from (cbm_delta_unlink_handlers). */
+ * comes from (cbm_delta_unlink_handlers). `site`: the byte the call starts at. */
 #define CBM_ROUTE_REGISTRATION_PROP "\"via\":\"route_registration\""
 bool cbm_pipeline_emit_route_registration(cbm_gbuf_t *gb, int64_t source_id, int64_t route_id,
-                                          const char *callee, const char *path,
+                                          uint32_t site, const char *callee, const char *path,
                                           const cbm_gbuf_node_t *handler);
 
 /* Whether the decorator, annotation or file of a definition with these node
@@ -3264,9 +3264,12 @@ typedef struct cbm_go_field_base {
 
 cbm_go_field_funcs_t *cbm_go_field_funcs_new(void);
 void cbm_go_field_funcs_free(cbm_go_field_funcs_t *f);
-/* One Go file's rows, once its calls are resolved; any thread. */
+/* One Go file's rows, once its calls are resolved; any thread. The import map
+ * (local name -> package) finds the structs of a file that no run over the
+ * project has read; NULL where each file has one. */
 void cbm_go_field_funcs_collect(cbm_go_field_funcs_t *f, const char *rel,
-                                const CBMFileResult *result);
+                                const CBMFileResult *result, const char **imp_keys,
+                                const char **imp_vals, int imp_count);
 /* Join ctx->go_field_funcs over the project and free it. */
 void cbm_pipeline_go_field_funcs_link(cbm_pipeline_ctx_t *ctx);
 /* What the store holds of them, read before the purge of `paths`; 0, or -1 on
