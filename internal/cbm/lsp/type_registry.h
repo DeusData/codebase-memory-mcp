@@ -108,6 +108,8 @@ typedef struct {
     bool is_interface;
     bool is_object; // Kotlin `object`/`companion object` singleton (member calls are static)
     bool is_seed;   // registered by a language seed (stdlib, frameworks), not from project source
+    bool is_typedef;     // C family: `typedef struct X Y;`, a name without members of its own
+    bool in_source_file; // C family: CBMLSPDef.in_source_file
     bool is_undeclared; // C++ per-file: only a method defined outside the class names it here
     bool is_alias;      // TS: `type Foo = ..` of the file itself, and no class or interface Foo
 

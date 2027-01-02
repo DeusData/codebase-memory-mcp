@@ -911,6 +911,7 @@ typedef struct {
     /* CBMReexportKind: ES `export {a as b} from` or `export * from`; NONE
      * otherwise. Fills padding: the struct does not grow. */
     uint8_t reexport;
+    bool angled; // C family: written `<x.h>`, so no file beside the includer is meant first
 } CBMImport;
 
 /* CBMImport.vis */

@@ -3558,12 +3558,13 @@ static void parse_c_imports_in(CBMExtractCtx *ctx, TSNode parent, int depth) {
         }
 
         char *path = strip_quotes(a, cbm_node_text(a, path_node, ctx->source));
+        bool angled = path && path[0] == '<';
         path = strip_angle_brackets(a, path);
         if (!path || !path[0]) {
             continue;
         }
 
-        CBMImport imp = {.local_name = path_last(a, path), .module_path = path};
+        CBMImport imp = {.local_name = path_last(a, path), .module_path = path, .angled = angled};
         cbm_imports_push(&ctx->result->imports, a, imp);
     } while (ts_tree_cursor_goto_next_sibling(&cursor));
     ts_tree_cursor_delete(&cursor);
