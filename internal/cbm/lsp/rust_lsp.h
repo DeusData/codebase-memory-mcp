@@ -267,6 +267,7 @@ typedef struct {
      * re-invocations have no distinct source site to attribute. Reset at each
      * top-level invocation so distinct source sites keep their attribution. */
     CBMNegMemo macro_memo;
+    TSNode field_site;
 } RustLSPContext;
 
 /* Initialise an empty context for processing one file. */

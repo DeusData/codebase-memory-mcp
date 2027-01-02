@@ -1231,12 +1231,14 @@ typedef struct {
     const char *caller_qn;
     const char *member;
     int next;
+    uint32_t site_start_byte;
+    uint32_t site_end_byte;
 } cbm_pipeline_lsp_field_cursor_t;
 
 static inline cbm_pipeline_lsp_field_cursor_t cbm_pipeline_lsp_field_cursor(
     const CBMResolvedCallArray *arr, const cbm_pipeline_lsp_field_index_t *index,
     const char *caller_qn, const char *member) {
-    cbm_pipeline_lsp_field_cursor_t cursor = {index, arr, caller_qn, member, 0};
+    cbm_pipeline_lsp_field_cursor_t cursor = {index, arr, caller_qn, member, 0, 0, 0};
     if (index && caller_qn && member) {
         int low = 0;
         int high = index->count;
@@ -1258,21 +1260,19 @@ static inline const CBMResolvedCall *cbm_pipeline_lsp_field_next(
     if (!cursor->caller_qn || !cursor->member) {
         return NULL;
     }
-    if (cursor->index) {
-        if (cursor->next >= cursor->index->count) {
-            return NULL;
-        }
-        const CBMResolvedCall *row = cursor->index->rows[cursor->next];
-        if (cbm_pipeline_lsp_field_key_cmp(row, cursor->caller_qn, cursor->member) != 0) {
+    int count = cursor->index ? cursor->index->count : cursor->arr ? cursor->arr->count : 0;
+    while (cursor->next < count) {
+        const CBMResolvedCall *row =
+            cursor->index ? cursor->index->rows[cursor->next] : &cursor->arr->items[cursor->next];
+        bool named = cbm_pipeline_lsp_field_row_usable(row) &&
+                     cbm_pipeline_lsp_field_key_cmp(row, cursor->caller_qn, cursor->member) == 0;
+        if (cursor->index && !named) {
             return NULL;
         }
         cursor->next++;
-        return row;
-    }
-    while (cursor->arr && cursor->next < cursor->arr->count) {
-        const CBMResolvedCall *row = &cursor->arr->items[cursor->next++];
-        if (cbm_pipeline_lsp_field_row_usable(row) &&
-            cbm_pipeline_lsp_field_key_cmp(row, cursor->caller_qn, cursor->member) == 0) {
+        if (named &&
+            (!cursor->site_start_byte || row->site_start_byte == cursor->site_start_byte) &&
+            (!cursor->site_end_byte || row->site_end_byte == cursor->site_end_byte)) {
             return row;
         }
     }
@@ -1287,6 +1287,11 @@ static inline const cbm_gbuf_node_t *cbm_pipeline_lsp_field_node(const cbm_gbuf_
                                                                  const CBMResolvedCall *row) {
     const cbm_gbuf_node_t *node =
         cbm_pipeline_lsp_target_node_policy(gbuf, project_name, row->callee_qn, false, false);
+    if (node && node->label && strcmp(node->label, "Method") == 0) {
+        char twin[CBM_SZ_1K];
+        int n = snprintf(twin, sizeof(twin), "%s#field", node->qualified_name);
+        node = n > 0 && (size_t)n < sizeof(twin) ? cbm_gbuf_find_by_qn(gbuf, twin) : NULL;
+    }
     return node && node->label && strcmp(node->label, "Field") == 0 ? node : NULL;
 }
 
