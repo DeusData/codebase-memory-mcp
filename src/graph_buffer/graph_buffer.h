@@ -187,11 +187,16 @@ int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_i
                              const char *properties_json);
 
 /* Note that `source_id`, a function, registers the function `handler` (a QN)
- * for the Route `route_id`. The names are gathered, also over a merge, and
- * written once, on export, into the `handlers` of the CALLS edge between the
- * two: each name once, in their order. */
-void cbm_gbuf_note_handler(cbm_gbuf_t *gb, int64_t source_id, int64_t route_id,
+ * for the Route `route_id` with the call at byte `site` of its file. The names are gathered, also
+ * over a merge, and written once, on export, into the `handlers` of the CALLS edge between the two:
+ * each name once, in their order. */
+void cbm_gbuf_note_handler(cbm_gbuf_t *gb, int64_t source_id, int64_t route_id, uint32_t site,
                            const char *handler);
+
+/* Visit the names noted so far, in no fixed order. */
+typedef void (*cbm_gbuf_handler_fn)(int64_t source_id, int64_t route_id, uint32_t site,
+                                    const char *handler, void *ud);
+void cbm_gbuf_foreach_handler(const cbm_gbuf_t *gb, cbm_gbuf_handler_fn fn, void *ud);
 
 /* Insert a read-only stand-in edge: an edge an unchanged file made, which an
  * update loads so that a pass reads what a full build sees (pipeline_delta.c

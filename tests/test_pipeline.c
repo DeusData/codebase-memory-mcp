@@ -52934,6 +52934,117 @@ TEST(incremental_routes_go_mux_field_handler) {
 #undef RTI_MUX_LATE
 #undef RTI_MUX_ROUTES
 
+/* The function in a field takes the field's place at its route, and gives it back
+ * when some file sets a field of that name on a struct nothing tells of; without
+ * that write it is there again. An edit that keeps such a write, or that leaves
+ * every field where it led, stays a repair. */
+#define RTI_FIELD_SETUP(more)                                                \
+    "package cart\n\nimport \"example.com/di\"\n\nfunc Setup() {\n"          \
+    "\ts := di.Load[*Set]()\n\ts.Boot()\n" more "}\n"
+#define RTI_FIELD_MORE(more)                                                 \
+    "package cart\n\nfunc More(s *Set) {\n\ts.Boot()\n" more "}\n"
+#define RTI_FIELD_ROUTES(more)                            \
+    "package web\n\nimport (\n\t\"example.com/m/cart\"\n" \
+    "\t\"github.com/gorilla/mux\"\n)\n\n"                 \
+    "func Routes(r *mux.Router, set *cart.Set) {\n" more  \
+    "\tr.HandleFunc(\"/list\", set.List).Methods(\"GET\")\n}\n"
+#define RTI_FIELD_LITERAL(body)                                                 \
+    "package cart\n\nimport \"net/http\"\n\n"                                    \
+    "func alt(w http.ResponseWriter, r *http.Request) {" body "}\n\n"           \
+    "func Alt() Set { return Set{alt} }\n"
+TEST(incremental_routes_go_field_func) {
+    static const char field[] = "HANDLES fdinc.cart.Set.List -> __route__GET__/list ";
+    static const char func[] = "HANDLES fdinc.cart.list -> __route__GET__/list ";
+    static const rti_edit_t lost = {"cart/setup.go", RTI_FIELD_SETUP("\ts.List = other\n")};
+    static const rti_edit_t lost_too = {"cart/setup.go",
+                                        RTI_FIELD_SETUP("\ts.Boot()\n\ts.List = other\n")};
+    static const rti_edit_t plain = {"cart/setup.go", RTI_FIELD_SETUP("")};
+    static const rti_edit_t again = {"cart/more.go", RTI_FIELD_MORE("\ts.List = list\n")};
+    static const rti_edit_t once = {"cart/more.go", RTI_FIELD_MORE("")};
+    static const rti_edit_t two = {"cart/more.go", RTI_FIELD_MORE("\ts.List = other\n")};
+    /* a literal without keys, alone in its file; the second file is skipped by
+     * the run over the project */
+    static const rti_edit_t lit = {"cart/more.go", RTI_FIELD_LITERAL("")};
+    static const rti_edit_t gen = {"cart/more.gen.go", RTI_FIELD_LITERAL("")};
+    static const rti_edit_t gen_too = {"cart/more.gen.go", RTI_FIELD_LITERAL(" _ = 1 ")};
+    static const rti_edit_t gen_once = {"cart/more.gen.go", RTI_FIELD_MORE("")};
+    /* one function registers the path twice */
+    static const rti_edit_t beside = {
+        "web/direct.go", "package web\n\nimport \"net/http\"\n\n"
+                         "func Direct(w http.ResponseWriter, r *http.Request) {}\n"};
+    static const rti_edit_t twice = {
+        "web/routes.go", RTI_FIELD_ROUTES("\tr.HandleFunc(\"/list\", Direct).Methods(\"GET\")\n")};
+    /* another file registers the path too, and names its own handler */
+    static const char direct_row[] = "HANDLES fdinc.web.Direct -> __route__GET__/list ";
+    static const rti_edit_t direct = {
+        "web/direct.go",
+        "package web\n\nimport (\n\t\"net/http\"\n\n\t\"github.com/gorilla/mux\"\n)\n\n"
+        "func Direct(w http.ResponseWriter, r *http.Request) {}\n\n"
+        "func More(r *mux.Router) { r.HandleFunc(\"/list\", Direct).Methods(\"GET\") }\n"};
+    static const rti_edit_t routes = {"web/routes.go", RTI_FIELD_ROUTES("\tr.StrictSlash(true)\n")};
+    static const struct {
+        const char *name;
+        const rti_edit_t *setup;
+        const rti_edit_t *more;
+        const rti_edit_t *edit;
+        int route;
+        const char *before;
+        const char *after;
+    } cases[] = {
+        {"unowned set comes", &plain, &once, &lost, RTI_ANY_ROUTE, func, field},
+        {"unowned set goes", &lost, &once, &plain, RTI_ANY_ROUTE, field, func},
+        {"unowned set stays", &lost, &once, &lost_too, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, field,
+         field},
+        {"the same value goes", &plain, &again, &once, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, func,
+         func},
+        {"a second value comes", &plain, &again, &two, RTI_ANY_ROUTE, func, field},
+        {"one of two registrations is read", &plain, &direct, &routes,
+         CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, direct_row, func},
+        {"a lone literal comes", &plain, &once, &lit, RTI_ANY_ROUTE, func, field},
+        {"a lone literal goes", &plain, &lit, &once, RTI_ANY_ROUTE, field, func},
+        {"a generated literal comes", &plain, &gen_once, &gen, RTI_ANY_ROUTE, func, field},
+        {"a generated literal goes", &plain, &gen, &gen_once, RTI_ANY_ROUTE, field, func},
+        {"a generated literal stays", &plain, &gen, &gen_too, RTI_ANY_ROUTE, field, field},
+        {"a path is registered twice", &plain, &beside, &twice, RTI_ANY_ROUTE, func, func},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const rti_edit_t files[] = {
+            {"go.mod",
+             "module example.com/m\n\ngo 1.22\n\nrequire github.com/gorilla/mux v1.8.1\n"},
+            {"cart/set.go", "package cart\n\nimport \"net/http\"\n\n"
+                            "type Set struct{ List http.HandlerFunc }\n\n"
+                            "func (s *Set) Boot() {}\n\n"
+                            "func New() *Set { return &Set{List: list} }\n"},
+            {"cart/list.go", "package cart\n\nimport \"net/http\"\n\n"
+                             "func list(w http.ResponseWriter, r *http.Request) {}\n\n"
+                             "func other(w http.ResponseWriter, r *http.Request) {}\n"},
+            {"web/routes.go", RTI_FIELD_ROUTES("")},
+            *cases[i].setup,
+            *cases[i].more};
+        const rti_case_t c = {.name = cases[i].name,
+                              .fillers = 60,
+                              .extra = files,
+                              .n_extra = sizeof(files) / sizeof(files[0]),
+                              .edits = cases[i].edit,
+                              .n_edits = 1,
+                              .want_route = cases[i].route,
+                              .base_qn = "__route__GET__/list",
+                              .after_qn = "__route__GET__/list",
+                              .after_present = true,
+                              .base_call = cases[i].before,
+                              .after_call = cases[i].after,
+                              .all_props = true};
+        wrong += rti_run_case(&c, NULL) != 0;
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+#undef RTI_FIELD_LITERAL
+#undef RTI_FIELD_ROUTES
+#undef RTI_FIELD_MORE
+#undef RTI_FIELD_SETUP
+
 /* A route that one file registers and another one handles, as most web projects
  * have it. The HANDLES edge comes from the registering file: it stays over an
  * edit of the handler's file, and it follows a new path or another handler. A
@@ -52970,6 +53081,15 @@ typedef struct {
     "package web\n\nimport \"github.com/gorilla/mux\"\n\n"                  \
     "func Routes(r *mux.Router, s *Set) {\n\tr.HandleFunc(\"" path          \
     "\", s." handler ").Methods(\"GET\")\n}\n"
+/* The fields hold functions, which take their place at the Route: set beside the
+ * functions, or beside the registration. */
+#define RTI_GO_FILLED                                                            \
+    "type Set struct {\n\tList http.HandlerFunc\n\tShow http.HandlerFunc\n}\n\n" \
+    "func New() *Set { return &Set{List: List, Show: Show} }\n\n"
+#define RTI_GO_FIELD_BESIDE(path, handler)                                                         \
+    "package web\n\nimport (\n\t\"net/http\"\n\n\t\"github.com/gorilla/mux\"\n)\n\n" RTI_GO_FILLED \
+    "func Routes(r *mux.Router, s *Set) {\n\tr.HandleFunc(\"" path "\", s." handler                \
+    ").Methods(\"GET\")\n}\n"
 #define RTI_JS_LIST(body)                                                           \
     "function list(req, res) { res.send(" body "); }\n"                             \
     "function show(req, res) { res.send('y'); }\nmodule.exports = { list, show };\n"
@@ -52996,10 +53116,17 @@ static const rti_web_t RTI_WEB[] = {
     {"gorilla/mux", "web/list.go", RTI_GO_LIST(""), RTI_GO_LIST(" _ = 1 "), "web/routes.go",
      RTI_GO_MUX("/things", "List"), RTI_GO_MUX("/goods", "List"), RTI_GO_MUX("/things", "Show"),
      "fdinc.web.List", "fdinc.web.Show", "GET", true},
-    {"gorilla/mux, a field", "web/list.go", RTI_GO_FIELDS("1"),
-     RTI_GO_FIELDS("2"), "web/routes.go",
+    {"gorilla/mux, a field", "web/list.go", RTI_GO_FIELDS("1"), RTI_GO_FIELDS("2"), "web/routes.go",
      RTI_GO_FIELD("/things", "List"), RTI_GO_FIELD("/goods", "List"),
      RTI_GO_FIELD("/things", "Show"), "fdinc.web.Set.List", "fdinc.web.Set.Show", "GET", true},
+    {"gorilla/mux, a function in a field", "web/list.go", RTI_GO_LIST("") RTI_GO_FILLED,
+     RTI_GO_LIST(" _ = 1 ") RTI_GO_FILLED, "web/routes.go", RTI_GO_FIELD("/things", "List"),
+     RTI_GO_FIELD("/goods", "List"), RTI_GO_FIELD("/things", "Show"), "fdinc.web.List",
+     "fdinc.web.Show", "GET", true},
+    {"gorilla/mux, a field set beside the route", "web/list.go", RTI_GO_LIST(""),
+     RTI_GO_LIST(" _ = 1 "), "web/routes.go", RTI_GO_FIELD_BESIDE("/things", "List"),
+     RTI_GO_FIELD_BESIDE("/goods", "List"), RTI_GO_FIELD_BESIDE("/things", "Show"),
+     "fdinc.web.List", "fdinc.web.Show", "GET", true},
     {"express", "web/list.js", RTI_JS_LIST("'x'"), RTI_JS_LIST("'xx'"), "web/routes.js",
      RTI_JS_ROUTES("app.get('/things', list);"), RTI_JS_ROUTES("app.get('/goods', list);"),
      RTI_JS_ROUTES("app.get('/things', show);"), "fdinc.web.list.list", "fdinc.web.list.show",
@@ -53455,7 +53582,7 @@ static size_t rti_registration_bytes(int count) {
         char qn[64];
         snprintf(qn, sizeof(qn), "a_project.a_folder.a_file.handler_%05d", i);
         int64_t id = cbm_gbuf_upsert_node(gb, "Function", qn, qn, "h.js", i + 1, i + 1, "{}");
-        cbm_pipeline_emit_route_registration(gb, source, route, "app.get", "/x",
+        cbm_pipeline_emit_route_registration(gb, source, route, 1, "app.get", "/x",
                                              cbm_gbuf_find_by_id(gb, id));
     }
     cbm_gbuf_settle_variants(gb);
@@ -53595,6 +53722,8 @@ TEST(incremental_routes_keep_the_links_of_other_projects) {
 #undef RTI_PHP_LIST
 #undef RTI_JS_ROUTES
 #undef RTI_JS_LIST
+#undef RTI_GO_FIELD_BESIDE
+#undef RTI_GO_FILLED
 #undef RTI_GO_FIELD
 #undef RTI_GO_FIELDS
 #undef RTI_GO_MUX
@@ -62473,6 +62602,958 @@ TEST(pipeline_go_mux_route_chain_parallel) {
     return go_mux_chain_case(true);
 }
 
+/* A function held in a struct field: a route handed the field, and a call
+ * through it, lead to the one project function the field is given; two
+ * functions, a value that names none, or only a test's value lead nowhere.
+ * Alike in both passes and after a repair. */
+static int go_field_func_check(const char *db_path, const char *project, bool swapped) {
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    const char *list = swapped ? "makeCreate" : "makeList";
+    ASSERT_EQ(handles_to_route(s, project, list, "__route__GET__/list"), 1);
+    ASSERT_EQ(handles_to_route(s, project, "makeCreate", "__route__POST__/create"), 1);
+    ASSERT_EQ(handles_to_route(s, project, "ping", "__route__GET__/ping"), 1);
+    ASSERT_EQ(handles_to_route(s, project, NULL, "__route__GET__/two"), 0);
+    ASSERT_EQ(handles_to_route(s, project, NULL, "__route__GET__/opaque"), 0);
+    ASSERT_EQ(handles_to_route(s, project, NULL, "__route__GET__/given"), 0);
+    ASSERT_EQ(handles_to_route(s, project, NULL, "__route__GET__/mixed"), 0);
+    ASSERT_EQ(handles_to_route(s, project, NULL, "__route__GET__/again"), 0);
+    ASSERT_EQ(handles_to_route(s, project, NULL, "__route__GET__/either"), 0);
+    ASSERT_EQ(handles_to_route(s, project, NULL, "__route__GET__/ranged"), 0);
+    ASSERT_EQ(cbm_store_count_edges_by_type(s, project, "HANDLES"), 3);
+    ASSERT_EQ(go_calls_between(s, project, ".Client.Create", ".makeCreate", NULL), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".Client.Two", ".makeCreate", NULL), 0);
+    ASSERT_EQ(go_calls_between(s, project, ".Client.Two", ".makeList", NULL), 0);
+    ASSERT_EQ(go_calls_between(s, project, ".Client.Spare", ".spare", NULL), 0);
+    cbm_store_close(s);
+    return 0;
+}
+
+static int go_field_func_run(const char *dir, const char *db_path, char *project, size_t size) {
+    cbm_pipeline_t *p = cbm_pipeline_new(dir, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    snprintf(project, size, "%s", cbm_pipeline_project_name(p));
+    cbm_pipeline_free(p);
+    return 0;
+}
+
+static int go_field_func_case(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_field_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "go.mod", "module example.com/shop\n\ngo 1.22\n");
+    write_temp_file(tmp, "cart/endpoints.go",
+                    "package cart\n"
+                    "\n"
+                    "import (\n"
+                    "\t\"net/http\"\n"
+                    "\n"
+                    "\t\"github.com/go-kit/kit/endpoint\"\n"
+                    ")\n"
+                    "\n"
+                    "type Endpoints struct {\n"
+                    "\tList   endpoint.Endpoint\n"
+                    "\tCreate endpoint.Endpoint\n"
+                    "\tTwo    endpoint.Endpoint\n"
+                    "\tOpaque endpoint.Endpoint\n"
+                    "\tGiven  endpoint.Endpoint\n"
+                    "\tMixed  endpoint.Endpoint\n"
+                    "\tPing   http.HandlerFunc\n"
+                    "\tSpare  func()\n"
+                    "}\n"
+                    "\n"
+                    "func MakeEndpoints(s *Service, given endpoint.Endpoint) *Endpoints {\n"
+                    "\treturn &Endpoints{\n"
+                    "\t\tList:   makeList(s),\n"
+                    "\t\tCreate: makeCreate(s),\n"
+                    "\t\tTwo:    makeList(s),\n"
+                    "\t\tOpaque: makeList(s),\n"
+                    "\t\tGiven:  given,\n"
+                    "\t\tMixed:  wrap(makeList(s)),\n"
+                    "\t\tPing:   ping,\n"
+                    "\t}\n"
+                    "}\n");
+    write_temp_file(tmp, "cart/other.go",
+                    "package cart\n"
+                    "\n"
+                    "import \"github.com/go-kit/kit/endpoint\"\n"
+                    "\n"
+                    "func other(s *Service, e *Endpoints) {\n"
+                    "\te.Two = makeCreate(s)\n"
+                    "\te.Opaque = wrap(makeList(s))\n"
+                    "}\n"
+                    "\n"
+                    "func wrap(e endpoint.Endpoint) endpoint.Endpoint { return e }\n");
+    write_temp_file(tmp, "cart/make.go",
+                    "package cart\n"
+                    "\n"
+                    "import (\n"
+                    "\t\"context\"\n"
+                    "\t\"net/http\"\n"
+                    "\n"
+                    "\t\"github.com/go-kit/kit/endpoint\"\n"
+                    ")\n"
+                    "\n"
+                    "type Service struct{}\n"
+                    "\n"
+                    "func makeList(s *Service) endpoint.Endpoint {\n"
+                    "\treturn func(ctx context.Context, r interface{}) (interface{}, error) { return nil, nil }\n"
+                    "}\n"
+                    "\n"
+                    "func makeCreate(s *Service) endpoint.Endpoint {\n"
+                    "\treturn func(ctx context.Context, r interface{}) (interface{}, error) { return nil, nil }\n"
+                    "}\n"
+                    "\n"
+                    "func ping(w http.ResponseWriter, r *http.Request) {}\n");
+    write_temp_file(tmp, "cart/endpoints_test.go",
+                    "package cart\n"
+                    "\n"
+                    "func fake() *Endpoints { return &Endpoints{List: makeCreate(nil), Spare: spare} }\n"
+                    "\n"
+                    "func spare() {}\n");
+    write_temp_file(tmp, "web/routes.go",
+                    "package web\n"
+                    "\n"
+                    "import (\n"
+                    "\t\"time\"\n"
+                    "\n"
+                    "\tkithttp \"github.com/go-kit/kit/transport/http\"\n"
+                    "\t\"github.com/gorilla/mux\"\n"
+                    "\n"
+                    "\t\"example.com/auth\"\n"
+                    "\t\"example.com/shop/cart\"\n"
+                    ")\n"
+                    "\n"
+                    "func Register(r *mux.Router, e *cart.Endpoints) {\n"
+                    "\tlist := kithttp.NewServer(e.List, decode, encode)\n"
+                    "\tr.Path(\"/list\").Methods(\"GET\").Handler(auth.Log(auth.Check(list, []string{\"read\"}, 5*time.Second, nil)))\n"
+                    "\tr.Path(\"/create\").Methods(\"POST\").Handler(kithttp.NewServer(e.Create, decode, encode))\n"
+                    "\tr.Path(\"/ping\").Methods(\"GET\").Handler(e.Ping)\n"
+                    "\tr.Path(\"/two\").Methods(\"GET\").Handler(kithttp.NewServer(e.Two, decode, encode))\n"
+                    "\tr.Path(\"/opaque\").Methods(\"GET\").Handler(kithttp.NewServer(e.Opaque, decode, encode))\n"
+                    "\tr.Path(\"/mixed\").Methods(\"GET\").Handler(kithttp.NewServer(e.Mixed, decode, encode))\n"
+                    "\tr.Path(\"/given\").Methods(\"GET\").Handler(kithttp.NewServer(e.Given, decode, encode))\n"
+                    "\tagain := kithttp.NewServer(e.List, decode, encode)\n"
+                    "\tagain = kithttp.NewServer(e.Create, decode, encode)\n"
+                    "\tr.Path(\"/again\").Methods(\"GET\").Handler(again)\n"
+                    "\tr.Path(\"/either\").Methods(\"GET\").Handler(auth.Either(again, list))\n"
+                    "\tranged := kithttp.NewServer(e.List, decode, encode)\n"
+                    "\tfor _, ranged = range auth.All() {\n\t}\n"
+                    "\tr.Path(\"/ranged\").Methods(\"GET\").Handler(ranged)\n"
+                    "}\n");
+    write_temp_file(tmp, "web/call.go",
+                    "package web\n"
+                    "\n"
+                    "import (\n"
+                    "\t\"context\"\n"
+                    "\n"
+                    "\t\"example.com/shop/cart\"\n"
+                    ")\n"
+                    "\n"
+                    "type Client struct{ carts *cart.Endpoints }\n"
+                    "\n"
+                    "func (c *Client) Create(ctx context.Context) { c.carts.Create(ctx, nil) }\n"
+                    "\n"
+                    "func (c *Client) Two(ctx context.Context) { c.carts.Two(ctx, nil) }\n"
+                    "\n"
+                    "func (c *Client) Spare() { c.carts.Spare() }\n");
+    for (int i = 0; i < (parallel ? 52 : 12); i++) {
+        char rel[64];
+        char body[128];
+        snprintf(rel, sizeof(rel), "pad/pad_%02d.go", i);
+        snprintf(body, sizeof(body), "package pad\nfunc Pad%02d() int { return %d }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+    char db_path[512];
+    char project[256];
+    snprintf(db_path, sizeof(db_path), "%s/field.db", tmp);
+    ASSERT_EQ(go_field_func_run(tmp, db_path, project, sizeof(project)), 0);
+    ASSERT_EQ(go_field_func_check(db_path, project, false), 0);
+
+    /* the functions' file alone is read again: the routes keep them */
+    write_temp_file(tmp, "cart/make.go",
+                    "package cart\n"
+                    "\n"
+                    "import (\n"
+                    "\t\"context\"\n"
+                    "\t\"net/http\"\n"
+                    "\n"
+                    "\t\"github.com/go-kit/kit/endpoint\"\n"
+                    ")\n"
+                    "\n"
+                    "type Service struct{}\n"
+                    "\n"
+                    "func makeList(s *Service) endpoint.Endpoint {\n"
+                    "\t_ = s\n"
+                    "\treturn func(ctx context.Context, r interface{}) (interface{}, error) { return nil, nil }\n"
+                    "}\n"
+                    "\n"
+                    "func makeCreate(s *Service) endpoint.Endpoint {\n"
+                    "\treturn func(ctx context.Context, r interface{}) (interface{}, error) { return nil, nil }\n"
+                    "}\n"
+                    "\n"
+                    "func ping(w http.ResponseWriter, r *http.Request) {}\n");
+    ASSERT_EQ(go_field_func_run(tmp, db_path, project, sizeof(project)), 0);
+    ASSERT_EQ(go_field_func_check(db_path, project, false), 0);
+
+    /* a field gets another function: the file that uses it is unchanged */
+    write_temp_file(tmp, "cart/endpoints.go",
+                    "package cart\n"
+                    "\n"
+                    "import (\n"
+                    "\t\"net/http\"\n"
+                    "\n"
+                    "\t\"github.com/go-kit/kit/endpoint\"\n"
+                    ")\n"
+                    "\n"
+                    "type Endpoints struct {\n"
+                    "\tList   endpoint.Endpoint\n"
+                    "\tCreate endpoint.Endpoint\n"
+                    "\tTwo    endpoint.Endpoint\n"
+                    "\tOpaque endpoint.Endpoint\n"
+                    "\tGiven  endpoint.Endpoint\n"
+                    "\tMixed  endpoint.Endpoint\n"
+                    "\tPing   http.HandlerFunc\n"
+                    "\tSpare  func()\n"
+                    "}\n"
+                    "\n"
+                    "func MakeEndpoints(s *Service, given endpoint.Endpoint) *Endpoints {\n"
+                    "\treturn &Endpoints{\n"
+                    "\t\tList:   makeCreate(s),\n"
+                    "\t\tCreate: makeCreate(s),\n"
+                    "\t\tTwo:    makeList(s),\n"
+                    "\t\tOpaque: makeList(s),\n"
+                    "\t\tGiven:  given,\n"
+                    "\t\tMixed:  wrap(makeList(s)),\n"
+                    "\t\tPing:   ping,\n"
+                    "\t}\n"
+                    "}\n");
+    ASSERT_EQ(go_field_func_run(tmp, db_path, project, sizeof(project)), 0);
+    ASSERT_EQ(go_field_func_check(db_path, project, true), 0);
+    th_rmtree(tmp);
+    PASS();
+}
+
+/* `s.List = other` with an `s` that a library's function gives may set the List
+ * of any struct: no field of that name leads to its function. A write that
+ * cannot hold a function, one in a test, and one to the field of that name of a
+ * known struct leave the others alone. */
+static int go_field_unowned_case(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_unowned_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "go.mod", "module example.com/shop\n\ngo 1.22\n");
+    write_temp_file(tmp, "cart/set.go",
+                    "package cart\n\n"
+                    "type Set struct {\n"
+                    "\tList  func()\n\tAddr  func()\n\tHook  func()\n"
+                    "\tKept  func()\n\tText  func()\n\tTried func()\n}\n\n"
+                    "type Other struct{ Kept func() }\n\n"
+                    "func New() *Set {\n"
+                    "\treturn &Set{List: list, Addr: list, Hook: list, Kept: list, Text: list,"
+                    " Tried: list}\n}\n\n"
+                    "func list() {}\n\n"
+                    "func other() {}\n");
+    write_temp_file(tmp, "cart/setup.go",
+                    "package cart\n\n"
+                    "import \"example.com/di\"\n\n"
+                    "var hook = func(s *Set) { s.Hook = other }\n\n"
+                    "func Setup(o *Other) {\n"
+                    "\ts := di.Load[*Set]()\n"
+                    "\ts.List = other\n"
+                    "\tdi.Fill(&s.Addr)\n"
+                    "\ts.Text = \"none\"\n"
+                    "\to.Kept = other\n"
+                    "}\n");
+    write_temp_file(tmp, "cart/setup_test.go",
+                    "package cart\n\n"
+                    "import \"example.com/di\"\n\n"
+                    "func try() { di.Load[*Set]().Tried = other }\n");
+    write_temp_file(tmp, "web/use.go",
+                    "package web\n\n"
+                    "import \"example.com/shop/cart\"\n\n"
+                    "func UseList(s *cart.Set) { s.List() }\n"
+                    "func UseAddr(s *cart.Set) { s.Addr() }\n"
+                    "func UseHook(s *cart.Set) { s.Hook() }\n"
+                    "func UseKept(s *cart.Set) { s.Kept() }\n"
+                    "func UseText(s *cart.Set) { s.Text() }\n"
+                    "func UseTried(s *cart.Set) { s.Tried() }\n");
+    for (int i = 0; i < (parallel ? 52 : 12); i++) {
+        char rel[64];
+        char body[128];
+        snprintf(rel, sizeof(rel), "pad/pad_%02d.go", i);
+        snprintf(body, sizeof(body), "package pad\nfunc Pad%02d() int { return %d }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+    char db_path[512];
+    char project[256];
+    snprintf(db_path, sizeof(db_path), "%s/unowned.db", tmp);
+    ASSERT_EQ(go_field_func_run(tmp, db_path, project, sizeof(project)), 0);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    static const struct {
+        const char *caller;
+        int links;
+    } wanted[] = {{".UseList", 0}, {".UseAddr", 0}, {".UseHook", 0},
+                  {".UseKept", 1}, {".UseText", 1}, {".UseTried", 1}};
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
+        int links = go_calls_between(s, project, wanted[i].caller, ".list", "go_field_func");
+        if (links != wanted[i].links) {
+            printf("  %s: %d links\n", wanted[i].caller, links);
+            wrong++;
+        }
+    }
+    cbm_store_close(s);
+    th_rmtree(tmp);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* A value that says nothing certain about a field: the values of a literal
+ * without keys where the struct embeds a type or the registry lacks a field,
+ * and a conversion, which copies what another struct holds; that of nil gives
+ * no field a value. */
+static int go_field_unread_case(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_unread_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "go.mod", "module example.com/shop\n\ngo 1.22\n");
+    write_temp_file(tmp, "cart/set.go",
+                    "package cart\n\n"
+                    "type Handler func()\n\n"
+                    "type Base struct{ Name string }\n\n"
+                    "type Set struct {\n\tBase\n\tList  Handler\n\tOther Handler\n}\n\n"
+                    "type Plain struct {\n\tName  string\n\tList  Handler\n\tOther Handler\n}\n\n"
+                    "type Pair struct {\n\tFirst, Second Handler\n\tThird Handler\n}\n\n"
+                    "type Target struct{ Run Handler }\n\n"
+                    "type Renamed = Target\n\n"
+                    "func NewPair() Pair { return Pair{makeList(), makeOther(), makeThird()} }\n\n"
+                    "func makeList() Handler { return func() {} }\n"
+                    "func makeOther() Handler { return func() {} }\n"
+                    "func makeThird() Handler { return func() {} }\n");
+    write_temp_file(tmp, "cart/new.go",
+                    "package cart\n\n"
+                    "func New() Set { return Set{Base{}, makeList(), makeOther()} }\n"
+                    "func NewTarget() Target { return Target{makeList()} }\n"
+                    "func NewRenamed() Renamed { return Renamed{makeOther()} }\n"
+                    "func NewPlain() Plain { return Plain{\"\", makeList(), makeOther()} }\n");
+    write_temp_file(tmp, "jobs/hooks.go",
+                    "package jobs\n\n"
+                    "type Hooks struct{ Done func() }\n\n"
+                    "type jobHooks struct{ Done func() }\n\n"
+                    "type viaPointer struct{ Done func() }\n\n"
+                    "type viaPackage struct{ Done func() }\n\n"
+                    "type Same struct{ Done func() }\n\n"
+                    "var idle = jobHooks{Done: nop}\n"
+                    "var still = viaPointer{Done: nop}\n"
+                    "var quiet = viaPackage{Done: nop}\n"
+                    "var same = Same{Done: nop}\n"
+                    "var _ interface{} = (*Same)(nil)\n"
+                    "var held = Hooks{}\n"
+                    "var copied = viaPackage(held)\n\n"
+                    "func nop() {}\n");
+    write_temp_file(tmp, "jobs/run.go",
+                    "package jobs\n\n"
+                    "func run(h Hooks) {\n\tj := jobHooks(h)\n\tj.Done()\n}\n\n"
+                    "func runPointer(h *Hooks) {\n\tj := (*viaPointer)(h)\n\tj.Done()\n}\n\n"
+                    "func runPackage(j viaPackage) { j.Done() }\n\n"
+                    "func runSame(s Same) {\n\tj := Same(s)\n\tj.Done()\n}\n");
+    write_temp_file(tmp, "web/use.go",
+                    "package web\n\n"
+                    "import \"example.com/shop/cart\"\n\n"
+                    "func UseList(s cart.Set) { s.List() }\n"
+                    "func UseOther(s cart.Set) { s.Other() }\n"
+                    "func PlainOther(s cart.Plain) { s.Other() }\n"
+                    "func UseFirst(p cart.Pair) { p.First() }\n"
+                    "func UseSecond(p cart.Pair) { p.Second() }\n"
+                    "func UseThird(p cart.Pair) { p.Third() }\n"
+                    "func UseTarget(t cart.Target) { t.Run() }\n");
+    for (int i = 0; i < (parallel ? 52 : 12); i++) {
+        char rel[64];
+        char body[128];
+        snprintf(rel, sizeof(rel), "pad/pad_%02d.go", i);
+        snprintf(body, sizeof(body), "package pad\nfunc Pad%02d() int { return %d }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+    char db_path[512];
+    char project[256];
+    snprintf(db_path, sizeof(db_path), "%s/unread.db", tmp);
+    ASSERT_EQ(go_field_func_run(tmp, db_path, project, sizeof(project)), 0);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    static const char *const funcs[] = {".makeList", ".makeOther", ".makeThird", ".nop"};
+    static const struct {
+        const char *caller;
+        const char *func; /* NULL: none of them */
+    } wanted[] = {{".UseList", NULL},    {".UseOther", NULL},   {".PlainOther", ".makeOther"},
+                  {".UseFirst", NULL},   {".UseSecond", NULL}, /* the graph has no node for it */
+                  {".UseThird", NULL},   {".UseTarget", NULL},  {".run", NULL},
+                  {".runPointer", NULL}, {".runPackage", NULL}, {".runSame", ".nop"}};
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
+        for (size_t f = 0; f < sizeof(funcs) / sizeof(funcs[0]); f++) {
+            int links = go_calls_between(s, project, wanted[i].caller, funcs[f], "go_field_func");
+            int want = wanted[i].func && strcmp(wanted[i].func, funcs[f]) == 0;
+            if (links != want) {
+                printf("  %s -> %s: %d links\n", wanted[i].caller, funcs[f], links);
+                wrong++;
+            }
+        }
+    }
+    cbm_store_close(s);
+    th_rmtree(tmp);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+TEST(pipeline_go_field_func_unread_value) {
+    return go_field_unread_case(false);
+}
+
+TEST(pipeline_go_field_func_unread_value_parallel) {
+    return go_field_unread_case(true);
+}
+
+/* Files with nothing to resolve: past 50 files an index takes the parallel route. */
+static void go_write_pads(const char *dir, int count) {
+    for (int i = 0; i < count; i++) {
+        char rel[64];
+        char body[128];
+        snprintf(rel, sizeof(rel), "pad/pad_%02d.go", i);
+        snprintf(body, sizeof(body), "package pad\nfunc Pad%02d() int { return %d }\n", i, i);
+        write_temp_file(dir, rel, body);
+    }
+}
+
+/* The literal without keys is all its file has to resolve, and only the run over
+ * the project knows the struct: that run is made for it. A file named like a
+ * generated one has none, and the fields of the struct count as unread. */
+static int go_field_lone_literal_case(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_lone_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "go.mod", "module example.com/shop\n\ngo 1.22\n");
+    write_temp_file(tmp, "cart/set.go",
+                    "package cart\n"
+                    "\n"
+                    "type Set struct{ List func() }\n"
+                    "\n"
+                    "type Gen struct{ List func() }\n"
+                    "\n"
+                    "type Own struct{ List func() }\n"
+                    "\n"
+                    "func New() *Set { return &Set{List: list} }\n"
+                    "\n"
+                    "func NewGen() *Gen { return &Gen{List: list} }\n"
+                    "\n"
+                    "func NewOwn() *Own { return &Own{List: list} }\n"
+                    "\n"
+                    "func list() {}\n");
+    write_temp_file(tmp, "cart/alt.go",
+                    "package cart\n"
+                    "\n"
+                    "func alt() {}\n"
+                    "\n"
+                    "func Alt() Set { return Set{alt} }\n");
+    write_temp_file(tmp, "cart/own.gen.go",
+                    "package cart\n"
+                    "\n"
+                    "func gen() {}\n"
+                    "\n"
+                    "func Gen1() Own { return Own{gen} }\n");
+    write_temp_file(tmp, "pb/cart.pb.go",
+                    "package pb\n"
+                    "\n"
+                    "import shop \"example.com/shop/cart\"\n"
+                    "\n"
+                    "func alt() {}\n"
+                    "\n"
+                    "func Alt() []shop.Gen { return []shop.Gen{{alt}} }\n");
+    write_temp_file(tmp, "jobs/job.go",
+                    "package jobs\n"
+                    "\n"
+                    "type Job struct{ Run func() }\n"
+                    "\n"
+                    "type Count struct{ N int }\n");
+    write_temp_file(tmp, "jobs/new.go",
+                    "package jobs\n"
+                    "\n"
+                    "func start() {}\n"
+                    "\n"
+                    "func NewJob() Job { return Job{start} }\n");
+    write_temp_file(tmp, "one/one.go",
+                    "package one\n"
+                    "\n"
+                    "type Base struct{ Name string }\n"
+                    "\n"
+                    "type One struct {\n"
+                    "\tBase\n"
+                    "\tRun func()\n"
+                    "}\n"
+                    "\n"
+                    "func run() {}\n"
+                    "\n"
+                    "func New() One { return One{Base{}, run} }\n");
+    write_temp_file(tmp, "one/blank.go",
+                    "package one\n"
+                    "\n"
+                    "type Blank struct {\n"
+                    "\t_   [0]func()\n"
+                    "\tRun func()\n"
+                    "}\n"
+                    "\n"
+                    "func blank() {}\n"
+                    "\n"
+                    "func NewBlank() Blank { return Blank{[0]func(){}, blank} }\n");
+    write_temp_file(tmp, "one/use.go",
+                    "package one\n"
+                    "\n"
+                    "func UseOne(o One) { o.Run() }\n"
+                    "\n"
+                    "func UseBlank(b Blank) { b.Run() }\n");
+    write_temp_file(tmp, "web/use.go",
+                    "package web\n"
+                    "\n"
+                    "import (\n"
+                    "\t\"example.com/shop/cart\"\n"
+                    "\t\"example.com/shop/jobs\"\n"
+                    ")\n"
+                    "\n"
+                    "func UseSet(s cart.Set) { s.List() }\n"
+                    "\n"
+                    "func UseGen(s cart.Gen) { s.List() }\n"
+                    "\n"
+                    "func UseOwn(s cart.Own) { s.List() }\n"
+                    "\n"
+                    "func UseJob(j jobs.Job) { j.Run() }\n");
+    go_write_pads(tmp, parallel ? 52 : 12);
+    char db_path[512];
+    char project[256];
+    snprintf(db_path, sizeof(db_path), "%s/lone.db", tmp);
+    ASSERT_EQ(go_field_func_run(tmp, db_path, project, sizeof(project)), 0);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    static const struct {
+        const char *caller;
+        const char *func;
+        int links;
+    } wanted[] = {{".UseSet", ".list", 0},  {".UseGen", ".list", 0}, {".UseOwn", ".list", 0},
+                  {".UseJob", ".start", 1}, {".UseOne", ".run", 0},  {".UseBlank", ".blank", 0}};
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
+        int links = go_calls_between(s, project, wanted[i].caller, wanted[i].func, "go_field_func");
+        if (links != wanted[i].links) {
+            printf("  %s: %d links\n", wanted[i].caller, links);
+            wrong++;
+        }
+    }
+    cbm_store_close(s);
+    th_rmtree(tmp);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+TEST(pipeline_go_field_func_lone_literal) {
+    return go_field_lone_literal_case(false);
+}
+
+TEST(pipeline_go_field_func_lone_literal_parallel) {
+    return go_field_lone_literal_case(true);
+}
+
+/* One function registers a path twice: each registration has its own handler. A
+ * middleware that is given two handlers names neither. */
+static int go_field_registrations_case(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_regs_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "go.mod", "module example.com/shop\n\ngo 1.22\n");
+    write_temp_file(
+        tmp, "web/set.go",
+        "package web\n"
+        "\n"
+        "import \"net/http\"\n"
+        "\n"
+        "type Set struct {\n"
+        "\tList  http.HandlerFunc\n"
+        "\tOther http.HandlerFunc\n"
+        "\tBare  func(w http.ResponseWriter, r *http.Request)\n"
+        "\tCodec func(v interface{}) error\n"
+        "\tEncode func(v interface{}, w http.ResponseWriter) error\n"
+        "}\n"
+        "\n"
+        "func NewSet() *Set { return &Set{List: list, Other: other, Bare: bare, Codec: codec} }\n"
+        "\n"
+        "func list(w http.ResponseWriter, r *http.Request) {}\n"
+        "\n"
+        "func other(w http.ResponseWriter, r *http.Request) {}\n"
+        "\n"
+        "func bare(w http.ResponseWriter, r *http.Request) {}\n"
+        "\n"
+        "func codec(v interface{}) error { return nil }\n");
+    write_temp_file(tmp, "web/all.go",
+                    "package web\n"
+                    "\n"
+                    "import \"net/http\"\n"
+                    "\n"
+                    "func all(w http.ResponseWriter, r *http.Request) {}\n");
+    write_temp_file(
+        tmp, "web/routes.go",
+        "package web\n"
+        "\n"
+        "import (\n"
+        "\t\"github.com/gorilla/mux\"\n"
+        "\n"
+        "\t\"example.com/auth\"\n"
+        ")\n"
+        "\n"
+        "func Register(r *mux.Router, s *Set) {\n"
+        "\tr.HandleFunc(\"/list\", s.List).Methods(\"GET\").Queries(\"page\", \"{page}\")\n"
+        "\tr.HandleFunc(\"/list\", all).Methods(\"GET\")\n"
+        "\tr.Handle(\"/either\", auth.Either(s.List, s.Other)).Methods(\"GET\")\n"
+        "\tr.Handle(\"/bare\", auth.Either(s.List, s.Bare)).Methods(\"GET\")\n"
+        "\tr.Handle(\"/func\", auth.Either(s.List, all)).Methods(\"GET\")\n"
+        "\tr.Handle(\"/codec\", auth.Server(s.List, s.Codec, s.Encode)).Methods(\"GET\")\n"
+        "\tr.HandleFunc(\"/direct\", s.Bare).Methods(\"GET\")\n"
+        "}\n");
+    go_write_pads(tmp, parallel ? 52 : 12);
+    char db_path[512];
+    char project[256];
+    snprintf(db_path, sizeof(db_path), "%s/regs.db", tmp);
+    ASSERT_EQ(go_field_func_run(tmp, db_path, project, sizeof(project)), 0);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    static const struct {
+        const char *handler; /* NULL: any */
+        const char *route;
+        int links;
+    } wanted[] = {{"list", "__route__GET__/list", 1},  {"all", "__route__GET__/list", 1},
+                  {NULL, "__route__GET__/list", 2},    {NULL, "__route__GET__/either", 0},
+                  {NULL, "__route__GET__/bare", 0},    {NULL, "__route__GET__/func", 0},
+                  {"list", "__route__GET__/codec", 1}, {NULL, "__route__GET__/codec", 1},
+                  {"bare", "__route__GET__/direct", 1}};
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
+        int links = handles_to_route(s, project, wanted[i].handler, wanted[i].route);
+        if (links != wanted[i].links) {
+            printf("  %s <- %s: %d links\n", wanted[i].route,
+                   wanted[i].handler ? wanted[i].handler : "any", links);
+            wrong++;
+        }
+    }
+    cbm_store_close(s);
+    th_rmtree(tmp);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+TEST(pipeline_go_field_func_registrations) {
+    return go_field_registrations_case(false);
+}
+
+TEST(pipeline_go_field_func_registrations_parallel) {
+    return go_field_registrations_case(true);
+}
+
+TEST(pipeline_go_field_func_unowned_set) {
+    return go_field_unowned_case(false);
+}
+
+TEST(pipeline_go_field_func_unowned_set_parallel) {
+    return go_field_unowned_case(true);
+}
+
+TEST(pipeline_go_field_func) {
+    return go_field_func_case(false);
+}
+
+TEST(pipeline_go_field_func_parallel) {
+    return go_field_func_case(true);
+}
+
+/* A go-kit server kept in a struct field: `s.create.ServeGRPC(ctx, req)` calls
+ * the endpoint its NewServer was given, itself often a field; the same for the
+ * HTTP transport, another line of the table. A server the project makes itself
+ * is not one: its ServeGRPC does not run the function that makes it. */
+static int go_kit_server_check(const char *db_path, const char *project, bool swapped) {
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    const char *make = swapped ? ".makeList" : ".makeCreate";
+    const char *other = swapped ? ".makeCreate" : ".makeList";
+    ASSERT_EQ(go_calls_between(s, project, ".server.Create", make, "go_field_func"), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".server.Create", other, NULL), 0);
+    ASSERT_EQ(go_calls_between(s, project, ".server.Ping", ".MakePing", "go_field_func"), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".server.Traced", ".MakePing", "go_field_func"), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".server.Page", make, "go_field_func"), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".plain.List", ".makeList", "go_field_func"), 1);
+    /* two functions, none, one behind unknown code, two servers, another
+     * package's server, a name that is not go-kit's there, a parameter, three
+     * servers of the project's own, a method the server does not have; and the
+     * three of a literal without keys whose struct embeds a type */
+    static const char *const silent[] = {".server.Two",     ".server.Bare",   ".server.Wrapped",
+                                         ".server.Twice",   ".server.Foreign", ".server.Shadow",
+                                         ".server.Given",   ".server.Logged",  ".server.Own",
+                                         ".server.Crossed", ".server.Plain",
+                                         ".carts.Create",   ".carts.List",    ".carts.Page"};
+    static const char *const makers[] = {".makeList", ".makeCreate", ".MakePing",
+                                         ".newLogged", ".newOwn",     ".newPlain"};
+    for (size_t i = 0; i < sizeof(silent) / sizeof(silent[0]); i++) {
+        for (size_t m = 0; m < sizeof(makers) / sizeof(makers[0]); m++) {
+            ASSERT_EQ(go_calls_between(s, project, silent[i], makers[m], NULL), 0);
+        }
+    }
+    cbm_store_close(s);
+    return 0;
+}
+
+static int go_kit_server_case(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_kit_server_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "go.mod", "module example.com/shop\n\ngo 1.22\n");
+    write_temp_file(tmp, "cart/endpoints.go",
+                    "package cart\n"
+                    "\n"
+                    "import \"github.com/go-kit/kit/endpoint\"\n"
+                    "\n"
+                    "type Endpoints struct {\n"
+                    "\tList   endpoint.Endpoint\n"
+                    "\tCreate endpoint.Endpoint\n"
+                    "\tTwo    endpoint.Endpoint\n"
+                    "\tBare   endpoint.Endpoint\n"
+                    "}\n"
+                    "\n"
+                    "func MakeEndpoints(s *Service) *Endpoints {\n"
+                    "\treturn &Endpoints{List: makeList(s), Create: makeCreate(s), Two: makeList(s)}\n"
+                    "}\n"
+                    "\n"
+                    "func Swap(s *Service, e *Endpoints) { e.Two = makeCreate(s) }\n");
+    write_temp_file(tmp, "cart/make.go",
+                    "package cart\n"
+                    "\n"
+                    "import \"github.com/go-kit/kit/endpoint\"\n"
+                    "\n"
+                    "type Service struct{}\n"
+                    "\n"
+                    "func makeList(s *Service) endpoint.Endpoint { return nil }\n"
+                    "\n"
+                    "func makeCreate(s *Service) endpoint.Endpoint { return nil }\n"
+                    "\n"
+                    "func MakePing(s *Service) endpoint.Endpoint { return nil }\n");
+    write_temp_file(tmp, "rpc/server.go",
+                    "package rpc\n"
+                    "\n"
+                    "import (\n"
+                    "\t\"net/http\"\n"
+                    "\n"
+                    "\t\"github.com/go-kit/kit/endpoint\"\n"
+                    "\tkitot \"github.com/go-kit/kit/tracing/opentracing\"\n"
+                    "\tkitgrpc \"github.com/go-kit/kit/transport/grpc\"\n"
+                    "\tkithttp \"github.com/go-kit/kit/transport/http\"\n"
+                    "\n"
+                    "\t\"example.com/other\"\n"
+                    "\t\"example.com/shop/cart\"\n"
+                    ")\n"
+                    "\n"
+                    "type server struct {\n"
+                    "\tcreate  kitgrpc.Handler\n"
+                    "\tping    kitgrpc.Handler\n"
+                    "\ttraced  kitgrpc.Handler\n"
+                    "\ttwo     kitgrpc.Handler\n"
+                    "\tbare    kitgrpc.Handler\n"
+                    "\twrapped kitgrpc.Handler\n"
+                    "\ttwice   kitgrpc.Handler\n"
+                    "\tforeign kitgrpc.Handler\n"
+                    "\tshadow  kitgrpc.Handler\n"
+                    "\tgiven   kitgrpc.Handler\n"
+                    "\tlogged  kitgrpc.Handler\n"
+                    "\town     kitgrpc.Handler\n"
+                    "\tpage    http.Handler\n"
+                    "\tplain   http.Handler\n"
+                    "\tcrossed kitgrpc.Handler\n"
+                    "}\n"
+                    "\n"
+                    "func NewServer(e *cart.Endpoints, s *cart.Service, given kitgrpc.Handler) *server {\n"
+                    "\tsrv := &server{\n"
+                    "\t\tcreate:  kitgrpc.NewServer(e.Create, decode, encode),\n"
+                    "\t\tping:    kitgrpc.NewServer(cart.MakePing(s), decode, encode),\n"
+                    "\t\ttraced:  kitgrpc.NewServer(kitot.TraceServer(nil, \"ping\")(cart.MakePing(s)), decode, encode),\n"
+                    "\t\ttwo:     kitgrpc.NewServer(e.Two, decode, encode),\n"
+                    "\t\tbare:    kitgrpc.NewServer(e.Bare, decode, encode),\n"
+                    "\t\twrapped: kitgrpc.NewServer(other.Limit(cart.MakePing(s)), decode, encode),\n"
+                    "\t\ttwice:   kitgrpc.NewServer(e.Create, decode, encode),\n"
+                    "\t\tforeign: other.NewServer(e.Create, decode, encode),\n"
+                    "\t\tgiven:   given,\n"
+                    "\t\tlogged:  newLogged(e.Create),\n"
+                    "\t\town:     newOwn(s),\n"
+                    "\t\tpage:    kithttp.NewServer(e.Create, decode, encode),\n"
+                    "\t\tplain:   newPlain(s),\n"
+                    "\t\tcrossed: kithttp.NewServer(e.Create, decode, encode),\n"
+                    "\t}\n"
+                    "\tsrv.twice = kitgrpc.NewServer(cart.MakePing(s), decode, encode)\n"
+                    "\treturn srv\n"
+                    "}\n"
+                    "\n"
+                    "func shadowed(e *cart.Endpoints, kitgrpc other.Kit) *server {\n"
+                    "\treturn &server{shadow: kitgrpc.NewServer(e.Create, decode, encode)}\n"
+                    "}\n"
+                    "\n"
+                    "func newLogged(list endpoint.Endpoint) kitgrpc.Handler { return nil }\n"
+                    "\n"
+                    "func newOwn(s *cart.Service) kitgrpc.Handler { return nil }\n"
+                    "\n"
+                    "func newPlain(s *cart.Service) http.Handler { return nil }\n"
+                    "\n"
+                    "func decode(ctx, r interface{}) (interface{}, error) { return r, nil }\n"
+                    "\n"
+                    "func encode(ctx, r interface{}) (interface{}, error) { return r, nil }\n");
+    write_temp_file(tmp, "place/server.go",
+                    "package place\n\n"
+                    "import (\n"
+                    "\t\"net/http\"\n\n"
+                    "\tgrpctransport \"github.com/go-kit/kit/transport/grpc\"\n\n"
+                    "\t\"example.com/shop/pb\"\n"
+                    ")\n\n"
+                    "type carts struct {\n"
+                    "\tpb.UnimplementedCartServer\n"
+                    "\tcreate grpctransport.Handler\n"
+                    "\tlist   grpctransport.Handler\n"
+                    "\tpage   http.Handler\n"
+                    "}\n\n"
+                    "type plain struct {\n"
+                    "\tcreate grpctransport.Handler\n"
+                    "\tlist   grpctransport.Handler\n"
+                    "}\n\n"
+                    "func (s *carts) Create(ctx, req interface{}) { s.create.ServeGRPC(ctx, req) }\n\n"
+                    "func (s *carts) List(ctx, req interface{}) { s.list.ServeGRPC(ctx, req) }\n\n"
+                    "func (s *carts) Page(w, r interface{}) { s.page.ServeHTTP(w, r) }\n\n"
+                    "func (s *plain) List(ctx, req interface{}) { s.list.ServeGRPC(ctx, req) }\n");
+    write_temp_file(tmp, "place/new.go",
+                    "package place\n\n"
+                    "import (\n"
+                    "\tgrpctransport \"github.com/go-kit/kit/transport/grpc\"\n"
+                    "\thttptransport \"github.com/go-kit/kit/transport/http\"\n\n"
+                    "\t\"example.com/shop/cart\"\n"
+                    "\t\"example.com/shop/pb\"\n"
+                    ")\n\n"
+                    "func newCarts(e *cart.Endpoints) *carts {\n"
+                    "\treturn &carts{\n"
+                    "\t\tpb.UnimplementedCartServer{},\n"
+                    "\t\tgrpctransport.NewServer(e.Create, decode, encode),\n"
+                    "\t\tgrpctransport.NewServer(e.List, decode, encode),\n"
+                    "\t\thttptransport.NewServer(e.List, decode, encode),\n"
+                    "\t}\n"
+                    "}\n\n"
+                    "func newPlain(e *cart.Endpoints) *plain {\n"
+                    "\treturn &plain{\n"
+                    "\t\tgrpctransport.NewServer(e.Create, decode, encode),\n"
+                    "\t\tgrpctransport.NewServer(e.List, decode, encode),\n"
+                    "\t}\n"
+                    "}\n\n"
+                    "func decode(ctx, r interface{}) (interface{}, error) { return r, nil }\n\n"
+                    "func encode(ctx, r interface{}) (interface{}, error) { return r, nil }\n");
+    static const char methods[] =
+                    "package rpc\n"
+                    "\n"
+                    "func (s *server) Create(ctx, req interface{}) { s.create.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Ping(ctx, req interface{}) { s.ping.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Traced(ctx, req interface{}) { s.traced.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Two(ctx, req interface{}) { s.two.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Bare(ctx, req interface{}) { s.bare.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Wrapped(ctx, req interface{}) { s.wrapped.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Twice(ctx, req interface{}) { s.twice.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Foreign(ctx, req interface{}) { s.foreign.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Shadow(ctx, req interface{}) { s.shadow.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Given(ctx, req interface{}) { s.given.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Logged(ctx, req interface{}) { s.logged.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Own(ctx, req interface{}) { s.own.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Page(w, r interface{}) { s.page.ServeHTTP(w, r) }\n"
+                    "\n"
+                    "func (s *server) Plain(w, r interface{}) { s.plain.ServeHTTP(w, r) }\n"
+                    "\n"
+                    "func (s *server) Crossed(ctx, req interface{}) { s.crossed.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func rest() {";
+    char edited[sizeof(methods) + 16];
+    snprintf(edited, sizeof(edited), "%s}\n", methods);
+    write_temp_file(tmp, "rpc/methods.go", edited);
+    for (int i = 0; i < (parallel ? 52 : 12); i++) {
+        char rel[64];
+        char body[128];
+        snprintf(rel, sizeof(rel), "pad/pad_%02d.go", i);
+        snprintf(body, sizeof(body), "package pad\nfunc Pad%02d() int { return %d }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+    char db_path[512];
+    char project[256];
+    snprintf(db_path, sizeof(db_path), "%s/server.db", tmp);
+    ASSERT_EQ(go_field_func_run(tmp, db_path, project, sizeof(project)), 0);
+    ASSERT_EQ(go_kit_server_check(db_path, project, false), 0);
+
+    /* a body in the methods' file changes: it alone is read again */
+    snprintf(edited, sizeof(edited), "%s _ = 1 }\n", methods);
+    write_temp_file(tmp, "rpc/methods.go", edited);
+    ASSERT_EQ(go_field_func_run(tmp, db_path, project, sizeof(project)), 0);
+    ASSERT_EQ(go_kit_server_check(db_path, project, false), 0);
+
+    /* the function changes two fields away from the method */
+    write_temp_file(tmp, "cart/endpoints.go",
+                    "package cart\n"
+                    "\n"
+                    "import \"github.com/go-kit/kit/endpoint\"\n"
+                    "\n"
+                    "type Endpoints struct {\n"
+                    "\tList   endpoint.Endpoint\n"
+                    "\tCreate endpoint.Endpoint\n"
+                    "\tTwo    endpoint.Endpoint\n"
+                    "\tBare   endpoint.Endpoint\n"
+                    "}\n"
+                    "\n"
+                    "func MakeEndpoints(s *Service) *Endpoints {\n"
+                    "\treturn &Endpoints{List: makeList(s), Create: makeList(s), Two: makeList(s)}\n"
+                    "}\n"
+                    "\n"
+                    "func Swap(s *Service, e *Endpoints) { e.Two = makeCreate(s) }\n");
+    ASSERT_EQ(go_field_func_run(tmp, db_path, project, sizeof(project)), 0);
+    ASSERT_EQ(go_kit_server_check(db_path, project, true), 0);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_go_kit_grpc_server) {
+    return go_kit_server_case(false);
+}
+
+TEST(pipeline_go_kit_grpc_server_parallel) {
+    return go_kit_server_case(true);
+}
+
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
 /* #1172: legacy partial incremental purge must scan the loaded graph buffer
  * ONCE for the whole batch of changed + deleted files, not once per file. */
@@ -64137,6 +65218,18 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_go_factory_handler_handles_edge_parallel_issue2883);
     RUN_TEST(pipeline_go_mux_route_chain);
     RUN_TEST(pipeline_go_mux_route_chain_parallel);
+    RUN_TEST(pipeline_go_field_func);
+    RUN_TEST(pipeline_go_field_func_parallel);
+    RUN_TEST(pipeline_go_field_func_unowned_set);
+    RUN_TEST(pipeline_go_field_func_unowned_set_parallel);
+    RUN_TEST(pipeline_go_field_func_unread_value);
+    RUN_TEST(pipeline_go_field_func_unread_value_parallel);
+    RUN_TEST(pipeline_go_field_func_lone_literal);
+    RUN_TEST(pipeline_go_field_func_lone_literal_parallel);
+    RUN_TEST(pipeline_go_field_func_registrations);
+    RUN_TEST(pipeline_go_field_func_registrations_parallel);
+    RUN_TEST(pipeline_go_kit_grpc_server);
+    RUN_TEST(pipeline_go_kit_grpc_server_parallel);
     RUN_TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound);
     RUN_TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound_parallel);
 }
@@ -64561,6 +65654,7 @@ SUITE(pipeline_e) {
     RUN_TEST(incremental_routes_of_one_name_in_two_files);
     RUN_TEST(route_registration_memory_is_linear_in_the_handlers);
     RUN_TEST(incremental_routes_keep_the_links_of_other_projects);
+    RUN_TEST(incremental_routes_go_field_func);
     RUN_TEST(incremental_routes_python_grpc_client);
     RUN_TEST(incremental_routes_grpc_short_route_issue953);
     RUN_TEST(incremental_routes_grpc_client_package_changed_issue953);

@@ -2571,8 +2571,8 @@ static bool emit_route_registration(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *sou
     const cbm_gbuf_node_t *handler =
         cbm_pipeline_resolve_route_handler(registry, main_gbuf, project_name, source, call,
                                            handler_ref, module_qn, result, ik, iv, ic, lang);
-    return cbm_pipeline_emit_route_registration(gbuf, source->id, rid, call->callee_name,
-                                                route_path, handler);
+    return cbm_pipeline_emit_route_registration(gbuf, source->id, rid, call->site_start_byte,
+                                                call->callee_name, route_path, handler);
 }
 
 /* Reject regex metacharacters, spaces, double-slashes in URL candidates. */
@@ -5339,6 +5339,9 @@ static int pp_qualified_lsp_site_count(const CBMFileResult *result, CBMLanguage 
 static bool pp_has_pending_lsp_site(const CBMFileResult *result) {
     for (int i = 0; i < result->resolved_calls.count; i++) {
         const CBMResolvedCall *resolved = &result->resolved_calls.items[i];
+        if (resolved->kind == CBM_RESOLVED_FIELD_FUNC_SET && !resolved->reason) {
+            return true;
+        }
         if (resolved->kind != CBM_RESOLVED_INVOCATION &&
             resolved->kind != CBM_RESOLVED_CALL_REFERENCE) {
             continue;
@@ -5755,6 +5758,10 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         }
         resolve_file_calls(rc, ws, result, rel, module_qn, call_keys, call_vals, call_count, lang,
                            &php_vendor, evidence);
+        if (lang == CBM_LANG_GO && rc->pctx) {
+            cbm_go_field_funcs_collect(rc->pctx->go_field_funcs, rel, result, imp_keys, imp_vals,
+                                       imp_count);
+        }
         if (own_calls_map) {
             pp_registry_caches_restart(result, imp_keys, imp_vals, imp_count);
         }
