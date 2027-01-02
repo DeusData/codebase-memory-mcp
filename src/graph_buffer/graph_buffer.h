@@ -201,7 +201,11 @@ void cbm_gbuf_note_handler(cbm_gbuf_t *gb, int64_t source_id, int64_t route_id,
  * (cbm_gbuf_insert_edge) unmarks the stand-in, which is then written. Returns
  * the edge's temp ID, 0 on error. */
 int64_t cbm_gbuf_insert_standin_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
-                                     const char *type);
+                                     const char *type, const char *properties_json);
+
+/* Take every stand-in edge out again, for a reader that needs them only while
+ * it runs. */
+void cbm_gbuf_drop_standin_edges(cbm_gbuf_t *gb);
 
 /* True when `edge` was inserted as a stand-in. */
 bool cbm_gbuf_edge_is_standin(const cbm_gbuf_t *gb, const cbm_gbuf_edge_t *edge);

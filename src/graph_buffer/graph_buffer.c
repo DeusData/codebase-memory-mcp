@@ -1613,6 +1613,29 @@ static int gb_qn_claim_rank(const char *label) {
     return (label && strcmp(label, "Macro") == 0) ? 0 : 1;
 }
 
+/* A TypeScript member declared without a body (extract_defs.c, `generated:
+ * signature`), as its node's properties say it. */
+static bool gb_is_signature(const char *properties_json) {
+    return gb_props_typed_only(properties_json) &&
+           strstr(properties_json, "\"" CBM_PROP_GENERATED "\":\"signature\"") != NULL;
+}
+
+/* Second key: of two files' definitions of one QN a member signature is the
+ * weaker one. `Port.ts` with `interface Port` beside `Port.tsx` with `class Port`
+ * is such a pair (one module QN): the class's method keeps the node. Above zero
+ * when that is `existing`. A signature shares its QN with no other definition of
+ * its own file (extract_defs.c ts_settle_member_defs), so the key belongs to the
+ * file's definition and the collision order stays total. An arrival from the
+ * same file is the node's new content, mark included. Other definitions that only
+ * typed rules reach keep their place in the order. */
+static int gb_name_claim(const cbm_gbuf_node_t *existing, const char *file_path,
+                         const char *properties_json) {
+    if (strcmp(file_path ? file_path : "", existing->file_path ? existing->file_path : "") == 0) {
+        return 0;
+    }
+    return (int)gb_is_signature(properties_json) - (int)gb_is_signature(existing->properties_json);
+}
+
 /* A Swift declaration and its same-file extensions share one QN. Keep the
  * declaration's metadata even when a later extension wins the source span. */
 static char *gb_swift_type_props(const char *preferred, const char *other) {
@@ -1951,9 +1974,13 @@ int64_t cbm_gbuf_upsert_node(cbm_gbuf_t *gb, const char *label, const char *name
          * deterministically, because intra-file arrival order is fixed. A
          * full tie is the same entity re-upserted → refresh in place.
          * Ahead of all of these, a definition beats a macro
-         * (gb_qn_claim_rank). Kind-disambiguated QNs (the real cure) remain
-         * a follow-up. */
+         * (gb_qn_claim_rank), and another file's definition beats a member
+         * signature (gb_name_claim). Kind-disambiguated QNs (the real cure)
+         * remain a follow-up. */
         int c = gb_qn_claim_rank(existing->label) - gb_qn_claim_rank(label);
+        if (c == 0) {
+            c = gb_name_claim(existing, file_path, properties_json);
+        }
         if (c == 0) {
             c = strcmp(file_path ? file_path : "", existing->file_path ? existing->file_path : "");
         }
@@ -2778,12 +2805,12 @@ void cbm_gbuf_note_handler(cbm_gbuf_t *gb, int64_t source_id, int64_t route_id,
 }
 
 int64_t cbm_gbuf_insert_standin_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
-                                     const char *type) {
+                                     const char *type, const char *properties_json) {
     if (!gb) {
         return 0;
     }
     int before = gb->edges.count;
-    int64_t id = gbuf_insert_edge(gb, source_id, target_id, type, "{}", true);
+    int64_t id = gbuf_insert_edge(gb, source_id, target_id, type, properties_json, true);
     if (id <= 0 || gb->edges.count == before) {
         return id; /* failed, or the buffer held this edge already: not a stand-in */
     }
@@ -2942,6 +2969,18 @@ int cbm_gbuf_delete_edges_from_label(cbm_gbuf_t *gb, const char *type, const cha
     return gbuf_delete_edges_if(gb, gbuf_edge_from_label, &tl);
 }
 
+static bool gbuf_edge_stands_in(const cbm_gbuf_t *gb, const cbm_gbuf_edge_t *e, const void *ud) {
+    (void)ud;
+    return cbm_gbuf_edge_is_standin(gb, e);
+}
+
+void cbm_gbuf_drop_standin_edges(cbm_gbuf_t *gb) {
+    if (cbm_gbuf_standin_edge_count(gb) > 0) {
+        (void)gbuf_delete_edges_if(gb, gbuf_edge_stands_in, NULL);
+        gb->standin_edge_ids.count = 0;
+    }
+}
+
 static int gbuf_ptr_cmp(const void *k, const void *v) {
     uintptr_t a = (uintptr_t)*(const cbm_gbuf_edge_t *const *)k;
     uintptr_t b = (uintptr_t)*(const cbm_gbuf_edge_t *const *)v;
@@ -3008,6 +3047,9 @@ static void merge_update_existing(cbm_gbuf_t *dst, cbm_gbuf_node_t *existing,
          * tie is the same entity → refresh from src. A definition beats a
          * macro ahead of all of these (gb_qn_claim_rank). */
         int c = gb_qn_claim_rank(existing->label) - gb_qn_claim_rank(sn->label);
+        if (c == 0) {
+            c = gb_name_claim(existing, sn->file_path, sn->properties_json);
+        }
         if (c == 0) {
             c = strcmp(sn->file_path ? sn->file_path : "",
                        existing->file_path ? existing->file_path : "");

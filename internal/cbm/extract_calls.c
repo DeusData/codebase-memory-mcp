@@ -6,10 +6,13 @@
 #include "extract_unified.h"
 #include "extract_url_fold.h" // URL constant folding (#706, #1147)
 #include "foundation/constants.h"
+#include "foundation/log.h"
+#include "foundation/mem_core.h"
 #include "extract_node_stack.h"
 #include "service_patterns.h" // cbm_service_pattern_route_method (#952)
 #include "tree_sitter/api.h"  // TSNode, ts_node_*
-#include <stdint.h>           // uint32_t
+#include <limits.h>           // INT_MAX
+#include <stdint.h>           // uint32_t, SIZE_MAX
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -5390,30 +5393,57 @@ static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
     return NULL;
 }
 
-// Extract JSX component refs (uppercase tags) as CALLS edges.
-static void extract_jsx_component_ref(CBMExtractCtx *ctx, TSNode node, const char *kind,
-                                      const char *enclosing_func_qn) {
-    if (strcmp(kind, "jsx_self_closing_element") != 0 && strcmp(kind, "jsx_opening_element") != 0) {
-        return;
+static TSNode terminal_callee_leaf(const CBMExtractCtx *ctx, TSNode expr);
+
+// Extract JSX component refs (uppercase tags and member-expression tags like
+// `<Ns.Part />` or `<low.Panel />`) as CALLS edges. For a member tag, return an
+// invocation descriptor so its terminal leaf is no USAGE by its name: `Part` alone names
+// anything, and only the resolver can say which one it is. Closing tags (`</Ns.Part>`) emit no
+// second CALLS edge, but still consume their leaf. A bare `<App />` names what it uses: where that
+// is an object (`const App = memo(...)`), no call can be drawn, and the use is what is left.
+static CBMInvocationDescriptor extract_jsx_component_ref(CBMExtractCtx *ctx, TSNode node,
+                                                         const char *kind,
+                                                         const char *enclosing_func_qn) {
+    CBMInvocationDescriptor invocation = {0};
+    bool is_closing = strcmp(kind, "jsx_closing_element") == 0;
+    if (!is_closing && strcmp(kind, "jsx_self_closing_element") != 0 &&
+        strcmp(kind, "jsx_opening_element") != 0) {
+        return invocation;
     }
     TSNode name_node = ts_node_child_by_field_name(node, TS_FIELD("name"));
+    if (ts_node_is_null(name_node) && is_closing) {
+        name_node = ts_node_named_child(node, 0);
+    }
     if (ts_node_is_null(name_node)) {
-        return;
+        return invocation;
     }
+    bool is_member = strcmp(ts_node_type(name_node), "member_expression") == 0;
     char *name = cbm_node_text(ctx->arena, name_node, ctx->source);
-    if (name && name[0] >= 'A' && name[0] <= 'Z') {
-        CBMCall call = {0};
-        call.callee_name = name;
-        call.enclosing_func_qn = enclosing_func_qn;
-        call.site_start_byte = ts_node_start_byte(node);
-        call.site_end_byte = ts_node_end_byte(node);
-        /* An uppercase tag is only a component invocation when the TS resolver
-         * proves which lexical value owns it.  In particular, a parameter or
-         * local named like a module component must not fall through to the
-         * textual call resolver. */
-        call.requires_lsp_resolution = true;
-        cbm_calls_push(&ctx->result->calls, ctx->arena, call);
+    if (name && (is_member || (name[0] >= 'A' && name[0] <= 'Z'))) {
+        if (!is_closing) {
+            CBMCall call = {0};
+            call.callee_name = name;
+            call.enclosing_func_qn = enclosing_func_qn;
+            call.site_start_byte = ts_node_start_byte(node);
+            call.site_end_byte = ts_node_end_byte(node);
+            /* A component tag is only a component invocation when the TS
+             * resolver proves which lexical value owns it.  In particular, a
+             * parameter, local, or unresolved namespace member must not fall
+             * through to the textual call resolver. */
+            call.requires_lsp_resolution = true;
+            cbm_calls_push(&ctx->result->calls, ctx->arena, call);
+        }
+        if (!is_member) {
+            return invocation;
+        }
+        invocation.kind = is_closing ? CBM_INVOCATION_PRIMARY : CBM_INVOCATION_ELEMENT;
+        invocation.site = node;
+        invocation.callee_name = name;
+        invocation.raw_call_emitted = true;
+        invocation.callee_expr = name_node;
+        invocation.callee_leaf = terminal_callee_leaf(ctx, name_node);
     }
+    return invocation;
 }
 
 static bool kotlin_direct_unnamed_token(TSNode node, const char *token) {
@@ -5837,6 +5867,27 @@ static void extract_kotlin_desugared_calls(CBMExtractCtx *ctx, TSNode node, cons
     }
 }
 
+static CBMCallForm php_call_form(TSNode node) {
+    const char *kind = ts_node_type(node);
+    bool function = strcmp(kind, "function_call_expression") == 0;
+    if (!function && strcmp(kind, "member_call_expression") != 0 &&
+        strcmp(kind, "nullsafe_member_call_expression") != 0 &&
+        strcmp(kind, "scoped_call_expression") != 0) {
+        return CBM_CALL_FORM_OTHER;
+    }
+    TSNode name = function ? ts_node_child_by_field_name(node, TS_FIELD("function"))
+                           : ts_node_child_by_field_name(node, TS_FIELD("name"));
+    if (ts_node_is_null(name)) {
+        return CBM_CALL_FORM_OTHER;
+    }
+    const char *nk = ts_node_type(name);
+    if (strcmp(nk, "name") != 0 &&
+        !(function && (strcmp(nk, "qualified_name") == 0 || strcmp(nk, "relative_name") == 0))) {
+        return CBM_CALL_FORM_OTHER;
+    }
+    return function ? CBM_CALL_FORM_FUNCTION : CBM_CALL_FORM_METHOD;
+}
+
 static bool php_is_first_class_callable(TSNode node) {
     TSNode args = ts_node_child_by_field_name(node, TS_FIELD("arguments"));
     if (ts_node_is_null(args)) {
@@ -5921,10 +5972,9 @@ static char *resolve_objectscript_instance_call(CBMArena *a, TSNode node, const 
 }
 
 /* True when a Python attribute-call receiver is EXEMPT from the weak-member
- * guard (#1276). Three exemptions, each because the receiver is in fact known:
+ * guard (#1276). Two exemptions, each because the receiver is in fact known:
  *   - `self.x()` / `cls.x()`  — a direct self/cls receiver keeps class-local
  *     semantics; the enclosing class is the right namespace for a weak match.
- *   - `super().x()`           — same, via the base class.
  *   - `helper.compute()`      — an identifier bound by one of THIS file's
  *     imports, including the root of an attribute chain (`pkg.sub.fn()`).
  *     module.function() is Python's canonical cross-file call shape and the
@@ -5932,7 +5982,9 @@ static char *resolve_objectscript_instance_call(CBMArena *a, TSNode node, const 
  * Everything else — a parameter, a local, an attribute of self — has no
  * statically-known type here, so the call must not bind by short name alone.
  * Note `self.client.send()` is NOT exempt: the receiver is `self.client`, an
- * attribute of unknown type, not `self` itself. */
+ * attribute of unknown type, not `self` itself. Nor is `super().x()`: the
+ * Python LSP answers it for every base class of the project, so what is left has
+ * a base outside the project, and a member found by name is another class's. */
 /* True when a Python attribute-call receiver is an attribute chain ROOTED at
  * self/cls but is not self/cls itself: `self.compiler.apply_converters()` has
  * receiver `self.compiler`, an object the class owns. The weak-member guard's
@@ -5957,16 +6009,6 @@ static bool python_receiver_rooted_at_self(CBMExtractCtx *ctx, TSNode receiver) 
 
 static bool python_receiver_is_exempt(CBMExtractCtx *ctx, TSNode receiver) {
     if (ts_node_is_null(receiver)) {
-        return false;
-    }
-
-    /* super().m() — the receiver is a call node whose function is `super`. */
-    if (strcmp(ts_node_type(receiver), "call") == 0) {
-        TSNode fn = ts_node_child_by_field_name(receiver, TS_FIELD("function"));
-        if (!ts_node_is_null(fn) && strcmp(ts_node_type(fn), "identifier") == 0) {
-            char *name = cbm_node_text(ctx->arena, fn, ctx->source);
-            return name && strcmp(name, "super") == 0;
-        }
         return false;
     }
 
@@ -6792,39 +6834,289 @@ static TSNode js_receiver_root(TSNode obj) {
     return obj;
 }
 
+static const uint32_t NS_ALIAS_FNV_OFFSET = 2166136261U;
+static const uint32_t NS_ALIAS_FNV_PRIME = 16777619U;
+static const uint32_t NS_ALIAS_HASH_NONZERO = 1U;
+static const uint32_t NS_ALIAS_PROBE_STEP = 1U;
+
+enum {
+    NS_ALIAS_EMPTY_HEAD = -1,
+    NS_ALIAS_LOAD_NUM = 7,
+    NS_ALIAS_LOAD_DEN = 10,
+    NS_ALIAS_GROW_FACTOR = 2,
+    NS_ALIAS_PENDING_BUF = 24,
+    NS_ALIAS_TARGET_MAX = 1024, /* bytes; longer than any namespace name in real code */
+};
+
+static uint32_t ns_alias_hash_n(const char *s, size_t len) {
+    uint32_t h = NS_ALIAS_FNV_OFFSET;
+    for (size_t i = 0; i < len; i++) {
+        h = (h ^ (unsigned char)s[i]) * NS_ALIAS_FNV_PRIME;
+    }
+    return h ? h : NS_ALIAS_HASH_NONZERO; /* 0 marks an empty slot */
+}
+
+static size_t ns_alias_prefix_len(const char *name) {
+    const char *sep = strstr(name, "::");
+    return sep ? (size_t)(sep - name) : strlen(name);
+}
+
+static int ns_alias_find_slot_index(const CBMNsAliasSlot *slots, int capacity, const char *name,
+                                    size_t len, uint32_t hash) {
+    uint32_t mask = (uint32_t)(capacity - SKIP_ONE);
+    uint32_t idx = hash & mask;
+    for (;;) {
+        cbm_resolve_stats_add(CBM_RESOLVE_STAT_LOOKUP_PROBES, SKIP_ONE);
+        const CBMNsAliasSlot *slot = &slots[idx];
+        if (slot->hash == 0) {
+            return (int)idx;
+        }
+        if (slot->hash == hash && slot->name_len == len && memcmp(slot->name, name, len) == 0) {
+            return (int)idx;
+        }
+        idx = (idx + NS_ALIAS_PROBE_STEP) & mask;
+    }
+}
+
+static void ns_alias_rebuild_slots(WalkState *state, CBMNsAliasSlot *slots, int capacity) {
+    memset(slots, 0, (size_t)capacity * sizeof(*slots));
+    state->ns_alias_slots = slots;
+    state->ns_alias_slot_capacity = capacity;
+    state->ns_alias_slot_used = 0;
+    for (int i = 0; i < state->ns_alias_count; i++) {
+        CBMNsAlias *entry = &state->ns_aliases[i];
+        int slot_idx =
+            ns_alias_find_slot_index(slots, capacity, entry->name, entry->name_len, entry->hash);
+        CBMNsAliasSlot *slot = &slots[slot_idx];
+        if (slot->hash == 0) {
+            slot->hash = entry->hash;
+            slot->name = entry->name;
+            slot->name_len = entry->name_len;
+            slot->head = NS_ALIAS_EMPTY_HEAD;
+            state->ns_alias_slot_used++;
+        }
+        entry->prev_for_name = slot->head;
+        slot->head = i;
+    }
+}
+
+/* Pre-order walk visits nodes with non-decreasing start bytes, and nested
+ * scopes have non-increasing end bytes, so expired aliases sit at the top of
+ * the stack and unwind in LIFO order. */
+static void ns_alias_prune(WalkState *state, uint32_t at) {
+    while (state->ns_alias_count > 0) {
+        int top = state->ns_alias_count - SKIP_ONE;
+        const CBMNsAlias *entry = &state->ns_aliases[top];
+        if (at < entry->scope_end) {
+            break;
+        }
+        int slot_idx =
+            ns_alias_find_slot_index(state->ns_alias_slots, state->ns_alias_slot_capacity,
+                                     entry->name, entry->name_len, entry->hash);
+        CBMNsAliasSlot *slot = &state->ns_alias_slots[slot_idx];
+        if (slot->hash != 0 && slot->head == top) {
+            slot->head = entry->prev_for_name;
+        }
+        state->ns_alias_count--;
+    }
+}
+
+static bool ns_alias_ensure_slot_capacity(WalkState *state) {
+    if ((size_t)(state->ns_alias_slot_used + SKIP_ONE) * NS_ALIAS_LOAD_DEN <
+        (size_t)state->ns_alias_slot_capacity * NS_ALIAS_LOAD_NUM) {
+        return true;
+    }
+    int new_cap = 0;
+    CBMNsAliasSlot *grown = NULL;
+    if (state->ns_alias_slot_capacity <= INT_MAX / NS_ALIAS_GROW_FACTOR) {
+        new_cap = state->ns_alias_slot_capacity * NS_ALIAS_GROW_FACTOR;
+        if ((size_t)new_cap <= SIZE_MAX / sizeof(*grown)) {
+            grown = (CBMNsAliasSlot *)cbm_alloc(CBM_MEM_CLASS_EXTRACT,
+                                                (size_t)new_cap * sizeof(*grown));
+        }
+    }
+    if (!grown) {
+        char pending[NS_ALIAS_PENDING_BUF];
+        snprintf(pending, sizeof(pending), "%d", state->ns_alias_count + SKIP_ONE);
+        cbm_log_error("extract.walk_stack_alloc_failed", "walker", "cpp_ns_alias_slots", "pending",
+                      pending);
+        return false;
+    }
+    CBMNsAliasSlot *old = state->ns_alias_slots;
+    ns_alias_rebuild_slots(state, grown, new_cap);
+    if (old != state->inline_ns_alias_slots) {
+        cbm_free(CBM_MEM_CLASS_EXTRACT, old);
+    }
+    return true;
+}
+
+static bool ns_alias_target_kind(const char *kind) {
+    return strcmp(kind, "namespace_identifier") == 0 ||
+           strcmp(kind, "nested_namespace_specifier") == 0 || strcmp(kind, "identifier") == 0;
+}
+
+/* Read `namespace <name> = <target>;` via field + cursor so inline comments
+ * (named extras in cpp/cuda) or error-recovered trailing tokens cannot displace
+ * the alias name or corrupt its target. */
+static bool ns_alias_read_parts(const CBMExtractCtx *ctx, CBMArena *scratch, TSNode node,
+                                const char **out_alias, const char **out_target) {
+    TSNode name_node = ts_node_child_by_field_name(node, TS_FIELD("name"));
+    if (ts_node_is_null(name_node) || !ns_alias_target_kind(ts_node_type(name_node))) {
+        return false;
+    }
+    TSNode target_node = {0};
+    TSTreeCursor cur = ts_tree_cursor_new(node);
+    if (ts_tree_cursor_goto_first_child(&cur)) {
+        bool past_name = false;
+        do {
+            TSNode child = ts_tree_cursor_current_node(&cur);
+            if (!past_name) {
+                past_name = ts_node_eq(child, name_node);
+                continue;
+            }
+            if (ts_node_is_named(child) && ns_alias_target_kind(ts_node_type(child))) {
+                target_node = child;
+                break;
+            }
+        } while (ts_tree_cursor_goto_next_sibling(&cur));
+    }
+    ts_tree_cursor_delete(&cur);
+    if (ts_node_is_null(target_node)) {
+        return false;
+    }
+    const char *alias = cbm_node_text(scratch, name_node, ctx->source);
+    const char *target = cbm_node_text(scratch, target_node, ctx->source);
+    if (!alias || !alias[0] || !target || !target[0] || strstr(alias, "::") != NULL) {
+        return false;
+    }
+    *out_alias = alias;
+    *out_target = target;
+    return true;
+}
+
+static void ns_alias_push(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
+    if (!state->ns_aliases || !state->ns_alias_slots || state->ns_alias_slot_capacity <= 0) {
+        return;
+    }
+    CBMArena *scratch = ctx->scratch ? ctx->scratch : ctx->arena;
+    const char *alias = NULL;
+    const char *target = NULL;
+    if (!ns_alias_read_parts(ctx, scratch, node, &alias, &target)) {
+        return;
+    }
+    size_t name_len = strlen(alias);
+    if (name_len > UINT32_MAX || state->ns_alias_count >= INT_MAX) {
+        return;
+    }
+    uint32_t at = ts_node_start_byte(node);
+    ns_alias_prune(state, at);
+    /* Expand target against active aliases before inserting `alias`, so
+     * self-shadowing (`namespace a = a::sub;`) reads the outer binding. */
+    const char *expanded_target = cbm_ns_alias_expand(state, scratch, target, at);
+    /* `namespace a = a::b;` again and again makes each target longer than the one
+     * before: past the limit the target stays as written. */
+    if (expanded_target && strlen(expanded_target) > NS_ALIAS_TARGET_MAX) {
+        expanded_target = target;
+    }
+    if (!cbm_walk_stack_reserve((void **)&state->ns_aliases, &state->ns_alias_capacity,
+                                state->ns_alias_count + SKIP_ONE, sizeof(CBMNsAlias),
+                                state->inline_ns_aliases, "cpp_ns_alias")) {
+        return;
+    }
+    if (!ns_alias_ensure_slot_capacity(state)) {
+        return;
+    }
+    uint32_t hash = ns_alias_hash_n(alias, name_len);
+    TSNode scope = ts_node_parent(node);
+    uint32_t scope_end = ts_node_is_null(scope) ? UINT32_MAX : ts_node_end_byte(scope);
+    int slot_idx = ns_alias_find_slot_index(state->ns_alias_slots, state->ns_alias_slot_capacity,
+                                            alias, name_len, hash);
+    CBMNsAliasSlot *slot = &state->ns_alias_slots[slot_idx];
+    if (slot->hash == 0) {
+        slot->hash = hash;
+        slot->name = alias;
+        slot->name_len = (uint32_t)name_len;
+        slot->head = NS_ALIAS_EMPTY_HEAD;
+        state->ns_alias_slot_used++;
+    }
+    int idx = state->ns_alias_count++;
+    state->ns_aliases[idx].name = alias;
+    state->ns_aliases[idx].target = expanded_target;
+    state->ns_aliases[idx].name_len = (uint32_t)name_len;
+    state->ns_aliases[idx].scope_end = scope_end;
+    state->ns_aliases[idx].hash = hash;
+    state->ns_aliases[idx].prev_for_name = slot->head;
+    slot->head = idx;
+}
+
+void cbm_ns_alias_release(WalkState *state) {
+    if (!state) {
+        return;
+    }
+    if (state->ns_aliases && state->ns_aliases != state->inline_ns_aliases) {
+        cbm_walk_stack_release(state->ns_aliases, state->inline_ns_aliases);
+    }
+    state->ns_aliases = state->inline_ns_aliases;
+    state->ns_alias_capacity = CBM_NS_ALIAS_INLINE;
+    if (state->ns_alias_slots && state->ns_alias_slots != state->inline_ns_alias_slots) {
+        cbm_free(CBM_MEM_CLASS_EXTRACT, state->ns_alias_slots);
+    }
+    memset(state->inline_ns_alias_slots, 0, sizeof(state->inline_ns_alias_slots));
+    state->ns_alias_slots = state->inline_ns_alias_slots;
+    state->ns_alias_slot_capacity = CBM_NS_ALIAS_SLOT_INLINE;
+    state->ns_alias_count = 0;
+    state->ns_alias_slot_used = 0;
+}
+
 const char *cbm_ns_alias_expand(const WalkState *state, CBMArena *arena, const char *name,
                                 uint32_t at) {
-    for (int i = state->ns_alias_count - 1; name && i >= 0; i--) {
-        size_t n = strlen(state->ns_alias_names[i]);
-        if (at < state->ns_alias_scope_end[i] && strncmp(name, state->ns_alias_names[i], n) == 0 &&
-            (name[n] == '\0' || (name[n] == ':' && name[n + 1] == ':'))) {
-            return cbm_arena_sprintf(arena, "%s%s", state->ns_alias_targets[i], name + n);
+    if (!state || !name || !name[0] || state->ns_alias_count == 0 || !state->ns_aliases ||
+        !state->ns_alias_slots || state->ns_alias_slot_capacity <= 0) {
+        return name;
+    }
+    size_t prefix_len = ns_alias_prefix_len(name);
+    if (prefix_len == 0) {
+        return name;
+    }
+    uint32_t hash = ns_alias_hash_n(name, prefix_len);
+    int slot_idx = ns_alias_find_slot_index(state->ns_alias_slots, state->ns_alias_slot_capacity,
+                                            name, prefix_len, hash);
+    const CBMNsAliasSlot *slot = &state->ns_alias_slots[slot_idx];
+    if (slot->hash == 0) {
+        return name;
+    }
+    for (int idx = slot->head; idx >= 0; idx = state->ns_aliases[idx].prev_for_name) {
+        cbm_resolve_stats_add(CBM_RESOLVE_STAT_LOOKUP_PROBES, SKIP_ONE);
+        const CBMNsAlias *entry = &state->ns_aliases[idx];
+        if (at < entry->scope_end) {
+            const char *expanded =
+                cbm_arena_sprintf(arena, "%s%s", entry->target, name + prefix_len);
+            return expanded ? expanded : name;
         }
     }
     return name;
 }
 
+static void ns_alias_record(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
+    if ((ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
+        strcmp(ts_node_type(node), "namespace_alias_definition") == 0) {
+        ns_alias_push(ctx, state, node);
+    }
+}
+
+static const char *ns_alias_expand_at(WalkState *state, CBMArena *arena, const char *name,
+                                      uint32_t at) {
+    if (state->ns_alias_count == 0) {
+        return name;
+    }
+    ns_alias_prune(state, at);
+    return cbm_ns_alias_expand(state, arena, name, at);
+}
+
 CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                                      WalkState *state) {
     CBMInvocationDescriptor invocation = {0};
-    if ((ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
-        state->ns_alias_count < CBM_NS_ALIAS_MAX &&
-        strcmp(ts_node_type(node), "namespace_alias_definition") == 0 &&
-        ts_node_named_child_count(node) >= 2) {
-        char *alias = cbm_node_text(ctx->arena, ts_node_named_child(node, 0), ctx->source);
-        char *target = cbm_node_text(ctx->arena,
-                                     ts_node_named_child(node, ts_node_named_child_count(node) - 1),
-                                     ctx->source);
-        if (alias && alias[0] && target && target[0]) {
-            TSNode scope = ts_node_parent(node);
-            state->ns_alias_names[state->ns_alias_count] = alias;
-            state->ns_alias_targets[state->ns_alias_count] =
-                cbm_ns_alias_expand(state, ctx->arena, target, ts_node_start_byte(node));
-            state->ns_alias_scope_end[state->ns_alias_count] =
-                ts_node_is_null(scope) ? UINT32_MAX : ts_node_end_byte(scope);
-            state->ns_alias_count++;
-        }
-    }
+    ns_alias_record(ctx, state, node);
     bool callable_reference = is_callable_reference_value(ctx->language, node);
     if (callable_reference) {
         invocation = describe_callable_reference(ctx, node);
@@ -6843,13 +7135,15 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
             const char *vb_receiver_type = NULL;
             call.callee_name = callee.name;
             call.callee_name =
-                cbm_ns_alias_expand(state, ctx->arena, call.callee_name, ts_node_start_byte(node));
+                ns_alias_expand_at(state, ctx->arena, call.callee_name, ts_node_start_byte(node));
             call.enclosing_func_qn = state->enclosing_func_qn;
             call.loop_depth = state->loop_depth;     // enclosing loop nesting at this call
             call.branch_depth = state->branch_depth; // enclosing branch nesting at this call
             call.start_line = (int)ts_node_start_point(node).row + TS_LINE_OFFSET;
             call.site_start_byte = ts_node_start_byte(node);
             call.site_end_byte = ts_node_end_byte(node);
+            call.in_loop_body = call.site_start_byte >= state->loop_body_start &&
+                                call.site_start_byte < state->loop_body_end;
             if (ctx->language == CBM_LANG_VB6) {
                 vb6_callee_facts(ctx->arena, node, ctx->source, state, &call);
             }
@@ -6863,7 +7157,7 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
             }
             // Python receiver-aware guard (#1276; same intent as the Perl and
             // TS/JS flags). Flag an attribute call x.foo() whose receiver is not
-            // self/cls/super() and is not rooted in an imported name, so the
+            // self/cls and is not rooted in an imported name, so the
             // call-resolution pass can suppress weak short-name matches for it
             // (`accelerator.print()` must not bind MockAccelerator.print).
             // Imported receivers stay unflagged: module.function() is Python's
@@ -6906,6 +7200,10 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
                                 cbm_walk_amd_dependency_binds(ctx, state, js_receiver_root(obj));
                         }
                     }
+                } else if (!ts_node_is_null(fn) && strcmp(ts_node_type(fn), "identifier") == 0) {
+                    /* Until the bindings of the file say otherwise
+                     * (flag_js_locally_bound_callees). */
+                    call.js_callee_unbound = true;
                 }
             }
             // Go receiver-aware guard (same direction as the TS/JS flag above).
@@ -6925,6 +7223,9 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
                     strcmp(ts_node_type(gofn), "selector_expression") == 0) {
                     call.is_method = true;
                 }
+            }
+            if (ctx->language == CBM_LANG_PHP) {
+                call.call_form = (uint8_t)php_call_form(node);
             }
             // Swift initializer guard (#2379; same direction). Flag `T.init(...)`,
             // as written or as a rewritten super.init. Nearly every type has an
@@ -7126,7 +7427,11 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
     }
 
     if (ctx->language == CBM_LANG_TSX || ctx->language == CBM_LANG_JAVASCRIPT) {
-        extract_jsx_component_ref(ctx, node, ts_node_type(node), state->enclosing_func_qn);
+        CBMInvocationDescriptor jsx_inv =
+            extract_jsx_component_ref(ctx, node, ts_node_type(node), state->enclosing_func_qn);
+        if (jsx_inv.raw_call_emitted) {
+            invocation = jsx_inv;
+        }
     }
 
     if (ctx->language == CBM_LANG_KOTLIN) {

@@ -62,6 +62,7 @@ static void process_field_decl(JavaLSPContext *ctx, TSNode node);
 static void process_local_var_decl(JavaLSPContext *ctx, TSNode node);
 static void process_enhanced_for(JavaLSPContext *ctx, TSNode node);
 static void process_block(JavaLSPContext *ctx, TSNode node);
+static void java_walk_cond(JavaLSPContext *ctx, TSNode e, bool when, bool calls);
 static void java_emit_resolved(JavaLSPContext *ctx, const char *callee_qn, const char *strategy,
                                float confidence);
 static void java_emit_unresolved(JavaLSPContext *ctx, const char *expr_text, const char *reason);
@@ -292,7 +293,11 @@ static int count_call_args(TSNode call_node) {
     TSNode args = ts_node_child_by_field_name(call_node, "arguments", 9);
     if (ts_node_is_null(args))
         return 0;
-    return (int)ts_node_named_child_count(args);
+    uint32_t n = ts_node_named_child_count(args);
+    int count = 0;
+    for (uint32_t i = 0; i < n; i++)
+        count += !ts_node_is_extra(ts_node_named_child(args, i)); /* a comment is no argument */
+    return count;
 }
 
 /* Strip generic parameters from a type text (List<String> → List). */
@@ -1758,11 +1763,15 @@ static const CBMType *eval_field_access(JavaLSPContext *ctx, TSNode node) {
         return cbm_type_builtin(ctx->arena, "int");
     }
 
-    /* For `this.field`, try the scope chain first — process_field_decl
-     * binds class fields into the enclosing scope, which has accurate type
-     * info even when the registered class lacks field metadata. */
-    if (!ts_node_is_null(obj) && strcmp(ts_node_type(obj), "this") == 0) {
-        const CBMType *scope_t = cbm_scope_lookup(ctx->current_scope, fname);
+    /* For `this.field`, try the class scope first — process_field_decl
+     * binds class fields into the class body's scope, which has accurate type
+     * info even when the registered class lacks field metadata. Start the
+     * lookup there, not at the current scope: `this.x` never names a
+     * parameter or local, so one of the same name must not hide the field. */
+    bool is_this = !ts_node_is_null(obj) && strcmp(ts_node_type(obj), "this") == 0;
+    CBMScope *field_scope = (is_this && ctx->class_scope) ? ctx->class_scope : ctx->current_scope;
+    if (is_this) {
+        const CBMType *scope_t = cbm_scope_lookup(field_scope, fname);
         if (scope_t && !cbm_type_is_unknown(scope_t))
             return scope_t;
     }
@@ -1774,7 +1783,7 @@ static const CBMType *eval_field_access(JavaLSPContext *ctx, TSNode node) {
     /* Last resort: if receiver is `this` or an unresolved identifier, fall
      * back to scope chain by name. */
     if (!ts_node_is_null(obj)) {
-        const CBMType *scope_t = cbm_scope_lookup(ctx->current_scope, fname);
+        const CBMType *scope_t = cbm_scope_lookup(field_scope, fname);
         if (scope_t && !cbm_type_is_unknown(scope_t))
             return scope_t;
     }
@@ -1827,23 +1836,59 @@ static const CBMType *resolve_member_type(JavaLSPContext *ctx, const CBMType *re
 
 /* ── Method lookup ────────────────────────────────────────────────── */
 
-const CBMRegisteredFunc *java_lookup_method(JavaLSPContext *ctx, const char *class_qn,
-                                            const char *method_name, int arg_count) {
-    if (!class_qn || !method_name)
-        return NULL;
+static bool java_func_takes(const CBMRegisteredFunc *f, int arity);
+
+static int java_func_param_count(const CBMRegisteredFunc *f) {
+    const CBMType *sig = f ? f->signature : NULL;
+    if (!sig || sig->kind != CBM_TYPE_FUNC)
+        return -1;
+    int pc = 0;
+    while (sig->data.func.param_types && sig->data.func.param_types[pc])
+        pc++;
+    return pc;
+}
+
+static const CBMRegisteredFunc *java_lookup_method_compute(JavaLSPContext *ctx,
+                                                           const char *class_qn,
+                                                           const char *method_name, int arg_count) {
     const char *cur = class_qn;
     const CBMRegisteredFunc *fallback = NULL;
+    const CBMRegisteredFunc *vararg_fallback = NULL;
     for (int hops = 0; hops < JAVA_LSP_MAX_INHERIT_HOPS && cur; hops++) {
-        /* Try arg-count-aware lookup first. */
         const CBMRegisteredFunc *m =
             cbm_registry_lookup_method_by_args(ctx->registry, cur, method_name, arg_count);
-        if (m)
-            return m;
-        /* Otherwise capture any name match as fallback. */
-        if (!fallback) {
-            fallback = cbm_registry_lookup_method(ctx->registry, cur, method_name);
-        }
         const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, cur);
+        if (m) {
+            int pc = java_func_param_count(m);
+            int min = m->min_params >= 0 ? m->min_params : pc;
+            bool project = java_is_project_type(rt);
+            /* A farther method of fixed arity beats a nearer varargs one only
+             * where the count alone decides: with no arguments every fixed-arity
+             * method of that count applies in phase 1 (JLS 15.12.2.2). With
+             * arguments their types decide, which this lookup does not read,
+             * so the nearer method stays. */
+            if (arg_count < 0 || (pc >= 0 && project && arg_count >= min && arg_count <= pc))
+                return vararg_fallback && arg_count > 0 ? vararg_fallback : m;
+            /* An unverified signature cannot displace a nearer varargs match. */
+            if (pc < 0 || !project)
+                return vararg_fallback ? vararg_fallback : m;
+            if (!fallback)
+                fallback = m;
+
+            /* An inherited fixed-arity match beats a nearer varargs match. */
+            if (!vararg_fallback) {
+                CBMMethodIter it;
+                cbm_registry_methods_chain(ctx->registry, cur, method_name, &it);
+                for (int index; (index = cbm_method_iter_next(&it)) >= 0;) {
+                    CBM_LSP_WORK(1);
+                    const CBMRegisteredFunc *g = &it.reg->funcs[index];
+                    if (java_func_takes(g, arg_count)) {
+                        vararg_fallback = g;
+                        break;
+                    }
+                }
+            }
+        }
         if (!rt)
             break;
         if (rt->embedded_types && rt->embedded_types[0]) {
@@ -1852,7 +1897,49 @@ const CBMRegisteredFunc *java_lookup_method(JavaLSPContext *ctx, const char *cla
             cur = NULL;
         }
     }
-    return fallback;
+    return vararg_fallback ? vararg_fallback : fallback;
+}
+
+/* java_lookup_method_compute once per (class, method name, argument count) in
+ * a file. It may look at every overload of every level of the hierarchy, so a
+ * file of many calls into a deep class chain of many overloads paid that walk
+ * per call. Kept in inherit_memo, whose keys of java_inherited_unique start
+ * with a class name, never with '\x1e': made once the registry is complete,
+ * dropped when it grows (the answer is a function of the registry and the
+ * key). */
+const CBMRegisteredFunc *java_lookup_method(JavaLSPContext *ctx, const char *class_qn,
+                                            const char *method_name, int arg_count) {
+    static const char no_answer; /* the memo's value for "no answer" */
+    if (!class_qn || !method_name)
+        return NULL;
+    char key[JAVA_LSP_BUF];
+    int n = -1;
+    if (ctx->step0_ready) {
+        n = snprintf(key, sizeof(key), "\x1e%s\x1f%s\x1f%d", class_qn, method_name, arg_count);
+    }
+    if (n <= 0 || (size_t)n >= sizeof(key)) {
+        return java_lookup_method_compute(ctx, class_qn, method_name, arg_count);
+    }
+    int size = ctx->registry->type_count + ctx->registry->func_count;
+    if (ctx->inherit_memo && ctx->inherit_memo_types != size) {
+        cbm_ht_free(ctx->inherit_memo);
+        ctx->inherit_memo = NULL;
+    }
+    if (!ctx->inherit_memo) {
+        ctx->inherit_memo = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, 64);
+        ctx->inherit_memo_types = size;
+    }
+    CBM_LSP_WORK(1);
+    const void *hit = ctx->inherit_memo ? cbm_ht_get(ctx->inherit_memo, key) : NULL;
+    if (hit) {
+        return hit == (const void *)&no_answer ? NULL : (const CBMRegisteredFunc *)hit;
+    }
+    const CBMRegisteredFunc *m = java_lookup_method_compute(ctx, class_qn, method_name, arg_count);
+    const char *k = cbm_arena_strdup(ctx->arena, key);
+    if (k && ctx->inherit_memo) {
+        cbm_ht_set(ctx->inherit_memo, k, m ? (void *)m : (void *)&no_answer);
+    }
+    return m;
 }
 
 /* A type declared in the project: the cross registrar and the own-file pass
@@ -2128,27 +2215,24 @@ static const CBMType *eval_cast(JavaLSPContext *ctx, TSNode node) {
 }
 
 static const CBMType *eval_ternary(JavaLSPContext *ctx, TSNode node) {
+    TSNode cond = ts_node_child_by_field_name(node, "condition", 9);
     TSNode then_n = ts_node_child_by_field_name(node, "consequence", 11);
     TSNode else_n = ts_node_child_by_field_name(node, "alternative", 11);
+    CBMScope *saved = ctx->current_scope;
+    java_walk_cond(ctx, cond, true, false);
     const CBMType *t = java_eval_expr_type(ctx, then_n);
+    ctx->current_scope = saved;
     if (t && !cbm_type_is_unknown(t))
         return t;
-    return java_eval_expr_type(ctx, else_n);
+    java_walk_cond(ctx, cond, false, false);
+    t = java_eval_expr_type(ctx, else_n);
+    ctx->current_scope = saved;
+    return t;
 }
 
-static bool is_string_concat(JavaLSPContext *ctx, TSNode node) {
-    /* Either operand of type java.lang.String makes the whole expr a String. */
-    TSNode lhs = ts_node_child_by_field_name(node, "left", 4);
-    TSNode rhs = ts_node_child_by_field_name(node, "right", 5);
-    const CBMType *l = java_eval_expr_type(ctx, lhs);
-    const CBMType *r = java_eval_expr_type(ctx, rhs);
-    if (l && l->kind == CBM_TYPE_NAMED &&
-        strcmp(l->data.named.qualified_name, "java.lang.String") == 0)
-        return true;
-    if (r && r->kind == CBM_TYPE_NAMED &&
-        strcmp(r->data.named.qualified_name, "java.lang.String") == 0)
-        return true;
-    return false;
+static bool java_type_is_string(const CBMType *t) {
+    return t && t->kind == CBM_TYPE_NAMED && t->data.named.qualified_name &&
+           strcmp(t->data.named.qualified_name, "java.lang.String") == 0;
 }
 
 static const CBMType *eval_binary(JavaLSPContext *ctx, TSNode node) {
@@ -2171,12 +2255,20 @@ static const CBMType *eval_binary(JavaLSPContext *ctx, TSNode node) {
         strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
         return cbm_type_builtin(ctx->arena, "boolean");
     }
-    if (strcmp(op, "+") == 0 && is_string_concat(ctx, node)) {
-        return cbm_type_named(ctx->arena, "java.lang.String");
-    }
-    /* Numeric promotion — keep LHS for simplicity. */
+    /* Either operand of type java.lang.String makes `+` a String; else the
+     * numeric promotion keeps the left type for simplicity. Each operand is
+     * evaluated once. */
     TSNode lhs = ts_node_child_by_field_name(node, "left", 4);
-    return java_eval_expr_type(ctx, lhs);
+    const CBMType *l = java_eval_expr_type(ctx, lhs);
+    if (strcmp(op, "+") == 0) {
+        if (java_type_is_string(l))
+            return l;
+        TSNode rhs = ts_node_child_by_field_name(node, "right", 5);
+        const CBMType *r = java_eval_expr_type(ctx, rhs);
+        if (java_type_is_string(r))
+            return r;
+    }
+    return l;
 }
 
 static const CBMType *eval_unary(JavaLSPContext *ctx, TSNode node) {
@@ -2309,7 +2401,10 @@ static void process_local_var_decl(JavaLSPContext *ctx, TSNode node) {
         if ((is_var || cbm_type_is_unknown(bind_type)) && !ts_node_is_null(value_node)) {
             bind_type = java_eval_expr_type(ctx, value_node);
         }
-        cbm_scope_bind(ctx->current_scope, vname, bind_type ? bind_type : cbm_type_unknown());
+        /* In a `case` group: the switch block's, past the group's pattern
+         * variables (JLS 6.3: the rest of the switch block). */
+        cbm_scope_bind(ctx->group_locals ? ctx->group_locals : ctx->current_scope, vname,
+                       bind_type ? bind_type : cbm_type_unknown());
     }
 }
 
@@ -2348,16 +2443,197 @@ static void process_enhanced_for(JavaLSPContext *ctx, TSNode node) {
     cbm_scope_bind(ctx->current_scope, vname, t ? t : cbm_type_unknown());
 }
 
-static void process_block(JavaLSPContext *ctx, TSNode node) {
+/* ── Pattern variables ────────────────────────────────────────────── */
+
+/* The variables of one condition share one frame (pattern_frame), opened by
+ * the first of them, so restoring the scope drops them all; a frame per
+ * variable made every lookup walk one frame per variable. A `var` component
+ * stays unbound: record components are not in the registry. */
+static void java_bind_pattern_var(JavaLSPContext *ctx, TSNode type, TSNode name) {
+    char *tn = ts_node_is_null(type) ? NULL : java_node_text(ctx, type);
+    char *vn = ts_node_is_null(name) ? NULL : java_node_text(ctx, name);
+    if (!tn || !vn || strcmp(tn, "var") == 0)
+        return;
+    const CBMType *t = java_parse_type_node(ctx, type);
+    if (ctx->pattern_frame != ctx->current_scope) {
+        ctx->current_scope = cbm_scope_push(ctx->arena, ctx->current_scope);
+        ctx->pattern_frame = ctx->current_scope;
+    }
+    cbm_scope_bind(ctx->current_scope, vn, t);
+}
+
+/* `Dog d` or `Pair(Dog a, Pair(Cat b, _))`. */
+static void java_bind_pattern(JavaLSPContext *ctx, TSNode pat) {
+    if (ts_node_is_null(pat) || ctx->walk_depth >= JAVA_LSP_MAX_WALK_DEPTH)
+        return;
+    const char *kind = ts_node_type(pat);
+    uint32_t n = ts_node_named_child_count(pat);
+    if (strcmp(kind, "type_pattern") == 0 || strcmp(kind, "record_pattern_component") == 0) {
+        if (n > 1)
+            java_bind_pattern_var(ctx, ts_node_named_child(pat, n - 2),
+                                  ts_node_named_child(pat, n - 1));
+        return;
+    }
+    ctx->walk_depth++;
+    for (uint32_t i = 0; i < n; i++)
+        java_bind_pattern(ctx, ts_node_named_child(pat, i));
+    ctx->walk_depth--;
+}
+
+/* '&' for `&&`, '|' for `||`, '!' for `!`, else 0. */
+static char java_logic_op(TSNode e) {
+    TSNode op = ts_node_child_by_field_name(e, "operator", 8);
+    const char *s = ts_node_is_null(op) ? "" : ts_node_type(op);
+    return strcmp(s, "&&") == 0 || strcmp(s, "||") == 0 || strcmp(s, "!") == 0 ? s[0] : 0;
+}
+
+/* Walk a part of a condition: as java_walk_cond, its variables into the
+ * condition's frame. */
+static void java_walk_cond_part(JavaLSPContext *ctx, TSNode e, bool when, bool calls) {
+    if (ts_node_is_null(e) || ctx->walk_depth >= JAVA_LSP_MAX_WALK_DEPTH)
+        return;
+    const char *kind = ts_node_type(e);
+    char op = java_logic_op(e);
+    if (!op && strcmp(kind, "parenthesized_expression") != 0 && strcmp(kind, "guard") != 0 &&
+        strcmp(kind, "switch_label") != 0) {
+        if (calls)
+            java_resolve_calls_in_node(ctx, e);
+        if (when && strcmp(kind, "pattern") == 0) {
+            java_bind_pattern(ctx, e);
+        } else if (when && strcmp(kind, "instanceof_expression") == 0) {
+            java_bind_pattern_var(ctx, ts_node_child_by_field_name(e, "right", 5),
+                                  ts_node_child_by_field_name(e, "name", 4));
+            java_bind_pattern(ctx, ts_node_child_by_field_name(e, "pattern", 7));
+        }
+        return;
+    }
+
+    /* b runs in `a && b` when a is true, in `a || b` when a is false. Only that
+     * outcome of the whole introduces anything. */
+    bool pair = op == '&' || op == '|';
+    bool in = pair ? op == '&' : when != (op == '!');
+    if (pair && in != when && !calls)
+        return;
     CBMScope *saved = ctx->current_scope;
-    ctx->current_scope = cbm_scope_push(ctx->arena, saved);
+    CBMScope *saved_frame = ctx->pattern_frame;
+    if (pair && in != when)
+        ctx->pattern_frame = NULL; /* dropped below: a frame of their own */
+    ctx->walk_depth++;
+    uint32_t n = ts_node_named_child_count(e);
+    for (uint32_t i = 0; i < n; i++)
+        java_walk_cond_part(ctx, ts_node_named_child(e, i), in, calls);
+    ctx->walk_depth--;
+    if (pair && in != when) {
+        ctx->current_scope = saved;
+        ctx->pattern_frame = saved_frame;
+    }
+}
+
+/* Walk a condition or a switch label. The variables it introduces when it is
+ * `when` stay in scope (JLS 6.3.1), in one frame of their own. Without `calls`
+ * it only binds them: the calls of a condition are emitted once. */
+static void java_walk_cond(JavaLSPContext *ctx, TSNode e, bool when, bool calls) {
+    CBMScope *saved_frame = ctx->pattern_frame;
+    ctx->pattern_frame = NULL;
+    java_walk_cond_part(ctx, e, when, calls);
+    ctx->pattern_frame = saved_frame;
+}
+
+/* Can control run off the end of `s`? A loop, `switch` or `try` counts as yes. */
+static bool java_completes(TSNode s, int depth) {
+    while (!ts_node_is_null(s) && depth < JAVA_LSP_MAX_WALK_DEPTH) {
+        const char *kind = ts_node_type(s);
+        if (strcmp(kind, "block") == 0) {
+            uint32_t n = ts_node_named_child_count(s);
+            TSNode last = {0};
+            while (n > 0 && (ts_node_is_null(last) || ts_node_is_extra(last)))
+                last = ts_node_named_child(s, --n);
+            s = last;
+        } else if (strcmp(kind, "if_statement") == 0) {
+            TSNode alt = ts_node_child_by_field_name(s, "alternative", 11);
+            if (ts_node_is_null(alt) ||
+                java_completes(ts_node_child_by_field_name(s, "consequence", 11), depth + 1))
+                return true;
+            s = alt;
+        } else {
+            return strcmp(kind, "return_statement") != 0 && strcmp(kind, "throw_statement") != 0 &&
+                   strcmp(kind, "break_statement") != 0 &&
+                   strcmp(kind, "continue_statement") != 0 && strcmp(kind, "yield_statement") != 0;
+        }
+    }
+    return true;
+}
+
+/* Keep what an `if` hands to the statements behind it, like d in
+ * `if (!(o instanceof Dog d)) return;` (JLS 6.3.2.2): only when the branch
+ * taken otherwise cannot complete. What the ifs of one block hand on shares
+ * one frame (hand_frame), so a block of many guards keeps one frame. */
+static void java_bind_after_if(JavaLSPContext *ctx, TSNode node) {
+    if (strcmp(ts_node_type(node), "if_statement") != 0)
+        return;
+    TSNode cond = ts_node_child_by_field_name(node, "condition", 9);
+    for (int when = 0; when < 2; when++) {
+        TSNode other = ts_node_child_by_field_name(node, when ? "alternative" : "consequence", 11);
+        if (java_completes(other, 0))
+            continue;
+        CBMScope *saved_frame = ctx->pattern_frame;
+        ctx->pattern_frame = ctx->hand_frame == ctx->current_scope ? ctx->hand_frame : NULL;
+        java_walk_cond_part(ctx, cond, when, false);
+        if (ctx->pattern_frame && ctx->pattern_frame == ctx->current_scope)
+            ctx->hand_frame = ctx->current_scope;
+        ctx->pattern_frame = saved_frame;
+    }
+}
+
+/* Walk an `if`, `?:`, loop or switch arm. Its pattern variables end with it;
+ * the locals of a `case` group do not (group_locals). */
+static void java_walk_scoped(JavaLSPContext *ctx, TSNode node) {
+    CBMScope *saved = ctx->current_scope;
+    CBMScope *saved_hand = ctx->hand_frame;
+    CBMScope *saved_locals = ctx->group_locals;
+    ctx->hand_frame = NULL;
+    ctx->group_locals =
+        strcmp(ts_node_type(node), "switch_block_statement_group") == 0 ? saved : NULL;
+    TSNode cond = ts_node_child_by_field_name(node, "condition", 9);
+    TSNode alt = ts_node_child_by_field_name(node, "alternative", 11);
     uint32_t n = ts_node_named_child_count(node);
     for (uint32_t i = 0; i < n; i++) {
         TSNode c = ts_node_named_child(node, i);
-        java_process_statement(ctx, c);
+        if (ts_node_eq(c, cond) || strcmp(ts_node_type(c), "switch_label") == 0) {
+            java_walk_cond(ctx, c, true, true);
+            continue;
+        }
+        if (ts_node_eq(c, alt)) {
+            ctx->current_scope = saved;
+            java_walk_cond(ctx, cond, false, false);
+        }
         java_resolve_calls_in_node(ctx, c);
+        if (ts_node_is_null(cond)) /* a switch arm is a list of statements */
+            java_bind_after_if(ctx, c);
     }
     ctx->current_scope = saved;
+    ctx->hand_frame = saved_hand;
+    ctx->group_locals = saved_locals;
+}
+
+static void process_block(JavaLSPContext *ctx, TSNode node) {
+    CBMScope *saved = ctx->current_scope;
+    CBMScope *saved_hand = ctx->hand_frame;
+    CBMScope *saved_locals = ctx->group_locals;
+    ctx->hand_frame = NULL;
+    ctx->group_locals = NULL; /* a block's locals are its own */
+    ctx->current_scope = cbm_scope_push(ctx->arena, saved);
+    uint32_t n = ts_node_named_child_count(node);
+    /* The call walk binds the statement itself. Binding it here as well walked a
+     * nested block twice, so 2^depth times in all. */
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode c = ts_node_named_child(node, i);
+        java_resolve_calls_in_node(ctx, c);
+        java_bind_after_if(ctx, c);
+    }
+    ctx->current_scope = saved;
+    ctx->hand_frame = saved_hand;
+    ctx->group_locals = saved_locals;
 }
 
 /* ── Top-level walk ───────────────────────────────────────────────── */
@@ -2584,7 +2860,24 @@ static void java_process_class_decl(JavaLSPContext *ctx, TSNode node) {
     TSNode body = java_type_declaration_body(node);
     if (!ts_node_is_null(body)) {
         CBMScope *saved_scope = ctx->current_scope;
+        CBMScope *saved_class_scope = ctx->class_scope;
         ctx->current_scope = cbm_scope_push(ctx->arena, saved_scope);
+        ctx->class_scope = ctx->current_scope;
+        /* A record's components are its fields: `this.out` in a constructor
+         * of `record R(Json out)` is the component. */
+        TSNode components = strcmp(ts_node_type(node), "record_declaration") == 0
+                                ? ts_node_child_by_field_name(node, "parameters", 10)
+                                : (TSNode){0};
+        uint32_t component_count =
+            ts_node_is_null(components) ? 0 : ts_node_named_child_count(components);
+        for (uint32_t i = 0; i < component_count; i++) {
+            TSNode p = ts_node_named_child(components, i);
+            TSNode ptype = ts_node_child_by_field_name(p, "type", 4);
+            TSNode pname = ts_node_child_by_field_name(p, "name", 4);
+            char *component = ts_node_is_null(pname) ? NULL : java_node_text(ctx, pname);
+            if (component && !ts_node_is_null(ptype))
+                cbm_scope_bind(ctx->current_scope, component, java_parse_type_node(ctx, ptype));
+        }
 
         /* First pass: bind fields so methods see them. */
         TSTreeCursor cur = ts_tree_cursor_new(body);
@@ -2625,6 +2918,7 @@ static void java_process_class_decl(JavaLSPContext *ctx, TSNode node) {
         ts_tree_cursor_delete(&cur);
 
         ctx->current_scope = saved_scope;
+        ctx->class_scope = saved_class_scope;
     }
 
     pop_enclosing_class(ctx);
@@ -2951,15 +3245,11 @@ static void java_emit_unresolved_reference_at(JavaLSPContext *ctx, const char *e
  * `T[]`) takes any count from one less on, as varargs do. A signature the
  * registry does not model takes any count. */
 static bool java_func_takes(const CBMRegisteredFunc *f, int arity) {
-    const CBMType *sig = f ? f->signature : NULL;
-    if (!sig || sig->kind != CBM_TYPE_FUNC) {
+    int pc = java_func_param_count(f);
+    if (pc < 0) {
         return true;
     }
-    int pc = 0;
-    while (sig->data.func.param_types && sig->data.func.param_types[pc]) {
-        pc++;
-    }
-    const CBMType *last = pc > 0 ? sig->data.func.param_types[pc - 1] : NULL;
+    const CBMType *last = pc > 0 ? f->signature->data.func.param_types[pc - 1] : NULL;
     const char *last_name =
         last && last->kind == CBM_TYPE_NAMED ? last->data.named.qualified_name : NULL;
     if (last && (last->kind == CBM_TYPE_SLICE || (last_name && strstr(last_name, "...")) ||
@@ -4190,6 +4480,20 @@ static void java_resolve_calls_in_node_inner(JavaLSPContext *ctx, TSNode node) {
     /* Don't double-walk blocks (process_block handles its own scope). */
     if (strcmp(kind, "block") == 0)
         return;
+
+    if (strcmp(kind, "if_statement") == 0 || strcmp(kind, "ternary_expression") == 0 ||
+        strcmp(kind, "while_statement") == 0 || strcmp(kind, "for_statement") == 0 ||
+        strcmp(kind, "do_statement") == 0 || strcmp(kind, "enhanced_for_statement") == 0 ||
+        strcmp(kind, "switch_rule") == 0 || strcmp(kind, "switch_block_statement_group") == 0) {
+        java_walk_scoped(ctx, node);
+        return;
+    }
+    if (strcmp(kind, "binary_expression") == 0 && java_logic_op(node)) {
+        CBMScope *saved = ctx->current_scope;
+        java_walk_cond(ctx, node, true, true);
+        ctx->current_scope = saved;
+        return;
+    }
 
     uint32_t n = ts_node_named_child_count(node);
     for (uint32_t i = 0; i < n; i++) {

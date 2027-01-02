@@ -21,6 +21,7 @@
 #include "ui/layout3d.h"
 #include "ui/atlas.h"
 #include "mcp/mcp.h"
+#include "mcp/mcp_internal.h" /* cbm_mcp_adr_records_add */
 #include "store/store.h"
 #include "pipeline/pass_cross_repo.h"
 #include "watcher/watcher.h"
@@ -51,6 +52,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdarg.h>
@@ -1545,6 +1547,31 @@ static void handle_browse(cbm_http_conn_t *c, const cbm_http_req_t *req) {
 
 /* ── ADR endpoints ────────────────────────────────────────────── */
 
+/* The end of the GET /api/adr object: the indexed ADR files, if any, and its
+ * closing brace. The caller releases it with cbm_free(CBM_MEM_CLASS_OTHER, ...);
+ * NULL when memory ran out. */
+static char *adr_records_tail(cbm_store_t *store, const char *project) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(cbm_json_writer_allocator());
+    yyjson_mut_val *root = doc ? yyjson_mut_obj(doc) : NULL;
+    if (!root) {
+        yyjson_mut_doc_free(doc);
+        return NULL;
+    }
+    yyjson_mut_doc_set_root(doc, root);
+    (void)cbm_mcp_adr_records_add(doc, root, store, project, 0, INT_MAX);
+    bool empty = yyjson_mut_obj_size(root) == 0;
+    char *json = cbm_json_write_text(doc, cbm_json_writer_allocator(), NULL);
+    yyjson_mut_doc_free(doc);
+    if (json) {
+        if (empty) {
+            memcpy(json, "}", sizeof("}"));
+        } else {
+            json[0] = ','; /* its own opening brace */
+        }
+    }
+    return json;
+}
+
 /* GET /api/adr?project=X — get ADR content for a project */
 static void handle_adr_get(cbm_http_conn_t *c, const cbm_http_req_t *req) {
     char name[256] = {0};
@@ -1559,6 +1586,13 @@ static void handle_adr_get(cbm_http_conn_t *c, const cbm_http_req_t *req) {
     cbm_store_t *store = cbm_store_open_path_query(db_path);
     if (!store) {
         cbm_http_replyf(c, 200, g_cors_json, "{\"has_adr\":false}");
+        return;
+    }
+
+    char *tail = adr_records_tail(store, name);
+    if (!tail) {
+        cbm_store_close(store);
+        cbm_http_replyf(c, 500, g_cors, "oom");
         return;
     }
 
@@ -1590,17 +1624,18 @@ static void handle_adr_get(cbm_http_conn_t *c, const cbm_http_req_t *req) {
                     buf[pos++] = ch;
                 }
             }
-            http_appendf(buf, buf_size, &pos, "\",\"updated_at\":\"%s\"}",
+            http_appendf(buf, buf_size, &pos, "\",\"updated_at\":\"%s\"",
                          adr.updated_at ? adr.updated_at : "");
-            cbm_http_replyf(c, 200, g_cors_json, "%s", buf);
+            cbm_http_replyf(c, 200, g_cors_json, "%s%s", buf, tail);
             free(buf);
         } else {
             cbm_http_replyf(c, 500, g_cors, "oom");
         }
         cbm_store_adr_free(&adr);
     } else {
-        cbm_http_replyf(c, 200, g_cors_json, "{\"has_adr\":false}");
+        cbm_http_replyf(c, 200, g_cors_json, "{\"has_adr\":false%s", tail);
     }
+    cbm_free(CBM_MEM_CLASS_OTHER, tail);
     cbm_store_close(store);
 }
 
@@ -2332,7 +2367,7 @@ static void handle_layout(cbm_http_conn_t *c, const cbm_http_req_t *req) {
             cbm_http_replyf(c, 500, g_cors_json, "{\"error\":\"region computation failed\"}");
             return;
         }
-        cbm_http_replyf(c, 200, g_cors_json, "%s", regions_json);
+        cbm_http_reply_buf(c, 200, g_cors_json, regions_json, strlen(regions_json));
         cbm_free(CBM_MEM_CLASS_OTHER, regions_json);
         return;
     }
@@ -2363,7 +2398,7 @@ static void handle_layout(cbm_http_conn_t *c, const cbm_http_req_t *req) {
             cbm_http_replyf(c, 500, g_cors_json, "{\"error\":\"JSON serialization failed\"}");
             return;
         }
-        cbm_http_replyf(c, 200, g_cors_json, "%s", scoped_json);
+        cbm_http_reply_buf(c, 200, g_cors_json, scoped_json, strlen(scoped_json));
         cbm_layout_free_json(scoped_json);
         return;
     }
@@ -2399,7 +2434,7 @@ static void handle_layout(cbm_http_conn_t *c, const cbm_http_req_t *req) {
      * the CODE graph — a graph=missed request already IS the miss graph. */
     if (linked_count == 0 && missed_graph) {
         cbm_store_close(store);
-        cbm_http_replyf(c, 200, g_cors_json, "%s", primary_json);
+        cbm_http_reply_buf(c, 200, g_cors_json, primary_json, strlen(primary_json));
         cbm_layout_free_json(primary_json);
         return;
     }
@@ -2576,7 +2611,7 @@ static void handle_layout(cbm_http_conn_t *c, const cbm_http_req_t *req) {
     yyjson_mut_doc_free(mdoc);
 
     if (final_json) {
-        cbm_http_replyf(c, 200, g_cors_json, "%s", final_json);
+        cbm_http_reply_buf(c, 200, g_cors_json, final_json, len);
         free(final_json);
     } else {
         cbm_http_replyf(c, 500, g_cors_json, "{\"error\":\"JSON write failed\"}");

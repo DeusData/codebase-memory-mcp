@@ -830,6 +830,142 @@ TEST(update_repair_java_generated_class_parallel) {
     PASS();
 }
 
+/* ── C#: the type of a member changes in one file, and a call elsewhere goes
+ *    through that member. `Via` names neither the class of Prop nor its type,
+ *    and a class nearer to it has a member of that name. ────────── */
+#define UR_CS_TOOL(ns) "namespace N." ns ";\n\npublic class Tool\n{\n    public void Go() { }\n}\n"
+#define UR_CS_MAKER                               \
+    "namespace N.Mid;\n\npublic class Maker\n{\n" \
+    "    public static Shown Make() { return null; }\n}\n"
+#define UR_CS_NEAR \
+    "namespace N.Use;\n\npublic class Near\n{\n    public int Prop { get; set; }\n}\n"
+#define UR_CS_VIA                                               \
+    "using N.Mid;\n\nnamespace N.Use;\n\npublic class Via\n{\n" \
+    "    public void Call() { Maker.Make().Prop.Go(); }\n}\n"
+#define UR_CS_SHOWN(ns) \
+    "namespace N.Mid;\n\npublic class Shown\n{\n    public N." ns ".Tool Prop { get; set; }\n}\n"
+#define UR_CS_CASE(files, name, edited, wanted)                                              \
+    {files,  UR_COUNT(files), name,                                                          \
+     edited, "pad/Pad%d.cs",  "namespace P%d;\n\npublic class Pad\n{\n    int v = %d;\n}\n", \
+     true,   wanted,          20}
+static const ur_file_t cs_via_files[] = {
+    {"a/Alpha.cs", UR_CS_TOOL("Alpha")}, {"a/Zeta.cs", UR_CS_TOOL("Zeta")},
+    {"m/Maker.cs", UR_CS_MAKER},         {"m/Shown.cs", UR_CS_SHOWN("Zeta")},
+    {"u/Near.cs", UR_CS_NEAR},           {"u/Via.cs", UR_CS_VIA}};
+static const char *const cs_via_wanted[] = {"CALLS urinc.u.Via.Via.Call>urinc.a.Alpha.Tool.Go\n",
+                                            NULL};
+static const ur_case_t cs_via_case =
+    UR_CS_CASE(cs_via_files, "m/Shown.cs", UR_CS_SHOWN("Alpha"), cs_via_wanted);
+
+/* The same when only a using or an alias of the member's file changes. */
+#define UR_CS_NAMED(head) \
+    head "\nnamespace N.Mid;\n\npublic class Shown\n{\n    public Tool Prop { get; set; }\n}\n"
+#define UR_CS_NAMED_FILES(head)                                                 \
+    {                                                                           \
+        {"a/Alpha.cs", UR_CS_TOOL("Alpha")}, {"a/Zeta.cs", UR_CS_TOOL("Zeta")}, \
+            {"m/Maker.cs", UR_CS_MAKER}, {"m/Shown.cs", UR_CS_NAMED(head)},     \
+            {"u/Near.cs", UR_CS_NEAR}, {                                        \
+            "u/Via.cs", UR_CS_VIA                                               \
+        }                                                                       \
+    }
+static const ur_file_t cs_using_files[] = UR_CS_NAMED_FILES("using N.Zeta;\n");
+static const ur_file_t cs_alias_files[] = UR_CS_NAMED_FILES("using Tool = N.Zeta.Tool;\n");
+static const ur_case_t cs_using_case =
+    UR_CS_CASE(cs_using_files, "m/Shown.cs", UR_CS_NAMED("using N.Alpha;\n"), cs_via_wanted);
+static const ur_case_t cs_alias_case = UR_CS_CASE(
+    cs_alias_files, "m/Shown.cs", UR_CS_NAMED("using Tool = N.Alpha.Tool;\n"), cs_via_wanted);
+
+static bool ur_csharp_member_cases(bool parallel) {
+    bool type = ur_case_run(&cs_via_case, parallel);
+    bool named = ur_case_run(&cs_using_case, parallel);
+    return ur_case_run(&cs_alias_case, parallel) && type && named;
+}
+
+TEST(update_repair_csharp_member_type) {
+    ASSERT_TRUE(ur_csharp_member_cases(false));
+    PASS();
+}
+
+TEST(update_repair_csharp_member_type_parallel) {
+    ASSERT_TRUE(ur_csharp_member_cases(true));
+    PASS();
+}
+
+/* ── C#: a parameter gets a default, or becomes `params`: a call that names
+ *    neither class goes to the derived one's method from now on. Maker is the
+ *    first file of the namespace, which `using N.L` links to ──── */
+#define UR_CS_LOW(two, many)                                                          \
+    "namespace N.L;\n\npublic class Low : N.T.Top\n{\n    public void Go(int a, " two \
+    ") { }\n    public void Many(int a, " many ") { }\n}\n"
+static const ur_file_t cs_param_files[] = {
+    {"a/Maker.cs", "namespace N.L;\n\npublic class Maker\n{\n"
+                   "    public static Low Make() { return null; }\n}\n"},
+    {"l/Low.cs", UR_CS_LOW("int b, int c = 3", "int[] b")},
+    {"t/Top.cs", "namespace N.T;\n\npublic class Top\n{\n    public void Go(int a) { }\n"
+                 "    public void Many(int a) { }\n}\n"},
+    {"u/Via.cs", "using N.L;\n\nnamespace N.Use;\n\npublic class Via\n{\n"
+                 "    public void Call() { Maker.Make().Go(1); Maker.Make().Many(1); }\n}\n"}};
+#define UR_CS_PARAM_CALL(target) "CALLS urinc.u.Via.Via.Call>urinc." target "\n"
+static const char *const cs_default_wanted[] = {UR_CS_PARAM_CALL("l.Low.Low.Go"),
+                                                UR_CS_PARAM_CALL("t.Top.Top.Many"), NULL};
+static const char *const cs_params_wanted[] = {UR_CS_PARAM_CALL("l.Low.Low.Many"),
+                                               UR_CS_PARAM_CALL("t.Top.Top.Go"), NULL};
+#define UR_CS_PARAM_CASE(edited, wanted)                            \
+    {cs_param_files,                                                \
+     UR_COUNT(cs_param_files),                                      \
+     "l/Low.cs",                                                    \
+     edited,                                                        \
+     "pad/Pad%d.cs",                                                \
+     "namespace P%d;\n\npublic class Pad\n{\n    int v = %d;\n}\n", \
+     true,                                                          \
+     wanted,                                                        \
+     20}
+static const ur_case_t cs_default_case =
+    UR_CS_PARAM_CASE(UR_CS_LOW("int b = 2, int c = 3", "int[] b"), cs_default_wanted);
+static const ur_case_t cs_params_case =
+    UR_CS_PARAM_CASE(UR_CS_LOW("int b, int c = 3", "params int[] b"), cs_params_wanted);
+
+TEST(update_repair_csharp_parameters) {
+    ASSERT_TRUE(ur_case_run(&cs_default_case, false) && ur_case_run(&cs_params_case, false));
+    PASS();
+}
+
+TEST(update_repair_csharp_parameters_parallel) {
+    ASSERT_TRUE(ur_case_run(&cs_default_case, true) && ur_case_run(&cs_params_case, true));
+    PASS();
+}
+
+/* ── PHP: a function and a global variable of its name in one file share a QN, and the
+ *    update reads one of the two labels back where a full index keeps the first. An
+ *    edit of the calling file alone keeps the call ──────────────────── */
+
+static const ur_file_t php_menu_files[] = {
+    {"src/menu.php", "<?php\nfunction menu() {\n    return [1];\n}\n$menu = menu();\n"},
+    {"src/show.php", "<?php\nfunction show() {\n    return menu();\n}\n"},
+};
+static const char *const php_menu_wanted[] = {"CALLS urinc.src.show.show>urinc.src.menu.menu\n",
+                                              NULL};
+static const ur_case_t php_menu_case = {
+    php_menu_files,
+    UR_COUNT(php_menu_files),
+    "src/show.php",
+    "<?php\nfunction show() {\n    $x = menu();\n    return $x;\n}\n",
+    "src/Pad%d.php",
+    "<?php\nnamespace Demo;\nclass Pad%d { function p() { return %d; } }\n",
+    false,
+    php_menu_wanted,
+    0};
+
+TEST(update_repair_php_function_beside_variable) {
+    ASSERT_TRUE(ur_case_run(&php_menu_case, false));
+    PASS();
+}
+
+TEST(update_repair_php_function_beside_variable_parallel) {
+    ASSERT_TRUE(ur_case_run(&php_menu_case, true));
+    PASS();
+}
+
 /* ── Python: no edit found that takes the repair route (removals,
  *    re-typed definitions and body edits rebuild in full), so the graph is
  *    compared whatever the route ─────────────────────────────────── */
@@ -914,8 +1050,8 @@ TEST(update_repair_standin_edges_are_not_written) {
     int64_t fresh =
         cbm_gbuf_upsert_node(gb, "Class", "Derived", "urstandin.dep.Derived", "dep.cc", 1, 3, "{}");
     ASSERT_TRUE(fresh > max_db_id);
-    ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, base_id, other_id, "INHERITS") > 0);
-    ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, fresh, base_id, "DEFINES_METHOD") > 0);
+    ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, base_id, other_id, "INHERITS", "{}") > 0);
+    ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, fresh, base_id, "DEFINES_METHOD", "{}") > 0);
     ASSERT_EQ(cbm_gbuf_standin_edge_count(gb), 2);
     ASSERT_TRUE(cbm_gbuf_insert_edge(gb, fresh, base_id, "INHERITS", "{}") > 0);
     ASSERT_EQ(cbm_delta_patch(store, proj, gb, max_db_id, NULL, 0), 0);
@@ -940,6 +1076,106 @@ TEST(update_repair_failed_standin_load_rebuilds_parallel) {
     PASS();
 }
 
+/* TypeScript: what an index that is not read again passes on comes from its stored
+ * imports. Without them the call would be lost, or a guess by its name. */
+static const ur_file_t ts_index_files[] = {
+    {"src/util.ts", "export function crop(x: number): number {\n  return x - 1;\n}\n"},
+    {"src/other.ts", "export function cut(x: number): number {\n  return x;\n}\n"},
+    {"src/lib/index.ts", "export { crop as cut } from '../util';\n"},
+    {"src/app.ts", "import { cut } from './lib';\nexport function app(): number {\n"
+                   "  return cut(1);\n}\n"},
+};
+static const char *const ts_index_wanted[] = {"CALLS urinc.src.app.app>urinc.src.util.crop\n", NULL};
+static const ur_case_t ts_index_case = {ts_index_files,
+                                        UR_COUNT(ts_index_files),
+                                        "src/app.ts",
+                                        "import { cut } from './lib';\n"
+                                        "export function app(): number {\n  return cut(2);\n}\n",
+                                        "src/pad%d.ts",
+                                        "export function pad%d(): number { return %d; }\n",
+                                        false,
+                                        ts_index_wanted,
+                                        0};
+
+TEST(update_repair_failed_import_load_rebuilds) {
+    ASSERT_TRUE(ur_case_run(&ts_index_case, false));
+    ASSERT_TRUE(ur_case_run_ex(&ts_index_case, NULL, false, true));
+    PASS();
+}
+
+TEST(update_repair_failed_import_load_rebuilds_parallel) {
+    ASSERT_TRUE(ur_case_run(&ts_index_case, true));
+    ASSERT_TRUE(ur_case_run_ex(&ts_index_case, NULL, true, true));
+    PASS();
+}
+
+/* TypeScript: a member without a body changes its type behind an index that imports the
+ * interface under another name, or its default. The files behind the index are read again:
+ * what they do with the result leads elsewhere. */
+#define UR_PORT(t)                                                \
+    "export class A {\n  go(): number {\n    return 1;\n  }\n}\n" \
+    "export class B {\n  go(): number {\n    return 2;\n  }\n}\n" \
+    "export interface Port {\n  make(): " t ";\n}\n"              \
+    "export default interface Dock {\n  make(): " t ";\n}\n"
+static const ur_file_t ts_signature_files[] = {
+    {"src/port.ts", UR_PORT("A")},
+    {"src/lib/index.ts", "export { Port as P, default as D } from '../port';\n"},
+    {"src/app.ts", "import { P as Q } from './lib';\nexport function app(p: Q): number {\n"
+                   "  return p.make().go();\n}\n"},
+    {"src/dflt.ts", "import { D } from './lib';\nexport function dflt(d: D): number {\n"
+                    "  return d.make().go();\n}\n"},
+};
+static const char *const ts_signature_wanted[] = {
+    "CALLS urinc.src.app.app>urinc.src.port.B.go\n",
+    "CALLS urinc.src.app.app>urinc.src.port.Port.make\n",
+    "CALLS urinc.src.dflt.dflt>urinc.src.port.B.go\n",
+    "CALLS urinc.src.dflt.dflt>urinc.src.port.Dock.make\n", NULL};
+static const ur_case_t ts_signature_case = {ts_signature_files,
+                                            UR_COUNT(ts_signature_files),
+                                            "src/port.ts",
+                                            UR_PORT("B"),
+                                            "src/pad%d.ts",
+                                            "export function pad%d(): number { return %d; }\n",
+                                            false,
+                                            ts_signature_wanted,
+                                            12};
+#undef UR_PORT
+
+TEST(update_repair_ts_signature_behind_an_index) {
+    ASSERT_TRUE(ur_case_run(&ts_signature_case, false));
+    PASS();
+}
+
+TEST(update_repair_ts_signature_behind_an_index_parallel) {
+    ASSERT_TRUE(ur_case_run(&ts_signature_case, true));
+    PASS();
+}
+
+/* Of the saved edges out of a node only those of the types asked for stand in. */
+TEST(update_repair_saved_edges_stand_in_by_type) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("p", "/tmp");
+    ASSERT_NOT_NULL(gb);
+    int64_t from = cbm_gbuf_upsert_node(gb, "File", "a.ts", "p.a", "a.ts", 1, 1, "{}");
+    ASSERT_TRUE(from > 0 &&
+                cbm_gbuf_upsert_node(gb, "File", "b.ts", "p.b", "b.ts", 1, 1, "{}") > 0);
+    char a[] = "p.a";
+    char b[] = "p.b";
+    char imports[] = "IMPORTS";
+    char usage[] = "USAGE";
+    char props[] = "{}";
+    const cbm_delta_saved_edge_t saved[] = {{a, b, usage, props}, {a, b, imports, props}};
+    cbm_delta_standin_src_t src;
+    ASSERT_TRUE(cbm_delta_standin_src_init(&src, NULL, "p", saved, 2));
+    static const char *const types[] = {"IMPORTS", NULL};
+    int loaded = cbm_delta_load_standin_edges(&src, gb, types, &from, 1);
+    int edges = cbm_gbuf_edge_count(gb);
+    cbm_delta_standin_src_free(&src);
+    cbm_gbuf_free(gb);
+    ASSERT_EQ(loaded, 1);
+    ASSERT_EQ(edges, 1);
+    PASS();
+}
+
 /* The same edge as a stand-in and as a real one, in either order: the real
  * insert wins, and the edge gets written. */
 TEST(update_repair_real_edge_unmarks_standin) {
@@ -951,14 +1187,14 @@ TEST(update_repair_real_edge_unmarks_standin) {
     const cbm_gbuf_edge_t **edges = NULL;
     int n = 0;
     /* stand-in first, then the real edge */
-    ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, a, b, "INHERITS") > 0);
+    ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, a, b, "INHERITS", "{}") > 0);
     ASSERT_TRUE(cbm_gbuf_insert_edge(gb, a, b, "INHERITS", "{}") > 0);
     cbm_gbuf_find_edges_by_source_type(gb, a, "INHERITS", &edges, &n);
     ASSERT_EQ(n, 1);
     ASSERT_FALSE(cbm_gbuf_edge_is_standin(gb, edges[0]));
     /* the real edge first, then a stand-in */
     ASSERT_TRUE(cbm_gbuf_insert_edge(gb, c, b, "INHERITS", "{}") > 0);
-    ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, c, b, "INHERITS") > 0);
+    ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, c, b, "INHERITS", "{}") > 0);
     cbm_gbuf_find_edges_by_source_type(gb, c, "INHERITS", &edges, &n);
     ASSERT_EQ(n, 1);
     ASSERT_FALSE(cbm_gbuf_edge_is_standin(gb, edges[0]));
@@ -967,11 +1203,48 @@ TEST(update_repair_real_edge_unmarks_standin) {
     PASS();
 }
 
+/* The search behind the imports takes its stand-ins out when it is done: every one of
+ * them and nothing else, and the same edge can stand in again, with its properties. */
+TEST(update_repair_dropped_standins_leave_real_edges) {
+    static const char named[] = "{\"local_name\":\"x\"}";
+    cbm_gbuf_t *gb = cbm_gbuf_new("p", "/repo");
+    ASSERT_NOT_NULL(gb);
+    int64_t a = cbm_gbuf_upsert_node(gb, "File", "a", "p.a", "a.ts", 1, 1, "{}");
+    int64_t b = cbm_gbuf_upsert_node(gb, "File", "b", "p.b", "b.ts", 1, 1, "{}");
+    int64_t c = cbm_gbuf_upsert_node(gb, "File", "c", "p.c", "c.ts", 1, 1, "{}");
+    int64_t real = cbm_gbuf_insert_edge(gb, a, b, "IMPORTS", named);
+    ASSERT_TRUE(real > 0);
+    for (int round = 0; round < 2; round++) {
+        ASSERT_EQ(cbm_gbuf_insert_standin_edge(gb, a, b, "IMPORTS", named), real);
+        ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, a, c, "IMPORTS", named) > 0);
+        ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, c, b, "IMPORTS", named) > 0);
+        const cbm_gbuf_edge_t **edges = NULL;
+        int count = 0;
+        ASSERT_EQ(cbm_gbuf_find_edges_by_source_type(gb, c, "IMPORTS", &edges, &count), 0);
+        ASSERT_EQ(count, 1);
+        ASSERT_STR_EQ(edges[0]->properties_json, named);
+        cbm_gbuf_drop_standin_edges(gb);
+        ASSERT_EQ(cbm_gbuf_standin_edge_count(gb), 0);
+        ASSERT_EQ(cbm_gbuf_edge_count(gb), 1);
+        ASSERT_EQ(cbm_gbuf_find_edges_by_source_type(gb, a, "IMPORTS", &edges, &count), 0);
+        ASSERT_EQ(count, 1);
+        ASSERT_EQ(edges[0]->id, real);
+    }
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
 SUITE(update_repair) {
     RUN_TEST(update_repair_standin_edges_are_not_written);
     RUN_TEST(update_repair_real_edge_unmarks_standin);
+    RUN_TEST(update_repair_dropped_standins_leave_real_edges);
     RUN_TEST(update_repair_failed_standin_load_rebuilds);
     RUN_TEST(update_repair_failed_standin_load_rebuilds_parallel);
+    RUN_TEST(update_repair_failed_import_load_rebuilds);
+    RUN_TEST(update_repair_failed_import_load_rebuilds_parallel);
+    RUN_TEST(update_repair_ts_signature_behind_an_index);
+    RUN_TEST(update_repair_ts_signature_behind_an_index_parallel);
+    RUN_TEST(update_repair_saved_edges_stand_in_by_type);
     RUN_TEST(update_repair_cpp);
     RUN_TEST(update_repair_cpp_parallel);
     RUN_TEST(update_repair_java);
@@ -982,6 +1255,8 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_typescript_parallel);
     RUN_TEST(update_repair_php);
     RUN_TEST(update_repair_php_parallel);
+    RUN_TEST(update_repair_php_function_beside_variable);
+    RUN_TEST(update_repair_php_function_beside_variable_parallel);
     RUN_TEST(update_repair_go);
     RUN_TEST(update_repair_go_parallel);
     RUN_TEST(update_repair_go_sibling_import);
@@ -1004,6 +1279,10 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_package_of_another_language_parallel);
     RUN_TEST(update_repair_java_generated_class);
     RUN_TEST(update_repair_java_generated_class_parallel);
+    RUN_TEST(update_repair_csharp_member_type);
+    RUN_TEST(update_repair_csharp_member_type_parallel);
+    RUN_TEST(update_repair_csharp_parameters);
+    RUN_TEST(update_repair_csharp_parameters_parallel);
     RUN_TEST(update_repair_python);
     RUN_TEST(update_repair_python_parallel);
 }

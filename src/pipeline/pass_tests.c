@@ -76,15 +76,17 @@ bool cbm_is_test_path(const char *path) {
     size_t dir_end = (size_t)(base - path);
     size_t base_len = len - dir_end;
 
-    /* Prefix-based: Python test_*.py */
-    if (strncmp(base, "test_", SLEN("test_")) == 0) {
+    /* Prefix-based: Python test_*.py everywhere, other files outside src/ */
+    if ((strncmp(base, "test_", SLEN("test_")) == 0 && str_ends_with(path, len, ".py")) ||
+        cbm_test_prefix_marks_test(path)) {
         return true;
     }
 
-    /* Suffix-based: _test.<ext> pattern (Go, Python, Rust, C++, Lua) */
+    /* Suffix-based: _test.<ext> pattern (Go, Python, Rust, C/C++, Ruby, Lua) */
     if (str_ends_with(path, len, "_test.go") || str_ends_with(path, len, "_test.py") ||
-        str_ends_with(path, len, "_test.rs") || str_ends_with(path, len, "_test.cpp") ||
-        str_ends_with(path, len, "_test.lua")) {
+        str_ends_with(path, len, "_test.rs") || str_ends_with(path, len, "_test.c") ||
+        str_ends_with(path, len, "_test.cc") || str_ends_with(path, len, "_test.cpp") ||
+        str_ends_with(path, len, "_test.rb") || str_ends_with(path, len, "_test.lua")) {
         return true;
     }
 
