@@ -1104,6 +1104,15 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_route_handler(
  * cbm_gbuf_note_handler): an update learns from it which file a HANDLES edge
  * comes from (cbm_delta_unlink_handlers). */
 #define CBM_ROUTE_REGISTRATION_PROP "\"via\":\"route_registration\""
+/* The HANDLES edges that only the whole graph can tell: a decorated handler's to
+ * the prefix another file mounts its router under, and every handler's of a
+ * Route to the deploy URL that reaches it. cbm_pipeline_bridge_routes makes both
+ * over the Routes, their HANDLES and CALLS and the decorated functions in `gb`,
+ * after dropping the ones `gb` holds: an update's whole graph has them. */
+#define CBM_ROUTE_PREFIX_BRIDGE "{\"source\":\"prefix_decorator_bridge\"}"
+#define CBM_ROUTE_INFRA_BRIDGE "{\"source\":\"infra_match\"}"
+bool cbm_pipeline_is_route_bridge(const cbm_gbuf_edge_t *edge);
+void cbm_pipeline_bridge_routes(cbm_gbuf_t *gb);
 bool cbm_pipeline_emit_route_registration(cbm_gbuf_t *gb, int64_t source_id, int64_t route_id,
                                           const char *callee, const char *path,
                                           const cbm_gbuf_node_t *handler);
@@ -1975,6 +1984,10 @@ int cbm_pipeline_githistory_apply(cbm_pipeline_ctx_t *ctx, const cbm_githistory_
 
 /* Pre-dump pass: decorator tags enrichment (operates on gbuf). */
 int cbm_pipeline_pass_decorator_tags(cbm_gbuf_t *gbuf, const char *project);
+/* The same over the patched staging store of the closure-delta route: a word is a
+ * tag when two nodes of the project carry it, and the proxy buffer knows the
+ * decorators of the parsed files only. 0 on success. */
+int cbm_pipeline_decorator_tags_recompute_store(cbm_store_t *store, const char *project);
 
 /* Pre-dump pass: config ↔ code linking. */
 int cbm_pipeline_pass_configlink(cbm_pipeline_ctx_t *ctx);
@@ -3210,10 +3223,11 @@ int cbm_delta_link_grpc_short_routes(cbm_store_t *store, const char *project);
  * parsed handler that a kept file registers (`again`), and drops what followed
  * from a `gone` edge the run did not make: the handler's CROSS_* edges onto the
  * Route. It adds the CROSS_* edges of the parsed files' nodes (`cross`) where
- * another edge still joins the two. It deletes the DATA_FLOWS into every
- * handler whose Routes may have
- * changed, for cbm_delta_data_flows to make over `files` (in arena `a`: `paths`
- * and the files of these handlers), and returns their number. Both return
+ * another edge still joins the two. It makes the edges of
+ * cbm_pipeline_bridge_routes again, over the whole project. It deletes the
+ * DATA_FLOWS into every handler whose Routes may have changed, for
+ * cbm_delta_data_flows to make over `files` (in arena `a`: `paths` and the
+ * files of these handlers), and returns their number. Both return
  * CBM_NOT_FOUND on failure. */
 typedef struct {
     cbm_delta_saved_edge_t *gone;
