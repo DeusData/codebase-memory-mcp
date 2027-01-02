@@ -2092,7 +2092,75 @@ static const CBMType *cs_unwrap_nullable(const CBMType *t) {
     return t;
 }
 
+/* The receiver and the name of `x.M` or `x?.M`; either may be null. True for `x?.M`. */
+static bool cs_access_parts(TSNode access, TSNode *receiver, TSNode *name) {
+    bool conditional = strcmp(ts_node_type(access), "conditional_access_expression") == 0;
+    *receiver = conditional ? cbm_csharp_null_conditional_receiver(access)
+                            : ts_node_child_by_field_name(access, "expression", 10);
+    if (ts_node_is_null(*receiver)) {
+        *receiver = cs_first_named_child(access);
+    }
+    if (conditional) {
+        TSNode binding = cs_child_named_kind(access, "member_binding_expression"); /* not `x?[i]` */
+        *name =
+            ts_node_is_null(binding) ? binding : ts_node_child_by_field_name(binding, "name", 4);
+        return true;
+    }
+    *name = ts_node_child_by_field_name(access, "name", 4);
+    uint32_t count = ts_node_is_null(*name) ? ts_node_child_count(access) : 0;
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode c = ts_node_child(access, i);
+        if (cs_node_is(c, "identifier") || cs_node_is(c, "generic_name")) {
+            *name = c;
+        }
+    }
+    return false;
+}
+
+/* Whether the value of `node` is null when a receiver in it is: `a?.B.C()`. */
+static bool cs_is_null_conditional(TSNode node) {
+    while (!ts_node_is_null(node)) {
+        const char *kind = ts_node_type(node);
+        if (strcmp(kind, "conditional_access_expression") == 0) {
+            return true;
+        }
+        if (strcmp(kind, "invocation_expression") == 0) {
+            node = ts_node_child_by_field_name(node, "function", 8);
+        } else if (strcmp(kind, "member_access_expression") == 0 ||
+                   strcmp(kind, "element_access_expression") == 0) {
+            node = ts_node_child_by_field_name(node, "expression", 10);
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+/* The type of `x` in `x.M`. In `a?.B.M` the member is asked of B's own type: where `a`
+ * is null, nothing after it is read. */
+static const CBMType *cs_eval_receiver_type(CSLSPContext *ctx, TSNode node) {
+    ctx->eval_receiver = true;
+    return cs_eval_expr_type(ctx, node);
+}
+
+/* The type of `x[i]` or `x?[i]`: the value type of a dictionary, else the element type. */
+static const CBMType *cs_eval_element_type(CSLSPContext *ctx, TSNode node) {
+    TSNode obj;
+    TSNode name;
+    (void)cs_access_parts(node, &obj, &name);
+    const CBMType *recv =
+        ts_node_is_null(obj) ? NULL : cs_unwrap_nullable(cs_eval_receiver_type(ctx, obj));
+    const CBMType *const *args =
+        recv && recv->kind == CBM_TYPE_TEMPLATE ? recv->data.template_type.template_args : NULL;
+    if (!args || !args[0]) {
+        return cbm_type_unknown();
+    }
+    return args[1] ? args[1] : args[0];
+}
+
 const CBMType *cs_eval_expr_type(CSLSPContext *ctx, TSNode node) {
+    bool receiver = ctx->eval_receiver;
+    ctx->eval_receiver = false;
     if (ts_node_is_null(node) || ctx->eval_depth >= CS_EVAL_MAX_DEPTH) {
         return cbm_type_unknown();
     }
@@ -2112,6 +2180,9 @@ const CBMType *cs_eval_expr_type(CSLSPContext *ctx, TSNode node) {
         }
     } else if (strcmp(kind, "invocation_expression") == 0) {
         result = cs_eval_invocation_type(ctx, node);
+    } else if (strcmp(kind, "conditional_access_expression") == 0 &&
+               !ts_node_is_null(cs_child_named_kind(node, "element_binding_expression"))) {
+        result = cs_eval_element_type(ctx, node);
     } else if (strcmp(kind, "member_access_expression") == 0 ||
                strcmp(kind, "conditional_access_expression") == 0) {
         result = cs_eval_member_access_type(ctx, node);
@@ -2243,25 +2314,7 @@ const CBMType *cs_eval_expr_type(CSLSPContext *ctx, TSNode node) {
         if (!ts_node_is_null(tnode))
             result = cs_parse_type_node(ctx, tnode);
     } else if (strcmp(kind, "element_access_expression") == 0) {
-        /* arr[i] — return element type of receiver. */
-        TSNode obj = ts_node_child_by_field_name(node, "expression", 10);
-        if (ts_node_is_null(obj))
-            obj = cs_first_named_child(node);
-        if (!ts_node_is_null(obj)) {
-            const CBMType *recv = cs_eval_expr_type(ctx, obj);
-            if (recv && recv->kind == CBM_TYPE_TEMPLATE) {
-                const CBMType *const *args = recv->data.template_type.template_args;
-                if (args) {
-                    int n = 0;
-                    while (args[n])
-                        n++;
-                    if (n >= 2 && args[1])
-                        result = args[1];
-                    else if (n >= 1 && args[0])
-                        result = args[0];
-                }
-            }
-        }
+        result = cs_eval_element_type(ctx, node);
     } else if (strcmp(kind, "checked_expression") == 0 ||
                strcmp(kind, "unchecked_expression") == 0) {
         TSNode c = cs_first_named_child(node);
@@ -2280,6 +2333,10 @@ const CBMType *cs_eval_expr_type(CSLSPContext *ctx, TSNode node) {
     }
 
     ctx->eval_depth--;
+    const CBMType *nullable = receiver ? result : cs_nullable_of(ctx->arena, result);
+    if (nullable != result && cs_is_null_conditional(node)) {
+        result = nullable;
+    }
     return result ? result : cbm_type_unknown();
 }
 
@@ -2479,21 +2536,9 @@ static const CBMType *cs_eval_invocation_type(CSLSPContext *ctx, TSNode call) {
     /* Member call: `recv.Method` or `recv?.Method`. */
     if (strcmp(fk, "member_access_expression") == 0 ||
         strcmp(fk, "conditional_access_expression") == 0) {
-        TSNode recv = ts_node_child_by_field_name(fn, "expression", 10);
-        TSNode name = ts_node_child_by_field_name(fn, "name", 4);
-        if (ts_node_is_null(recv))
-            recv = cs_first_named_child(fn);
-        if (ts_node_is_null(name)) {
-            uint32_t fnc = ts_node_child_count(fn);
-            for (uint32_t i = 0; i < fnc; i++) {
-                TSNode c = ts_node_child(fn, i);
-                if (ts_node_is_null(c) || !ts_node_is_named(c))
-                    continue;
-                const char *k = ts_node_type(c);
-                if (strcmp(k, "identifier") == 0 || strcmp(k, "generic_name") == 0)
-                    name = c;
-            }
-        }
+        TSNode recv;
+        TSNode name;
+        bool conditional = cs_access_parts(fn, &recv, &name);
         if (ts_node_is_null(name))
             return cbm_type_unknown();
         char *mname = cs_node_text(ctx, name);
@@ -2503,9 +2548,11 @@ static const CBMType *cs_eval_invocation_type(CSLSPContext *ctx, TSNode call) {
 
         const CBMType *recv_type = cbm_type_unknown();
         if (!ts_node_is_null(recv))
-            recv_type = cs_eval_expr_type(ctx, recv);
+            recv_type = cs_eval_receiver_type(ctx, recv);
         const CBMType *written_type = recv_type;
         recv_type = cs_unwrap_nullable(recv_type);
+        if (conditional)
+            written_type = recv_type; /* `x?.M()` calls on the value, not on `int?` */
 
         const char *type_qn = NULL;
         if (recv_type && recv_type->kind == CBM_TYPE_NAMED) {
@@ -2613,21 +2660,9 @@ static const CBMType *cs_eval_invocation_type(CSLSPContext *ctx, TSNode call) {
 /* ── member access (no invocation) ──────────────────────────────── */
 
 static const CBMType *cs_eval_member_access_type(CSLSPContext *ctx, TSNode node) {
-    TSNode obj = ts_node_child_by_field_name(node, "expression", 10);
-    TSNode name = ts_node_child_by_field_name(node, "name", 4);
-    if (ts_node_is_null(obj))
-        obj = cs_first_named_child(node);
-    if (ts_node_is_null(name)) {
-        uint32_t nc = ts_node_child_count(node);
-        for (uint32_t i = 0; i < nc; i++) {
-            TSNode c = ts_node_child(node, i);
-            if (ts_node_is_null(c) || !ts_node_is_named(c))
-                continue;
-            const char *k = ts_node_type(c);
-            if (strcmp(k, "identifier") == 0 || strcmp(k, "generic_name") == 0)
-                name = c;
-        }
-    }
+    TSNode obj;
+    TSNode name;
+    (void)cs_access_parts(node, &obj, &name);
     if (ts_node_is_null(obj) || ts_node_is_null(name))
         return cbm_type_unknown();
     char *fname = cs_node_text(ctx, name);
@@ -2659,7 +2694,7 @@ static const CBMType *cs_eval_member_access_type(CSLSPContext *ctx, TSNode node)
         }
     }
 
-    const CBMType *recv = cs_eval_expr_type(ctx, obj);
+    const CBMType *recv = cs_eval_receiver_type(ctx, obj);
     recv = cs_unwrap_nullable(recv);
     if (!recv)
         return cbm_type_unknown();
@@ -3406,21 +3441,9 @@ static void cs_resolve_invocation(CSLSPContext *ctx, TSNode call) {
     /* Member call. */
     if (strcmp(fk, "member_access_expression") == 0 ||
         strcmp(fk, "conditional_access_expression") == 0) {
-        TSNode recv = ts_node_child_by_field_name(fn, "expression", 10);
-        TSNode name = ts_node_child_by_field_name(fn, "name", 4);
-        if (ts_node_is_null(recv))
-            recv = cs_first_named_child(fn);
-        if (ts_node_is_null(name)) {
-            uint32_t fnc = ts_node_child_count(fn);
-            for (uint32_t i = 0; i < fnc; i++) {
-                TSNode c = ts_node_child(fn, i);
-                if (!ts_node_is_null(c) && ts_node_is_named(c)) {
-                    const char *k = ts_node_type(c);
-                    if (strcmp(k, "identifier") == 0 || strcmp(k, "generic_name") == 0)
-                        name = c;
-                }
-            }
-        }
+        TSNode recv;
+        TSNode name;
+        bool conditional = cs_access_parts(fn, &recv, &name);
         if (ts_node_is_null(name))
             return;
         char *mname = cs_node_text(ctx, name);
@@ -3448,9 +3471,11 @@ static void cs_resolve_invocation(CSLSPContext *ctx, TSNode call) {
         /* Instance call. */
         const CBMType *recv_type = cbm_type_unknown();
         if (!ts_node_is_null(recv))
-            recv_type = cs_eval_expr_type(ctx, recv);
+            recv_type = cs_eval_receiver_type(ctx, recv);
         const CBMType *written_type = recv_type;
         recv_type = cs_unwrap_nullable(recv_type);
+        if (conditional)
+            written_type = recv_type;
         const char *type_qn = NULL;
         if (recv_type && recv_type->kind == CBM_TYPE_NAMED) {
             type_qn = recv_type->data.named.qualified_name;

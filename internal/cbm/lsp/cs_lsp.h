@@ -162,6 +162,7 @@ typedef struct {
 
     /* Recursion guard for cs_eval_expr_type. */
     int eval_depth;
+    bool eval_receiver; /* the next expression is the receiver in `x.M`, not a value */
 
     /* Recursion guard for the nested-type qualifier walk of
      * cs_resolve_type_name: resolving `A.B` resolves the qualifier `A` as a

@@ -385,6 +385,14 @@ typedef struct {
     CBMLanguage language;
 
     os_type_map_t os_type_map; // ObjectScript variable → type mapping
+
+    // C#: the last chain of member calls with a `?.` in it (csharp_find_marks)
+    uint32_t *cs_marks; /* where its `?` stand, last one first */
+    int cs_mark_count;
+    int cs_mark_cap;
+    uint32_t cs_chain_start;
+    uint32_t cs_chain_end;
+    uint32_t cs_chain_receiver; /* where its first receiver begins: `a` in `x ?? a?.B()` */
 } WalkState;
 
 const char *cbm_ns_alias_expand(const WalkState *state, CBMArena *arena, const char *name,
