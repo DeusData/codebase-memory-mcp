@@ -593,10 +593,12 @@ bool cbm_weak_member_unique_name_exempt(bool is_python, bool receiver_is_self_at
 
 /* True when a Python call on self or cls was guessed onto a module's Function
  * that the calling file (`module_qn`) neither holds nor imports, itself or its
- * module. Both pass_calls.c and pass_parallel.c must ask it. */
+ * module, and the class has no attribute of that name (`callee_is_self_value`,
+ * CBMCall). Both pass_calls.c and pass_parallel.c must ask it. */
 bool cbm_python_self_call_misses_function(const cbm_registry_t *r, const char *callee_name,
-                                          const cbm_resolution_t *res, const char *module_qn,
-                                          const char **import_vals, int import_count);
+                                          bool callee_is_self_value, const cbm_resolution_t *res,
+                                          const char *module_qn, const char **import_vals,
+                                          int import_count);
 
 /* Bare-call counterpart of the guard above. True when a resolved BARE call edge
  * binds a callee that is shadowed by an enclosing parameter, and the match came

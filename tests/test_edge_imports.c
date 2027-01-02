@@ -2026,8 +2026,9 @@ TEST(ei_py_name_guess_does_not_lead_into_tests) {
 }
 
 /* `self.order.keep_order()` calls what the object has. A function of a module is
- * that only if somebody put it, or its module, there, and then the file names
- * one of the two: by an import in any form, or because the function is its own.
+ * that only if somebody put it, or its module, there. Then the file names one of
+ * the two, by an import in any form or because the function is its own, or the
+ * class has an attribute of that name, which another file may fill.
  * A method is found by its name as before. */
 TEST(ei_py_self_call_reaches_a_function_the_file_names) {
     static const EILangFile files[] = {
@@ -2071,6 +2072,24 @@ TEST(ei_py_self_call_reaches_a_function_the_file_names) {
          "    def from_hooks(self):\n        self.hooks.call_courier()\n\n\n"
          "class Patched:\n    def from_patch(self):\n        self.call_courier()\n\n\n"
          "Patched.call_courier = call_courier\n"},
+        {"shop/sheet.py", "from shop import by_value\n\n\n"
+                          "def measure(text):\n    return len(text)\n\n\n"
+                          "def render_page(page):\n    return page\n\n\n"
+                          "def cut_page(page):\n    return page\n\n\n"
+                          "LAYOUT = by_value.Layout(measure, cut_page)\n"
+                          "PRINTER = by_value.Printer(render_page)\n"},
+        {"shop/by_value.py",
+         "from dataclasses import dataclass\n\n\n"
+         "class Layout:\n    def from_value(self):\n        self.measure(1)\n\n"
+         "    def from_lambda(self):\n        return lambda: self.measure(1)\n\n"
+         "    def from_tuple(self):\n        self.cut_page(1)\n\n"
+         "    def __init__(self, measure, cut_page):\n        self.measure = measure\n"
+         "        self.pages, self.cut_page = [], cut_page\n\n\n"
+         "@dataclass\nclass Printer:\n    render_page: object\n\n"
+         "    def from_field(self):\n        self.render_page(1)\n\n"
+         "    def from_other_class(self):\n        self.measure(1)\n\n"
+         "    def from_local(self, page):\n        cut_page = page\n"
+         "        self.cut_page(cut_page)\n"},
         {"shop/by_own.py", "def weigh_box(order):\n    return order\n\n\n"
                            "class ByOwn:\n    def from_own(self):\n"
                            "        self.scale.weigh_box()\n\n\n"
@@ -2086,12 +2105,75 @@ TEST(ei_py_self_call_reaches_a_function_the_file_names) {
                                      {"from_package", ".depot.pack_box"},
                                      {"from_hooks", ".courier.call_courier"},
                                      {"from_patch", ".courier.call_courier"},
+                                     {"from_value", ".sheet.measure"},
+                                     {"from_lambda", ".sheet.measure"},
+                                     {"from_tuple", ".sheet.cut_page"},
+                                     {"from_field", ".sheet.render_page"},
+                                     {"from_other_class", NULL},
+                                     {"from_local", NULL},
                                      {"from_own", ".by_own.weigh_box"}};
     enum { FILES = sizeof(files) / sizeof(files[0]), WANTS = sizeof(want) / sizeof(want[0]) };
     bool seq = ei_pkgcall_case("self call", files, FILES, want, WANTS, 0);
     bool par = ei_pkgcall_case("self call", files, FILES, want, WANTS, EI_PKGCALL_PAD);
     ASSERT_TRUE(seq);
     ASSERT_TRUE(par);
+    PASS();
+}
+
+/* An update answers like a full index: the call keeps its function while the
+ * file imports the module, loses it with the import and gets it back. */
+#define EI_TOOLS(head, value)                         \
+    head "\n\nclass Desk:\n    tools = " value "\n\n" \
+         "    def send(self):\n        self.tools.call_courier(1)\n"
+#define EI_TOOLS_IMPORTED EI_TOOLS("from shop import courier\n", "courier")
+TEST(ei_py_self_call_after_an_update) {
+    static const EILangFile files[] = {
+        {"shop/__init__.py", ""},
+        {"shop/courier.py", "def call_courier(order):\n    return order\n"},
+        {"shop/desk.py", EI_TOOLS_IMPORTED}};
+    static const struct {
+        const char *title;
+        EILangFile edit;
+        EIPkgCall want;
+    } steps[] = {
+        {"body edited",
+         {"shop/desk.py", EI_TOOLS_IMPORTED "        return 1\n"},
+         {"send", ".courier.call_courier"}},
+        {"import gone", {"shop/desk.py", EI_TOOLS("", "None")}, {"send", NULL}},
+        {"import back", {"shop/desk.py", EI_TOOLS_IMPORTED}, {"send", ".courier.call_courier"}}};
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, sizeof(files) / sizeof(files[0]));
+    ASSERT_NOT_NULL(store);
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        store = ei_rewrite_and_reindex(&lp, store, &steps[i].edit);
+        ASSERT_NOT_NULL(store);
+        if (i == 0) {
+            ASSERT_EQ((int)cbm_pipeline_incremental_test_last_route(),
+                      (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        }
+        ASSERT_TRUE(ei_pkgcall_right(store, lp.project, steps[i].title, 0, &steps[i].want, 1));
+    }
+    ei_cleanup(&lp, store);
+    PASS();
+}
+
+/* The refused guess takes only its CALLS edge: a request on self still names its
+ * Route, with a view of that name in the project. */
+TEST(ei_py_self_call_keeps_the_route) {
+    static const EILangFile files[] = {
+        {"shop/views.py", "def post(request):\n    return request\n"},
+        {"shop/pay.py", "import httpx\n\n\nclass Pay:\n    def __init__(self):\n"
+                        "        self.http = httpx.Client()\n\n    def send_payment(self):\n"
+                        "        self.http.post(\"https://pay.example.com/v1/payments\")\n"}};
+    static const EIPkgCall want[] = {{"send_payment", NULL}};
+    for (int pad = 0; pad <= EI_PKGCALL_PAD; pad += EI_PKGCALL_PAD) {
+        EILangProj lp;
+        cbm_store_t *store = ei_pkgcall_index(&lp, files, 2, pad);
+        ASSERT_NOT_NULL(store);
+        ASSERT_EQ(cbm_store_count_edges_by_type(store, lp.project, "HTTP_CALLS"), 1);
+        ASSERT_TRUE(ei_pkgcall_right(store, lp.project, "self route", pad, want, 1));
+        ei_cleanup(&lp, store);
+    }
     PASS();
 }
 
@@ -5968,6 +6050,8 @@ SUITE(edge_imports) {
     RUN_TEST(ei_import_aliases_and_lists_lead_where_they_say);
     RUN_TEST(ei_py_name_guess_does_not_lead_into_tests);
     RUN_TEST(ei_py_self_call_reaches_a_function_the_file_names);
+    RUN_TEST(ei_py_self_call_after_an_update);
+    RUN_TEST(ei_py_self_call_keeps_the_route);
     RUN_TEST(ei_py_name_guess_into_tests_keeps_the_route);
     RUN_TEST(ei_cpp_header_include_targets_header_file);
 

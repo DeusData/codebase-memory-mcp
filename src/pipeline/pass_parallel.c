@@ -4453,7 +4453,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                                       &res, rc->registry)) ||
             /* MUST match pass_calls.c exactly. */
             (lang == CBM_LANG_PYTHON &&
-             cbm_python_self_call_misses_function(rc->registry, call->callee_name, &res, module_qn,
+             cbm_python_self_call_misses_function(rc->registry, call->callee_name,
+                                                  call->callee_is_self_value, &res, module_qn,
                                                   imp_vals, imp_count)) ||
             cbm_suppress_external_import_shadow(call->callee_name, res.strategy, &result->imports,
                                                 imp_keys, imp_count, cbm_pipeline_get_pkgmap(),

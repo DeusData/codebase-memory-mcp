@@ -1063,11 +1063,15 @@ static bool qn_is_within(const char *qn, const char *outer) {
  * `Hooks.save = save`). Who does that names one of the two. So a guess onto a
  * function that this file neither holds nor imports is no answer: in healthchecks
  * 574 `.save()` of Django models led to the view `save`, the only definition of
- * that name. When another file put the function there, the call has no edge. */
+ * that name. A class that has an attribute of the name may be given the function
+ * by another file (`Layout(measure)`), so there the guess stays. When another file
+ * puts it there in any other way, the call has no edge. */
 bool cbm_python_self_call_misses_function(const cbm_registry_t *r, const char *callee_name,
-                                          const cbm_resolution_t *res, const char *module_qn,
-                                          const char **import_vals, int import_count) {
-    if (!callee_name || !res->qualified_name || !weak_short_name_strategy(res->strategy) ||
+                                          bool callee_is_self_value, const cbm_resolution_t *res,
+                                          const char *module_qn, const char **import_vals,
+                                          int import_count) {
+    if (callee_is_self_value || !callee_name || !res->qualified_name ||
+        !weak_short_name_strategy(res->strategy) ||
         (strncmp(callee_name, "self.", strlen("self.")) != 0 &&
          strncmp(callee_name, "cls.", strlen("cls.")) != 0)) {
         return false;
