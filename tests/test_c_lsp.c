@@ -18508,12 +18508,15 @@ TEST(clsp_nearer_member_hides_the_field_of_a_base) {
     CBMFileResult *r = extract_cpp(
         "struct Node { void run() {} };\nstruct Other { void run() {} };\n"
         "struct Call { Other operator()(int) { return Other(); } };\n"
-        "struct Deep { Node *next; Node size; Node item; Node told; Node kept; };\n"
+        "struct Deep { Node *next; Node size; Node item; Node told; Node kept;\n"
+        "  Call paint; Call blend; };\n"
         "struct Mid : Deep {\n  Other *next() { return nullptr; }\n  Other size() { return Other(); }\n"
         "  struct item { void run() {} };\n  Other told();\n  Call fun;\n"
         "  void by_next() { next()->run(); }\n  void by_size() { size().run(); }\n"
         "  void by_item() { item().run(); }\n  void by_told() { told().run(); }\n"
-        "  void by_kept() { kept.run(); }\n  void by_call() { fun(1).run(); }\n};\n"
+        "  void by_kept() { kept.run(); }\n  void by_call() { fun(1).run(); }\n"
+        "  Node paint(int) { return Node(); }\n  struct blend { blend(int) {} void run() {} };\n"
+        "  void as_method() { paint(1).run(); }\n  void as_class() { blend(1).run(); }\n};\n"
         "struct Low : Mid { void by_low() { next()->run(); size().run(); kept.run(); } };\n");
     ASSERT_NOT_NULL(r);
     const int node = count_calls_from(r, "Mid.by_", "Node.run");
@@ -18523,6 +18526,8 @@ TEST(clsp_nearer_member_hides_the_field_of_a_base) {
     const int item = count_calls_from(r, "Mid.by_item", "item.run");
     const int call = count_calls_from(r, "Mid.by_call", "Other.run");
     const int low = count_calls_from(r, "Low.by_low", "Node.run");
+    const int method = count_calls_from(r, "Mid.as_method", "Node.run");
+    const int nested = count_calls_from(r, "Mid.as_class", "blend.run");
     cbm_free_result(r);
     ASSERT_EQ(kept, 1);
     ASSERT_EQ(node, 1);
@@ -18531,6 +18536,8 @@ TEST(clsp_nearer_member_hides_the_field_of_a_base) {
     ASSERT_EQ(item, 1);
     ASSERT_EQ(call, 1);
     ASSERT_EQ(low, 1);
+    ASSERT_EQ(method, 1);
+    ASSERT_EQ(nested, 1);
     PASS();
 }
 
