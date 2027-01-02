@@ -257,7 +257,8 @@ if [ "$TSAN" -eq 1 ]; then
     make -j"$NPROC" -f Makefile.cbm "$BUILD_DIR/test-runner-tsan" ${MAKE_ARGS[@]+"${MAKE_ARGS[@]}"}
     # make leaves an up-to-date runner alone, with the mode of an earlier umask;
     # the pattern takes in the image probe beside it, which the tests install.
-    chmod go-w "$BUILD_DIR"/test-runner-tsan*
+    # The folder too: the source check refuses a group-writable one.
+    chmod go-w "$BUILD_DIR" "$BUILD_DIR"/test-runner-tsan*
     assert_test_runner_build_config "$BUILD_DIR/test-runner-tsan" 1
     make -f Makefile.cbm test-tsan ${MAKE_ARGS[@]+"${MAKE_ARGS[@]}"}
     exit "$?"
@@ -269,7 +270,7 @@ fi
 if [ -n "$SUITES" ]; then
     echo "=== test.sh: ITERATION mode — suites: $SUITES (incremental build) ==="
     make -j"$NPROC" -f Makefile.cbm "$BUILD_DIR/test-runner" ${MAKE_ARGS[@]+"${MAKE_ARGS[@]}"}
-    chmod go-w "$BUILD_DIR"/test-runner*
+    chmod go-w "$BUILD_DIR" "$BUILD_DIR"/test-runner*
     assert_test_runner_build_config "$BUILD_DIR/test-runner" "$EXPECTED_SANITIZED"
     # shellcheck disable=SC2086  # suite list is deliberately word-split
     "$BUILD_DIR/test-runner" $SUITES

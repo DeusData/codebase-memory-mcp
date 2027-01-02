@@ -528,8 +528,8 @@ fi
 # ── Layer 7: file modes (real repo root only, #1483). The activation tests
 # install the test-runner or the image probe beside it and refuse a group- or
 # world-writable file, so test.sh must not pass the caller's umask on, and must
-# repair both files when an earlier build under umask 002 left them
-# group-writable. Same no-op `make` and probe runner as layer 6. Windows has no
+# repair both files and their folder when an earlier build under umask 002 left
+# them group-writable. Same no-op `make` and probe runner as layer 6. Windows has no
 # such mode bits.
 case "$(uname -s)" in
     MINGW* | MSYS* | CYGWIN*) mode_bits=0 ;;
@@ -546,12 +546,13 @@ if [ "${1:-}" = "--build-config" ]; then
     printf 'sanitized=1 test_seams=1\n'
     exit 0
 fi
-printf '%s %s %s' "$(umask)" "$(ls -l "$0" | cut -c1-10)" \
-    "$(ls -l "$0-image-probe" | cut -c1-10)" > "$CBM_MODE_PROBE_OUT"
+printf '%s %s %s %s' "$(umask)" "$(ls -l "$0" | cut -c1-10)" \
+    "$(ls -l "$0-image-probe" | cut -c1-10)" "$(ls -ld "$(dirname "$0")" | cut -c1-10)" > "$CBM_MODE_PROBE_OUT"
 EOF
     chmod 755 "$mode_tmp/bin/make"
     : > "$mode_tmp/build/test-runner-image-probe"
     chmod 775 "$mode_tmp/build/test-runner" "$mode_tmp/build/test-runner-image-probe"
+    chmod 775 "$mode_tmp/build"
     (
         umask 002
         cd "$ROOT" && PATH="$mode_tmp/bin:$PATH" CBM_NO_CCACHE=1 \
@@ -559,12 +560,12 @@ EOF
             bash scripts/test.sh --suites probe "BUILD_DIR=$mode_tmp/build"
     ) >"$mode_tmp/log" 2>&1 && rc=0 || rc=$?
     seen="$(cat "$mode_tmp/seen" 2>/dev/null || printf '<runner not reached>')"
-    want="0022 -rwxr-xr-x -rwxr-xr-x"
+    want="0022 -rwxr-xr-x -rwxr-xr-x drwxr-xr-x"
     if [ "$rc" -ne 0 ] || [ "$seen" != "$want" ]; then
         echo "FILE MODES: under umask 002 the runner saw [$seen], want [$want] (test.sh rc=$rc)" >&2
         sed 's/^/      /' "$mode_tmp/log" >&2
         echo "VENUE PARITY CONTRACT VIOLATED — file modes failed (layer 7)" >&2
         exit 1
     fi
-    echo "file modes OK (umask 002 caller, group-writable runner and image probe)"
+    echo "file modes OK (umask 002 caller, group-writable runner, image probe and build folder)"
 fi
