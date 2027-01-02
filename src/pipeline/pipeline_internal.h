@@ -3051,8 +3051,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      member belongs to that member (extract_unified.c). An index built before
  *      names the last member of that name, or the file, as the caller, so it
  *      rebuilds once on upgrade.
+ *  106: Python: an import whose path is not found leads to no file of another
+ *      language, no module inside a package that is named like a library, and no
+ *      function for a module (pass_pkgmap.c, python_import_can_mean and
+ *      python_hit_inside_package). An index built before keeps such IMPORTS
+ *      edges, and the calls made from them, for its unchanged files, so it
+ *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 105 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 106 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

@@ -2196,6 +2196,53 @@ bool cbm_python_external_base_contradicts(CBMLanguage lang, const CBMImportArray
                                                  project_name, rel_path);
 }
 
+/* Whether a Python import can mean `n`: a directory, a Python file, or a file of
+ * a language that Python modules are built or generated from. alembic.ini is not
+ * the package alembic, and an interface of a .ts file is no name of a module. */
+static bool python_import_can_mean(const cbm_gbuf_node_t *n) {
+    if (!n->file_path || !n->label || strcmp(n->label, "Folder") == 0 ||
+        strcmp(n->label, "Project") == 0) {
+        return true;
+    }
+    switch (cbm_language_for_filename(path_basename(n->file_path))) {
+    case CBM_LANG_PYTHON:
+    case CBM_LANG_C:
+    case CBM_LANG_CPP:
+    case CBM_LANG_CUDA:
+    case CBM_LANG_RUST:
+    case CBM_LANG_FORTRAN:
+    case CBM_LANG_PROTOBUF:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Whether `hit` lies where an absolute import of `module_path` from `source_rel`
+ * cannot reach: the first segment is a module inside a package, as
+ * app/kit/operator.py is for `from operator import attrgetter`. A script finds
+ * what lies beside it, so a directory above the importing file counts. */
+static bool python_hit_inside_package(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
+                                      const char *module_path, const cbm_gbuf_node_t *hit) {
+    const char *path = hit->file_path ? hit->file_path : "";
+    size_t len = strcspn(module_path, ". ");
+    bool inside = false;
+    for (const char *p = path; *p; p += strcspn(p, "/"), p += *p == '/') {
+        if (strncmp(p, module_path, len) != 0 || (p[len] != '/' && strcmp(p + len, ".py") != 0)) {
+            continue;
+        }
+        size_t dir = (size_t)(p - path); /* with its slash */
+        char init[PKGMAP_PATH_BUF];
+        int n = snprintf(init, sizeof(init), "%.*s__init__.py", (int)dir, path);
+        if (dir == 0 || strncmp(path, source_rel, dir) == 0 || n >= (int)sizeof(init) ||
+            !cbm_pipeline_file_node(ctx->gbuf, ctx->project_name, init)) {
+            return false;
+        }
+        inside = true;
+    }
+    return inside;
+}
+
 /* #2127: whether a Python import's module lives in this project. Relative
  * imports always do; otherwise the module part (the path minus the imported
  * name) must resolve to a graph node. Strategy 1 has already failed on the
@@ -2217,9 +2264,9 @@ static bool python_import_module_in_project(const cbm_pipeline_ctx_t *ctx, const
     }
     *dot = '\0';
     char *qn = cbm_pipeline_resolve_module(ctx, source_rel, part);
-    bool found = qn && cbm_gbuf_find_named_by_qn(ctx->gbuf, qn) != NULL;
+    const cbm_gbuf_node_t *module = qn ? cbm_gbuf_find_named_by_qn(ctx->gbuf, qn) : NULL;
     safe_free(qn);
-    return found;
+    return module && python_import_can_mean(module);
 }
 
 /* `import a.b` / `import a` (as opposed to `from a import b`): every segment
@@ -3964,7 +4011,8 @@ static bool direct_module_path_decides(const cbm_pipeline_ctx_t *ctx, const char
     /* An import names its target: never a node only typed rules reach. */
     const cbm_gbuf_node_t *target = cbm_gbuf_find_named_by_qn(ctx->gbuf, target_qn);
     free(target_qn);
-    if (!target || (php_only && !node_in_php_file(target))) {
+    if (!target || (php_only && !node_in_php_file(target)) ||
+        (src_lang == CBM_LANG_PYTHON && !python_import_can_mean(target))) {
         return false;
     }
 
@@ -4029,6 +4077,9 @@ static const cbm_gbuf_node_t *resolve_import_strategies(
     if (!direct_module_path_decides(ctx, source_rel, source_file_qn, imp, src_lang, php_only, &t)) {
         t = resolve_import_after_path(ctx, source_rel, source_file_qn, imp, namespace_map, src_lang,
                                       php_only, language, scala_index);
+    }
+    if (t && src_lang == CBM_LANG_PYTHON && !python_import_can_mean(t)) {
+        return NULL;
     }
     return cbm_include_path_accepts(ctx, source_rel, src_lang, imp, t) ? t : NULL;
 }
@@ -4400,7 +4451,16 @@ static const cbm_gbuf_node_t *resolve_import_after_path(
                         strcmp(cand->qualified_name, source_file_qn) == 0) {
                         continue; /* self */
                     }
-                    if (py_external && python_external_hit_rejected(imp, cands[ci], ci > 0, cand)) {
+                    /* `from .client import X`: client is a module, no function */
+                    if (src_lang == CBM_LANG_PYTHON &&
+                        (!python_import_can_mean(cand) || (ci > 0 && imp->module_path[0] == '.' &&
+                                                           strcmp(cand->label, "Module") != 0 &&
+                                                           strcmp(cand->label, "File") != 0))) {
+                        continue;
+                    }
+                    if (py_external &&
+                        (python_external_hit_rejected(imp, cands[ci], ci > 0, cand) ||
+                         python_hit_inside_package(ctx, source_rel, imp->module_path, cand))) {
                         continue; /* #2127: not the external module's symbol */
                     }
                     if (!best || import_hit_before(language, source_rel, cand, best)) {
