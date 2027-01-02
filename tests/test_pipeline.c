@@ -18695,6 +18695,60 @@ static void write_php_receiver_fixture(const char *tmp) {
                     "}\n");
 }
 
+/* The per-file pass knows Psr.Log.LoggerInterface but not the project's
+ * interface. All calls have a typed answer before the cross-file pass. */
+static int check_php_logger_shadow(bool parallel) {
+    char tmp[256] = "/tmp/cbm_php_logger_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "LoggerInterface.php",
+                    "<?php\ninterface LoggerInterface { public function log($msg); }\n");
+    write_temp_file(tmp, "Service.php",
+                    "<?php\nrequire_once 'LoggerInterface.php';\n"
+                    "class LocalLogger { public function log($msg) {} }\n"
+                    "class ChildLogger extends LocalLogger {}\n"
+                    "class Service {\n"
+                    "    private $logger;\n"
+                    "    public function __construct(LoggerInterface $logger) {\n"
+                    "        $this->logger = $logger;\n"
+                    "    }\n"
+                    "    public function emitLog($msg) { $this->logger->log($msg); }\n"
+                    "    public function localLog(LocalLogger $local) { $local->log('local'); }\n"
+                    "    public function childLog(ChildLogger $child) { $child->log('child'); }\n"
+                    "}\n");
+    if (parallel) {
+        write_self_target_padding(tmp, "pad%d.php", "<?php\nfunction pad%d() { return %d; }\n");
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/logger.db", tmp);
+    ASSERT_EQ(run_self_target_route(tmp, db_path, parallel), 0);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    char *project = cbm_project_name_from_path(tmp);
+    bool local = cross_file_call_to_owner_has_strategy(s, project, "localLog", "log",
+                                                       ".LocalLogger.log", "php_method_typed");
+    bool inherited = cross_file_call_to_owner_has_strategy(
+        s, project, "childLog", "log", ".LocalLogger.log", "php_method_inherited");
+    bool shadow = cross_file_call_to_owner_has_strategy(
+        s, project, "emitLog", "log", ".LoggerInterface.log", "php_method_inherited");
+    int calls = named_edge_count(s, project, "CALLS", "emitLog", "log");
+    free(project);
+    cbm_store_close(s);
+    th_rmtree(tmp);
+    ASSERT_TRUE(local);
+    ASSERT_TRUE(inherited);
+    ASSERT_TRUE(shadow);
+    ASSERT_EQ(calls, 1);
+    PASS();
+}
+
+TEST(pipeline_php_logger_shadow) {
+    return check_php_logger_shadow(false);
+}
+
+TEST(pipeline_php_logger_shadow_parallel) {
+    return check_php_logger_shadow(true);
+}
+
 /* Fewer than 50 files exercises pass_calls.c. */
 TEST(pipeline_php_receiver_suppresses_weak_method_edge) {
     char tmp[256];
@@ -63929,6 +63983,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_python_receiver_suppresses_weak_method_edge);
     RUN_TEST(pipeline_php_receiver_suppresses_weak_method_edge);
     RUN_TEST(pipeline_php_receiver_parallel_suppresses_weak_method_edge);
+    RUN_TEST(pipeline_php_logger_shadow);
+    RUN_TEST(pipeline_php_logger_shadow_parallel);
     RUN_TEST(pipeline_python_receiver_keeps_specific_unique_name_member_call);
     RUN_TEST(pipeline_html_embedded_member_call_stays_unbound);
     RUN_TEST(pipeline_go_method_caller_keeps_lsp_join);

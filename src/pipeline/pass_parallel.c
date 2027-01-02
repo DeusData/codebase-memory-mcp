@@ -5312,7 +5312,8 @@ static bool pp_row_without_c_site(CBMLanguage lang, const CBMResolvedCall *resol
             strcmp(resolved->strategy, "lsp_destructor") == 0);
 }
 
-static int pp_qualified_lsp_site_count(const CBMFileResult *result, CBMLanguage lang) {
+static int pp_qualified_lsp_site_count(const CBMFileResult *result, CBMLanguage lang,
+                                       const cbm_gbuf_t *gbuf) {
     int count = 0;
     for (int i = 0; i < result->resolved_calls.count; i++) {
         const CBMResolvedCall *resolved = &result->resolved_calls.items[i];
@@ -5323,6 +5324,11 @@ static int pp_qualified_lsp_site_count(const CBMFileResult *result, CBMLanguage 
              resolved->kind == CBM_RESOLVED_CALL_REFERENCE) &&
             resolved->caller_qn && resolved->callee_qn &&
             resolved->confidence >= CBM_LSP_CONFIDENCE_FLOOR) {
+            /* A seeded method cannot settle a site before the project types are visible. */
+            if (lang == CBM_LANG_PHP && cbm_pipeline_php_inherited_method(resolved) &&
+                !cbm_gbuf_find_by_qn(gbuf, resolved->callee_qn)) {
+                continue;
+            }
             count++;
         }
     }
@@ -5544,7 +5550,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
              (rc->pctx && cbm_rust_scope_has_reexports(rc->pctx->rust_scope)));
         int call_reference_sites = pp_call_reference_site_count(result, lang);
         int semantic_sites = result->calls.count + call_reference_sites;
-        int qualified_lsp_sites = pp_qualified_lsp_site_count(result, lang);
+        int qualified_lsp_sites = pp_qualified_lsp_site_count(result, lang, rc->main_gbuf);
         bool pending_lsp_site = pp_has_pending_lsp_site(result);
         bool unowned_c_member = pp_has_unowned_c_member(result, lang, rel);
         bool cross_lsp_eligible =

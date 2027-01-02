@@ -3101,7 +3101,14 @@ TEST(lrp_php_s7_interface_call) {
                         "    public function run($msg) { $this->logger->log($msg); }\n}\n"}};
     /* GREEN: $this->logger is type-hinted as LoggerInterface; php_lsp_cross
      * resolves $this->logger->log() to LoggerInterface::log. */
-    ASSERT_TRUE(lrp_assert_calls(f, 3, 1, "php/S7/interface_call", 1));
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, 3);
+    int calls = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "Service.run",
+                                            "LoggerInterface.log");
+    int inherited = lrp_count_calls_with_strategy(store, lp.project, "php_method_inherited");
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(calls, 1);
+    ASSERT_EQ(inherited, 1);
     PASS();
 }
 
