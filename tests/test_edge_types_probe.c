@@ -1094,7 +1094,8 @@ TEST(override_ts_literal_without_its_type) {
          ET_TYPES "function f(): Promise<Store> { return " ET_SAVE "; }\n"
                   "function* g(): Generator<Store> { return " ET_SAVE "; }\n"
                   "function h(): Store { return with(() => { return " ET_SAVE "; }); }\n"
-                  "function i(): Store { function* j() { return " ET_SAVE "; } }\n"},
+                  "function i(): Store { function* j() { return " ET_SAVE "; } }\n"
+                  "function* k(): Store { return " ET_SAVE "; }\n"},
         {"left.ts", ET_TYPES "const a: Omit<Store, 'load'> = " ET_SAVE ";\n"
                              "const b: Pick<Other, 'x' | 'save'> = " ET_SAVE ";\n"},
     };
