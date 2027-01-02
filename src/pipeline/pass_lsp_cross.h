@@ -67,6 +67,10 @@ bool cbm_pxc_has_cross_lsp(CBMLanguage lang);
  * row) and the per-file def selection follows them. */
 bool cbm_pxc_wants_identities(CBMLanguage lang);
 
+/* True when the language's cross-file walk finds calls among the words that the
+ * extractor records as usages (Ruby: `config`, without arguments). */
+bool cbm_pxc_words_are_calls(CBMLanguage lang);
+
 /* The run's package table: which modules declare each package (namespace),
  * one entry per (package, module) pair over every file of the run that
  * declares one, the module being the one its language gives the file (the

@@ -156,8 +156,14 @@
  * the types of the properties other types can read. A version-22 row holds the
  * bases as their file spells them and no properties: a call in an edited file on
  * an inherited property, or through a parent that an import of that file names,
- * would miss the target a full index gives; it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 23 };
+ * would miss the target a full index gives; it must be re-extracted.
+ * 25: a Ruby class or module carries in "rb" what its body says about its members and
+ * ancestors that no node carries (ruby_lsp.h cbm_ruby_body_facts), a Ruby file what its
+ * top level says of other classes, and "mx" keeps a leading `::`. A lower row
+ * has none, which reads as a body that declares nothing: a word in an edited file
+ * would skip the `attr_reader` of an unchanged class and call the method behind it;
+ * it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 25 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
@@ -784,6 +790,53 @@ const char *cbm_lsp_surface_php_property_decline(const char *const *old_json,
             why = "php_property_type_changed";
         }
         cbm_ht_free(after);
+        yyjson_doc_free(was);
+        yyjson_doc_free(now);
+    }
+    return why;
+}
+
+/* True when two rows say the same of Ruby's ancestors and members: each definition's
+ * name, side, superclass, modules and what its body declares without a node. Definition
+ * by definition, in the order of the file: one file may declare a class twice. */
+static bool surface_ruby_members_same(yyjson_doc *old_doc, yyjson_doc *new_doc) {
+    static const char *const keys[] = {"qn", "lb", "sg", "rt", "emb", "mx", "rb"};
+    yyjson_val *was = yyjson_obj_get(yyjson_doc_get_root(old_doc), "lsp");
+    yyjson_val *now = yyjson_obj_get(yyjson_doc_get_root(new_doc), "lsp"); /* NULL: deleted */
+    if (yyjson_arr_size(was) != yyjson_arr_size(now)) {
+        return false;
+    }
+    yyjson_arr_iter wi = yyjson_arr_iter_with(was);
+    yyjson_arr_iter ni = yyjson_arr_iter_with(now);
+    for (yyjson_val *w = yyjson_arr_iter_next(&wi), *n = yyjson_arr_iter_next(&ni); w && n;
+         w = yyjson_arr_iter_next(&wi), n = yyjson_arr_iter_next(&ni)) {
+        for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+            yyjson_val *a = yyjson_obj_get(w, keys[i]);
+            yyjson_val *b = yyjson_obj_get(n, keys[i]);
+            if (a && b ? !yyjson_equals(a, b) : a != b) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+const char *cbm_lsp_surface_ruby_members_decline(const char *const *old_json,
+                                                 const char *const *new_json, int count) {
+    char lang[CBM_SZ_32];
+    int written = snprintf(lang, sizeof(lang), "\"lang\":%d,", (int)CBM_LANG_RUBY);
+    const char *why = written > 0 && (size_t)written < sizeof(lang) ? NULL : "ruby_language_key";
+    for (int i = 0; i < count && !why; i++) {
+        if (!old_json[i] || !strstr(old_json[i], lang)) {
+            continue;
+        }
+        yyjson_doc *was = yyjson_read(old_json[i], strlen(old_json[i]), 0);
+        yyjson_doc *now = new_json[i] ? yyjson_read(new_json[i], strlen(new_json[i]), 0) : NULL;
+        if (!was || (new_json[i] && !now)) {
+            why = "surface_row_unreadable";
+        } else if (!surface_ruby_members_same(was, now)) {
+            why = "ruby_members_changed";
+        }
         yyjson_doc_free(was);
         yyjson_doc_free(now);
     }
@@ -1508,6 +1561,9 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
             yyjson_mut_obj_add_bool(doc, o, "ov", true);
         }
         add_str_or_null(doc, o, "mx", d->mixin_refs);
+        if (d->ruby_body) {
+            yyjson_mut_obj_add_str(doc, o, "rb", d->ruby_body);
+        }
         yyjson_mut_obj_add_bool(doc, o, "gt", d->is_getter);
         yyjson_mut_obj_add_bool(doc, o, "st", d->is_setter);
         if (d->shared_member) {
@@ -2127,6 +2183,7 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->members_unread = yyjson_get_bool(yyjson_obj_get(o, "mu"));
         d->is_override = yyjson_get_bool(yyjson_obj_get(o, "ov"));
         d->mixin_refs = arena_str_or_null(arena, yyjson_obj_get(o, "mx"));
+        d->ruby_body = arena_str_or_null(arena, yyjson_obj_get(o, "rb"));
         d->type_params = arena_str_or_null(arena, yyjson_obj_get(o, "tp"));
         d->usings = d->embedded_types || d->field_defs ? usings : NULL;
         d->type_scope = arena_str_or_null(arena, yyjson_obj_get(o, "ty"));

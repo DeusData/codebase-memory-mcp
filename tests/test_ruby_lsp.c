@@ -1574,7 +1574,7 @@ TEST(rubylsp_cross_file_defs) {
      * of the finder rule, which is off by default (ruby_ar_finder_cross_file). */
     bool prev = cbm_ruby_set_ar_finder_cross_file(true);
     cbm_run_ruby_lsp_cross(&arena, src, (int)strlen(src), "test.app.controller", defs, 3, NULL,
-                           NULL, 0, NULL, &out);
+                           NULL, 0, NULL, &out, NULL);
     (void)cbm_ruby_set_ar_finder_cross_file(prev);
 
     bool ctor = false;
@@ -1664,7 +1664,7 @@ TEST(rubylsp_cross_file_ar_repro) {
     /* `user = User.find(id)` with User in another file: cross-file finder rule. */
     bool prev = cbm_ruby_set_ar_finder_cross_file(true);
     cbm_run_ruby_lsp_cross(&arena, src, (int)strlen(src), "e2e.app.services.report", defs, 6, NULL,
-                           NULL, 0, NULL, &out);
+                           NULL, 0, NULL, &out, NULL);
     (void)cbm_ruby_set_ar_finder_cross_file(prev);
 
     bool full_name = false;
@@ -1748,7 +1748,7 @@ TEST(rubylsp_cross_reopened_class_across_files) {
     CBMResolvedCallArray out;
     memset(&out, 0, sizeof(out));
     cbm_run_ruby_lsp_cross(&arena, src, (int)strlen(src), "test.app.report", defs, 4, NULL, NULL, 0,
-                           NULL, &out);
+                           NULL, &out, NULL);
     bool ctor = out_has(&out, "test.app.report.Report.run", "test.a.User");
     bool name = out_has(&out, "test.app.report.Report.run", "test.a.User.name");
     bool email = out_has(&out, "test.app.report.Report.run", "test.b.User.email");
@@ -1780,7 +1780,7 @@ TEST(rubylsp_cross_compact_class_name) {
     CBMResolvedCallArray out;
     memset(&out, 0, sizeof(out));
     cbm_run_ruby_lsp_cross(&arena, src, (int)strlen(src), "test.app.welcome", defs, 2, NULL, NULL,
-                           0, NULL, &out);
+                           0, NULL, &out, NULL);
     bool ctor = out_has(&out, "test.app.welcome.Welcome.run", "test.admin.Admin::User");
     bool greet = out_has(&out, "test.app.welcome.Welcome.run", "test.admin.Admin::User.greet");
     if (!(ctor && greet))
@@ -1841,11 +1841,11 @@ TEST(rubylsp_cross_registry_built_once_serves_many_files) {
     memset(&o2, 0, sizeof(o2));
     memset(&o3, 0, sizeof(o3));
     cbm_run_ruby_lsp_cross_with_registry(&a1, src1, (int)strlen(src1), "test.app.one", sh, NULL,
-                                         NULL, 0, NULL, &o1);
+                                         NULL, 0, NULL, &o1, NULL);
     cbm_run_ruby_lsp_cross_with_registry(&a2, src2, (int)strlen(src2), "test.app.two", sh, NULL,
-                                         NULL, 0, NULL, &o2);
+                                         NULL, 0, NULL, &o2, NULL);
     cbm_run_ruby_lsp_cross_with_registry(&a3, src3, (int)strlen(src3), "test.app.three", sh, NULL,
-                                         NULL, 0, NULL, &o3);
+                                         NULL, 0, NULL, &o3, NULL);
     bool one_inherited = out_has(&o1, "test.app.one.One.run", "test.base.Base.shared_m");
     bool one_own = out_has(&o1, "test.app.one.One.run", "test.child.Child.own_m");
     bool two_inherited = out_has(&o2, "test.app.two.Two.run", "test.base.Base.shared_m");
@@ -1920,7 +1920,7 @@ static bool rubylsp_reopen_work(int reopenings, uint64_t *build_work, uint64_t *
     (void)cbm_lsp_work_take();
     if (sh)
         cbm_run_ruby_lsp_cross_with_registry(&a, src, (int)strlen(src), "test.app.caller", sh, NULL,
-                                             NULL, 0, NULL, &out);
+                                             NULL, 0, NULL, &out, NULL);
     *resolve_work = cbm_lsp_work_take();
     bool resolved = out_has(&out, "test.app.caller.CxCaller.run", "test.base.CxBase.label");
     cbm_arena_destroy(&a);
@@ -1987,7 +1987,7 @@ static bool rubylsp_order_edges(bool reversed, bool *ctor, bool *label, bool *du
     CBMResolvedCallArray out;
     memset(&out, 0, sizeof(out));
     cbm_run_ruby_lsp_cross(&arena, src, (int)strlen(src), "test.app.caller", defs, 10, NULL, NULL,
-                           0, NULL, &out);
+                           0, NULL, &out, NULL);
     *ctor = out_has(&out, "test.app.caller.CxCaller.run", "test.m0.CxWidget");
     *label = out_has(&out, "test.app.caller.CxCaller.run", "test.base.CxBase.label");
     *dup = out_has(&out, "test.app.caller.CxCaller.run", "test.m1.CxWidget.dup_m");
@@ -2026,7 +2026,7 @@ TEST(rubylsp_cross_reopening_uses_unique_defining_root) {
             const char *caller = patch ? "p.patch.test.c.Caller.run" : "p.client.lib.c.Caller.run";
             CBMResolvedCallArray out = {0};
             cbm_run_ruby_lsp_cross_with_registry(&arena, src, (int)strlen(src), mod, sh, NULL, NULL,
-                                                 0, NULL, &out);
+                                                 0, NULL, &out, NULL);
             ASSERT(out_has(&out, caller, "p.core.lib.z.Widget.extra") == (count == 8));
             ASSERT(out_has(&out, caller, "p.core.lib.z.Base.inherited") == (count == 8));
             ASSERT(out_has(&out, caller, "p.patch.test.x.Widget.direct") == (patch != 0));
@@ -2091,7 +2091,7 @@ static bool rubylsp_backed_resolves(const rubylsp_backed_case_t *c, const char *
     if (sh) {
         CBMResolvedCallArray out = {0};
         cbm_run_ruby_lsp_cross_with_registry(&arena, src, (int)strlen(src), module_qn, sh, NULL,
-                                             NULL, 0, NULL, &out);
+                                             NULL, 0, NULL, &out, NULL);
         hit = out_has(&out, caller, callee);
     }
     cbm_arena_destroy(&arena);
@@ -2203,7 +2203,7 @@ TEST(rubylsp_cross_same_named_classes_stay_in_their_package) {
         CBMResolvedCallArray o;
         memset(&o, 0, sizeof(o));
         cbm_run_ruby_lsp_cross_with_registry(&a, src, (int)strlen(src), mods[i], sh, NULL, NULL, 0,
-                                             NULL, &o);
+                                             NULL, &o, NULL);
         bool alpha = out_has(&o, callers[i], "proj.alpha.test.models.topic.Topic.hello");
         bool beta = out_has(&o, callers[i], "proj.beta.test.models.topic.Topic.hello");
         if (i == 0)
@@ -2264,7 +2264,7 @@ TEST(rubylsp_cross_ambiguous_nested_constant_does_not_fall_through) {
         CBMResolvedCallArray o;
         memset(&o, 0, sizeof(o));
         cbm_run_ruby_lsp_cross_with_registry(&a, src, (int)strlen(src), mods[i], sh, NULL, NULL, 0,
-                                             NULL, &o);
+                                             NULL, &o, NULL);
         bool top = out_has(&o, callers[i], "proj.gamma.lib.x.X.hello");
         bool alpha = out_has(&o, callers[i], "proj.alpha.lib.mx.M.X.hello");
         bool beta = out_has(&o, callers[i], "proj.beta.lib.mx.M.X.hello");
@@ -2365,7 +2365,7 @@ TEST(rubylsp_cross_singleton_and_instance_do_not_shadow) {
     CBMResolvedCallArray out;
     memset(&out, 0, sizeof(out));
     cbm_run_ruby_lsp_cross(&arena, src, (int)strlen(src), "test.app.caller", defs, 4, NULL, NULL, 0,
-                           NULL, &out);
+                           NULL, &out, NULL);
     bool instance = out_has(&out, "test.app.caller.Caller.go", "test.base.Base.run");
     bool klass = out_has(&out, "test.app.caller.Caller.go", "test.child.Child.run");
     if (!(instance && klass))
@@ -2401,7 +2401,7 @@ static bool rubylsp_mixin_call(const char *decl_mixin, bool reopen_elsewhere, bo
     CBMResolvedCallArray out;
     memset(&out, 0, sizeof(out));
     cbm_run_ruby_lsp_cross(&arena, src, (int)strlen(src), "test.app.caller", defs, n, NULL, NULL, 0,
-                           NULL, &out);
+                           NULL, &out, NULL);
     *module_hit = out_has(&out, "test.app.caller.Caller.go", "test.mod.Overrides.greet");
     *base_hit = out_has(&out, "test.app.caller.Caller.go", "test.base.Base.greet");
     if (!*module_hit && !*base_hit && out.count > 1)
@@ -2459,7 +2459,7 @@ static bool rubylsp_ar_finder_cross_edge(void) {
     CBMResolvedCallArray out;
     memset(&out, 0, sizeof(out));
     cbm_run_ruby_lsp_cross(&arena, src, (int)strlen(src), "test.app.svc", defs, 2, NULL, NULL, 0,
-                           NULL, &out);
+                           NULL, &out, NULL);
     bool edge = out_has(&out, "test.app.svc.Svc.go", "test.models.user.User.full_name");
     cbm_arena_destroy(&arena);
     return edge;

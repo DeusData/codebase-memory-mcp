@@ -5679,6 +5679,9 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
             lang == CBM_LANG_RUST &&
             ((rc->rust_manifest && rc->rust_manifest->member_count > 0) ||
              (rc->pctx && cbm_rust_scope_has_reexports(rc->pctx->rust_scope)));
+        /* Ruby: a word without arguments is recorded as a usage, and only the
+         * cross pass tells which of them call (pxc_engine_t words_are_calls). */
+        bool words_cross_lsp = cbm_pxc_words_are_calls(lang) && result->usages.count > 0;
         int call_reference_sites = pp_call_reference_site_count(result, lang);
         int semantic_sites = result->calls.count + call_reference_sites;
         int qualified_lsp_sites = pp_qualified_lsp_site_count(result, lang);
@@ -5689,7 +5692,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
              (((semantic_sites > 0 || pending_lsp_site) &&
                (jvm_cross_lsp || rust_scope_cross_lsp || pending_lsp_site ||
                 qualified_lsp_sites < semantic_sites)) ||
-              unowned_c_member) &&
+              unowned_c_member || words_cross_lsp) &&
              !is_generated) ||
             result->has_test_definition_owners;
 

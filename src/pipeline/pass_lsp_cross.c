@@ -1687,6 +1687,10 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
                              const char *namespace_name, CBMLanguage lang, CBMLSPDef *dst,
                              const pxc_base_scope_t *bs) {
     const char *label = pxc_map_label(arena, src->label);
+    /* A Ruby file's own definition comes along where its top level says something of
+     * a class (cbm_ruby_file_facts). No registrar takes the label for a name. */
+    if (!label && lang == CBM_LANG_RUBY && src->type_facts && src->type_facts->ruby_body)
+        label = "File";
     if (!label || !src->qualified_name || !src->name)
         return -1;
     memset(dst, 0, sizeof(*dst));
@@ -1869,6 +1873,8 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
     if (lang == CBM_LANG_RUBY) {
         dst->is_singleton = src->is_singleton;
         dst->mixin_refs = src->mixin_refs ? cbm_arena_strdup(arena, src->mixin_refs) : NULL;
+        dst->ruby_body =
+            facts && facts->ruby_body ? cbm_arena_strdup(arena, facts->ruby_body) : NULL;
     }
     if (lang == CBM_LANG_KOTLIN) {
         dst->is_override = src->is_override;
@@ -5120,6 +5126,40 @@ static void pxc_append_synthetic_calls(CBMArena *dst_arena, CBMCallArray *dst_ca
     pxc_scratch_give(PXC_SCRATCH_KEYS, &keys);
 }
 
+static int pxc_start_cmp(const void *a, const void *b) {
+    uint32_t x = *(const uint32_t *)a;
+    uint32_t y = *(const uint32_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* A word the walk proved to be a call (`name`, without arguments) is no usage of
+ * whatever else has that name: one site, one edge. Drops the plain usages that
+ * start where a call of `words` does. */
+static void pxc_drop_usages_at(CBMArena *scratch, CBMUsageArray *usages,
+                               const CBMCallArray *words) {
+    if (words->count <= 0 || usages->count <= 0) {
+        return;
+    }
+    uint32_t *at = (uint32_t *)cbm_arena_alloc(scratch, (size_t)words->count * sizeof(uint32_t));
+    if (!at) {
+        return;
+    }
+    for (int i = 0; i < words->count; i++) {
+        at[i] = words->items[i].site_start_byte;
+    }
+    qsort(at, (size_t)words->count, sizeof(at[0]), pxc_start_cmp);
+    int kept = 0;
+    for (int i = 0; i < usages->count; i++) {
+        const CBMUsage *u = &usages->items[i];
+        if (u->kind == CBM_USAGE_VALUE && u->site_end_byte > u->site_start_byte &&
+            bsearch(&u->site_start_byte, at, (size_t)words->count, sizeof(at[0]), pxc_start_cmp)) {
+            continue;
+        }
+        usages->items[kept++] = *u;
+    }
+    usages->count = kept;
+}
+
 /* ── Rust workspace manifest (Cargo.toml) for cross-CRATE resolution ──
  *
  * cbm_pxc_run_one's signature is shared with the parallel pass
@@ -5292,6 +5332,9 @@ struct pxc_engine {
      * a `crate_a::foo` path names a module in neither own module nor imports
      * (the filter starved cross-crate resolution, #56). */
     bool unfiltered_defs;
+    /* The walk adds a call for a word that the extractor recorded as a usage: that
+     * usage goes (pxc_drop_usages_at). */
+    bool words_are_calls;
     /* The engine reads declared-type identities (type_scope.h): the collector
      * attaches them to the language's defs and the per-file selection follows
      * them. The language has a cbm_type_scope_lang row. */
@@ -5930,16 +5973,16 @@ static CBMTypeRegistry *pxc_ruby_build_registry(CBMArena *arena, CBMLSPDef *defs
 
 static bool pxc_ruby_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     _Static_assert(offsetof(CBMRubyCrossRegistry, reg) == 0, "engine slot is the registry");
-    cbm_run_ruby_lsp_cross_with_registry(w->scratch, f->source, f->source_len, f->module_qn,
-                                         (const CBMRubyCrossRegistry *)w->shared, f->imp_keys,
-                                         f->imp_vals, f->imp_count, f->result->cached_tree, w->out);
+    cbm_run_ruby_lsp_cross_with_registry(
+        w->scratch, f->source, f->source_len, f->module_qn, (const CBMRubyCrossRegistry *)w->shared,
+        f->imp_keys, f->imp_vals, f->imp_count, f->result->cached_tree, w->out, w->synthetic);
     return true;
 }
 
 static bool pxc_ruby_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
     cbm_run_ruby_lsp_cross(w->scratch, f->source, f->source_len, f->module_qn, w->defs,
                            w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
-                           f->result->cached_tree, w->out);
+                           f->result->cached_tree, w->out, w->synthetic);
     return true;
 }
 
@@ -6023,7 +6066,8 @@ static const pxc_engine_t pxc_engines[] = {
      .build_registry = pxc_ruby_build_registry,
      .run_with_registry = pxc_ruby_run_registry,
      .run_one = pxc_ruby_run_defs,
-     .unfiltered_defs = true},
+     .unfiltered_defs = true,
+     .words_are_calls = true},
     {.name = "php",
      .langs = {CBM_LANG_PHP},
      .lang_count = 1,
@@ -6086,6 +6130,11 @@ static const pxc_engine_t *pxc_engine_for(CBMLanguage lang) {
 bool cbm_pxc_wants_identities(CBMLanguage lang) {
     const pxc_engine_t *e = pxc_engine_for(lang);
     return e && e->wants_identities;
+}
+
+bool cbm_pxc_words_are_calls(CBMLanguage lang) {
+    const pxc_engine_t *e = pxc_engine_for(lang);
+    return e && e->words_are_calls;
 }
 
 static bool pxc_scope_rows(CBMLanguage lang, bool *own_package) {
@@ -6697,6 +6746,9 @@ static void pxc_walk_registry(const pxc_engine_t *e, const pxc_file_t *f, CBMTyp
     if (e->run_with_registry(f, &walk)) {
         pxc_append_results(&f->result->arena, &f->result->resolved_calls, &out);
         pxc_append_synthetic_calls(&f->result->arena, &f->result->calls, &synthetic_calls);
+        if (e->words_are_calls) {
+            pxc_drop_usages_at(&scratch, &f->result->usages, &synthetic_calls);
+        }
     }
     pxc_scratch_give(PXC_SCRATCH_DISPATCH, &scratch);
 }
@@ -6720,6 +6772,9 @@ static void pxc_walk_defs(const pxc_engine_t *e, const pxc_file_t *f, CBMLSPDef 
     if (e->run_one(f, &walk)) {
         pxc_append_results(&f->result->arena, &f->result->resolved_calls, &out);
         pxc_append_synthetic_calls(&f->result->arena, &f->result->calls, &synthetic_calls);
+        if (e->words_are_calls) {
+            pxc_drop_usages_at(&scratch, &f->result->usages, &synthetic_calls);
+        }
     }
     pxc_scratch_give(PXC_SCRATCH_DISPATCH, &scratch);
 }

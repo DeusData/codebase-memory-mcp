@@ -433,6 +433,10 @@ typedef struct CBMDefTypeFacts {
      * `self`, an untyped property and a class's private one. A trait's private property is
      * "name:-\A\B": only the class that uses the trait has it. */
     const char *php_fields;
+    /* Ruby class or module: what its body says about its members and ancestors
+     * that no node carries (cbm_ruby_body_facts, ruby_lsp.h). On the file's own
+     * definition: what its top level says of classes (cbm_ruby_file_facts). */
+    const char *ruby_body;
 } CBMDefTypeFacts;
 
 /* extra_props key of a generated member, one the compiler writes and the

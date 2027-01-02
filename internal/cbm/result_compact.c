@@ -300,6 +300,7 @@ static void cr_walk_def(cr_ctx_t *c, CBMDefinition *d) {
         cr_str(c, &facts->mixin_kinds);
         cr_str(c, &facts->member_rules);
         cr_str(c, &facts->php_fields);
+        cr_str(c, &facts->ruby_body);
     }
 }
 

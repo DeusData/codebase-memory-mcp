@@ -3178,8 +3178,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      no import shows is no edge (extract_scope.c, scope_closure.c,
  *      site_bind.c). An index built before lacks these facts and edges for its
  *      unchanged files, so it rebuilds once on upgrade.
+ *  117: Ruby: a word without arguments in a method (`config`, `helper.run`) that is no
+ *      local variable is a call of the method that the class, its modules or its
+ *      superclasses define, and no usage of another definition of that name; `::Name`
+ *      is the constant of the top level (ruby_lsp.c, pass_lsp_cross.c). An index built
+ *      without this lacks these calls and the class facts that prove them for its
+ *      unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 115 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 117 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

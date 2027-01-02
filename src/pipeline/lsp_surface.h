@@ -134,6 +134,14 @@ const char *cbm_lsp_surface_go_interface_decline(const char *old_json, const cha
 const char *cbm_lsp_surface_php_property_decline(const char *const *old_json,
                                                  const char *const *new_json, int count);
 
+/* Why a repair cannot follow a change of what a Ruby class, module or method says to
+ * the lookup of a member, or NULL when it can. A word calls the first method in the
+ * order of its class's ancestors (ruby_lsp.c), and it has no edge to a class it only
+ * passes: a repair would miss the files for which an `attr_reader`, an `include`, a
+ * superclass or a prepended method in between comes or goes. Rows as above. */
+const char *cbm_lsp_surface_ruby_members_decline(const char *const *old_json,
+                                                 const char *const *new_json, int count);
+
 /* Why a repair cannot follow a change of a Go struct's fields that hold an HTTP
  * handler, or NULL when it can. A gorilla/mux route in any file is given the one
  * handler field of its name (go_handler_field), and its file need not have an

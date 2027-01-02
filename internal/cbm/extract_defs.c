@@ -4,6 +4,7 @@
 #include "doclink.h" // cbm_doclink_note_doc_line
 #include "helpers.h"
 #include "lang_specs.h"
+#include "lsp/ruby_lsp.h" // cbm_ruby_body_facts
 #include "foundation/constants.h"
 #include "foundation/hash_table.h"
 #include "foundation/log.h" // cbm_log_error
@@ -12493,9 +12494,6 @@ static const char *ruby_class_mixin_refs(CBMArena *a, TSNode node, const char *s
             if (!ref || !ref[0]) {
                 continue;
             }
-            while (ref[0] == ':') {
-                ref++;
-            }
             out = out ? cbm_arena_sprintf(a, "%s|%c:%s", out, kind, ref)
                       : cbm_arena_sprintf(a, "%c:%s", kind, ref);
         }
@@ -12711,6 +12709,11 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
     }
     if (ctx->language == CBM_LANG_RUBY) {
         def.mixin_refs = ruby_class_mixin_refs(a, node, ctx->source);
+        const char *body_facts = cbm_ruby_body_facts(a, node, ctx->source);
+        CBMDefTypeFacts *facts = body_facts ? def_type_facts(a, &def) : NULL;
+        if (facts) {
+            facts->ruby_body = body_facts;
+        }
     }
     // Go identity alias `type A = B` (#2033): keep the aliased type text so the
     // cross-file registries can set alias_of. A defined type `type A B` is a
@@ -19313,6 +19316,13 @@ void cbm_extract_definitions(CBMExtractCtx *ctx) {
         if (route) {
             mod.route_path = route;
             mod.route_method = "GET"; /* a routable page is reached by navigation */
+        }
+    }
+    if (ctx->language == CBM_LANG_RUBY) {
+        const char *file_facts = cbm_ruby_file_facts(a, ctx->root, ctx->source, ctx->module_qn);
+        CBMDefTypeFacts *facts = file_facts ? def_type_facts(a, &mod) : NULL;
+        if (facts) {
+            facts->ruby_body = file_facts;
         }
     }
     int mod_idx = ctx->result->defs.count;
