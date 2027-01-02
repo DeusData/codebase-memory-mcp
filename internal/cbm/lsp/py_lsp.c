@@ -4544,7 +4544,7 @@ static void py_emit_call_for(PyLSPContext *ctx, TSNode call_node) {
             }
         }
         if (obj_type->kind == CBM_TYPE_UNION) {
-            // Try each non-None member; if exactly one matches, emit.
+            // Try each non-None member; if all that match have the same method, emit.
             int matches = 0;
             const CBMRegisteredFunc *hit = NULL;
             for (int i = 0; i < obj_type->data.union_type.count; i++) {
@@ -4558,7 +4558,8 @@ static void py_emit_call_for(PyLSPContext *ctx, TSNode call_node) {
                     continue;
                 const CBMRegisteredFunc *f =
                     py_lookup_attribute(ctx, m->data.named.qualified_name, attr_name);
-                if (f) {
+                /* A class and its base may share it: `Box[int] | Base`. */
+                if (f && (!hit || strcmp(f->qualified_name, hit->qualified_name) != 0)) {
                     matches++;
                     hit = f;
                 }

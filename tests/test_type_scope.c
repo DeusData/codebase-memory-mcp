@@ -1607,6 +1607,36 @@ TEST(type_scope_python_generic_class) {
     return ts_twins("pygen", py_generic_files, CBM_LANG_PYTHON, py_generic_check);
 }
 
+/* A value that is a class or its base has the method that both share, and none
+ * when the class has its own. */
+static const ts_file_t py_union_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/box.py", "class Base:\n    def open(self):\n        return 0\n\n"
+                   "    def close(self):\n        return 0\n\n\n"
+                   "class Box[T](Base):\n    def close(self):\n        return 1\n\n\n"
+                   "class Plain(Base):\n    pass\n"},
+    {"pkg/app.py", "from pkg.box import Base, Box, Plain\n\n\n"
+                   "def by_generic(a: Box[int], b: Base, x):\n    c = a if x else b\n"
+                   "    c.open()\n\n\n"
+                   "def by_plain(a: Plain, b: Base, x):\n    c = a if x else b\n    c.open()\n\n\n"
+                   "def by_own(a: Box[int], b: Base, x):\n    c = a if x else b\n"
+                   "    c.close()\n"},
+    {NULL, NULL}};
+
+static int py_union_check(cbm_store_t *s, const char *project, const char *label) {
+    int generic = ts_calls_to(s, project, "by_generic", "pkg.box.Base.open", TS_LSP);
+    int plain = ts_calls_to(s, project, "by_plain", "pkg.box.Base.open", TS_LSP);
+    int own = ts_calls_to(s, project, "by_own", "pkg.box.Base.close", TS_LSP) +
+              ts_calls_to(s, project, "by_own", "pkg.box.Box.close", TS_LSP);
+    printf("  python class or its base (%s): generic=%d plain=%d own=%d\n", label, generic, plain,
+           own);
+    return !(generic == 1 && plain == 1 && own == 0);
+}
+
+TEST(type_scope_python_class_or_its_base) {
+    return ts_twins("pyunion", py_union_files, CBM_LANG_PYTHON, py_union_check);
+}
+
 /* `boxes[0]()` calls an element, whatever class the variable or the list has. */
 static const ts_file_t py_element_files[] = {
     {"pkg/__init__.py", ""},
@@ -3597,6 +3627,7 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_python_library_type_argument);
     RUN_TEST(type_scope_python_wrapper_imported_for_types_only);
     RUN_TEST(type_scope_python_generic_class);
+    RUN_TEST(type_scope_python_class_or_its_base);
     RUN_TEST(type_scope_python_element_is_no_generic_class);
     RUN_TEST(type_scope_python_container_named_like_a_class);
     RUN_TEST(type_scope_python_nested_class_is_not_the_module_class);
