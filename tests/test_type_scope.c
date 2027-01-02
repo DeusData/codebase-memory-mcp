@@ -1468,6 +1468,51 @@ TEST(type_scope_python_module_variables) {
     return ts_twins("pyval", py_value_files, CBM_LANG_PYTHON, py_value_check);
 }
 
+/* Python: via.py only imports Client and make, and a file that imports them from
+ * there knows their types: as they are, under an alias, over two modules, for
+ * annotations only, inside a function, and from outside of src/. via.py has no
+ * Holder: the one of other.py, which the import finds by its name, is no answer. */
+static const ts_file_t py_via_files[] = {
+    {"src/pkg/__init__.py", ""},
+    {"src/pkg/impl.py", "class Client:\n    def act(self):\n        return 1\n\n\n"
+                        "def make() -> Client:\n    return Client()\n"},
+    {"src/pkg/via.py", "from .impl import Client, make\n"},
+    {"src/pkg/via2.py", "from .via import Client\n"},
+    {"src/pkg/other.py", "class Holder:\n    def act(self):\n        return 2\n"},
+    {"src/pkg/app.py", "from .via import Client, make\n\n\n"
+                       "def by_class(c: Client):\n    return c.act()\n\n\n"
+                       "def by_function():\n    return make().act()\n"},
+    {"src/pkg/alias.py", "from .via import Client as C\n\n\n"
+                         "def by_alias(c: C):\n    return c.act()\n"},
+    {"src/pkg/two.py", "from pkg.via2 import Client\n\n\n"
+                       "def by_two(c: Client):\n    return c.act()\n"},
+    {"src/pkg/typed.py", "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n"
+                         "    from .via import Client\n\n\n"
+                         "def by_type(c: \"Client\"):\n    return c.act()\n"},
+    {"src/pkg/local.py", "def by_local():\n    from .via import Client\n\n"
+                         "    return Client().act()\n"},
+    {"src/pkg/wrong.py", "from .via import Holder\n\n\n"
+                         "def by_wrong(h: Holder):\n    return h.act()\n"},
+    {"tests/check.py", "from pkg.via import Client\n\n\n"
+                       "def by_outside(c: Client):\n    return c.act()\n"},
+    {NULL, NULL}};
+
+static int py_via_check(cbm_store_t *s, const char *project, const char *label) {
+    static const char *const callers[] = {"by_class", "by_function", "by_alias",  "by_two",
+                                          "by_type",  "by_local",    "by_outside"};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(callers) / sizeof(callers[0]); i++) {
+        int edge = ts_calls_to(s, project, callers[i], "pkg.impl.Client.act", TS_LSP);
+        printf("  python import through a module (%s): %s=%d\n", label, callers[i], edge);
+        bad += edge != 1;
+    }
+    return bad + (ts_calls_to(s, project, "by_wrong", "act", TS_LSP) != 0);
+}
+
+TEST(type_scope_python_import_through_module) {
+    return ts_twins("pyvia", py_via_files, CBM_LANG_PYTHON, py_via_check);
+}
+
 /* A variable that another statement binds too, in the module or through
  * `global`, may hold something else than its first value: no type. The call of a
  * variable is no call of its class. */
@@ -3454,6 +3499,45 @@ TEST(type_scope_incremental_python_global_binding_matches_full) {
     PASS();
 }
 
+/* Python: via.py takes Client from another module, and use.py, which did not
+ * change, follows it; an edit of use.py alone still sees what via.py hands on. */
+static int py_viaedit_to_a(cbm_store_t *s, const char *project, const char *label) {
+    (void)label;
+    return ts_calls_to(s, project, "run", "pkg.a.Client.act", TS_LSP) != 1;
+}
+
+static int py_viaedit_to_b(cbm_store_t *s, const char *project, const char *label) {
+    (void)label;
+    return ts_calls_to(s, project, "run", "pkg.b.Client.act", TS_LSP) != 1 ||
+           ts_calls_to(s, project, "run", "pkg.a.Client.act", NULL) != 0;
+}
+
+TEST(type_scope_incremental_python_import_through_module_matches_full) {
+    static const char act[] = "class Client:\n    def act(self):\n        return 1\n";
+    const ts_file_t files[] = {
+        {"pkg/__init__.py", ""},
+        {"pkg/a.py", act},
+        {"pkg/b.py", act},
+        {"pkg/via.py", "from .a import Client\n"},
+        {"pkg/use.py", "from .via import Client\n\n\ndef run(c: Client):\n    return c.act()\n"},
+        {NULL, NULL}};
+    const ts_file_t via[] = {{"pkg/via.py", "from .b import Client\n"}, {NULL, NULL}};
+    const ts_file_t use[] = {{"pkg/use.py", "from .via import Client\n\n\ndef run(c: Client):\n"
+                                            "    c.act()\n    return 2\n"},
+                             {NULL, NULL}};
+    ts_incr_result_t r = ts_incremental_checked(files, CBM_LANG_PYTHON, 0, via, "py via edit",
+                                                py_viaedit_to_a, py_viaedit_to_b);
+    ASSERT_TRUE(r.same_graph);
+    ASSERT_EQ(r.before_bad, 0);
+    ASSERT_EQ(r.after_bad, 0);
+    r = ts_incremental_checked(files, CBM_LANG_PYTHON, 0, use, "py via caller edit",
+                               py_viaedit_to_a, py_viaedit_to_a);
+    ASSERT_TRUE(r.same_graph);
+    ASSERT_EQ(r.before_bad, 0);
+    ASSERT_EQ(r.after_bad, 0);
+    PASS();
+}
+
 SUITE(type_scope) {
     RUN_TEST(type_scope_import_binding_is_the_identity);
     RUN_TEST(type_scope_dotted_spelling_through_its_head);
@@ -3487,6 +3571,7 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_python_super_init);
     RUN_TEST(type_scope_python_base_of_its_own_name);
     RUN_TEST(type_scope_python_module_variables);
+    RUN_TEST(type_scope_python_import_through_module);
     RUN_TEST(type_scope_python_rebound_module_variables);
     RUN_TEST(type_scope_python_library_type_argument);
     RUN_TEST(type_scope_python_wrapper_imported_for_types_only);
@@ -3528,6 +3613,7 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_incremental_many_fields_match_full);
     RUN_TEST(type_scope_incremental_python_class_body_binding_matches_full);
     RUN_TEST(type_scope_incremental_python_global_binding_matches_full);
+    RUN_TEST(type_scope_incremental_python_import_through_module_matches_full);
     RUN_TEST(type_scope_incremental_type_shape_changes_match_full);
     RUN_TEST(type_scope_incremental_other_def_edit_stays_a_repair);
     RUN_TEST(type_scope_incremental_python_body_edits);

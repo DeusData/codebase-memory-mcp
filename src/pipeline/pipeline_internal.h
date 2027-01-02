@@ -3051,8 +3051,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      member belongs to that member (extract_unified.c). An index built before
  *      names the last member of that name, or the file, as the caller, so it
  *      rebuilds once on upgrade.
+ *  106: Python: a name that a module only imports itself (`from .via import
+ *      Client`, where via.py has it from impl.py) is typed by what that module
+ *      hands on (pass_lsp_cross.c, pxc_py_written_imports), so the calls through
+ *      it have their edges, and a guess by name gives way. An index built before
+ *      lacks them for its unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 105 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 106 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
