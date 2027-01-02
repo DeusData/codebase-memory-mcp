@@ -46764,6 +46764,7 @@ static const cs_spelling_t cs_spellings[] = {
     {"n?.Next!.Run();", "Node.Node.Run"},
     {"b || n?.Next!.Ok();", "Node.Node.Ok"},
     {"m.Ask(o == n?.Next!);", "Ext.Ext.Ask"},
+    {"var s = o == n?.Next!; s.ToString();", NULL},
     /* a text is no bool: no Ask */
     {"m.Ask(o + (b ? m : n)?.Name);", NULL},
     {"m.Ask(o + n?.Count + \"x\");", NULL}};
