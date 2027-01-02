@@ -3056,6 +3056,11 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      of its methods and constructor have their CALLS edges. An index built
  *      before lacks these edges for its unchanged files, so it rebuilds once on
  *      upgrade.
+ *  106: Python: a field that __init__ gives a value made by a call of a project
+ *      class, `self.game = GameDao()`, has that class in the files that use it
+ *      too (extract_defs.c, py_extract_made_fields). An index built before has no
+ *      type for the field and no CALLS edge through it, so it rebuilds once on
+ *      upgrade.
  * The unresolved-call coverage threshold remains independent. */
 enum { CBM_SEMANTIC_INDEX_VERSION = 106 };
 

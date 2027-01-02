@@ -1564,6 +1564,235 @@ TEST(type_scope_python_wrapper_imported_for_types_only) {
     return ts_twins("pywrap", py_wrapper_files, CBM_LANG_PYTHON, py_wrapper_check);
 }
 
+/* `self.game = GameDao()` in __init__ types the field for a caller in another
+ * file too. No edge where the value is not certainly that class: bound to
+ * something else as well, no class of the project, a name of the function
+ * itself, or bound anew by a subclass. An annotation goes first. */
+static const ts_file_t py_made_files[] = {
+    {"core/__init__.py", ""},
+    {"core/mail.py", "class MailDao:\n    def get(self):\n        return 3\n"},
+    {"dao/__init__.py", ""},
+    {"dao/rdb/__init__.py", "from .mail import MailDao\n"},
+    {"dao/rdb/mail.py", "class MailDao:\n    def get(self):\n        return 4\n"},
+    {"dao/game.py", "class GameDao:\n"
+                    "    def get(self):\n"
+                    "        return 1\n"
+                    "\n"
+                    "\n"
+                    "class TeamDao:\n"
+                    "    def get(self):\n"
+                    "        return 2\n"
+                    "\n"
+                    "\n"
+                    "def make():\n"
+                    "    return object()\n"},
+    {"dao/holder.py", "import outside\n"
+                      "\n"
+                      "from dao import game\n"
+                      "from dao.game import GameDao, TeamDao, make\n"
+                      "from outside import Client\n"
+                      "from .rdb import MailDao\n"
+                      "\n"
+                      "\n"
+                      "class Holder:\n"
+                      "    limit = None\n"
+                      "\n"
+                      "    def __init__(self, session, flag, given, Shadow: GameDao):\n"
+                      "        self.plain = GameDao(session)\n"
+                      "        self.mail = MailDao()\n"
+                      "        self.dotted = game.GameDao(session)\n"
+                      "        self.first = self.second = GameDao(session)\n"
+                      "        self.later = None\n"
+                      "        if flag:\n"
+                      "            self.branch = GameDao(session)\n"
+                      "        else:\n"
+                      "            self.branch = GameDao(None)\n"
+                      "        self.declared: TeamDao = GameDao(session)\n"
+                      "        self.two = GameDao(session)\n"
+                      "        self.either = GameDao(session) if flag else TeamDao(session)\n"
+                      "        self.given = given\n"
+                      "        self.result = make()\n"
+                      "        self.foreign = Client()\n"
+                      "        self.foreign2 = outside.Client()\n"
+                      "        self.local = self.pick()\n"
+                      "        self.pair, self.other = GameDao(session), TeamDao(session)\n"
+                      "        self.looped = GameDao(session)\n"
+                      "        for self.looped in given:\n"
+                      "            pass\n"
+                      "        self.closed = GameDao(session)\n"
+                      "\n"
+                      "        def change():\n"
+                      "            self.closed = TeamDao(session)\n"
+                      "\n"
+                      "        kind = TeamDao\n"
+                      "        self.kind = kind()\n"
+                      "        self.unsure = GameDao(session)\n"
+                      "\n"
+                      "    def reset(self, session):\n"
+                      "        self.two = TeamDao(session)\n"
+                      "        self.plain = None\n"
+                      "        self.unsure = session\n"
+                      "\n"
+                      "\n"
+                      "class Base:\n"
+                      "    def __init__(self):\n"
+                      "        self.repo = GameDao()\n"
+                      "        self.typed: GameDao = GameDao()\n"
+                      "\n"
+                      "\n"
+                      "class Same(Base):\n"
+                      "    pass\n"
+                      "\n"
+                      "\n"
+                      "class Other(Base):\n"
+                      "    def __init__(self):\n"
+                      "        super().__init__()\n"
+                      "        self.repo = TeamDao()\n"
+                      "\n"
+                      "\n"
+                      "class Unknown(Base):\n"
+                      "    def __init__(self, repo):\n"
+                      "        super().__init__()\n"
+                      "        self.repo = repo\n"
+                      "        self.typed = repo\n"},
+    {"use.py", "from dao.holder import Holder, Other, Same, Unknown\n"
+               "\n"
+               "\n"
+               "def mail(h: Holder):\n"
+               "    h.mail.get()\n"
+               "\n"
+               "\n"
+               "def plain(h: Holder):\n"
+               "    h.plain.get()\n"
+               "\n"
+               "\n"
+               "def dotted(h: Holder):\n"
+               "    h.dotted.get()\n"
+               "\n"
+               "\n"
+               "def first(h: Holder):\n"
+               "    h.first.get()\n"
+               "\n"
+               "\n"
+               "def second(h: Holder):\n"
+               "    h.second.get()\n"
+               "\n"
+               "\n"
+               "def branch(h: Holder):\n"
+               "    h.branch.get()\n"
+               "\n"
+               "\n"
+               "def same(h: Same):\n"
+               "    h.repo.get()\n"
+               "\n"
+               "\n"
+               "def kept(h: Unknown):\n"
+               "    h.typed.get()\n"
+               "\n"
+               "\n"
+               "def later(h: Holder):\n"
+               "    h.later.get()\n"
+               "\n"
+               "\n"
+               "def two(h: Holder):\n"
+               "    h.two.get()\n"
+               "\n"
+               "\n"
+               "def either(h: Holder):\n"
+               "    h.either.get()\n"
+               "\n"
+               "\n"
+               "def given(h: Holder):\n"
+               "    h.given.get()\n"
+               "\n"
+               "\n"
+               "def result(h: Holder):\n"
+               "    h.result.get()\n"
+               "\n"
+               "\n"
+               "def foreign(h: Holder):\n"
+               "    h.foreign.get()\n"
+               "\n"
+               "\n"
+               "def foreign2(h: Holder):\n"
+               "    h.foreign2.get()\n"
+               "\n"
+               "\n"
+               "def local(h: Holder):\n"
+               "    h.local.get()\n"
+               "\n"
+               "\n"
+               "def pair(h: Holder):\n"
+               "    h.pair.get()\n"
+               "\n"
+               "\n"
+               "def other(h: Holder):\n"
+               "    h.other.get()\n"
+               "\n"
+               "\n"
+               "def looped(h: Holder):\n"
+               "    h.looped.get()\n"
+               "\n"
+               "\n"
+               "def closed(h: Holder):\n"
+               "    h.closed.get()\n"
+               "\n"
+               "\n"
+               "def kind(h: Holder):\n"
+               "    h.kind.get()\n"
+               "\n"
+               "\n"
+               "def unsure(h: Holder):\n"
+               "    h.unsure.get()\n"
+               "\n"
+               "\n"
+               "def unknown(h: Unknown):\n"
+               "    h.repo.get()\n"
+               "\n"
+               "\n"
+               "def declared(h: Holder):\n"
+               "    h.declared.get()\n"
+               "\n"
+               "\n"
+               "def override(h: Other):\n"
+               "    h.repo.get()\n"},
+    {NULL, NULL}};
+
+static int py_made_check(cbm_store_t *s, const char *project, const char *label) {
+    static const char *const game[] = {"plain",  "dotted", "first", "second",
+                                       "branch", "same",   "kept"};
+    static const char *const team[] = {"declared", "override"};
+    static const char *const none[] = {"later",   "two",      "either", "given",  "result",
+                                       "foreign", "foreign2", "local",  "pair",   "other",
+                                       "looped",  "closed",   "kind",   "unsure", "unknown"};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(game) / sizeof(game[0]); i++) {
+        int edge = ts_calls_to(s, project, game[i], "dao.game.GameDao.get", NULL);
+        int wrong = ts_calls_to(s, project, game[i], "dao.game.TeamDao.get", NULL);
+        printf("  py made field (%s): %s=%d wrong=%d\n", label, game[i], edge, wrong);
+        bad += edge != 1 || wrong != 0;
+    }
+    for (size_t i = 0; i < sizeof(team) / sizeof(team[0]); i++) {
+        int edge = ts_calls_to(s, project, team[i], "dao.game.TeamDao.get", NULL);
+        int wrong = ts_calls_to(s, project, team[i], "dao.game.GameDao.get", NULL);
+        printf("  py made field (%s): %s=%d wrong=%d\n", label, team[i], edge, wrong);
+        bad += edge != 1 || wrong != 0;
+    }
+    for (size_t i = 0; i < sizeof(none) / sizeof(none[0]); i++) {
+        int wrong = ts_calls_to(s, project, none[i], ".get", NULL);
+        printf("  py made field (%s): %s wrong=%d\n", label, none[i], wrong);
+        bad += wrong != 0;
+    }
+    /* Two classes of one name: never the one that the import does not mean. */
+    int other = ts_calls_to(s, project, "mail", "core.mail.MailDao.get", NULL);
+    printf("  py made field (%s): mail wrong=%d\n", label, other);
+    return bad + (other != 0);
+}
+
+TEST(type_scope_python_field_made_in_init) {
+    return ts_twins("pymade", py_made_files, CBM_LANG_PYTHON, py_made_check);
+}
+
 /* Python: `Box[int]` is a value of the project's class Box, as a parameter, a
  * field and a result, and `Box[int]()` makes one. */
 static const ts_file_t py_generic_files[] = {
@@ -3481,6 +3710,57 @@ TEST(type_scope_incremental_python_body_edits) {
     PASS();
 }
 
+/* Only the file of the field is edited: its class changes, then is no longer
+ * certain. The caller's edges follow as in a full index. */
+static int py_made_game(cbm_store_t *s, const char *project, const char *label) {
+    int edge = ts_calls_to(s, project, "run", "dao.game.GameDao.get", NULL);
+    printf("  py made field edit (%s): GameDao=%d\n", label, edge);
+    return edge != 1;
+}
+
+static int py_made_team(cbm_store_t *s, const char *project, const char *label) {
+    int edge = ts_calls_to(s, project, "run", "dao.game.TeamDao.get", NULL);
+    printf("  py made field edit (%s): TeamDao=%d\n", label, edge);
+    return edge != 1;
+}
+
+static int py_made_none(cbm_store_t *s, const char *project, const char *label) {
+    int edge = ts_calls_to(s, project, "run", ".get", NULL);
+    printf("  py made field edit (%s): any=%d\n", label, edge);
+    return edge != 0;
+}
+
+TEST(type_scope_incremental_python_field_made_in_init) {
+#define PY_MADE_HOLDER(body)                                                            \
+    "from dao.game import GameDao, TeamDao\n\n\nclass Holder:\n    def __init__(self, " \
+    "given):\n" body
+    const ts_file_t files[] = {
+        {"dao/__init__.py", ""},
+        {"dao/game.py", "class GameDao:\n    def get(self):\n        return 1\n\n\n"
+                        "class TeamDao:\n    def get(self):\n        return 2\n"},
+        {"dao/holder.py", PY_MADE_HOLDER("        self.game = GameDao()\n")},
+        {"use.py", "from dao.holder import Holder\n\n\ndef run(h: Holder):\n    h.game.get()\n"},
+        {NULL, NULL}};
+    const ts_file_t team[] = {{"dao/holder.py", PY_MADE_HOLDER("        self.game = TeamDao()\n")},
+                              {NULL, NULL}};
+    const ts_file_t given[] = {{"dao/holder.py", PY_MADE_HOLDER("        self.game = given\n")},
+                               {NULL, NULL}};
+#undef PY_MADE_HOLDER
+    for (int pad = 0; pad <= 60; pad += 60) {
+        ts_incr_result_t r = ts_incremental_checked(files, CBM_LANG_PYTHON, pad, team,
+                                                    "py made other", py_made_game, py_made_team);
+        ASSERT_TRUE(r.same_graph);
+        ASSERT_EQ(r.before_bad, 0);
+        ASSERT_EQ(r.after_bad, 0);
+        r = ts_incremental_checked(files, CBM_LANG_PYTHON, pad, given, "py made unknown",
+                                   py_made_game, py_made_none);
+        ASSERT_TRUE(r.same_graph);
+        ASSERT_EQ(r.before_bad, 0);
+        ASSERT_EQ(r.after_bad, 0);
+    }
+    PASS();
+}
+
 /* Finding 7, Python: the declaring module's name changes from an alias to a
  * class (and a class to a function), a caller two imports away. */
 TEST(type_scope_incremental_python_declaring_change_matches_full) {
@@ -3626,6 +3906,7 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_python_rebound_module_variables);
     RUN_TEST(type_scope_python_library_type_argument);
     RUN_TEST(type_scope_python_wrapper_imported_for_types_only);
+    RUN_TEST(type_scope_python_field_made_in_init);
     RUN_TEST(type_scope_python_generic_class);
     RUN_TEST(type_scope_python_class_or_its_base);
     RUN_TEST(type_scope_python_element_is_no_generic_class);
@@ -3671,5 +3952,6 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_incremental_type_shape_changes_match_full);
     RUN_TEST(type_scope_incremental_other_def_edit_stays_a_repair);
     RUN_TEST(type_scope_incremental_python_body_edits);
+    RUN_TEST(type_scope_incremental_python_field_made_in_init);
     RUN_TEST(type_scope_incremental_python_declaring_change_matches_full);
 }
