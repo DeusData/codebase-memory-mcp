@@ -53679,13 +53679,13 @@ TEST(incremental_routes_python_grpc_import_forms) {
     /* Without an __init__.py the client beside the module knows its own folder only. */
     static const char KEY[] = "__grpc__shop.gen.cart_pb2_grpc.CartService/GetCart";
     static const char SHORT_KEY[] = "__grpc__gen.cart_pb2_grpc.CartService/GetCart";
-    enum { RELATIVE, ALIASED, BESIDE, TWO_DOTS, PLAIN };
+    enum { ONE_DOT, ALIASED, BESIDE, TWO_DOTS, PLAIN };
     enum { INIT, NO_INIT, GENERATED, INIT_ADDED };
     static const struct {
         int root, form, kind;
-    } cases[] = {{1, RELATIVE, INIT},      {2, ALIASED, INIT},    {0, BESIDE, INIT},
-                 {1, TWO_DOTS, INIT},      {1, PLAIN, INIT},      {2, RELATIVE, NO_INIT},
-                 {0, RELATIVE, GENERATED}, {1, PLAIN, GENERATED}, {1, BESIDE, INIT_ADDED}};
+    } cases[] = {{1, ONE_DOT, INIT},      {2, ALIASED, INIT},    {0, BESIDE, INIT},
+                 {1, TWO_DOTS, INIT},     {1, PLAIN, INIT},      {2, ONE_DOT, NO_INIT},
+                 {0, ONE_DOT, GENERATED}, {1, PLAIN, GENERATED}, {1, BESIDE, INIT_ADDED}};
     int wrong = 0;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         const char *root = roots[cases[i].root];
