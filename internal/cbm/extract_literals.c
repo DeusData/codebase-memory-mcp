@@ -179,10 +179,10 @@ static TSNode lit_statement(TSNode node) {
     return node;
 }
 
-/* `namespace N` and the older `module N`, but not `declare module 'name'`. */
+/* `namespace N` and the older `module N`; `declare module 'name'` has a name in quotes, which
+ * no type can name. */
 static bool lit_is_namespace(TSNode node) {
-    return lit_kind(node, "internal_module") ||
-           (lit_kind(node, "module") && !lit_kind(lit_field(node, "name"), "string"));
+    return lit_kind(node, "internal_module") || lit_kind(node, "module");
 }
 
 static bool lit_declare_statement(CBMExtractCtx *ctx, CBMLiteralScopes *s, int scope, TSNode node) {

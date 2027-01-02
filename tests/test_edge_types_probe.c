@@ -1166,8 +1166,11 @@ TEST(override_ts_literal_type_is_hidden) {
                      "function g() { const a: Store = " ET_SAVE "; }\n"},
         {"ambient.ts", "declare module 'ext' { interface Store { save(): void } }\n"
                        "const a: Store = " ET_SAVE ";\n"},
-        {"renaming.ts", "import * as L from './store';\n"
+        {"renaming.ts", "import * as L from './store';\nimport { Store } from './store';\n"
                         "namespace N { import Store = L.Absent; const a: Store = " ET_SAVE "; }\n"},
+        {"both.ts", "function f() {\n  interface Two { save(): void }\n  const a: Two = " ET_SAVE
+                    ";\n}\nfunction g() {\n  interface Two { load(): void; save(): void }\n"
+                    "  const a: Two = " ET_SAVE ";\n}\n"},
         {"own.ts", ET_TYPES "function f() {\n  interface Store { save(): void }\n"
                             "  const a: Store = " ET_SAVE ";\n}\n"},
         {"space.ts", ET_TYPES "namespace N {\n  export interface Store { save(): void }\n"
@@ -1185,6 +1188,7 @@ TEST(override_ts_literal_type_is_hidden) {
          ET_TYPES "function f(): Store { type Store = string; return " ET_SAVE "; }\n"},
     };
     static const EtLink want[] = {
+        {"both.ts", "save", "both.ts", "save"}, /* one node for both: one of them has its edge */
         {"own.ts", "save", "own.ts", "save"},      {"space.ts", "save", "space.ts", "save"},
         {"reach.ts", "save", "reach.ts", "save"},  {"reach.ts", "save", "reach.ts", "save"},
         {"page.vue", "save", "store.ts", "save"},  {"page.vue", "load", "page.vue", "load"},
