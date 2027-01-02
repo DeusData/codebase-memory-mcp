@@ -3440,6 +3440,9 @@ TEST(tool_search_graph_empty_hint_describes_combined_filters_issue1366) {
          false},
         {"\"label\":\"Function\",\"name_pattern\":\"^entry$\",\"max_degree\":0", 0, filtered_hint,
          false},
+        /* An empty relationship is no filter, like the empty patterns. */
+        {"\"label\":\"Function\",\"name_pattern\":\"^entry$\",\"relationship\":\"\"", 1, NULL,
+         false},
         /* entry calls target. Only entry has no incoming links. */
         {"\"max_in_degree\":0", 1, NULL, false},
         {"\"min_degree\":1,\"min_in_degree\":0,\"max_in_degree\":0", 1, NULL, false},
@@ -18877,6 +18880,7 @@ TEST(search_code_file_pattern_matches_repo_relative_path_issue2836) {
         {"src/cli/", "\"total_grep_matches\":1", false},  /* no wildcard: substring */
         {"watcher.c", "\"total_grep_matches\":1", false}, /* basename unchanged */
         {"*.c", "\"total_grep_matches\":2", false},
+        {"", "\"total_grep_matches\":2", false}, /* empty: no filter */
         {"lib/*.c", "\"total_grep_matches\":0", true},
     };
     bool ok = true;

@@ -5898,6 +5898,10 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     char *qn_pattern = cbm_mcp_get_string_arg(args, "qn_pattern");
     char *file_pattern = cbm_mcp_get_string_arg(args, "file_pattern");
     char *relationship = cbm_mcp_get_string_arg(args, "relationship");
+    if (relationship && !relationship[0]) {
+        /* Empty is no filter, as for the patterns above: no edge has an empty type. */
+        safe_free(relationship); /* leaves NULL */
+    }
     bool exclude_entry_points = cbm_mcp_get_bool_arg(args, "exclude_entry_points");
     bool include_connected = cbm_mcp_get_bool_arg(args, "include_connected");
     bool prefer_definitions = cbm_mcp_get_bool_arg(args, "prefer_definitions");
@@ -22155,6 +22159,11 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
     char *pattern = cbm_mcp_get_string_arg(args, "pattern");
     char *project = get_project_arg(args);
     char *file_pattern = cbm_mcp_get_string_arg(args, "file_pattern");
+    if (file_pattern && !file_pattern[0]) {
+        /* An empty glob is no filter, as in search_graph and for path_filter:
+         * matched literally it names no file, and every search finds nothing. */
+        safe_free(file_pattern); /* leaves NULL */
+    }
     char *path_filter = cbm_mcp_get_string_arg(args, "path_filter");
     char *mode_str = cbm_mcp_get_string_arg(args, "mode");
     int legacy_limit = cbm_mcp_get_int_arg(args, "limit", MCP_DEFAULT_LIMIT);
