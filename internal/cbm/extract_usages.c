@@ -1991,6 +1991,7 @@ static bool lexical_identifier_case_insensitive(CBMLanguage language) {
     case CBM_LANG_COBOL:
     case CBM_LANG_VHDL:
     case CBM_LANG_VB6:
+    case CBM_LANG_VISUALBASIC:
         return true;
     default:
         return false;
@@ -2723,9 +2724,48 @@ static void append_lexical_binding(WalkState *state, uint32_t scope_id, uint32_t
     binding->hides_reads = hides_reads;
     binding->hides_members = hides_members;
     binding->names_no_definition = false;
+    binding->names_local_value = false;
+    binding->names_definition = false;
     binding->js_name_byte = 0;
     binding->js_local_target = false;
     binding->js_loader = false;
+}
+
+/* Fortran: whether the declaration of `node` gives it dimensions, on the name
+ * (`integer :: level(3)`) or on the whole statement (`integer, dimension(3) ::
+ * level`). Without any, `INTEGER TAX` may just as well state the result type of
+ * an external function, and `TAX(I)` calls it. */
+static bool fortran_declares_array(CBMExtractCtx *ctx, TSNode node) {
+    TSNode declarator = ts_node_parent(node);
+    if (ts_node_is_null(declarator)) {
+        return false;
+    }
+    if (strcmp(ts_node_type(declarator), "sized_declarator") == 0) {
+        /* `level(n)`: the name comes first, `n` is a read */
+        return ts_node_eq(ts_node_named_child(declarator, 0), node);
+    }
+    TSNode declaration = node;
+    enum { FORTRAN_DECLARATOR_DEPTH = 4 };
+    for (int depth = 0; depth < FORTRAN_DECLARATOR_DEPTH && !ts_node_is_null(declaration) &&
+                        strcmp(ts_node_type(declaration), "variable_declaration") != 0;
+         depth++) {
+        declaration = ts_node_parent(declaration);
+    }
+    if (ts_node_is_null(declaration) ||
+        strcmp(ts_node_type(declaration), "variable_declaration") != 0) {
+        return false;
+    }
+    uint32_t count = ts_node_named_child_count(declaration);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode child = ts_node_named_child(declaration, i);
+        if (strcmp(ts_node_type(child), "type_qualifier") == 0) {
+            const char *text = cbm_node_text(ctx->arena, child, ctx->source);
+            if (text && strncasecmp(text, "dimension", sizeof("dimension") - 1) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode node,
@@ -2890,6 +2930,18 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
     append_lexical_binding(state, scope_id,
                            whole_scope ? scope->start_byte : ts_node_end_byte(node), active_end,
                            name, hides_reads, hides_members);
+    if (state->lexical_binding_count > count_before &&
+        cbm_lang_indexes_with_parens(ctx->language)) {
+        CBMLexicalBinding *binding = &state->lexical_bindings[count_before];
+        binding->names_definition =
+            import_binding || !ts_node_is_null(function_declaration) ||
+            (!ts_node_is_null(class_declaration) &&
+             /* Ada lists its variables among the class kinds */
+             strcmp(ts_node_type(class_declaration), "object_declaration") != 0);
+        binding->names_local_value =
+            !binding->names_definition &&
+            (ctx->language != CBM_LANG_FORTRAN || fortran_declares_array(ctx, node));
+    }
     if (state->lexical_binding_count > count_before && js_family_language(ctx->language)) {
         CBMLexicalBinding *binding = &state->lexical_bindings[count_before];
         binding->js_name_byte = ts_node_start_byte(node) + 1;
@@ -3759,10 +3811,46 @@ static void dart_finalize_call_bindings(CBMExtractCtx *ctx, WalkState *state) {
     }
 }
 
+/* Languages that index with parentheses: whether the nearest scope that binds
+ * `name` at `position` binds it to a variable or a parameter. A nested function
+ * or an import of that name is a target, so the call keeps its edge. VB6 has
+ * neither and is answered by paren_index_locally_bound. */
+static bool paren_index_names_value(CBMExtractCtx *ctx, WalkState *state, const char *name,
+                                    uint32_t position) {
+    const char *key = lexical_binding_key(ctx, state, name);
+    uint32_t scope_id = key ? lexical_scope_at(state, position) : 0;
+    int remaining = state->lexical_scope_count;
+    while (scope_id != 0 && remaining-- > 0) {
+        const CBMLexicalScope *scope = usage_lexical_scope(state, scope_id);
+        if (!scope || scope->kind == CBM_LEXICAL_SCOPE_MODULE) {
+            return false;
+        }
+        bool value = false;
+        for (int b = lexical_binding_lower_bound(state, scope_id, key);
+             b < state->lexical_binding_count; b++) {
+            const CBMLexicalBinding *binding = &state->lexical_bindings[b];
+            if (binding->scope_id != scope_id || strcmp(binding->name, key) != 0) {
+                break;
+            }
+            if (binding->names_definition) {
+                return false;
+            }
+            uint32_t end = binding->active_end ? binding->active_end : scope->end_byte;
+            value = value || (binding->names_local_value && binding->active_start <= position &&
+                              position < end);
+        }
+        if (value) {
+            return true;
+        }
+        scope_id = scope->lookup_parent_id;
+    }
+    return false;
+}
+
 /* VB6: whether a local or a parameter of the enclosing procedure binds `name`
  * at `position` (a module-level declaration does not). */
-static bool vb6_locally_bound(CBMExtractCtx *ctx, WalkState *state, const char *name,
-                              uint32_t position) {
+static bool paren_index_locally_bound(CBMExtractCtx *ctx, WalkState *state, const char *name,
+                                      uint32_t position) {
     const char *key = lexical_binding_key(ctx, state, name);
     if (!key) {
         return false;
@@ -3780,8 +3868,8 @@ static bool vb6_locally_bound(CBMExtractCtx *ctx, WalkState *state, const char *
  * (`Load = x` in Function Load) is its return value: no local binds it, so
  * that write is left as it was. When binding tracking failed nothing is
  * flagged: the resolver then answers as before. */
-static void vb6_flag_local_bindings(CBMExtractCtx *ctx, WalkState *state) {
-    if (ctx->language != CBM_LANG_VB6 || state->lexical_binding_tracking_failed) {
+static void flag_paren_index_bindings(CBMExtractCtx *ctx, WalkState *state) {
+    if (!cbm_lang_indexes_with_parens(ctx->language) || state->lexical_binding_tracking_failed) {
         return;
     }
     for (int i = state->call_start_index; i < ctx->result->calls.count; i++) {
@@ -3789,13 +3877,19 @@ static void vb6_flag_local_bindings(CBMExtractCtx *ctx, WalkState *state) {
         const char *name = call->callee_name;
         if (name && name[0] && !strchr(name, '.') && call->site_end_byte != 0) {
             call->callee_is_locally_bound =
-                vb6_locally_bound(ctx, state, name, call->site_start_byte);
+                ctx->language == CBM_LANG_VB6
+                    ? paren_index_locally_bound(ctx, state, name, call->site_start_byte)
+                    : paren_index_names_value(ctx, state, name, call->site_start_byte);
         }
+    }
+    if (ctx->language != CBM_LANG_VB6) {
+        return;
     }
     for (int i = 0; i < ctx->result->rw.count; i++) {
         CBMReadWrite *rw = &ctx->result->rw.items[i];
         if (rw->var_name && rw->var_name[0] && !rw->is_member_access && rw->site_start_byte != 0) {
-            rw->local_shadow = vb6_locally_bound(ctx, state, rw->var_name, rw->site_start_byte);
+            rw->local_shadow =
+                paren_index_locally_bound(ctx, state, rw->var_name, rw->site_start_byte);
         }
     }
 }
@@ -3843,7 +3937,7 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
     }
 
     dart_finalize_call_bindings(ctx, state);
-    vb6_flag_local_bindings(ctx, state);
+    flag_paren_index_bindings(ctx, state);
 
     /* Allocation failure must never widen textual fallback. Exact semantic
      * occurrence proof still runs first, but every unproven value fails closed

@@ -1792,6 +1792,217 @@ TEST(probe_wolfram_no_type_nodes) {
  * SUITE wiring
  * ══════════════════════════════════════════════════════════════════ */
 
+/* ══════════════════════════════════════════════════════════════════
+ * Calls between named functions
+ * ══════════════════════════════════════════════════════════════════ */
+
+typedef struct {
+    const char *caller;
+    const char *callee; /* the end of the target's qualified name */
+    int want;
+} GpdCall;
+
+static bool gpd_ends_with(const char *text, const char *end) {
+    size_t n = text ? strlen(text) : 0;
+    size_t m = strlen(end);
+    return n >= m && strcmp(text + n - m, end) == 0;
+}
+
+static int gpd_count_calls(cbm_store_t *store, const char *project, const GpdCall *call) {
+    cbm_edge_t *edges = NULL;
+    int count = 0;
+    int found = 0;
+    if (cbm_store_find_edges_by_type(store, project, "CALLS", &edges, &count) != CBM_STORE_OK) {
+        return -1;
+    }
+    for (int i = 0; i < count; i++) {
+        cbm_node_t from = {0};
+        cbm_node_t to = {0};
+        if (cbm_store_find_node_by_id(store, edges[i].source_id, &from) == CBM_STORE_OK) {
+            if (cbm_store_find_node_by_id(store, edges[i].target_id, &to) == CBM_STORE_OK) {
+                found += from.name && strcmp(from.name, call->caller) == 0 &&
+                         gpd_ends_with(to.qualified_name, call->callee);
+                cbm_node_free_fields(&to);
+            }
+            cbm_node_free_fields(&from);
+        }
+    }
+    cbm_store_free_edges(edges, count);
+    return found;
+}
+
+/* 0 when every call is there as often as wanted; prints the ones that are not. */
+static int gpd_wrong_calls(const GpdFile *files, int nfiles, const GpdCall *calls, int ncalls) {
+    GpdProj lp;
+    cbm_store_t *store = gpd_index_files(&lp, files, nfiles);
+    int wrong = store ? 0 : 1;
+    for (int i = 0; store && i < ncalls; i++) {
+        int got = gpd_count_calls(store, lp.project, &calls[i]);
+        if (got != calls[i].want) {
+            printf("    %s: %s -> %s: %d, want %d\n", files[0].name, calls[i].caller,
+                   calls[i].callee, got, calls[i].want);
+            wrong++;
+        }
+    }
+    gpd_cleanup(&lp, store);
+    return wrong;
+}
+
+#define GPD_COUNT(array) ((int)(sizeof(array) / sizeof((array)[0])))
+#define GPD_ASSERT_CALLS(files, calls) \
+    ASSERT_EQ(gpd_wrong_calls(files, GPD_COUNT(files), calls, GPD_COUNT(calls)), 0)
+
+/* VB.NET: `level(i)` reads the local array, whatever the case it is written in. */
+TEST(probe_vbnet_local_array_is_no_call) {
+    const GpdFile files[] = {
+        {"m.vb",
+         "Public Module M\n"
+         "    Public Function level(x As Integer) As Integer\n"
+         "        Return x\n"
+         "    End Function\n"
+         "    Public Function reads(i As Integer) As Integer\n"
+         "        Dim level() As Integer = {1, 2, 3}\n"
+         "        Return Level(i)\n"
+         "    End Function\n"
+         "    Public Function takes(level() As Integer) As Integer\n"
+         "        Return level(0)\n"
+         "    End Function\n"
+         "    Public Function calls(x As Integer) As Integer\n"
+         "        Return level(x)\n"
+         "    End Function\n"
+         "End Module\n"},
+    };
+    const GpdCall calls[] = {
+        {"reads", ".level", 0},
+        {"takes", ".level", 0},
+        {"calls", ".level", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* MATLAB: a variable is indexed as a function is called. */
+TEST(probe_matlab_local_array_is_no_call) {
+    const GpdFile files[] = {
+        {"m.m",
+         "function y = calls(x)\n"
+         "    y = level(x);\n"
+         "end\n"
+         "function y = reads(i)\n"
+         "    level = [1 2 3];\n"
+         "    y = level(i);\n"
+         "end\n"
+         "function y = takes(level)\n"
+         "    y = level(1);\n"
+         "end\n"
+         "function y = level(x)\n"
+         "    y = x + 1;\n"
+         "end\n"},
+    };
+    const GpdCall calls[] = {
+        {"reads", ".level", 0},
+        {"takes", ".level", 0},
+        {"calls", ".level", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Scala: `level(i)` on a val is an apply of the val; a local def is a function. */
+TEST(probe_scala_local_value_is_no_call) {
+    const GpdFile files[] = {
+        {"Lib.scala",
+         "package app\n"
+         "object Lib {\n"
+         "  def level(x: Int): Int = {\n"
+         "    x + 1\n"
+         "  }\n"
+         "}\n"},
+        {"Main.scala",
+         "package app\n"
+         "import app.Lib._\n"
+         "object Main {\n"
+         "  def reads(i: Int): Int = {\n"
+         "    val level = Array(1, 2, 3)\n"
+         "    level(i)\n"
+         "  }\n"
+         "  def calls(x: Int): Int = {\n"
+         "    level(x)\n"
+         "  }\n"
+         "}\n"},
+    };
+    const GpdCall calls[] = {
+        {"reads", ".level", 0},
+        {"calls", ".level", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Ada: an array component and a function call are written alike. */
+TEST(probe_ada_local_array_is_no_call) {
+    const GpdFile files[] = {
+        {"m.adb",
+         "package body M is\n"
+         "   function level (x : Integer) return Integer is\n"
+         "   begin\n"
+         "      return x + 1;\n"
+         "   end level;\n"
+         "   function reads (i : Integer) return Integer is\n"
+         "      level : array (1 .. 3) of Integer := (1, 2, 3);\n"
+         "   begin\n"
+         "      return level (i);\n"
+         "   end reads;\n"
+         "   function calls (x : Integer) return Integer is\n"
+         "   begin\n"
+         "      return level (x);\n"
+         "   end calls;\n"
+         "end M;\n"},
+    };
+    const GpdCall calls[] = {
+        {"reads", ".level", 0},
+        {"calls", ".level", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Fortran: a declaration with dimensions makes an array. One without them may state the
+ * type of an external function, which `level(i)` then calls. */
+TEST(probe_fortran_local_array_is_no_call) {
+    const GpdFile files[] = {
+        {"m.f90",
+         "integer function level(x)\n"
+         "    integer, intent(in) :: x\n"
+         "    level = x + 1\n"
+         "end function level\n"
+         "integer function reads(i)\n"
+         "    integer, intent(in) :: i\n"
+         "    integer :: LEVEL(3)\n"
+         "    LEVEL = 1\n"
+         "    reads = level(i)\n"
+         "end function reads\n"
+         "integer function attribute(i)\n"
+         "    integer, intent(in) :: i\n"
+         "    integer, dimension(3) :: level\n"
+         "    level = 1\n"
+         "    attribute = level(i)\n"
+         "end function attribute\n"
+         "integer function typed(i)\n"
+         "    integer, intent(in) :: i\n"
+         "    integer :: level\n"
+         "    typed = level(i)\n"
+         "end function typed\n"},
+    };
+    const GpdCall calls[] = {
+        {"reads", ".level", 0},
+        {"attribute", ".level", 0},
+        {"typed", ".level", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
 SUITE(grammar_probe_d) {
     /* Agda (.agda) */
     RUN_TEST(probe_agda_function);
@@ -1917,4 +2128,10 @@ SUITE(grammar_probe_d) {
     RUN_TEST(probe_wolfram_set_definition);
     RUN_TEST(probe_wolfram_get_import);
     RUN_TEST(probe_wolfram_no_type_nodes);
+
+    RUN_TEST(probe_vbnet_local_array_is_no_call);
+    RUN_TEST(probe_matlab_local_array_is_no_call);
+    RUN_TEST(probe_scala_local_value_is_no_call);
+    RUN_TEST(probe_ada_local_array_is_no_call);
+    RUN_TEST(probe_fortran_local_array_is_no_call);
 }
