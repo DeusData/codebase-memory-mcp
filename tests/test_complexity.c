@@ -2227,6 +2227,51 @@ TEST(complexity_flat_preceding_label_is_linear) {
     PASS();
 }
 
+/* Go structs whose tags name environment variables (extract_go_env_tags.c): a chain of
+ * structs looked each field's type, each struct's definition and its parent up by going
+ * through the file, and a wide struct its fields from the first one on. */
+static const char CX_GO_ENV_HEAD[] = "package config\n\nimport \"github.com/caarlos0/env/v11\"\n\n";
+
+static const char *cx_line_go_env_struct(char *out, size_t cap, int i) {
+    snprintf(out, cap, "type S%d struct { Next *S%d; DB sql.DB; A string `env:\"A_%d\"` }\n", i,
+             i + 1, i);
+    return out;
+}
+static const char *cx_line_go_env_field(char *out, size_t cap, int i) {
+    snprintf(out, cap, "\tF%d sql.Value `env:\"A_%d\"`\n", i, i);
+    return out;
+}
+static const char *cx_line_go_env_local(char *out, size_t cap, int i) {
+    snprintf(out, cap, "func F%d() { var c struct { A string `env:\"A_%d\"` }; env.Parse(&c) }\n",
+             i, i);
+    return out;
+}
+TEST(complexity_go_env_tags_are_linear) {
+    char wide_head[CBM_SZ_256];
+    snprintf(wide_head, sizeof(wide_head), "%stype Config struct {\n", CX_GO_ENV_HEAD);
+    const struct {
+        const char *head;
+        CxLineFn line;
+        const char *tail;
+    } shapes[] = {
+        {CX_GO_ENV_HEAD, cx_line_go_env_struct, ""},
+        {wide_head, cx_line_go_env_field, "}\n"},
+        {CX_GO_ENV_HEAD, cx_line_go_env_local, ""},
+    };
+    static const cbm_resolve_stat_t stats[] = {CBM_RESOLVE_STAT_LOOKUP_PROBES,
+                                               CBM_RESOLVE_STAT_SYNTAX_CHILD_STEPS};
+    for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
+        for (size_t j = 0; j < sizeof(stats) / sizeof(stats[0]); j++) {
+            uint64_t base = 0;
+            double ratio = cx_extract_ratio(CBM_LANG_GO, "config.go", shapes[i].head,
+                                            shapes[i].line, shapes[i].tail, stats[j], &base);
+            ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+            ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+        }
+    }
+    PASS();
+}
+
 /* Nested declarations: each identifier's usage classifiers climb towards the root, and
  * Kotlin's grammar gives them little to stop at, so depth d cost d per identifier. */
 enum { CX_NEST_DEPTH = 400 };
@@ -3304,6 +3349,7 @@ SUITE(complexity_b) {
     RUN_TEST(complexity_python_nested_class_base_lookup_is_linear);
     RUN_TEST(complexity_python_import_map_of_one_outside_package_is_linear);
     RUN_TEST(complexity_python_pass_wide_from_import_is_linear);
+    RUN_TEST(complexity_go_env_tags_are_linear);
     RUN_TEST(complexity_go_import_uses_are_linear);
     RUN_TEST(complexity_go_pass_registration_is_linear);
     RUN_TEST(complexity_go_generic_registration_is_linear);

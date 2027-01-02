@@ -118,8 +118,7 @@ static const char *extract_env_key_from_member(CBMExtractCtx *ctx, TSNode node,
     return NULL;
 }
 
-// Check if an env key name looks like an environment variable (uppercase + underscores).
-static bool is_env_var_name(const char *s) {
+bool cbm_env_key_valid(const char *s) {
     if (!s || strlen(s) < MIN_ENV_NAME_LEN) {
         return false;
     }
@@ -155,7 +154,7 @@ static void walk_env_accesses(CBMExtractCtx *ctx, TSNode root, const CBMLangSpec
             env_key = extract_env_key_from_member(ctx, node, spec);
         }
 
-        if (env_key && env_key[0] && is_env_var_name(env_key)) {
+        if (env_key && env_key[0] && cbm_env_key_valid(env_key)) {
             CBMEnvAccess ea;
             ea.env_key = env_key;
             ea.enclosing_func_qn = cbm_enclosing_func_qn_cached(ctx, node);
@@ -202,7 +201,7 @@ void handle_env_accesses(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spe
         env_key = extract_env_key_from_member(ctx, node, spec);
     }
 
-    if (env_key && env_key[0] && is_env_var_name(env_key)) {
+    if (env_key && env_key[0] && cbm_env_key_valid(env_key)) {
         CBMEnvAccess ea;
         ea.env_key = env_key;
         ea.enclosing_func_qn = state->enclosing_func_qn;

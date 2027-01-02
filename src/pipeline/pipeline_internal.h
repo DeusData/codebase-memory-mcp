@@ -3051,8 +3051,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      member belongs to that member (extract_unified.c). An index built before
  *      names the last member of that name, or the file, as the caller, so it
  *      rebuilds once on upgrade.
+ * 106: Go: the variables a struct's `env` (caarlos0/env) and `envconfig`
+ *      (kelseyhightower/envconfig) tags name are read by that struct
+ *      (extract_go_env_tags.c). An index built before lacks these CONFIGURES
+ *      edges for its unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 105 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 106 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
