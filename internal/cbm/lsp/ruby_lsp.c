@@ -1460,6 +1460,43 @@ static void ruby_unbind_assignment_list(RubyLSPContext *ctx, TSNode lhs) {
     }
 }
 
+/* Rebind every local a pattern binds to UNKNOWN: `in Integer => a`, the
+ * `{name:}` shorthand, `{k: b, **opts}`, `[a, *rest]`, `[*, a, *post]`, in
+ * `case/in`, `expr => pattern` and `expr in pattern`. Pinned names (`^a`,
+ * `^(expr)`) are reads, not bindings. */
+static void ruby_unbind_pattern(RubyLSPContext *ctx, TSNode pat) {
+    if (ts_node_is_null(pat))
+        return;
+    const char *k = ts_node_type(pat);
+    if (strcmp(k, "identifier") == 0) {
+        char *nm = ruby_node_text(ctx, pat);
+        if (nm && nm[0])
+            ruby_scope_assign(ctx, nm, cbm_type_unknown());
+        return;
+    }
+    if (strcmp(k, "variable_reference_pattern") == 0 ||
+        strcmp(k, "expression_reference_pattern") == 0)
+        return;
+    if (strcmp(k, "keyword_pattern") == 0) {
+        TSNode value = ts_node_child_by_field_name(pat, "value", 5);
+        if (!ts_node_is_null(value)) {
+            ruby_unbind_pattern(ctx, value);
+            return;
+        }
+        /* `{name:}` binds the local `name`. */
+        TSNode key = ts_node_child_by_field_name(pat, "key", 3);
+        if (!ts_node_is_null(key) && strcmp(ts_node_type(key), "hash_key_symbol") == 0) {
+            char *nm = ruby_node_text(ctx, key);
+            if (nm && nm[0])
+                ruby_scope_assign(ctx, nm, cbm_type_unknown());
+        }
+        return;
+    }
+    uint32_t nc = ts_node_named_child_count(pat);
+    for (uint32_t i = 0; i < nc; i++)
+        ruby_unbind_pattern(ctx, ts_node_named_child(pat, i));
+}
+
 /* ── assignment observer (scope binding) ────────────────────────── */
 
 static void ruby_process_assignment(RubyLSPContext *ctx, TSNode assign) {
@@ -1640,6 +1677,15 @@ static void ruby_resolve_calls_in_node_inner(RubyLSPContext *ctx, TSNode node) {
         ruby_process_assignment(ctx, node);
     else if (strcmp(k, "operator_assignment") == 0)
         ruby_process_operator_assignment(ctx, node);
+    else if (strcmp(k, "for") == 0)
+        /* `for a in xs` rebinds `a` in the enclosing scope. */
+        ruby_unbind_assignment_list(ctx, ts_node_child_by_field_name(node, "pattern", 7));
+    else if (strcmp(k, "exception_variable") == 0)
+        /* `rescue Error => e` rebinds `e` to the rescued exception. */
+        ruby_unbind_assignment_list(ctx, ts_node_named_child(node, 0));
+    else if (strcmp(k, "in_clause") == 0 || strcmp(k, "match_pattern") == 0 ||
+             strcmp(k, "test_pattern") == 0)
+        ruby_unbind_pattern(ctx, ts_node_child_by_field_name(node, "pattern", 7));
 
     if (strcmp(k, "call") == 0) {
         TSNode meth = ts_node_child_by_field_name(node, "method", 6);
