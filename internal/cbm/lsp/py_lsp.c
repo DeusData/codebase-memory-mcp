@@ -2557,9 +2557,6 @@ static void py_overlay_register_field(PyLSPContext *ctx, const char *class_qn,
     ctx->field_overlay_count++;
 }
 
-/* Look up a field on a registered type. Walks alias / embedded chain
- * with the same depth cap as method lookup. Returns the field's type
- * or NULL if no match. */
 /* The type of a field that its class gives a value only, kept as "game()"
  * (pxc_field_items); unknown when that value is no project class. */
 static const CBMType *py_made_field_type(const CBMRegisteredType *rt, const char *field_name) {
@@ -2572,7 +2569,10 @@ static const CBMType *py_made_field_type(const CBMRegisteredType *rt, const char
     return NULL;
 }
 
-/* `rebound`: a class below gives the field a value of unknown type. That hides
+/* Look up a field on a registered type. Walks alias / embedded chain
+ * with the same depth cap as method lookup. Returns the field's type
+ * or NULL if no match.
+ * `rebound`: a class below gives the field a value of unknown type. That hides
  * the value a base gives it, but not the type a base declares. */
 static const CBMType *py_lookup_field_depth(PyLSPContext *ctx, const char *type_qn,
                                             const char *field_name, bool rebound, int depth) {
