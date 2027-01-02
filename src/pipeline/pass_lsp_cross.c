@@ -4861,6 +4861,11 @@ static char *pxc_occurrence_key(CBMArena *keys, const CBMResolvedCall *rc) {
                              rc->site_start_byte, rc->site_end_byte, (unsigned)rc->source_origin);
 }
 
+static bool pxc_can_replace(const CBMResolvedCall *row, bool (*stale)(const CBMResolvedCall *),
+                            const cbm_gbuf_t *graph) {
+    return stale(row) && (!graph || !cbm_gbuf_find_by_qn(graph, row->callee_qn));
+}
+
 /* #1555: the per-file pass sees only the file's own declarations, so a receiver
  * typed by another file (`val type: ProtoType`) is unknown there and
  * `type.hashCode()` gets the kotlin.Any placeholder. The cross pass types the
@@ -4883,28 +4888,33 @@ static char *pxc_occurrence_key(CBMArena *keys, const CBMResolvedCall *rc) {
  * that row, or the external one again, is then the only evidence.
  *
  * Drops the rows of `dst_calls` that `stale` accepts at an occurrence where
- * `src_out` has a row that `evidence` accepts. One hash pass per side keeps this
- * linear. */
-static void pxc_drop_superseded(CBMArena *keys, CBMResolvedCallArray *dst_calls,
-                                const CBMResolvedCallArray *src_out,
-                                bool (*stale)(const CBMResolvedCall *),
-                                bool (*evidence)(const CBMResolvedCall *)) {
+ * `src_out` has a row that `evidence` accepts. With a graph, only an indexed
+ * target can supersede an unindexed one. One hash pass per side keeps this linear. */
+static void pxc_drop_superseded_impl(CBMArena *keys, CBMResolvedCallArray *dst_calls,
+                                     const CBMResolvedCallArray *src_out,
+                                     bool (*stale)(const CBMResolvedCall *),
+                                     bool (*evidence)(const CBMResolvedCall *),
+                                     const cbm_gbuf_t *graph) {
     bool has_stale = false;
     for (int i = 0; i < dst_calls->count && !has_stale; i++) {
-        has_stale = stale(&dst_calls->items[i]);
+        has_stale = pxc_can_replace(&dst_calls->items[i], stale, graph);
+    }
+    if (!has_stale) {
+        return;
     }
     bool has_evidence = false;
     for (int j = 0; j < src_out->count && !has_evidence; j++) {
         has_evidence = evidence(&src_out->items[j]);
     }
-    if (!has_stale || !has_evidence) {
+    if (!has_evidence) {
         return;
     }
     CBMHashTable *resolved = cbm_ht_create((uint32_t)src_out->count + 1);
     for (int j = 0; j < src_out->count; j++) {
         const CBMResolvedCall *src = &src_out->items[j];
         if (!src->caller_qn || !src->callee_qn || !evidence(src) ||
-            src->site_end_byte <= src->site_start_byte) {
+            src->site_end_byte <= src->site_start_byte ||
+            (graph && !cbm_gbuf_find_by_qn(graph, src->callee_qn))) {
             continue;
         }
         char *k = pxc_occurrence_key(keys, src);
@@ -4915,7 +4925,7 @@ static void pxc_drop_superseded(CBMArena *keys, CBMResolvedCallArray *dst_calls,
     int kept = 0;
     for (int i = 0; i < dst_calls->count; i++) {
         const CBMResolvedCall *cur = &dst_calls->items[i];
-        if (stale(cur) && cur->caller_qn) {
+        if (pxc_can_replace(cur, stale, graph) && cur->caller_qn) {
             char *k = pxc_occurrence_key(keys, cur);
             if (k && cbm_ht_get(resolved, k)) {
                 continue;
@@ -4928,6 +4938,13 @@ static void pxc_drop_superseded(CBMArena *keys, CBMResolvedCallArray *dst_calls,
     }
     dst_calls->count = kept;
     cbm_ht_free(resolved);
+}
+
+static void pxc_drop_superseded(CBMArena *keys, CBMResolvedCallArray *dst_calls,
+                                const CBMResolvedCallArray *src_out,
+                                bool (*stale)(const CBMResolvedCall *),
+                                bool (*evidence)(const CBMResolvedCall *)) {
+    pxc_drop_superseded_impl(keys, dst_calls, src_out, stale, evidence, NULL);
 }
 
 static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_calls,
@@ -5803,6 +5820,16 @@ static CBMTypeRegistry *pxc_php_build_registry(CBMArena *arena, CBMLSPDef *defs,
     return r ? &r->reg : NULL;
 }
 
+/* A project LoggerInterface and the PSR seed can both answer log() at
+ * 0.95. Before the join, discard only the unindexed hit at that site. */
+static void pxc_php_drop_seeded_methods(const pxc_file_t *f, const pxc_walk_t *w) {
+    if (f->ctx && f->ctx->gbuf) {
+        pxc_drop_superseded_impl(w->scratch, &f->result->resolved_calls, w->out,
+                                 cbm_pipeline_php_inherited_method,
+                                 cbm_pipeline_php_inherited_method, f->ctx->gbuf);
+    }
+}
+
 static bool pxc_php_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     _Static_assert(offsetof(CBMPHPCrossRegistry, reg) == 0, "engine slot is the registry");
     CBMLSPDef *php_defs = f->all_defs;
@@ -5824,6 +5851,7 @@ static bool pxc_php_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
                                         php_def_count, f->imp_keys, f->imp_vals, f->imp_count,
                                         f->result->cached_tree, w->out, f->php_bindings);
     cbm_free(CBM_MEM_CLASS_EXTRACT, php_filtered);
+    pxc_php_drop_seeded_methods(f, w);
     return true;
 }
 
@@ -5831,6 +5859,7 @@ static bool pxc_php_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
     cbm_run_php_lsp_cross_with_bindings(w->scratch, f->source, f->source_len, f->module_qn, w->defs,
                                         w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
                                         f->result->cached_tree, w->out, f->php_bindings);
+    pxc_php_drop_seeded_methods(f, w);
     return true;
 }
 

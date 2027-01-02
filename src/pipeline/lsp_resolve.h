@@ -429,6 +429,14 @@ static inline bool cbm_pipeline_invocation_leaf_matches(const CBMResolvedCall *r
            call_leaf && strcmp(cbm_lsp_bare_segment(resolved->reason), call_leaf) == 0;
 }
 
+/* A bare PHP type can reach a seeded method by short name, e.g.
+ * LoggerInterface -> Psr.Log.LoggerInterface. A direct hit on the named
+ * receiver (php_method_typed) is not such a lookup. */
+static inline bool cbm_pipeline_php_inherited_method(const CBMResolvedCall *rc) {
+    return rc->strategy && strcmp(rc->strategy, "php_method_inherited") == 0 && rc->callee_qn &&
+           rc->confidence >= CBM_LSP_CONFIDENCE_FLOOR && rc->site_end_byte > rc->site_start_byte;
+}
+
 /* #606: a sub-floor `php_method_typed_unindexed` row still proves the receiver
  * is not a project class, so a weak short-name fallback must not bind it. A
  * project class with the same simple name keeps the fallback, since the PHP
