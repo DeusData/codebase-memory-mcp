@@ -5368,10 +5368,12 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     }
     /* The proxy buffer holds no edges, so only the patched staging graph can
      * tell a Process node no SPAWNS reaches any more (its last spawner was
-     * purged), an Image nothing builds on, builds or runs, or a file-less
-     * Route no caller or handler is left on. */
+     * purged), an Image nothing builds on, builds or runs, a Package no
+     * manifest depends on, or a file-less Route no caller or handler is left
+     * on. */
     if (cbm_delta_drop_unreferenced(staging, project, "Process", SH_PROCESS_EDGES) < 0 ||
         cbm_delta_drop_unreferenced(staging, project, "Image", DK_IMAGE_EDGES) < 0 ||
+        cbm_delta_drop_unreferenced(staging, project, "Package", DEP_PACKAGE_EDGES) < 0 ||
         cbm_delta_unlink_grpc_short_routes(staging, project) < 0 ||
         cbm_delta_drop_edgeless(staging, project, "Route") < 0 ||
         cbm_delta_link_grpc_short_routes(staging, project) < 0) {
@@ -6214,13 +6216,15 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     if (phase_rc == 0) {
         /* A Process node exists only as a SPAWNS target (pass_spawns.c,
          * pass_shell.c), an Image only through its DEPENDS_ON / USAGE edges
-         * (pass_docker.c); neither carries a file: when the last file naming
-         * one is gone, nothing else removes it -- a full index never makes
+         * (pass_docker.c), a Package only as a manifest's DEPENDS_ON target
+         * (pass_k8s.c); none carries a file: when the last file naming one is
+         * gone, nothing else removes it -- a full index never makes
          * it. Nor a file-less Route (a call site's, pass_calls.c,
          * pass_shell.c) without its last caller and handler. This buffer
          * holds the whole graph. */
         (void)cbm_gbuf_delete_unreferenced(existing, "Process", SH_PROCESS_EDGES);
         (void)cbm_gbuf_delete_unreferenced(existing, "Image", DK_IMAGE_EDGES);
+        (void)cbm_gbuf_delete_unreferenced(existing, "Package", DEP_PACKAGE_EDGES);
         cbm_pipeline_unlink_grpc_short_routes(existing);
         (void)cbm_gbuf_delete_edgeless(existing, "Route");
         phase_rc = run_postpasses(&ctx, changed_files, ci, project, true);

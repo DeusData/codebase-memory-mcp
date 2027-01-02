@@ -80,9 +80,9 @@ static bool ur_run(const char *repo, const char *db, cbm_incremental_route_t *ro
     return ok;
 }
 
-/* Every edge as "TYPE source>target", sorted, then their number. The
- * similarity passes are left out: they rank nearest neighbours, not
- * references. */
+/* Every edge as "TYPE source>target" and every Package node, sorted, then
+ * their number. The similarity passes are left out: they rank nearest
+ * neighbours, not references. */
 static bool ur_signature(const char *db_path, char *out, size_t n) {
     sqlite3 *db = NULL;
     if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
@@ -92,6 +92,7 @@ static bool ur_signature(const char *db_path, char *out, size_t n) {
     const char *sql = "SELECT e.type || ' ' || s.qualified_name || '>' || t.qualified_name "
                       "FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
                       "t.id=e.target_id WHERE e.type NOT IN ('SIMILAR_TO','SEMANTICALLY_RELATED') "
+                      "UNION ALL SELECT 'NODE ' || qualified_name FROM nodes WHERE label='Package' "
                       "ORDER BY 1";
     sqlite3_stmt *stmt = NULL;
     bool ok = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK;
@@ -1000,6 +1001,66 @@ TEST(update_repair_python_parallel) {
     PASS();
 }
 
+/* ── Dependency manifests: two of them share a package, which the edit takes
+ *    out of one. Its node and the other manifest's edge stay; the node of a
+ *    package no manifest names any more goes. Each of the three requirements
+ *    file names discovery knows has its dependencies. ─────────────── */
+
+static const ur_file_t req_files[] = {
+    {"requirements.txt", "flask==3.0\nshared==1.0\n"},
+    {"requirements-dev.txt", "pytest==8.0\nshared==1.0\n"},
+    {"requirements-test.txt", "coverage==7.0\n"},
+    {"app.py", "def main():\n    return 1\n"},
+};
+static const char *const req_wanted[] = {
+    "DEPENDS_ON urinc.requirements-dev.txt.__file__>urinc.__pypi_dep__.black\n"
+    "DEPENDS_ON urinc.requirements-test.txt.__file__>urinc.__pypi_dep__.coverage\n"
+    "DEPENDS_ON urinc.requirements.txt.__file__>urinc.__pypi_dep__.flask\n"
+    "DEPENDS_ON urinc.requirements.txt.__file__>urinc.__pypi_dep__.shared\n",
+    NULL};
+static const ur_case_t req_case = {req_files,
+                                   UR_COUNT(req_files),
+                                   "requirements-dev.txt",
+                                   "black==24.0\n",
+                                   "pad%d.py",
+                                   "def pad%d():\n    return %d\n",
+                                   false,
+                                   req_wanted,
+                                   24};
+
+TEST(update_repair_requirements_files) {
+    ASSERT_TRUE(ur_case_run(&req_case, false));
+    PASS();
+}
+
+TEST(update_repair_requirements_files_parallel) {
+    ASSERT_TRUE(ur_case_run(&req_case, true));
+    PASS();
+}
+
+static const ur_file_t gomod_files[] = {
+    {"a/go.mod", "module x.org/a\n\nrequire (\n\tx.org/only v1.0.0\n\tx.org/shared v1.0.0\n)\n"},
+    {"a/a.go", "package a\n\nfunc A() int { return 1 }\n"},
+    {"b/go.mod", "module x.org/b\n\nrequire x.org/shared v1.0.0\n"},
+    {"b/b.go", "package b\n\nfunc B() int { return 1 }\n"},
+};
+static const char *const gomod_wanted[] = {
+    "DEPENDS_ON urinc.b.go.mod.__file__>urinc.__gomod_dep__.x.org/shared\n", NULL};
+static const ur_case_t gomod_case = {gomod_files,
+                                     UR_COUNT(gomod_files),
+                                     "a/go.mod",
+                                     "module x.org/a\n",
+                                     "pad/pad%d.go",
+                                     "package pad\n\nfunc Pad%d() int { return %d }\n",
+                                     true,
+                                     gomod_wanted,
+                                     24};
+
+TEST(update_repair_go_mod_files) {
+    ASSERT_TRUE(ur_case_run(&gomod_case, false));
+    PASS();
+}
+
 /* ── Stand-in edges are read, never written ─────────────────────── */
 
 static int ur_edge_count(cbm_store_t *store, const char *type) {
@@ -1285,4 +1346,7 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_csharp_parameters_parallel);
     RUN_TEST(update_repair_python);
     RUN_TEST(update_repair_python_parallel);
+    RUN_TEST(update_repair_requirements_files);
+    RUN_TEST(update_repair_requirements_files_parallel);
+    RUN_TEST(update_repair_go_mod_files);
 }

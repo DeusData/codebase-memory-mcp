@@ -20,6 +20,7 @@
 #include "foundation/compat_fs.h"
 #include "foundation/limits.h"
 #include "cbm.h"
+#include "lang_specs.h"             /* cbm_ts_language */
 #include "helpers.h"                /* cbm_kind_in_set_free_cache */
 #include "foundation/slab_alloc.h"  /* cbm_slab_destroy_thread */
 #include "foundation/platform.h"    /* cbm_default_worker_count */
@@ -2955,18 +2956,19 @@ static bool handle_werf_chart(cbm_pipeline_ctx_t *ctx, const char *rel_path, con
 
 /* ── Dependency-manifest handler (go.mod / requirements.txt) ──────── */
 
+static bool is_pyproject_file(const char *base) {
+    return strcmp(base, "pyproject.toml") == 0;
+}
+
 static bool is_gomod_file(const char *base) {
     return strcmp(base, "go.mod") == 0;
 }
 
-static bool is_requirements_file(const char *base) {
-    return strcmp(base, "requirements.txt") == 0;
-}
-
 /* Emit a DEPENDS_ON edge from the manifest file node to a (shared, per-project)
- * external Package node.  Mirrors the Helm Chart.yaml DEPENDS_ON shape. */
-static int emit_dep_edge(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *src, const char *rel_path,
-                         const char *ecosystem, const char *name) {
+ * external Package node.  Mirrors the Helm Chart.yaml DEPENDS_ON shape: the
+ * node has no file, so an update of one manifest leaves it to the others. */
+static int emit_dep_edge(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *src, const char *ecosystem,
+                         const char *name) {
     if (!name || !name[0]) {
         return 0;
     }
@@ -2974,8 +2976,7 @@ static int emit_dep_edge(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *src, co
     snprintf(dep_qn, sizeof(dep_qn), "%s.__%s_dep__.%s", ctx->project_name, ecosystem, name);
     char dep_props[CBM_SZ_256];
     snprintf(dep_props, sizeof(dep_props), "{\"source\":\"%s\",\"external\":true}", ecosystem);
-    int64_t dep_id =
-        cbm_gbuf_upsert_node(ctx->gbuf, "Package", name, dep_qn, rel_path, SKIP_ONE, 0, dep_props);
+    int64_t dep_id = cbm_gbuf_upsert_node(ctx->gbuf, "Package", name, dep_qn, "", 0, 0, dep_props);
     if (dep_id > 0 && dep_id != src->id) {
         cbm_gbuf_insert_edge(ctx->gbuf, src->id, dep_id, "DEPENDS_ON", "{}");
         return 1;
@@ -3002,7 +3003,7 @@ static void first_token(const char *line, char *out, size_t out_sz) {
  * DEPENDS_ON edge per dependency.  go.mod requires are not surfaced as imports
  * by the extraction layer, so we parse the manifest text directly here. */
 static int parse_gomod_deps(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *src,
-                            const char *rel_path, const char *source) {
+                            const char *source) {
     int edges = 0;
     bool in_block = false;
     const char *p = source;
@@ -3023,7 +3024,7 @@ static int parse_gomod_deps(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *src,
             } else if (t[0] && t[0] != '/') {
                 char name[CBM_SZ_256];
                 first_token(t, name, sizeof(name));
-                edges += emit_dep_edge(ctx, src, rel_path, "gomod", name);
+                edges += emit_dep_edge(ctx, src, "gomod", name);
             }
         } else if (strncmp(t, "require", 7) == 0 && (t[7] == ' ' || t[7] == '\t' || t[7] == '(')) {
             const char *rest = t + 7;
@@ -3035,7 +3036,7 @@ static int parse_gomod_deps(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *src,
             } else if (*rest) {
                 char name[CBM_SZ_256];
                 first_token(rest, name, sizeof(name));
-                edges += emit_dep_edge(ctx, src, rel_path, "gomod", name);
+                edges += emit_dep_edge(ctx, src, "gomod", name);
             }
         }
         if (!eol) {
@@ -3046,11 +3047,22 @@ static int parse_gomod_deps(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *src,
     return edges;
 }
 
+/* The package a requirement names: what stands before its extras, version,
+ * marker, URL or comment. */
+static void requirement_name(const char *req, char *out, size_t out_sz) {
+    size_t n = strcspn(req, "=<>!~[;(@# \t\r\n");
+    if (n >= out_sz) {
+        n = out_sz - 1;
+    }
+    memcpy(out, req, n);
+    out[n] = '\0';
+}
+
 /* Parse requirements.txt entries (one package spec per line) and emit a
  * DEPENDS_ON edge per dependency.  The package name is the leading token up to
  * the first version/extras/comment delimiter. */
 static int parse_requirements_deps(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *src,
-                                   const char *rel_path, const char *source) {
+                                   const char *source) {
     int edges = 0;
     const char *p = source;
     while (p && *p) {
@@ -3067,15 +3079,8 @@ static int parse_requirements_deps(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_
         /* Skip blanks, comments, options (-r, --hash), and URLs. */
         if (t[0] && t[0] != '#' && t[0] != '-' && strstr(t, "://") == NULL) {
             char name[CBM_SZ_256];
-            size_t n = 0;
-            while (t[n] && t[n] != '=' && t[n] != '<' && t[n] != '>' && t[n] != '!' &&
-                   t[n] != '~' && t[n] != '[' && t[n] != ';' && t[n] != ' ' && t[n] != '\t' &&
-                   t[n] != '\r' && n + 1 < sizeof(name)) {
-                name[n] = t[n];
-                n++;
-            }
-            name[n] = '\0';
-            edges += emit_dep_edge(ctx, src, rel_path, "pypi", name);
+            requirement_name(t, name, sizeof(name));
+            edges += emit_dep_edge(ctx, src, "pypi", name);
         }
         if (!eol) {
             break;
@@ -3083,6 +3088,213 @@ static int parse_requirements_deps(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_
         p = eol + 1;
     }
     return edges;
+}
+
+/* ── pyproject.toml ──────────────────────────────────────────────── */
+
+enum { PYPROJECT_KEY_DEPTH = 7, PYPROJECT_LOCAL_MAX = 256 };
+
+/* One reading of a pyproject.toml. The first collects the names that are no
+ * outside package, the second emits the dependencies. */
+typedef struct {
+    cbm_pipeline_ctx_t *ctx;
+    const cbm_gbuf_node_t *src;
+    const char *source;
+    char key[PYPROJECT_KEY_DEPTH][CBM_SZ_128]; /* the keys down to this value */
+    int depth;
+    char (*local)[CBM_SZ_128]; /* this project, its workspace members and path sources */
+    int local_count;
+    bool unread; /* more such names than it holds: nothing can be told apart */
+    bool emit;
+    int edges;
+} pyproject_t;
+
+static bool toml_is(TSNode n, const char *type) {
+    return strcmp(ts_node_type(n), type) == 0;
+}
+
+/* A bare key's text, or a quoted key's or a string's without its quotes. */
+static void toml_text(const char *source, TSNode n, char *out, size_t out_sz) {
+    uint32_t start = ts_node_start_byte(n);
+    uint32_t end = ts_node_end_byte(n);
+    while (start < end && (source[start] == '"' || source[start] == '\'')) {
+        start++;
+    }
+    while (end > start && (source[end - 1] == '"' || source[end - 1] == '\'')) {
+        end--;
+    }
+    size_t len = end - start < out_sz ? end - start : out_sz - 1;
+    memcpy(out, source + start, len);
+    out[len] = '\0';
+}
+
+/* The name two spellings of one package share (PEP 503). */
+static void pypi_normal_name(const char *name, char *out, size_t out_sz) {
+    size_t n = 0;
+    for (const char *p = name; *p && n + 1 < out_sz; p++) {
+        bool dash = *p == '-' || *p == '_' || *p == '.';
+        if (dash && n > 0 && out[n - 1] == '-') {
+            continue;
+        }
+        out[n++] = dash ? '-' : (char)tolower((unsigned char)*p);
+    }
+    out[n] = '\0';
+}
+
+static bool pyproject_at(const pyproject_t *t, int depth, const char *a, const char *b) {
+    return t->depth == depth && strcmp(t->key[0], a) == 0 && (!b || strcmp(t->key[1], b) == 0);
+}
+
+static void pyproject_add_local(pyproject_t *t, const char *name) {
+    if (t->emit) {
+        return;
+    }
+    if (t->local_count == PYPROJECT_LOCAL_MAX) {
+        t->unread = true;
+        return;
+    }
+    pypi_normal_name(name, t->local[t->local_count++], sizeof(t->local[0]));
+}
+
+static void pyproject_dependency(pyproject_t *t, const char *name) {
+    char normal[CBM_SZ_128];
+    pypi_normal_name(name, normal, sizeof(normal));
+    for (int i = 0; i < t->local_count; i++) {
+        if (strcmp(t->local[i], normal) == 0) {
+            return;
+        }
+    }
+    t->edges += emit_dep_edge(t->ctx, t->src, "pypi", name);
+}
+
+/* Poetry names a package by a key of `tool.poetry.dependencies`, of the older
+ * `tool.poetry.dev-dependencies` or of `tool.poetry.group.<group>.dependencies`.
+ * `python` there is the interpreter's version. */
+static void pyproject_poetry_key(pyproject_t *t) {
+    if (t->depth < 4 || strcmp(t->key[0], "tool") != 0 || strcmp(t->key[1], "poetry") != 0) {
+        return;
+    }
+    int table = strcmp(t->key[2], "group") == 0 ? 4 : 2;
+    if (t->depth <= table + 1 || (strcmp(t->key[table], "dependencies") != 0 &&
+                                  (table != 2 || strcmp(t->key[2], "dev-dependencies") != 0))) {
+        return;
+    }
+    const char *name = t->key[table + 1];
+    if (t->depth == table + 3 && strcmp(t->key[table + 2], "path") == 0) {
+        pyproject_add_local(t, name);
+    } else if (t->emit && strcmp(name, "python") != 0) {
+        pyproject_dependency(t, name);
+    }
+}
+
+static void pyproject_pair(pyproject_t *t, TSNode pair);
+
+static void pyproject_value(pyproject_t *t, TSNode value) {
+    if (toml_is(value, "inline_table")) {
+        for (uint32_t i = 0; i < ts_node_named_child_count(value); i++) {
+            pyproject_pair(t, ts_node_named_child(value, i));
+        }
+        return;
+    }
+    bool array = toml_is(value, "array");
+    bool deps = pyproject_at(t, 2, "project", "dependencies") ||
+                pyproject_at(t, 3, "project", "optional-dependencies") ||
+                pyproject_at(t, 2, "dependency-groups", NULL);
+    for (uint32_t i = 0; array && i < ts_node_named_child_count(value); i++) {
+        TSNode item = ts_node_named_child(value, i);
+        if (toml_is(item, "inline_table") && !deps) {
+            pyproject_value(t, item); /* a source per marker */
+        } else if (toml_is(item, "string") && deps && t->emit) {
+            char req[CBM_SZ_512];
+            char name[CBM_SZ_256];
+            toml_text(t->source, item, req, sizeof(req));
+            requirement_name(req + strspn(req, " \t"), name, sizeof(name));
+            pyproject_dependency(t, name);
+        }
+    }
+    if (array) {
+        return;
+    }
+    char text[CBM_SZ_128];
+    toml_text(t->source, value, text, sizeof(text));
+    if (pyproject_at(t, 2, "project", "name") ||
+        (pyproject_at(t, 3, "tool", "poetry") && strcmp(t->key[2], "name") == 0)) {
+        pyproject_add_local(t, text); /* `x[all]`: its own extras */
+    } else if (pyproject_at(t, 5, "tool", "uv") && strcmp(t->key[2], "sources") == 0 &&
+               (strcmp(t->key[4], "path") == 0 ||
+                (strcmp(t->key[4], "workspace") == 0 && strcmp(text, "true") == 0))) {
+        pyproject_add_local(t, t->key[3]);
+    }
+}
+
+/* Append the segments of a key; false when it is deeper than any read here. */
+static bool pyproject_push_key(pyproject_t *t, TSNode key) {
+    if (toml_is(key, "dotted_key")) {
+        for (uint32_t i = 0; i < ts_node_named_child_count(key); i++) {
+            if (!pyproject_push_key(t, ts_node_named_child(key, i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (t->depth == PYPROJECT_KEY_DEPTH) {
+        return false;
+    }
+    toml_text(t->source, key, t->key[t->depth++], sizeof(t->key[0]));
+    return true;
+}
+
+static void pyproject_pair(pyproject_t *t, TSNode pair) {
+    int depth = t->depth;
+    if (toml_is(pair, "pair") && ts_node_named_child_count(pair) > 1 &&
+        pyproject_push_key(t, ts_node_named_child(pair, 0))) {
+        pyproject_poetry_key(t);
+        pyproject_value(t, ts_node_named_child(pair, 1));
+    }
+    t->depth = depth;
+}
+
+static void pyproject_read(pyproject_t *t, TSNode root) {
+    for (uint32_t i = 0; i < ts_node_named_child_count(root); i++) {
+        TSNode table = ts_node_named_child(root, i);
+        t->depth = 0;
+        if (toml_is(table, "pair")) {
+            pyproject_pair(t, table);
+        } else if (toml_is(table, "table") &&
+                   pyproject_push_key(t, ts_node_named_child(table, 0))) {
+            for (uint32_t k = 1; k < ts_node_named_child_count(table); k++) {
+                pyproject_pair(t, ts_node_named_child(table, k));
+            }
+        }
+    }
+}
+
+/* Parse pyproject.toml: one DEPENDS_ON edge per package of
+ * `project.dependencies`, `project.optional-dependencies` and
+ * `dependency-groups`, and of Poetry's own tables, that comes from outside the
+ * repository. */
+static int parse_pyproject_deps(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *src,
+                                const char *source) {
+    pyproject_t t = {.ctx = ctx, .src = src, .source = source};
+    t.local = cbm_alloc(CBM_MEM_CLASS_OTHER, PYPROJECT_LOCAL_MAX * sizeof(*t.local));
+    TSParser *parser = ts_parser_new();
+    TSTree *tree = NULL;
+    if (t.local && parser && ts_parser_set_language(parser, cbm_ts_language(CBM_LANG_TOML))) {
+        tree = ts_parser_parse_string(parser, NULL, source, (uint32_t)strlen(source));
+    }
+    if (tree) {
+        pyproject_read(&t, ts_tree_root_node(tree));
+        t.emit = true;
+        if (!t.unread) {
+            pyproject_read(&t, ts_tree_root_node(tree));
+        }
+        ts_tree_delete(tree);
+    }
+    if (parser) {
+        ts_parser_delete(parser);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, t.local);
+    return t.edges;
 }
 
 static void handle_dep_manifest(cbm_pipeline_ctx_t *ctx, const char *rel_path, const char *source,
@@ -3096,9 +3308,10 @@ static void handle_dep_manifest(cbm_pipeline_ctx_t *ctx, const char *rel_path, c
     if (!src) {
         return;
     }
-    int dep_edges = strcmp(ecosystem, "gomod") == 0
-                        ? parse_gomod_deps(ctx, src, rel_path, source)
-                        : parse_requirements_deps(ctx, src, rel_path, source);
+    int dep_edges = strcmp(ecosystem, "gomod") == 0 ? parse_gomod_deps(ctx, src, source)
+                    : is_pyproject_file(k8s_basename(rel_path))
+                        ? parse_pyproject_deps(ctx, src, source)
+                        : parse_requirements_deps(ctx, src, source);
     cbm_log_info("pass.k8s.depmanifest", "file", rel_path, "deps", itoa_k8s(dep_edges));
 }
 
@@ -3369,7 +3582,8 @@ static void k8s_prep_file(const k8s_prep_job_t *job, int i, k8s_prep_t *out) {
     CBMLanguage lang = job->files[i].language;
     const char *base = k8s_basename(rel);
 
-    if (is_gomod_file(base) || lang == CBM_LANG_GOMOD || is_requirements_file(base)) {
+    if (is_gomod_file(base) || lang == CBM_LANG_GOMOD || lang == CBM_LANG_REQUIREMENTS ||
+        is_pyproject_file(base)) {
         out->source = k8s_read_file(path, &out->src_len);
         if (out->source) {
             out->source = dep_manifest_utf8(out->source, &out->src_len);
@@ -6152,11 +6366,13 @@ int cbm_pipeline_pass_k8s(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
             }
             if (!cancelled) {
                 const char *rel = files[i].rel_path;
-                const char *base = k8s_basename(rel);
                 switch (p->kind) {
                 case K8S_DEP:
                     handle_dep_manifest(ctx, rel, p->source,
-                                        is_requirements_file(base) ? "pypi" : "gomod");
+                                        files[i].language == CBM_LANG_REQUIREMENTS ||
+                                                is_pyproject_file(k8s_basename(rel))
+                                            ? "pypi"
+                                            : "gomod");
                     break;
                 case K8S_HELM:
                     handle_helm_chart(ctx, rel, p->source, &local_deps);
