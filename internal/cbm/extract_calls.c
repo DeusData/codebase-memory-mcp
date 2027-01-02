@@ -280,6 +280,21 @@ static TSNode unwrap_await_callee(TSNode node) {
     return ts_node_named_child(node, 0);
 }
 
+/* The name of the member a C# call's function is: `Run` in `n.Run` and in `n?.Run`, where the
+ * binding after the condition has it. A null node for any other (`n?[0]` has none). */
+static TSNode csharp_bound_name(TSNode func) {
+    const char *kind = ts_node_type(func);
+    if (strcmp(kind, "member_access_expression") == 0) {
+        return ts_node_child_by_field_name(func, TS_FIELD("name"));
+    }
+    if (strcmp(kind, "conditional_access_expression") != 0) {
+        return (TSNode){0};
+    }
+    TSNode binding = cbm_find_child_by_kind(func, "member_binding_expression");
+    return ts_node_is_null(binding) ? binding
+                                    : ts_node_child_by_field_name(binding, TS_FIELD("name"));
+}
+
 static char *extract_callee_from_fields(CBMArena *a, TSNode node, const char *source,
                                         CBMLanguage lang) {
     // Try "function" field
@@ -302,6 +317,12 @@ static char *extract_callee_from_fields(CBMArena *a, TSNode node, const char *so
         }
         if (strcmp(fk, "selector_expression") == 0) {
             return resolve_chained_selector(a, func_node, source);
+        }
+        if (lang == CBM_LANG_CSHARP && (strcmp(fk, "member_access_expression") == 0 ||
+                                        strcmp(fk, "conditional_access_expression") == 0)) {
+            /* the name alone: csharp_plain_callee puts the receiver before it */
+            TSNode name = csharp_bound_name(func_node);
+            return ts_node_is_null(name) ? NULL : cbm_node_text(a, name, source);
         }
         TSNode member = strcmp(fk, "field_expression") == 0
                             ? ts_node_child_by_field_name(func_node, TS_FIELD("field"))
@@ -7070,6 +7091,11 @@ static TSNode language_specific_callee_leaf(CBMLanguage language, TSNode expr,
             return leaf;
         }
     }
+    if (language == CBM_LANG_CSHARP &&
+        strcmp(ts_node_type(expr), "conditional_access_expression") == 0) {
+        /* `n?.Run`: the bound name, never the receiver; `n?[i](x)` names nothing */
+        expr = csharp_bound_name(expr);
+    }
     return terminal_callee_leaf(ctx, expr);
 }
 
@@ -7601,6 +7627,125 @@ static const char *typed_callee(CBMExtractCtx *ctx, TSNode node, const char *cal
     return callee;
 }
 
+/* The next node down the receivers of a C# member, call or index, or a null node. */
+static TSNode csharp_receiver_step(TSNode node) {
+    const char *kind = ts_node_type(node);
+    if (strcmp(kind, "conditional_access_expression") == 0) {
+        return cbm_csharp_null_conditional_receiver(node);
+    }
+    if (strcmp(kind, "invocation_expression") == 0) {
+        return ts_node_child_by_field_name(node, TS_FIELD("function"));
+    }
+    if (strcmp(kind, "member_access_expression") == 0 ||
+        strcmp(kind, "element_access_expression") == 0) {
+        return ts_node_child_by_field_name(node, TS_FIELD("expression"));
+    }
+    if (strcmp(kind, "postfix_unary_expression") == 0 && ts_node_named_child_count(node) > 0) {
+        return ts_node_named_child(node, 0); /* `n?.Next!` */
+    }
+    return (TSNode){0};
+}
+
+/* Where the `?` of `func` and of the receivers in it stand, last one first, and where the
+ * first receiver begins. The walk meets the longest call of a chain first; the others
+ * begin at the same byte, reach over that receiver and find theirs in its list. */
+static void csharp_find_marks(CBMExtractCtx *ctx, WalkState *state, TSNode func) {
+    uint32_t start = ts_node_start_byte(func);
+    uint32_t end = ts_node_end_byte(func);
+    if (state->cs_chain_start == start && end <= state->cs_chain_end &&
+        end > state->cs_chain_receiver) {
+        return;
+    }
+    state->cs_chain_start = start;
+    state->cs_chain_end = end;
+    state->cs_mark_count = 0;
+    for (TSNode at = func; !ts_node_is_null(at); at = csharp_receiver_step(at)) {
+        cbm_resolve_stats_add(CBM_RESOLVE_STAT_LOOKUP_PROBES, SKIP_ONE);
+        state->cs_chain_receiver = ts_node_start_byte(at);
+        if (strcmp(ts_node_type(at), "conditional_access_expression") != 0) {
+            continue;
+        }
+        /* among its own children: a sibling is looked up from the root of the file */
+        TSNode mark = cbm_find_child_by_kind(at, "?");
+        if (ts_node_is_null(mark)) {
+            continue;
+        }
+        if (state->cs_mark_count == state->cs_mark_cap) {
+            int cap = state->cs_mark_cap ? state->cs_mark_cap * 2 : 16;
+            uint32_t *grown = cbm_arena_alloc(ctx->arena, (size_t)cap * sizeof(*grown));
+            if (!grown) {
+                return;
+            }
+            if (state->cs_mark_count) {
+                memcpy(grown, state->cs_marks, (size_t)state->cs_mark_count * sizeof(*grown));
+            }
+            state->cs_marks = grown;
+            state->cs_mark_cap = cap;
+        }
+        state->cs_marks[state->cs_mark_count++] = ts_node_start_byte(mark);
+    }
+}
+
+/* Where the callee text of `func` ends: for `n?.Get<int>` after `Get`, the method's name. */
+static uint32_t csharp_callee_end(TSNode func) {
+    TSNode name = strcmp(ts_node_type(func), "conditional_access_expression") == 0
+                      ? csharp_bound_name(func)
+                      : (TSNode){0};
+    if (!ts_node_is_null(name) && strcmp(ts_node_type(name), "generic_name") == 0 &&
+        ts_node_named_child_count(name) > 0) {
+        return ts_node_end_byte(ts_node_named_child(name, 0));
+    }
+    return ts_node_end_byte(func);
+}
+
+/* The callee text of a C# member call, written as if no receiver could be null: `n?.Next?.Run`
+ * is `n.Next.Run`. Both call the same method, and who reads the text finds the receiver
+ * in it. Only the `?` of the receivers go, not those in an argument, and an operator
+ * before the first receiver is no part of it. */
+static const char *csharp_plain_callee(CBMExtractCtx *ctx, WalkState *state, TSNode call,
+                                       const char *callee) {
+    TSNode func = ctx->language == CBM_LANG_CSHARP && callee
+                      ? unwrap_await_callee(ts_node_child_by_field_name(call, TS_FIELD("function")))
+                      : (TSNode){0};
+    if (ts_node_is_null(func) || ts_node_is_null(csharp_bound_name(func))) {
+        return callee;
+    }
+    uint32_t from = ts_node_start_byte(func);
+    if (!memchr(ctx->source + from, '?', ts_node_end_byte(func) - from)) {
+        return cbm_node_text(ctx->arena, func, ctx->source);
+    }
+    csharp_find_marks(ctx, state, func);
+    if (state->cs_mark_count == 0) {
+        return cbm_node_text(ctx->arena, func, ctx->source); /* every `?` is in an argument */
+    }
+    from = state->cs_chain_receiver;
+    uint32_t end = csharp_callee_end(func);
+    int first = 0; /* the first of the chain's marks that this link has, too */
+    for (int past = state->cs_mark_count; first < past;) {
+        int middle = first + (past - first) / 2;
+        if (state->cs_marks[middle] >= end) {
+            first = middle + 1;
+        } else {
+            past = middle;
+        }
+    }
+    char *text = cbm_arena_alloc(ctx->arena, (size_t)(end - from) + 1);
+    if (!text) {
+        return callee;
+    }
+    char *to = text;
+    uint32_t at = from;
+    for (int i = state->cs_mark_count - 1; i >= first; i--) {
+        uint32_t mark = state->cs_marks[i];
+        memcpy(to, ctx->source + at, mark - at);
+        to += mark - at;
+        at = mark + 1;
+    }
+    memcpy(to, ctx->source + at, end - at);
+    to[end - at] = '\0';
+    return text;
+}
+
 // Produce the textual callee and the AST occurrence from one operation. The
 // generic fallback retains the former field/terminal behavior, while grammars
 // whose extractor uses a sibling, a special field, or a synthetic literal are
@@ -7613,6 +7758,7 @@ static CBMPrimaryCalleeSelection select_primary_callee(CBMExtractCtx *ctx, TSNod
     selection.name = resolve_objectscript_callee(ctx, node, state, selection.name);
     selection.name = resolve_swift_delegating_init(ctx, state, selection.name);
     selection.name = typed_callee(ctx, node, selection.name, &selection.typed_receiver);
+    selection.name = csharp_plain_callee(ctx, state, node, selection.name);
     if (!selection.name || !selection.name[0]) {
         return selection;
     }

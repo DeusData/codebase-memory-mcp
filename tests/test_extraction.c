@@ -2057,6 +2057,117 @@ TEST(csharp_class) {
     PASS();
 }
 
+/* #3776: null-conditional invocations must be extracted as calls. */
+TEST(csharp_null_conditional_calls_issue3776) {
+    const char *src = "class Node { public Node Next; public int Run() => 1; }\n"
+                      "class Use {\n"
+                      "  int Conditional(Node n) => n?.Run() ?? 0;\n"
+                      "  int Chained(Node n) => n?.Next?.Run() ?? 0;\n"
+                      "  void Statement(Node n) { n?.Run(); }\n"
+                      "  int Plain(Node n) => n.Run();\n"
+                      "}\n";
+    CBMFileResult *r = extract(src, CBM_LANG_CSHARP, "t", "Use.cs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int calls = count_calls_named(r, "n.Run") + count_calls_named(r, "n.Next.Run");
+    cbm_free_result(r);
+    ASSERT_EQ(calls, 4);
+    PASS();
+}
+
+/* The receiver stays in the callee, written as in the plain call, and only the `?` of a
+ * receiver goes: not one in an argument, a string or a type. */
+TEST(csharp_null_conditional_callee_keeps_its_receiver) {
+    static const struct {
+        const char *call;
+        const char *callee;
+    } cases[] = {
+        {"n?.Step().Run()", "n.Step().Run"},
+        {"n?.Step()?.Run()", "n.Step().Run"},
+        {"n?.Next.Run()", "n.Next.Run"},
+        {"n?[0].Run()", "n[0].Run"},
+        {"n?[0]?.Run()", "n[0].Run"},
+        {"this?.Run()", "this.Run"},
+        {"Make()?.Run()", "Make().Run"},
+        {"n?.Get<int>()", "n.Get"},
+        {"n?.Get<int?>()?.Run()", "n.Get<int?>().Run"},
+        {"n\n    ?.Run()", "n\n    .Run"},
+        {"n?.Pick(a ? 1 : 2, \"?.\", m?.Next)?.Run()", "n.Pick(a ? 1 : 2, \"?.\", m?.Next).Run"},
+        {"(n ?? m)?.Run()", "(n ?? m).Run"},
+        {"(n?.Next)?.Run()", "(n?.Next).Run"},
+        {"n.Run()", "n.Run"},
+        /* the operator before the receiver is none of it */
+        {"o ?? n?.Run()", "n.Run"},
+        {"b || n?.Next?.Run() == 1", "n.Next.Run"},
+        {"b && n?.Step().Run() == 1", "n.Step"},
+        {"b && n?.Step().Run() == 1", "n.Step().Run"},
+        {"1 + n?.Run()", "n.Run"},
+        {"-n?.Run()", "n.Run"},
+        {"await n?.Run()", "n.Run"},
+        {"(int)n?.Run()", "n.Run"},
+        {"1..n?.Run()", "n.Run"},
+        {"m?.Run() ?? n?.Run()", "m.Run"},
+        {"m?.Run() ?? n?.Run()", "n.Run"},
+        {"(o ?? n)?.Run()", "(o ?? n).Run"},
+        {"(Node)this?.Run()", "this.Run"},
+        {"-this?.Run()", "this.Run"},
+        {"!this?.Mine().Ok()", "this.Mine().Ok"},
+        {"!/* ? */ this?.Run()", "this.Run"},
+        {"-n /* ? */ ?.Run()", "n /* ? */ .Run"},
+        {"c ? n?.Run() : b ? m?.Run() : o?.Run()", "o.Run"},
+        {"n?.Next!.Run()", "n.Next!.Run"},
+        {"n /* ? */ ?.Run()", "n /* ? */ .Run"},
+        /* each link of a chain has its own text */
+        {"n?.A(x)?.B()?.C()", "n.A"},
+        {"n?.A(x)?.B()?.C()", "n.A(x).B"},
+        {"n?.A(x)?.B()?.C()", "n.A(x).B().C"},
+        /* two chains in one argument list, and one inside another's argument */
+        {"F(n?.A(), n?.B())", "n.B"},
+        {"n?.A(m?.B())?.C()", "m.B"},
+        {"n?.A(m?.B())?.C()", "n.A"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char src[256];
+        snprintf(src, sizeof(src), "class Use {\n  void M() { q = %s; }\n}\n", cases[i].call);
+        CBMFileResult *r = extract(src, CBM_LANG_CSHARP, "t", "Use.cs");
+        ASSERT_NOT_NULL(r);
+        int found = count_calls_named(r, cases[i].callee);
+        cbm_free_result(r);
+        if (found != 1) {
+            printf("  %s: no callee %s\n", cases[i].call, cases[i].callee);
+        }
+        ASSERT_EQ(found, 1);
+    }
+    PASS();
+}
+
+/* The called name is no usage beside the call, and the receiver stays one. */
+TEST(csharp_null_conditional_call_keeps_the_usage_of_its_receiver) {
+    CBMFileResult *r =
+        extract("class Use {\n  Node _n;\n  void A() { _n?.Run(); }\n  void B() { _n.Run(); }\n"
+                "  void C() { _n?.Next?.Run(); }\n  void D() { _n?[_i]?.Run(); }\n}\n",
+                CBM_LANG_CSHARP, "t", "Use.cs");
+    ASSERT_NOT_NULL(r);
+    int receiver = count_usages_named(r, "_n");
+    int next = count_usages_named(r, "Next");
+    int index = count_usages_named(r, "_i");
+    int called = count_usages_named(r, "Run");
+    cbm_free_result(r);
+    ASSERT_EQ(receiver, 4);
+    ASSERT_EQ(next, 1);
+    ASSERT_EQ(index, 1);
+    ASSERT_EQ(called, 0);
+    /* an element that is called has no name to take */
+    r = extract("class Use {\n  void A() { _all?[_i](1); }\n}\n", CBM_LANG_CSHARP, "t", "Use.cs");
+    ASSERT_NOT_NULL(r);
+    receiver = count_usages_named(r, "_all");
+    index = count_usages_named(r, "_i");
+    cbm_free_result(r);
+    ASSERT_EQ(receiver, 1);
+    ASSERT_EQ(index, 1);
+    PASS();
+}
+
 TEST(csharp_interface) {
     CBMFileResult *r = extract("public interface IService { void Execute(); string GetStatus(); }",
                                CBM_LANG_CSHARP, "t", "IService.cs");
@@ -26648,6 +26759,9 @@ SUITE(extraction) {
     RUN_TEST(ruby_module);
     RUN_TEST(ruby_constructor_callee_is_constant_path);
     RUN_TEST(csharp_class);
+    RUN_TEST(csharp_null_conditional_calls_issue3776);
+    RUN_TEST(csharp_null_conditional_callee_keeps_its_receiver);
+    RUN_TEST(csharp_null_conditional_call_keeps_the_usage_of_its_receiver);
     RUN_TEST(csharp_method_return_type);
     RUN_TEST(jvm_csharp_is_exported_from_access_keywords);
     RUN_TEST(csharp_interface);

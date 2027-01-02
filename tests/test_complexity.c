@@ -2176,6 +2176,78 @@ TEST(complexity_csharp_namespace_lookup_is_linear) {
     PASS();
 }
 
+/* `n?.F()?.F()...`: each call's text is read without the `?` of its receivers. They are
+ * looked up once for the chain; once per call the work would grow with the square. */
+enum { CX_CSHARP_LINKS = 200 };
+static const char *cx_line_csharp_link(char *out, size_t cap, int i) {
+    (void)i;
+    snprintf(out, cap, "?.F()");
+    return out;
+}
+static const char *cx_line_csharp_plain_link(char *out, size_t cap, int i) {
+    (void)i;
+    snprintf(out, cap, ".F()");
+    return out;
+}
+static const char *cx_line_csharp_operand(char *out, size_t cap, int i) {
+    (void)i;
+    snprintf(out, cap, " + n?.F()");
+    return out;
+}
+static const char *cx_line_csharp_plain_operand(char *out, size_t cap, int i) {
+    (void)i;
+    snprintf(out, cap, " + n.F()");
+    return out;
+}
+/* The memory one file's extraction keeps, a chain of `links` calls in it. */
+static size_t cx_chain_bytes(CxLineFn link, int links) {
+    char *source =
+        cx_lines_text("class C { C F() { return this; } void M(C n) { n", link, "; } }", links);
+    CBMFileResult *result = source ? cbm_extract_file(source, (int)strlen(source), CBM_LANG_CSHARP,
+                                                      "test", "chain.cs", 0, NULL, NULL)
+                                   : NULL;
+    size_t bytes = result ? cbm_arena_total(&result->arena) : 0;
+    if (result)
+        cbm_free_result(result);
+    free(source);
+    return bytes;
+}
+
+TEST(complexity_csharp_null_conditional_chain_is_linear) {
+    static const struct {
+        const char *head;
+        CxLineFn link;
+    } chains[] = {{"class C { C F() { return this; } void M(C n) { n", cx_line_csharp_link},
+                  /* the only `?` is in the first call's argument */
+                  {"class C { C F() { return this; } void M(C n, bool b) { n.G(b ? 1 : 2)",
+                   cx_line_csharp_plain_link}};
+    for (size_t i = 0; i < sizeof(chains) / sizeof(chains[0]); i++) {
+        uint64_t first =
+            cx_extract_work(CBM_LANG_CSHARP, "chain.cs", chains[i].head, chains[i].link, "; } }",
+                            CX_CSHARP_LINKS, CBM_RESOLVE_STAT_LOOKUP_PROBES);
+        uint64_t second =
+            cx_extract_work(CBM_LANG_CSHARP, "chain.cs", chains[i].head, chains[i].link, "; } }",
+                            CX_CSHARP_LINKS * 2, CBM_RESOLVE_STAT_LOOKUP_PROBES);
+        printf("    chain.cs %llu -> %llu\n", (unsigned long long)first,
+               (unsigned long long)second);
+        ASSERT_GTE(first, (uint64_t)CX_CSHARP_LINKS);
+        ASSERT_TRUE(cx_ratio((double)second, (double)first) <= CX_RATIO_HI);
+    }
+    /* A `?.` chain keeps about what the plain one does: its receivers are no type names. */
+    size_t plain = cx_chain_bytes(cx_line_csharp_plain_link, CX_CSHARP_LINKS * 2);
+    size_t conditional = cx_chain_bytes(cx_line_csharp_link, CX_CSHARP_LINKS * 2);
+    printf("    chain.cs %zu bytes plain, %zu with ?.\n", plain, conditional);
+    ASSERT_GT(plain, (size_t)0);
+    ASSERT_LT(conditional, plain * 3);
+    /* Many operands: the grammar has all before a `?.` in its receiver, and none of it is kept. */
+    plain = cx_chain_bytes(cx_line_csharp_plain_operand, CX_CSHARP_LINKS * 4);
+    conditional = cx_chain_bytes(cx_line_csharp_operand, CX_CSHARP_LINKS * 4);
+    printf("    operands %zu bytes plain, %zu with ?.\n", plain, conditional);
+    ASSERT_GT(plain, (size_t)0);
+    ASSERT_LT(conditional, plain * 3);
+    PASS();
+}
+
 /* A definition's parent comes through a short list of cached children; the wide root has to
  * stay on that list while its narrow children come and go. */
 static const char *cx_line_erlang_function(char *out, size_t cap, int i) {
@@ -3754,6 +3826,7 @@ SUITE(complexity) {
     RUN_TEST(complexity_py_submodule_probe_avoids_registry_scan);
     RUN_TEST(complexity_throughput_report_written);
     RUN_TEST(complexity_csharp_namespace_lookup_is_linear);
+    RUN_TEST(complexity_csharp_null_conditional_chain_is_linear);
     RUN_TEST(complexity_doc_lookup_keeps_a_wide_root_cached);
     RUN_TEST(complexity_json_toplevel_object_lookup_is_linear);
     RUN_TEST(complexity_struct_field_fold_is_linear);
