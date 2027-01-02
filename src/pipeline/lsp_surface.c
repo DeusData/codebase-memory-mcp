@@ -147,8 +147,13 @@
  * its parameters a call may leave out. A version-20 row has neither: a call in
  * an edited file to a member that an unchanged file's type inherits through a
  * using would lose the target a full index gives, and one that a default value
- * completes would too; it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 21 };
+ * completes would too; it must be re-extracted.
+ * 22: a Python class carries in "tp" its type parameters from `Generic[T]` and
+ * its bases too, and in "ba" what its bases have in brackets (`class
+ * Repo(Base[Game])`). A version-21 row has neither: a call in an edited file on
+ * what `Repo().one()` of an unchanged file returns would miss the target a full
+ * index gives; it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 22 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
@@ -1454,6 +1459,9 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         if (d->type_params) {
             yyjson_mut_obj_add_str(doc, o, "tp", d->type_params);
         }
+        if (d->base_args) {
+            yyjson_mut_obj_add_str(doc, o, "ba", d->base_args);
+        }
         if (d->usings && d->usings != usings) { /* one text for the whole file */
             usings = d->usings;
             yyjson_mut_obj_add_str(doc, root, "us", usings);
@@ -2035,6 +2043,7 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->is_override = yyjson_get_bool(yyjson_obj_get(o, "ov"));
         d->mixin_refs = arena_str_or_null(arena, yyjson_obj_get(o, "mx"));
         d->type_params = arena_str_or_null(arena, yyjson_obj_get(o, "tp"));
+        d->base_args = arena_str_or_null(arena, yyjson_obj_get(o, "ba"));
         d->usings = d->embedded_types || d->field_defs ? usings : NULL;
         d->type_scope = arena_str_or_null(arena, yyjson_obj_get(o, "ty"));
         d->supertype_kinds = arena_str_or_null(arena, yyjson_obj_get(o, "sk"));

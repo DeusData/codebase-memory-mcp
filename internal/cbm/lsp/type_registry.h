@@ -99,6 +99,9 @@ typedef struct {
     const char **embedded_types;   // NULL-terminated (embedded/anonymous field type QNs)
     const char *alias_of;          // QN of aliased type (type Foo = Bar), NULL if not alias
     const char **type_param_names; // NULL-terminated, e.g., ["T", "K", NULL] for template classes
+    // Python: what each embedded_types entry has in brackets, a TUPLE or NULL
+    // (parallel to embedded_types). NULL when no base has any.
+    const CBMType **embedded_args;
     bool is_interface;
     bool is_object; // Kotlin `object`/`companion object` singleton (member calls are static)
     bool is_seed;   // registered by a language seed (stdlib, frameworks), not from project source

@@ -191,6 +191,15 @@ const CBMType *cbm_type_type_param(CBMArena *a, const char *name) {
     return t;
 }
 
+const CBMType *cbm_type_class_param(CBMArena *a, const char *name, const char *owner, int index) {
+    CBMType *t = (CBMType *)cbm_type_type_param(a, name);
+    if (t->kind == CBM_TYPE_TYPE_PARAM) {
+        t->data.type_param.owner = owner;
+        t->data.type_param.index = index;
+    }
+    return t;
+}
+
 const CBMType *cbm_type_reference(CBMArena *a, const CBMType *elem) {
     CBMType *t = (CBMType *)cbm_arena_alloc(a, sizeof(CBMType));
     if (!t)
@@ -618,7 +627,8 @@ bool cbm_type_equal(const CBMType *a, const CBMType *b) {
     case CBM_TYPE_BUILTIN:
         return str_eq_or_both_null(a->data.builtin.name, b->data.builtin.name);
     case CBM_TYPE_TYPE_PARAM:
-        return str_eq_or_both_null(a->data.type_param.name, b->data.type_param.name);
+        return str_eq_or_both_null(a->data.type_param.name, b->data.type_param.name) &&
+               str_eq_or_both_null(a->data.type_param.owner, b->data.type_param.owner);
     case CBM_TYPE_POINTER:
         return cbm_type_equal(a->data.pointer.elem, b->data.pointer.elem);
     case CBM_TYPE_SLICE:

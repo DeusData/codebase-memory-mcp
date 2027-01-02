@@ -9034,6 +9034,70 @@ static const char *py_type_param_names(CBMArena *a, TSNode node, const char *sou
     return at ? out : NULL;
 }
 
+/* Whether a class's own list has a `*Ts` or a `**P`. */
+static bool py_has_variadic_param(TSNode node) {
+    TSNode list = ts_node_child_by_field_name(node, TS_FIELD("type_parameters"));
+    uint32_t n = ts_node_is_null(list) ? 0 : ts_node_named_child_count(list);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode param = ts_node_named_child(list, i);
+        while (strcmp(ts_node_type(param), "type") == 0 && ts_node_named_child_count(param) > 0) {
+            param = ts_node_named_child(param, 0);
+        }
+        if (strcmp(ts_node_type(param), "splat_type") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* What `base[...]` has in its brackets, on one line, or "" when a comment stands
+ * between them. */
+static const char *py_subscript_args(CBMArena *a, TSNode subscript, const char *source) {
+    TSNode value = ts_node_child_by_field_name(subscript, TS_FIELD("value"));
+    char *text = ts_node_is_null(value) ? NULL : cbm_node_text(a, subscript, source);
+    char *open =
+        text ? strchr(text + (ts_node_end_byte(value) - ts_node_start_byte(subscript)), '[') : NULL;
+    size_t len = open ? strlen(open) : 0;
+    if (len < PAIR_LEN || open[len - 1] != ']' || strchr(open, '#')) {
+        return "";
+    }
+    size_t at = 0;
+    for (const char *p = open + 1; p < open + len - 1; p++) {
+        bool space = isspace((unsigned char)*p) != 0;
+        if (!space || (at > 0 && text[at - 1] != ' ')) {
+            text[at++] = space ? ' ' : *p;
+        }
+    }
+    text[at] = '\0';
+    return text;
+}
+
+/* A class's CBMDefTypeFacts.base_args: the superclasses in the order in which
+ * collect_bases_from_field lists them, or NULL when the two do not line up. */
+static const char *py_base_args(CBMArena *a, TSNode node, const char *source,
+                                const char *const *bases) {
+    TSNode list = ts_node_child_by_field_name(node, TS_FIELD("superclasses"));
+    uint32_t n = ts_node_is_null(list) ? 0 : ts_node_named_child_count(list);
+    const char *out = NULL;
+    bool any = false;
+    int count = 0;
+    for (uint32_t i = 0; bases && i < n; i++) {
+        TSNode base = ts_node_named_child(list, i);
+        const char *kind = ts_node_type(base);
+        bool subscript = strcmp(kind, "subscript") == 0;
+        if (!subscript && strcmp(kind, "identifier") != 0 && strcmp(kind, "attribute") != 0) {
+            continue;
+        }
+        if (!bases[count]) {
+            return NULL;
+        }
+        const char *args = subscript ? py_subscript_args(a, base, source) : "";
+        any = any || args[0];
+        out = count++ ? cbm_arena_sprintf(a, "%s\n%s", out, args) : args;
+    }
+    return any && !bases[count] ? out : NULL;
+}
+
 static const char *type_param_list_names(CBMArena *a, TSNode list, const char *source);
 
 /* Java: the names a class, interface, record, method or constructor
@@ -12795,6 +12859,14 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
         CBMDefTypeFacts *facts = bound ? def_type_facts(a, &def) : NULL;
         if (facts) {
             facts->class_bindings = bound;
+        }
+        const char *base_args = py_base_args(a, node, ctx->source, def.base_classes);
+        facts = base_args ? def_type_facts(a, &def) : NULL;
+        if (facts) {
+            facts->base_args = base_args;
+        }
+        if (def.type_facts && def.type_facts->type_params) {
+            def_type_facts(a, &def)->variadic_params = py_has_variadic_param(node);
         }
     }
     if (ctx->language == CBM_LANG_JAVA) {

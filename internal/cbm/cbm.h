@@ -418,6 +418,13 @@ typedef struct CBMDefTypeFacts {
     const char **mixins;
     const char *mixin_kinds;
     const char *member_rules;
+    /* Python class: what each base_classes entry has in brackets, as written,
+     * one line per entry ("" for a base without brackets): `class R(Base[Game],
+     * Mixin)` gives "Game\n". NULL when no base has any. */
+    const char *base_args;
+    /* Python class: its own list holds a `*Ts` or a `**P`, which type_params
+     * names like any other. */
+    bool variadic_params;
 } CBMDefTypeFacts;
 
 /* extra_props key of a generated member, one the compiler writes and the

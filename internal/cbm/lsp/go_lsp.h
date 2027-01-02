@@ -152,8 +152,14 @@ typedef struct {
     /* C/C++/CUDA: the parameter names of the template header around the def,
      * '|'-joined ("?" for a non-type or unnamed one). Rust: the same for a
      * generic free function's parameter list, a const parameter as "?" and
-     * lifetimes not listed. NULL otherwise. */
+     * lifetimes not listed. A Python function: its own. A Python class: its
+     * parameters in order, from its own list, from `Generic[T, U]` or from its
+     * bases' brackets. NULL otherwise, and for a Python class whose parameters
+     * are not all plain ones. */
     const char *type_params;
+    /* Python class: CBMDefTypeFacts.base_args, one line per embedded_types
+     * entry. */
+    const char *base_args;
     /* C++/CUDA out-of-line method (#3476): declaring header class QN when this
      * Method lives in a different module from the uniquely-named class that
      * declares it and no other module defines this method name on that class.
