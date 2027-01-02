@@ -1792,6 +1792,177 @@ TEST(probe_wolfram_no_type_nodes) {
  * SUITE wiring
  * ══════════════════════════════════════════════════════════════════ */
 
+/* ══════════════════════════════════════════════════════════════════
+ * Calls between named functions
+ * ══════════════════════════════════════════════════════════════════ */
+
+typedef struct {
+    const char *caller;
+    const char *callee; /* the end of the target's qualified name */
+    int want;
+} GpdCall;
+
+static bool gpd_ends_with(const char *text, const char *end) {
+    size_t n = text ? strlen(text) : 0;
+    size_t m = strlen(end);
+    return n >= m && strcmp(text + n - m, end) == 0;
+}
+
+static int gpd_count_calls(cbm_store_t *store, const char *project, const GpdCall *call) {
+    cbm_edge_t *edges = NULL;
+    int count = 0;
+    int found = 0;
+    if (cbm_store_find_edges_by_type(store, project, "CALLS", &edges, &count) != CBM_STORE_OK) {
+        return -1;
+    }
+    for (int i = 0; i < count; i++) {
+        cbm_node_t from = {0};
+        cbm_node_t to = {0};
+        if (cbm_store_find_node_by_id(store, edges[i].source_id, &from) == CBM_STORE_OK) {
+            if (cbm_store_find_node_by_id(store, edges[i].target_id, &to) == CBM_STORE_OK) {
+                found += from.name && strcmp(from.name, call->caller) == 0 &&
+                         gpd_ends_with(to.qualified_name, call->callee);
+                cbm_node_free_fields(&to);
+            }
+            cbm_node_free_fields(&from);
+        }
+    }
+    cbm_store_free_edges(edges, count);
+    return found;
+}
+
+/* 0 when every call is there as often as wanted; prints the ones that are not. */
+static int gpd_wrong_calls(const GpdFile *files, int nfiles, const GpdCall *calls, int ncalls) {
+    GpdProj lp;
+    cbm_store_t *store = gpd_index_files(&lp, files, nfiles);
+    int wrong = store ? 0 : 1;
+    for (int i = 0; store && i < ncalls; i++) {
+        int got = gpd_count_calls(store, lp.project, &calls[i]);
+        if (got != calls[i].want) {
+            printf("    %s: %s -> %s: %d, want %d\n", files[0].name, calls[i].caller,
+                   calls[i].callee, got, calls[i].want);
+            wrong++;
+        }
+    }
+    gpd_cleanup(&lp, store);
+    return wrong;
+}
+
+#define GPD_COUNT(array) ((int)(sizeof(array) / sizeof((array)[0])))
+#define GPD_ASSERT_CALLS(files, calls) \
+    ASSERT_EQ(gpd_wrong_calls(files, GPD_COUNT(files), calls, GPD_COUNT(calls)), 0)
+
+/* Objective-C: the declared class of the receiver says whose method runs. */
+TEST(probe_objc_message_to_typed_receiver) {
+    const GpdFile files[] = {
+        {"m.m",
+         "#import <Foundation/Foundation.h>\n"
+         "@interface Circle : NSObject\n"
+         "@end\n"
+         "@implementation Circle\n"
+         "- (int)area { return 3; }\n"
+         "+ (Circle *)make { return nil; }\n"
+         "@end\n"
+         "@interface Square : NSObject\n"
+         "@end\n"
+         "@implementation Square\n"
+         "- (int)area { return 4; }\n"
+         "+ (Square *)make { return nil; }\n"
+         "- (int)twice:(Circle *)c { return [c area]; }\n"
+         "@end\n"
+         "int parameter(Circle *c) {\n"
+         "    return [c area];\n"
+         "}\n"
+         "int local(void) {\n"
+         "    Square *s = [Square make];\n"
+         "    return [s area];\n"
+         "}\n"},
+    };
+    const GpdCall calls[] = {
+        {"parameter", ".Circle.area", 1},
+        {"parameter", ".Square.area", 0},
+        {"local", ".Square.area", 1},
+        {"local", ".Square.make", 1},
+        {"local", ".Circle.make", 0},
+        {"twice", ".Circle.area", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Dart: the declared class of a parameter or a local says whose method runs. */
+TEST(probe_dart_call_on_typed_receiver) {
+    const GpdFile files[] = {
+        {"m.dart",
+         "class Circle {\n"
+         "  int area() { return 3; }\n"
+         "}\n"
+         "class Square {\n"
+         "  int area() { return 4; }\n"
+         "}\n"
+         "int parameter(Circle c) {\n"
+         "  return c.area();\n"
+         "}\n"
+         "int local() {\n"
+         "  Square s = Square();\n"
+         "  return s.area();\n"
+         "}\n"},
+    };
+    const GpdCall calls[] = {
+        {"parameter", ".Circle.area", 1},
+        {"parameter", ".Square.area", 0},
+        {"local", ".Square.area", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
+/* Fortran: `c%area()` runs the procedure its type binds to `area`. */
+TEST(probe_fortran_type_bound_call) {
+    const GpdFile files[] = {
+        {"m.f90",
+         "module shape\n"
+         "    implicit none\n"
+         "    type :: Circle\n"
+         "        integer :: r\n"
+         "    contains\n"
+         "        procedure :: area => circle_area\n"
+         "        procedure :: grow\n"
+         "    end type\n"
+         "    type :: Square\n"
+         "        integer :: r\n"
+         "    contains\n"
+         "        procedure :: area => square_area\n"
+         "    end type\n"
+         "contains\n"
+         "    integer function circle_area(this)\n"
+         "        class(Circle), intent(in) :: this\n"
+         "        circle_area = this%r * 3\n"
+         "    end function\n"
+         "    subroutine grow(this)\n"
+         "        class(Circle), intent(inout) :: this\n"
+         "        this%r = this%r + 1\n"
+         "    end subroutine\n"
+         "    integer function square_area(this)\n"
+         "        class(Square), intent(in) :: this\n"
+         "        square_area = this%r * this%r\n"
+         "    end function\n"
+         "    integer function measure(c)\n"
+         "        type(CIRCLE), intent(inout) :: c\n"
+         "        call c%grow()\n"
+         "        measure = c%Area()\n"
+         "    end function\n"
+         "end module shape\n"},
+    };
+    const GpdCall calls[] = {
+        {"measure", ".circle_area", 1},
+        {"measure", ".square_area", 0},
+        {"measure", ".grow", 1},
+    };
+    GPD_ASSERT_CALLS(files, calls);
+    PASS();
+}
+
 SUITE(grammar_probe_d) {
     /* Agda (.agda) */
     RUN_TEST(probe_agda_function);
@@ -1917,4 +2088,8 @@ SUITE(grammar_probe_d) {
     RUN_TEST(probe_wolfram_set_definition);
     RUN_TEST(probe_wolfram_get_import);
     RUN_TEST(probe_wolfram_no_type_nodes);
+
+    RUN_TEST(probe_objc_message_to_typed_receiver);
+    RUN_TEST(probe_dart_call_on_typed_receiver);
+    RUN_TEST(probe_fortran_type_bound_call);
 }
