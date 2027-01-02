@@ -4307,16 +4307,14 @@ static char *pxc_python_relative_grpc_import(const cbm_gbuf_t *gbuf,
                                              const cbm_python_packages_t *packages,
                                              const char *project_name, const char *rel_path,
                                              const char *module_path) {
-    char *name = cbm_pipeline_python_relative_import_name(packages, rel_path, module_path);
-    char *value = NULL;
-    if (project_name && pxc_grpc_module_end(name)) {
-        value = pxc_python_package_import_qn(gbuf, packages, project_name, rel_path, name);
-        size_t need = strlen(project_name) + 1 + strlen(name) + 1;
-        if (!value && (value = (char *)malloc(need)) != NULL)
-            snprintf(value, need, "%s.%s", project_name, name);
-    }
-    free(name);
-    return value;
+    char name[CBM_SZ_1K];
+    if (!project_name ||
+        !cbm_pipeline_python_relative_import_name(packages, rel_path, module_path, name,
+                                                  sizeof(name)) ||
+        !pxc_grpc_module_end(name))
+        return NULL;
+    char *value = pxc_python_package_import_qn(gbuf, packages, project_name, rel_path, name);
+    return value ? value : cbm_pipeline_fqn_folder(project_name, name);
 }
 
 /* Recover a Python import directly from extraction metadata when graph import

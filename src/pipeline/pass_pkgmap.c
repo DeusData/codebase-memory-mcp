@@ -2450,17 +2450,18 @@ static bool python_is_top_package(const cbm_python_packages_t *t, const char *pa
            strlen(t->items[at].dir) == len && strncmp(t->items[at].dir, path, len) == 0;
 }
 
-char *cbm_pipeline_python_relative_import_name(const cbm_python_packages_t *packages,
-                                               const char *source_rel, const char *module_path) {
+bool cbm_pipeline_python_relative_import_name(const cbm_python_packages_t *packages,
+                                              const char *source_rel, const char *module_path,
+                                              char *name, size_t cap) {
     size_t dots = module_path ? strspn(module_path, ".") : 0;
     if (!source_rel || dots == 0) {
-        return NULL;
+        return false;
     }
     /* The directory the dots lead to: the first one names the file's own. */
     size_t len = strlen(source_rel);
     for (size_t i = 0; i < dots; i++) {
         if (i > 0 && len == 0) {
-            return NULL;
+            return false;
         }
         while (len > 0 && source_rel[len - 1] != '/') {
             len--;
@@ -2477,16 +2478,15 @@ char *cbm_pipeline_python_relative_import_name(const cbm_python_packages_t *pack
         }
         i = end;
     }
-    char name[PKGMAP_PATH_BUF];
-    int n = snprintf(name, sizeof(name), "%.*s%s%s", (int)(len - start), source_rel + start,
+    int n = snprintf(name, cap, "%.*s%s%s", (int)(len - start), source_rel + start,
                      len > start ? "." : "", module_path + dots);
-    if (n < 0 || (size_t)n >= sizeof(name)) {
-        return NULL;
+    if (n < 0 || (size_t)n >= cap) {
+        return false;
     }
     for (size_t i = 0; i < len - start; i++) {
         name[i] = name[i] == '/' ? '.' : name[i];
     }
-    return strdup(name);
+    return true;
 }
 
 /* A Python def or class declared inside a function body -- a closure, a

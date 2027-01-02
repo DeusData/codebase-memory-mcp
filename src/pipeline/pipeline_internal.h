@@ -1444,10 +1444,11 @@ char *cbm_pipeline_python_import_qn(const cbm_python_packages_t *packages, const
 /* The absolute spelling of a relative Python import: `.gen.cart` (`from .gen
  * import cart`) in src/shop/app.py is `shop.gen.cart`. It starts at the outermost
  * package around the directory that the dots lead to. Where no __init__.py tells
- * that package, it is this directory itself. NULL for an absolute import, and
- * when the dots lead out of the repository. The caller frees it. */
-char *cbm_pipeline_python_relative_import_name(const cbm_python_packages_t *packages,
-                                               const char *source_rel, const char *module_path);
+ * that package, it is this directory itself. False for an absolute import, when
+ * the dots lead out of the repository, and when `name` is too small. */
+bool cbm_pipeline_python_relative_import_name(const cbm_python_packages_t *packages,
+                                              const char *source_rel, const char *module_path,
+                                              char *name, size_t cap);
 
 /* #2127: true when the module segments preceding `name` in a Python import
  * path (`unittest.mock.patch` -> unittest, mock) occur, in order, among the
