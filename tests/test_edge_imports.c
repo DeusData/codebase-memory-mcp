@@ -1386,6 +1386,104 @@ TEST(ei_py_external_import_never_binds_project_symbol) {
     PASS();
 }
 
+/* IMPORTS edges of app/use.py with the local name `local` to a node of the file
+ * `path`; any file when it is NULL. */
+static int ei_py_use_imports(cbm_store_t *store, const char *project, const char *local,
+                             const char *path) {
+    cbm_edge_t *edges = NULL;
+    int count = 0;
+    if (cbm_store_find_edges_by_type(store, project, "IMPORTS", &edges, &count) != CBM_STORE_OK) {
+        return -1;
+    }
+    char name[64];
+    snprintf(name, sizeof(name), "\"local_name\":\"%s\"", local);
+    int n = 0;
+    for (int i = 0; i < count; i++) {
+        cbm_node_t from = {0};
+        cbm_node_t to = {0};
+        if (cbm_store_find_node_by_id(store, edges[i].source_id, &from) == CBM_STORE_OK &&
+            cbm_store_find_node_by_id(store, edges[i].target_id, &to) == CBM_STORE_OK &&
+            from.file_path && strcmp(from.file_path, "app/use.py") == 0 &&
+            edges[i].properties_json && strstr(edges[i].properties_json, name)) {
+            n += !path || (to.file_path && strcmp(to.file_path, path) == 0);
+        }
+        cbm_node_free_fields(&from);
+        cbm_node_free_fields(&to);
+    }
+    cbm_store_free_edges(edges, count);
+    return n;
+}
+
+/* A Python import whose path is not found binds neither a file that is no Python
+ * module (alembic.ini for the package alembic, a TypeScript interface for the
+ * package `parts`) nor a module inside a package that shares the name of a
+ * library (app/kit/operator.py). A definition that a module is built or
+ * generated from, a script beside the importing file and a package below src/
+ * keep their edges. */
+static int ei_py_import_targets_case(int pad) {
+    enum { EI_PYT_BASE = 13, EI_PYT_MAX = EI_PYT_BASE + 64 };
+    static char names[EI_PYT_MAX][32];
+    EILangFile f[EI_PYT_MAX] = {
+        {"alembic.ini", "[alembic]\nscript_location = migrations\n"},
+        {"web/api.ts",
+         "export interface parts { a: string }\nexport interface Card { b: string }\n"},
+        {"app/__init__.py", ""},
+        {"app/parts/__init__.py", "from . import _table as table\n"},
+        {"app/parts/_table.py", "def row():\n    return 1\n"},
+        {"app/kit/__init__.py", ""},
+        {"app/kit/operator.py", "def attrgetter(name):\n    return name\n"},
+        {"app/types.py", "Card = dict\n"},
+        {"app/schema.proto", "syntax = \"proto3\";\nmessage Order { string id = 1; }\n"},
+        {"app/fast.c", "int speedup(int a) { return a; }\n"},
+        {"app/beside.py", "def helper():\n    return 1\n"},
+        {"src/shop/cart.py", "class Basket:\n    pass\n"},
+        {"app/use.py", "from alembic import op\nfrom alembic.config import Config\n"
+                       "from operator import attrgetter\nfrom .types import Card\n"
+                       "from .parts import table\nfrom .schema_pb2 import Order\n"
+                       "from ._fast import speedup\nfrom beside import helper\n"
+                       "from shop.cart import Basket\n"}};
+    int n = EI_PYT_BASE;
+    for (int i = 0; i < pad && n < EI_PYT_MAX; i++) {
+        snprintf(names[n], sizeof(names[n]), "pad/mod_%02d.py", i);
+        f[n] = (EILangFile){names[n], "def filler():\n    return 0\n"};
+        n++;
+    }
+    static const struct {
+        const char *local;
+        const char *path;
+        int want;
+    } rows[] = {{"op", NULL, 0},
+                {"Config", NULL, 0},
+                {"attrgetter", NULL, 0},
+                {"Card", "web/api.ts", 0},
+                {"table", "web/api.ts", 0},
+                {"Order", "app/schema.proto", 1},
+                {"speedup", "app/fast.c", 1},
+                {"helper", "app/beside.py", 1},
+                {"Basket", "src/shop/cart.py", 1}};
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, n);
+    int bad = store ? 0 : 1;
+    for (size_t i = 0; store && i < sizeof(rows) / sizeof(rows[0]); i++) {
+        int got = ei_py_use_imports(store, lp.project, rows[i].local, rows[i].path);
+        if (got != rows[i].want) {
+            fprintf(stderr, "  [python import pad=%d] %s -> %s: %d, want %d\n", pad, rows[i].local,
+                    rows[i].path ? rows[i].path : "any", got, rows[i].want);
+            bad++;
+        }
+    }
+    ei_cleanup(&lp, store);
+    return bad;
+}
+
+TEST(ei_py_import_target_is_a_python_module) {
+    int sequential_bad = ei_py_import_targets_case(0);
+    int parallel_bad = ei_py_import_targets_case(60);
+    ASSERT_EQ(sequential_bad, 0);
+    ASSERT_EQ(parallel_bad, 0);
+    PASS();
+}
+
 /* #3549: under a src/ layout, `from pkg import add_resource` (pkg/__init__.py
  * re-exports it from pkg/_context.py) misses the module resolver, which has no
  * src/ root, and Strategy 3's symbol-name fallback picked the lexicographically
@@ -5880,6 +5978,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_go_two_consumers_same_package);
     RUN_TEST(ei_go_import_never_binds_symbol);
     RUN_TEST(ei_py_external_import_never_binds_project_symbol);
+    RUN_TEST(ei_py_import_target_is_a_python_module);
     RUN_TEST(ei_py_src_layout_reexport_never_binds_method_issue3549);
     RUN_TEST(ei_py_package_call_below_source_root);
     RUN_TEST(ei_py_package_call_at_repository_root);
