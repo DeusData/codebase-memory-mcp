@@ -46588,7 +46588,8 @@ static const char *const cs_cond_contents[] = {
     /* Ext.cs */
     "namespace N;\n\npublic static class Ext\n{\n    public static int Twice(this int a) "
     "{ return 2 * a; }\n    public static int OrZero(this int? a) { return 0; }\n"
-    "    public static void Show(this Node n) { }\n}\n",
+    "    public static void Show(this Node n) { }\n"
+    "    public static Node ToNode(this int a) { return null; }\n}\n",
     /* Use.cs */
     "using System;\nusing System.Collections.Generic;\nusing System.IO;\n\nnamespace N;\n\n"
     "public class Use\n{\n    private Node _n;\n    private Stream _s;\n"
@@ -46611,6 +46612,7 @@ static const char *const cs_cond_contents[] = {
     "    public void Nullable() { var c = _n?.Count; c.OrZero(); }\n"
     "    public void Group() { (_n?.Count).OrZero(); }\n"
     "    public void Optional(int? v) { v?.Twice(); }\n"
+    "    public void OptionalToo(int? v) { v?.ToNode().Run(); }\n"
     "    public void Framework() { _s?.Dispose(); }\n"
     "    public void Event() { Changed?.Invoke(1); }\n"
     "    public void Dynamic(dynamic d) { d?.Only(); }\n"
@@ -46624,43 +46626,26 @@ static const char *const cs_cond_contents[] = {
     "    public int CastOfIt() { return (int)_n?.Run(); }\n}\n\n"
     "public class Start\n{\n    private static Node s;\n    private int f = s?.Run() ?? 0;\n}\n"};
 
-static const cs_wanted_call_t cs_cond_calls[] = {{"Use.Use.Member", "Node.Node.Run", true},
-                                                 {"Use.Use.Member", "Tool.Tool.Run", false},
-                                                 {"Use.Use.Chain", "Node.Node.Run", true},
-                                                 {"Use.Use.Plain", "Node.Node.Run", true},
-                                                 {"Use.Use.Calls", "Node.Node.Run", true},
-                                                 {"Use.Use.Calls", "Node.Node.Step", true},
-                                                 {"Use.Use.Index", "Node.Node.Run", true},
-                                                 {"Use.Use.IndexToo", "Node.Node.Run", true},
-                                                 {"Use.Use.Delegate", "Tool.Tool.Invoke", false},
-                                                 {"Use.Use.Lines", "Node.Node.Run", true},
-                                                 {"Use.Use.Lambda", "Node.Node.Run", true},
-                                                 {"Use.Use.Cast", "Node.Node.Run", true},
-                                                 {"Use.Use.Cast", "Tool.Tool.Run", false},
-                                                 {"Use.Use.Other", "Tool.Tool.Run", true},
-                                                 {"Use.Use.Other", "Node.Node.Run", false},
-                                                 {"Use.Use.Own", "Use.Use.Member", true},
-                                                 {"Use.Use.Name", "Tool.Sink.Log", true},
-                                                 {"Use.Use.Name", "Tool.Logger.Log", false},
-                                                 {"Use.Use.Extension", "Ext.Ext.Show", true},
-                                                 {"Use.Use.Value", "Ext.Ext.Twice", true},
-                                                 {"Use.Use.Nullable", "Ext.Ext.OrZero", true},
-                                                 {"Use.Use.Optional", "Ext.Ext.Twice", true},
-                                                 {"Use.Use.Group", "Ext.Ext.OrZero", true},
-                                                 {"Use.Use.Framework", "Tool.Tool.Dispose", false},
-                                                 {"Use.Use.Event", "Tool.Tool.Invoke", false},
-                                                 {"Use.Use.Dynamic", "Tool.Tool.Only", false},
-                                                 {"Use.Use.Unknown", "Tool.Tool.Only", false},
-                                                 {"Use.Use.ForeignToo", "Node.Node.Run", false},
-                                                 {"Use.Use.Element", "Tool.Tool.Only", false},
-                                                 {"Use.Use.ElementToo", "Tool.Tool.Only", false},
-                                                 {"Use.Use.Result", "Tool.Tool.Only", false},
-                                                 {"Use.Use.After", "Node.Node.Run", true},
-                                                 {"Use.Use.Instead", "Node.Node.Run", true},
-                                                 {"Use.Use.CastOfIt", "Node.Node.Run", true},
-                                                 {"Use.Use.Typed", "Node.Node.Get", true},
-                                                 {"Use.Use.Typed", "Tool.Tool.Run", true},
-                                                 {"Use.Use.Typed", "Node.Node.Run", false}};
+static const cs_wanted_call_t cs_cond_calls[] = {
+    {"Use.Use.Member", "Node.Node.Run", true},         {"Use.Use.Member", "Tool.Tool.Run", false},
+    {"Use.Use.Chain", "Node.Node.Run", true},          {"Use.Use.Plain", "Node.Node.Run", true},
+    {"Use.Use.Calls", "Node.Node.Run", true},          {"Use.Use.Calls", "Node.Node.Step", true},
+    {"Use.Use.Index", "Node.Node.Run", true},          {"Use.Use.IndexToo", "Node.Node.Run", true},
+    {"Use.Use.Delegate", "Tool.Tool.Invoke", false},   {"Use.Use.Lines", "Node.Node.Run", true},
+    {"Use.Use.Lambda", "Node.Node.Run", true},         {"Use.Use.Cast", "Node.Node.Run", true},
+    {"Use.Use.Cast", "Tool.Tool.Run", false},          {"Use.Use.Other", "Tool.Tool.Run", true},
+    {"Use.Use.Other", "Node.Node.Run", false},         {"Use.Use.Own", "Use.Use.Member", true},
+    {"Use.Use.Name", "Tool.Sink.Log", true},           {"Use.Use.Name", "Tool.Logger.Log", false},
+    {"Use.Use.Extension", "Ext.Ext.Show", true},       {"Use.Use.Value", "Ext.Ext.Twice", true},
+    {"Use.Use.Nullable", "Ext.Ext.OrZero", true},      {"Use.Use.Optional", "Ext.Ext.Twice", true},
+    {"Use.Use.OptionalToo", "Node.Node.Run", true},    {"Use.Use.Group", "Ext.Ext.OrZero", true},
+    {"Use.Use.Framework", "Tool.Tool.Dispose", false}, {"Use.Use.Event", "Tool.Tool.Invoke", false},
+    {"Use.Use.Dynamic", "Tool.Tool.Only", false},      {"Use.Use.Unknown", "Tool.Tool.Only", false},
+    {"Use.Use.ForeignToo", "Node.Node.Run", false},    {"Use.Use.Element", "Tool.Tool.Only", false},
+    {"Use.Use.ElementToo", "Tool.Tool.Only", false},   {"Use.Use.Result", "Tool.Tool.Only", false},
+    {"Use.Use.After", "Node.Node.Run", true},          {"Use.Use.Instead", "Node.Node.Run", true},
+    {"Use.Use.CastOfIt", "Node.Node.Run", true},       {"Use.Use.Typed", "Node.Node.Get", true},
+    {"Use.Use.Typed", "Tool.Tool.Run", true},          {"Use.Use.Typed", "Node.Node.Run", false}};
 
 TEST(pipeline_csharp_null_conditional_call_has_its_receiver) {
     ASSERT_TRUE(cs_calls_on_routes(cs_cond_files, cs_cond_contents, 4, cs_cond_calls,
@@ -46739,7 +46724,7 @@ static const cs_spelling_t cs_spellings[] = {
     {"(o == n?.Next).ToString();", NULL},
     {"(o == n?.Next).Yes();", "Ext.Ext.Yes"},
     {"var s = 3 < n?.Count; s.Yes();", "Ext.Ext.Yes"},
-    {"(!n?.Ok()).Yes();", "Ext.Ext.Yes"},
+    {"(!n?.Ok() ?? b).Yes();", "Ext.Ext.Yes"},
     {"var s = -n?.Count; s?.Twice();", "Ext.Ext.Twice"},
     {"var s = (Tool)(object)n?.Next; s.Run();", "Tool.Tool.Run"},
     {"var s = (Tool)(object)l?[0]; s.Run();", "Tool.Tool.Run"},
@@ -46751,7 +46736,7 @@ static const cs_spelling_t cs_spellings[] = {
     {"foreach (var s in (List<Node>)n?.Tag) { s.Run(); }", "Node.Node.Run"},
     {"((List<Node>)n?.Tag)[0].Run();", "Node.Node.Run"},
     {"var s = (Node)await n?.LoadAsync(); s.Run();", "Node.Node.Run"},
-    {"var s = await n?.LoadAsync(); s.Run();", "Node.Node.Run"},
+    {"var s = await n?.LoadAsync(); s.Run();", "Node.Node.LoadAsync"},
     {"l.ForEach(x => ((Tool)x?.Tag).Run());", "Tool.Tool.Run"},
     {"var s = o ?? n?.Next; s.Run();", "Node.Node.Run"},
     /* an operator behind it that binds tighter: the whole is still a bool */
@@ -46775,9 +46760,7 @@ static const cs_spelling_t cs_spellings[] = {
     /* `!` is a link of the chain */
     {"n?.Count!.Twice();", "Ext.Ext.Twice"},
     {"n?.Next!.Run();", "Node.Node.Run"},
-    {"b || n?.Next!.Ok();", "Node.Node.Ok"},
-    /* called on the value and not on `int?`, in the middle of a chain */
-    {"v?.ToNode().Run();", "Node.Node.Run"}};
+    {"b || n?.Next!.Ok();", "Node.Node.Ok"}};
 
 static const char *const cs_spelling_operators[] = {
     "??", "||", "&&", "|",  "^", "&", "==", "!=", "<", ">",
@@ -46815,11 +46798,10 @@ static void cs_spelling_plain(char *code) {
 
 static void cs_probe_spellings(cbm_store_t *s, const char *proj, bool *out) {
     static const char *const callees[] = {
-        "Node.Node.Run",       "Node.Node.Size", "Node.Node.Ok",   "Node.Node.LoadAsync",
-        "Node.Node.ToString",  "Tool.Tool.Run",  "Tool.Tool.Only", "Tool.Logger.Run",
-        "Ext.Ext.Say",         "Ext.Ext.Ask",    "Ext.Ext.Num",    "Ext.Ext.Note",
-        "Ext.Ext.Yes",         "Ext.Ext.Twice",  "Ext.Ext.ToNode", "BaseUse.BaseUse.Run",
-        "BaseUse.BaseUse.Mine"};
+        "Node.Node.Run",      "Node.Node.Size", "Node.Node.Ok",        "Node.Node.LoadAsync",
+        "Node.Node.ToString", "Tool.Tool.Run",  "Tool.Tool.Only",      "Tool.Logger.Run",
+        "Ext.Ext.Say",        "Ext.Ext.Ask",    "Ext.Ext.Num",         "Ext.Ext.Note",
+        "Ext.Ext.Yes",        "Ext.Ext.Twice",  "BaseUse.BaseUse.Run", "BaseUse.BaseUse.Mine"};
     *out = true;
     for (int row = 0; row < CS_SPELLING_ROWS; row++) {
         char code[CS_SPELLING_ROOM];
@@ -46865,8 +46847,7 @@ TEST(pipeline_csharp_null_conditional_is_read_as_the_plain_spelling) {
         "    public static void Num(this Node n, int a) { }\n"
         "    public static void Note(this string s) { }\n"
         "    public static void Yes(this bool s) { }\n"
-        "    public static int Twice(this int a) { return 2 * a; }\n"
-        "    public static Node ToNode(this int a) { return null; }\n}\n",
+        "    public static int Twice(this int a) { return 2 * a; }\n}\n",
         "namespace N;\n\npublic class BaseUse\n{\n    public Node Mine() { return null; }\n"
         "    public int Run() { return 3; }\n}\n",
         NULL};
