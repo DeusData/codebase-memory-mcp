@@ -47758,6 +47758,7 @@ static const struct {
     {"a: b: if (!(o instanceof Tool item)) return; use(item);", false, false},
     {"a: while (!(o instanceof Tool item)) { for (;;) { if (k) break a; } } use(item);", true,
      false},
+    {"if (!(o instanceof Tool item)) { } use(item);", true, false},
     {"int item; item = 3;", false, false},
 };
 enum { JAVA_LOCAL_BODIES = sizeof(java_local_bodies) / sizeof(java_local_bodies[0]) };
@@ -47844,6 +47845,100 @@ TEST(pipeline_java_local_name_is_not_the_field) {
     bool par = false;
     ASSERT_EQ(cs_index_on_route(files, contents, 6, false, java_probe_local_bodies, &seq), 0);
     ASSERT_EQ(cs_index_on_route(files, contents, 6, true, java_probe_local_bodies, &par), 0);
+    ASSERT_TRUE(seq);
+    ASSERT_TRUE(par);
+    PASS();
+}
+
+/* `this.x` in an anonymous or a local class: what it inherits from a class of the
+ * project, and neither what a class around it has nor what it declares itself. */
+static void java_probe_inherited_this(cbm_store_t *s, const char *proj, bool *out) {
+    static const struct {
+        const char *source;
+        const char *field;
+        bool want;
+    } uses[] = {
+        {"q.A.beside", "q.B.worth", true}, /* a local of the name */
+        {"q.A.given", "q.B.worth", true},
+        {"q.A.each", "q.B.worth", true},
+        {"q.A.pattern", "q.B.worth", true},
+        {"q.A.nested", "q.B.worth", false}, /* the class has one of its own */
+        {"q.A.other", "q.A.lone", false},   /* B has none, A is only around it */
+        {"q.A.F.none", "q.A.only", false},  /* nor has what the library gives F */
+        {"q.A.java.__file__", "q.A.M.price", false},
+        {"q.D.java.__file__", "q.D.dear", false},
+        {"q.S5.up", "q.B2.rare", true},  /* two classes up */
+        {"q.G.near", "q.B.worth", true}, /* `G.super.x` */
+        {"q.G.near", "q.G.worth", false},
+        {"q.G.In.far", "q.G.worth", false},
+        {"q.H.deep", "q.H.sole", false}, /* a member class of a local one */
+        {"q.H.java.__file__", "q.H.sole", false},
+        {"q.P.java.__file__", "q.P.first", false}, /* the file makes the reference */
+        {"q.P.java.__file__", "q.P.second", false},
+        {"q.P.java.__file__", "q.P.third", false},
+        {"q.P.java.__file__", "q.P.later", false},
+        {"q.P.java.__file__", "q.P.own", true}, /* `this` is the P there */
+        {"q.R.java.__file__", "q.B2.rare", true},
+        {"q.A.object", "q.B.worth", true}, /* a parameter is no member of a class */
+    };
+    out[0] = true;
+    for (size_t i = 0; i < sizeof(uses) / sizeof(uses[0]); i++) {
+        if ((cs_arity_edge(s, proj, uses[i].source, uses[i].field, "USAGE") ||
+             cs_arity_edge(s, proj, uses[i].source, uses[i].field, "WRITES")) != uses[i].want) {
+            printf("  %s -> %s should be %d\n", uses[i].source, uses[i].field, uses[i].want);
+            out[0] = false;
+        }
+    }
+}
+
+TEST(pipeline_java_inherited_this_in_a_class_without_a_node) {
+    const char *files[] = {"q/Tool.java", "q/B.java",  "q/B2.java", "q/S6.java",
+                           "q/S5.java",   "q/E2.java", "q/D.java",  "q/G.java",
+                           "q/H.java",    "q/P.java",  "q/R.java",  "q/A.java"};
+    const char *contents[] = {
+        "package q;\n\npublic class Tool {\n}\n",
+        "package q;\n\npublic class B {\n    Tool worth;\n}\n",
+        "package q;\n\npublic class B2 {\n    Tool rare;\n}\n",
+        "package q;\n\npublic class S6 extends B2 {\n}\n",
+        "package q;\n\npublic class S5 extends S6 {\n    void use(Object o) { }\n"
+        "    void up() { use(this.rare); }\n}\n",
+        "package q;\n\npublic class E2 {\n    Tool dear;\n}\n",
+        "package q;\n\npublic class D {\n    Tool dear;\n    void use(Object o) { }\n"
+        "    void m() { new E2() { void z() { use(this.dear); } }; }\n}\n",
+        "package q;\n\npublic class G extends B {\n    Tool worth;\n    void use(Object o) { }\n"
+        "    void near() { use(G.super.worth); }\n"
+        "    class In {\n        void far() { use(G.super.worth); }\n    }\n}\n",
+        "package q;\n\npublic class H {\n    Tool sole;\n    void use(Object o) { }\n"
+        "    void deep() {\n        class L {\n            class N extends lib.Missing {\n"
+        "                { use(this.sole); }\n                void g() { use(this.sole); }\n"
+        "            }\n        }\n    }\n}\n",
+        "package q;\n\npublic class P {\n    Tool first;\n    Tool second;\n    Tool third;\n"
+        "    Tool own;\n    Object copy = this.own;\n"
+        "    Object f = new lib.Missing() { { use(this.first); } };\n"
+        "    { new lib.Missing() { { this.second = null; } }; }\n"
+        "    enum M { ONE { { use(this.third); } }; }\n"
+        "    Object g = new lib.Missing() { { use(this.later); } };\n    Tool later;\n}\n",
+        "package q;\n\npublic class R {\n    Object f = new B2() { { use(this.rare); } };\n}\n",
+        "package q;\n\npublic class A {\n    Tool only;\n    Tool lone;\n    void use(Object o) { "
+        "}\n"
+        "    class F extends lib.Missing {\n        void none() { use(this.only); }\n    }\n"
+        "    void other() { new B() { { use(this.lone); } }; }\n"
+        "    void beside() { Tool worth = null; new B() { { use(this.worth); } }; }\n"
+        "    void given(Tool worth) { new B() { { use(this.worth); } }; }\n"
+        "    void each(java.util.List<Tool> xs) {\n"
+        "        for (Tool worth : xs) { new B() { { use(this.worth); } }; }\n    }\n"
+        "    void pattern(Object o) {\n"
+        "        if (o instanceof Tool worth) { new B() { { use(this.worth); } }; }\n    }\n"
+        "    void nested() {\n        class L extends B {\n            Tool worth;\n"
+        "            class N { Tool worth; }\n            { use(this.worth); }\n        }\n    }\n"
+        "    void object(B b) { F2 f = (Tool worth) -> null; use(b.worth); }\n"
+        "    enum M {\n        ONE { Tool price; void f() { System.out.println(this.price); } };\n"
+        "        Tool price;\n    }\n}\n"};
+    enum { FILES = sizeof(files) / sizeof(files[0]) };
+    bool seq = false;
+    bool par = false;
+    ASSERT_EQ(cs_index_on_route(files, contents, FILES, false, java_probe_inherited_this, &seq), 0);
+    ASSERT_EQ(cs_index_on_route(files, contents, FILES, true, java_probe_inherited_this, &par), 0);
     ASSERT_TRUE(seq);
     ASSERT_TRUE(par);
     PASS();
@@ -66797,6 +66892,7 @@ SUITE(pipeline_e) {
 SUITE(pipeline_semantic_manifest_repro) {
     RUN_TEST(pipeline_java_nested_interface_import);
     RUN_TEST(pipeline_java_local_name_is_not_the_field);
+    RUN_TEST(pipeline_java_inherited_this_in_a_class_without_a_node);
     RUN_TEST(pipeline_java_on_demand_imports_semantic_upgrade);
     RUN_TEST(pipeline_kotlin_declared_types_semantic_upgrade);
     RUN_TEST(incremental_downgrade_preserves_scope_and_artifact_across_change_noop_delete);
