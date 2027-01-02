@@ -2050,6 +2050,45 @@ static void process_assignment(PHPLSPContext *ctx, TSNode node) {
     }
 }
 
+/* Collect every variable a `list(...)` / `[...]` destructuring target
+ * writes: plain variables, `&$v` references, nested lists and the value
+ * side of `'key' => $v` entries. */
+static void php_collect_list_targets(TSNode list, TSNode *out, int *count, int cap) {
+    uint32_t nc = ts_node_child_count(list);
+    for (uint32_t i = 0; i < nc && *count < cap; i++) {
+        TSNode c = ts_node_child(list, i);
+        if (ts_node_is_null(c) || !ts_node_is_named(c))
+            continue;
+        if (node_is(c, "pair")) {
+            uint32_t pnc = ts_node_named_child_count(c);
+            if (pnc == 0)
+                continue;
+            c = ts_node_named_child(c, pnc - 1);
+        }
+        if (node_is(c, "by_ref") && ts_node_named_child_count(c) > 0)
+            c = ts_node_named_child(c, 0);
+        if (node_is(c, "variable_name"))
+            out[(*count)++] = c;
+        else if (node_is(c, "list_literal"))
+            php_collect_list_targets(c, out, count, cap);
+    }
+}
+
+/* Add one foreach target (`$v`, `&$v` or a destructuring list) to the loop
+ * variables. A list gets its own slots: its variables hold parts of the
+ * element, not the element itself, so they are bound to UNKNOWN. */
+static void php_add_foreach_target(TSNode c, TSNode *loop_vars, int *loop_var_count,
+                                   TSNode *list_vars, int *list_var_count) {
+    if (node_is(c, "by_ref") && ts_node_named_child_count(c) > 0)
+        c = ts_node_named_child(c, 0);
+    if (node_is(c, "variable_name")) {
+        if (*loop_var_count < 4)
+            loop_vars[(*loop_var_count)++] = c;
+    } else if (node_is(c, "list_literal")) {
+        php_collect_list_targets(c, list_vars, list_var_count, 16);
+    }
+}
+
 static void process_foreach(PHPLSPContext *ctx, TSNode node) {
     /* Try to extract the iterable expression's element type. tree-sitter-php
      * emits the iterable as the first sibling expression after `foreach (`,
@@ -2067,6 +2106,9 @@ static void process_foreach(PHPLSPContext *ctx, TSNode node) {
     TSNode loop_vars[4];
     int loop_var_count = 0;
     memset(loop_vars, 0, sizeof(loop_vars));
+    TSNode list_vars[16];
+    int list_var_count = 0;
+    memset(list_vars, 0, sizeof(list_vars));
 
     /* tree-sitter-php emits foreach_statement children in source order:
      *   <iterable expression> ... `as` ... <loop var(s)> ... <body>
@@ -2093,19 +2135,19 @@ static void process_foreach(PHPLSPContext *ctx, TSNode node) {
         }
         if (ts_node_is_null(iterable)) {
             iterable = c;
-        } else if (strcmp(k, "variable_name") == 0 && loop_var_count < 4) {
-            loop_vars[loop_var_count++] = c;
         } else if (strcmp(k, "pair") == 0) {
-            /* `$k => $v` — extract both variable_names; the second is the
-             * value, gets the elem_type. */
+            /* `$k => $v` — extract both targets; the second is the value,
+             * gets the elem_type. The value may also be `&$v` or a list. */
             uint32_t pnc = ts_node_child_count(c);
             for (uint32_t j = 0; j < pnc; j++) {
                 TSNode pc = ts_node_child(c, j);
-                if (!ts_node_is_null(pc) && ts_node_is_named(pc) &&
-                    strcmp(ts_node_type(pc), "variable_name") == 0 && loop_var_count < 4) {
-                    loop_vars[loop_var_count++] = pc;
+                if (!ts_node_is_null(pc) && ts_node_is_named(pc)) {
+                    php_add_foreach_target(pc, loop_vars, &loop_var_count, list_vars,
+                                           &list_var_count);
                 }
             }
+        } else {
+            php_add_foreach_target(c, loop_vars, &loop_var_count, list_vars, &list_var_count);
         }
     }
 
@@ -2145,6 +2187,13 @@ static void process_foreach(PHPLSPContext *ctx, TSNode node) {
         const char *name = (t[0] == '$') ? t + 1 : t;
         const CBMType *bind_type = (i == loop_var_count - 1) ? elem_type : cbm_type_unknown();
         cbm_scope_bind(ctx->current_scope, name, bind_type);
+    }
+    for (int i = 0; i < list_var_count; i++) {
+        char *t = php_node_text(ctx, list_vars[i]);
+        if (!t)
+            continue;
+        const char *name = (t[0] == '$') ? t + 1 : t;
+        cbm_scope_bind(ctx->current_scope, name, cbm_type_unknown());
     }
 }
 
