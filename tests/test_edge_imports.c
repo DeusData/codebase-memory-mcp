@@ -2038,7 +2038,8 @@ TEST(ei_py_name_guess_does_not_lead_into_tests) {
         {"shop/clock/registry.py", "from vendored import lazy\n\n\nclass Clock:\n"          \
                                    "    def tick_once(self):\n        return 1\n\n\n"       \
                                    "clock = lazy(Clock)\n"},                                \
-        {"shop/again.py", "from shop.clock import clock\n"},                                \
+        {"shop/timer.py", "from vendored import lazy\n\ntimer = lazy()\n"},                 \
+        {"shop/again.py", "from shop.clock import clock\nfrom shop.timer import timer\n"},  \
         {"shop/postgres.py", "from . import five as pool\nfrom .db.conn import sql\n"},     \
         {"shop/compat.py", "import sys\n\nif sys.version_info < (3, 11):\n"                 \
                            "    import tomli as tomllib\nelse:\n    import tomllib\n"},     \
@@ -2082,7 +2083,9 @@ TEST(ei_py_import_of_the_project_says_where_the_name_is) {
                         "def value_knows():\n    hooks.call_back()\n\n\n"
                         "def value_method():\n    HOST.repo.fetch()\n\n\n"
                         "def name_of_package():\n    clock.tick_once()\n\n\n"
-                        "def name_of_package_handed_on():\n    again.clock.tick_once()\n"}};
+                        "def name_of_package_handed_on():\n    again.clock.tick_once()\n\n\n"
+                        "def name_of_module_handed_on():\n    again.timer.tick_once()\n\n\n"
+                        "def method_from_library():\n    postgres.sql.fetch()\n"}};
     static const EIPkgCall want[] = {{"from_library", NULL},
                                      {"own", ".sql.own_rows"},
                                      {"handed_on", NULL},
@@ -2099,7 +2102,9 @@ TEST(ei_py_import_of_the_project_says_where_the_name_is) {
                                      {"value_knows", ".tools.call_back"},
                                      {"value_method", ".input.Repo.fetch"},
                                      {"name_of_package", ".Clock.tick_once"},
-                                     {"name_of_package_handed_on", ".Clock.tick_once"}};
+                                     {"name_of_package_handed_on", ".Clock.tick_once"},
+                                     {"name_of_module_handed_on", ".Clock.tick_once"},
+                                     {"method_from_library", NULL}};
     enum { FILES = sizeof(files) / sizeof(files[0]), WANTS = sizeof(want) / sizeof(want[0]) };
     bool seq = ei_pkgcall_case("import guard", files, FILES, want, WANTS, 0);
     bool par = ei_pkgcall_case("import guard", files, FILES, want, WANTS, EI_PKGCALL_PAD);

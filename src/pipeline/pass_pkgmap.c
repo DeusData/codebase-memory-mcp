@@ -2365,6 +2365,20 @@ static bool python_path_import(const py_import_walk_t *w, const cbm_gbuf_node_t 
     return found;
 }
 
+/* An import of `name` can lead to the module that hands it on. One of the same name
+ * (`from django.apps import apps`) is a package, or defines the name itself. */
+static bool python_may_hand_on(const py_import_walk_t *w, const cbm_gbuf_node_t *module,
+                               const char *name, size_t len) {
+    if (!python_node_is_module(module) || !python_node_named(module, name, len) ||
+        strcmp(module->label, "Folder") == 0) {
+        return python_node_is_module(module);
+    }
+    char qn[CBM_SZ_1K];
+    snprintf(qn, sizeof(qn), "%.*s.%.*s", (int)cbm_fqn_symbol_scope_len(module->qualified_name),
+             module->qualified_name, (int)len, name);
+    return cbm_gbuf_find_by_qn(w->gbuf, qn) != NULL;
+}
+
 static bool python_import_may_lead(const py_import_walk_t *w, const cbm_gbuf_node_t *node,
                                    const char *rest, int depth) {
     if (!node->label || !node->qualified_name || !node->file_path || depth > PY_IMPORT_WALK_MAX) {
@@ -2405,10 +2419,10 @@ static bool python_import_may_lead(const py_import_walk_t *w, const cbm_gbuf_nod
         if (!to) {
             continue;
         }
-        /* a module is the name itself, or the one that hands it on, also when both
-         * have the same name (`from django.apps import apps`) */
+        /* a module is the name itself, or the one that hands it on */
         if (!to->label ||
-            (python_node_is_module(to) && python_import_may_lead(w, to, rest, depth + SKIP_ONE)) ||
+            (python_may_hand_on(w, to, rest, len) &&
+             python_import_may_lead(w, to, rest, depth + SKIP_ONE)) ||
             python_import_may_lead(w, to, next, depth + SKIP_ONE)) {
             return true;
         }
