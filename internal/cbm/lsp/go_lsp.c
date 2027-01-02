@@ -2254,11 +2254,13 @@ static void go_note_unread_fields(GoLSPContext *ctx, const CBMType *type, TSNode
     }
 }
 
-/* `T(h)` and `(*T)(h)`: the fields of T hold what h holds, whatever that is. */
+/* `T(h)` and `(*T)(h)`: the fields of T hold what h holds, whatever that is.
+ * `(*T)(nil)`, as in `var _ I = (*T)(nil)`, has no fields to give a value. */
 static void go_note_conversion(GoLSPContext *ctx, TSNode call) {
     TSNode target = ts_node_child_by_field_name(call, "function", 8);
     TSNode args = ts_node_child_by_field_name(call, "arguments", 9);
-    if (ts_node_is_null(target) || ts_node_is_null(args) || ts_node_named_child_count(args) != 1) {
+    if (ts_node_is_null(target) || ts_node_is_null(args) || ts_node_named_child_count(args) != 1 ||
+        strcmp(ts_node_type(ts_node_named_child(args, 0)), "nil") == 0) {
         return;
     }
     while (strcmp(ts_node_type(target), "parenthesized_expression") == 0 ||
