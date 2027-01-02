@@ -13781,6 +13781,41 @@ static bool trace_reduce_optional(trace_unresolved_t *page, bool graph_fields, b
     return false;
 }
 
+/* An edge type the index does not hold matches nothing, and the empty answer
+ * reads as "nobody calls this". Writes a hint that names the first such type
+ * and the types the index has; leaves out empty when every type is there, or
+ * the index has none or cannot be read. */
+static void trace_missing_edge_type_hint(cbm_store_t *store, const char *project,
+                                         const char *const *types, int type_count, char *out,
+                                         size_t out_size) {
+    out[0] = '\0';
+    cbm_schema_info_t schema = {0};
+    if (cbm_store_get_schema_counts(store, project, &schema) != CBM_STORE_OK) {
+        return;
+    }
+    const char *missing = NULL;
+    for (int t = 0; t < type_count && !missing; t++) {
+        bool held = false;
+        for (int i = 0; i < schema.edge_type_count && !held; i++) {
+            held = schema.edge_types[i].type && strcmp(schema.edge_types[i].type, types[t]) == 0;
+        }
+        missing = held ? NULL : types[t];
+    }
+    if (missing && schema.edge_type_count > 0) {
+        char shown[CBM_SZ_64];
+        (void)snprintf(shown, sizeof(shown), "%s", missing);
+        (void)cbm_utf8_trim_partial(shown);
+        int used = 0;
+        CBM_SNPRINTF_APPEND(out, out_size, used,
+                            "this index has no %s edges; its edge types: ", shown);
+        for (int i = 0; i < schema.edge_type_count; i++) {
+            CBM_SNPRINTF_APPEND(out, out_size, used, "%s%s", i > 0 ? ", " : "",
+                                schema.edge_types[i].type ? schema.edge_types[i].type : "");
+        }
+    }
+    cbm_store_schema_free(&schema);
+}
+
 static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
     char *func_name = cbm_mcp_get_string_arg(args, "function_name");
     char *project = get_project_arg(args);
@@ -14203,6 +14238,13 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
                                                           trace_includes_calls, args, trace_limit);
     bool graph_fields = emit_optional_fields;
     emit_optional_fields |= unresolved.shown > 0;
+    /* Only for edge types the caller named, and only when nothing was reached:
+     * a mode lists types a project may well lack, and rows speak for themselves. */
+    char type_hint[CBM_SZ_1K] = "";
+    if (et_doc_keep && tr_out.visited_count == 0 && tr_in.visited_count == 0) {
+        trace_missing_edge_type_hint(store, project, edge_types, edge_type_count, type_hint,
+                                     sizeof(type_hint));
+    }
 
 render_trace_output:;
     int rows_left = row_target;
@@ -14341,6 +14383,9 @@ render_trace_output:;
         }
         trace_remotes_tree(&sb, &remote_in, list_remotes);
         trace_unresolved_tree(&sb, &unresolved, unresolved.shown);
+        if (type_hint[0]) {
+            cbm_tree_scalar_str(&sb, "hint", type_hint);
+        }
         if (trace_truncated) {
             cbm_tree_scalar_bool(&sb, "truncated", true);
             cbm_tree_scalar_bool(&sb, "has_more", more_rows);
@@ -14444,6 +14489,9 @@ render_trace_output:;
         }
         trace_remotes_json(doc, root, &remote_in, list_remotes);
         trace_unresolved_json(doc, root, &unresolved, unresolved.shown);
+        if (type_hint[0]) {
+            yyjson_mut_obj_add_str(doc, root, "hint", type_hint);
+        }
         if (trace_truncated) {
             yyjson_mut_obj_add_bool(doc, root, "truncated", true);
             yyjson_mut_obj_add_bool(doc, root, "has_more", more_rows);
@@ -14486,6 +14534,10 @@ render_trace_output:;
      * diagnostics yield first; if primary graph rows still do not fit, find
      * the largest whole-row prefix. Cursor watermarks are recomputed on every
      * render, so `next` always follows the last row actually emitted. */
+    if (json && strlen(json) > output_budget_bytes && type_hint[0]) {
+        type_hint[0] = '\0'; /* the smallest budgets have no room for it */
+        goto render_trace_output;
+    }
     if (json && strlen(json) > output_budget_bytes) {
         output_budget_hit = true;
         if (emit_possibles && possibles.items.count > 0) {
