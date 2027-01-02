@@ -33866,6 +33866,80 @@ TEST(index_repository_refuses_overbroad_roots_by_default) {
     PASS();
 }
 
+static char *index_target_status_stub(void *context, const char *project) {
+    (void)context;
+    (void)project;
+    return cbm_mcp_text_result("{\"status\":\"running\"}", false);
+}
+
+/* A repo_path with no directory behind it is said to be exactly that. It is not
+ * offered for approval as a broad root, and "Check repo_path exists" is not
+ * left to the caller. */
+TEST(index_repository_says_when_repo_path_is_no_directory) {
+    const char *saved_root = getenv("CBM_ALLOWED_ROOT");
+    char *saved_root_copy = saved_root ? strdup(saved_root) : NULL;
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    char base[CBM_SZ_1K];
+    snprintf(base, sizeof(base), "%s/cbm-index-target-XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(base));
+    char cache[CBM_SZ_2K];
+    char file[CBM_SZ_2K];
+    snprintf(cache, sizeof(cache), "%s/cache", base);
+    snprintf(file, sizeof(file), "%s/main.c", base);
+    bool setup = cbm_mkdir(cache) == 0 && th_write_file(file, "int main(void);\n") == 0;
+    cbm_unsetenv("CBM_ALLOWED_ROOT");
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+
+    char *broad = cbm_mcp_handle_tool(srv, "index_repository",
+                                      "{\"repo_path\":\"/cbm-no-such-top-level-directory\"}");
+    cbm_mcp_server_set_index_status_provider(srv, index_target_status_stub, NULL);
+    char *status =
+        cbm_mcp_handle_tool(srv, "index_repository",
+                            "{\"status\":true,\"repo_path\":\"/cbm-no-such-top-level-directory\"}");
+    char args[CBM_SZ_4K];
+    snprintf(args, sizeof(args), "{\"repo_path\":\"%s/nowhere\"}", base);
+    char *absent = cbm_mcp_handle_tool(srv, "index_repository", args);
+    snprintf(args, sizeof(args), "{\"repo_path\":\"%s\"}", file);
+    char *regular = cbm_mcp_handle_tool(srv, "index_repository", args);
+    char *existing = cbm_mcp_handle_tool(srv, "index_repository", "{\"repo_path\":\"/usr\"}");
+
+    cbm_mcp_server_free(srv);
+    restore_cache_dir(saved_cache_copy);
+    free(saved_cache_copy);
+    if (saved_root_copy) {
+        cbm_setenv("CBM_ALLOWED_ROOT", saved_root_copy, 1);
+        free(saved_root_copy);
+    }
+    th_rmtree(base);
+
+    ASSERT_TRUE(setup);
+    ASSERT_NOT_NULL(broad);
+    ASSERT_NOT_NULL(strstr(broad, "repo_path does not exist"));
+    ASSERT_NULL(strstr(broad, "--approve-broad"));
+    ASSERT_NOT_NULL(status);
+    ASSERT_NOT_NULL(strstr(status, "repo_path does not exist"));
+    ASSERT_NULL(strstr(status, "--approve-broad"));
+    ASSERT_NOT_NULL(absent);
+    ASSERT_NOT_NULL(strstr(absent, "target_unavailable"));
+    ASSERT_NOT_NULL(strstr(absent, "Pipeline failed: repo_path does not exist"));
+    ASSERT_NOT_NULL(regular);
+    ASSERT_NOT_NULL(strstr(regular, "target_unavailable"));
+    ASSERT_NOT_NULL(strstr(regular, "Pipeline failed: repo_path is not a directory"));
+    ASSERT_NOT_NULL(existing);
+#ifndef _WIN32
+    /* A broad root that is there keeps its refusal and the way to approve it. */
+    ASSERT_NOT_NULL(strstr(existing, "allow-root --approve-broad"));
+#endif
+    free(broad);
+    free(status);
+    free(absent);
+    free(regular);
+    free(existing);
+    PASS();
+}
+
 /* Opt-in workspace boundary: when CBM_ALLOWED_ROOT is set, index_repository
  * must refuse a repo_path that resolves outside it. Unset (the default) imposes
  * no restriction. */
@@ -36526,6 +36600,7 @@ SUITE(mcp) {
     RUN_TEST(detect_changes_rejects_windows_cmd_metacharacters_in_base_branch);
     RUN_TEST(detect_changes_rejects_windows_cmd_metacharacters_in_project_root);
     RUN_TEST(index_repository_refuses_overbroad_roots_by_default);
+    RUN_TEST(index_repository_says_when_repo_path_is_no_directory);
     RUN_TEST(index_repository_honors_allowed_root);
     RUN_TEST(index_repository_reads_allowed_root_via_safe_getenv);
     RUN_TEST(index_repository_status_reads_allowed_root_via_safe_getenv);
