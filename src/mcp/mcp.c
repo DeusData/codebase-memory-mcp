@@ -24211,10 +24211,12 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
      * Route it through base_branch so the shared shell-arg validation and the
      * existing `<base>...HEAD` (three-dot) diff apply unchanged — `since` thus
      * adopts the same merge-base semantics base_branch already uses. */
+    const char *base_param = "base_branch"; /* the parameter an error names */
     if (since && since[0]) {
         free(base_branch);
         base_branch = since; /* transfer ownership */
         since = NULL;
+        base_param = "since";
     }
     free(since); /* no-op after the swap (since is NULL); frees it otherwise */
 
@@ -24232,7 +24234,9 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
         free(project);
         free(base_branch);
         free(scope);
-        return cbm_mcp_text_result("base_branch contains invalid characters", true);
+        char invalid[CBM_SZ_64];
+        snprintf(invalid, sizeof(invalid), "%s contains invalid characters", base_param);
+        return cbm_mcp_text_result(invalid, true);
     }
 
     char *root_path = get_project_root(srv, project);
@@ -24367,8 +24371,8 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
         char resolve_error[CBM_SZ_2K];
         if (!base_defaulted) {
             snprintf(resolve_error, sizeof(resolve_error),
-                     "git revision resolution failed: base_branch \"%s\" or HEAD is not a commit",
-                     base_branch);
+                     "git revision resolution failed: %s \"%s\" or HEAD is not a commit",
+                     base_param, base_branch);
         } else if (!default_base_found) {
             snprintf(resolve_error, sizeof(resolve_error),
                      "git revision resolution failed: no default base found (tried origin/HEAD, "
