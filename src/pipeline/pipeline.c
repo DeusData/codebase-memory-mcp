@@ -1547,6 +1547,23 @@ static bool unresolved_append_row(cbm_pipeline_t *p, const char *path, const cha
     return true;
 }
 
+void cbm_pipeline_note_shared_member_calls(CBMFileResult *result, const CBMCallEvidence *evidence) {
+    for (int i = 0; result && evidence && i < result->calls.count; i++) {
+        const CBMCall *call = &result->calls.items[i];
+        if (!evidence[i].shared_member || evidence[i].calls_emitted || !call->enclosing_func_qn) {
+            continue;
+        }
+        CBMResolvedCall row = {.caller_qn = call->enclosing_func_qn,
+                               .callee_qn = call->callee_name,
+                               .strategy = "lsp_unresolved",
+                               .reason = "shared_object_member",
+                               .kind = CBM_RESOLVED_INVOCATION,
+                               .site_start_byte = call->site_start_byte,
+                               .site_end_byte = call->site_end_byte};
+        cbm_resolvedcall_push(&result->resolved_calls, &result->arena, row);
+    }
+}
+
 void cbm_pipeline_record_unresolved_calls(cbm_pipeline_t *p, const char *rel_path,
                                           const CBMFileResult *result,
                                           const CBMCallEvidence *evidence) {
@@ -2878,7 +2895,9 @@ static void log_result_census(const char *tag, CBMFileResult **cache, int file_c
                     census_len(def->type_facts->base_kinds) +
                     census_list(def->type_facts->base_fqns) + census_list(def->type_facts->mixins) +
                     census_len(def->type_facts->mixin_kinds) +
-                    census_len(def->type_facts->member_rules);
+                    census_len(def->type_facts->member_rules) +
+                    census_len(def->type_facts->php_fields) +
+                    census_len(def->type_facts->ruby_body);
             }
         }
         for (int c = 0; c < r->calls.count; c++) {

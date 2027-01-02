@@ -96,7 +96,7 @@ static const sc_lang_t *sc_lang(CBMLanguage lang) {
 }
 
 bool cbm_extract_scope_has_row(CBMLanguage lang) {
-    return sc_lang(lang) != NULL || lang == CBM_LANG_SCALA;
+    return sc_lang(lang) != NULL || lang == CBM_LANG_SCALA || lang == CBM_LANG_DART;
 }
 
 /* ── Definitions by start line, imports by start byte ─────────────── */
@@ -2065,12 +2065,309 @@ static void sx_end(struct sx_walk *x) {
     }
 }
 
+/* ── Dart ──────────────────────────────────────────────────────────────
+ *
+ * A library's names are its top-level declarations, those of its parts and
+ * what its directives import. All of them stand at the top level of a file,
+ * so the facts come from the root's children (and, for a class, from its
+ * body's) and not from a walk. */
+
+static const char *SD_VARIABLES[] = {"initialized_identifier_list", "static_final_declaration_list",
+                                     "identifier_list", NULL};
+static const char *SD_CONSTRUCTORS[] = {"constructor_signature", "constant_constructor_signature",
+                                        "factory_constructor_signature",
+                                        "redirecting_factory_constructor_signature", NULL};
+static const char *SD_CLASSES[] = {"class_definition",           "mixin_declaration",
+                                   "enum_declaration",           "extension_declaration",
+                                   "extension_type_declaration", NULL};
+static const char *SD_BODIES[] = {"class_body", "enum_body", "extension_body", NULL};
+static const char *SD_FUNCTIONS[] = {"function_signature", "getter_signature", NULL};
+/* The kinds that bind the identifiers right below them: the one in the field
+ * `name` where there is one. */
+static const char *SD_BINDERS[] = {"formal_parameter",
+                                   "constructor_param",
+                                   "super_formal_parameter",
+                                   "for_loop_parts",
+                                   "initialized_variable_definition",
+                                   "initialized_identifier",
+                                   "variable_pattern",
+                                   "constant_pattern",
+                                   "catch_parameters",
+                                   "function_signature",
+                                   NULL};
+
+static bool sd_is(TSNode n, const char *kind) {
+    return strcmp(ts_node_type(n), kind) == 0;
+}
+
+/* The children of `n`, tokens included, read in one pass. */
+static const TSNode *sd_children(sc_walk_t *w, TSNode n, uint32_t *count) {
+    uint32_t c = ts_node_child_count(n);
+    TSNode *v = c ? cbm_arena_alloc(w->ctx->arena, c * sizeof(*v)) : NULL;
+    w->failed = w->failed || (c && !v);
+    *count = 0;
+    TSTreeCursor cur = ts_tree_cursor_new(n);
+    for (bool more = v && ts_tree_cursor_goto_first_child(&cur); more && *count < c;
+         more = ts_tree_cursor_goto_next_sibling(&cur)) {
+        v[(*count)++] = ts_tree_cursor_current_node(&cur);
+    }
+    ts_tree_cursor_delete(&cur);
+    w->visited += *count;
+    return v;
+}
+
+/* The text of the plain string literal in a `uri` node (no raw string, no
+ * escape, no interpolation, no adjacent strings), or NULL. */
+static const char *sd_uri(const sc_walk_t *w, TSNode uri) {
+    TSNode lit = ts_node_is_null(uri) ? uri : cbm_find_child_by_kind(uri, "string_literal");
+    if (ts_node_is_null(lit)) {
+        return NULL;
+    }
+    const char *s = w->ctx->source + ts_node_start_byte(lit);
+    size_t n = ts_node_end_byte(lit) - ts_node_start_byte(lit);
+    if (n <= PAIR_LEN || (s[0] != '\'' && s[0] != '"') || s[n - SKIP_ONE] != s[0] ||
+        memchr(s + SKIP_ONE, s[0], n - PAIR_LEN) || memchr(s, '\\', n) || memchr(s, '$', n)) {
+        return NULL;
+    }
+    return cbm_arena_strndup(w->ctx->arena, s + SKIP_ONE, n - PAIR_LEN);
+}
+
+/* An import or export: its INCLUDE event, with its prefix and combinators in
+ * the form cbm.h gives. */
+static void sd_include(sc_walk_t *w, TSNode n) {
+    TSNode lib = cbm_find_child_by_kind(n, "library_import");
+    bool exports = ts_node_is_null(lib);
+    TSNode spec = exports ? cbm_find_child_by_kind(n, "library_export")
+                          : cbm_find_child_by_kind(lib, "import_specification");
+    uint32_t at = ts_node_start_byte(n);
+    int k = sc_lower_bound(w->imps, w->nimps, at, &w->steps);
+    if (ts_node_is_null(spec) || k >= w->nimps || w->imps[k].key != at) {
+        return;
+    }
+    /* `'a.dart' if (dart.library.io) 'b.dart'` has a second child: which
+     * file it names is not read */
+    TSNode uri = cbm_find_child_by_kind(spec, "configurable_uri");
+    bool read = ts_node_is_null(uri) || ts_node_named_child_count(uri) == SKIP_ONE;
+    uri = cbm_find_child_by_kind(ts_node_is_null(uri) ? spec : uri, "uri");
+    read = read && sd_uri(w, uri) != NULL;
+    /* in the source a byte at least follows each name and each operator */
+    char *filter = cbm_arena_alloc(w->ctx->arena, ts_node_end_byte(n) - at + PAIR_LEN);
+    size_t used = 0;
+    uint32_t c;
+    const TSNode *part = sd_children(w, spec, &c);
+    for (uint32_t i = 0; filter && i < c; i++) {
+        uint32_t names = SKIP_ONE;
+        bool prefix = sd_is(part[i], "identifier");
+        const TSNode *word = &part[i];
+        if (!prefix) {
+            word = sd_is(part[i], "combinator") ? sd_children(w, part[i], &names) : NULL;
+        }
+        for (uint32_t j = 0; word && j < names; j++) {
+            if (sd_is(word[j], "show") || sd_is(word[j], "hide")) {
+                filter[used++] = sd_is(word[j], "show") ? '+' : '-';
+            } else if (sd_is(word[j], "identifier")) {
+                size_t len = ts_node_end_byte(word[j]) - ts_node_start_byte(word[j]);
+                memcpy(filter + used, w->ctx->source + ts_node_start_byte(word[j]), len);
+                used += len;
+                if (!prefix) {
+                    filter[used++] = ',';
+                }
+            }
+        }
+    }
+    if (!filter) {
+        w->failed = true;
+        return;
+    }
+    filter[used] = '\0';
+    sc_emit(w, CBM_SCOPE_INCLUDE, used ? filter : NULL, NULL, w->imps[k].index, ts_node_end_byte(n),
+            (uint8_t)((exports ? CBM_SCOPE_REEXPORT : 0) | (read ? 0 : CBM_SCOPE_CONDITIONAL)));
+}
+
+/* A top-level declaration's name: DEF with its definition, ASSIGN without. */
+static void sd_declare(sc_walk_t *w, TSNode decl, TSNode name, uint8_t flags) {
+    const char *text = sc_text(w, name);
+    if (text) {
+        int d = sc_find_def(w, ts_node_start_point(decl).row + TS_LINE_OFFSET, text, NULL);
+        sc_emit(w, d >= 0 ? CBM_SCOPE_DEF : CBM_SCOPE_ASSIGN, text, NULL, d, ts_node_end_byte(decl),
+                flags);
+    }
+}
+
+/* `name` means a member or a local in all of `range`. */
+static void sd_shadow(sc_walk_t *w, TSNode name, TSNode range) {
+    const char *text = sc_text(w, name);
+    if (text) {
+        sc_emit(w, CBM_SCOPE_SHADOW, text, NULL, (int32_t)ts_node_start_byte(range),
+                ts_node_end_byte(range), 0);
+    }
+}
+
+/* The names bound anywhere in `code`, a top-level or class-level declaration:
+ * the walk opens no scope for a parameter of an initialiser list or a variable
+ * of a collection there (extract_usages.c), so each hides its name in all of
+ * `range`. */
+static void sd_bindings(sc_walk_t *w, TSNode code, TSNode range) {
+    TSTreeCursor cur = ts_tree_cursor_new(code);
+    for (bool more = true; more;) {
+        TSNode n = ts_tree_cursor_current_node(&cur);
+        w->visited++;
+        if (cbm_kind_in_set(n, SD_BINDERS)) {
+            TSNode name = ts_node_child_by_field_name(n, TS_FIELD("name"));
+            uint32_t c = SKIP_ONE;
+            const TSNode *bound = ts_node_is_null(name) ? sd_children(w, n, &c) : &name;
+            for (uint32_t i = 0; i < c; i++) {
+                if (sd_is(bound[i], "identifier")) {
+                    sd_shadow(w, bound[i], range);
+                }
+            }
+        }
+        more = ts_tree_cursor_goto_first_child(&cur) || ts_tree_cursor_goto_next_sibling(&cur);
+        while (!more && ts_tree_cursor_goto_parent(&cur)) {
+            more = ts_tree_cursor_goto_next_sibling(&cur);
+        }
+    }
+    ts_tree_cursor_delete(&cur);
+}
+
+/* The declarators of a variable list: members of `body`, or top-level
+ * declarations when it is NULL. */
+static void sd_variables(sc_walk_t *w, TSNode list, const TSNode *body) {
+    uint32_t c;
+    const TSNode *one = sd_children(w, list, &c);
+    for (uint32_t i = 0; i < c; i++) {
+        uint32_t parts;
+        const TSNode *part = sd_children(w, one[i], &parts);
+        bool bare = sd_is(one[i], "identifier");
+        if (!bare && (parts == 0 || !sd_is(part[0], "identifier"))) {
+            continue; /* a comma */
+        }
+        TSNode id = bare ? one[i] : part[0];
+        if (body) {
+            sd_shadow(w, id, *body);
+        } else {
+            sd_declare(w, one[i], id, 0);
+        }
+        for (uint32_t j = SKIP_ONE; j < parts; j++) {
+            sd_bindings(w, part[j], part[j]); /* its initialiser */
+        }
+    }
+}
+
+/* One member of the class `cls` (NULL: it has no name) with the body `body`. */
+static void sd_member(sc_walk_t *w, TSNode member, const char *cls, TSNode body) {
+    if (sd_is(member, "function_body")) {
+        return; /* of the signature before it: the unified walk models its scopes */
+    }
+    uint32_t end = ts_node_end_byte(member);
+    bool is_static = false;
+    uint32_t c;
+    const TSNode *part = sd_children(w, member, &c);
+    for (uint32_t i = 0; i < c; i++) {
+        if (sd_is(part[i], "static")) {
+            is_static = true;
+        } else if (sd_is(part[i], "identifier")) {
+            sd_shadow(w, part[i], body); /* an enum's value, `external int x;` */
+        } else if (cbm_kind_in_set(part[i], SD_VARIABLES)) {
+            sd_variables(w, part[i], &body);
+        } else if (cbm_kind_in_set(part[i], SD_FUNCTIONS)) {
+            TSNode name = ts_node_child_by_field_name(part[i], TS_FIELD("name"));
+            sd_shadow(w, name, body);
+            if (is_static && cls && sd_is(part[i], "function_signature")) {
+                sc_emit(w, CBM_SCOPE_MEMBER, sc_text(w, name), cls, -1, end, CBM_SCOPE_STATIC);
+            } else if (!cls && sd_is(body, "extension_body") && sc_text(w, name)) {
+                sc_emit(w, CBM_SCOPE_MEMBER, sc_text(w, name), "extension", -1, end, 0);
+            }
+        } else if (cbm_kind_in_set(part[i], SD_CONSTRUCTORS)) {
+            TSNode owner = cbm_find_child_by_kind(part[i], "identifier");
+            TSNode name = ts_node_is_null(owner) ? owner : ts_node_next_named_sibling(owner);
+            if (cls && !ts_node_is_null(name) && sd_is(name, "identifier")) {
+                sc_emit(w, CBM_SCOPE_MEMBER, sc_text(w, name), cls, -1, end, 0);
+            }
+            sd_bindings(w, member, member);
+        }
+    }
+}
+
+static void sd_class(sc_walk_t *w, TSNode n) {
+    TSNode name = ts_node_child_by_field_name(n, TS_FIELD("name"));
+    if (ts_node_is_null(name)) {
+        name = cbm_dart_mixin_name(CBM_LANG_DART, n);
+    }
+    if (ts_node_is_null(name)) { /* `class C = A with M;` */
+        TSNode application = cbm_find_child_by_kind(n, "mixin_application_class");
+        name = ts_node_is_null(application) ? application
+                                            : cbm_find_child_by_kind(application, "identifier");
+    }
+    const char *cls = sc_text(w, name);
+    TSNode field = cbm_find_child_by_kind(n, "representation_declaration");
+    uint32_t c;
+    const TSNode *part = sd_children(w, n, &c);
+    for (uint32_t i = 0; i < c; i++) {
+        if (!cbm_kind_in_set(part[i], SD_BODIES)) {
+            continue;
+        }
+        if (!ts_node_is_null(field)) { /* `extension type T(int field)` */
+            sd_shadow(w, ts_node_child_by_field_name(field, TS_FIELD("name")), part[i]);
+        }
+        uint32_t members;
+        const TSNode *member = sd_children(w, part[i], &members);
+        for (uint32_t j = 0; j < members; j++) {
+            sd_member(w, member[j], cls, part[i]);
+        }
+    }
+    if (cls) { /* an extension is no class: its name alone calls nothing */
+        sd_declare(w, n, name, sd_is(n, "extension_declaration") ? CBM_SCOPE_TYPE : 0);
+    }
+}
+
+/* `library;`: the grammar wants a name and inserts an empty one, an error that
+ * touches nothing else. */
+static bool sd_unnamed_library(TSNode n) {
+    TSNode names = sd_is(n, "library_name") ? cbm_find_child_by_kind(n, "dotted_identifier_list")
+                                            : (TSNode){0};
+    return !ts_node_is_null(names) && ts_node_start_byte(names) == ts_node_end_byte(names);
+}
+
+/* The file's facts: directives and declarations, in source order. */
+static void sd_facts(sc_walk_t *w) {
+    bool broken = false;
+    uint32_t c;
+    const TSNode *top = sd_children(w, w->ctx->root, &c);
+    for (uint32_t i = 0; i < c; i++) {
+        TSNode n = top[i];
+        broken = broken || (ts_node_has_error(n) && !sd_unnamed_library(n));
+        if (sd_is(n, "import_or_export")) {
+            sd_include(w, n);
+        } else if (sd_is(n, "part_directive") || sd_is(n, "part_of_directive")) {
+            sc_emit(w, sd_is(n, "part_directive") ? CBM_SCOPE_PART : CBM_SCOPE_PART_OF,
+                    sd_uri(w, cbm_find_child_by_kind(n, "uri")), NULL, -1, ts_node_end_byte(n), 0);
+        } else if (cbm_kind_in_set(n, SD_CLASSES)) {
+            sd_class(w, n);
+        } else if (sd_is(n, "type_alias")) {
+            sd_declare(w, n, cbm_dart_type_alias_name(CBM_LANG_DART, n), CBM_SCOPE_TYPE);
+        } else if (cbm_kind_in_set(n, SD_FUNCTIONS)) {
+            sd_declare(w, n, ts_node_child_by_field_name(n, TS_FIELD("name")), 0);
+        } else if (cbm_kind_in_set(n, SD_VARIABLES)) {
+            sd_variables(w, n, NULL);
+        } else if (sd_is(n, "setter_signature") && i + SKIP_ONE < c &&
+                   sd_is(top[i + SKIP_ONE], "function_body")) {
+            sd_bindings(w, n, top[i + SKIP_ONE]); /* its body: the walk opens no scope for it */
+        }
+    }
+    if (broken || w->failed) {
+        sc_emit(w, CBM_SCOPE_OPAQUE, NULL, NULL, -1, ts_node_end_byte(w->ctx->root), 0);
+    }
+    atomic_fetch_add_explicit(&g_scope_nodes_visited, w->visited + w->steps, memory_order_relaxed);
+}
+
 /* The walk of one file, before its first step: NULL for a language without a
  * row, and when memory ran out (no events then). Lives in the file's arena. */
 CBMScopeWalk *cbm_scope_begin(CBMExtractCtx *ctx) {
     bool scala = ctx && ctx->language == CBM_LANG_SCALA;
+    bool dart = ctx && ctx->language == CBM_LANG_DART;
     const sc_lang_t *lang = ctx ? sc_lang(ctx->language) : NULL;
-    if ((!lang && !scala) || ts_node_is_null(ctx->root)) {
+    if ((!lang && !scala && !dart) || ts_node_is_null(ctx->root)) {
         return NULL;
     }
     sc_walk_t *w = cbm_arena_alloc(ctx->arena, sizeof(*w));
@@ -2088,7 +2385,7 @@ CBMScopeWalk *cbm_scope_begin(CBMExtractCtx *ctx) {
     const CBMDefArray *defs = &ctx->result->defs;
     /* the definitions by start line: read by the rules' lookup (sc_find_def)
      * only; Scala has no rules and its walk keeps its own index (sx_begin) */
-    if (lang && defs->count > 0) {
+    if ((lang || dart) && defs->count > 0) {
         w->defs = cbm_arena_alloc(ctx->arena, (size_t)defs->count * sizeof(*w->defs));
         if (!w->defs) {
             return NULL;
@@ -2110,6 +2407,10 @@ CBMScopeWalk *cbm_scope_begin(CBMExtractCtx *ctx) {
             }
         }
         qsort(w->imps, (size_t)w->nimps, sizeof(*w->imps), sc_ref_cmp);
+    }
+    if (dart) {
+        sd_facts(w); /* top-level and class-level code: no walk follows */
+        return NULL;
     }
     if (scala && !(w->sx = sx_begin(w))) {
         return NULL;

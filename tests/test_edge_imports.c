@@ -2540,6 +2540,251 @@ TEST(ei_own_members_go_before_imported_ones_parallel) {
     PASS();
 }
 
+static const EILangFile ei_cpp_field_files[] = {
+    {"cpp/verbs.hpp",
+     "#pragma once\nstruct Command { int count; };\n"
+     "class AlphaVerb { public: void wire(); private: Command* command; };\n"
+     "class BuildVerb { public: void wire(); int shadow(); private: Command* command; };\n"
+     "class RunVerb { public: void wire(); int read() const; private: Command* command; };\n"},
+    {"cpp/verbs.cpp", "#include \"verbs.hpp\"\nvoid AlphaVerb::wire() { command = nullptr; }\n"
+                      "void BuildVerb::wire() { command = nullptr; }\n"
+                      "int BuildVerb::shadow() { int command = 1; return command; }\n"
+                      "void RunVerb::wire() { this->command = nullptr; }\n"
+                      "int RunVerb::read() const { return command->count; }\n"},
+    {"cpp/include/area.hpp", "#pragma once\nstruct Area { int revision; int total; };\n"
+                             "struct Track { int revision; };\nstruct Lap { int second; };\n"
+                             "struct Word { int text; };\n"},
+    {"cpp/include/deck.hpp", "#pragma once\n#include \"area.hpp\"\nnamespace app {\n"
+                             "class Base { protected: int total; };\n"
+                             "class Deck : public Base {\n  public:\n    void sync(const Track& track);\n"
+                             "    int sum() const;\n  private:\n    int revision;\n};\n}\n"},
+    {"cpp/src/ops.cpp", "#include <list>\n#include <utility>\n#include \"../include/deck.hpp\"\nnamespace app {\n"
+                        "void Deck::sync(const Track& track) { revision = track.revision; }\n"
+                        "int Deck::sum() const { return total; }\n"
+                        "int gap_of(const std::pair<int, int>& gap) { return gap.second; }\n"
+                        "int lap_of(const Lap& lap) { return lap.second; }\n"
+                        "int text_of() {\n  for (const auto& list : unseen().lists) {\n    return list.text;\n  }\n  return 0;\n}\n}\n"},
+};
+static const EIEdgeRow ei_cpp_field_rows[] = {
+    {"WRITES", "cpp.verbs.AlphaVerb.wire", "cpp.verbs.AlphaVerb.command", false},
+    {"WRITES", "cpp.verbs.BuildVerb.wire", "cpp.verbs.BuildVerb.command", false},
+    {"WRITES", "cpp.verbs.BuildVerb.wire", "cpp.verbs.AlphaVerb.command", true},
+    {"USAGE", "cpp.verbs.BuildVerb.shadow", "cpp.verbs.BuildVerb.command", true},
+    {"USAGE", "cpp.verbs.BuildVerb.shadow", "cpp.verbs.AlphaVerb.command", true},
+    {"WRITES", "cpp.verbs.RunVerb.wire", "cpp.verbs.RunVerb.command", false},
+    {"WRITES", "cpp.verbs.RunVerb.wire", "cpp.verbs.AlphaVerb.command", true},
+    {"USAGE", "cpp.verbs.RunVerb.read", "cpp.verbs.RunVerb.command", false},
+    {"USAGE", "cpp.verbs.RunVerb.read", "cpp.verbs.AlphaVerb.command", true},
+    {"USAGE", "cpp.verbs.RunVerb.read", "cpp.verbs.Command.count", false},
+    {"WRITES", "cpp.src.ops.app.Deck.sync", "cpp.include.deck.app.Deck.revision", false},
+    {"WRITES", "cpp.src.ops.app.Deck.sync", "cpp.include.area.Area.revision", true},
+    {"WRITES", "cpp.src.ops.app.Deck.sync", "cpp.include.area.Track.revision", true},
+    {"USAGE", "cpp.src.ops.app.Deck.sync", "cpp.include.area.Track.revision", false},
+    {"USAGE", "cpp.src.ops.app.Deck.sync", "cpp.include.area.Area.revision", true},
+    {"USAGE", "cpp.src.ops.app.Deck.sum", "cpp.include.deck.app.Base.total", false},
+    {"USAGE", "cpp.src.ops.app.Deck.sum", "cpp.include.area.Area.total", true},
+    {"USAGE", "cpp.src.ops.app.gap_of", "cpp.include.area.Lap.second", true},
+    {"USAGE", "cpp.src.ops.app.lap_of", "cpp.include.area.Lap.second", false},
+    {"USAGE", "cpp.src.ops.app.text_of", "cpp.include.area.Word.text", false},
+};
+
+TEST(ei_cpp_fields_bind_by_object_type) {
+    ASSERT_TRUE(ei_edge_table("cpp-field", ei_cpp_field_files, EI_COUNT(ei_cpp_field_files),
+                              ei_cpp_field_rows, EI_COUNT(ei_cpp_field_rows), 0));
+    PASS();
+}
+
+TEST(ei_cpp_fields_bind_by_object_type_parallel) {
+    ASSERT_TRUE(ei_edge_table("cpp-field", ei_cpp_field_files, EI_COUNT(ei_cpp_field_files),
+                              ei_cpp_field_rows, EI_COUNT(ei_cpp_field_rows), 60));
+    PASS();
+}
+
+/* Several objects with the same member in one function, and names that look like a
+ * member of the class: each access goes to its own field. */
+static const EILangFile ei_cpp_access_files[] = {
+    {"cpp/deck.h", "#pragma once\nstruct Area { int revision; };\n"
+                   "struct Deck {\n  int revision;\n"
+                   "  void push(Area& a) { a.revision = revision; }\n};\n"
+                   "struct Card {\n  int suit;\n  Card(Card&& other) : suit(other.suit) {"
+                   " other.suit = 0; }\n};\nstruct Suit { int suit; };\n"
+                   "struct Rank {\n  int suit;\n"
+                   "  void take(Unseen& u) { u.suit = suit; }\n};\n"
+                   "struct Limits { static int most; };\nstruct Most { int most; };\n"
+                   "inline void raise() { unseen()->most = Limits::most; }\n"},
+    {"cpp/zone.cpp",
+     "template <class T> struct Arr { T& operator()(int i); };\n"
+     "struct Zone { Arr<double> grid; void (*fire)(int); };\n"
+     "class Pane {\n  Arr<double> grid;\n  void (*fire)(int);\n"
+     "  void step(Zone& o) { grid(0); o.grid(1); }\n"
+     "  void call(Zone& o) { if (fire) o.fire(1); }\n};\n"
+     "struct Inner { int x; };\nstruct Outer { Inner x; };\n"
+     "void put(Outer& a) { a.x.x = 1; }\n"},
+    {"cpp/params.cpp",
+     "struct Par {\n  int width;\n  char buf[4];\n"
+     "  int plain() { return width; }\n"
+     "  int dflt(int width = 0) { return width; }\n"
+     "  int list(int width[]) { return width[0]; }\n"
+     "  char sized(char buf[16]) { return buf[0]; }\n"
+     "  int fixed(int (&width)[3]) { return width[1]; }\n"
+     "  int handle(int*& width) { return *width; }\n"
+     "  template <class... A> int pack(A&&... width) { return sum(width...); }\n"
+     "  void set(int width = 0) { this->width = width; }\n};\n"
+     "struct Lamp { void lit() {} };\nstruct Wick { void lit() {} };\n"
+     "void burn(Lamp* lamp = nullptr) { lamp->lit(); }\n"},
+    {"cpp/names.cpp",
+     "struct Defaults { static int width; };\nstruct Bar { int height; };\n"
+     "struct Frame { int height; };\n"
+     "template <class T> struct Traits { typedef void (*Callback)(int); };\n"
+     "class View : public Frame {\n  int width;\n  int height;\n  Traits<int>::Callback done;\n"
+     "  void reset() { width = Defaults::width; }\n"
+     "  int inherited() { return Frame::height; }\n"
+     "  void finish() { done(1); }\n};\n"},
+    {"cpp/base.h", "#pragma once\nstruct Base { int total; };\n"},
+    {"cpp/a/other.h", "#pragma once\nstruct Other { int total; };\n"},
+    {"cpp/sum.h", "#pragma once\n#include \"base.h\"\n"
+                  "struct Sum : Base { int get() const; void put(); };\n"},
+    /* nothing but names without an object */
+    {"cpp/sum.cpp", "#include \"sum.h\"\nint Sum::get() const { return total; }\n"
+                    "void Sum::put() { total = 1; }\n"},
+};
+static const EIEdgeRow ei_cpp_access_rows[] = {
+    {"WRITES", "cpp.deck.Deck.push", "cpp.deck.Area.revision", false},
+    {"WRITES", "cpp.deck.Deck.push", "cpp.deck.Deck.revision", true},
+    {"USAGE", "cpp.deck.Deck.push", "cpp.deck.Deck.revision", false},
+    {"USAGE", "cpp.deck.Card.Card", "cpp.deck.Card.suit", false},
+    {"USAGE", "cpp.deck.Rank.take", "cpp.deck.Rank.suit", false},
+    {"WRITES", "cpp.deck.Rank.take", "cpp.deck.Rank.suit", true},
+    {"USAGE", "cpp.zone.Pane.step", "cpp.zone.Pane.grid", false},
+    {"USAGE", "cpp.zone.Pane.step", "cpp.zone.Zone.grid", false},
+    {"CALLS", "cpp.zone.Pane.call", "cpp.zone.Zone.fire", false},
+    {"CALLS", "cpp.zone.Pane.call", "cpp.zone.Pane.fire", true},
+    {"WRITES", "cpp.zone.put", "cpp.zone.Inner.x", false},
+    {"WRITES", "cpp.zone.put", "cpp.zone.Outer.x", true},
+    {"WRITES", "cpp.deck.raise", "cpp.deck.Limits.most", true},
+    {"USAGE", "cpp.deck.raise", "cpp.deck.Limits.most", false},
+    {"USAGE", "cpp.params.Par.plain", "cpp.params.Par.width", false},
+    {"USAGE", "cpp.params.Par.dflt", "cpp.params.Par.width", true},
+    {"USAGE", "cpp.params.Par.list", "cpp.params.Par.width", true},
+    {"USAGE", "cpp.params.Par.sized", "cpp.params.Par.buf", true},
+    {"USAGE", "cpp.params.Par.fixed", "cpp.params.Par.width", true},
+    {"USAGE", "cpp.params.Par.handle", "cpp.params.Par.width", true},
+    {"USAGE", "cpp.params.Par.pack", "cpp.params.Par.width", true},
+    {"USAGE", "cpp.params.Par.set", "cpp.params.Par.width", true},
+    {"WRITES", "cpp.params.Par.set", "cpp.params.Par.width", false},
+    {"CALLS", "cpp.params.burn", "cpp.params.Lamp.lit", false},
+    {"CALLS", "cpp.params.burn", "cpp.params.Wick.lit", true},
+    {"USAGE", "cpp.names.View.reset", "cpp.names.Defaults.width", false},
+    {"USAGE", "cpp.names.View.reset", "cpp.names.View.width", true},
+    {"WRITES", "cpp.names.View.reset", "cpp.names.View.width", false},
+    {"USAGE", "cpp.names.View.inherited", "cpp.names.Frame.height", false},
+    {"USAGE", "cpp.names.View.inherited", "cpp.names.View.height", true},
+    {"USAGE", "cpp.names.View.inherited", "cpp.names.Bar.height", true},
+    {"CALLS", "cpp.names.View.finish", "cpp.names.View.done", false},
+    {"USAGE", "cpp.sum.Sum.get", "cpp.base.Base.total", false},
+    {"USAGE", "cpp.sum.Sum.get", "cpp.a.other.Other.total", true},
+    {"WRITES", "cpp.sum.Sum.put", "cpp.base.Base.total", false},
+    {"WRITES", "cpp.sum.Sum.put", "cpp.a.other.Other.total", true},
+};
+
+TEST(ei_cpp_each_access_has_its_own_field) {
+    ASSERT_TRUE(ei_edge_table("cpp-access", ei_cpp_access_files, EI_COUNT(ei_cpp_access_files),
+                              ei_cpp_access_rows, EI_COUNT(ei_cpp_access_rows), 0));
+    PASS();
+}
+
+TEST(ei_cpp_each_access_has_its_own_field_parallel) {
+    ASSERT_TRUE(ei_edge_table("cpp-access", ei_cpp_access_files, EI_COUNT(ei_cpp_access_files),
+                              ei_cpp_access_rows, EI_COUNT(ei_cpp_access_rows), 60));
+    PASS();
+}
+
+/* A field that only a literal names, of a type of another file. */
+static const EILangFile ei_rust_named_files[] = {
+    {"Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+    {"src/lib.rs", "pub mod area;\npub mod deck;\npub mod make;\n"},
+    {"src/area.rs", "pub struct Area {\n    pub total: i32,\n}\n"},
+    {"src/deck.rs", "pub struct Deck {\n    pub total: i32,\n}\n"},
+    {"src/make.rs", "use crate::deck::Deck;\n\npub fn make(total: i32) -> Deck {\n    Deck { total }\n}\n"},
+};
+static const EIEdgeRow ei_rust_named_rows[] = {
+    {"USAGE", "src.make.make", "src.deck.Deck.total", false},
+    {"USAGE", "src.make.make", "src.area.Area.total", true},
+};
+
+TEST(ei_rust_named_fields_of_other_files) {
+    ASSERT_TRUE(ei_edge_table("rust-named", ei_rust_named_files, EI_COUNT(ei_rust_named_files),
+                              ei_rust_named_rows, EI_COUNT(ei_rust_named_rows), 0));
+    PASS();
+}
+
+TEST(ei_rust_named_fields_of_other_files_parallel) {
+    ASSERT_TRUE(ei_edge_table("rust-named", ei_rust_named_files, EI_COUNT(ei_rust_named_files),
+                              ei_rust_named_rows, EI_COUNT(ei_rust_named_rows), 60));
+    PASS();
+}
+
+static const EILangFile ei_rust_field_files[] = {
+    {"Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+    {"src/lib.rs", "pub mod deck;\npub mod gate;\npub mod track;\n"},
+    {"src/gate.rs", "pub struct Door {\n    pub open: bool,\n}\n\npub struct Gate {\n    open: bool,\n}\n\n"
+                    "impl Gate {\n    pub fn open(&self) -> bool {\n        self.open\n    }\n"
+                    "    pub fn ready(&self) -> bool {\n        self.open()\n    }\n}\n"},
+    {"src/track.rs", "pub struct Lane {\n    pub revision: u32,\n}\n\n"
+                     "pub struct Track {\n    pub revision: u32,\n}\n\nimpl Track {\n"
+                     "    pub fn current(&self) -> u32 {\n        self.revision\n    }\n}\n"},
+    {"src/deck.rs", "use crate::track::Track;\n\npub struct Area {\n    pub revision: u32,\n}\n\n"
+                    "pub struct Deck {\n    pub revision: u32,\n"
+                    "    pub track: Track,\n}\n\nimpl Deck {\n"
+                    "    pub fn sync(&mut self, track: &Track) {\n"
+                    "        self.revision = track.revision;\n    }\n"
+                    "    pub fn nested(&self) -> u32 {\n        self.track.revision\n    }\n"
+                    "    pub fn log(&self) {\n        println!(\"{}\", self.revision);\n    }\n"
+                    "    pub fn fresh(revision: u32) -> Deck {\n"
+                    "        Deck { revision, track: Track { revision: 1 } }\n    }\n"
+                    "    pub fn split(track: &Track) -> u32 {\n"
+                    "        let Track { revision } = track;\n        *revision\n    }\n"
+                    "    pub fn next(&self) -> Deck {\n"
+                    "        Deck { revision: 2, ..Deck::fresh(1) }\n    }\n}\n"},
+};
+static const EIEdgeRow ei_rust_field_rows[] = {
+    {"USAGE", "src.gate.Gate.open", "src.gate.Gate.open#field", false},
+    {"USAGE", "src.gate.Gate.open", "src.gate.Door.open", true},
+    {"CALLS", "src.gate.Gate.ready", "src.gate.Gate.open", false},
+    {"USAGE", "src.gate.Gate.ready", "src.gate.Gate.open#field", true},
+    {"USAGE", "src.track.Track.current", "src.track.Track.revision", false},
+    {"USAGE", "src.track.Track.current", "src.track.Lane.revision", true},
+    {"WRITES", "src.deck.Deck.sync", "src.deck.Deck.revision", false},
+    {"WRITES", "src.deck.Deck.sync", "src.deck.Area.revision", true},
+    {"WRITES", "src.deck.Deck.sync", "src.track.Track.revision", true},
+    {"USAGE", "src.deck.Deck.sync", "src.track.Track.revision", false},
+    {"USAGE", "src.deck.Deck.sync", "src.deck.Area.revision", true},
+    {"USAGE", "src.deck.Deck.nested", "src.deck.Deck.track", false},
+    {"USAGE", "src.deck.Deck.nested", "src.track.Track.revision", false},
+    {"USAGE", "src.deck.Deck.nested", "src.deck.Area.revision", true},
+    {"USAGE", "src.deck.Deck.log", "src.deck.Deck.revision", false},
+    {"USAGE", "src.deck.Deck.log", "src.deck.Area.revision", true},
+    {"USAGE", "src.deck.Deck.fresh", "src.deck.Deck.revision", false},
+    {"USAGE", "src.deck.Deck.fresh", "src.track.Track.revision", false},
+    {"USAGE", "src.deck.Deck.fresh", "src.deck.Area.revision", true},
+    {"USAGE", "src.deck.Deck.split", "src.track.Track.revision", false},
+    {"USAGE", "src.deck.Deck.split", "src.deck.Area.revision", true},
+    {"USAGE", "src.deck.Deck.next", "src.deck.Deck.revision", false},
+    {"USAGE", "src.deck.Deck.next", "src.deck.Area.revision", true},
+};
+
+TEST(ei_rust_fields_bind_by_object_type) {
+    ASSERT_TRUE(ei_edge_table("rust-field", ei_rust_field_files, EI_COUNT(ei_rust_field_files),
+                              ei_rust_field_rows, EI_COUNT(ei_rust_field_rows), 0));
+    PASS();
+}
+
+TEST(ei_rust_fields_bind_by_object_type_parallel) {
+    ASSERT_TRUE(ei_edge_table("rust-field", ei_rust_field_files, EI_COUNT(ei_rust_field_files),
+                              ei_rust_field_rows, EI_COUNT(ei_rust_field_rows), 60));
+    PASS();
+}
+
 /* An imported class says nothing about one whose name only starts like it:
  * with Order imported, OrderItem is no nearer than Cart of the caller's own
  * package. */
@@ -5911,6 +6156,14 @@ SUITE(edge_imports) {
     RUN_TEST(ei_java_import_decides_among_same_named_calls_parallel);
     RUN_TEST(ei_own_members_go_before_imported_ones);
     RUN_TEST(ei_own_members_go_before_imported_ones_parallel);
+    RUN_TEST(ei_cpp_fields_bind_by_object_type);
+    RUN_TEST(ei_cpp_fields_bind_by_object_type_parallel);
+    RUN_TEST(ei_cpp_each_access_has_its_own_field);
+    RUN_TEST(ei_cpp_each_access_has_its_own_field_parallel);
+    RUN_TEST(ei_rust_named_fields_of_other_files);
+    RUN_TEST(ei_rust_named_fields_of_other_files_parallel);
+    RUN_TEST(ei_rust_fields_bind_by_object_type);
+    RUN_TEST(ei_rust_fields_bind_by_object_type_parallel);
     RUN_TEST(ei_import_reaches_whole_names);
     RUN_TEST(ei_import_reaches_whole_names_parallel);
     RUN_TEST(ei_kotlin_calls_follow_the_import);

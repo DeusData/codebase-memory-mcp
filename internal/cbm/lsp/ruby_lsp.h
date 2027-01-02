@@ -43,6 +43,8 @@ typedef struct {
      * per-file table. */
     int group_head;
     const char *root;    /* package root, or "" for a single-package repository */
+    const char *place;   /* the program its file belongs to (ruby_program_place) */
+    bool guest;          /* its file is a test, an example or a script */
     bool multiple_roots; /* on the by_pp entry, several roots declare this path */
     int defining_head;   /* unique group with a superclass, 0 if absent, -1 if ambiguous */
     /* Head entries only: this constant's include/prepend/extend records, a
@@ -156,6 +158,21 @@ typedef struct {
     /* Output: resolved calls accumulate here. */
     CBMResolvedCallArray *resolved_calls;
 
+    /* Lone words (`name` without arguments, parentheses or receiver). The
+     * grammar reads one as an identifier and the extractor sees no call, so a
+     * word that calls a method gets a call site of its own here. NULL = words
+     * are not resolved (the per-file pass: the facts that prove one are the
+     * project's). */
+    CBMCallArray *word_calls;
+    bool words_off;         /* this method's locals are not all known, or nothing runs here */
+    bool block_self_unsure; /* inside a block that may run with another self */
+    int implicit_params;    /* enclosing blocks without a parameter list: `it` may be theirs */
+    bool refined;           /* a `using` stands above: a word may call a refined method */
+    const char *word_place; /* ruby_program_place of this file */
+    bool caller_hidden;     /* in a method without a node to call from, or of another object */
+    bool lambda_passed;     /* the next node is the argument of a call that may run a lambda with
+                             * another self */
+
     /* Recursion guards. */
     int eval_depth;
     int walk_depth;
@@ -171,6 +188,7 @@ typedef struct {
     struct RubySharedMark *shared_marks;
     int shared_mark_cap;
     int shared_mark_count;
+    unsigned int order_stamp; /* of the ancestor order being built (ruby_order_build) */
 
     /* Debug mode (CBM_LSP_DEBUG env). */
     bool debug;
@@ -208,6 +226,38 @@ void cbm_run_ruby_lsp(CBMArena *arena, CBMFileResult *result, const char *source
  * (ActiveRecord/ActiveSupport/ActionController) into a registry. */
 void cbm_ruby_stdlib_register(CBMTypeRegistry *reg, CBMArena *arena);
 
+/* What a Ruby class or module body says about its members and ancestors that no
+ * node of the graph carries (CBMDefTypeFacts.ruby_body): '|'-separated
+ * "<mark>:<text>" entries in source order, NULL for a body without one.
+ *   i p e q  a module put into the ancestors by include, prepend, extend, or a
+ *            prepend in `class << self`; several arguments of one call in the
+ *            order Ruby applies them (the last first); "?" = no constant; the
+ *            capital letter under a condition (`include M if x`)
+ *   d D      a name the body declares without a node, on the instance or the
+ *            class side: attr_*, alias, delegate, a def in `class << self`, in a
+ *            block, under a condition or as an argument (`private def`), undef
+ *   m        a name some other call of the body mentions, and may declare
+ *   x X      members of the instance / class side have computed names
+ *   h H      whoever mixes this module in gets instance / class members from it
+ *            that nobody can list (a hook, a concern's class methods)
+ *   g        a name the block of a concern (`included do`) declares or mentions:
+ *            whoever mixes the module in may have a member of that name
+ *   w        whoever mixes this module in gets another one prepended
+ *   u U      the body calls a method that may mix a module in (`plugin Mod`,
+ *            `acts_as_list`); in `included do`
+ *   y        its `inherited` may give a subclass members
+ *   o        a statement about another class, "<kind><class><<module>": what its body
+ *            would say with i p e q, or '*' for an evaluated block or a declaration
+ *            (`Order.prepend self`, `Order.class_eval do`); module `self` = this one
+ *   b n      a method by that name evaluates something on another object
+ *            (instance_eval and the like); mixes a module in */
+const char *cbm_ruby_body_facts(CBMArena *arena, TSNode decl, const char *source);
+
+/* The marks o, b and n of the top level of a file, or NULL. In a file of tests, examples
+ * or scripts not those inside a block. */
+const char *cbm_ruby_file_facts(CBMArena *arena, TSNode root, const char *source,
+                                const char *module_qn);
+
 /* --- Cross-file LSP resolution ---
  *
  * Ruby constants live in one global namespace and Rails/Zeitwerk autoloads
@@ -228,6 +278,15 @@ typedef struct CBMRubyCrossRegistry {
     unsigned slot_mask;
     RubyMixinInfo *mixins; /* owner_qn = the merged record's QN; grouped by head */
     int mixin_count;
+    /* The body facts of every declaration (cbm_ruby_body_facts), merged per
+     * group head: one record per entry of `classes` (only a head's is used),
+     * the ancestors the bodies name, grouped by head, and a hash of the names
+     * they declare without a node. */
+    struct RubyBody *bodies;
+    struct RubyBodyMixin *body_mixins;
+    struct RubyBodyName *body_names;
+    unsigned body_name_mask;
+    unsigned block_classes; /* bit i: the project declares ruby_plain_block_classes[i] */
 } CBMRubyCrossRegistry;
 
 #ifdef CBM_ENABLE_TEST_SEAMS
@@ -245,13 +304,14 @@ CBMRubyCrossRegistry *cbm_ruby_build_cross_registry(CBMArena *arena, CBMLSPDef *
                                                     int def_count);
 
 /* Resolve one file against a prebuilt shared registry. Reads `shared` only;
- * everything it allocates lives in `arena`. */
+ * everything it allocates lives in `arena`. `word_calls` receives a call site for
+ * every lone word that calls a method of the project (NULL: none is resolved). */
 void cbm_run_ruby_lsp_cross_with_registry(CBMArena *arena, const char *source, int source_len,
                                           const char *module_qn, const CBMRubyCrossRegistry *shared,
                                           const char **import_names, const char **import_qns,
                                           int import_count,
                                           TSTree *cached_tree, /* NULL = parse internally */
-                                          CBMResolvedCallArray *out);
+                                          CBMResolvedCallArray *out, CBMCallArray *word_calls);
 
 /* Convenience for callers with a def list but no prebuilt registry (the
  * per-file fallback path and tests): builds a registry in a scratch arena for
@@ -261,6 +321,6 @@ void cbm_run_ruby_lsp_cross(CBMArena *arena, const char *source, int source_len,
                             const char *module_qn, CBMLSPDef *defs, int def_count,
                             const char **import_names, const char **import_qns, int import_count,
                             TSTree *cached_tree, /* NULL = parse internally */
-                            CBMResolvedCallArray *out);
+                            CBMResolvedCallArray *out, CBMCallArray *word_calls);
 
 #endif /* CBM_LSP_RUBY_LSP_H */

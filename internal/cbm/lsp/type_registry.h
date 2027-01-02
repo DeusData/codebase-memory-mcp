@@ -40,6 +40,9 @@ typedef enum {
      * owner's name in value position never does (`Status.close()` where
      * `Status` is also a value names the value's member). */
     CBM_FUNC_FLAG_SIGNATURE = 1 << 14,
+    /* TS only: an object member whose name members of several objects of its module
+     * share (cbm.h CBM_PROP_SHARED_MEMBER). No lookup by that name finds it. */
+    CBM_FUNC_FLAG_SHARED_MEMBER = 1 << 15,
 } CBMFuncFlags;
 
 // Registered function/method with full type signature.
@@ -102,6 +105,7 @@ typedef struct {
     bool is_interface;
     bool is_object; // Kotlin `object`/`companion object` singleton (member calls are static)
     bool is_seed;   // registered by a language seed (stdlib, frameworks), not from project source
+    bool is_undeclared; // C++ per-file: only a method defined outside the class names it here
 
     // --- TS-specific fields (NULL/empty for non-TS types — backward compatible) ---
     // TS interfaces / object types may be callable: `interface F { (x:number): string }`.

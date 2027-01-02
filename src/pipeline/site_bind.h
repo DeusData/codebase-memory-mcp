@@ -44,13 +44,22 @@
  *   paths, are not answered (Scala's usage records do not say whether a name
  *   is the member half of a selection).
  *
- * Dart calls: one step of the language's lexical lookup, read from the
- * calling file's own facts. A bare call that no local binding hides, inside
- * a class-like declaration with a definition that declares a Method of the
- * callee's name, is proven to that Method (strategy `import_scope`, a name
- * bound by the language's scope rules). Every other Dart call has no
- * answer, and so has every call of a file with a parse error and every call
- * record without the enclosing-class fact.
+ * Dart calls (strategies import_scope / import_scope_may): the language's
+ * lexical lookup. A name that a local binding hides has no answer, and no
+ * call of a file with a parse error has one. A bare call inside a class-like
+ * declaration with a definition that declares a Method of the callee's name
+ * is proven to that Method. Any other name that no member and no constructor
+ * parameter hides is one of the library: declared by it or by a part of it,
+ * or shown by an import (cbm_closure_library_lookup). `foo()`, `Foo()`,
+ * `new Foo()` and `const Foo()` call it, `Foo.make()` its static method, and
+ * a named constructor its class; `p.` before any of them is an import prefix.
+ * A name that is read (`Foo.value`, a tear-off, a static field that is called)
+ * has no answer, nor has an alias or an extension, and a name of the calling
+ * file itself is left to main's chain, but for a member and for a record that
+ * only an answer here makes an edge. A called name no file of the run shows to
+ * the library is ABSENT: main's guess at a class or a function of another
+ * library is refused, and at a method where no class around the call may
+ * inherit one.
  *
  * The run's scope (cbm_site_scope_t) is built once after IMPORTS, on one
  * thread, before any resolver starts, and is read only afterwards. Each
@@ -70,6 +79,7 @@ typedef enum {
     CBM_SITE_NO_ANSWER = 0, /* main's chain decides, unchanged */
     CBM_SITE_PROVEN,        /* replaces main's chain at this site */
     CBM_SITE_POSSIBLE,      /* main's chain decides; an own edge may follow at the file's end */
+    CBM_SITE_ABSENT,        /* main's chain decides, but cbm_pipeline_site_bind_refuses its guess */
 } cbm_site_verdict_t;
 
 typedef struct {
@@ -79,6 +89,7 @@ typedef struct {
      * which the run's graph is known to hold. */
     cbm_resolution_t res;
     const cbm_gbuf_node_t *target;
+    bool member_possible; /* ABSENT only: the call may name an inherited member */
 } cbm_site_answer_t;
 
 /* The run's scope: NULL when no discovered file has a row. */
@@ -90,6 +101,7 @@ void cbm_pipeline_site_memo_free(cbm_site_memo_t *m);
 
 typedef struct sb_pending sb_pending_t;
 typedef struct sb_dart_method sb_dart_method_t;
+struct sb_dart_facts;
 
 /* One file's state, on the resolver's stack between begin and end. */
 typedef struct {
@@ -99,7 +111,7 @@ typedef struct {
     const char *rel;
     CBMLanguage lang;
     bool active;                     /* false: no row covers this file, every site is NO_ANSWER */
-    bool symbol;                     /* a symbol-import row (Scala): import_scope strategies */
+    bool symbol;                     /* a row of names (Scala, Dart): import_scope strategies */
     struct sb_lex *lex;              /* symbol rows: the file's lexical facts, made on first use */
     int file;                        /* the file in the run's scope (active only) */
     cbm_site_memo_t **memo;          /* the thread's memo slot */
@@ -116,6 +128,7 @@ typedef struct {
     sb_dart_method_t *dart_methods;
     int dart_method_count;
     int dart_methods_state;
+    struct sb_dart_facts *dart_facts; /* the file's scope facts, made on first use */
 } cbm_site_file_t;
 
 /* Build the run's scope from every discovered file of a row language: its
@@ -146,6 +159,16 @@ void cbm_pipeline_site_bind_begin(cbm_site_file_t *sf, const cbm_pipeline_ctx_t 
 cbm_site_answer_t cbm_pipeline_site_bind_call(cbm_site_file_t *sf, const CBMCall *call,
                                               const cbm_gbuf_node_t *source);
 
+/* Whether the ABSENT `answer` refuses main's guess `res` at the site. */
+bool cbm_pipeline_site_bind_refuses(const cbm_site_answer_t *answer, const cbm_gbuf_t *graph,
+                                    const cbm_resolution_t *res);
+
+/* Whether the call's record is one that only an answer of this layer makes an
+ * edge of (Dart's `const Foo()` and `p.foo()`): no name chain, no service step. */
+static inline bool cbm_pipeline_site_bind_only(CBMLanguage lang, const CBMCall *call) {
+    return lang == CBM_LANG_DART && call->requires_lsp_resolution;
+}
+
 /* The answer for one usage of sf->result (an element of result->usages),
  * made in `source`. */
 cbm_site_answer_t cbm_pipeline_site_bind_usage(cbm_site_file_t *sf, const CBMUsage *usage,
@@ -175,7 +198,8 @@ void cbm_pipeline_site_bind_test_mark(const char *name, const char *target_qn,
                                       cbm_site_verdict_t verdict);
 
 /* The Dart answers' work since the last reset: one unit for each Method
- * definition taken into a file's table, one for each call looked up in it. */
+ * definition and scope fact taken into a file's tables, one for each call
+ * looked up in one. */
 void cbm_pipeline_site_bind_test_dart_steps_reset(void);
 uint64_t cbm_pipeline_site_bind_test_dart_steps(void);
 /* Counted work of every symbol-row (Scala) lookup since the process started:

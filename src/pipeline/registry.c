@@ -37,6 +37,7 @@ enum { REG_MAX_CANDIDATES = 256 };
 #include "foundation/mem_core.h"
 #include "foundation/platform.h"
 #include "helpers.h"      /* cbm_is_test_file */
+#include "lsp/lsp_work.h" /* CBM_LSP_WORK: a counter in test builds only */
 #include "callable_sig.h" /* cbm_qn_callable_base_len_named: overloads share the name key */
 #include "yyjson/yyjson.h"
 
@@ -100,6 +101,7 @@ typedef struct {
      * = unknown, compatible with every caller), one byte per entry. Grown in
      * lockstep with is_test, so is_test_cap bounds it too. */
     uint8_t *lang;
+    bool has_rust_type; /* one of them is a type of a Rust file */
 } qn_array_t;
 
 typedef struct {
@@ -183,6 +185,7 @@ struct cbm_registry {
     /* Definitions only typed rules reach (cbm_registry_add_typed_only): borrowed
      * exact-map keys; created on the first one. */
     CBMHashTable *typed_only;
+    CBMHashTable *shared_members; /* cbm_registry_note_shared_member; keys as above */
     /* VB.NET: ASCII-folded name -> the by_name spelling it was registered
      * under (key and value owned). Filled only by VB.NET definitions and read
      * only by a VB.NET lookup that found nothing under its own spelling, so
@@ -644,6 +647,10 @@ static CBM_TLS CBMHashTable *_js_module_names = NULL;
 static CBM_TLS const CBMFileResult *_js_module_names_of = NULL;
 /* And whether a name is imported straight from its target (cbm_js_imports_straight_from). */
 static CBM_TLS CBMHashTable *_js_straight = NULL;
+/* What the calling file's imports say of a definition (pick_imports_say), by its QN,
+ * which the graph owns, and the aliases they give (alias_named_by), by the import's. */
+static CBM_TLS CBMHashTable *_pick_imports = NULL;
+static CBM_TLS CBMHashTable *_pick_aliases = NULL;
 
 static void js_module_names_drop(void) {
     cbm_ht_free(_js_module_names);
@@ -657,14 +664,23 @@ static void js_import_answers_drop(void) {
     _js_straight = NULL;
 }
 
+static void pick_imports_drop(void) {
+    cbm_ht_free(_pick_imports);
+    cbm_ht_free(_pick_aliases);
+    _pick_imports = NULL;
+    _pick_aliases = NULL;
+}
+
 void cbm_registry_caller_file_begin(const cbm_gbuf_t *gbuf, const char *rel_path) {
     js_import_answers_drop();
+    pick_imports_drop();
     _caller_graph = rel_path ? gbuf : NULL;
     _caller_file = gbuf ? rel_path : NULL;
 }
 
 void cbm_registry_caller_file_end(void) {
     js_import_answers_drop();
+    pick_imports_drop();
     _caller_graph = NULL;
     _caller_file = NULL;
 }
@@ -727,6 +743,31 @@ static bool import_part_of(const char *qn, const char *part, CBMLanguage lang) {
 
 /* Check if candidate's module prefix appears in import map values.
  * Uses stack buffer to avoid malloc/free per call in hot resolution loop.
+ * `lang`: the language of the importing file. */
+static bool import_parts_meet(const char *candidate_qn, const char *const *import_vals,
+                              int import_count, CBMLanguage lang) {
+    char cand_mod[CBM_SZ_512];
+    const char *last = strrchr(candidate_qn, '.');
+    if (last) {
+        size_t len = (size_t)(last - candidate_qn);
+        if (len >= sizeof(cand_mod)) {
+            len = sizeof(cand_mod) - SKIP_ONE;
+        }
+        memcpy(cand_mod, candidate_qn, len);
+        cand_mod[len] = '\0';
+    } else {
+        snprintf(cand_mod, sizeof(cand_mod), "%s", candidate_qn);
+    }
+    for (int i = 0; i < import_count; i++) {
+        if (import_part_of(cand_mod, import_vals[i], lang) ||
+            import_part_of(import_vals[i], cand_mod, lang)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* import_parts_meet, kept per calling file.
  * Per-file memoization via TLS cache: repeated lookups of the same
  * candidate_qn (same name appears in many call sites) become O(1)
  * after the first computation. `lang`: the language of the importing file. */
@@ -740,26 +781,7 @@ static bool is_import_reachable(const char *candidate_qn, const char **import_va
             return false;
     }
 
-    char cand_mod[CBM_SZ_512];
-    const char *last = strrchr(candidate_qn, '.');
-    if (last) {
-        size_t len = (size_t)(last - candidate_qn);
-        if (len >= sizeof(cand_mod)) {
-            len = sizeof(cand_mod) - SKIP_ONE;
-        }
-        memcpy(cand_mod, candidate_qn, len);
-        cand_mod[len] = '\0';
-    } else {
-        snprintf(cand_mod, sizeof(cand_mod), "%s", candidate_qn);
-    }
-    bool reachable = false;
-    for (int i = 0; i < import_count; i++) {
-        if (import_part_of(cand_mod, import_vals[i], lang) ||
-            import_part_of(import_vals[i], cand_mod, lang)) {
-            reachable = true;
-            break;
-        }
-    }
+    bool reachable = import_parts_meet(candidate_qn, import_vals, import_count, lang);
 
     if (_reach_cache) {
         if (!_reach_keys_live) {
@@ -874,8 +896,8 @@ bool cbm_perl_suppress_generic_match(bool is_perl, bool is_method, const char *c
  * pass_parallel.c, which MUST stay in lockstep — a gate added to only one of
  * them diverges the sequential and parallel resolvers. */
 /* The weak short-name strategies that actually reach the call-resolution
- * guards: the registry's suffix_match / unique_name and the parallel
- * field_type_hint. "fuzzy" is listed as defensive insurance only —
+ * guards: the registry's suffix_match / unique_name and the receiver-name
+ * pick's field_type_hint. "fuzzy" is listed as defensive insurance only —
  * cbm_registry_fuzzy_resolve is not wired into the sequential/parallel resolvers
  * today, so it never reaches these helpers, but naming it keeps a future wiring
  * from silently reintroducing the noise. Everything else — same_module /
@@ -956,6 +978,97 @@ bool cbm_fsharp_suppress_dotnet_member(bool enabled, const char *callee_name,
     return false;
 }
 
+/* The name that ends at `end`: its length. */
+static size_t name_before(const char *start, const char *end) {
+    const char *at = end;
+    while (at > start && (isalnum((unsigned char)at[-1]) || at[-1] == '_')) {
+        at--;
+    }
+    return (size_t)(end - at);
+}
+
+/* The name `T` that a path `a::T::f` leads through: where it ends, NULL without a path, as
+ * in `f` and `x.f`. Its length is 0 where a type is written out (`Vec<u8>::f`). */
+static const char *path_through(const char *callee, size_t *len) {
+    const char *end = callee ? simple_name(callee) : NULL;
+    if (!end || end == callee || end[-1] != ':') {
+        return NULL;
+    }
+    while (end > callee && end[-1] == ':') {
+        end--;
+    }
+    *len = name_before(callee, end);
+    return end;
+}
+
+static bool names_rust_type(const cbm_registry_t *r, const char *name, size_t len) {
+    char key[CBM_SZ_256];
+    if (len == 0 || len >= sizeof(key)) {
+        return false;
+    }
+    memcpy(key, name, len);
+    key[len] = '\0';
+    const qn_array_t *named = cbm_ht_get(r->by_name, key);
+    return named && named->has_rust_type;
+}
+
+/* Whether the path `m::T::f` can lead to the method `method_qn` through a type `T` that is
+ * named like a module: the method's owner has the name (also a type without a node, of a
+ * dependency or written by a macro, as in `impl Ext for timeval`), or a type of the project
+ * has it (an alias of the owner). */
+static bool path_meets_method(const cbm_registry_t *r, const char *callee, const char *method_qn) {
+    size_t len = 0;
+    const char *end = path_through(callee, &len);
+    const char *owner_end = strrchr(method_qn, '.');
+    if (!end || len == 0 || !owner_end) {
+        return false;
+    }
+    bool owner =
+        name_before(method_qn, owner_end) == len && strncmp(owner_end - len, end - len, len) == 0;
+    return owner || names_rust_type(r, end - len, len);
+}
+
+/* Whether the path `a::M::f` can lead to the function `function_qn` through a module `M`
+ * that is named like a type: it starts in this crate, or one of its names is one of the
+ * function's own path. A module inside a file has no part in that path, so `M` need not be
+ * there itself. Where a type has the name `M` too, only a name in upper case tells:
+ * `store::Store::f()` is no function of store. */
+static bool path_meets_function(const cbm_registry_t *r, const char *callee,
+                                const char *function_qn) {
+    size_t through = 0;
+    const char *leaf = path_through(callee, &through);
+    const char *qn_end = strrchr(function_qn, '.');
+    if (!leaf || through == 0 || !qn_end) {
+        return false;
+    }
+    bool type = names_rust_type(r, leaf - through, through);
+    for (const char *at = callee; at < leaf;) {
+        size_t len = 0;
+        while (isalnum((unsigned char)at[len]) || at[len] == '_') {
+            len++;
+        }
+        if (len == 0) {
+            at++;
+            continue;
+        }
+        if (!type && ((len == 5 && strncmp(at, "crate", len) == 0) ||
+                      (len == 5 && strncmp(at, "super", len) == 0) ||
+                      (len == 4 && strncmp(at, "self", len) == 0))) {
+            return true;
+        }
+        for (const char *seg = function_qn;
+             seg < qn_end && (!type || isupper((unsigned char)*at));) {
+            size_t seg_len = strcspn(seg, ".");
+            if (seg_len == len && strncmp(seg, at, len) == 0) {
+                return true;
+            }
+            seg += seg_len + SKIP_ONE;
+        }
+        at += len;
+    }
+    return false;
+}
+
 /* In PHP `count($xs)` never calls a method named count, and `$x->render()` never a
  * function render. The name chain knows no such border, so its answer of the other
  * kind is refused, whatever step found it. A veto, never a re-pick: the call stays
@@ -964,15 +1077,35 @@ bool cbm_fsharp_suppress_dotnet_member(bool enabled, const char *callee_name,
  * Only a member's label refuses `f()`. A variable, a class and a function of one name
  * at the top level of one file share a QN, and the registry holds one label for the
  * three, so those labels decide nothing. A member's QN holds its class too; a function
- * shares it only where a file a/X.php stands beside a file a.php with a class X. */
-bool cbm_call_names_other_kind(uint8_t call_form, const char *target_label) {
-    if (!target_label) {
+ * shares it only where a file a/X.php stands beside a file a.php with a class X.
+ *
+ * A path in Rust is read as one through a module or a type by lower and upper case. The
+ * project can say otherwise: `raw_db::open()` is a method where raw_db is a type, and
+ * `Gpu::Queue::submit()` a function where the function is in Gpu. Not seen, and refused:
+ * a type that a `use` renames to lower case, a module that one renames to upper case, and
+ * an upper-case module inside a file whose own path has no name of the call's. */
+bool cbm_call_names_other_kind(const cbm_registry_t *r, const CBMCall *call,
+                               const char *target_qn) {
+    const char *label =
+        call->call_form == CBM_CALL_FORM_OTHER ? NULL : cbm_registry_label_of(r, target_qn);
+    if (!label) {
         return false;
     }
-    if (call_form == CBM_CALL_FORM_FUNCTION) {
-        return strcmp(target_label, "Method") == 0 || strcmp(target_label, "Field") == 0;
+    bool function = strcmp(label, "Function") == 0;
+    switch (call->call_form) {
+    case CBM_CALL_FORM_FUNCTION:
+        if (strcmp(label, "Method") != 0) {
+            return strcmp(label, "Field") == 0;
+        }
+        return !path_meets_method(r, call->callee_name, target_qn);
+    case CBM_CALL_FORM_MEMBER:
+        if (!function) {
+            return strcmp(label, "Field") == 0;
+        }
+        return !path_meets_function(r, call->callee_name, target_qn);
+    default:
+        return function;
     }
-    return call_form == CBM_CALL_FORM_METHOD && strcmp(target_label, "Function") == 0;
 }
 
 /* ── Python builtin-type members ─────────────────────────────────────────
@@ -1087,6 +1220,13 @@ bool cbm_suppress_weak_local_binding_call(bool enabled, bool callee_is_locally_b
 bool cbm_weak_local_binding_guard_lang(CBMLanguage lang) {
     return lang == CBM_LANG_PYTHON || lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT ||
            lang == CBM_LANG_TSX || lang == CBM_LANG_ARKTS;
+}
+
+/* `level(i)` where a local or a parameter binds `level`, in a language that
+ * indexes with parentheses: an element read. No strategy can make it a call, so
+ * unlike the guard above this one does not ask how the target was found. */
+bool cbm_suppress_paren_index_call(CBMLanguage lang, bool callee_is_locally_bound) {
+    return callee_is_locally_bound && cbm_lang_indexes_with_parens(lang);
 }
 
 /* A module specifier that names a path inside the indexed tree ("./x", "../x",
@@ -1357,10 +1497,9 @@ bool cbm_go_suppress_weak_method_match(bool is_go, bool is_method, const char *s
      * (`f.Close()` on an os.File -> a project `Close`, suffix_match over 15
      * candidates). Built on the shared drop-list so "weak" means one thing
      * for every guard; Go narrows it in one place only (unique_name below).
-     * field_type_hint stays weak: it is a receiver-NAME substring match, not
-     * a declared-type lookup (the parallel resolver no longer produces it for
-     * Go; a typed field call such as lrp_go_s8's `s.repo.Find()` resolves
-     * through the Go LSP). */
+     * field_type_hint stays weak: it is a guess by the receiver's NAME, not
+     * a declared-type lookup (cbm_registry_receiver_name_lang leaves Go out; a typed field call
+     * such as lrp_go_s8's `s.repo.Find()` resolves through the Go LSP). */
     if (!is_go || !is_method || !weak_short_name_strategy(strategy)) {
         return false;
     }
@@ -1998,6 +2137,87 @@ bool cbm_suppress_bare_field_ref(CBMLanguage lang, bool is_member_access,
     return strcmp(target_label, "Field") == 0;
 }
 
+/* Class templates whose objects are functions: `std::function<void()>`,
+ * `std::move_only_function`, `absl::FunctionRef`, `llvm::function_ref`,
+ * `fu2::unique_function`, `folly::Function`, `boost::signals2::signal`,
+ * `etl::delegate`. */
+static bool cpp_template_names_function(const char *name, size_t len) {
+    static const char *const words[] = {"function", "delegate", "callback", "signal", "bind"};
+    for (size_t w = 0; w < sizeof(words) / sizeof(words[0]); w++) {
+        size_t n = strlen(words[w]);
+        for (size_t i = 0; i + n <= len; i++) {
+            if (strncasecmp(name + i, words[w], n) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Behind the `>` that closes the `<` at `p`, NULL without one. */
+static const char *cpp_template_end(const char *p) {
+    int depth = 0;
+    for (; *p; p++) {
+        depth += *p == '<';
+        if (*p == '>' && --depth == 0) {
+            return p + 1;
+        }
+    }
+    return NULL;
+}
+
+bool cbm_cpp_field_type_callable(const char *type_text) {
+    if (!type_text || !type_text[0]) {
+        return true;
+    }
+    static const char *const qualifiers[] = {"const",  "volatile", "mutable",
+                                             "static", "inline",   "constexpr"};
+    static const char *const numbers[] = {"bool",  "char",   "short",  "int",     "long",
+                                          "float", "double", "signed", "unsigned"};
+    const char *p = type_text;
+    for (;;) {
+        while (*p == ' ') {
+            p++;
+        }
+        size_t n = strcspn(p, " <(*&");
+        bool skipped = false;
+        for (size_t i = 0; i < sizeof(qualifiers) / sizeof(qualifiers[0]); i++) {
+            if (strlen(qualifiers[i]) == n && strncmp(p, qualifiers[i], n) == 0) {
+                p += n;
+                skipped = true;
+                break;
+            }
+        }
+        if (skipped) {
+            continue;
+        }
+        /* Whatever the type starts with, a parameter list outside the template
+         * arguments makes it a function pointer: `int (*)(void)`. */
+        int depth = 0;
+        for (const char *q = p; *q; q++) {
+            if (*q == '<') {
+                depth++;
+            } else if (*q == '>') {
+                depth--;
+            } else if (*q == '(' && depth == 0) {
+                return true;
+            }
+        }
+        if (p[n] == '<') {
+            /* `Traits<int>::Callback` is a plain name again, and of a text that was
+             * cut off nobody knows how it goes on. */
+            const char *q = cpp_template_end(p + n);
+            return !q || strstr(q, "::") || cpp_template_names_function(p, n);
+        }
+        for (size_t i = 0; i < sizeof(numbers) / sizeof(numbers[0]); i++) {
+            if (strlen(numbers[i]) == n && strncmp(p, numbers[i], n) == 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
 cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, const char *callee_text,
                                                    const char *target_label,
                                                    const char *target_file_path,
@@ -2354,8 +2574,8 @@ bool cbm_c_member_binds_by_owner(bool is_c, bool is_member_access) {
      * (cbm_registry_unique_field_qn), never one of several.
      *
      * C-gated like the Go rule above: a C++ or Objective-C method body
-     * reaches its own members without a selector, and their member accesses
-     * keep the existing resolution until their LSPs publish owners too. */
+     * reaches its own members without a selector, and a member access
+     * without a published owner keeps the existing resolution there. */
     return is_c && is_member_access;
 }
 
@@ -2497,6 +2717,7 @@ void cbm_registry_free(cbm_registry_t *r) {
     }
     swift_owners_free(r->swift_owners);
     cbm_ht_free(r->typed_only); /* keys borrowed from exact */
+    cbm_ht_free(r->shared_members);
     if (r->index_owned) {
         cbm_ht_foreach(r->index_owned, free_index_owner, NULL);
         cbm_ht_free(r->index_owned); /* keys borrowed from exact */
@@ -2945,6 +3166,12 @@ void cbm_registry_add_lang_in_module(cbm_registry_t *r, const char *name,
     const char *primary =
         name && cbm_qn_callable_base_len_named(owned_qn, name) < strlen(owned_qn) ? name : derived;
     index_under_name(r, primary, owned_qn, is_test, lang);
+    if (lang == CBM_LANG_RUST && cbm_label_is_type_like(label)) {
+        qn_array_t *named = cbm_ht_get(r->by_name, primary);
+        if (named) {
+            named->has_rust_type = true;
+        }
+    }
     if (lang == CBM_LANG_VISUALBASIC) {
         vb_index_folded(r, primary);
     }
@@ -3188,6 +3415,46 @@ bool cbm_node_props_typed_only(const char *properties_json) {
     /* The key as the definition passes write it: "typed_only":"true". */
     return properties_json && strstr(properties_json, "\"" CBM_PROP_TYPED_ONLY
                                                       "\":\"" CBM_TYPED_ONLY_TRUE "\"") != NULL;
+}
+
+bool cbm_node_props_shared_member(const char *properties_json) {
+    return properties_json && strstr(properties_json, "\"" CBM_PROP_SHARED_MEMBER "\":") != NULL;
+}
+
+void cbm_registry_note_shared_member(cbm_registry_t *r, const char *qualified_name) {
+    const char *owned = r && qualified_name ? cbm_ht_get_key(r->exact, qualified_name) : NULL;
+    if (!owned) {
+        return;
+    }
+    r->shared_members = r->shared_members ? r->shared_members : cbm_ht_create(CBM_SZ_64);
+    if (r->shared_members) {
+        cbm_ht_set(r->shared_members, owned, (void *)owned);
+    }
+}
+
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+static _Atomic uint64_t g_shared_member_work; /* questions, and bytes read for them */
+uint64_t cbm_registry_test_shared_member_work(void) {
+    return atomic_load_explicit(&g_shared_member_work, memory_order_relaxed);
+}
+#define SHARED_MEMBER_WORK(n) \
+    atomic_fetch_add_explicit(&g_shared_member_work, (uint64_t)(n), memory_order_relaxed)
+#else
+#define SHARED_MEMBER_WORK(n) ((void)0)
+#endif
+
+/* Two files can define one qualified name; the node is that of one of them, on every
+ * route, and its mark counts. */
+bool cbm_registry_is_shared_member(const cbm_registry_t *r, const cbm_gbuf_t *graph,
+                                   const char *qualified_name) {
+    if (!r || !r->shared_members || !qualified_name ||
+        !cbm_ht_get(r->shared_members, qualified_name)) {
+        return false;
+    }
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(graph, qualified_name);
+    SHARED_MEMBER_WORK(SKIP_ONE +
+                       (node && node->properties_json ? strlen(node->properties_json) : 0));
+    return node && cbm_node_props_shared_member(node->properties_json);
 }
 
 bool cbm_def_props_signature(const char *const *extra_props) {
@@ -3695,6 +3962,16 @@ static bool js_names_neighbour(const cbm_registry_t *r, const CBMCall *call,
     }
     /* not for the module itself, under the name of something in it */
     return !js_import_is_module(file, local);
+}
+
+/* By name: found in a file, in an import's module or in the project. */
+bool cbm_registry_shared_member_by_name(const cbm_registry_t *r, const cbm_gbuf_t *graph,
+                                        const cbm_resolution_t *res) {
+    return res->strategy &&
+           (weak_short_name_strategy(res->strategy) || strcmp(res->strategy, "same_module") == 0 ||
+            strcmp(res->strategy, "qualified_suffix") == 0 ||
+            strncmp(res->strategy, "import_map", 10) == 0) &&
+           cbm_registry_is_shared_member(r, graph, res->qualified_name);
 }
 
 /* A file-level match cannot see a shadowing local. A destructured member
@@ -4536,7 +4813,7 @@ static bool seg_names_ancestry_exactly(gate_seg_t seg, const char *candidate_qn)
     return false;
 }
 
-/* The field-type hint's own convention (try_field_type_hint, pass_parallel.c):
+/* The receiver-name pick's own convention (cbm_registry_receiver_name_pick):
  * the candidate's owner -- the segment before its final name -- is the
  * receiver's name capitalized, or that name with an interface `I`. */
 static bool seg_is_hint_owner(gate_seg_t seg, const char *candidate_qn) {
@@ -4593,9 +4870,9 @@ static const char *gate_first_dot(const char *callee_name) {
  *     member from the object's type (cbm_call_onto_field_policy), and a
  *     candidate whose owner type the caller's own file declares
  *     (caller_declares_owner) is that type's member.
- * When another candidate is the field-type hint's own pick (its owner is the
- * receiver's name capitalized) the call is left as before, for the parallel
- * resolver to re-pick. Otherwise the guess is refused: a veto, never a
+ * When another candidate is one the receiver-name pick takes (its owner is the
+ * receiver's name capitalized) the call is left to that pick
+ * (cbm_registry_receiver_name_pick). Otherwise the guess is refused: a veto, never a
  * re-pick, so a refused call stays unresolved instead of falling to the next
  * name-only candidate. A self receiver (this, self, cls, super, base, $this,
  * $self, this_, _this) is not unknown, and a `::` path (a Rust, C++ or PHP
@@ -4629,6 +4906,13 @@ static bool caller_declares_owner(const cbm_registry_t *r, const char *chosen,
         return false;
     }
     return cbm_label_is_type_like(cbm_registry_label_of(r, qn));
+}
+
+/* The languages whose gates leave a call alone when its receiver names the owner
+ * of another candidate: those of the receiver-name pick, which then chooses, and
+ * PHP, where the answer of the name chain stands. */
+static bool gate_spares_named_owner(CBMLanguage lang) {
+    return cbm_registry_receiver_name_lang(lang) || lang == CBM_LANG_PHP;
 }
 
 static bool value_receiver_blind(const cbm_registry_t *r, const qn_array_t *arr,
@@ -4671,8 +4955,7 @@ static bool value_receiver_blind(const cbm_registry_t *r, const qn_array_t *arr,
     if (gate_chain_any(callee_name, seg_names_ancestry, chosen)) {
         return false;
     }
-    if (!ctor && lang != CBM_LANG_GO && lang != CBM_LANG_OCAML && lang != CBM_LANG_FSHARP) {
-        /* the hint never runs for Go, OCaml or F# */
+    if (!ctor && gate_spares_named_owner(lang)) {
         for (int i = 0; i < arr->count; i++) {
             if (arr->items[i] != chosen && seg_is_hint_owner(root, arr->items[i])) {
                 return false;
@@ -4720,13 +5003,13 @@ static gate_scope_t gate_scope(CBMLanguage lang) {
  * test, then MultiplexedFinagleService.exception). Refused when the chosen
  * candidate's ancestry is not in the chain and no candidate's is by the same
  * words (Elixir's `Scheduler` names the scheduler module) -- when one is, the
- * pick is left for the parallel resolver's field-type hint. */
+ * answer is left to the receiver-name pick, in the languages that have it. */
 static bool type_receiver_blind(const cbm_registry_t *r, const qn_array_t *arr,
                                 const char *callee_name, const char *chosen, CBMLanguage lang) {
     if (receiver_chain_admits(r, callee_name, chosen, lang, false, false)) {
         return false;
     }
-    for (int i = 0; i < arr->count; i++) {
+    for (int i = 0; gate_spares_named_owner(lang) && i < arr->count; i++) {
         if (gate_chain_any(callee_name, seg_names_ancestry_exactly, arr->items[i])) {
             return false;
         }
@@ -5233,6 +5516,460 @@ static CBMLanguage registry_entry_language(const cbm_registry_t *r, const char *
     return CBM_LANG_COUNT;
 }
 
+/* Confidence of an answer the receiver's name chose: a guess, above the plain
+ * short-name ones because owner and method both carry the spelled names. */
+#define CONF_RECEIVER_NAME 0.85
+
+bool cbm_registry_receiver_name_lang(CBMLanguage lang) {
+    return lang != CBM_LANG_GO && lang != CBM_LANG_OCAML && lang != CBM_LANG_FSHARP &&
+           lang != CBM_LANG_VB6 && lang != CBM_LANG_PHP;
+}
+
+/* The owner segment of `qn`, the one before its last. An overload's parameter
+ * list holds no dot (callable_sig.h), so it stays with the name. 0: no owner. */
+static size_t qn_owner_segment(const char *qn, const char **seg) {
+    const char *last = strrchr(qn, '.');
+    const char *start = last;
+    while (start && start > qn && start[-1] != '.') {
+        start--;
+    }
+    *seg = start;
+    return last ? (size_t)(last - start) : 0;
+}
+
+static bool owner_is(const char *qn, const char *name, size_t name_len) {
+    const char *seg = NULL;
+    size_t len = qn_owner_segment(qn, &seg);
+    return len > 0 && len == name_len && strncmp(seg, name, len) == 0;
+}
+
+/* Whether `qn`'s owner is the receiver's name with its first letter capitalized
+ * (`store` -> Store) or the interface of that name (IStore). The whole segment:
+ * a part of it would let `f.Close()` name FileStore. */
+static bool owner_named_by(const char *qn, const char *recv, size_t recv_len) {
+    const char *seg = NULL;
+    size_t len = qn_owner_segment(qn, &seg);
+    if (len == recv_len + SKIP_ONE && seg[0] == 'I') {
+        seg++;
+        len--;
+    }
+    return len > 0 && len == recv_len && seg[0] == ascii_upper(recv[0]) &&
+           strncmp(seg + SKIP_ONE, recv + SKIP_ONE, recv_len - SKIP_ONE) == 0;
+}
+
+/* The words of `qn`'s owner end with the words of the receiver (`store` and
+ * FileStore, `db` and AppDb). Not the other way round: a `userService` is no
+ * Service. */
+static bool owner_ends_with(const char *qn, const gate_words_t *recv) {
+    const char *seg = NULL;
+    size_t len = qn_owner_segment(qn, &seg);
+    gate_words_t owner;
+    gate_words(seg, len, &owner);
+    bool ends = recv->n > 0 && recv->n <= owner.n;
+    for (int i = 0; ends && i < recv->n; i++) {
+        ends = gate_word_eq(&owner, owner.n - recv->n + i, recv, i);
+    }
+    return ends;
+}
+
+static bool is_c_family(CBMLanguage lang) {
+    return lang == CBM_LANG_C || lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA;
+}
+
+/* `path` without its folders, if `name_only`, and without its extension. */
+static size_t path_stem(const char **path, bool name_only) {
+    const char *slash = strrchr(*path, '/');
+    const char *name = slash ? slash + SKIP_ONE : *path;
+    const char *dot = strrchr(name, '.');
+    const char *end = dot ? dot : name + strlen(name);
+    if (name_only) {
+        *path = name;
+    }
+    return (size_t)(end - *path);
+}
+
+/* Whether an include of the header `header` reaches `path`: the same file, the
+ * source beside it, or a source of that name anywhere (include/kit/store.h and
+ * src/store.cpp). Another header of the name is another header. */
+static bool include_reaches(const char *header, const char *path) {
+    const char *ext = strrchr(path, '.');
+    bool is_source = ext && (ext[SKIP_ONE] == 'c' || ext[SKIP_ONE] == 'C');
+    size_t a = path_stem(&header, is_source);
+    size_t b = path_stem(&path, is_source);
+    return a == b && strncmp(header, path, a) == 0;
+}
+
+/* The folder of `path` inside its source tree: behind the last src/<set>/<language>/
+ * of it, so that the tests of a package and the package of another module have the
+ * same. Without such a root, the whole folder. */
+static const char *package_folder(const char *path, size_t *len) {
+    static const char *const languages[] = {"java", "kotlin", "scala", "groovy"};
+    const char *root = path;
+    for (const char *at = path, *next = NULL; at; at = next) {
+        next = strchr(at, '/');
+        next = next ? next + SKIP_ONE : NULL;
+        const char *set = strncmp(at, "src/", 4) == 0 ? strchr(next, '/') : NULL;
+        for (size_t i = 0; set && i < sizeof(languages) / sizeof(languages[0]); i++) {
+            size_t n = strlen(languages[i]);
+            /* scala-2.13 is a folder of Scala sources as well */
+            bool names = strncmp(set + SKIP_ONE, languages[i], n) == 0 &&
+                         (set[SKIP_ONE + n] == '/' || set[SKIP_ONE + n] == '-');
+            const char *end = names ? strchr(set + SKIP_ONE + n, '/') : NULL;
+            root = end ? end + SKIP_ONE : root;
+        }
+    }
+    const char *slash = strrchr(root, '/');
+    *len = slash ? (size_t)(slash - root) : 0;
+    return root;
+}
+
+static bool in_same_package(const char *a, const char *b) {
+    size_t a_len = 0;
+    size_t b_len = 0;
+    const char *a_folder = package_folder(a, &a_len);
+    const char *b_folder = package_folder(b, &b_len);
+    return a_len == b_len && strncmp(a_folder, b_folder, a_len) == 0;
+}
+
+/* The languages in which a folder of a source tree is a package, whose files see each
+ * other's classes without an import. */
+static bool folder_is_package(CBMLanguage lang) {
+    return lang == CBM_LANG_JAVA || lang == CBM_LANG_KOTLIN || lang == CBM_LANG_SCALA ||
+           lang == CBM_LANG_GROOVY;
+}
+
+/* A wildcard import of a package ends at one file of it, whichever. It reaches the
+ * classes of all of them. */
+static bool wildcard_reaches(const cbm_gbuf_node_t *target, const cbm_gbuf_node_t *node) {
+    return target && target->label && strcmp(target->label, "File") == 0 && target->file_path &&
+           node->file_path && in_same_package(target->file_path, node->file_path);
+}
+
+/* Whether an IMPORTS edge of the calling file ends at `node`'s file, or at its folder
+ * (a Kotlin file need not be called like its class): the edge that binds `local`, or
+ * any for NULL. */
+static bool import_edge_reaches(const cbm_gbuf_t *gb, const cbm_gbuf_node_t *node,
+                                const char *local) {
+    static const char key[] = "\"local_name\":\"";
+    const cbm_gbuf_node_t *file = cbm_pipeline_file_node(gb, cbm_gbuf_project(gb), _caller_file);
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    if (!file || !node->file_path ||
+        cbm_gbuf_find_edges_by_source_type(gb, file->id, "IMPORTS", &edges, &count) != 0) {
+        return false;
+    }
+    size_t local_len = local ? strlen(local) : 0;
+    for (int i = 0; i < count; i++) {
+        CBM_LSP_WORK(1);
+        const char *props = edges[i]->properties_json;
+        const char *bound = local && props ? strstr(props, key) : NULL;
+        if (local && (!bound || strncmp(bound + sizeof(key) - SKIP_ONE, local, local_len) != 0 ||
+                      bound[sizeof(key) - SKIP_ONE + local_len] != '"')) {
+            continue;
+        }
+        const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(gb, edges[i]->target_id);
+        if (!local && props && strstr(props, "\"local_name\":\"*\"") &&
+            wildcard_reaches(target, node)) {
+            return true;
+        }
+        size_t len = target && target->file_path ? strlen(target->file_path) : 0;
+        if (len > 0 && strncmp(target->file_path, node->file_path, len) == 0 &&
+            (!node->file_path[len] ||
+             (node->file_path[len] == '/' && !strchr(node->file_path + len + SKIP_ONE, '/')))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Whether one import reaches `node`. An include of C or C++ ends at the File node of a
+ * header. Kotlin: the parallel route's map holds the path an import writes, which its
+ * folders need not follow, so the edge answers. */
+static bool import_reaches(const cbm_gbuf_t *gb, const cbm_gbuf_node_t *node, const char *key,
+                           const char *val, CBMLanguage lang) {
+    if (lang == CBM_LANG_KOTLIN && _caller_file) {
+        return key && import_edge_reaches(gb, node, key);
+    }
+    if (!is_c_family(lang)) {
+        return import_parts_meet(node->qualified_name, &val, SKIP_ONE, lang) ||
+               (folder_is_package(lang) && key && strcmp(key, "*") == 0 &&
+                wildcard_reaches(cbm_gbuf_find_by_qn(gb, val), node));
+    }
+    const cbm_gbuf_node_t *header = cbm_gbuf_find_by_qn(gb, val);
+    return header && header->file_path && node->file_path &&
+           include_reaches(header->file_path, node->file_path);
+}
+
+/* The languages whose imports name a class (or, in C and C++, a header called like it;
+ * in C#, its namespace). A Ruby require or an Objective-C header says nothing about the
+ * class a variable stands for. */
+static bool imports_name_classes(CBMLanguage lang) {
+    return folder_is_package(lang) || lang == CBM_LANG_RUST || lang == CBM_LANG_CSHARP ||
+           is_c_family(lang);
+}
+
+/* Whether an import of `lang` may end beside the class it names, in its file, its
+ * module or its folder, so that reaching a class says little about it. */
+static bool import_reach_is_loose(CBMLanguage lang) {
+    return folder_is_package(lang) || lang == CBM_LANG_RUST;
+}
+
+/* Whether `name` is `qn`'s owner, word by word: file_store is FileStore. */
+static bool owner_has_words_of(const char *qn, const char *name, size_t name_len) {
+    const char *seg = NULL;
+    size_t len = qn_owner_segment(qn, &seg);
+    gate_words_t owner;
+    gate_words_t words;
+    gate_words(seg, len, &owner);
+    gate_words(name, name_len, &words);
+    bool same = owner.n > 0 && owner.n == words.n;
+    for (int i = 0; same && i < words.n; i++) {
+        same = gate_word_eq(&owner, i, &words, i);
+    }
+    return same;
+}
+
+/* Whether one import names the owner of `qn`, a member of it (`import static
+ * zz.FileStore.make`) or the file called like it (file_store.h). */
+static bool import_names_owner(const cbm_gbuf_t *gb, const char *qn, const char *key,
+                               const char *val, CBMLanguage lang) {
+    size_t owner_end = (size_t)(strrchr(qn, '.') - qn);
+    const char *leaf = strrchr(val, '.');
+    const cbm_gbuf_node_t *file = is_c_family(lang) ? cbm_gbuf_find_by_qn(gb, val) : NULL;
+    const char *header = file ? file->file_path : NULL;
+    size_t stem = header ? path_stem(&header, true) : 0;
+    return (key && owner_has_words_of(qn, key, strlen(key))) ||
+           (leaf && owner_has_words_of(qn, leaf + SKIP_ONE, strlen(leaf + SKIP_ONE))) ||
+           (header && owner_has_words_of(qn, header, stem)) ||
+           (strncmp(val, qn, owner_end) == 0 && val[owner_end] == '.');
+}
+
+/* Whether the owner of `qn` stands inside another class. */
+static bool owner_is_nested(const cbm_registry_t *r, const char *qn) {
+    const char *seg = NULL;
+    size_t len = qn_owner_segment(qn, &seg);
+    char outer[CBM_SZ_1K];
+    size_t n = len > 0 && seg > qn ? (size_t)(seg - qn) - SKIP_ONE : 0;
+    if (n == 0 || n >= sizeof(outer)) {
+        return false;
+    }
+    memcpy(outer, qn, n);
+    outer[n] = '\0';
+    return cbm_label_is_type_like(cbm_registry_label_of(r, outer));
+}
+
+/* Whether the calling file sees `node` without an import: it stands in that file,
+ * or, where the language sees the whole package, in its package (for C# in a folder
+ * above as well: an enclosing namespace). A class inside another class of the
+ * package is not what its bare name means there. */
+static bool pick_sees_unimported(const cbm_registry_t *r, const cbm_gbuf_node_t *node,
+                                 CBMLanguage lang) {
+    if (!_caller_file || !node->file_path) {
+        return false;
+    }
+    if (strcmp(node->file_path, _caller_file) == 0) {
+        return true;
+    }
+    bool package = folder_is_package(lang) || lang == CBM_LANG_CSHARP;
+    if (!package || owner_is_nested(r, node->qualified_name)) {
+        return false;
+    }
+    if (lang == CBM_LANG_CSHARP) {
+        const char *slash = strrchr(node->file_path, '/');
+        size_t folder = slash ? (size_t)(slash - node->file_path) + SKIP_ONE : 0;
+        return strncmp(node->file_path, _caller_file, folder) == 0;
+    }
+    return in_same_package(node->file_path, _caller_file);
+}
+
+/* The names that the calling file's imports bind to something called differently, in
+ * `table`. */
+static void aliases_read(CBMHashTable *table, const char **import_keys, const char **import_vals,
+                         int import_count) {
+    for (int i = 0; table && i < import_count; i++) {
+        CBM_LSP_WORK(1);
+        const char *leaf = strrchr(import_vals[i], '.');
+        if (import_keys[i] && leaf && strcmp(leaf + SKIP_ONE, import_keys[i]) != 0 &&
+            !cbm_ht_get(table, import_keys[i])) {
+            cbm_ht_set(table, import_keys[i], (void *)(leaf + SKIP_ONE));
+        }
+    }
+}
+
+/* What the file calls by the receiver's name through an alias (`import
+ * zz.DiskSink as Store`): the last name of the import's path, or NULL. The aliases
+ * are read once per calling file. */
+static const char *alias_named_by(const char *recv, size_t recv_len, const char **import_keys,
+                                  const char **import_vals, int import_count) {
+    char name[CBM_SZ_256];
+    if (import_count <= 0 || recv_len == 0 || recv_len >= sizeof(name)) {
+        return NULL;
+    }
+    memcpy(name, recv, recv_len);
+    name[0] = ascii_upper(recv[0]);
+    name[recv_len] = '\0';
+    CBMHashTable *table = _pick_aliases;
+    if (!table) {
+        table = cbm_ht_create(CBM_SZ_16);
+        aliases_read(table, import_keys, import_vals, import_count);
+        _pick_aliases = _caller_file ? table : NULL;
+    }
+    const char *alias = table ? cbm_ht_get(table, name) : NULL;
+    if (!_pick_aliases) {
+        cbm_ht_free(table);
+    }
+    return alias;
+}
+
+/* The rank of a candidate of the pick, lower is better. */
+enum {
+    PICK_NAMED_IMPORTED,   /* Store.save, by an import of the class */
+    PICK_NAMED_VISIBLE,    /* Store.save of the file or its package */
+    PICK_NAMED_REACHED,    /* Store.save, by an import of its package or beside it */
+    PICK_RELATED_IMPORTED, /* FileStore.save, by an import of the class */
+    PICK_RELATED_REEXPORT, /* the same, and the import ends at another file */
+    PICK_NAMED_ELSEWHERE,
+    PICK_NONE, /* no candidate */
+};
+
+/* What the calling file's imports say of `node`, read once per calling file and
+ * definition: a file calls one method at many places. Each import answers for itself:
+ * one that reaches the class and another that names it are no import of it. */
+enum { PICK_ASKED = 1, PICK_REACHED = 2, PICK_BY_NAME = 4, PICK_IMPORTED = 8 };
+
+static uintptr_t pick_read_imports(const cbm_gbuf_t *gb, const cbm_gbuf_node_t *node,
+                                   const char **import_keys, const char **import_vals,
+                                   int import_count, CBMLanguage lang) {
+    bool edges = lang == CBM_LANG_KOTLIN && _caller_file;
+    bool reached = edges && import_edge_reaches(gb, node, NULL);
+    uintptr_t said = PICK_ASKED;
+    for (int i = 0; i < import_count; i++) {
+        CBM_LSP_WORK(1);
+        bool names =
+            import_names_owner(gb, node->qualified_name, import_keys[i], import_vals[i], lang);
+        bool ask = edges ? names && reached : names || !reached;
+        bool reaches = ask && import_reaches(gb, node, import_keys[i], import_vals[i], lang);
+        reached = reached || reaches;
+        said |= (names ? PICK_BY_NAME : 0) | (names && reaches ? PICK_IMPORTED : 0);
+    }
+    if (lang == CBM_LANG_CSHARP) {
+        /* A using names a namespace: every class that it reaches is imported. */
+        return PICK_ASKED | (reached ? PICK_REACHED | PICK_BY_NAME | PICK_IMPORTED : 0);
+    }
+    return said | (reached ? PICK_REACHED : 0);
+}
+
+static uintptr_t pick_imports_say(const cbm_gbuf_t *gb, const cbm_gbuf_node_t *node,
+                                  const char **import_keys, const char **import_vals,
+                                  int import_count, CBMLanguage lang) {
+    if (import_count <= 0) {
+        return PICK_ASKED;
+    }
+    _pick_imports = _pick_imports || !_caller_file ? _pick_imports : cbm_ht_create(CBM_SZ_64);
+    uintptr_t said = _pick_imports ? (uintptr_t)cbm_ht_get(_pick_imports, node->qualified_name) : 0;
+    if (!said) {
+        said = pick_read_imports(gb, node, import_keys, import_vals, import_count, lang);
+        if (_pick_imports) {
+            cbm_ht_set(_pick_imports, node->qualified_name, (void *)said);
+        }
+    }
+    return said;
+}
+
+static int pick_rank(const cbm_registry_t *r, const cbm_gbuf_t *gb, const cbm_gbuf_node_t *node,
+                     bool named, const char **import_keys, const char **import_vals,
+                     int import_count, CBMLanguage lang) {
+    uintptr_t said = pick_imports_say(gb, node, import_keys, import_vals, import_count, lang);
+    if (!named) {
+        return (said & PICK_IMPORTED) != 0  ? PICK_RELATED_IMPORTED
+               : (said & PICK_BY_NAME) != 0 ? PICK_RELATED_REEXPORT
+                                            : PICK_NONE;
+    }
+    if (said & (import_reach_is_loose(lang) ? PICK_IMPORTED : PICK_REACHED)) {
+        return PICK_NAMED_IMPORTED;
+    }
+    if (pick_sees_unimported(r, node, lang)) {
+        return PICK_NAMED_VISIBLE;
+    }
+    return (said & PICK_REACHED) != 0 ? PICK_NAMED_REACHED : PICK_NAMED_ELSEWHERE;
+}
+
+cbm_resolution_t cbm_registry_receiver_name_pick(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                                 cbm_resolution_t res, const char *callee_name,
+                                                 const char *module_qn, const char **import_keys,
+                                                 const char **import_vals, int import_count,
+                                                 CBMLanguage lang, bool caller_test) {
+    if (!r || !callee_name || !res.qualified_name || res.candidate_count <= SKIP_ONE ||
+        !cbm_registry_receiver_name_lang(lang)) {
+        return res;
+    }
+    const char *dot = strchr(callee_name, '.');
+    if (!dot) {
+        return res;
+    }
+    const char *method = dot + SKIP_ONE;
+    const char *recv = callee_name;
+    if (recv[0] == '_') {
+        recv++;
+    }
+    if (recv[0] == 'm' && recv[SKIP_ONE] == '_') {
+        recv += PAIR_LEN;
+    }
+    const qn_array_t *arr = recv < dot ? cbm_ht_get(r->by_name, method) : NULL;
+    if (!arr || arr->count > REG_MAX_CANDIDATES) {
+        return res;
+    }
+    size_t recv_len = (size_t)(dot - recv);
+    gate_words_t recv_words;
+    gate_words(recv, recv_len, &recv_words);
+    const char *alias = alias_named_by(recv, recv_len, import_keys, import_vals, import_count);
+    const uint8_t *tests = qn_test_flags(arr);
+    const uint8_t *langs = qn_lang_flags(arr);
+    const char *owners[REG_MAX_CANDIDATES];
+    uint8_t owner_test[REG_MAX_CANDIDATES];
+    uint8_t owner_lang[REG_MAX_CANDIDATES];
+    int count = 0;
+    int best_rank = PICK_NONE;
+    for (int i = 0; i < arr->count; i++) {
+        CBM_LSP_WORK(1);
+        const char *qn = arr->items[i];
+        bool named =
+            owner_named_by(qn, recv, recv_len) || (alias && owner_is(qn, alias, strlen(alias)));
+        /* A capital names a type and no other (`File.open()` is no AsyncFile). */
+        bool related = !named && !ascii_is_upper(recv[0]) && imports_name_classes(lang) &&
+                       owner_ends_with(qn, &recv_words);
+        if ((!named && !related) || (tests[i] && !caller_test) ||
+            !cbm_lang_resolution_compatible(lang, (CBMLanguage)langs[i])) {
+            continue;
+        }
+        const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gb, qn);
+        if (!node) {
+            continue;
+        }
+        int rank = pick_rank(r, gb, node, named, import_keys, import_vals, import_count, lang);
+        if (recv_len == SKIP_ONE && rank > PICK_NAMED_VISIBLE) {
+            rank = PICK_NONE;
+        }
+        if (rank > best_rank || rank == PICK_NONE) {
+            continue;
+        }
+        if (rank < best_rank) {
+            count = 0;
+            best_rank = rank;
+        }
+        owners[count] = qn;
+        owner_test[count] = tests[i];
+        owner_lang[count] = langs[i];
+        count++;
+    }
+    if (count == 0) {
+        return res;
+    }
+    const char *best =
+        best_by_import_distance(r, owners, owner_test, owner_lang, count, module_qn, caller_test);
+    return (cbm_resolution_t){best, "field_type_hint", CONF_RECEIVER_NAME, res.candidate_count};
+}
+
 /* The cross-language veto (see cbm_lang_resolution_compatible). A name-only
  * answer carries no import or module evidence, so it only stands when the
  * caller's language can call the target: a JS `app.get` must not bind
@@ -5242,8 +5979,7 @@ static CBMLanguage registry_entry_language(const cbm_registry_t *r, const char *
  * run. A veto, not a re-pick among the remaining candidates: re-picking
  * promotes the next same-language short-name guess (measured on n8n: +3.1k
  * CALLS, 88% of them jest `describe()` bound to a project method).
- * field_type_hint is included: it re-picks by type-name substring across ALL
- * candidates, language-blind. */
+ * field_type_hint is included: it is a guess by name as well. */
 bool cbm_registry_name_guess_vetoed(const cbm_registry_t *r, CBMLanguage caller_lang,
                                     const cbm_resolution_t *res) {
     if (!r || !res || caller_lang < 0 || caller_lang >= CBM_LANG_COUNT || !res->qualified_name ||
@@ -7228,6 +7964,90 @@ static const char *member_named(const cbm_registry_t *r, const char *owner, cons
     return value != call ? key : NULL;
 }
 
+/* A type without a graph node counts: nothing says it is another language's. */
+static bool is_php_or_unknown(const cbm_gbuf_node_t *node) {
+    return !node || !node->file_path ||
+           cbm_language_for_filename(path_basename(node->file_path)) == CBM_LANG_PHP;
+}
+
+/* The next PHP type named `name`; *at walks the name's definitions. */
+static const char *next_php_type(const cbm_registry_t *r, const cbm_gbuf_t *gb, const char *name,
+                                 int *at, const cbm_gbuf_node_t **node) {
+    const char **qns = NULL;
+    int count = 0;
+    cbm_registry_find_by_name(r, name, &qns, &count);
+    while (*at < count) {
+        const char *qn = qns[(*at)++];
+        if (!cbm_label_is_type_like(cbm_registry_label_of(r, qn))) {
+            continue;
+        }
+        CBM_LSP_WORK(1);
+        *node = gb ? cbm_gbuf_find_by_qn(gb, qn) : NULL;
+        if (is_php_or_unknown(*node)) {
+            return qn;
+        }
+    }
+    return NULL;
+}
+
+bool cbm_registry_php_class_outside(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                    const char *class_name) {
+    if (!r || !class_name || !class_name[0]) {
+        return false;
+    }
+    const cbm_gbuf_node_t *node = NULL;
+    int at = 0;
+    bool known = false;
+    while (next_php_type(r, gb, class_name, &at, &node) != NULL) {
+        known = true;
+        /* The parent is the first of the bases; its name may be qualified. */
+        const char *bases = node && node->properties_json
+                                ? strstr(node->properties_json, "\"base_classes\":[")
+                                : NULL;
+        bases = bases ? strchr(bases, '[') : NULL;
+        char base[CBM_SZ_256];
+        if (!next_base_class(&bases, base, sizeof(base)) || !base[0]) {
+            return false;
+        }
+        const char *parent = strrchr(base, '\\');
+        const cbm_gbuf_node_t *parent_node = NULL;
+        int parent_at = 0;
+        if (next_php_type(r, gb, parent ? parent + SKIP_ONE : base, &parent_at, &parent_node)) {
+            return false;
+        }
+    }
+    /* PHP reads class names without case: one in lower case that no class has
+     * may be a class of the project, written that way. */
+    return known || !islower((unsigned char)class_name[0]);
+}
+
+bool cbm_registry_php_class_declares(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                     const char *class_name, const char *method) {
+    const char **qns = NULL;
+    int count = 0;
+    cbm_registry_find_by_name(r, method, &qns, &count);
+    size_t name_len = strlen(class_name);
+    for (int i = 0; i < count; i++) {
+        CBM_LSP_WORK(1);
+        const char *dot = strrchr(qns[i], '.');
+        size_t len = dot ? (size_t)(dot - qns[i]) : 0;
+        char owner[CBM_SZ_512];
+        if (len <= name_len || len >= sizeof(owner) ||
+            dot[-(ptrdiff_t)name_len - SKIP_ONE] != '.' ||
+            strncmp(dot - name_len, class_name, name_len) != 0) {
+            continue;
+        }
+        memcpy(owner, qns[i], len);
+        owner[len] = '\0';
+        const cbm_gbuf_node_t *node = gb ? cbm_gbuf_find_by_qn(gb, owner) : NULL;
+        if (cbm_label_is_type_like(cbm_registry_label_of(r, owner)) && is_php_or_unknown(node) &&
+            member_named(r, owner, method, true)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 cbm_resolution_t cbm_registry_resolve_own_member(const cbm_registry_t *r, const cbm_gbuf_t *gb,
                                                  const char *name, bool call, const char *scope_qn,
                                                  const char *module_qn,
@@ -7293,8 +8113,10 @@ cbm_resolution_t cbm_registry_resolve_ref_scoped(const cbm_registry_t *r, const 
             return own;
         }
     }
-    return cbm_registry_resolve_ref(r, ref_name, module_qn, import_map_keys, import_map_vals,
-                                    import_map_count, lang, caller_test);
+    cbm_resolution_t res =
+        cbm_registry_resolve_ref(r, ref_name, module_qn, import_map_keys, import_map_vals,
+                                 import_map_count, lang, caller_test);
+    return cbm_registry_is_shared_member(r, gb, res.qualified_name) ? empty_result() : res;
 }
 
 static cbm_resolution_t resolve_call_lang(const cbm_registry_t *r, const char *callee_name,

@@ -54,6 +54,9 @@ typedef struct {
     bool symbol_imports;     /* imports name definitions and packages by full name, not
                               * files (Scala): answered by full name (cbm_closure_by_full),
                               * by the precedence rules of site_bind.c */
+    bool libraries;          /* a file is a library or a part of one: its directives name
+                              * files, filtered by name and under a prefix (Dart): answered
+                              * by cbm_closure_library_lookup */
     const cbm_closure_prelude_t *prelude; /* the types outside the run it knows */
     int nprelude;
 } cbm_closure_lang_t;
@@ -81,6 +84,9 @@ enum {
      * file's package is unknown) and the reference carries no scope: the
      * enclosing message decides (protoc's scope walk) */
     CBM_CLOSURE_WHY_SCOPE = 1u << 7,
+    /* the one definition is a name no call constructs: an alias, an extension
+     * (Dart; the verdict says whether it is the one the name means) */
+    CBM_CLOSURE_WHY_NO_CALL = 1u << 8,
 };
 
 /* How the answer's definition is visible. */
@@ -232,6 +238,62 @@ cbm_closure_inherits_t cbm_closure_inherits(const cbm_closure_t *s, cbm_closure_
 bool cbm_closure_add_include(cbm_closure_t *s, int file, int target, bool reexport);
 /* A part of `file` the facts cannot read (an OPAQUE event). */
 bool cbm_closure_add_opaque(cbm_closure_t *s, int file);
+
+/* Libraries (rows with `libraries`). A library sees, under no prefix, what it
+ * and its parts declare, and before anything else; then what its imports show.
+ * An import shows what its target declares and exports, unless a combinator
+ * leaves the name out. Two libraries importing each other are no error. */
+typedef enum {
+    CBM_CLOSURE_IMPORT = 0,
+    CBM_CLOSURE_EXPORT,
+    CBM_CLOSURE_PART,
+    CBM_CLOSURE_PART_OF,
+} cbm_closure_directive_t;
+
+/* The target of a directive that names no file of the run (-1), and of one the
+ * facts or the path rule cannot place: it may name one. */
+enum { CBM_CLOSURE_OUTSIDE = -1, CBM_CLOSURE_UNREAD = -2 };
+
+/* A directive of `file`, before seal. `filter`: its prefix and combinators as
+ * the INCLUDE event writes them (cbm.h), or NULL. */
+bool cbm_closure_add_directive(cbm_closure_t *s, int file, cbm_closure_directive_t kind, int target,
+                               const char *filter);
+
+typedef enum {
+    CBM_CLOSURE_MEMBER_NONE = 0,
+    CBM_CLOSURE_MEMBER_STATIC,
+    CBM_CLOSURE_MEMBER_CONSTRUCTOR,
+    CBM_CLOSURE_MEMBER_PREFIX,    /* an import prefix; its owner is "" */
+    CBM_CLOSURE_MEMBER_EXTENSION, /* of an extension without a name; its owner is "extension" */
+} cbm_closure_member_t;
+
+/* A static method or a named constructor of the class `owner` of `file`. */
+bool cbm_closure_add_library_member(cbm_closure_t *s, int file, const char *owner,
+                                    const char *member, cbm_closure_member_t kind);
+cbm_closure_member_t cbm_closure_library_member(const cbm_closure_t *s, int file, const char *owner,
+                                                const char *member);
+
+/* A member of an extension without a name in `file`, before seal. */
+bool cbm_closure_add_extension_member(cbm_closure_t *s, int file, const char *name);
+
+/* Whether the library of `file` imports something under the prefix `name`. */
+bool cbm_closure_library_prefix(const cbm_closure_t *s, int file, const char *name);
+
+/* What `name` is in the library of `file`, or under `prefix` (NULL: none).
+ * PROVEN: the one declaration (two visible ones do not compile, so an import
+ * from outside the run changes nothing). POSSIBLE: the same, its file has a
+ * parse error (OPAQUE), or it is imported and the library, or each way to it,
+ * may declare a name that hides it: a file there has a parse error or a part
+ * that is not in the run (UNRESOLVED).
+ * PROVEN_ABSENT: no file of the run declares it where the library sees it, and
+ * no extension without a name of the library has a member of it.
+ * NO_ANSWER: several, a declaration without a node, a directive that is not
+ * read, a part without a library. `memo` is required. */
+cbm_closure_answer_t cbm_closure_library_lookup(const cbm_closure_t *s, cbm_closure_memo_t *memo,
+                                                int file, const char *prefix, const char *name);
+
+/* The path of the file, or NULL. */
+const char *cbm_closure_file_path(const cbm_closure_t *s, int file);
 
 /* After the last file: components, completeness and the by-name index.
  * Returns 0, or -1 on allocation failure. No file is added after it. */

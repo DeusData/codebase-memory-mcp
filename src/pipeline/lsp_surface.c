@@ -147,8 +147,23 @@
  * its parameters a call may leave out. A version-20 row has neither: a call in
  * an edited file to a member that an unchanged file's type inherits through a
  * using would lose the target a full index gives, and one that a default value
- * completes would too; it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 21 };
+ * completes would too; it must be re-extracted.
+ * 22: a JS/TS row names in "shared" the object members of CBM_PROP_SHARED_MEMBER
+ * (cbm.h), and their definitions carry "sm". A version-21 row has neither: a call
+ * in an edited file would find such a member of an unchanged file by its name; it
+ * must be re-extracted.
+ * 23: "emb" of a PHP type holds the full names of its bases (`\App\Base`), and "fd"
+ * the types of the properties other types can read. A version-22 row holds the
+ * bases as their file spells them and no properties: a call in an edited file on
+ * an inherited property, or through a parent that an import of that file names,
+ * would miss the target a full index gives; it must be re-extracted.
+ * 25: a Ruby class or module carries in "rb" what its body says about its members and
+ * ancestors that no node carries (ruby_lsp.h cbm_ruby_body_facts), a Ruby file what its
+ * top level says of other classes, and "mx" keeps a leading `::`. A lower row
+ * has none, which reads as a body that declares nothing: a word in an edited file
+ * would skip the `attr_reader` of an unchanged class and call the method behind it;
+ * it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 25 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
@@ -740,6 +755,94 @@ const char *cbm_lsp_surface_go_interface_decline(const char *old_json, const cha
     return why;
 }
 
+/* Whether a PHP type of the old row has property types ("fd") that the new row (`after`;
+ * NULL: the file is gone) has otherwise or not at all. */
+static bool surface_php_properties_changed(yyjson_doc *old_doc, const CBMHashTable *after) {
+    yyjson_arr_iter it = yyjson_arr_iter_with(yyjson_obj_get(yyjson_doc_get_root(old_doc), "lsp"));
+    for (yyjson_val *d = yyjson_arr_iter_next(&it); d; d = yyjson_arr_iter_next(&it)) {
+        const char *qn = yyjson_get_str(yyjson_obj_get(d, "qn"));
+        yyjson_val *was = yyjson_obj_get(d, "fd");
+        yyjson_val *now = after && qn ? (yyjson_val *)cbm_ht_get(after, qn) : NULL;
+        if (now ? !yyjson_equals(was, yyjson_obj_get(now, "fd")) : yyjson_is_str(was)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *cbm_lsp_surface_php_property_decline(const char *const *old_json,
+                                                 const char *const *new_json, int count) {
+    char lang[CBM_SZ_32];
+    int written = snprintf(lang, sizeof(lang), "\"lang\":%d,", (int)CBM_LANG_PHP);
+    const char *why = written > 0 && (size_t)written < sizeof(lang) ? NULL : "php_language_key";
+    for (int i = 0; i < count && !why; i++) {
+        if (!old_json[i] || !strstr(old_json[i], lang)) {
+            continue;
+        }
+        yyjson_doc *was = yyjson_read(old_json[i], strlen(old_json[i]), 0);
+        yyjson_doc *now = new_json[i] ? yyjson_read(new_json[i], strlen(new_json[i]), 0) : NULL;
+        CBMHashTable *after = now ? surface_defs_by_qn(now) : NULL;
+        if (!was || (new_json[i] && !now)) {
+            why = "surface_row_unreadable";
+        } else if (now && !after) {
+            why = "alloc";
+        } else if (surface_php_properties_changed(was, after)) {
+            why = "php_property_type_changed";
+        }
+        cbm_ht_free(after);
+        yyjson_doc_free(was);
+        yyjson_doc_free(now);
+    }
+    return why;
+}
+
+/* True when two rows say the same of Ruby's ancestors and members: each definition's
+ * name, side, superclass, modules and what its body declares without a node. Definition
+ * by definition, in the order of the file: one file may declare a class twice. */
+static bool surface_ruby_members_same(yyjson_doc *old_doc, yyjson_doc *new_doc) {
+    static const char *const keys[] = {"qn", "lb", "sg", "rt", "emb", "mx", "rb"};
+    yyjson_val *was = yyjson_obj_get(yyjson_doc_get_root(old_doc), "lsp");
+    yyjson_val *now = yyjson_obj_get(yyjson_doc_get_root(new_doc), "lsp"); /* NULL: deleted */
+    if (yyjson_arr_size(was) != yyjson_arr_size(now)) {
+        return false;
+    }
+    yyjson_arr_iter wi = yyjson_arr_iter_with(was);
+    yyjson_arr_iter ni = yyjson_arr_iter_with(now);
+    for (yyjson_val *w = yyjson_arr_iter_next(&wi), *n = yyjson_arr_iter_next(&ni); w && n;
+         w = yyjson_arr_iter_next(&wi), n = yyjson_arr_iter_next(&ni)) {
+        for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+            yyjson_val *a = yyjson_obj_get(w, keys[i]);
+            yyjson_val *b = yyjson_obj_get(n, keys[i]);
+            if (a && b ? !yyjson_equals(a, b) : a != b) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+const char *cbm_lsp_surface_ruby_members_decline(const char *const *old_json,
+                                                 const char *const *new_json, int count) {
+    char lang[CBM_SZ_32];
+    int written = snprintf(lang, sizeof(lang), "\"lang\":%d,", (int)CBM_LANG_RUBY);
+    const char *why = written > 0 && (size_t)written < sizeof(lang) ? NULL : "ruby_language_key";
+    for (int i = 0; i < count && !why; i++) {
+        if (!old_json[i] || !strstr(old_json[i], lang)) {
+            continue;
+        }
+        yyjson_doc *was = yyjson_read(old_json[i], strlen(old_json[i]), 0);
+        yyjson_doc *now = new_json[i] ? yyjson_read(new_json[i], strlen(new_json[i]), 0) : NULL;
+        if (!was || (new_json[i] && !now)) {
+            why = "surface_row_unreadable";
+        } else if (!surface_ruby_members_same(was, now)) {
+            why = "ruby_members_changed";
+        }
+        yyjson_doc_free(was);
+        yyjson_doc_free(now);
+    }
+    return why;
+}
+
 /* The next `name:type` of a struct's "fd" that holds a handler, from *at on; the
  * length of its name in *len, or NULL at the end. */
 static const char *surface_next_handler_field(const char **at, size_t *len) {
@@ -1119,12 +1222,11 @@ const char *cbm_lsp_surface_identity_decline(const char *const *old_rows,
  * and so the surface hash. Per kind: DEF [.., name, qualified name, qual],
  * INCLUDE [.., index into "im", local name when it has one], ASSIGN [.., name,
  * qual when it has one], PACKAGE [.., name], PARENT, MEMBER and ACCESS [.., name
- * or null, qual], OPAQUE [..]. QREF, BODY and SHADOW events are not stored: they are read
- * where their own file is re-extracted (an older reader takes a row with
- * PACKAGE as malformed, so its repair declines to a full index).
- * Written only for a language with a scope row, so every other file's bytes
- * stay as they were. A row of such a language written by an older binary has
- * no "is": a reader must take its facts as unknown, never as empty. */
+ * or null, qual], PART and PART_OF [.., name or null], OPAQUE [..]. QREF, BODY and SHADOW events
+ * are not stored: they are read where their own file is re-extracted (an older reader takes a row
+ * with PACKAGE as malformed, so its repair declines to a full index). Written only for a language
+ * with a scope row, so every other file's bytes stay as they were. A row of such a language written
+ * by an older binary has no "is": a reader must take its facts as unknown, never as empty. */
 enum { SURFACE_SCOPE_V = 1 };
 
 static bool surface_scope_stored(const CBMFileResult *r, const CBMScopeEvent *e) {
@@ -1143,6 +1245,8 @@ static bool surface_scope_stored(const CBMFileResult *r, const CBMScopeEvent *e)
     case CBM_SCOPE_ACCESS:
         return e->qual != NULL;
     case CBM_SCOPE_OPAQUE:
+    case CBM_SCOPE_PART:
+    case CBM_SCOPE_PART_OF:
         return true;
     default:
         return false;
@@ -1164,7 +1268,7 @@ static bool surface_scope_event(yyjson_mut_doc *doc, yyjson_mut_val *ev, yyjson_
     case CBM_SCOPE_INCLUDE:
         ok = ok && yyjson_mut_arr_add_strcpy(doc, im, r->imports.items[e->index].module_path) &&
              yyjson_mut_arr_add_int(doc, a, (*nim)++);
-        if (e->name) { /* a named import's local name (symbol-import rows only) */
+        if (e->name) { /* a named import's local name (Scala), Dart's prefix and combinators */
             ok = ok && yyjson_mut_arr_add_strcpy(doc, a, e->name);
         }
         break;
@@ -1185,6 +1289,10 @@ static bool surface_scope_event(yyjson_mut_doc *doc, yyjson_mut_val *ev, yyjson_
         if (e->kind == CBM_SCOPE_ASSIGN && e->qual) { /* a full name (Scala) */
             ok = ok && yyjson_mut_arr_add_strcpy(doc, a, e->qual);
         }
+        break;
+    case CBM_SCOPE_PART:
+    case CBM_SCOPE_PART_OF:
+        ok = ok && surface_arr_add_str_or_null(doc, a, e->name);
         break;
     default:
         break;
@@ -1279,6 +1387,10 @@ static bool surface_scope_event_parse(CBMArena *a, yyjson_val *item, size_t nim,
             e->qual = surface_json_strdup(a, yyjson_arr_get(item, 4)); /* its full name */
         }
         return e->name != NULL;
+    case CBM_SCOPE_PART:
+    case CBM_SCOPE_PART_OF:
+        e->name = yyjson_is_str(x) ? surface_json_strdup(a, x) : NULL;
+        return yyjson_is_str(x) || yyjson_is_null(x);
     case CBM_SCOPE_OPAQUE:
         return true;
     default:
@@ -1449,8 +1561,14 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
             yyjson_mut_obj_add_bool(doc, o, "ov", true);
         }
         add_str_or_null(doc, o, "mx", d->mixin_refs);
+        if (d->ruby_body) {
+            yyjson_mut_obj_add_str(doc, o, "rb", d->ruby_body);
+        }
         yyjson_mut_obj_add_bool(doc, o, "gt", d->is_getter);
         yyjson_mut_obj_add_bool(doc, o, "st", d->is_setter);
+        if (d->shared_member) {
+            yyjson_mut_obj_add_bool(doc, o, "sm", true);
+        }
         if (d->type_params) {
             yyjson_mut_obj_add_str(doc, o, "tp", d->type_params);
         }
@@ -1594,6 +1712,23 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         yyjson_mut_obj_add_val(doc, root, "http", http);
     }
 
+    /* #1147: likewise the URLs of a JS/TS constant (CBM_PROP_URL_CONSTANTS),
+     * which the client calls of its importers are made of. */
+    yyjson_mut_val *urls = NULL;
+    for (int i = 0; result && i < result->defs.count; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        for (const char **kv = d->extra_props; kv && kv[0] && kv[SKIP_ONE]; kv += PAIR_LEN) {
+            if (strcmp(kv[0], CBM_PROP_URL_CONSTANTS) == 0 && d->qualified_name) {
+                urls = urls ? urls : yyjson_mut_arr(doc);
+                yyjson_mut_arr_add_str(doc, urls, d->qualified_name);
+                yyjson_mut_arr_add_str(doc, urls, kv[SKIP_ONE]);
+            }
+        }
+    }
+    if (urls) {
+        yyjson_mut_obj_add_val(doc, root, "urls", urls);
+    }
+
     /* A generated Go or Python client's proto service keys the Route of every
      * call made through it (emit_grpc_edge, cbm_pipeline_emit_grpc_stub), so a
      * changed proto package changes edges of other files
@@ -1628,6 +1763,20 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
     }
     if (grpc) {
         yyjson_mut_obj_add_val(doc, root, "grpc", grpc);
+    }
+
+    /* The members that no lookup by name finds: when they change, so does what files
+     * with no edge into this one find (cbm_lsp_surface_key_changed). */
+    yyjson_mut_val *shared = NULL;
+    for (int i = 0; result && i < result->defs.count; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        if (d->extra_props && cbm_props_have(d->extra_props, CBM_PROP_SHARED_MEMBER)) {
+            shared = shared ? shared : yyjson_mut_arr(doc);
+            yyjson_mut_arr_add_str(doc, shared, d->qualified_name);
+        }
+    }
+    if (shared) {
+        yyjson_mut_obj_add_val(doc, root, "shared", shared);
     }
 
     /* The doc-link scope (doclink.h): what other files' doc-comment
@@ -2034,6 +2183,7 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->members_unread = yyjson_get_bool(yyjson_obj_get(o, "mu"));
         d->is_override = yyjson_get_bool(yyjson_obj_get(o, "ov"));
         d->mixin_refs = arena_str_or_null(arena, yyjson_obj_get(o, "mx"));
+        d->ruby_body = arena_str_or_null(arena, yyjson_obj_get(o, "rb"));
         d->type_params = arena_str_or_null(arena, yyjson_obj_get(o, "tp"));
         d->usings = d->embedded_types || d->field_defs ? usings : NULL;
         d->type_scope = arena_str_or_null(arena, yyjson_obj_get(o, "ty"));
@@ -2041,6 +2191,7 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->member_rules = arena_str_or_null(arena, yyjson_obj_get(o, "mr"));
         d->is_getter = yyjson_get_bool(yyjson_obj_get(o, "gt"));
         d->is_setter = yyjson_get_bool(yyjson_obj_get(o, "st"));
+        d->shared_member = yyjson_get_bool(yyjson_obj_get(o, "sm"));
         if (!d->qualified_name || !d->short_name || !d->label) {
             /* A def the writer could not have produced: qn/sn/label are
              * unconditionally present in build_lsp_def output. Corrupt row. */
