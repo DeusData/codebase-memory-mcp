@@ -5153,8 +5153,8 @@ static const char *with_proj_key(cbm_return_clause_t *wc, binding_t *b, char **b
         const char *alias = resolve_item_alias(&wc->items[ci], name_buf, sizeof(name_buf));
         const char *value = with_proj_value(b, alias, id);
         size_t len = strlen(value);
-        size_t prefix_len = (size_t)snprintf(prefix, sizeof(prefix), "%c%zu:",
-                                             value == id ? 'N' : 'S', len);
+        size_t prefix_len =
+            (size_t)snprintf(prefix, sizeof(prefix), "%c%zu:", value == id ? 'N' : 'S', len);
         size_t need = used + prefix_len + len + 1;
         if (need > *cap) {
             char *grown = cbm_realloc(CBM_MEM_CLASS_OTHER, *buf, need);
