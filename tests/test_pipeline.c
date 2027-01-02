@@ -6799,6 +6799,58 @@ TEST(pipeline_go_env_tag_configures_struct) {
                              "ParityDB", "PARITY_DB_HOST");
 }
 
+/* No variable of a large settings struct is missing in the graph. */
+TEST(pipeline_go_env_tags_of_a_large_struct) {
+    enum { FIELDS = 5000, ROW_ROOM = 64 };
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_env_large_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/config.go", tmp);
+    size_t room = (size_t)(FIELDS + 4) * ROW_ROOM;
+    char *src = malloc(room);
+    size_t at = 0;
+    if (src) {
+        at = (size_t)snprintf(src, room,
+                              "package config\n\nimport \"github.com/caarlos0/env/v11\"\n\n"
+                              "type Config struct {\n");
+        for (int i = 0; i < FIELDS; i++) {
+            at += (size_t)snprintf(src + at, room - at, "\tF%d string `env:\"V_%d\"`\n", i, i);
+        }
+        snprintf(src + at, room - at, "}\n");
+    }
+    int written = src ? th_write_file(path, src) : -1;
+    free(src);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/env-large.db", tmp);
+    cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int rc = pipeline ? cbm_pipeline_run(pipeline) : -1;
+    const char *project = pipeline ? cbm_pipeline_project_name(pipeline) : NULL;
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    int variables = -1;
+    int edges = -1;
+    if (store && project) {
+        cbm_node_t *nodes = NULL;
+        if (cbm_store_find_nodes_by_label(store, project, "EnvVar", &nodes, &variables) ==
+            CBM_STORE_OK) {
+            cbm_store_free_nodes(nodes, variables);
+        }
+        edges = cbm_store_count_edges_by_type(store, project, "CONFIGURES");
+    }
+    if (store) {
+        cbm_store_close(store);
+    }
+    cbm_pipeline_free(pipeline);
+    th_rmtree(tmp);
+    ASSERT_EQ(written, 0);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(variables, FIELDS);
+    ASSERT_EQ(edges, FIELDS);
+    PASS();
+}
+
 typedef struct {
     int run_rc;
     bool store_opened;
@@ -63916,6 +63968,7 @@ SUITE(pipeline_d) {
 #endif
     RUN_TEST(pipeline_env_access_configures_sequential_parallel_parity);
     RUN_TEST(pipeline_go_env_tag_configures_struct);
+    RUN_TEST(pipeline_go_env_tags_of_a_large_struct);
     RUN_TEST(pipeline_cpp_bare_call_unrelated_method_seq_par_parity_issue3475);
     RUN_TEST(pipeline_cpp_bare_call_shapes_seq_par_issue3475);
     RUN_TEST(pipeline_cpp_bare_call_unclean_facts_keep_issue3475);

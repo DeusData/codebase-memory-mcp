@@ -12249,6 +12249,186 @@ TEST(extract_go_env_tags_left_out) {
     PASS();
 }
 
+typedef int (*GoEnvRow)(char *out, size_t cap, int i);
+
+static int go_env_row_field(char *out, size_t cap, int i) {
+    return snprintf(out, cap, "\tF%d string `env:\"V_%d\"`\n", i, i);
+}
+
+static int go_env_row_chain(char *out, size_t cap, int i) {
+    return snprintf(out, cap, "type S%d struct {\n\tNext *S%d\n\tA string `env:\"V_%d\"`\n}\n", i,
+                    i + 1, i);
+}
+
+static int go_env_row_prefixed_chain(char *out, size_t cap, int i) {
+    return snprintf(
+        out, cap, "type S%d struct {\n\tNext *S%d `envPrefix:\"N_\"`\n\tA string `env:\"A\"`\n}\n",
+        i, i + 1);
+}
+
+static int go_env_row_two_prefixes(char *out, size_t cap, int i) {
+    return snprintf(
+        out, cap, "type S%d struct {\n\tL S%d `envPrefix:\"L_\"`\n\tR S%d `envPrefix:\"R_\"`\n}\n",
+        i, i + 1, i + 1);
+}
+
+/* A Go file of `count` rows between `head` and `tail`; the caller frees it. */
+static char *go_env_rows(const char *head, GoEnvRow row, int count, const char *tail) {
+    enum { ROW_ROOM = 128 };
+    size_t room = strlen(head) + strlen(tail) + (size_t)count * ROW_ROOM + 1;
+    char *src = malloc(room);
+    size_t at = src ? (size_t)snprintf(src, room, "%s", head) : 0;
+    for (int i = 0; src && i < count; i++) {
+        at += (size_t)row(src + at, room - at, i);
+    }
+    if (src) {
+        snprintf(src + at, room - at, "%s", tail);
+    }
+    return src;
+}
+
+/* How many of V_0 .. V_<count - 1> the file reads; *total gets all its reads.
+ * Frees `src`. */
+static int go_env_numbered(char *src, int count, int *total) {
+    CBMFileResult *r = src ? extract(src, CBM_LANG_GO, "t", "config/config.go") : NULL;
+    bool *seen = calloc((size_t)count, sizeof(*seen));
+    int found = 0;
+    *total = r ? r->env_accesses.count : -1;
+    for (int i = 0; r && seen && i < *total; i++) {
+        int n = -1;
+        if (sscanf(r->env_accesses.items[i].env_key, "V_%d", &n) == 1 && n >= 0 && n < count) {
+            found += !seen[n];
+            seen[n] = true;
+        }
+    }
+    free(seen);
+    free(src);
+    if (r) {
+        cbm_free_result(r);
+    }
+    return found;
+}
+
+/* Every field is read at least once, however large the file and however deep
+ * its structs go. */
+TEST(extract_go_env_tags_of_a_large_file) {
+    enum { N = 5000 };
+    int total = 0;
+    /* One struct with many fields. */
+    ASSERT_EQ(go_env_numbered(
+                  go_env_rows(GO_CAARLOS "type Config struct {\n", go_env_row_field, N, "}\n"), N,
+                  &total),
+              N);
+    ASSERT_EQ(total, N);
+    /* A chain of structs, each held by the one before. */
+    ASSERT_EQ(go_env_numbered(go_env_rows(GO_CAARLOS, go_env_row_chain, N, ""), N, &total), N);
+    ASSERT_EQ(total, N);
+    PASS();
+}
+
+/* Structs held under two prefixes on every level multiply: the repeats stop,
+ * and a struct after them is still read. */
+TEST(extract_go_env_tags_repeats_are_bounded) {
+    enum { LEVELS = 24, ALL_READS = 1 << LEVELS };
+    char *src = go_env_rows(GO_CAARLOS, go_env_row_two_prefixes, LEVELS,
+                            "type S24 struct {\n\tA string `env:\"A\"`\n}\n"
+                            "type Last struct {\n\tPort string `env:\"V_0\"`\n}\n");
+    int total = 0;
+    ASSERT_EQ(go_env_numbered(src, 1, &total), 1);
+    ASSERT_GT(total, 100);
+    ASSERT_LT(total, ALL_READS / 1000);
+    /* A prefix on every level of a deep chain: names no one sets are left out. */
+    enum { DEEP = 5000 };
+    ASSERT_EQ(go_env_numbered(go_env_rows(GO_CAARLOS "type First struct {\n\tPort string "
+                                                     "`env:\"V_0\"`\n\tS S0\n}\n",
+                                          go_env_row_prefixed_chain, DEEP, ""),
+                              1, &total),
+              1);
+    ASSERT_GT(total, 50);
+    ASSERT_LT(total, 500);
+    PASS();
+}
+
+/* A struct that holds itself, also through another one and under a prefix: the
+ * library stops at the nil pointer, and so does the reading. */
+TEST(extract_go_env_tags_of_a_struct_that_holds_itself) {
+    char got[CBM_SZ_1K];
+    ASSERT_STR_EQ(go_env_reads(GO_CAARLOS "type Node struct {\n"
+                                          "\tNext *Node `envPrefix:\"NEXT_\"`\n"
+                                          "\tHost string `env:\"HOST\"`\n"
+                                          "}\n",
+                               got, sizeof(got)),
+                  "Node=HOST;");
+    ASSERT_STR_EQ(go_env_reads(GO_CAARLOS "type Config struct {\n\tA A `envPrefix:\"A_\"`\n}\n"
+                                          "type A struct {\n"
+                                          "\tB *B `envPrefix:\"B_\"`\n"
+                                          "\tHost string `env:\"HOST\"`\n"
+                                          "}\n"
+                                          "type B struct {\n"
+                                          "\tA *A `envPrefix:\"A_\"`\n"
+                                          "\tPort string `env:\"PORT\"`\n"
+                                          "}\n",
+                               got, sizeof(got)),
+                  "B=A_B_PORT;A=A_HOST;");
+    PASS();
+}
+
+/* Options that are set after the literal change the names as well. */
+TEST(extract_go_env_tags_options_set_later) {
+    static const char *const loads[] = {
+        "\topts := env.Options{}\n\topts.Prefix = \"SHOP_\"\n",
+        "\tvar opts env.Options\n\topts.TagName = \"cfg\"\n",
+        "\topts := &env.Options{}\n\topts.Environment, opts.PrefixTagName = nil, \"p\"\n",
+        "\topts := new(env.Options)\n\topts.Prefix = \"SHOP_\"\n",
+    };
+    char src[CBM_SZ_1K];
+    char got[CBM_SZ_1K];
+    for (size_t i = 0; i < sizeof(loads) / sizeof(loads[0]); i++) {
+        snprintf(src, sizeof(src),
+                 GO_CAARLOS "type Config struct {\n\tHost string `env:\"HOST\"`\n}\n"
+                            "func Load(c *Config) error {\n%s"
+                            "\treturn env.ParseWithOptions(c, opts)\n}\n",
+                 loads[i]);
+        ASSERT_STR_EQ(go_env_reads(src, got, sizeof(got)), "");
+    }
+    /* The library under another name. */
+    ASSERT_STR_EQ(go_env_reads("package config\n\nimport cfg \"github.com/caarlos0/env/v11\"\n\n"
+                               "type Config struct {\n\tHost string `env:\"HOST\"`\n}\n"
+                               "var opts = cfg.Options{Prefix: \"SHOP_\"}\n",
+                               got, sizeof(got)),
+                  "");
+    /* Other options, and a Prefix that is not the library's. */
+    ASSERT_STR_EQ(go_env_reads(GO_CAARLOS "type Config struct {\n\tHost string `env:\"HOST\"`\n}\n"
+                                          "func Load(c *Config) error {\n"
+                                          "\topts := env.Options{}\n"
+                                          "\topts.RequiredIfNoDef = true\n"
+                                          "\treturn env.ParseWithOptions(c, opts)\n"
+                                          "}\n",
+                               got, sizeof(got)),
+                  "Config=HOST;");
+    ASSERT_STR_EQ(go_env_reads(GO_CAARLOS "type Config struct {\n\tHost string `env:\"HOST\"`\n}\n"
+                                          "func Load(c *Config, l *Logger) error {\n"
+                                          "\tl.Prefix = \"shop\"\n"
+                                          "\tl.Redis = redis.Options{}\n"
+                                          "\treturn env.Parse(c)\n"
+                                          "}\n",
+                               got, sizeof(got)),
+                  "Config=HOST;");
+    PASS();
+}
+
+/* Several names with one tag: one exported name is enough. */
+TEST(extract_go_env_tags_of_several_names) {
+    char got[CBM_SZ_1K];
+    ASSERT_STR_EQ(go_env_reads(GO_CAARLOS "type Config struct {\n"
+                                          "\thost, Port string `env:\"ADDR\"`\n"
+                                          "\tuser, pass string `env:\"LOGIN\"`\n"
+                                          "}\n",
+                               got, sizeof(got)),
+                  "Config=ADDR;");
+    PASS();
+}
+
 TEST(js_index_module_qn_not_collide_with_folder) {
     /* Same bug for JS/TS index.ts files */
     CBMFileResult *r = extract("export function App() { return null; }\n", CBM_LANG_TYPESCRIPT,
@@ -26695,6 +26875,11 @@ SUITE(extraction) {
     RUN_TEST(extract_go_env_tags);
     RUN_TEST(extract_go_envconfig_tags);
     RUN_TEST(extract_go_env_tags_left_out);
+    RUN_TEST(extract_go_env_tags_of_a_large_file);
+    RUN_TEST(extract_go_env_tags_repeats_are_bounded);
+    RUN_TEST(extract_go_env_tags_of_a_struct_that_holds_itself);
+    RUN_TEST(extract_go_env_tags_options_set_later);
+    RUN_TEST(extract_go_env_tags_of_several_names);
     RUN_TEST(js_index_module_qn_not_collide_with_folder);
     RUN_TEST(python_regular_module_qn_unchanged);
     RUN_TEST(extract_java_method_annotations_issue382);
