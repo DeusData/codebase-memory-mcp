@@ -53661,6 +53661,83 @@ import "\n\n\ndef get(channel):\n    return " stub "(channel).GetCart(" argument
     PASS();
 }
 
+/* `from .gen import x`, and `import a.b` without `as`, name the client's module
+ * too: at the root, below src/ and below lib/, with an __init__.py and without.
+ * The Route has the key of an absolute import, and that of the proto package once
+ * the generated file is there. */
+TEST(incremental_routes_python_grpc_import_forms) {
+    static const char *const roots[] = {"", "src/", "lib/"};
+    static const struct {
+        const char *file, *import, *stub;
+    } forms[] = {
+        {"shop/cart.py", "from .gen import cart_pb2_grpc", "cart_pb2_grpc.CartServiceStub"},
+        {"shop/cart.py", "from .gen import cart_pb2_grpc as carts", "carts.CartServiceStub"},
+        {"shop/gen/cart.py", "from .cart_pb2_grpc import CartServiceStub", "CartServiceStub"},
+        {"shop/api/cart.py", "from ..gen import cart_pb2_grpc", "cart_pb2_grpc.CartServiceStub"},
+        {"shop/cart.py", "import shop.gen.cart_pb2_grpc",
+         "shop.gen.cart_pb2_grpc.CartServiceStub"}};
+    /* Without an __init__.py the client beside the module knows its own folder only. */
+    static const char KEY[] = "__grpc__shop.gen.cart_pb2_grpc.CartService/GetCart";
+    static const char SHORT_KEY[] = "__grpc__gen.cart_pb2_grpc.CartService/GetCart";
+    enum { ONE_DOT, ALIASED, BESIDE, TWO_DOTS, PLAIN };
+    enum { INIT, NO_INIT, GENERATED, INIT_ADDED };
+    static const struct {
+        int root, form, kind;
+    } cases[] = {{1, ONE_DOT, INIT},      {2, ALIASED, INIT},    {0, BESIDE, INIT},
+                 {1, TWO_DOTS, INIT},     {1, PLAIN, INIT},      {2, ONE_DOT, NO_INIT},
+                 {0, ONE_DOT, GENERATED}, {1, PLAIN, GENERATED}, {1, BESIDE, INIT_ADDED}};
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const char *root = roots[cases[i].root];
+        const int form = cases[i].form;
+        const int kind = cases[i].kind;
+        char name[128], text[2][256], file[5][64];
+        snprintf(name, sizeof(name), "%s in '%s' (%d)", forms[form].import, root, kind);
+        for (int k = 0; k < 2; k++) {
+            snprintf(text[k], sizeof(text[k]),
+                     "%s\n\n\ndef get(channel):\n    return %s(channel).GetCart(%d)\n",
+                     forms[form].import, forms[form].stub, k);
+        }
+        static const char *const files[] = {"shop/__init__.py", "shop/gen/__init__.py",
+                                            "shop/api/__init__.py", "shop/gen/cart_pb2_grpc.py"};
+        for (int k = 0; k < 4; k++) {
+            snprintf(file[k], sizeof(file[k]), "%s%s", root, files[k]);
+        }
+        snprintf(file[4], sizeof(file[4]), "%s%s", root, forms[form].file);
+        const rti_edit_t extra[] = {{"protos/shop/gen/cart.proto",
+                                     "syntax = \"proto3\";\n\npackage shop.v1;\n\n"
+                                     "message Req {}\n\nservice CartService {\n"
+                                     "  rpc GetCart (Req) returns (Req);\n}\n"},
+                                    {file[4], text[0]},
+                                    {file[0], ""},
+                                    {file[1], ""},
+                                    {file[2], ""}};
+        const rti_edit_t caller = {file[4], text[1]};
+        const rti_edit_t generated = {file[3], "class CartServiceStub(object):\n"
+                                               "    def __init__(self, channel):\n"
+                                               "        self.GetCart = channel.unary_unary(\n"
+                                               "                '/shop.v1.CartService/GetCart',\n"
+                                               "                )\n"};
+        const bool bare = kind == NO_INIT || kind == INIT_ADDED;
+        const char *base = bare && form == BESIDE ? SHORT_KEY : KEY;
+        const rti_case_t c = {.name = name,
+                              .fillers = i % 2 ? 60 : 0,
+                              .extra = extra,
+                              .n_extra = bare ? 2 : 5,
+                              .edits = kind == GENERATED    ? &generated
+                                       : kind == INIT_ADDED ? &extra[2]
+                                                            : &caller,
+                              .n_edits = 1,
+                              .want_route = RTI_ANY_ROUTE,
+                              .base_qn = base,
+                              .after_qn = kind == INIT_ADDED ? KEY : base,
+                              .after_present = kind != GENERATED};
+        wrong += rti_run_case(&c, NULL) != 0;
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* An edit of the caller, and one of the generated file that changes the package
  * it calls: both end where a full index does, in a small project and a large one. */
 TEST(incremental_routes_python_grpc_client) {
@@ -64543,6 +64620,7 @@ SUITE(pipeline_c) {
     RUN_TEST(python_grpc_module_key_needs_the_path_of_the_proto);
     RUN_TEST(incremental_routes_python_grpc_module_key);
     RUN_TEST(incremental_routes_python_grpc_module_key_below_src);
+    RUN_TEST(incremental_routes_python_grpc_import_forms);
     RUN_TEST(incremental_routes_go_mux_field_handler);
     RUN_TEST(incremental_routes_follow_the_registering_file);
     RUN_TEST(incremental_routes_follow_the_registering_file_parallel);

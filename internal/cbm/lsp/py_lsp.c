@@ -1855,6 +1855,26 @@ static const CBMType *py_grpc_stub_made_by(PyLSPContext *ctx, const char *module
     return qn ? cbm_type_named(ctx->arena, qn) : NULL;
 }
 
+/* The gRPC module `object` spells in full, `shop.gen.cart_pb2_grpc` after an
+ * `import shop.gen.cart_pb2_grpc`. That import binds `shop` only, and the
+ * packages below it are not known when the generated file is not in the project.
+ * NULL for anything else, also when `shop` is a local variable. */
+static const char *py_grpc_imported_module(PyLSPContext *ctx, TSNode object) {
+    const char *text =
+        strcmp(ts_node_type(object), "attribute") == 0 ? py_node_text(ctx, object) : NULL;
+    if (!text || !py_ends_with(text, strlen(text), "_pb2_grpc"))
+        return NULL;
+    const char *root = cbm_arena_strndup(ctx->arena, text, strcspn(text, "."));
+    const CBMType *bound = root ? cbm_scope_lookup(ctx->current_scope, root) : NULL;
+    if (!bound || bound->kind != CBM_TYPE_MODULE)
+        return NULL;
+    for (int i = py_import_row_first(ctx, root); i >= 0; i = py_import_row_next(ctx, root, i)) {
+        if (ctx->import_source_qns[i] && strcmp(ctx->import_source_qns[i], text) == 0)
+            return text;
+    }
+    return NULL;
+}
+
 /* The QN `<stub class>.<member>` when `receiver` is certainly a gRPC client: in
  * a union every member but None is that one class. */
 static const char *py_grpc_stub_method(PyLSPContext *ctx, const CBMType *receiver,
@@ -3363,6 +3383,10 @@ static const CBMType *py_eval_expr_type_uncached(PyLSPContext *ctx, TSNode node)
                 if (stub)
                     return stub;
             }
+            const CBMType *stub =
+                py_grpc_stub_made_by(ctx, py_grpc_imported_module(ctx, obj), attr_name);
+            if (stub)
+                return stub;
         }
         return cbm_type_unknown();
     }

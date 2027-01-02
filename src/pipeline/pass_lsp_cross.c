@@ -4268,6 +4268,15 @@ static bool pxc_import_map_has_local(const char *const *keys, int count, const c
     return false;
 }
 
+/* The end of the gRPC module in a dotted name, `*_pb2_grpc` or a class of one;
+ * NULL for any other name. */
+static char *pxc_grpc_module_end(char *name) {
+    static const char suffix[] = "_pb2_grpc";
+    char *end = name ? strstr(name, suffix) : NULL;
+    end = end ? end + sizeof(suffix) - 1 : NULL;
+    return end && (*end == '\0' || *end == '.') ? end : NULL;
+}
+
 /* cbm_pipeline_python_import_qn, but not for a gRPC module (`*_pb2_grpc`, or a
  * class of one) whose generated file is not in the project: that QN holds the
  * source root (`P.src.shop.gen.cart_pb2_grpc`), and the key of the client's
@@ -4278,12 +4287,8 @@ static char *pxc_python_package_import_qn(const cbm_gbuf_t *gbuf,
                                           const char *project_name, const char *rel_path,
                                           const char *module_path) {
     char *qn = cbm_pipeline_python_import_qn(packages, project_name, rel_path, module_path);
-    static const char suffix[] = "_pb2_grpc";
-    char *end = qn ? strstr(qn, suffix) : NULL;
+    char *end = pxc_grpc_module_end(qn);
     if (!end)
-        return qn;
-    end += sizeof(suffix) - 1;
-    if (*end != '\0' && *end != '.')
         return qn;
     char rest = *end;
     *end = '\0';
@@ -4293,6 +4298,23 @@ static char *pxc_python_package_import_qn(const cbm_gbuf_t *gbuf,
         return qn;
     free(qn);
     return NULL;
+}
+
+/* A relative import of a gRPC module, in the spelling of an absolute one: the
+ * module's name is the key of the client's Route. Any other relative import
+ * without an IMPORTS edge has no value (NULL). */
+static char *pxc_python_relative_grpc_import(const cbm_gbuf_t *gbuf,
+                                             const cbm_python_packages_t *packages,
+                                             const char *project_name, const char *rel_path,
+                                             const char *module_path) {
+    char name[CBM_SZ_1K];
+    if (!project_name ||
+        !cbm_pipeline_python_relative_import_name(packages, rel_path, module_path, name,
+                                                  sizeof(name)) ||
+        !pxc_grpc_module_end(name))
+        return NULL;
+    char *value = pxc_python_package_import_qn(gbuf, packages, project_name, rel_path, name);
+    return value ? value : cbm_pipeline_fqn_folder(project_name, name);
 }
 
 /* Recover a Python import directly from extraction metadata when graph import
@@ -4309,8 +4331,10 @@ static char *pxc_python_import_from_metadata(const cbm_gbuf_t *gbuf,
                                              const char *local_name, const char *module_path) {
     if (!gbuf || !local_name || !module_path)
         return NULL;
+    if (module_path[0] == '.')
+        return pxc_python_relative_grpc_import(gbuf, packages, project_name, rel_path, module_path);
     const char *source_leaf = pxc_import_leaf(module_path);
-    if (!source_leaf || module_path[0] == '.')
+    if (!source_leaf)
         return NULL;
     if (strcmp(source_leaf, local_name) != 0)
         return pxc_python_package_import_qn(gbuf, packages, project_name, rel_path, module_path);

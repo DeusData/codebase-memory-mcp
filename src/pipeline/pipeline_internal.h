@@ -1441,6 +1441,15 @@ void cbm_python_packages_free(cbm_python_packages_t *t);
 char *cbm_pipeline_python_import_qn(const cbm_python_packages_t *packages, const char *project,
                                     const char *source_rel, const char *module_path);
 
+/* The absolute spelling of a relative Python import: `.gen.cart` (`from .gen
+ * import cart`) in src/shop/app.py is `shop.gen.cart`. It starts at the outermost
+ * package around the directory that the dots lead to. Where no __init__.py tells
+ * that package, it is this directory itself. False for an absolute import, when
+ * the dots lead out of the repository, and when `name` is too small. */
+bool cbm_pipeline_python_relative_import_name(const cbm_python_packages_t *packages,
+                                              const char *source_rel, const char *module_path,
+                                              char *name, size_t cap);
+
 /* #2127: true when the module segments preceding `name` in a Python import
  * path (`unittest.mock.patch` -> unittest, mock) occur, in order, among the
  * enclosing segments of `hit_qn`. Leading relative dots and ` as alias` are
@@ -3051,8 +3060,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      member belongs to that member (extract_unified.c). An index built before
  *      names the last member of that name, or the file, as the caller, so it
  *      rebuilds once on upgrade.
+ *  106: Python: a gRPC client imported by `from .gen import cart_pb2_grpc`, or by
+ *      `import shop.gen.cart_pb2_grpc` without `as`, whose generated file is not
+ *      in the project, has the same Route as with the other import forms
+ *      (pass_lsp_cross.c, py_lsp.c). An index built before holds the key
+ *      `.gen.cart_pb2_grpc...`, which fits no .proto, or no GRPC_CALLS edge for
+ *      its unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 105 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 106 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

@@ -2436,6 +2436,59 @@ char *cbm_pipeline_python_import_qn(const cbm_python_packages_t *packages, const
     return cbm_pipeline_fqn_folder(project, path);
 }
 
+/* Whether the first `len` bytes of `path` are the directory of a top-level
+ * package, whose name starts at `name`. */
+static bool python_is_top_package(const cbm_python_packages_t *t, const char *path, size_t name,
+                                  size_t len) {
+    char leaf[PKGMAP_PATH_BUF];
+    if (!t || len - name >= sizeof(leaf)) {
+        return false;
+    }
+    snprintf(leaf, sizeof(leaf), "%.*s", (int)(len - name), path + name);
+    int at = py_package_lower_bound(t, leaf, path, len);
+    return at < t->count && strcmp(t->items[at].name, leaf) == 0 &&
+           strlen(t->items[at].dir) == len && strncmp(t->items[at].dir, path, len) == 0;
+}
+
+bool cbm_pipeline_python_relative_import_name(const cbm_python_packages_t *packages,
+                                              const char *source_rel, const char *module_path,
+                                              char *name, size_t cap) {
+    size_t dots = module_path ? strspn(module_path, ".") : 0;
+    if (!source_rel || dots == 0) {
+        return false;
+    }
+    /* The directory the dots lead to: the first one names the file's own. */
+    size_t len = strlen(source_rel);
+    for (size_t i = 0; i < dots; i++) {
+        if (i > 0 && len == 0) {
+            return false;
+        }
+        while (len > 0 && source_rel[len - 1] != '/') {
+            len--;
+        }
+        len -= len > 0;
+    }
+    size_t start = 0;
+    for (size_t i = 0; i < len; i++) {
+        size_t end = i + strcspn(source_rel + i, "/");
+        end = end < len ? end : len;
+        start = i;
+        if (python_is_top_package(packages, source_rel, i, end)) {
+            break;
+        }
+        i = end;
+    }
+    int n = snprintf(name, cap, "%.*s%s%s", (int)(len - start), source_rel + start,
+                     len > start ? "." : "", module_path + dots);
+    if (n < 0 || (size_t)n >= cap) {
+        return false;
+    }
+    for (size_t i = 0; i < len - start; i++) {
+        name[i] = name[i] == '/' ? '.' : name[i];
+    }
+    return true;
+}
+
 /* A Python def or class declared inside a function body -- a closure, a
  * decorator's `wrapper`, a test's local class -- is a local of that function:
  * no import can name it. Its QN extends a Function/Method node's
