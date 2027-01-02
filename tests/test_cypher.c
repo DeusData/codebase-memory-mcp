@@ -1866,6 +1866,105 @@ TEST(cypher_func_size_reverse) {
     PASS();
 }
 
+TEST(cypher_func_utf8_strings) {
+    cbm_store_t *s = cbm_store_open_memory();
+    cbm_store_upsert_project(s, "test", "/tmp/test");
+    cbm_node_t node = {.project = "test",
+                       .label = "Function",
+                       .name = "café",
+                       .qualified_name = "test.café",
+                       .file_path = "test.py"};
+    cbm_store_upsert_node(s, &node);
+    cbm_cypher_result_t r = {0};
+    int rc = cbm_cypher_execute(
+        s,
+        "MATCH (f:Function) RETURN size(f.name), "
+        "substring(f.name, 3, 1), right(f.name, 1), reverse(f.name), left(f.name, 4)",
+        "test", 0, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r.row_count, 1);
+    ASSERT_STR_EQ(r.rows[0][0], "4");
+    ASSERT_STR_EQ(r.rows[0][1], "é");
+    ASSERT_STR_EQ(r.rows[0][2], "é");
+    ASSERT_STR_EQ(r.rows[0][3], "éfac");
+    ASSERT_STR_EQ(r.rows[0][4], "café");
+    cbm_cypher_result_free(&r);
+    node.name = "中😀";
+    cbm_store_upsert_node(s, &node);
+    memset(&r, 0, sizeof(r));
+    rc = cbm_cypher_execute(s,
+                            "MATCH (f:Function) WHERE f.name = \"中😀\" "
+                            "RETURN size(f.name), substring(f.name, 0, 1), reverse(f.name)",
+                            "test", 0, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r.row_count, 1);
+    ASSERT_STR_EQ(r.rows[0][0], "2");
+    ASSERT_STR_EQ(r.rows[0][1], "中");
+    ASSERT_STR_EQ(r.rows[0][2], "😀中");
+    cbm_cypher_result_free(&r);
+
+    char name[515];
+    memset(name, 'a', 510);
+    memcpy(name + 510, "😀", 5);
+    node.name = name;
+    cbm_store_upsert_node(s, &node);
+    memset(&r, 0, sizeof(r));
+    rc = cbm_cypher_execute(s,
+                            "MATCH (f:Function) RETURN size(f.name), substring(f.name, 0), "
+                            "left(f.name, 511), right(f.name, 511), reverse(f.name)",
+                            "test", 0, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r.row_count, 1);
+    ASSERT_STR_EQ(r.rows[0][0], "511");
+    ASSERT_EQ(strlen(r.rows[0][1]), 510);
+    ASSERT_EQ(strlen(r.rows[0][2]), 510);
+    ASSERT_EQ(strlen(r.rows[0][3]), 511);
+    ASSERT_STR_EQ(r.rows[0][3] + 507, "😀");
+    ASSERT_EQ(strlen(r.rows[0][4]), 510);
+    cbm_cypher_result_free(&r);
+
+    node.name = "é\xC3X";
+    cbm_store_upsert_node(s, &node);
+    memset(&r, 0, sizeof(r));
+    rc = cbm_cypher_execute(s,
+                            "MATCH (f:Function) RETURN size(f.name), substring(f.name, 1, 1), "
+                            "left(f.name, 2), right(f.name, 2), reverse(f.name)",
+                            "test", 0, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r.row_count, 1);
+    ASSERT_STR_EQ(r.rows[0][0], "4");
+    ASSERT_STR_EQ(r.rows[0][1], "\xA9");
+    ASSERT_STR_EQ(r.rows[0][2], "é");
+    ASSERT_STR_EQ(r.rows[0][3], "\xC3X");
+    ASSERT_STR_EQ(r.rows[0][4], "X\xC3\xA9\xC3");
+    cbm_cypher_result_free(&r);
+
+    const struct {
+        const char *input;
+        const char *size;
+        const char *reversed;
+    } cases[] = {
+        {"\xE2\x82", "2", "\x82\xE2"},
+        {"\xC0\xAF", "2", "\xAF\xC0"},
+        {"\xED\xA0\x80", "3", "\x80\xA0\xED"},
+        {"\xF4\x90\x80\x80", "4", "\x80\x80\x90\xF4"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        node.name = cases[i].input;
+        cbm_store_upsert_node(s, &node);
+        memset(&r, 0, sizeof(r));
+        rc = cbm_cypher_execute(s, "MATCH (f:Function) RETURN size(f.name), reverse(f.name)",
+                                "test", 0, &r);
+        ASSERT_EQ(rc, 0);
+        ASSERT_EQ(r.row_count, 1);
+        ASSERT_STR_EQ(r.rows[0][0], cases[i].size);
+        ASSERT_STR_EQ(r.rows[0][1], cases[i].reversed);
+        cbm_cypher_result_free(&r);
+    }
+    cbm_store_close(s);
+    PASS();
+}
+
 TEST(cypher_func_multiarg) {
     cbm_store_t *s = setup_cypher_store();
     cbm_cypher_result_t r = {0};
@@ -7228,6 +7327,7 @@ SUITE(cypher) {
     RUN_TEST(cypher_func_properties);
     RUN_TEST(cypher_func_tointeger_tofloat);
     RUN_TEST(cypher_func_size_reverse);
+    RUN_TEST(cypher_func_utf8_strings);
     RUN_TEST(cypher_func_multiarg);
     RUN_TEST(cypher_issue874_where_coalesce_numeric);
     RUN_TEST(cypher_issue874_where_coalesce_string);
