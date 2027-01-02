@@ -1161,13 +1161,13 @@ TEST(type_scope_identity_gate_work_grows_linearly) {
 
 /* ── Pipeline fixtures ─────────────────────────────────────────────── */
 
-/* CALLS edges from a node named `src` to the node whose QN ends in
+/* Edges of `type` from a node named `src` to the node whose QN ends in
  * `tgt_qn_tail` whose properties contain `fragment` (NULL = any). */
-static int ts_calls_to(cbm_store_t *s, const char *project, const char *src,
+static int ts_edges_to(cbm_store_t *s, const char *project, const char *type, const char *src,
                        const char *tgt_qn_tail, const char *fragment) {
     cbm_edge_t *edges = NULL;
     int count = 0;
-    if (cbm_store_find_edges_by_type(s, project, "CALLS", &edges, &count) != CBM_STORE_OK) {
+    if (cbm_store_find_edges_by_type(s, project, type, &edges, &count) != CBM_STORE_OK) {
         return -1;
     }
     int matches = 0;
@@ -1193,6 +1193,11 @@ static int ts_calls_to(cbm_store_t *s, const char *project, const char *src,
     return matches;
 }
 
+static int ts_calls_to(cbm_store_t *s, const char *project, const char *src,
+                       const char *tgt_qn_tail, const char *fragment) {
+    return ts_edges_to(s, project, "CALLS", src, tgt_qn_tail, fragment);
+}
+
 #define TS_LSP "\"strategy\":\"lsp_"
 
 typedef struct {
@@ -1200,8 +1205,13 @@ typedef struct {
     const char *content;
 } ts_file_t;
 
+/* A file without content is removed. */
 static void ts_write(const char *tmp, const ts_file_t *files) {
     for (int i = 0; files && files[i].rel; i++) {
+        if (!files[i].content) {
+            cbm_unlink(TH_PATH(tmp, files[i].rel));
+            continue;
+        }
         th_write_file(TH_PATH(tmp, files[i].rel), files[i].content);
     }
 }
@@ -1917,12 +1927,19 @@ static const ts_file_t py_tparam_files[] = {
     {"pkg/box.py", "from pkg.item import Item\n\n\n"
                    "def touch(i: Item) -> None:\n    i.save()\n\n\n"
                    "def wrap[Item](x: Item) -> Item:\n    return x\n"},
-    {"pkg/app.py", "from pkg.box import wrap\nfrom pkg.other import Other\n\n\n"
-                   "def go():\n    o = wrap(Other())\n    return o.save()\n"},
+    {"pkg/pz/__init__.py", "from pkg.item import Item\n"},
+    {"pkg/far.py", "from pkg.pz import Item\n\n\n"
+                   "def touch(i: Item) -> None:\n    i.save()\n\n\n"
+                   "def wrap_far[Item](x: Item) -> Item:\n    return x\n"},
+    {"pkg/app.py", "from pkg.box import wrap\nfrom pkg.far import wrap_far\n"
+                   "from pkg.other import Other\n\n\n"
+                   "def go():\n    o = wrap(Other())\n    return o.save()\n\n\n"
+                   "def go_far():\n    o = wrap_far(Other())\n    return o.save()\n"},
     {NULL, NULL}};
 
 static int py_tparam_check(cbm_store_t *s, const char *project, const char *label) {
-    int wrong = ts_calls_to(s, project, "go", "pkg.item.Item.save", NULL);
+    int wrong = ts_calls_to(s, project, "go", "pkg.item.Item.save", NULL) +
+                ts_calls_to(s, project, "go_far", "pkg.item.Item.save", NULL);
     printf("  python type parameter (%s): edge to pkg.item.Item.save=%d\n", label, wrong);
     return wrong != 0;
 }
@@ -2902,6 +2919,339 @@ static ts_incr_result_t ts_incremental(const ts_file_t *files, CBMLanguage pad_l
     return ts_incremental_checked(files, pad_lang, pad, edits, tag, NULL, NULL);
 }
 
+/* A Python package gives one graph wherever the repository keeps it: at its
+ * root, below src/, or in several services, whatever name a pyproject.toml gives
+ * the project. other.py has decoys of the same names. */
+static const ts_file_t py_layout_package[] = {
+    {"my_app/__init__.py", ""},
+    {"my_app/pz/__init__.py", "from my_app.pz.team import Team\nfrom .deep import Leaf\n"
+                              "from .team import Crew as Gang, make\n"},
+    {"my_app/pz/team.py", "class Team:\n    def chat(self):\n        return 1\n\n\n"
+                          "class Crew:\n    def sail(self):\n        return 2\n\n\n"
+                          "def make() -> Team:\n    return Team()\n"},
+    {"my_app/pz/deep/__init__.py", "from .leaf import Leaf\n"},
+    {"my_app/pz/deep/leaf.py", "class Leaf:\n    def fall(self):\n        return 3\n"},
+    {"my_app/other.py", "class Team:\n    def chat(self):\n        return 9\n\n\n"
+                        "class Gang:\n    def sail(self):\n        return 9\n"},
+    {"my_app/use.py",
+     "import my_app.pz.team\nfrom my_app import pz\n"
+     "from my_app.pz import Gang, Leaf, Team, make\nfrom my_app.pz import Team as T\n\n\n"
+     "def by_param(t: Team):\n    t.chat()\n\n\n"
+     "def by_alias(t: T):\n    t.chat()\n\n\n"
+     "def by_renamed(g: Gang):\n    g.sail()\n\n\n"
+     "def by_nested(x: Leaf):\n    x.fall()\n\n\n"
+     "def by_made():\n    t = Team()\n    t.chat()\n\n\n"
+     "def by_result():\n    make().chat()\n\n\n"
+     "def by_module(t: pz.Team):\n    t.chat()\n\n\n"
+     "def by_dotted():\n    my_app.pz.team.make()\n\n\n"
+     "def found() -> Team:\n    return Team()\n\n\n"
+     "def by_own_result():\n    found().chat()\n\n\n"
+     "def by_alias_made():\n    T()\n"},
+    {"my_app/find.py", "from typing import overload\n\nfrom my_app.pz import Team\n\n\n"
+                       "def find() -> Team | None:\n    return Team()\n\n\n"
+                       "class Box:\n    first: Team\n\n"
+                       "    def __init__(self, team: Team):\n        self.team = team\n\n"
+                       "    @overload\n    def pick(self, n: int) -> Team: ...\n\n"
+                       "    @overload\n    def pick(self, n: str) -> Team: ...\n\n"
+                       "    def pick(self, n) -> Team:\n        return Team()\n\n\n"
+                       "held = Team()\n"},
+    {"my_app/ask.py", "from my_app.find import Box, find, held\n\n\n"
+                      "def by_far_overload(b: Box):\n    b.pick(1).chat()\n\n\n"
+                      "def by_far_field(b: Box):\n    b.team.chat()\n\n\n"
+                      "def by_far_declared(b: Box):\n    b.first.chat()\n\n\n"
+                      "def by_far_result():\n    t = find()\n    if t:\n        t.chat()\n\n\n"
+                      "def by_far_value():\n    held.chat()\n"},
+    {NULL, NULL}};
+
+static int py_layout_check(cbm_store_t *s, const char *project, const char *label) {
+    static const char *const chat[] = {"by_param",      "by_alias",       "by_made",
+                                       "by_result",     "by_module",      "by_own_result",
+                                       "by_far_result", "by_far_value",   "by_far_overload",
+                                       "by_far_field",  "by_far_declared"};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(chat) / sizeof(chat[0]); i++) {
+        bad += ts_calls_to(s, project, chat[i], "pz.team.Team.chat", TS_LSP) != 1;
+    }
+    bad += ts_calls_to(s, project, "by_renamed", "pz.team.Crew.sail", TS_LSP) != 1;
+    bad += ts_calls_to(s, project, "by_nested", "pz.deep.leaf.Leaf.fall", TS_LSP) != 1;
+    bad += ts_calls_to(s, project, "by_dotted", "pz.team.make", TS_LSP) != 1;
+    bad += ts_calls_to(s, project, "by_alias_made", "pz.team.Team", TS_LSP) != 1;
+    static const char *const imports[][2] = {
+        {"Team", "pz.team.Team"},      {"T", "pz.team.Team"},    {"Gang", "pz.team.Crew"},
+        {"Leaf", "pz.deep.leaf.Leaf"}, {"make", "pz.team.make"}, {"my_app", "my_app.pz"}};
+    for (size_t i = 0; i < sizeof(imports) / sizeof(imports[0]); i++) {
+        char local[64];
+        snprintf(local, sizeof(local), "\"local_name\":\"%s\"", imports[i][0]);
+        bad += ts_edges_to(s, project, "IMPORTS", "use.py", imports[i][1], local) != 1;
+    }
+    if (bad) {
+        printf("  python layout (%s): %d edges missing\n", label, bad);
+    }
+    return bad;
+}
+
+/* The edges out of the package below `root` ("", "src/"), by names that leave
+ * the root out. */
+static char *py_layout_edges(const char *db_path, const char *project, const char *root) {
+    char prefix[512];
+    snprintf(prefix, sizeof(prefix), "%s.%s", project, root);
+    for (char *c = prefix; *c; c++) {
+        *c = *c == '/' ? '.' : *c;
+    }
+    sqlite3 *db = NULL;
+    char *buf = (char *)calloc(1, 1);
+    size_t len = 0;
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
+        ts_listing_append(
+            db,
+            "SELECT e.type||'|'||substr(s.qualified_name, length(?1)+1)||'|'||t.label||'|'||"
+            "CASE WHEN substr(t.qualified_name, 1, length(?1))=?1 "
+            "THEN substr(t.qualified_name, length(?1)+1) ELSE t.qualified_name END||'|'||"
+            "coalesce(json_extract(e.properties, '$.strategy'), '')||'|'||"
+            "coalesce(json_extract(e.properties, '$.local_name'), '') FROM edges e "
+            "JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id "
+            "WHERE substr(s.qualified_name, 1, length(?1)+7)=?1||'my_app.' "
+            "AND e.type IN ('CALLS', 'IMPORTS', 'USAGE') ORDER BY 1",
+            prefix, &buf, &len);
+    }
+    sqlite3_close(db);
+    return buf;
+}
+
+typedef struct {
+    const char *label;
+    const char *roots[3]; /* where the package lies */
+    const char *manifest; /* beside each root's source directory; NULL: none */
+    const char *manifest_dirs[3];
+} py_layout_t;
+
+TEST(type_scope_python_package_layouts_give_one_graph) {
+    static const char same[] = "[project]\nname = \"my_app\"\n";
+    static const char hyphen[] = "[project]\nname = \"my-app\"\n";
+    static const char other[] = "[project]\nname = \"shop\"\n";
+    static const py_layout_t layouts[] = {
+        {"flat", {""}, NULL, {NULL}},
+        {"flat, name of the package", {""}, same, {""}},
+        {"flat, name with a hyphen", {""}, hyphen, {""}},
+        {"flat, other name", {""}, other, {""}},
+        {"src", {"src/"}, NULL, {NULL}},
+        {"src, name of the package", {"src/"}, same, {""}},
+        {"src, name with a hyphen", {"src/"}, hyphen, {""}},
+        {"two services",
+         {"services/a/src/", "services/b/src/"},
+         same,
+         {"services/a/", "services/b/"}},
+    };
+    char *flat = NULL;
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(layouts) / sizeof(layouts[0]); i++) {
+        const py_layout_t *l = &layouts[i];
+        char tmp[256];
+        snprintf(tmp, sizeof(tmp), "/tmp/cbm_tscope_pylay_XXXXXX");
+        ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+        for (int r = 0; l->roots[r]; r++) {
+            char rel[256];
+            for (const ts_file_t *f = py_layout_package; f->rel; f++) {
+                snprintf(rel, sizeof(rel), "%s%s", l->roots[r], f->rel);
+                th_write_file(TH_PATH(tmp, rel), f->content);
+            }
+            if (l->manifest) {
+                snprintf(rel, sizeof(rel), "%spyproject.toml", l->manifest_dirs[r]);
+                th_write_file(TH_PATH(tmp, rel), l->manifest);
+            }
+        }
+        /* the parallel route for every other layout */
+        bool parallel = i % 2 == 1;
+        ts_pad(tmp, CBM_LANG_PYTHON, parallel ? TS_PAD_FILES : 0);
+        char project[256] = {0};
+        cbm_store_t *s =
+            ts_index_workers(tmp, "index.db", parallel ? 4 : 1, project, sizeof(project));
+        bad += !s || (!l->roots[1] && py_layout_check(s, project, l->label));
+        cbm_store_close(s);
+        char db[512];
+        snprintf(db, sizeof(db), "%s/index.db", tmp);
+        for (int r = 0; l->roots[r]; r++) {
+            char *edges = py_layout_edges(db, project, l->roots[r]);
+            if (!flat) {
+                flat = edges;
+                continue;
+            }
+            if (!edges || strcmp(flat, edges) != 0) {
+                printf("  python layout (%s) differs from the flat one\n", l->label);
+                ts_listing_diff(flat, edges, "flat");
+                ts_listing_diff(edges, flat, l->label);
+                bad++;
+            }
+            free(edges);
+        }
+        th_rmtree(tmp);
+    }
+    bool listed = flat && flat[0];
+    free(flat);
+    ASSERT_TRUE(listed);
+    ASSERT_EQ(bad, 0);
+    PASS();
+}
+
+/* An edit of the caller, and a directory that becomes a package or is one no
+ * more: the update gives the full index's graph. */
+TEST(type_scope_incremental_python_package_below_src) {
+    enum { FILES = sizeof(py_layout_package) / sizeof(py_layout_package[0]) };
+    static char rel[FILES][64];
+    ts_file_t files[FILES] = {{NULL, NULL}};
+    for (int i = 0; py_layout_package[i].rel; i++) {
+        snprintf(rel[i], sizeof(rel[i]), "src/%s", py_layout_package[i].rel);
+        files[i] = (ts_file_t){rel[i], py_layout_package[i].content};
+    }
+    const ts_file_t caller[] = {{"src/my_app/use.py",
+                                 "from my_app.pz import Team\n\n\n"
+                                 "def by_param(t: Team):\n    t.chat()\n    return 1\n"},
+                                {NULL, NULL}};
+    ts_incr_result_t r =
+        ts_incremental(files, CBM_LANG_PYTHON, 0, caller, "python caller below src");
+    ASSERT_TRUE(r.same_graph);
+    const ts_file_t added[] = {files[0], {NULL, NULL}};
+    r = ts_incremental_checked(files + 1, CBM_LANG_PYTHON, 0, added, "python package appears", NULL,
+                               py_layout_check);
+    ASSERT_TRUE(r.same_graph);
+    ASSERT_EQ(r.after_bad, 0);
+    const ts_file_t removed[] = {{files[0].rel, NULL}, {NULL, NULL}};
+    r = ts_incremental(files, CBM_LANG_PYTHON, 0, removed, "python package disappears");
+    ASSERT_TRUE(r.same_graph);
+    PASS();
+}
+
+/* What a package does not say stays the package's: a name it binds in two ways or
+ * not at all. One it takes with a star leads on, and so do one the importing file
+ * names otherwise, one the package defines itself and one named as its module. */
+static const ts_file_t py_import_files[] = {
+    {"shop/__init__.py", "from .cart import *\nfrom .pay import Bill\nfrom .sea import Port\n"
+                         "Port = None\n\n\ndef tax():\n    return 1\n"},
+    {"shop/cart.py", "class Cart:\n    pass\n"},
+    {"shop/pay.py", "class Bill:\n    pass\n"},
+    {"shop/sea.py", "class Port:\n    pass\n"},
+    {"shop/stamp.py", "def stamp():\n    return 1\n"},
+    {"yard/__init__.py", "from .gate import Bill\n"},
+    {"yard/gate.py", "class Bill:\n    def pay(self):\n        return 1\n"},
+    {"use.py", "from shop import Bill, Cart, Lost, Port, tax\nfrom yard import Bill as Note\n"
+               "from shop.stamp import stamp\n"
+               "\n\ndef f():\n    return Note()\n"},
+    {"lost.py", "class Lost:\n    pass\n"},
+    {NULL, NULL}};
+
+static int py_import_check(cbm_store_t *s, const char *project, const char *label) {
+    static const char *const rows[][2] = {{"Cart", "shop.cart.Cart"},
+                                          {"Bill", "shop.pay.Bill"},
+                                          {"Note", "yard.gate.Bill"},
+                                          {"Lost", "shop"},
+                                          {"Port", "shop"},
+                                          {"tax", "shop.tax"},
+                                          {"stamp", "shop.stamp.stamp"}};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        char local[64];
+        snprintf(local, sizeof(local), "\"local_name\":\"%s\"", rows[i][0]);
+        int n = ts_edges_to(s, project, "IMPORTS", "use.py", rows[i][1], local);
+        if (n != 1) {
+            printf("  python import (%s): %s -> %s: %d\n", label, rows[i][0], rows[i][1], n);
+            bad++;
+        }
+    }
+    return bad;
+}
+
+TEST(type_scope_python_import_through_package) {
+    return ts_twins("pyimp", py_import_files, CBM_LANG_PYTHON, py_import_check);
+}
+
+/* An edit of the importing file, of the class (the edge into it stays), and of
+ * what the package hands on: the update gives the full index's graph. */
+TEST(type_scope_incremental_python_import_through_package) {
+    static const ts_file_t edits[][2] = {
+        {{"use.py", "from shop import Bill, Cart, Lost, Port, tax\nfrom yard import Bill as Note\n"
+                    "from shop.stamp import stamp\n"
+                    "\n\ndef f():\n    return Note().pay()\n"}},
+        {{"yard/gate.py", "class Bill:\n    def pay(self):\n        return 2\n"}},
+        {{"yard/__init__.py", "from shop.pay import Bill\n"}}};
+    for (size_t i = 0; i < sizeof(edits) / sizeof(edits[0]); i++) {
+        ts_incr_result_t r = ts_incremental(py_import_files, CBM_LANG_PYTHON, 0, edits[i],
+                                            "python import through a package");
+        ASSERT_TRUE(r.same_graph);
+    }
+    PASS();
+}
+
+/* tests/test_shop.py means its own tests/, not the one below its fixtures. */
+static const ts_file_t py_own_package_files[] = {
+    {"tests/__init__.py", ""},
+    {"tests/helpers.py", "class Shop:\n    def open(self):\n        return 1\n\n\n"
+                         "def build():\n    return 1\n"},
+    {"tests/fixtures/app/tests/__init__.py", ""},
+    {"tests/fixtures/app/tests/helpers.py", "class Shop:\n    def open(self):\n        return 2\n"},
+    {"tests/fixtures/app/a.py", "def build():\n    return 2\n"},
+    {"tests/test_shop.py", "from tests.helpers import Shop, build\n\n\n"
+                           "def by_param(s: Shop):\n    s.open()\n\n\n"
+                           "def by_name():\n    build()\n"},
+    {NULL, NULL}};
+
+static int py_own_package_check(cbm_store_t *s, const char *project, const char *label) {
+    int open = ts_calls_to(s, project, "by_param", "tests.helpers.Shop.open", TS_LSP);
+    int decoy = ts_calls_to(s, project, "by_param", "app.tests.helpers.Shop.open", NULL);
+    int build = ts_calls_to(s, project, "by_name", "tests.helpers.build", NULL);
+    printf("  python own package (%s): open=%d decoy=%d build=%d\n", label, open, decoy, build);
+    return !(open == 1 && decoy == 0 && build == 1);
+}
+
+TEST(type_scope_python_own_package_first) {
+    return ts_twins("pyown", py_own_package_files, CBM_LANG_PYTHON, py_own_package_check);
+}
+
+/* src/shop has no __init__.py, its packages have. */
+static const ts_file_t py_namespace_files[] = {
+    {"src/shop/cart/__init__.py", "from .basket import Basket\n"},
+    {"src/shop/cart/basket.py", "class Basket:\n    def add(self):\n        return 1\n"},
+    {"src/shop/pay/__init__.py", ""},
+    {"src/shop/json/__init__.py", "def load():\n    return 1\n"},
+    {"src/shop/store.py", "import json\n\n\ndef by_stdlib(f):\n    json.load(f)\n"},
+    {"src/shop/pay/other.py", "class Basket:\n    def add(self):\n        return 2\n"},
+    {"tests/test_cart.py", "from shop.cart import Basket\n\n\n"
+                           "def by_param(b: Basket):\n    b.add()\n\n\n"
+                           "def by_made():\n    b = Basket()\n    b.add()\n"},
+    {NULL, NULL}};
+
+static int py_namespace_check(cbm_store_t *s, const char *project, const char *label) {
+    int param = ts_calls_to(s, project, "by_param", "shop.cart.basket.Basket.add", TS_LSP);
+    int made = ts_calls_to(s, project, "by_made", "shop.cart.basket.Basket.add", TS_LSP);
+    int library = ts_calls_to(s, project, "by_stdlib", "shop.json.load", "import_map");
+    printf("  python namespace package (%s): param=%d made=%d library=%d\n", label, param, made,
+           library);
+    return !(param == 1 && made == 1 && library == 0);
+}
+
+TEST(type_scope_python_namespace_package) {
+    return ts_twins("pyns", py_namespace_files, CBM_LANG_PYTHON, py_namespace_check);
+}
+
+/* The project's name changes to the package's and back. */
+TEST(type_scope_incremental_python_project_name) {
+    enum { FILES = sizeof(py_layout_package) / sizeof(py_layout_package[0]) };
+    const ts_file_t same = {"pyproject.toml", "[project]\nname = \"my_app\"\n"};
+    const ts_file_t other = {"pyproject.toml", "[project]\nname = \"shop\"\n"};
+    for (int to_same = 0; to_same < 2; to_same++) {
+        ts_file_t files[FILES + 1] = {{NULL, NULL}};
+        memcpy(files, py_layout_package, sizeof(py_layout_package));
+        files[FILES - 1] = to_same ? other : same;
+        const ts_file_t edit[] = {to_same ? same : other, {NULL, NULL}};
+        ts_incr_result_t r =
+            ts_incremental_checked(files, CBM_LANG_PYTHON, 0, edit, "python project name",
+                                   py_layout_check, py_layout_check);
+        ASSERT_TRUE(r.same_graph);
+        ASSERT_EQ(r.before_bad, 0);
+        ASSERT_EQ(r.after_bad, 0);
+    }
+    PASS();
+}
+
 /* Only the caller is re-parsed (a closure of one file: the per-file Go
  * registrar): fixture.go's identities come back from its stored row. */
 TEST(type_scope_incremental_caller_edit_per_file_go) {
@@ -3490,6 +3840,13 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_python_rebound_module_variables);
     RUN_TEST(type_scope_python_library_type_argument);
     RUN_TEST(type_scope_python_wrapper_imported_for_types_only);
+    RUN_TEST(type_scope_python_package_layouts_give_one_graph);
+    RUN_TEST(type_scope_incremental_python_package_below_src);
+    RUN_TEST(type_scope_incremental_python_project_name);
+    RUN_TEST(type_scope_python_import_through_package);
+    RUN_TEST(type_scope_incremental_python_import_through_package);
+    RUN_TEST(type_scope_python_own_package_first);
+    RUN_TEST(type_scope_python_namespace_package);
     RUN_TEST(type_scope_python_nested_class_is_not_the_module_class);
     RUN_TEST(type_scope_python_class_body_bindings_shadow_the_module);
     RUN_TEST(type_scope_python_class_and_module_of_one_qn);

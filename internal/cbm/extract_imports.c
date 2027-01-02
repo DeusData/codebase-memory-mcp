@@ -659,6 +659,83 @@ static void py_record_function_imports(CBMExtractCtx *ctx) {
     imports->count = keep;
 }
 
+static void py_drop_absolute_imports(CBMImportArray *imports, int first) {
+    int keep = first;
+    for (int i = first; i < imports->count; i++) {
+        if (imports->items[i].module_path[0] == '.') {
+            imports->items[keep++] = imports->items[i];
+        }
+    }
+    imports->count = keep;
+}
+
+/* Writes `text` and `end` at `at`, which has the room. Returns the place after them. */
+static char *py_put_text(char *at, const char *text, char end) {
+    size_t len = strlen(text);
+    memcpy(at, text, len);
+    at[len] = end;
+    return at + len + 1;
+}
+
+/* What the module binds by an import that may have no edge: a star and the imports
+ * under a compound statement (`try: import a except ImportError: ...`), which are
+ * not recorded above, and the relative ones, which have none when their name is
+ * only handed on. The names go on the module's node as CBM_PROP_IMPORT_PATHS,
+ * each with the path it is taken from, so that a reader of the graph can tell a
+ * name that the module has from one that it has not. */
+static void py_note_import_paths(CBMExtractCtx *ctx) {
+    CBMImportArray *imports = &ctx->result->imports;
+    int first = imports->count;
+    bool star = false;
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        const char *kind = ts_node_type(node);
+        bool is_if = strcmp(kind, "if_statement") == 0;
+        if (py_is_import_node(node)) {
+            star = star || py_import_is_wildcard(node);
+            int mark = imports->count;
+            process_py_import_node(ctx, node, false);
+            py_drop_absolute_imports(imports, mark);
+        } else if (is_if && py_is_type_checking_condition(
+                                ctx, ts_node_child_by_field_name(node, TS_FIELD("condition")))) {
+            uint32_t n = ts_node_child_count(node);
+            for (uint32_t i = 0; i < n; i++) {
+                TSNode alt = ts_node_child(node, i);
+                const char *alt_kind = ts_node_type(alt);
+                if (strcmp(alt_kind, "elif_clause") == 0 || strcmp(alt_kind, "else_clause") == 0) {
+                    star = py_record_subtree_imports(ctx, alt) || star;
+                }
+            }
+        } else if (is_if || strcmp(kind, "try_statement") == 0 ||
+                   strcmp(kind, "with_statement") == 0 || strcmp(kind, "for_statement") == 0 ||
+                   strcmp(kind, "while_statement") == 0 || strcmp(kind, "match_statement") == 0) {
+            star = py_record_subtree_imports(ctx, node) || star;
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    size_t len = sizeof("*|");
+    for (int i = first; i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        len += strlen(imp->local_name) + strlen(imp->module_path) + sizeof("=|");
+    }
+    CBMArena *a = ctx->arena;
+    char *names = star || imports->count > first ? (char *)cbm_arena_alloc(a, len) : NULL;
+    if (names && ctx->result->defs.count > 0) {
+        char *at = star ? py_put_text(names, "*", '|') : names;
+        for (int i = first; i < imports->count; i++) {
+            at = py_put_text(at, imports->items[i].local_name, '=');
+            at = py_put_text(at, imports->items[i].module_path, '|');
+        }
+        *at = '\0';
+        CBMDefinition *module = &ctx->result->defs.items[0];
+        module->extra_props =
+            cbm_props_with_pair(a, module->extra_props, CBM_PROP_IMPORT_PATHS, names);
+    }
+    imports->count = first;
+}
+
 static void parse_python_imports(CBMExtractCtx *ctx) {
     TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
     if (!ts_tree_cursor_goto_first_child(&cursor)) {
@@ -675,6 +752,7 @@ static void parse_python_imports(CBMExtractCtx *ctx) {
     } while (ts_tree_cursor_goto_next_sibling(&cursor));
     ts_tree_cursor_delete(&cursor);
     py_record_function_imports(ctx);
+    py_note_import_paths(ctx);
 }
 
 /* A proven same-module function (its OWN_DEF fact and definition), and

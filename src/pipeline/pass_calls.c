@@ -1782,6 +1782,10 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
         (lang == CBM_LANG_PYTHON && cbm_suppress_weak_import_bound_call(true, true, res.strategy) &&
          cbm_python_import_binding_contradicts(imports, call->callee_name, res.qualified_name,
                                                ctx->gbuf, ctx->project_name, rel)) ||
+        /* An import of the project says where its name is. MUST match
+         * pass_parallel.c exactly. */
+        (lang == CBM_LANG_PYTHON &&
+         cbm_python_import_leads_elsewhere(ctx, imports, call->callee_name, &res, rel)) ||
         /* `click.command()` is no method of a class (Group.command): a module
          * has none. MUST match pass_parallel.c exactly. */
         (lang == CBM_LANG_PYTHON && cbm_pipeline_python_module_has_no_method(
