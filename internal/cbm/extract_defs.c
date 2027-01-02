@@ -9564,11 +9564,10 @@ static TSNode py_def_body(TSNode node) {
 /* Python: the names a class body binds besides its nested definitions,
  * '|'-joined, each once, or NULL. The top-level statements are taken in
  * order: a binding holds from its statement on, and a later top-level `del`
- * unbinds it -- unless a definition stands between the two, which saw the
- * name bound when its annotations were evaluated at definition time (a
- * top-level one: a definition inside a compound statement is no method the
- * extractor lists). A `del` inside a compound statement may not run: the name
- * stays bound. */
+ * unbinds it -- unless a definition stands between the two (or inside the
+ * binding statement), which saw the name bound when its annotations were
+ * evaluated at definition time. A `del` inside a compound statement may not
+ * run: the name stays bound. */
 static const char *py_class_body_bindings(CBMArena *a, TSNode node, const char *source) {
     TSNode body = py_def_body(node);
     if (ts_node_is_null(body)) {
@@ -9615,6 +9614,9 @@ static const char *py_class_body_bindings(CBMArena *a, TSNode node, const char *
                 cbm_ht_set(state, name, (void *)epoch);
             }
             p = bar ? bar + 1 : p + len;
+        }
+        if (py_statement_level(kind) && py_has_def(s, 0)) {
+            epoch++;
         }
     }
     ts_tree_cursor_delete(&cur);
@@ -11673,6 +11675,68 @@ static bool ts_method_is_setter(TSNode node) {
     return ts_method_has_accessor_keyword(node, "set");
 }
 
+/* Members of a class body, flattened through conditional blocks: a method,
+ * field or variable inside #if/#ifdef/#else/#elif (cbm_conditional_block_types:
+ * C, C++, CUDA, Objective-C, C#, ...), or inside an if/try/with/... statement
+ * of a Python class body, is still a member of its class, and its #else twin is
+ * a variant of the same member (graph_buffer.c, "Definition variants"). One
+ * tree cursor: linear in the body's width, no recursion and no conditional
+ * depth cap (#2388). */
+typedef struct {
+    TSTreeCursor cursor;
+    const char **conditional;
+    int depth; /* conditional blocks entered below the body */
+    bool started;
+    bool named;
+} member_iter_t;
+
+static void member_iter_init(member_iter_t *it, TSNode body, CBMLanguage lang, bool named) {
+    it->cursor = ts_tree_cursor_new(body);
+    it->conditional = cbm_conditional_block_types(lang);
+    it->depth = 0;
+    it->started = false;
+    it->named = named;
+}
+
+static void member_iter_done(member_iter_t *it) {
+    ts_tree_cursor_delete(&it->cursor);
+}
+
+static bool member_iter_advance(member_iter_t *it) {
+    if (!it->started) {
+        it->started = true;
+        return ts_tree_cursor_goto_first_child(&it->cursor);
+    }
+    while (!ts_tree_cursor_goto_next_sibling(&it->cursor)) {
+        if (it->depth == 0) {
+            return false;
+        }
+        ts_tree_cursor_goto_parent(&it->cursor);
+        it->depth--;
+    }
+    return true;
+}
+
+static bool member_iter_next(member_iter_t *it, TSNode *out) {
+    for (bool have = member_iter_advance(it); have; have = member_iter_advance(it)) {
+        TSNode node = ts_tree_cursor_current_node(&it->cursor);
+        while (it->conditional && cbm_kind_in_set(node, it->conditional) &&
+               ts_tree_cursor_goto_first_child(&it->cursor)) {
+            it->depth++;
+            node = ts_tree_cursor_current_node(&it->cursor);
+        }
+        if (it->conditional && cbm_kind_in_set(node, it->conditional)) {
+            continue; /* an empty conditional block holds no member */
+        }
+        if (it->named && !ts_node_is_named(node)) {
+            continue;
+        }
+        *out = node;
+        return true;
+    }
+    return false;
+}
+
 /* TypeScript: the typed members of a class or interface body (`o: T` as a
  * class field, interface property, or getter `get o(): T`) as
  * result->field_types, so the cross-file LSP can type `x.o` when x's type
@@ -11712,10 +11776,12 @@ static void extract_py_field_types(CBMExtractCtx *ctx, TSNode class_node, const 
     if (ts_node_is_null(body)) {
         return;
     }
-    uint32_t count = ts_node_named_child_count(body);
+    member_iter_t it;
+    TSNode member;
     /* Class-body annotations first: `x: T` / `x: T = v`. */
-    for (uint32_t i = 0; i < count; i++) {
-        TSNode assign = py_statement_assignment(ts_node_named_child(body, i));
+    member_iter_init(&it, body, ctx->language, true);
+    while (member_iter_next(&it, &member)) {
+        TSNode assign = py_statement_assignment(member);
         if (ts_node_is_null(assign)) {
             continue;
         }
@@ -11726,9 +11792,11 @@ static void extract_py_field_types(CBMExtractCtx *ctx, TSNode class_node, const 
             py_push_field_type(ctx, class_qn, left, cbm_node_text(ctx->arena, ann, ctx->source));
         }
     }
+    member_iter_done(&it);
     /* Then __init__. */
-    for (uint32_t i = 0; i < count; i++) {
-        TSNode fn = ts_node_named_child(body, i);
+    member_iter_init(&it, body, ctx->language, true);
+    while (member_iter_next(&it, &member)) {
+        TSNode fn = member;
         if (strcmp(ts_node_type(fn), "decorated_definition") == 0) {
             fn = ts_node_child_by_field_name(fn, TS_FIELD("definition"));
         }
@@ -11742,6 +11810,7 @@ static void extract_py_field_types(CBMExtractCtx *ctx, TSNode class_node, const 
             py_extract_init_fields(ctx, class_qn, fn);
         }
     }
+    member_iter_done(&it);
 }
 
 /* Name of a C# namespace declaration node (block or file-scoped), or NULL. */
@@ -13240,67 +13309,6 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
 }
 
 // Extract methods from an ObjC implementation_definition node.
-/* Members of a class body, flattened through conditional blocks: a method,
- * field or variable inside #if/#ifdef/#else/#elif (cbm_conditional_block_types:
- * C, C++, CUDA, Objective-C, C#, ...) is still a member of its class, and its
- * #else twin is a variant of the same member (graph_buffer.c, "Definition
- * variants"). One tree cursor: linear in the body's width, no recursion and
- * no conditional depth cap (#2388). */
-typedef struct {
-    TSTreeCursor cursor;
-    const char **conditional;
-    int depth; /* conditional blocks entered below the body */
-    bool started;
-    bool named;
-} member_iter_t;
-
-static void member_iter_init(member_iter_t *it, TSNode body, CBMLanguage lang, bool named) {
-    it->cursor = ts_tree_cursor_new(body);
-    it->conditional = cbm_conditional_block_types(lang);
-    it->depth = 0;
-    it->started = false;
-    it->named = named;
-}
-
-static void member_iter_done(member_iter_t *it) {
-    ts_tree_cursor_delete(&it->cursor);
-}
-
-static bool member_iter_advance(member_iter_t *it) {
-    if (!it->started) {
-        it->started = true;
-        return ts_tree_cursor_goto_first_child(&it->cursor);
-    }
-    while (!ts_tree_cursor_goto_next_sibling(&it->cursor)) {
-        if (it->depth == 0) {
-            return false;
-        }
-        ts_tree_cursor_goto_parent(&it->cursor);
-        it->depth--;
-    }
-    return true;
-}
-
-static bool member_iter_next(member_iter_t *it, TSNode *out) {
-    for (bool have = member_iter_advance(it); have; have = member_iter_advance(it)) {
-        TSNode node = ts_tree_cursor_current_node(&it->cursor);
-        while (it->conditional && cbm_kind_in_set(node, it->conditional) &&
-               ts_tree_cursor_goto_first_child(&it->cursor)) {
-            it->depth++;
-            node = ts_tree_cursor_current_node(&it->cursor);
-        }
-        if (it->conditional && cbm_kind_in_set(node, it->conditional)) {
-            continue; /* an empty conditional block holds no member */
-        }
-        if (it->named && !ts_node_is_named(node)) {
-            continue;
-        }
-        *out = node;
-        return true;
-    }
-    return false;
-}
-
 /* Objective-C wraps every @implementation member in an implementation_definition,
  * and a #if/#else block inside @implementation wraps each branch's members in
  * another one: walk those nested wrappers too (worklist, no recursion). Grow
@@ -18078,20 +18086,18 @@ static void py_push_def_body(wd_stack_t *s, TSNode def_node, const char *def_qn)
 
 /* Python methods are extracted by extract_class_methods, not by the walk, so
  * their bodies are pushed here, under the QN push_method_def gave the method
- * (class_qn.name), in source order. */
+ * (class_qn.name), to pop in source order. */
 static void py_push_method_bodies(CBMExtractCtx *ctx, TSNode class_node, const char *class_qn,
                                   wd_stack_t *s) {
     TSNode body = find_class_member_body(class_node, ctx->language);
     if (ts_node_is_null(body) || !class_qn) {
         return;
     }
-    uint32_t cc = ts_node_child_count(body);
-    TSNode *kids = wd_collect_children(body, cc);
-    for (int i = (int)cc - SKIP_CHAR; i >= 0; i--) {
-        TSNode method = kids ? kids[i] : ts_node_child(body, (uint32_t)i);
-        if (!ts_node_is_named(method)) {
-            continue;
-        }
+    int first = s->top;
+    member_iter_t it;
+    member_iter_init(&it, body, ctx->language, true);
+    TSNode method;
+    while (member_iter_next(&it, &method)) {
         if (strcmp(ts_node_type(method), "decorated_definition") == 0) {
             method = ts_node_child_by_field_name(method, TS_FIELD("definition"));
         }
@@ -18107,7 +18113,12 @@ static void py_push_method_bodies(CBMExtractCtx *ctx, TSNode class_node, const c
             py_push_def_body(s, method, cbm_arena_sprintf(ctx->arena, "%s.%s", class_qn, name));
         }
     }
-    wd_free_children(kids);
+    member_iter_done(&it);
+    for (int last = s->top - SKIP_ONE; first < last; first++, last--) {
+        walk_defs_frame_t frame = s->data[first];
+        s->data[first] = s->data[last];
+        s->data[last] = frame;
+    }
 }
 
 // ASCII case-insensitive equality vs a lowercase literal (CFML attribute names

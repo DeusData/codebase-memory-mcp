@@ -2895,8 +2895,28 @@ _Static_assert(sizeof(lang_specs) / sizeof(lang_specs[0]) == CBM_LANG_COUNT,
 static const char *c_family_conditional_types[] = {
     "preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif", "preproc_elifdef", NULL};
 
+/* Python has no conditional compilation: these are the statements (and their
+ * clauses and blocks) that open no scope, so a def inside one belongs to the
+ * class, module or function around it. */
+static const char *py_conditional_types[] = {"block",
+                                             "if_statement",
+                                             "elif_clause",
+                                             "else_clause",
+                                             "for_statement",
+                                             "while_statement",
+                                             "try_statement",
+                                             "except_clause",
+                                             "except_group_clause",
+                                             "finally_clause",
+                                             "with_statement",
+                                             "match_statement",
+                                             "case_clause",
+                                             NULL};
+
 const char **cbm_conditional_block_types(CBMLanguage lang) {
     switch (lang) {
+    case CBM_LANG_PYTHON:
+        return py_conditional_types;
     case CBM_LANG_C:
     case CBM_LANG_CPP:
     case CBM_LANG_CUDA:

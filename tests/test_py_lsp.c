@@ -3183,6 +3183,60 @@ TEST(pylsp_if_later_alternatives_scope) {
     PASS();
 }
 
+/* A def inside a compound statement of a class body or a module is walked with
+ * types like one beside it, and both branches of an `if` are. */
+TEST(pylsp_defs_inside_statements) {
+    CBMFileResult *r = extract_py(
+        "class Cart:\n"
+        "    def pay(self):\n"
+        "        return 1\n"
+        "    def ship(self):\n"
+        "        return 1\n"
+        "class Desk:\n"
+        "    if A:\n"
+        "        def __init__(self, cart: Cart):\n"
+        "            self.cart = cart\n"
+        "        def serve(self):\n"
+        "            self.cart.pay()\n"
+        "    else:\n"
+        "        def serve(self):\n"
+        "            self.cart.ship()\n"
+        "def use(desk: Desk):\n"
+        "    desk.serve()\n"
+        "if A:\n"
+        "    def module_def(cart: Cart):\n"
+        "        cart.pay()\n"
+        "else:\n"
+        "    class Late:\n"
+        "        def run(self, cart: Cart):\n"
+        "            cart.ship()\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "Desk.serve", "Cart.pay"), 0);
+    ASSERT_GTE(require_resolved(r, "Desk.serve", "Cart.ship"), 0);
+    ASSERT_GTE(require_resolved(r, "use", "Desk.serve"), 0);
+    ASSERT_GTE(require_resolved(r, "module_def", "Cart.pay"), 0);
+    ASSERT_GTE(require_resolved(r, "Late.run", "Cart.ship"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* In a class body, a name that a branch defined hides the module's function. */
+TEST(pylsp_class_body_def_inside_if_hides_module_function) {
+    CBMFileResult *r = extract_py(
+        "def make():\n"
+        "    return 1\n"
+        "class Box:\n"
+        "    if A:\n"
+        "        def make():\n"
+        "            return 2\n"
+        "    size = make()\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_LT(find_resolved(r, "test.main", "test.main.make"), 0);
+    ASSERT_GTE(require_resolved(r, "test.main", "test.main.Box.make"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* dishka's `FromDishka[X]` is an X (for a type checker an alias of Union[T, T]).
  * The library is outside the index, so the import tells it. */
 static int from_dishka_resolved(const char *import_line, const char *annotation) {
@@ -6694,6 +6748,8 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_round2_is_not_none_narrow);
     RUN_TEST(pylsp_if_later_alternatives);
     RUN_TEST(pylsp_if_later_alternatives_scope);
+    RUN_TEST(pylsp_defs_inside_statements);
+    RUN_TEST(pylsp_class_body_def_inside_if_hides_module_function);
     RUN_TEST(pylsp_from_dishka_param);
     RUN_TEST(pylsp_from_dishka_other_names);
     RUN_TEST(pylsp_round2_isinstance_no_false_positive_in_else);

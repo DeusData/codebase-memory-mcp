@@ -3454,6 +3454,42 @@ TEST(type_scope_incremental_python_global_binding_matches_full) {
     PASS();
 }
 
+/* A method moves into the branches of an `if`: a caller in another file keeps
+ * its edge, and the method is the caller of what both bodies call. */
+static int py_ifmethod_bad(cbm_store_t *s, const char *project, const char *label) {
+    int in = ts_calls_to(s, project, "run", "pkg.mod.Model.load", NULL);
+    int one = ts_calls_to(s, project, "load", "pkg.other.Config.read", NULL);
+    int two = ts_calls_to(s, project, "load", "pkg.other.Config.parse", NULL);
+    printf("  py method in if (%s): run -> load=%d, load -> read=%d parse=%d\n", label, in, one,
+           two);
+    return in != 1 || one != 1 || two != 1;
+}
+
+TEST(type_scope_incremental_python_method_inside_if_matches_full) {
+    const ts_file_t files[] = {
+        {"pkg/__init__.py", ""},
+        {"pkg/other.py", "class Config:\n    def read(self):\n        return 1\n\n"
+                         "    def parse(self):\n        return 2\n"},
+        {"pkg/mod.py", "from pkg.other import Config\n\n\n"
+                       "class Model:\n    def load(self, c: Config):\n"
+                       "        c.read()\n        c.parse()\n"},
+        {"pkg/use.py", "from pkg.mod import Model\n\n\ndef run(m: Model):\n    m.load(None)\n"},
+        {NULL, NULL}};
+    const ts_file_t edit[] = {
+        {"pkg/mod.py", "import sys\n\nfrom pkg.other import Config\n\n\n"
+                       "class Model:\n    if sys.version_info >= (3, 11):\n"
+                       "        def load(self, c: Config):\n            c.read()\n"
+                       "    else:\n"
+                       "        def load(self, c: Config):\n            c.parse()\n"},
+        {NULL, NULL}};
+    ts_incr_result_t r = ts_incremental_checked(files, CBM_LANG_PYTHON, 0, edit, "py method in if",
+                                                py_ifmethod_bad, py_ifmethod_bad);
+    ASSERT_TRUE(r.same_graph);
+    ASSERT_EQ(r.before_bad, 0);
+    ASSERT_EQ(r.after_bad, 0);
+    PASS();
+}
+
 SUITE(type_scope) {
     RUN_TEST(type_scope_import_binding_is_the_identity);
     RUN_TEST(type_scope_dotted_spelling_through_its_head);
@@ -3528,6 +3564,7 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_incremental_many_fields_match_full);
     RUN_TEST(type_scope_incremental_python_class_body_binding_matches_full);
     RUN_TEST(type_scope_incremental_python_global_binding_matches_full);
+    RUN_TEST(type_scope_incremental_python_method_inside_if_matches_full);
     RUN_TEST(type_scope_incremental_type_shape_changes_match_full);
     RUN_TEST(type_scope_incremental_other_def_edit_stays_a_repair);
     RUN_TEST(type_scope_incremental_python_body_edits);
