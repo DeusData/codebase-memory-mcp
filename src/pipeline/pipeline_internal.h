@@ -1591,9 +1591,26 @@ typedef struct {
     const struct CBMPyBaseIndex *py_names;
 } cbm_base_scope_t;
 
+/* The members of typed object literals and the type each implements (TypeScript,
+ * CBM_PROP_LITERAL_TYPE). They wait for cbm_pipeline_override_literals: only then does the
+ * graph hold the bases of the type. */
+typedef struct {
+    int64_t type;
+    int64_t member;
+} cbm_literal_type_t;
+typedef struct {
+    cbm_literal_type_t *items;
+    int count;
+    int cap;
+} cbm_literal_types_t;
+bool cbm_literal_types_add(cbm_literal_types_t *to, const cbm_literal_type_t *items, int count);
+void cbm_literal_types_free(cbm_literal_types_t *list);
+
+/* The INHERITS and IMPLEMENTS edges of `def`, and into `literals` what it implements as the
+ * member of a typed literal. */
 int cbm_semantic_base_edges(const cbm_pipeline_ctx_t *ctx, cbm_gbuf_t *edges,
                             const CBMDefinition *def, const cbm_gbuf_node_t *node,
-                            const cbm_base_scope_t *scope);
+                            const cbm_base_scope_t *scope, cbm_literal_types_t *literals);
 
 /* Python: the module's own function or class that the decorator `name` of `def`
  * is, when `res` took an import for it that an own definition has replaced. NULL:
@@ -1617,14 +1634,6 @@ void cbm_semantic_impl_trait_edge(cbm_gbuf_t *edges, const cbm_gbuf_node_t *type
  * parallel per-file resolve — the two venues must never diverge. */
 const char *cbm_semantic_base_edge_type(const cbm_gbuf_node_t *base_node);
 
-/* A function carrying a base type is a member of an object literal that a
- * variable declares to be that type (TS `const ops: Ops = { m() {} }`,
- * extract_defs.c ts_literal_member_type): it implements the type's method of
- * its own name, an OVERRIDE edge read from `read` and written to `write`.
- * Returns the edges written. Both venues call it. */
-int cbm_semantic_member_override(const cbm_gbuf_t *read, cbm_gbuf_t *write,
-                                 const cbm_gbuf_node_t *member, const cbm_gbuf_node_t *type);
-
 /* Explicit-language override detection on the full graph (serial tail).
  * For every IMPLEMENTS/INHERITS edge whose source is a non-Go class, matches
  * the class's DEFINES_METHOD children by name against the base's and creates
@@ -1632,6 +1641,9 @@ int cbm_semantic_member_override(const cbm_gbuf_t *read, cbm_gbuf_t *write,
  * redefinition). Go is excluded: implicit satisfaction already covers it.
  * Returns edge count created. */
 int cbm_pipeline_override_explicit(cbm_pipeline_ctx_t *ctx);
+/* The same for the members of typed object literals: each overrides the method of its name
+ * of the type it implements, or of the nearest base that declares one. Sorts the list. */
+int cbm_pipeline_override_literals(cbm_pipeline_ctx_t *ctx, cbm_literal_types_t *literals);
 #ifdef CBM_ENABLE_TEST_SEAMS
 /* Methods visited matching overrides by name on this thread, cumulative. */
 uint64_t cbm_test_override_match_work(void);

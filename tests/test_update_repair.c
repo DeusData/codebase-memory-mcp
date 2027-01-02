@@ -1406,6 +1406,53 @@ TEST(update_repair_ts_signature_behind_an_index_parallel) {
     PASS();
 }
 
+/* TypeScript: two interfaces exchange their methods, and typed object literals in other files
+ * follow: one that overrode the other method before, one that had no edge yet, one behind an
+ * index, and one whose type only extends the edited interface. (A method with a name that is
+ * new in the project makes the update a full index.) */
+#define UR_IFACES(store, empty)                           \
+    "export interface Store {\n  " store "(): void;\n}\n" \
+    "export interface Empty {\n  " empty "(): void;\n}\n"
+static const ur_file_t ts_literal_files[] = {
+    {"src/store.ts", UR_IFACES("save", "load")},
+    {"src/lib/index.ts", "export { Store as Shop } from '../store';\n"},
+    {"src/sub.ts", "import { Store } from './store';\nexport interface Sub extends Store {\n"
+                   "  more(): void;\n}\n"},
+    {"src/lit.ts", "import { Store } from './store';\n"
+                   "export const lit: Store = {\n  save() {},\n  load() {},\n};\n"},
+    {"src/none.ts", "import { Empty } from './store';\n"
+                    "export const none: Empty = {\n  save() {},\n};\n"},
+    {"src/shop.ts", "import { Shop } from './lib';\n"
+                    "export const shop: Shop = {\n  load: () => {},\n};\n"},
+    {"src/far.ts", "import { Sub } from './sub';\n"
+                   "export const far: Sub = {\n  load() {},\n};\n"},
+};
+static const char *const ts_literal_wanted[] = {
+    "OVERRIDE urinc.src.lit.load>urinc.src.store.Store.load\n",
+    "OVERRIDE urinc.src.none.save>urinc.src.store.Empty.save\n",
+    "OVERRIDE urinc.src.shop.load>urinc.src.store.Store.load\n",
+    "OVERRIDE urinc.src.far.load>urinc.src.store.Store.load\n", NULL};
+static const ur_case_t ts_literal_case = {ts_literal_files,
+                                          UR_COUNT(ts_literal_files),
+                                          "src/store.ts",
+                                          UR_IFACES("load", "save"),
+                                          "src/pad%d.ts",
+                                          "export function pad%d(): number { return %d; }\n",
+                                          false,
+                                          ts_literal_wanted,
+                                          24};
+#undef UR_IFACES
+
+TEST(update_repair_ts_typed_literal) {
+    ASSERT_TRUE(ur_case_run(&ts_literal_case, false));
+    PASS();
+}
+
+TEST(update_repair_ts_typed_literal_parallel) {
+    ASSERT_TRUE(ur_case_run(&ts_literal_case, true));
+    PASS();
+}
+
 /* Of the saved edges out of a node only those of the types asked for stand in. */
 TEST(update_repair_saved_edges_stand_in_by_type) {
     cbm_gbuf_t *gb = cbm_gbuf_new("p", "/tmp");
@@ -1764,6 +1811,8 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_failed_import_load_rebuilds_parallel);
     RUN_TEST(update_repair_ts_signature_behind_an_index);
     RUN_TEST(update_repair_ts_signature_behind_an_index_parallel);
+    RUN_TEST(update_repair_ts_typed_literal);
+    RUN_TEST(update_repair_ts_typed_literal_parallel);
     RUN_TEST(update_repair_saved_edges_stand_in_by_type);
     RUN_TEST(update_repair_cpp);
     RUN_TEST(update_repair_cpp_parallel);
