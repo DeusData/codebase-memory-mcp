@@ -147,8 +147,13 @@
  * its parameters a call may leave out. A version-20 row has neither: a call in
  * an edited file to a member that an unchanged file's type inherits through a
  * using would lose the target a full index gives, and one that a default value
- * completes would too; it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 21 };
+ * completes would too; it must be re-extracted.
+ * 22: a Python class carries in "tp" its type parameters from `Generic[T]` and
+ * its bases too, and in "ba" what its bases have in brackets (`class
+ * Repo(Base[Game])`). A version-21 row has neither: a call in an edited file on
+ * what `Repo().one()` of an unchanged file returns would miss the target a full
+ * index gives; it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 22 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
@@ -857,7 +862,7 @@ const char *cbm_lsp_surface_go_handler_field_decline(const char *old_json, const
     return why;
 }
 
-/* A JS/TS row's key for the type names its file writes (surface_declared). */
+/* A JS/TS or Python row's key for the type names its file writes (surface_declared). */
 #define SURFACE_DECLARED "see"
 
 /* Whether the definitions of two rows are equal in everything but the two values
@@ -1345,7 +1350,7 @@ static uint64_t surface_declared_text(uint64_t hash, const char *text) {
     return XXH3_64bits_withSeed(text, strlen(text) + SKIP_ONE, hash);
 }
 
-/* What stands behind the two values of a JS/TS row that other files decide
+/* What stands behind the two values of a JS/TS or Python row that other files decide
  * (surface_same_defs), as the source text has it: the bases of the definitions,
  * and for each field the name that the fold of the fields looks up
  * (pxc_field_items). Whether the name can be found is not asked here: a full index
@@ -1353,8 +1358,8 @@ static uint64_t surface_declared_text(uint64_t hash, const char *text) {
  * is no name to look up (`string`, a union) is in no row and counts for nothing.
  * The number is hashed with the row: a field that gets a class of another file for
  * its type is missing from the row of the file read alone, just as it was from the
- * stored one. */
-static uint64_t surface_declared(const CBMFileResult *result) {
+ * stored one. In Python every field counts, as written. */
+static uint64_t surface_declared(const CBMFileResult *result, CBMLanguage language) {
     uint64_t hash = 0;
     for (int i = 0; i < result->defs.count; i++) {
         const CBMDefinition *d = &result->defs.items[i];
@@ -1370,7 +1375,9 @@ static uint64_t surface_declared(const CBMFileResult *result) {
     cbm_arena_init(&names);
     for (int i = 0; i < result->field_types.count; i++) {
         const CBMFieldType *field = &result->field_types.items[i];
-        const char *type = cbm_pxc_ts_annotation_type_name(&names, field->type_text);
+        const char *type = language == CBM_LANG_PYTHON
+                               ? field->type_text
+                               : cbm_pxc_ts_annotation_type_name(&names, field->type_text);
         if (type) {
             hash = surface_declared_text(hash, field->class_qn);
             hash = surface_declared_text(hash, field->field_name);
@@ -1454,6 +1461,9 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         if (d->type_params) {
             yyjson_mut_obj_add_str(doc, o, "tp", d->type_params);
         }
+        if (d->base_args) {
+            yyjson_mut_obj_add_str(doc, o, "ba", d->base_args);
+        }
         if (d->usings && d->usings != usings) { /* one text for the whole file */
             usings = d->usings;
             yyjson_mut_obj_add_str(doc, root, "us", usings);
@@ -1484,8 +1494,8 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
     yyjson_mut_obj_add_val(doc, root, "reg", reg);
 
     if (result && (language == CBM_LANG_JAVASCRIPT || language == CBM_LANG_TYPESCRIPT ||
-                   language == CBM_LANG_TSX)) {
-        yyjson_mut_obj_add_uint(doc, root, SURFACE_DECLARED, surface_declared(result));
+                   language == CBM_LANG_TSX || language == CBM_LANG_PYTHON)) {
+        yyjson_mut_obj_add_uint(doc, root, SURFACE_DECLARED, surface_declared(result, language));
     }
 
     /* VB.NET declared types the cross-file receiver resolution reads
@@ -2035,6 +2045,7 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->is_override = yyjson_get_bool(yyjson_obj_get(o, "ov"));
         d->mixin_refs = arena_str_or_null(arena, yyjson_obj_get(o, "mx"));
         d->type_params = arena_str_or_null(arena, yyjson_obj_get(o, "tp"));
+        d->base_args = arena_str_or_null(arena, yyjson_obj_get(o, "ba"));
         d->usings = d->embedded_types || d->field_defs ? usings : NULL;
         d->type_scope = arena_str_or_null(arena, yyjson_obj_get(o, "ty"));
         d->supertype_kinds = arena_str_or_null(arena, yyjson_obj_get(o, "sk"));

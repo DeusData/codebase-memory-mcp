@@ -637,6 +637,111 @@ static const char *pxc_join_base_qns(CBMArena *arena, const char *const *bases,
     return pxc_join_pipe(arena, resolved);
 }
 
+/* Whether `local` of the file is `name` of typing or typing_extensions, and
+ * nothing else of the module has the name. A local with a dot, `t.TypeVar`, is
+ * asked through its module. */
+static bool pxc_py_is_typing(const CBMFileResult *fr, const char *local, const char *name) {
+    const char *dot = strrchr(local, '.');
+    size_t head = dot ? (size_t)(dot - local) : strlen(local);
+    if (dot && strcmp(dot + 1, name) != 0) {
+        return false;
+    }
+    bool typing = false;
+    for (int i = 0; i < fr->imports.count; i++) {
+        const CBMImport *imp = &fr->imports.items[i];
+        if (!imp->local_name || !imp->module_path || strlen(imp->local_name) != head ||
+            strncmp(imp->local_name, local, head) != 0) {
+            continue;
+        }
+        const char *rest = imp->module_path;
+        size_t n = strcspn(rest, ".");
+        if (!(n == strlen("typing") && strncmp(rest, "typing", n) == 0) &&
+            !(n == strlen("typing_extensions") && strncmp(rest, "typing_extensions", n) == 0)) {
+            return false;
+        }
+        rest += n;
+        if (dot ? rest[0] != '\0' : rest[0] != '.' || strcmp(rest + 1, name) != 0) {
+            return false;
+        }
+        typing = true;
+    }
+    for (int i = 0; typing && i < fr->defs.count; i++) {
+        const CBMDefinition *d = &fr->defs.items[i];
+        typing = !d->name || strncmp(d->name, local, head) != 0 || d->name[head] || d->parent_class;
+    }
+    return typing;
+}
+
+/* Whether `name` is a type variable that the file makes, `T = TypeVar("T")`, and
+ * binds once. An imported one is not known. */
+static bool pxc_py_is_typevar(const CBMFileResult *fr, const char *name, size_t len) {
+    const char *made = NULL;
+    for (int i = 0; i < fr->defs.count && !made; i++) {
+        const CBMDefinition *d = &fr->defs.items[i];
+        made = d->type_facts && d->type_facts->value_type && !d->parent_class && d->name &&
+                       strncmp(d->name, name, len) == 0 && !d->name[len]
+                   ? d->type_facts->value_type
+                   : NULL;
+    }
+    const char *call = made ? strchr(made, '(') : NULL;
+    char callee[CBM_SZ_128];
+    if (!call || (size_t)(call - made) >= sizeof(callee)) {
+        return false;
+    }
+    snprintf(callee, sizeof(callee), "%.*s", (int)(call - made), made);
+    return pxc_py_is_typing(fr, callee, "TypeVar");
+}
+
+/* The type parameters of a Python class in order, '|'-joined: its own list, else
+ * those of `Generic[T, U]` or `Protocol[T]`, else the type variables its bases'
+ * brackets name, each at its first place. NULL: none, or not all of them are
+ * plain type variables of the file. Reads the file alone: an update compares the
+ * answer with the stored one before it knows the project. */
+static const char *pxc_py_class_params(CBMArena *arena, const CBMFileResult *fr,
+                                       const CBMDefinition *cls) {
+    const CBMDefTypeFacts *f = cls->type_facts;
+    if (!f || f->type_params) {
+        return f && !f->variadic_params ? cbm_arena_strdup(arena, f->type_params) : NULL;
+    }
+    const char *listed = NULL; /* the line of Generic or Protocol */
+    const char *line = f->base_args;
+    for (int i = 0; line && cls->base_classes && cls->base_classes[i]; i++) {
+        size_t args = strcspn(line, "\n");
+        if (args > 0 && (pxc_py_is_typing(fr, cls->base_classes[i], "Generic") ||
+                         (!listed && pxc_py_is_typing(fr, cls->base_classes[i], "Protocol")))) {
+            listed = line;
+        }
+        line = line[args] ? line + args + 1 : NULL;
+    }
+    const char *out = NULL;
+    for (const char *p = listed ? listed : f->base_args; p && *p && !(listed && *p == '\n');) {
+        if (*p == '"' || *p == '\'') {
+            const char *close = strchr(p + 1, *p);
+            p = close ? close + 1 : p + strlen(p);
+            continue;
+        }
+        size_t n = 0;
+        while (isalnum((unsigned char)p[n]) || p[n] == '_' || p[n] == '.') {
+            n++;
+        }
+        bool variable = n > 0 && pxc_py_is_typevar(fr, p, n);
+        if (listed && !variable && *p != ',' && *p != ' ') {
+            return NULL;
+        }
+        char name[CBM_SZ_128];
+        if (variable && n < sizeof(name)) {
+            snprintf(name, sizeof(name), "%.*s", (int)n, p);
+            if (!out) {
+                out = cbm_arena_strdup(arena, name);
+            } else if (!cbm_type_param_listed(out, name)) {
+                out = cbm_arena_sprintf(arena, "%s|%s", out, name);
+            }
+        }
+        p += n > 0 ? n : 1;
+    }
+    return out;
+}
+
 static bool pxc_is_jvm_lang(CBMLanguage lang);
 
 /* Leaf of the BASE QN: a callable identity suffix (#2061) never contains
@@ -1832,9 +1937,15 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
                             ? cbm_arena_strdup(arena, src->alias_target)
                             : NULL;
     bool cpp_family = lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA;
-    bool keeps_tparams = cpp_family || lang == CBM_LANG_RUST || lang == CBM_LANG_CSHARP;
+    bool keeps_tparams =
+        cpp_family || lang == CBM_LANG_RUST || lang == CBM_LANG_CSHARP || lang == CBM_LANG_PYTHON;
     const char *tparams = keeps_tparams && facts ? facts->type_params : NULL;
     dst->type_params = tparams ? cbm_arena_strdup(arena, tparams) : NULL;
+    dst->base_args = NULL;
+    if (lang == CBM_LANG_PYTHON && facts && cbm_label_is_type_like(src->label)) {
+        dst->base_args = facts->base_args ? cbm_arena_strdup(arena, facts->base_args) : NULL;
+        dst->type_params = NULL; /* pxc_py_class_params */
+    }
     dst->decorators = NULL;
     if (src->decorators) {
         int n = 0;
@@ -1946,8 +2057,9 @@ static cbm_type_scope_file_t *pxc_file_scope_begin(
 
 /* Python annotation text -> the one type name it declares, or NULL. Strips a
  * string-literal forward reference and unwraps `Optional[X]`, `X | None` and
- * `None | X`; anything else with brackets, commas or a real union (generics,
- * Callable, Union[A, B]) names no single receiver type and is dropped. */
+ * `None | X`. `Box[int]` gives Box, which the caller keeps if it is a class of
+ * the project (`list[int]` and `Union[A, B]` give no such class). Anything else
+ * with brackets, commas or a real union is dropped. */
 static const char *pxc_py_annotation_type_name(CBMArena *arena, const char *text) {
     if (!text) {
         return NULL;
@@ -1980,6 +2092,17 @@ static const char *pxc_py_annotation_type_name(CBMArena *arena, const char *text
     } else if (n > none_len && strncmp(text, none_head, none_len) == 0) {
         text += none_len;
         n -= none_len;
+    }
+    const char *args = n > 0 && text[n - 1] == ']' ? memchr(text, '[', n) : NULL;
+    if (args) {
+        int depth = 0;
+        for (const char *p = args; p < text + n - 1; p++) {
+            depth += (*p == '[') - (*p == ']');
+            if (depth == 0) {
+                return NULL; /* `Box[int] | list[int]` */
+            }
+        }
+        n = (size_t)(args - text);
     }
     if (n == 0) {
         return NULL;
@@ -2664,6 +2787,9 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
                                   &defs[idx], bs.reg ? &bs : NULL) == 0) {
                 if (files[fi].language == CBM_LANG_RUST) {
                     pxc_rust_resolve_signature(arena, &defs[idx], &bs, def_modules[fi], rust_paths);
+                }
+                if (files[fi].language == CBM_LANG_PYTHON && cbm_label_is_type_like(src->label)) {
+                    defs[idx].type_params = pxc_py_class_params(arena, fr, src);
                 }
                 /* A Kotlin type whose declaration the parser broke (a class
                  * recovered from an ERROR region, or one around it) lists
@@ -6090,6 +6216,9 @@ bool cbm_pxc_build_engine_registry(int engine, CBMArena *arena, CBMLSPDef *defs,
         return false;
     }
     out->by_engine[engine] = e->build_registry(arena, defs, def_count);
+    if (engine == cbm_pxc_engine_of_lang(CBM_LANG_PYTHON)) {
+        cbm_python_imports_answer(out->ctx, out->by_engine[engine]);
+    }
     return out->by_engine[engine] != NULL;
 }
 
@@ -6481,6 +6610,50 @@ static void pxc_rust_resolve_signature(CBMArena *arena, CBMLSPDef *d, const pxc_
     }
 }
 
+/* Python: whether `qn` may be another class of the name that the file imports.
+ * The IMPORTS edge of a name that a package hands on (`from .rdb import Dao`) can
+ * lead to a class of that name elsewhere. When the project has several, the
+ * class has to lie where the import says. */
+static bool pxc_py_import_in_doubt(const pxc_base_scope_t *bs, const char *name, const char *qn) {
+    size_t root = strcspn(name, ".");
+    const CBMImport *imp = NULL;
+    for (int i = 0; bs->imports && i < bs->imports->count && !imp; i++) {
+        const CBMImport *at = &bs->imports->items[i];
+        if (at->local_name && at->module_path && strlen(at->local_name) == root &&
+            strncmp(at->local_name, name, root) == 0) {
+            imp = at;
+        }
+    }
+    const char *dot = strrchr(qn, '.');
+    const char *leaf = dot ? dot + 1 : qn;
+    const char **all = NULL;
+    int count = 0;
+    if (!imp || cbm_registry_find_by_name(bs->reg, leaf, &all, &count) != 0) {
+        return false;
+    }
+    int types = 0;
+    for (int i = 0; i < count && types < 2; i++) {
+        types += cbm_label_is_type_like(cbm_registry_label_of(bs->reg, all[i]));
+    }
+    if (types < 2) {
+        return false;
+    }
+    if (!cbm_python_import_path_matches_qn(imp->module_path, leaf, qn)) {
+        return true;
+    }
+    /* A relative import: below the directory that its dots lead to. */
+    size_t dots = strspn(imp->module_path, ".");
+    size_t dir = bs->rel ? strlen(bs->rel) : 0;
+    for (size_t i = 0; i < dots && dir > 0; i++) {
+        dir--; /* the '/' that ended the last round */
+        while (dir > 0 && bs->rel[dir - 1] != '/') {
+            dir--;
+        }
+    }
+    const cbm_gbuf_node_t *node = dots ? cbm_gbuf_find_by_qn(bs->gbuf, qn) : NULL;
+    return node && dir > 0 && (!node->file_path || strncmp(node->file_path, bs->rel, dir) != 0);
+}
+
 /* The fields of one file, whose owner is one of the file's owner definitions,
  * in source order; their count. */
 static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_engine_t *e,
@@ -6546,15 +6719,38 @@ static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_e
         if (!ft->class_qn || !cbm_ht_get(owners, ft->class_qn)) {
             continue;
         }
-        const char *name = e->field_type_name ? e->field_type_name(arena, ft->type_text)
-                                              : pxc_py_annotation_type_name(arena, ft->type_text);
+        const char *text = ft->type_text;
+        const char *field = ft->field_name;
+        size_t len = text ? strlen(text) : 0;
+        bool made = false;
+        if (bs->lang == CBM_LANG_PYTHON && len >= 2 && strcmp(text + len - 2, "()") == 0) {
+            /* Typed by its value: under a name of its own, "game()", as an
+             * annotation of the field goes first (py_lookup_field_depth). */
+            text = cbm_arena_strndup(arena, text, len - 2);
+            field = field && field[0] ? cbm_arena_sprintf(arena, "%s()", field) : NULL;
+            made = true;
+        }
+        const char *name = e->field_type_name ? e->field_type_name(arena, text)
+                                              : pxc_py_annotation_type_name(arena, text);
         const char *qn = name ? pxc_resolve_base_qn(bs, name, module_qn, NULL) : NULL;
-        /* Python: a field of another type is declared all the same, "name:". */
+        if (qn && made && pxc_py_import_in_doubt(bs, name, qn)) {
+            qn = NULL;
+        }
+        /* Python: a field of another type is declared all the same, "name:". An
+         * imported name stays as spelled: a package may hand the class on
+         * (py_ns_link_fields). */
         if (!qn && bs->lang == CBM_LANG_PYTHON) {
             qn = "";
+            for (int i = 0; name && !made && bs->imports && i < bs->imports->count; i++) {
+                const char *local = bs->imports->items[i].local_name;
+                if (local && !strchr(name, '.') && strcmp(local, name) == 0) {
+                    qn = name;
+                    break;
+                }
+            }
         }
-        if (qn && ft->field_name && ft->field_name[0]) {
-            items[n++] = (pxc_field_item_t){ft->class_qn, ft->field_name, qn, 0};
+        if (qn && field && field[0]) {
+            items[n++] = (pxc_field_item_t){ft->class_qn, field, qn, 0};
         }
     }
     return n;

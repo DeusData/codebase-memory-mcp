@@ -9034,6 +9034,70 @@ static const char *py_type_param_names(CBMArena *a, TSNode node, const char *sou
     return at ? out : NULL;
 }
 
+/* Whether a class's own list has a `*Ts` or a `**P`. */
+static bool py_has_variadic_param(TSNode node) {
+    TSNode list = ts_node_child_by_field_name(node, TS_FIELD("type_parameters"));
+    uint32_t n = ts_node_is_null(list) ? 0 : ts_node_named_child_count(list);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode param = ts_node_named_child(list, i);
+        while (strcmp(ts_node_type(param), "type") == 0 && ts_node_named_child_count(param) > 0) {
+            param = ts_node_named_child(param, 0);
+        }
+        if (strcmp(ts_node_type(param), "splat_type") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* What `base[...]` has in its brackets, on one line, or "" when a comment stands
+ * between them. */
+static const char *py_subscript_args(CBMArena *a, TSNode subscript, const char *source) {
+    TSNode value = ts_node_child_by_field_name(subscript, TS_FIELD("value"));
+    char *text = ts_node_is_null(value) ? NULL : cbm_node_text(a, subscript, source);
+    char *open =
+        text ? strchr(text + (ts_node_end_byte(value) - ts_node_start_byte(subscript)), '[') : NULL;
+    size_t len = open ? strlen(open) : 0;
+    if (len < PAIR_LEN || open[len - 1] != ']' || strchr(open, '#')) {
+        return "";
+    }
+    size_t at = 0;
+    for (const char *p = open + 1; p < open + len - 1; p++) {
+        bool space = isspace((unsigned char)*p) != 0;
+        if (!space || (at > 0 && text[at - 1] != ' ')) {
+            text[at++] = space ? ' ' : *p;
+        }
+    }
+    text[at] = '\0';
+    return text;
+}
+
+/* A class's CBMDefTypeFacts.base_args: the superclasses in the order in which
+ * collect_bases_from_field lists them, or NULL when the two do not line up. */
+static const char *py_base_args(CBMArena *a, TSNode node, const char *source,
+                                const char *const *bases) {
+    TSNode list = ts_node_child_by_field_name(node, TS_FIELD("superclasses"));
+    uint32_t n = ts_node_is_null(list) ? 0 : ts_node_named_child_count(list);
+    const char *out = NULL;
+    bool any = false;
+    int count = 0;
+    for (uint32_t i = 0; bases && i < n; i++) {
+        TSNode base = ts_node_named_child(list, i);
+        const char *kind = ts_node_type(base);
+        bool subscript = strcmp(kind, "subscript") == 0;
+        if (!subscript && strcmp(kind, "identifier") != 0 && strcmp(kind, "attribute") != 0) {
+            continue;
+        }
+        if (!bases[count]) {
+            return NULL;
+        }
+        const char *args = subscript ? py_subscript_args(a, base, source) : "";
+        any = any || args[0];
+        out = count++ ? cbm_arena_sprintf(a, "%s\n%s", out, args) : args;
+    }
+    return any && !bases[count] ? out : NULL;
+}
+
 static const char *type_param_list_names(CBMArena *a, TSNode list, const char *source);
 
 /* Java: the names a class, interface, record, method or constructor
@@ -11520,8 +11584,8 @@ static bool extract_sql_ddl_class_def(CBMExtractCtx *ctx, TSNode node, const cha
  * Exported as result->field_types (never graph nodes) so the cross-file LSP
  * can type `obj.x` when obj's class lives in another file. Only DECLARED
  * types count: a class-body annotation, a `self.x: T = v` annotation in
- * __init__, or `self.x = p` where p is an annotated __init__ parameter. An
- * unannotated right-hand side is never guessed at. */
+ * __init__, or `self.x = p` where p is an annotated __init__ parameter. A
+ * field without one is typed by its value (py_extract_made_fields). */
 
 static void py_push_field_type(CBMExtractCtx *ctx, const char *class_qn, TSNode name_node,
                                const char *type_text) {
@@ -11707,6 +11771,272 @@ static void extract_ts_field_types(CBMExtractCtx *ctx, TSNode class_node, const 
     }
 }
 
+static void py_count_names(CBMArena *a, CBMHashTable *count, const char *names);
+
+/* A field of a class by all its bindings, `self.x = ...` in any method and
+ * `x = ...` in the class body. */
+typedef struct {
+    const char *name;
+    const char *made; /* what the calls that make its value name, as "Cart()" */
+    bool in_init;     /* one of these calls is in __init__ itself */
+    bool other;       /* bound to anything else but None, or declared */
+} py_made_field_t;
+
+typedef struct {
+    CBMExtractCtx *ctx;
+    CBMHashTable *index; /* name -> row + 1 */
+    py_made_field_t *rows;
+    int count;
+    int cap;
+} py_made_fields_t;
+
+/* The function whose body is walked. */
+typedef struct {
+    TSNode node;
+    const char *self_name;
+    bool init;
+    CBMHashTable *locals; /* the names it binds itself, made on first use */
+} py_made_scope_t;
+
+static py_made_field_t *py_made_field(py_made_fields_t *f, TSNode name_node) {
+    const char *name = cbm_node_text(f->ctx->arena, name_node, f->ctx->source);
+    if (!name || !name[0]) {
+        return NULL;
+    }
+    uintptr_t at = (uintptr_t)cbm_ht_get(f->index, name);
+    if (at) {
+        return &f->rows[at - 1];
+    }
+    if (f->count == f->cap) {
+        int cap = f->cap ? f->cap * 2 : CBM_SZ_16;
+        py_made_field_t *rows =
+            (py_made_field_t *)cbm_arena_alloc(f->ctx->arena, (size_t)cap * sizeof(*rows));
+        if (!rows) {
+            return NULL;
+        }
+        if (f->count) {
+            memcpy(rows, f->rows, (size_t)f->count * sizeof(*rows));
+        }
+        f->rows = rows;
+        f->cap = cap;
+    }
+    f->rows[f->count] = (py_made_field_t){.name = name};
+    cbm_ht_set(f->index, name, (void *)(uintptr_t)(f->count + 1));
+    return &f->rows[f->count++];
+}
+
+/* Whether the function binds `name` itself, as a parameter or in its body: the
+ * name is not the module's there. */
+static bool py_made_is_local(CBMExtractCtx *ctx, py_made_scope_t *fn, const char *name) {
+    if (!fn->locals) {
+        fn->locals = cbm_ht_create(CBM_SZ_16);
+        if (!fn->locals) {
+            return true;
+        }
+        tf_names_t bound = {.a = ctx->arena};
+        TSNode params = ts_node_child_by_field_name(fn->node, TS_FIELD("parameters"));
+        uint32_t n = ts_node_is_null(params) ? 0 : ts_node_named_child_count(params);
+        for (uint32_t i = 0; i < n; i++) {
+            TSNode p = ts_node_named_child(params, i);
+            TSNode named = ts_node_child_by_field_name(p, TS_FIELD("name"));
+            if (ts_node_is_null(named)) {
+                named = ts_node_named_child_count(p) ? ts_node_named_child(p, 0) : p;
+            }
+            py_bind_target(&bound, named, ctx->source, 0);
+        }
+        py_bind_block(&bound, ts_node_child_by_field_name(fn->node, TS_FIELD("body")), ctx->source,
+                      0);
+        py_count_names(ctx->arena, fn->locals, bound.buf);
+    }
+    return cbm_ht_get(fn->locals, name) != NULL;
+}
+
+/* One binding of the field `name_node`; a null `value` is a binding whose value
+ * is not written there (a loop target, `del`). */
+static void py_made_bind(py_made_fields_t *f, py_made_scope_t *fn, TSNode name_node, TSNode value) {
+    CBMArena *a = f->ctx->arena;
+    const char *source = f->ctx->source;
+    py_made_field_t *row = py_made_field(f, name_node);
+    if (!row || row->other) {
+        return;
+    }
+    while (!ts_node_is_null(value) && strcmp(ts_node_type(value), "assignment") == 0) {
+        value = ts_node_child_by_field_name(value, TS_FIELD("right")); /* self.a = self.b = v */
+    }
+    const char *kind = ts_node_is_null(value) ? "" : ts_node_type(value);
+    if (strcmp(kind, "none") == 0) {
+        return;
+    }
+    TSNode callee = strcmp(kind, "call") == 0
+                        ? ts_node_child_by_field_name(value, TS_FIELD("function"))
+                        : (TSNode){0};
+    TSNode head = callee;
+    while (!ts_node_is_null(head) && strcmp(ts_node_type(head), "attribute") == 0) {
+        head = ts_node_child_by_field_name(head, TS_FIELD("object"));
+    }
+    const char *root = !ts_node_is_null(head) && strcmp(ts_node_type(head), "identifier") == 0
+                           ? cbm_node_text(a, head, source)
+                           : NULL;
+    const char *made = root ? cbm_arena_sprintf(a, "%s()", cbm_node_text(a, callee, source)) : NULL;
+    if (!made || !fn || (row->made && strcmp(row->made, made) != 0) ||
+        py_made_is_local(f->ctx, fn, root)) {
+        row->other = true;
+        return;
+    }
+    row->made = made;
+    row->in_init = row->in_init || fn->init;
+}
+
+/* Every `self.x` in a binding target. */
+static void py_made_bind_target(py_made_fields_t *f, py_made_scope_t *fn, TSNode target,
+                                TSNode value, int depth) {
+    if (ts_node_is_null(target) || depth > TF_BIND_DEPTH) {
+        return;
+    }
+    const char *kind = ts_node_type(target);
+    if (strcmp(kind, "attribute") == 0) {
+        TSNode obj = ts_node_child_by_field_name(target, TS_FIELD("object"));
+        const char *name = !ts_node_is_null(obj) && strcmp(ts_node_type(obj), "identifier") == 0
+                               ? cbm_node_text(f->ctx->arena, obj, f->ctx->source)
+                               : NULL;
+        if (name && strcmp(name, fn->self_name) == 0) {
+            py_made_bind(f, fn, ts_node_child_by_field_name(target, TS_FIELD("attribute")), value);
+        }
+        return;
+    }
+    if (strcmp(kind, "subscript") == 0 || strcmp(kind, "call") == 0) {
+        return;
+    }
+    TSNode unknown = {0};
+    uint32_t n = ts_node_named_child_count(target);
+    for (uint32_t i = 0; i < n; i++) {
+        py_made_bind_target(f, fn, ts_node_named_child(target, i), unknown, depth + 1);
+    }
+}
+
+/* The targets of one assignment and of those chained in its value. */
+static void py_made_assignment(py_made_fields_t *f, py_made_scope_t *fn, TSNode assign,
+                               bool closure) {
+    TSNode unknown = {0};
+    while (!ts_node_is_null(assign)) {
+        const char *kind = ts_node_type(assign);
+        bool plain = strcmp(kind, "assignment") == 0;
+        if (!plain && strcmp(kind, "augmented_assignment") != 0) {
+            return;
+        }
+        TSNode right = ts_node_child_by_field_name(assign, TS_FIELD("right"));
+        bool declared = !ts_node_is_null(ts_node_child_by_field_name(assign, TS_FIELD("type")));
+        py_made_bind_target(f, fn, ts_node_child_by_field_name(assign, TS_FIELD("left")),
+                            plain && !declared && !closure ? right : unknown, 0);
+        assign = right;
+    }
+}
+
+/* The bindings of `self.x` in one method, nested blocks included. What a nested
+ * function binds is no value: it runs later or never, with names of its own. */
+static void py_made_method(py_made_fields_t *f, TSNode method, bool init) {
+    CBMExtractCtx *ctx = f->ctx;
+    TSNode params = ts_node_child_by_field_name(method, TS_FIELD("parameters"));
+    TSNode body = ts_node_child_by_field_name(method, TS_FIELD("body"));
+    if (ts_node_is_null(params) || ts_node_is_null(body) ||
+        ts_node_named_child_count(params) == 0) {
+        return;
+    }
+    TSNode self_node = ts_node_named_child(params, 0);
+    if (strcmp(ts_node_type(self_node), "identifier") != 0) {
+        return;
+    }
+    py_made_scope_t fn = {.node = method,
+                          .self_name = cbm_node_text(ctx->arena, self_node, ctx->source),
+                          .init = init};
+    if (!fn.self_name) {
+        return;
+    }
+    uint32_t closure_end = 0; /* the nested function the walk is in ends here */
+    TSNode unknown = {0};
+    TSNodeStack stack;
+    ts_nstack_init(&stack, ctx, CBM_SZ_32);
+    ts_nstack_push(&stack, body);
+    while (stack.count > 0) {
+        TSNode n = ts_nstack_pop(&stack);
+        const char *kind = ts_node_type(n);
+        bool closure = ts_node_start_byte(n) < closure_end;
+        if (strcmp(kind, "assignment") == 0 || strcmp(kind, "augmented_assignment") == 0) {
+            py_made_assignment(f, &fn, n, closure);
+        } else if (strcmp(kind, "for_statement") == 0) {
+            py_made_bind_target(f, &fn, ts_node_child_by_field_name(n, TS_FIELD("left")), unknown,
+                                0);
+            ts_nstack_push_children(&stack, n);
+        } else if (strcmp(kind, "as_pattern_target") == 0 ||
+                   strcmp(kind, "delete_statement") == 0) {
+            py_made_bind_target(f, &fn, n, unknown, 0);
+        } else if (strcmp(kind, "function_definition") == 0) {
+            uint32_t end = ts_node_end_byte(n);
+            closure_end = end > closure_end ? end : closure_end;
+            ts_nstack_push(&stack, ts_node_child_by_field_name(n, TS_FIELD("body")));
+        } else if (strcmp(kind, "expression_statement") == 0 || strcmp(kind, "block") == 0 ||
+                   strcmp(kind, "decorated_definition") == 0 || strcmp(kind, "as_pattern") == 0 ||
+                   strcmp(kind, "with_item") == 0 || strcmp(kind, "if_statement") == 0 ||
+                   strcmp(kind, "while_statement") == 0 || strcmp(kind, "try_statement") == 0 ||
+                   strcmp(kind, "with_statement") == 0 || strcmp(kind, "match_statement") == 0 ||
+                   strstr(kind, "_clause") != NULL) {
+            ts_nstack_push_children(&stack, n);
+        }
+    }
+    cbm_ht_free(fn.locals);
+}
+
+/* The fields that __init__ gives a value made by a call, `self.game = GameDao()`:
+ * "GameDao()", typed if the name is a class (pxc_field_items). All bindings of
+ * the field in the class must agree, None aside. In a class with bases a field
+ * bound to anything else is "()": it hides a base's field of that kind. */
+static void py_extract_made_fields(CBMExtractCtx *ctx, TSNode class_node, const char *class_qn) {
+    TSNode body = ts_node_child_by_field_name(class_node, TS_FIELD("body"));
+    py_made_fields_t f = {.ctx = ctx, .index = cbm_ht_create(CBM_SZ_16)};
+    if (!f.index) {
+        return;
+    }
+    TSNode bases = ts_node_child_by_field_name(class_node, TS_FIELD("superclasses"));
+    bool derived = !ts_node_is_null(bases) && ts_node_named_child_count(bases) > 0;
+    TSNode unknown = {0};
+    uint32_t count = ts_node_named_child_count(body);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode stmt = ts_node_named_child(body, i);
+        if (strcmp(ts_node_type(stmt), "decorated_definition") == 0) {
+            stmt = ts_node_child_by_field_name(stmt, TS_FIELD("definition"));
+        }
+        if (ts_node_is_null(stmt)) {
+            continue;
+        }
+        if (strcmp(ts_node_type(stmt), "function_definition") == 0) {
+            TSNode name = ts_node_child_by_field_name(stmt, TS_FIELD("name"));
+            char *text =
+                ts_node_is_null(name) ? NULL : cbm_node_text(ctx->arena, name, ctx->source);
+            py_made_method(&f, stmt, text && strcmp(text, "__init__") == 0);
+            continue;
+        }
+        TSNode assign = py_statement_assignment(stmt);
+        TSNode left = ts_node_is_null(assign)
+                          ? assign
+                          : ts_node_child_by_field_name(assign, TS_FIELD("left"));
+        if (!ts_node_is_null(left) && strcmp(ts_node_type(left), "identifier") == 0) {
+            bool declared = !ts_node_is_null(ts_node_child_by_field_name(assign, TS_FIELD("type")));
+            py_made_bind(&f, NULL, left,
+                         declared ? unknown
+                                  : ts_node_child_by_field_name(assign, TS_FIELD("right")));
+        }
+    }
+    for (int i = 0; i < f.count; i++) {
+        const py_made_field_t *row = &f.rows[i];
+        const char *type = !row->other && row->in_init ? row->made : derived ? "()" : NULL;
+        if (type) {
+            CBMFieldType ft = {.class_qn = class_qn, .field_name = row->name, .type_text = type};
+            cbm_fieldtype_push(&ctx->result->field_types, ctx->arena, ft);
+        }
+    }
+    cbm_ht_free(f.index);
+}
+
 static void extract_py_field_types(CBMExtractCtx *ctx, TSNode class_node, const char *class_qn) {
     TSNode body = ts_node_child_by_field_name(class_node, TS_FIELD("body"));
     if (ts_node_is_null(body)) {
@@ -11742,6 +12072,7 @@ static void extract_py_field_types(CBMExtractCtx *ctx, TSNode class_node, const 
             py_extract_init_fields(ctx, class_qn, fn);
         }
     }
+    py_extract_made_fields(ctx, class_node, class_qn);
 }
 
 /* Name of a C# namespace declaration node (block or file-scoped), or NULL. */
@@ -12528,6 +12859,14 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
         CBMDefTypeFacts *facts = bound ? def_type_facts(a, &def) : NULL;
         if (facts) {
             facts->class_bindings = bound;
+        }
+        const char *base_args = py_base_args(a, node, ctx->source, def.base_classes);
+        facts = base_args ? def_type_facts(a, &def) : NULL;
+        if (facts) {
+            facts->base_args = base_args;
+        }
+        if (def.type_facts && def.type_facts->type_params) {
+            def_type_facts(a, &def)->variadic_params = py_has_variadic_param(node);
         }
     }
     if (ctx->language == CBM_LANG_JAVA) {

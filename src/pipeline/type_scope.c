@@ -1338,6 +1338,9 @@ void cbm_type_scope_attach(cbm_type_scope_file_t *file, CBMArena *arena, CBMLSPD
     if (lang->embedded_types) {
         type_scope_scan_pieces(&b, def->embedded_types, false);
     }
+    if (def->base_args) {
+        type_scope_names(lang, def->base_args, type_scope_on_name, &b);
+    }
     if (b.len > 0 && !b.failed) {
         def->type_scope = cbm_arena_strndup(arena, b.buf, b.len);
     }

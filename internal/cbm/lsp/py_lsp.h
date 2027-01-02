@@ -329,6 +329,8 @@ void cbm_py_base_index_free(CBMPyBaseIndex *ix);
 CBMPyBaseBinding cbm_py_base_binding_ix(const CBMPyBaseIndex *ix, const CBMDefinition *d,
                                         const char *bname, const CBMPyNamespaceFact **import);
 const char *cbm_py_typing_spelling_ix(const CBMPyBaseIndex *ix, const char *spelling);
+/* Whether `name` is one of the '|'-joined names. */
+bool cbm_type_param_listed(const char *names, const char *name);
 /* The module-level definitions of `name`, by line (file order on a tie). */
 int cbm_py_base_index_module_defs(const CBMPyBaseIndex *ix, const char *name,
                                   const CBMDefinition *const **out);

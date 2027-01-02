@@ -22,6 +22,7 @@
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
 #include "foundation/constants.h"
+#include "foundation/dyn_array.h"
 #include "foundation/hash_table.h"
 #include "foundation/log.h"
 #include "foundation/mem_core.h"
@@ -1844,6 +1845,36 @@ static char *relative_module_qn(const cbm_pipeline_ctx_t *ctx, const char *modul
                  : cbm_pipeline_fqn_folder(ctx->project_name, resolved);
 }
 
+static size_t python_package_path(const cbm_python_packages_t *packages, const char *source_rel,
+                                  const char *module_path, char *path, size_t cap);
+
+/* An absolute Python import of a package of the run: the package's directory
+ * takes the place of its name, so `app.db` is read below src/ or a service's
+ * directory as it is at the repository root. The name a pyproject.toml gives
+ * the project says nothing about it. NULL when no package has the name, and
+ * for a module at the root (utils.py before tests/utils/). */
+static char *python_package_module_qn(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
+                                      const char *module_path) {
+    const char *slash = source_rel ? strrchr(source_rel, '/') : NULL;
+    const char *base = slash ? slash + SKIP_ONE : source_rel;
+    char path[PKGMAP_PATH_BUF];
+    if (!base || cbm_language_for_filename(base) != CBM_LANG_PYTHON ||
+        python_package_path(ctx->python_packages, source_rel, module_path, path, sizeof(path)) ==
+            0) {
+        return NULL;
+    }
+    char root[PKGMAP_PATH_BUF];
+    snprintf(root, sizeof(root), "%.*s", (int)strcspn(module_path, "./ "), module_path);
+    char *root_qn = cbm_pipeline_fqn_folder(ctx->project_name, root);
+    const cbm_gbuf_node_t *at_root =
+        ctx->gbuf && root_qn ? cbm_gbuf_find_named_by_qn(ctx->gbuf, root_qn) : NULL;
+    safe_free(root_qn);
+    if (at_root && at_root->label && strcmp(at_root->label, "Module") == 0) {
+        return NULL;
+    }
+    return cbm_pipeline_fqn_module(ctx->project_name, path);
+}
+
 char *cbm_pipeline_resolve_module(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
                                   const char *module_path) {
     if (!ctx || !module_path) {
@@ -1871,6 +1902,11 @@ char *cbm_pipeline_resolve_module(const cbm_pipeline_ctx_t *ctx, const char *sou
                 return qn;
             }
         }
+    }
+
+    char *python_qn = python_package_module_qn(ctx, source_rel, module_path);
+    if (python_qn) {
+        return python_qn;
     }
 
     /* 2. No pkgmap → fall through immediately */
@@ -2008,10 +2044,11 @@ static int import_shared_dirs(const char *a, const char *b) {
  * qualified name first (stable and route-independent). A VB6 `Implements
  * IFoo` names a class by its bare name, and a project may hold two copies of
  * it (one per build tree): there the hit nearest the importing file (most
- * leading directories shared) comes first, then the smaller name (#2564). */
+ * leading directories shared) comes first, then the smaller name (#2564). So
+ * it is for Python: two services of one repository may hold the same package. */
 static bool import_hit_before(CBMLanguage language, const char *source_rel,
                               const cbm_gbuf_node_t *cand, const cbm_gbuf_node_t *best) {
-    if (language == CBM_LANG_VB6) {
+    if (language == CBM_LANG_VB6 || language == CBM_LANG_PYTHON) {
         int near_cand = import_shared_dirs(source_rel, cand->file_path);
         int near_best = import_shared_dirs(source_rel, best->file_path);
         if (near_cand != near_best) {
@@ -2277,7 +2314,9 @@ typedef struct {
 } py_package_t;
 
 struct cbm_python_packages {
-    py_package_t *items; /* top-level packages, by name, then by directory */
+    /* Top-level packages, by name, then by directory; also by their longer names
+     * (python_add_namespace_names). */
+    py_package_t *items;
     int count;
     CBMArena strings;
 };
@@ -2305,6 +2344,40 @@ static int py_package_dir_len(const char *rel_path) {
         return 0;
     }
     return rel_path[dir_len - 1] == '/' ? (int)dir_len - 1 : CBM_NOT_FOUND;
+}
+
+/* A directory without an __init__.py may still be a package (a namespace
+ * package): src/poetry/puzzle/__init__.py is `poetry.puzzle`. Each top-level
+ * package gets its longer names too, "poetry/puzzle" and "src/poetry/puzzle":
+ * an import that spells one of them means this package. */
+static void python_add_namespace_names(cbm_python_packages_t *t) {
+    int names = 0;
+    for (int i = 0; i < t->count; i++) {
+        for (const char *c = t->items[i].dir; *c; c++) {
+            names += *c == '/';
+        }
+    }
+    py_package_t *items =
+        names > 0 ? cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)(t->count + names) * sizeof(*items))
+                  : NULL;
+    if (!items) {
+        return;
+    }
+    int n = 0;
+    for (int i = 0; i < t->count; i++) {
+        const char *dir = t->items[i].dir;
+        for (const char *name = t->items[i].name;; name--) {
+            if (name == dir || name[-1] == '/') {
+                items[n++] = (py_package_t){.name = name, .dir = dir};
+            }
+            if (name == dir) {
+                break;
+            }
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, t->items);
+    t->items = items;
+    t->count = n;
 }
 
 cbm_python_packages_t *cbm_python_packages_new(const cbm_file_info_t *files, int count) {
@@ -2348,8 +2421,9 @@ cbm_python_packages_t *cbm_python_packages_new(const cbm_file_info_t *files, int
     }
     cbm_free(CBM_MEM_CLASS_OTHER, all);
     t->items = top;
+    python_add_namespace_names(t);
     if (t->count > 1) {
-        qsort(top, (size_t)t->count, sizeof(*top), py_package_cmp);
+        qsort(t->items, (size_t)t->count, sizeof(*t->items), py_package_cmp);
     }
     return t;
 }
@@ -2383,13 +2457,25 @@ static int py_package_lower_bound(const cbm_python_packages_t *t, const char *na
 /* The directory of the top-level package `name` an absolute import of
  * `source_rel` means: a package whose parent directory is no package itself, so
  * that the parent is a source root (the repository root, src/, lib/, a
- * service's own directory). Of several the one nearest to the importing file,
- * which shares the most leading directories with it; NULL when two are equally
- * near. */
+ * service's own directory). Of several the one the importing file lies in, then
+ * the one nearest to it, which shares the most leading directories with it; NULL
+ * when two are equally near. */
 static const char *python_top_package(const cbm_python_packages_t *t, const char *source_rel,
                                       const char *name) {
     const char *slash = strrchr(source_rel, '/');
     size_t len = slash ? (size_t)(slash - source_rel) + 1 : 0;
+    /* tests/test_a.py means its own tests/, not a tests/fixtures/app/tests/ */
+    for (size_t at = len; at > 0; at--) {
+        if (source_rel[at - 1] != '/') {
+            continue;
+        }
+        int own = py_package_lower_bound(t, name, source_rel, at - 1);
+        if (own < t->count && strcmp(t->items[own].name, name) == 0 &&
+            strlen(t->items[own].dir) == at - 1 &&
+            strncmp(t->items[own].dir, source_rel, at - 1) == 0) {
+            return t->items[own].dir;
+        }
+    }
     for (;;) {
         /* the packages of the name below the first `len` bytes of the path */
         int at = py_package_lower_bound(t, name, source_rel, len);
@@ -2411,26 +2497,89 @@ static const char *python_top_package(const cbm_python_packages_t *t, const char
     }
 }
 
+/* Whether `name` is a module of the standard library (sys.stdlib_module_names of
+ * CPython 3.14 and the ones dropped since 3.8; not `test`, a usual name of a
+ * project's own package). */
+static bool python_is_stdlib_module(const char *name) {
+    static const char names[] =
+        " abc aifc annotationlib argparse array ast asynchat asyncio asyncore atexit audioop "
+        "base64 bdb binascii binhex bisect builtins bz2 cProfile calendar cgi cgitb chunk "
+        "cmath cmd code codecs codeop collections colorsys compileall compression concurrent "
+        "configparser contextlib contextvars copy copyreg crypt csv ctypes curses dataclasses "
+        "datetime dbm decimal difflib dis distutils doctest email encodings ensurepip enum "
+        "errno faulthandler fcntl filecmp fileinput fnmatch formatter fractions ftplib "
+        "functools gc genericpath getopt getpass gettext glob graphlib grp gzip hashlib heapq "
+        "hmac html http imaplib imghdr imp importlib inspect io ipaddress itertools json "
+        "keyword lib2to3 linecache locale logging lzma mailbox mailcap marshal math mimetypes "
+        "mmap modulefinder msilib msvcrt multiprocessing netrc nis nntplib nt ntpath "
+        "nturl2path numbers opcode operator optparse os ossaudiodev parser pathlib pdb pickle "
+        "pickletools pipes pkgutil platform plistlib poplib posix posixpath pprint profile "
+        "pstats pty pwd py_compile pyclbr pydoc pydoc_data pyexpat queue quopri random re "
+        "readline reprlib resource rlcompleter runpy sched secrets select selectors shelve "
+        "shlex shutil signal site smtpd smtplib sndhdr socket socketserver spwd sqlite3 "
+        "sre_compile sre_constants sre_parse ssl stat statistics string stringprep struct "
+        "subprocess sunau symbol symtable sys sysconfig syslog tabnanny tarfile telnetlib "
+        "tempfile termios textwrap threading time timeit tkinter token tokenize tomllib trace "
+        "traceback tracemalloc tty turtle types typing unicodedata unittest urllib uu uuid "
+        "venv warnings wave weakref webbrowser winreg winsound wsgiref xdrlib xml xmlrpc "
+        "zipapp zipfile zipimport zlib zoneinfo ";
+    size_t len = strlen(name);
+    for (const char *at = strstr(names, name); len > 0 && at; at = strstr(at + 1, name)) {
+        if (at > names && at[-1] == ' ' && at[len] == ' ') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* `module_path` with the directory of its top-level package in place of the
+ * package's name (python_top_package), into `path`. The shortest name that is a
+ * package's counts: `app`, else `app.db`, whose app/ has no __init__.py. Returns
+ * the length of the directory, 0 when there is no such package. */
+static size_t python_package_path(const cbm_python_packages_t *packages, const char *source_rel,
+                                  const char *module_path, char *path, size_t cap) {
+    char name[PKGMAP_PATH_BUF];
+    if (!packages || !source_rel || !module_path || module_path[0] == '.') {
+        return 0;
+    }
+    for (size_t len = 0; len < sizeof(name); len++) {
+        char c = module_path[len];
+        if (c != '\0' && c != '.' && c != '/' && c != ' ') {
+            name[len] = c;
+            continue;
+        }
+        name[len] = '\0';
+        const char *dir = len > 0 ? python_top_package(packages, source_rel, name) : NULL;
+        /* `import json` is the standard library's, though src/app/json is a
+         * package and src/app has no __init__.py. */
+        if (dir && strchr(dir, '/') && python_is_stdlib_module(name)) {
+            return 0;
+        }
+        if (dir) {
+            int n = snprintf(path, cap, "%s%s", dir, module_path + len);
+            return n >= 0 && (size_t)n < cap ? strlen(dir) : 0;
+        }
+        if (c == '\0' || c == ' ') {
+            return 0;
+        }
+        name[len] = '/';
+    }
+    return 0;
+}
+
 char *cbm_pipeline_python_import_qn(const cbm_python_packages_t *packages, const char *project,
                                     const char *source_rel, const char *module_path) {
-    char name[PKGMAP_PATH_BUF];
-    size_t top_len = module_path ? strcspn(module_path, ". ") : 0;
-    if (!packages || !project || !source_rel || top_len == 0 || top_len >= sizeof(name)) {
-        return NULL;
-    }
-    snprintf(name, sizeof(name), "%.*s", (int)top_len, module_path);
-    const char *dir = python_top_package(packages, source_rel, name);
-    if (!dir) {
-        return NULL;
-    }
-    const char *as = strstr(module_path, " as ");
-    size_t rest = (as ? (size_t)(as - module_path) : strlen(module_path)) - top_len;
     char path[PKGMAP_PATH_BUF];
-    int n = snprintf(path, sizeof(path), "%s%.*s", dir, (int)rest, module_path + top_len);
-    if (n < 0 || (size_t)n >= sizeof(path)) {
+    size_t dir_len =
+        project ? python_package_path(packages, source_rel, module_path, path, sizeof(path)) : 0;
+    if (dir_len == 0) {
         return NULL;
     }
-    for (char *c = path + strlen(dir); *c; c++) {
+    char *as = strstr(path + dir_len, " as ");
+    if (as) {
+        *as = '\0';
+    }
+    for (char *c = path + dir_len; *c; c++) {
         *c = *c == '.' ? '/' : *c;
     }
     return cbm_pipeline_fqn_folder(project, path);
@@ -2770,6 +2919,14 @@ static const cbm_gbuf_node_t *resolve_relative_file(const cbm_pipeline_ctx_t *ct
     return file && (!php_only || node_in_php_file(file)) ? file : NULL;
 }
 
+/* Whether `node` is a Python function or class. Found at a module's QN, it is one
+ * that shares the QN: `def layout` in pkg/__init__.py beside pkg/layout.py. */
+static bool python_def_at_module_qn(const cbm_gbuf_node_t *node) {
+    return (strcmp(node->label, "Function") == 0 || strcmp(node->label, "Class") == 0) &&
+           node->file_path &&
+           cbm_language_for_filename(path_basename(node->file_path)) == CBM_LANG_PYTHON;
+}
+
 /* Python/TS from-import of a member: module_path is often "pkg.mod.symbol"
  * while module resolution lands on the Module node "pkg.mod". Prefer the
  * member Function/Class when it exists — required for `from M import f as g`
@@ -2778,7 +2935,8 @@ static const cbm_gbuf_node_t *prefer_import_member(const cbm_pipeline_ctx_t *ctx
                                                    const CBMImport *imp,
                                                    const cbm_gbuf_node_t *target, bool php_only) {
     if (!target->label ||
-        (strcmp(target->label, "Module") != 0 && strcmp(target->label, "File") != 0)) {
+        (strcmp(target->label, "Module") != 0 && strcmp(target->label, "File") != 0 &&
+         !python_def_at_module_qn(target))) {
         return target;
     }
     char symbuf[256];
@@ -4383,6 +4541,12 @@ static const cbm_gbuf_node_t *resolve_import_after_path(
                         strcmp(cand->label, "Function") == 0) {
                         continue;
                     }
+                    /* A file does not import its own names: `from alembic.command
+                     * import upgrade` beside a `def upgrade`. */
+                    if (language == CBM_LANG_PYTHON && source_rel && cand->file_path &&
+                        strcmp(cand->file_path, source_rel) == 0) {
+                        continue;
+                    }
                     /* A Python def-local (#1548) is no importable name. */
                     if (import_candidate_is_python_local(ctx->gbuf, cand)) {
                         continue;
@@ -4711,6 +4875,122 @@ static void import_props_write(char *buf, size_t size, const CBMImport *imp, con
     (void)import_props_put(buf, cap, n, stand_in ? "\"," CBM_IMPORT_PROP_STAND_IN "}" : "\"}");
 }
 
+typedef struct {
+    int64_t source_id;
+    int64_t target_id; /* the package or module */
+    int64_t def_id;    /* what it hands on, 0: unknown */
+    const char *member;
+    const char *props; /* the edge's */
+} python_import_t;
+
+struct cbm_python_imports {
+    CBMArena arena;
+    CBM_DYN_ARRAY(python_import_t) items;
+    CBM_DYN_ARRAY(const cbm_gbuf_edge_t *) moved; /* the edges to take out */
+};
+
+cbm_python_imports_t *cbm_python_imports_new(void) {
+    cbm_python_imports_t *t = cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*t));
+    if (t) {
+        cbm_arena_init_lazy(&t->arena, CBM_SZ_4K);
+    }
+    return t;
+}
+
+void cbm_python_imports_free(cbm_python_imports_t *t) {
+    if (t) {
+        cbm_da_free(&t->items);
+        cbm_da_free(&t->moved);
+        cbm_arena_destroy(&t->arena);
+        cbm_free(CBM_MEM_CLASS_OTHER, t);
+    }
+}
+
+/* Whether `path` ends in its last segment twice: `from a.b import b` is a.b.b. */
+static bool last_segment_twice(const char *path) {
+    const char *last = import_last_segment(path);
+    size_t len = strlen(last);
+    return (size_t)(last - path) > len && strncmp(last - len - SKIP_ONE, last, len) == 0 &&
+           (last - len - SKIP_ONE == path || last[-(ptrdiff_t)len - PAIR_LEN] == '.');
+}
+
+/* Note an import of a name from a package or a module. `import a.b` leads to a.b
+ * itself: its last segment is no name in there. */
+static void python_import_note(cbm_python_imports_t *t, const char *rel, const CBMImport *imp,
+                               const cbm_gbuf_node_t *source, const cbm_gbuf_node_t *target,
+                               const char *props) {
+    if (!t || !target->label || !target->qualified_name ||
+        (strcmp(target->label, "Folder") != 0 && strcmp(target->label, "Module") != 0) ||
+        cbm_language_for_filename(path_basename(rel)) != CBM_LANG_PYTHON) {
+        return;
+    }
+    const char *member = import_last_segment(imp->module_path);
+    if (!member || !member[0] || strcmp(member, "*") == 0 ||
+        (strcmp(member, import_last_segment(target->qualified_name)) == 0 &&
+         (!last_segment_twice(imp->module_path) || last_segment_twice(target->qualified_name)))) {
+        return;
+    }
+    python_import_t one = {.source_id = source->id,
+                           .target_id = target->id,
+                           .member = cbm_arena_strdup(&t->arena, member),
+                           .props = cbm_arena_strdup(&t->arena, props)};
+    if (one.member && one.props) {
+        cbm_da_push(&t->items, one);
+    }
+}
+
+void cbm_python_imports_answer(const cbm_pipeline_ctx_t *ctx, const CBMTypeRegistry *reg) {
+    cbm_python_imports_t *t = ctx ? ctx->python_imports : NULL;
+    for (int i = 0; t && reg && i < t->items.count; i++) {
+        python_import_t *one = &t->items.items[i];
+        const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(ctx->gbuf, one->target_id);
+        if (!target) {
+            continue;
+        }
+        const char *qn = cbm_registry_lookup_export(reg, target->qualified_name, one->member);
+        if (!qn) { /* the package or module may define it itself */
+            qn = cbm_arena_sprintf(&t->arena, "%s.%s", target->qualified_name, one->member);
+        }
+        const cbm_gbuf_node_t *def = qn ? cbm_gbuf_find_named_by_qn(ctx->gbuf, qn) : NULL;
+        if (def && import_targetable_label(def->label) && strcmp(def->label, "Module") != 0 &&
+            strcmp(def->label, "File") != 0) {
+            one->def_id = def->id;
+        }
+    }
+}
+
+void cbm_python_imports_apply(const cbm_pipeline_ctx_t *ctx) {
+    cbm_python_imports_t *t = ctx->python_imports;
+    /* The notes have the order of a file's edges: each search goes on from the
+     * edge before. */
+    int at = 0;
+    for (int i = 0; t && i < t->items.count; i++) {
+        const python_import_t *one = &t->items.items[i];
+        const cbm_gbuf_edge_t **edges = NULL;
+        int count = 0;
+        if (one->def_id == 0 || cbm_gbuf_find_edges_by_source_type(
+                                    ctx->gbuf, one->source_id, "IMPORTS", &edges, &count) != 0) {
+            continue;
+        }
+        const cbm_gbuf_edge_t *old = NULL;
+        for (int k = 0; k < count && !old; k++, at++) {
+            at = at < count ? at : 0;
+            const cbm_gbuf_edge_t *e = edges[at];
+            old = e->target_id == one->target_id && e->properties_json &&
+                          strcmp(e->properties_json, one->props) == 0
+                      ? e
+                      : NULL;
+        }
+        if (old && cbm_gbuf_insert_edge(ctx->gbuf, one->source_id, one->def_id, "IMPORTS",
+                                        one->props) > 0) {
+            cbm_da_push(&t->moved, old);
+        }
+    }
+    if (t) {
+        (void)cbm_gbuf_delete_edges(ctx->gbuf, t->moved.items, t->moved.count);
+    }
+}
+
 void cbm_pipeline_insert_import_edge(const cbm_pipeline_ctx_t *ctx, const char *rel,
                                      const CBMImport *imp, const cbm_gbuf_node_t *source,
                                      const cbm_gbuf_node_t *target, struct CBMTsBarrels *barrels) {
@@ -4724,6 +5004,7 @@ void cbm_pipeline_insert_import_edge(const cbm_pipeline_ctx_t *ctx, const char *
     }
     /* Out of memory: the dependency alone, without its names. */
     cbm_gbuf_insert_edge(ctx->gbuf, source->id, target->id, "IMPORTS", props ? props : "{}");
+    python_import_note(ctx->python_imports, rel, imp, source, target, props ? props : "{}");
     if (props != small) {
         cbm_free(CBM_MEM_CLASS_OTHER, props);
     }

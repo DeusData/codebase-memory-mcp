@@ -418,6 +418,13 @@ typedef struct CBMDefTypeFacts {
     const char **mixins;
     const char *mixin_kinds;
     const char *member_rules;
+    /* Python class: what each base_classes entry has in brackets, as written,
+     * one line per entry ("" for a base without brackets): `class R(Base[Game],
+     * Mixin)` gives "Game\n". NULL when no base has any. */
+    const char *base_args;
+    /* Python class: its own list holds a `*Ts` or a `**P`, which type_params
+     * names like any other. */
+    bool variadic_params;
 } CBMDefTypeFacts;
 
 /* extra_props key of a generated member, one the compiler writes and the
@@ -1118,13 +1125,14 @@ typedef struct {
 
 /* Python: one annotated instance field of a class -- `x: T` or `x: T = v` in
  * the class body, `self.x: T = v` in __init__, or `self.x = p` where `p` is an
- * annotated __init__ parameter. Not a graph node: it only carries the field's
- * declared type to the cross-file LSP, so `obj.x.m()` on a class imported
- * from another file can be typed (#1277). */
+ * annotated __init__ parameter -- or, as "T()", one that `self.x = T()` in
+ * __init__ gives its value ("()": a value of unknown type). Not a graph node: it only carries the
+ * field's declared type to the cross-file LSP, so `obj.x.m()` on a class imported from another file
+ * can be typed (#1277). */
 typedef struct {
     const char *class_qn;   // QN of the owning class
     const char *field_name; // attribute name
-    const char *type_text;  // raw annotation text, resolved later per file
+    const char *type_text;  // raw annotation text or "T()", resolved later per file
 } CBMFieldType;
 
 // Rust: impl Trait for Struct
