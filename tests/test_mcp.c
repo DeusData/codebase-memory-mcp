@@ -3363,6 +3363,48 @@ TEST(tool_search_graph_invalid_in_degree) {
     PASS();
 }
 
+/* `query` ranks by text and applies label, file_pattern, kind and namespace.
+ * The other filters were dropped, and the unfiltered page read as the filtered
+ * one. A value that filters nothing is still accepted. */
+TEST(tool_search_graph_query_refuses_filters_it_does_not_apply) {
+    char tmp[256];
+    cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+    static const struct {
+        const char *args;
+        const char *named; /* the filters the refusal names, NULL for an answer */
+    } cases[] = {
+        {"\"name_pattern\":\"^Handle\"", "filter by name_pattern:"},
+        {"\"qn_pattern\":\"cmd\"", "filter by qn_pattern:"},
+        {"\"relationship\":\"CALLS\",\"min_degree\":1", "filter by relationship, min_degree:"},
+        {"\"max_degree\":0", "filter by max_degree:"},
+        {"\"exclude_entry_points\":true", "filter by exclude_entry_points:"},
+        {"\"name_pattern\":\"\",\"qn_pattern\":\"\",\"relationship\":\"\",\"min_degree\":0,"
+         "\"max_degree\":-1,\"exclude_entry_points\":false",
+         NULL},
+        {"\"label\":\"Function\",\"file_pattern\":\"*\",\"limit\":5", NULL},
+    };
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char args[CBM_SZ_512];
+        snprintf(args, sizeof(args), "{\"project\":\"test-project\",\"query\":\"Run\",%s}",
+                 cases[i].args);
+        char *response = cbm_mcp_handle_tool(srv, "search_graph", args);
+        bool refused = response && strstr(response, "\"isError\":true") != NULL;
+        bool as_expected = cases[i].named ? refused && strstr(response, cases[i].named)
+                                          : response && !refused && strstr(response, "bm25");
+        if (!as_expected) {
+            printf("  case %zu: %s\n", i, response ? response : "(null)");
+            ok = false;
+        }
+        free(response);
+    }
+    cbm_mcp_server_free(srv);
+    cleanup_snippet_dir(tmp);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 /* A real Function/name match can disappear under any additional structural
  * filter. The diagnostic must not turn that absence into a claim about the
  * label or spelling. Exercise the same graph through both response encodings. */
@@ -36618,6 +36660,7 @@ SUITE(mcp) {
     RUN_TEST(tool_search_graph_exclude_test_callers);
     RUN_TEST(tool_search_graph_empty_hint_describes_combined_filters_issue1366);
     RUN_TEST(tool_search_graph_invalid_in_degree);
+    RUN_TEST(tool_search_graph_query_refuses_filters_it_does_not_apply);
     RUN_TEST(tool_search_graph_semantic_only_skips_structural_results_issue1295);
     RUN_TEST(tool_search_graph_grouped_dotless_qn_round_trips);
     RUN_TEST(tool_swift_overload_presentation_issue2061);
