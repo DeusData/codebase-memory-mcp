@@ -19977,15 +19977,15 @@ static int count_edges_qn(cbm_store_t *s, const char *project, const char *edge_
                           const char *src_suffix, const char *tgt_suffix);
 
 TEST(pipeline_csharp_parallel_field_hint_requires_owner_segment) {
-    /* #1927, non-Go twin. Go no longer runs try_field_type_hint (e554a2ab),
-     * but every other language on the parallel path still does, and C# is the
-     * hint's intended consumer (it strips the _ / m_ field prefixes). C#
+    /* #1927, non-Go twin. Go does not take the receiver-name pick
+     * (cbm_registry_receiver_name_lang); C# is its intended consumer (the
+     * pick strips the _ / m_ field prefixes). C#
      * method names are PascalCase, so a one-letter receiver hints a letter
      * that every candidate QN already contains in the METHOD name: `w.Write()`
      * hints "W", and a raw substring test accepts "...FileStore.Write" and
      * "...Conn.Write" alike, whichever the registry lists first. The hint must
      * bind only a candidate whose OWNING segment equals the hinted type.
-     * >= 50 files forces pass_parallel.c, the only path with the hint. */
+     * >= 50 files forces pass_parallel.c. */
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_cs_fth_XXXXXX");
     if (!cbm_mkdtemp(tmp)) {
@@ -26468,11 +26468,11 @@ TEST(pipeline_rust_field_receiver_shapes_parallel) {
 }
 
 /* #3006: a multi-candidate Rust member call `pool.spawn()` whose receiver has
- * no type evidence is re-picked by the field-type hint: the receiver's name,
- * capitalized, names the owner (`Pool.spawn`). The parallel resolver always
- * ran that step; the sequential one did not, so the same call bound to a
- * same-named method of another type (`Handle.spawn`, a suffix_match guess)
- * depending only on the file count. Both routes now pick `Pool.spawn`.
+ * no type evidence goes to the owner its receiver's name, capitalized, names
+ * (`Pool.spawn`). With the step on the parallel route alone the same call
+ * bound to a same-named method of another type (`Handle.spawn`, a
+ * suffix_match guess)
+ * depending only on the file count. Both routes pick `Pool.spawn`.
  * `worker.spawn()` has no `Worker` owner among the candidates: the hint does
  * not fire, and neither route reports a field_type_hint edge for it.
  * pad_files > 0 forces the parallel resolver. */

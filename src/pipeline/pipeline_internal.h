@@ -445,22 +445,48 @@ bool cbm_registry_resolve_require_exports(const cbm_registry_t *r, const CBMCall
  * before the call (`gb` holds the candidates' lines), for Java and Kotlin a
  * member of the caller's class (cbm_registry_resolve_own_member) unless a row of
  * `result` ties the call to another class, otherwise
- * cbm_registry_resolve_call_scoped on the call's callee and enclosing scope.
- * `result` is the calling file's; NULL when it is not at hand. */
+ * cbm_registry_resolve_call_scoped on the call's callee and enclosing scope,
+ * followed by cbm_registry_receiver_name_pick. `result` is the calling file's;
+ * NULL when it is not at hand. */
 cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const cbm_gbuf_t *gb,
                                                  const CBMCall *call, const char *module_qn,
                                                  const char **import_map_keys,
                                                  const char **import_map_vals, int import_map_count,
                                                  CBMLanguage lang, const CBMFileResult *result,
                                                  bool caller_test);
-/* The field-type hint of both call resolvers: a member call `obj.m()` left with
- * several candidates re-picks the one whose owner segment is `obj` capitalized
- * (C# `_`/`m_` stripped) or its `I` interface, never the caller itself
- * (`source_id`). pass_parallel.c runs it for most languages, pass_calls.c for
- * Rust (#3006), so both routes make the same pick. */
-void cbm_pipeline_field_type_hint(const cbm_registry_t *r, const cbm_gbuf_t *gb,
-                                  cbm_resolution_t *res, const char *callee_name,
-                                  int64_t source_id);
+/* The languages whose member calls take the receiver-name pick below. Not Go,
+ * whose resolver knows the receivers and whose drop list refuses a guess by
+ * name; not OCaml or F#, where `IO.flush` names a module or a type and never a
+ * typed receiver; not VB6; not PHP, whose engine has the types of variables and
+ * properties. Both call resolvers and the receiver gates of the name chain,
+ * which leave a call to the pick, ask this. */
+bool cbm_registry_receiver_name_lang(CBMLanguage lang);
+/* A GUESS by the name of a variable, without any type evidence: `store.save()`
+ * is taken for the `save` of a type Store, `_repo.Find()` for the `Find` of Repo
+ * or IRepo. It runs only where the name chain's answer `res` was itself a choice
+ * among several same-named definitions, and replaces it (strategy
+ * field_type_hint) by the best of these, over all definitions of the name:
+ *   1. the owner has the receiver's name (Store, IStore, or what an import calls
+ *      Store) and the calling file sees it: by an import, or because it stands in
+ *      the file, or in the package where the language needs no import for that;
+ *      at last a class of the name beside something that is imported;
+ *   2. the owner's name ends with the receiver's (`store` and FileStore), and an
+ *      import names that class (for C#: its namespace). Standing in the same file
+ *      or package says nothing here: most such classes are another kind of the
+ *      thing. Only where imports name classes: not in Ruby or Objective-C;
+ *   3. the owner has the receiver's name and stands anywhere else.
+ * A receiver of one letter says too little for 2 and 3. Within a step the name
+ * chain's ranking decides (imports, test code, module path, callable, then the
+ * QN), so the order of registration does not. A test class is no owner for a
+ * caller outside tests. The calling definition is an owner like the others: when
+ * it ranks first the result names it, a self-call, for which the routes write no
+ * edge. Without any owner `res` is returned. Reads at most REG_MAX_CANDIDATES
+ * candidates, and the calling file of cbm_registry_caller_file_begin. */
+cbm_resolution_t cbm_registry_receiver_name_pick(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                                 cbm_resolution_t res, const char *callee_name,
+                                                 const char *module_qn, const char **import_keys,
+                                                 const char **import_vals, int import_count,
+                                                 CBMLanguage lang, bool caller_test);
 /* The test verdict of the code making a reference, by the same three rules the
  * registry ranks candidates with: the extractor's verdict stored on the
  * caller's node (cbm_node_is_test), the extractor's file rule
@@ -3139,8 +3165,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      member is a USAGE and no call (#3638) (c_lsp.c, rust_lsp.c,
  *      lsp_resolve.h). An index built before holds other edges for its
  *      unchanged files, so it rebuilds once on upgrade.
+ *  114: a member call left to a choice among same-named definitions goes to the
+ *      owner that the receiver's variable names (`store.save()` to Store.save, or
+ *      to an imported FileStore) on the sequential route as on the parallel one,
+ *      what the calling file sees first (registry.c, pass_calls.c). An index built
+ *      without this holds the other targets for its unchanged files, so it
+ *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 111 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 114 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

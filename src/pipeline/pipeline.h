@@ -481,8 +481,8 @@ cbm_resolution_t cbm_registry_resolve(const cbm_registry_t *r, const char *calle
 
 /* Cross-language veto for a CALLS resolution made by a caller written in
  * `caller_lang` (its file's detected language). True when `res` is a
- * name-only answer (qualified_suffix, unique_name, suffix_match, the
- * parallel field_type_hint re-pick, or same_module: two files of different
+ * name-only answer (qualified_suffix, unique_name, suffix_match,
+ * field_type_hint, or same_module: two files of different
  * languages with the same path stem share a module QN) whose target's recorded language the
  * caller cannot call (cbm_lang_resolution_compatible): a JS call must never
  * bind a Python symbol by spelling alone. Callers treat a vetoed answer as
@@ -652,8 +652,8 @@ const char *cbm_go_external_import_path(const char *package, const CBMImportArra
  * receiver the Go LSP could not type must not be bound by a receiver-blind
  * short-name strategy. Drops suffix_match / fuzzy always, and unique_name only
  * when its confidence is import-unreachability-penalized (the stdlib/vendor
- * hijack shape). field_type_hint is deliberately NOT dropped for Go — struct
- * fields carry declared types, so the hint is receiver-aware there. */
+ * hijack shape). field_type_hint, a guess by the receiver's name, is on the list
+ * too; the pick that makes it leaves Go out. */
 bool cbm_go_suppress_weak_method_match(bool is_go, bool is_method, const char *strategy,
                                        double confidence);
 

@@ -11,6 +11,7 @@
 #include "cbm.h"     /* cbm_extract_test_mark_typed_only */
 #include "sqlite3.h" /* the indexed graph, read back */
 #include "store/store.h"
+#include "lsp/lsp_work.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -2049,7 +2050,7 @@ TEST(name_guess_vetoed_across_languages) {
     ASSERT_FALSE(cbm_registry_name_guess_vetoed(r, CBM_LANG_JAVASCRIPT, &imp));
     imp.strategy = "lsp_generic_method";
     ASSERT_FALSE(cbm_registry_name_guess_vetoed(r, CBM_LANG_JAVASCRIPT, &imp));
-    /* The parallel field-type hint re-picks language-blind: vetoed too. */
+    /* The pick by the receiver's name is a guess by name: vetoed too. */
     imp.strategy = "field_type_hint";
     ASSERT_TRUE(cbm_registry_name_guess_vetoed(r, CBM_LANG_JAVASCRIPT, &imp));
     ASSERT_FALSE(cbm_registry_name_guess_vetoed(r, CBM_LANG_PYTHON, &imp));
@@ -2569,8 +2570,8 @@ TEST(registry_receiver_gate_runs_by_measured_language) {
 /* A chain rooted in a TYPE (`Future.exception`) in a file with imports: no
  * candidate is import-reachable, so the fallback ranks every candidate -- a
  * name-only guess that now passes the same type check as the other exits.
- * When some candidate's owner IS named, the pick is left alone for the
- * parallel resolver's field-type hint. */
+ * When some candidate's owner IS named, the answer is left alone for the
+ * pick by the receiver's name. */
 TEST(registry_receiver_gate_judges_type_roots_at_import_fallback) {
     cbm_registry_t *r = cbm_registry_new();
     const char *mod = "proj.finagle-core.src.main.scala.com.twitter.finagle.service";
@@ -7113,6 +7114,1301 @@ TEST(js_same_named_object_members_join_grows_linearly) {
     PASS();
 }
 
+/* ── A member call goes to the owner its receiver's variable names ────────
+ * cbm_registry_receiver_name_pick: `store.put()` with no type for `store` and
+ * several `put` in the project. It is a guess by the variable's name, and it is
+ * the same on the sequential and the parallel route. */
+
+typedef struct {
+    const char *rel;
+    const char *text;
+} rnp_file_t;
+
+enum { RNP_FILES = 6, RNP_LINE = 512 };
+
+typedef struct {
+    const char *name;
+    rnp_file_t files[RNP_FILES];
+    const char *caller; /* the calling definition's name */
+    const char *callee; /* the called name */
+    const char *want;   /* the end of the one target's QN; NULL: no edge. By the
+                         * pick, or " [strategy]" behind it says by what. */
+} rnp_shape_t;
+
+/* Parents first: tmb_write makes no folder. */
+static void rnp_write(const char *dir, const char *rel, const char *text) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s", dir, rel);
+    for (char *p = path + strlen(dir) + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            (void)cbm_mkdir(path);
+            *p = '/';
+        }
+    }
+    tmb_write(dir, rel, text);
+}
+
+/* The CALLS edges as "source|target|strategy" lines, sorted. */
+static char *rnp_graph(const char *db) {
+    sqlite3 *h = NULL;
+    sqlite3_stmt *st = NULL;
+    char *all = NULL;
+    if (sqlite3_open_v2(db, &h, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(h,
+                           "SELECT group_concat(x, char(10)) FROM (SELECT s.qualified_name || '|' "
+                           "|| t.qualified_name || '|' || ifnull(json_extract(e.properties, "
+                           "'$.strategy'), '') AS x FROM edges e JOIN nodes s ON s.id = "
+                           "e.source_id JOIN nodes t ON t.id = e.target_id WHERE e.type = 'CALLS' "
+                           "ORDER BY x)",
+                           -1, &st, NULL) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW) {
+        const char *text = (const char *)sqlite3_column_text(st, 0);
+        all = strdup(text ? text : "");
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(h);
+    return all;
+}
+
+/* Every CALLS edge from a definition named `caller` to one named `callee`, as
+ * "target [strategy] " in `out`. */
+static void rnp_targets(const char *db, const char *caller, const char *callee, char *out,
+                        size_t cap) {
+    sqlite3 *h = NULL;
+    sqlite3_stmt *st = NULL;
+    size_t len = 0;
+    out[0] = '\0';
+    if (sqlite3_open_v2(db, &h, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(h,
+                           "SELECT t.qualified_name || ' [' || ifnull(json_extract(e.properties, "
+                           "'$.strategy'), '') || '] ' FROM edges e JOIN nodes s ON s.id = "
+                           "e.source_id JOIN nodes t ON t.id = e.target_id WHERE e.type = 'CALLS' "
+                           "AND s.name = ?1 AND t.name = ?2 ORDER BY 1",
+                           -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, caller, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, callee, -1, SQLITE_STATIC);
+        while (sqlite3_step(st) == SQLITE_ROW && len < cap) {
+            len += (size_t)snprintf(out + len, cap - len, "%s",
+                                    (const char *)sqlite3_column_text(st, 0));
+        }
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(h);
+}
+
+/* The one edge that is wanted, or none when `want` is NULL. */
+static bool rnp_expect(const char *db, const rnp_shape_t *shape, const char *when) {
+    char got[RNP_LINE];
+    rnp_targets(db, shape->caller, shape->callee, got, sizeof(got));
+    bool ok = !shape->want && got[0] == '\0';
+    if (shape->want) {
+        char tail[RNP_LINE];
+        int n = snprintf(tail, sizeof(tail),
+                         strchr(shape->want, '[') ? "%s " : "%s [field_type_hint] ", shape->want);
+        size_t len = strlen(got);
+        const char *first = strstr(got, "] ");
+        ok = n > 0 && len >= (size_t)n && strcmp(got + len - (size_t)n, tail) == 0 &&
+             first == got + len - 2;
+    }
+    if (!ok) {
+        printf("\n  %s, %s: want %s, got '%s'", shape->name, when,
+               shape->want ? shape->want : "no edge", got);
+    }
+    return ok;
+}
+
+/* `shape` on both routes: the wanted edge, and the same CALLS on both. */
+static bool rnp_holds(const rnp_shape_t *shape) {
+    char dir[256];
+    if (!tmb_repo(dir, sizeof(dir), TMB_FILLER)) {
+        return false;
+    }
+    for (int i = 0; i < RNP_FILES && shape->files[i].rel; i++) {
+        rnp_write(dir, shape->files[i].rel, shape->files[i].text);
+    }
+    static const char *const workers[] = {"1", "4"};
+    static const char *const route[] = {"sequential", "parallel"};
+    char *graph[2] = {NULL, NULL};
+    bool ok = true;
+    for (int w = 0; w < 2; w++) {
+        char db[320];
+        snprintf(db, sizeof(db), "%s_%d.db", dir, w);
+        ok = tmb_index(dir, db, workers[w]) == 0 && ok;
+        ok = rnp_expect(db, shape, route[w]) && ok;
+        graph[w] = rnp_graph(db);
+        tmb_rm_db(db);
+    }
+    if (!graph[0] || !graph[1] || strcmp(graph[0], graph[1]) != 0) {
+        printf("\n  %s: the routes differ\n%s\n--\n%s", shape->name, graph[0] ? graph[0] : "",
+               graph[1] ? graph[1] : "");
+        ok = false;
+    }
+    free(graph[0]);
+    free(graph[1]);
+    th_rmtree(dir);
+    return ok;
+}
+
+/* One update of `dir` against a fresh full index of it: the same CALLS, and the
+ * wanted edge. */
+static bool rnp_update_is_full(const char *dir, const char *db, const rnp_shape_t *shape,
+                               const char *when, cbm_incremental_route_t want_route) {
+    char fresh[320];
+    snprintf(fresh, sizeof(fresh), "%s_fresh.db", dir);
+    bool ok = tmb_index(dir, db, "1") == 0;
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+    ok = tmb_index(dir, fresh, "1") == 0 && ok;
+    char *updated = rnp_graph(db);
+    char *built = rnp_graph(fresh);
+    if (!updated || !built || strcmp(updated, built) != 0) {
+        printf("\n  %s: update\n%s\n  full\n%s", when, updated ? updated : "", built ? built : "");
+        ok = false;
+    }
+    /* CBM_INCREMENTAL_ROUTE_NONE: any route */
+    if (want_route != CBM_INCREMENTAL_ROUTE_NONE && route != want_route) {
+        printf("\n  %s: route %d, want %d", when, (int)route, (int)want_route);
+        ok = false;
+    }
+    free(updated);
+    free(built);
+    tmb_rm_db(fresh);
+    return rnp_expect(db, shape, when) && ok;
+}
+
+/* `shape`, whose last file is the calling one, after a comment is added to that file. */
+static bool rnp_update_holds(const rnp_shape_t *shape) {
+    char dir[256];
+    char db[320];
+    char text[RNP_LINE];
+    if (!tmb_repo(dir, sizeof(dir), 0)) {
+        return false;
+    }
+    snprintf(db, sizeof(db), "%s.db", dir);
+    const rnp_file_t *caller = NULL;
+    for (int f = 0; f < RNP_FILES && shape->files[f].rel; f++) {
+        caller = &shape->files[f];
+        rnp_write(dir, caller->rel, caller->text);
+    }
+    bool ok = tmb_index(dir, db, "1") == 0 && rnp_expect(db, shape, "first index");
+    snprintf(text, sizeof(text), "%s// a comment\n", caller->text);
+    rnp_write(dir, caller->rel, text);
+    ok = rnp_update_is_full(dir, db, shape, "caller changed", CBM_INCREMENTAL_ROUTE_NONE) && ok;
+    tmb_rm_db(db);
+    th_rmtree(dir);
+    return ok;
+}
+
+static bool rnp_all_hold(const rnp_shape_t *shapes, size_t count) {
+    bool ok = true;
+    for (size_t i = 0; i < count; i++) {
+        ok = rnp_holds(&shapes[i]) && ok;
+    }
+    return ok;
+}
+
+/* One owner of the name beside an unrelated one, once per language. Archive is
+ * first in every order the name chain has. */
+TEST(receiver_name_picks_its_owner_on_both_routes) {
+    static const rnp_shape_t shapes[] = {
+        {"C#",
+         {{"Kit/Archive.cs", "namespace Kit {\n    public class Archive {\n"
+                             "        public void Put(int v) { }\n    }\n}\n"},
+          {"Kit/Store.cs", "namespace Kit {\n    public class Store {\n"
+                           "        public void Put(int v) { }\n    }\n}\n"},
+          {"App/Keeper.cs", "namespace App {\n    public class Keeper {\n"
+                            "        public void Keep() {\n"
+                            "            var store = Services.Resolve();\n"
+                            "            store.Put(2);\n        }\n    }\n}\n"}},
+         "Keep",
+         "Put",
+         ".Store.Put"},
+        {"C# field prefix",
+         {{"Kit/Archive.cs", "namespace Kit {\n    public class Archive {\n"
+                             "        public void Put(int v) { }\n    }\n}\n"},
+          {"Kit/Store.cs", "namespace Kit {\n    public class Store {\n"
+                           "        public void Put(int v) { }\n    }\n}\n"},
+          {"App/Keeper.cs", "namespace App {\n    public class Keeper {\n"
+                            "        public void Keep() {\n"
+                            "            var _store = Services.Resolve();\n"
+                            "            _store.Put(2);\n        }\n    }\n}\n"}},
+         "Keep",
+         "Put",
+         ".Store.Put"},
+        {"Kotlin",
+         {{"kit/Archive.kt", "package kit\n\nclass Archive {\n    fun put(v: Int) { }\n}\n"},
+          {"kit/Store.kt", "package kit\n\nclass Store {\n    fun put(v: Int) { }\n}\n"},
+          {"app/Keeper.kt", "package app\n\nclass Keeper {\n    fun keep() {\n"
+                            "        val store = resolveIt()\n        store.put(2)\n    }\n}\n"}},
+         "keep",
+         "put",
+         ".Store.put"},
+        {"Java",
+         {{"kit/Archive.java",
+           "package kit;\n\npublic class Archive {\n    public void put(int v) { }\n}\n"},
+          {"kit/Store.java",
+           "package kit;\n\npublic class Store {\n    public void put(int v) { }\n}\n"},
+          {"app/Keeper.java", "package app;\n\npublic class Keeper {\n    void keep() {\n"
+                              "        var store = Services.resolve();\n"
+                              "        store.put(2);\n    }\n}\n"}},
+         "keep",
+         "put",
+         ".Store.put"},
+        {"C++",
+         {{"kit/archive.cpp", "class Archive {\npublic:\n  void put(int v) { held = v; }\n"
+                              "  int held;\n};\n"},
+          {"kit/store.cpp", "class Store {\npublic:\n  void put(int v) { held = v; }\n"
+                            "  int held;\n};\n"},
+          {"app/keeper.cpp", "void keep() {\n  auto store = resolve_it();\n  store.put(2);\n}\n"}},
+         "keep",
+         "put",
+         ".Store.put"},
+        {"Scala",
+         {{"kit/Archive.scala", "package kit\n\nclass Archive {\n  def put(v: Int): Int = v\n}\n"},
+          {"kit/Store.scala", "package kit\n\nclass Store {\n  def put(v: Int): Int = v\n}\n"},
+          {"app/Keeper.scala", "package app\n\nclass Keeper {\n  def keep(): Unit = {\n"
+                               "    val store = resolveIt()\n    store.put(2)\n  }\n}\n"}},
+         "keep",
+         "put",
+         ".Store.put"},
+        {"Ruby",
+         {{"kit/archive.rb", "class Archive\n  def put(v)\n    v\n  end\nend\n"},
+          {"kit/store.rb", "class Store\n  def put(v)\n    v\n  end\nend\n"},
+          {"app/keeper.rb", "class Keeper\n  def keep(store)\n    store.put(2)\n  end\nend\n"}},
+         "keep",
+         "put",
+         ".Store.put"},
+        {"Rust",
+         {{"src/archive.rs", "pub struct Archive(pub u32);\n\nimpl Archive {\n"
+                             "    pub fn put(&self) -> u32 {\n        self.0\n    }\n}\n"},
+          {"src/store.rs", "pub struct Store(pub u32);\n\nimpl Store {\n"
+                           "    pub fn put(&self) -> u32 {\n        self.0\n    }\n}\n"},
+          {"src/lib.rs", "pub mod archive;\npub mod store;\n\n"
+                         "pub fn keep(make: fn() -> u32) -> u32 {\n"
+                         "    let call = |store| store.put();\n    call(make())\n}\n"}},
+         "keep",
+         "put",
+         ".Store.put"},
+        {"Groovy",
+         {{"kit/Archive.groovy", "package kit\n\nclass Archive {\n    def put(v) { v }\n}\n"},
+          {"kit/Store.groovy", "package kit\n\nclass Store {\n    def put(v) { v }\n}\n"},
+          {"app/Keeper.groovy", "package app\n\nclass Keeper {\n    def keep() {\n"
+                                "        def store = resolveIt()\n        store.put(2)\n"
+                                "    }\n}\n"}},
+         "keep",
+         "put",
+         ".Store.put"},
+    };
+    ASSERT_TRUE(rnp_all_hold(shapes, sizeof(shapes) / sizeof(shapes[0])));
+    PASS();
+}
+
+#define RNP_JAVA_STORE(pkg) \
+    "package " pkg ";\n\npublic class Store {\n    public void put(int v) { }\n}\n"
+#define RNP_JAVA_KEEPER(pkg, imports)                              \
+    "package " pkg ";\n\n" imports "public class Keeper {\n"       \
+    "    void keep() {\n        var store = Services.resolve();\n" \
+    "        store.put(2);\n    }\n}\n"
+#define RNP_CS_ISTORE \
+    "namespace Shop.Api {\n    public interface IStore {\n        void Put(int v);\n    }\n}\n"
+#define RNP_CS_STORE(ns)                             \
+    "namespace " ns " {\n    public class Store {\n" \
+    "        public void Put(int v) { }\n    }\n}\n"
+#define RNP_CS_KEEPER(head, ns)                                                          \
+    head "namespace " ns " {\n    public class Keeper {\n        public void Keep() {\n" \
+         "            var store = Services.Resolve();\n            store.Put(2);\n"      \
+         "        }\n    }\n}\n"
+
+/* Several owners of the name: the file's import decides, without one the
+ * nearer module path, and between two that are equal in both their paths. */
+TEST(receiver_name_ranks_several_owners) {
+    static const rnp_shape_t shapes[] = {
+        {"import over distance",
+         {{"near/a/Store.java", RNP_JAVA_STORE("a")},
+          {"far/z/Store.java", RNP_JAVA_STORE("z")},
+          {"near/a/Keeper.java", RNP_JAVA_KEEPER("a", "import z.Store;\n\n")}},
+         "keep",
+         "put",
+         ".far.z.Store.put"},
+        {"distance",
+         {{"biz/Store.java", RNP_JAVA_STORE("biz")},
+          {"portal/service/Store.java", RNP_JAVA_STORE("portal.service")},
+          {"portal/web/Keeper.java", RNP_JAVA_KEEPER("portal.web", "")}},
+         "keep",
+         "put",
+         ".portal.service.Store.put"},
+        {"two equal owners",
+         {{"biz/Store.java", RNP_JAVA_STORE("biz")},
+          {"portal/Store.java", RNP_JAVA_STORE("portal")},
+          {"web/Keeper.java", RNP_JAVA_KEEPER("web", "")}},
+         "keep",
+         "put",
+         ".biz.Store.put"},
+        {"two equal owners beside an unrelated one",
+         {{"biz/Store.java", RNP_JAVA_STORE("biz")},
+          {"portal/Store.java", RNP_JAVA_STORE("portal")},
+          {"web/Archive.java",
+           "package web;\n\npublic class Archive {\n    public void put(int v) { }\n}\n"},
+          {"web/Keeper.java", RNP_JAVA_KEEPER("web", "")}},
+         "keep",
+         "put",
+         ".biz.Store.put"},
+        {"class near, interface far",
+         {{"Api/IStore.cs", RNP_CS_ISTORE},
+          {"Impl/Store.cs", RNP_CS_STORE("Shop.Impl")},
+          {"Impl/Keeper.cs", RNP_CS_KEEPER("", "Shop.Impl.Use")}},
+         "Keep",
+         "Put",
+         ".Store.Put"},
+        {"interface near, class far",
+         {{"Api/IStore.cs", RNP_CS_ISTORE},
+          {"Impl/Store.cs", RNP_CS_STORE("Shop.Impl")},
+          {"Api/Keeper.cs", RNP_CS_KEEPER("", "Shop.Use")}},
+         "Keep",
+         "Put",
+         ".IStore.Put"},
+        {"interface and class equally far",
+         {{"Api/IStore.cs", RNP_CS_ISTORE},
+          {"Impl/Store.cs", RNP_CS_STORE("Shop.Impl")},
+          {"Web/Keeper.cs", RNP_CS_KEEPER("", "Shop.Web")}},
+         "Keep",
+         "Put",
+         ".Api.IStore.IStore.Put"},
+        {"an owner in a language the caller cannot call",
+         {{"biz/store.rb", "class Store\n  def put(v)\n    v\n  end\nend\n"},
+          {"portal/Store.java", RNP_JAVA_STORE("portal")},
+          {"web/Keeper.java", RNP_JAVA_KEEPER("web", "")}},
+         "keep",
+         "put",
+         ".portal.Store.put"},
+    };
+    ASSERT_TRUE(rnp_all_hold(shapes, sizeof(shapes) / sizeof(shapes[0])));
+    PASS();
+}
+
+#define RNP_KT(pkg, cls) "package " pkg "\n\nclass " cls " {\n    fun put(v: Int) { }\n}\n"
+#define RNP_KT_KEEPER(pkg, imports, recv)                              \
+    "package " pkg "\n\n" imports "class Keeper {\n    fun keep() {\n" \
+    "        val " recv " = resolveIt()\n        " recv ".put(2)\n    }\n}\n"
+#define RNP_JAVA(pkg, cls) \
+    "package " pkg ";\n\npublic class " cls " {\n    public void put(int v) { }\n}\n"
+#define RNP_CS(ns, cls)                                                                        \
+    "namespace " ns " {\n    public class " cls " {\n        public void Put(int v) { }\n    " \
+    "}\n}\n"
+#define RNP_CPP(cls) \
+    "#pragma once\nclass " cls " {\npublic:\n  void put(int v) { held = v; }\n  int held;\n};\n"
+#define RNP_CPP_KEEPER(includes) \
+    includes "\nvoid keep() {\n  auto store = resolve_it();\n  store.put(2);\n}\n"
+#define RNP_RS(cls)                                    \
+    "pub struct " cls "(pub u32);\n\nimpl " cls " {\n" \
+    "    pub fn put(&self) -> u32 {\n        self.0\n    }\n}\n"
+#define RNP_RS_KEEP                             \
+    "pub fn keep(make: fn() -> u32) -> u32 {\n" \
+    "    let call = |store| store.put();\n    call(make())\n}\n"
+
+/* An import that names a class whose words end with the receiver's goes before a
+ * class of the receiver's very name that the file does not see. Archive has the
+ * method as well and is no answer in any of them. */
+TEST(receiver_name_takes_the_imported_class_it_abbreviates) {
+    static const rnp_shape_t shapes[] = {
+        {"Kotlin",
+         {{"a/Archive.kt", RNP_KT("a", "Archive")},
+          {"b/Store.kt", RNP_KT("b", "Store")},
+          {"zz/FileStore.kt", RNP_KT("zz", "FileStore")},
+          {"c/Keeper.kt", RNP_KT_KEEPER("c", "import zz.FileStore\n\n", "store")}},
+         "keep",
+         "put",
+         ".FileStore.put"},
+        {"Scala",
+         {{"a/Archive.scala", "package a\n\nclass Archive {\n  def put(v: Int): Int = v\n}\n"},
+          {"b/Store.scala", "package b\n\nclass Store {\n  def put(v: Int): Int = v\n}\n"},
+          {"zz/FileStore.scala",
+           "package zz\n\nclass FileStore {\n  def put(v: Int): Int = v\n}\n"},
+          {"c/Keeper.scala", "package c\n\nimport zz.FileStore\n\nclass Keeper {\n"
+                             "  def keep(store: FileStore) = store.put(2)\n}\n"}},
+         "keep",
+         "put",
+         ".FileStore.put"},
+        {"Groovy",
+         {{"a/Archive.groovy", "package a\n\nclass Archive {\n    def put(v) { v }\n}\n"},
+          {"b/Store.groovy", "package b\n\nclass Store {\n    def put(v) { v }\n}\n"},
+          {"zz/FileStore.groovy", "package zz\n\nclass FileStore {\n    def put(v) { v }\n}\n"},
+          {"c/Keeper.groovy", "package c\n\nimport zz.FileStore\n\nclass Keeper {\n"
+                              "    def keep(FileStore store) { store.put(2) }\n}\n"}},
+         "keep",
+         "put",
+         ".FileStore.put"},
+        {"Java",
+         {{"a/Archive.java", RNP_JAVA("a", "Archive")},
+          {"b/Store.java", RNP_JAVA("b", "Store")},
+          {"zz/FileStore.java", RNP_JAVA("zz", "FileStore")},
+          {"c/Keeper.java", RNP_JAVA_KEEPER("c", "import zz.FileStore;\n\n")}},
+         "keep",
+         "put",
+         ".FileStore.put"},
+        {"C#",
+         {{"A/Archive.cs", RNP_CS("A", "Archive")},
+          {"B/Store.cs", RNP_CS("B", "Store")},
+          {"Zz/FileStore.cs", RNP_CS("Zz", "FileStore")},
+          {"C/Keeper.cs", RNP_CS_KEEPER("using Zz;\n", "C")}},
+         "Keep",
+         "Put",
+         ".FileStore.Put"},
+        {"C++",
+         {{"a/archive.h", RNP_CPP("Archive")},
+          {"zed/store.h", RNP_CPP("Store")},
+          {"kit/file_store.h", RNP_CPP("FileStore")},
+          {"app/keeper.cpp", RNP_CPP_KEEPER("#include \"kit/file_store.h\"\n")}},
+         "keep",
+         "put",
+         ".FileStore.put"},
+        {"Rust",
+         {{"src/archive.rs", RNP_RS("Archive")},
+          {"src/b.rs", RNP_RS("Store")},
+          {"src/zz.rs", RNP_RS("FileStore")},
+          {"src/lib.rs", "pub mod archive;\npub mod b;\npub mod keeper;\npub mod zz;\n"},
+          {"src/keeper.rs", "use crate::zz::FileStore;\n\n" RNP_RS_KEEP}},
+         "keep",
+         "put",
+         ".FileStore.put"},
+        {"Java, two classes of the name",
+         {{"a/Archive.java", RNP_JAVA("a", "Archive")},
+          {"c/old/FileStore.java", RNP_JAVA("c.old", "FileStore")},
+          {"zz/FileStore.java", RNP_JAVA("zz", "FileStore")},
+          {"c/Keeper.java", RNP_JAVA_KEEPER("c", "import zz.FileStore;\n\n")}},
+         "keep",
+         "put",
+         ".zz.FileStore.put"},
+        {"Kotlin, two letters",
+         {{"a/Archive.kt", RNP_KT("a", "Archive")},
+          {"b/Db.kt", RNP_KT("b", "Db")},
+          {"zz/AppDb.kt", RNP_KT("zz", "AppDb")},
+          {"c/Keeper.kt", RNP_KT_KEEPER("c", "import zz.AppDb\n\n", "db")}},
+         "keep",
+         "put",
+         ".AppDb.put"},
+    };
+    ASSERT_TRUE(rnp_all_hold(shapes, sizeof(shapes) / sizeof(shapes[0])));
+    PASS();
+}
+
+/* A class of the receiver's very name goes first where the file sees it: by an
+ * import, in the file, or where the language reads the whole package. */
+TEST(receiver_name_takes_its_own_class_where_the_file_sees_it) {
+    static const rnp_shape_t shapes[] = {
+        {"both imported",
+         {{"a/Archive.java", RNP_JAVA("a", "Archive")},
+          {"b/Store.java", RNP_JAVA("b", "Store")},
+          {"a/FileStore.java", RNP_JAVA("a", "FileStore")},
+          {"c/Keeper.java", RNP_JAVA_KEEPER("c", "import a.FileStore;\nimport b.Store;\n\n")}},
+         "keep",
+         "put",
+         ".b.Store.put"},
+        {"Java, own package",
+         {{"a/Archive.java", RNP_JAVA("a", "Archive")},
+          {"c/Store.java", RNP_JAVA("c", "Store")},
+          {"zz/FileStore.java", RNP_JAVA("zz", "FileStore")},
+          {"c/Keeper.java", RNP_JAVA_KEEPER("c", "import zz.FileStore;\n\n")}},
+         "keep",
+         "put",
+         ".c.Store.put"},
+        {"Kotlin, own file",
+         {{"a/Archive.kt", RNP_KT("a", "Archive")},
+          {"zz/FileStore.kt", RNP_KT("zz", "FileStore")},
+          {"c/Keeper.kt",
+           RNP_KT_KEEPER("c", "import zz.FileStore\n\n", "store") "\nclass Store {\n"
+                                                                  "    fun put(v: Int) { }\n}\n"}},
+         "keep",
+         "put",
+         ".c.Keeper.Store.put"},
+        {"C#, enclosing namespace",
+         {{"A/Archive.cs", RNP_CS("A", "Archive")},
+          {"Shop/Store.cs", RNP_CS("Shop", "Store")},
+          {"Zz/FileStore.cs", RNP_CS("Zz", "FileStore")},
+          {"Shop/Web/Keeper.cs", RNP_CS_KEEPER("using Zz;\n", "Shop.Web")}},
+         "Keep",
+         "Put",
+         ".Shop.Store.Store.Put"},
+        {"Rust, own module",
+         {{"src/archive.rs", RNP_RS("Archive")},
+          {"src/zz.rs", RNP_RS("FileStore")},
+          {"src/lib.rs", "pub mod archive;\npub mod keeper;\npub mod zz;\n"},
+          {"src/keeper.rs", "use crate::zz::FileStore;\n\n" RNP_RS("Store") "\n" RNP_RS_KEEP}},
+         "keep",
+         "put",
+         ".keeper.Store.put"},
+        {"Ruby, a require names a file",
+         {{"lib/archive.rb", "class Archive\n  def put(v)\n    v\n  end\nend\n"},
+          {"lib/store.rb", "class Store\n  def put(v)\n    v\n  end\nend\n"},
+          {"lib/zz/file_store.rb", "class FileStore\n  def put(v)\n    v\n  end\nend\n"},
+          {"lib/keeper.rb", "require_relative 'zz/file_store'\n\nclass Keeper\n"
+                            "  def keep(store)\n    store.put(1)\n  end\nend\n"}},
+         "keep",
+         "put",
+         ".lib.store.Store.put"},
+        {"Java, import of the whole package",
+         {{"a/Archive.java", RNP_JAVA("a", "Archive")},
+          {"c/old/Store.java", RNP_JAVA("c.old", "Store")},
+          {"z/Store.java", RNP_JAVA("z", "Store")},
+          {"c/Keeper.java", RNP_JAVA_KEEPER("c", "import z.*;\n\n")}},
+         "keep",
+         "put",
+         ".z.Store.put"},
+        {"a Kotlin file called differently from its class",
+         {{"aa/Archive.kt", RNP_KT("aa", "Archive")},
+          {"kit/Model.kt", RNP_KT("kit", "Store")},
+          {"web/Store.kt", RNP_KT("web", "Store")},
+          {"web/Keeper.kt", RNP_KT_KEEPER("web", "import kit.Store\n\n", "store")}},
+         "keep",
+         "put",
+         ".kit.Model.Store.put"},
+        {"an include reaches its header, not the folder called like it",
+         {{"kit/archive.h", RNP_CPP("Archive")},
+          {"kit/store.h", RNP_CPP("Store")},
+          {"kit/store/Base.h", RNP_CPP("Store")},
+          {"app/keeper.cpp", RNP_CPP_KEEPER("#include \"../kit/store.h\"\n")}},
+         "keep",
+         "put",
+         ".kit.store.Store.put"},
+        {"an include reaches the source of its header",
+         {{"include/store.h", "#pragma once\nclass Store {\npublic:\n  void put(int v);\n"
+                              "  int held;\n};\n"},
+          {"src/store.cpp", "#include \"../include/store.h\"\n\n"
+                            "void Store::put(int v) { held = v; }\n"},
+          {"app/archive.h", RNP_CPP("Archive")},
+          {"app/old/store.cpp", RNP_CPP("FileStore") "\n"},
+          {"app/file_store.h", RNP_CPP("FileStore")},
+          {"app/keeper.cpp", RNP_CPP_KEEPER("#include \"../include/store.h\"\n"
+                                            "#include \"file_store.h\"\n")}},
+         "keep",
+         "put",
+         ".src.store.Store.put"},
+    };
+    ASSERT_TRUE(rnp_all_hold(shapes, sizeof(shapes) / sizeof(shapes[0])));
+    PASS();
+}
+
+#define RNP_SCALA(pkg, cls) "package " pkg "\n\nclass " cls " {\n  def put(v: Int): Int = v\n}\n"
+#define RNP_SCALA_KEEPER(pkg, imports) \
+    "package " pkg "\n\n" imports "class Keeper {\n  def keep(store: Lib) = store.put(2)\n}\n"
+#define RNP_GROOVY(pkg, cls) "package " pkg "\n\nclass " cls " {\n    def put(v) { v }\n}\n"
+#define RNP_GROOVY_KEEPER(pkg, imports) \
+    "package " pkg "\n\n" imports "class Keeper {\n    def keep(store) { store.put(2) }\n}\n"
+
+/* What a file sees besides the classes that its imports name: a whole package, and its
+ * own package in every source tree. Each import answers for itself. The calling file
+ * comes last. */
+static const rnp_shape_t rnp_seen[] = {
+    {"Java, the package by a wildcard",
+     {{"src/a/Archive.java", RNP_JAVA("a", "Archive")},
+      {"src/bay/Alpha.java", RNP_JAVA("bay", "Alpha")},
+      {"src/bay/Store.java", RNP_JAVA("bay", "Store")},
+      {"src/zz/FileStore.java", RNP_JAVA("zz", "FileStore")},
+      {"src/c/Keeper.java", RNP_JAVA_KEEPER("c", "import bay.*;\nimport zz.FileStore;\n\n")}},
+     "keep",
+     "put",
+     ".bay.Store.put"},
+    {"Kotlin, the package by a wildcard",
+     {{"src/a/Archive.kt", RNP_KT("a", "Archive")},
+      {"src/bay/Alpha.kt", RNP_KT("bay", "Alpha")},
+      {"src/bay/Store.kt", RNP_KT("bay", "Store")},
+      {"src/zz/FileStore.kt", RNP_KT("zz", "FileStore")},
+      {"src/c/Keeper.kt", RNP_KT_KEEPER("c", "import bay.*\nimport zz.FileStore\n\n", "store")}},
+     "keep",
+     "put",
+     ".bay.Store.Store.put"},
+    {"Scala, the package by a wildcard",
+     {{"src/a/Archive.scala", RNP_SCALA("a", "Archive")},
+      {"src/bay/Alpha.scala", RNP_SCALA("bay", "Alpha")},
+      {"src/bay/Store.scala", RNP_SCALA("bay", "Store")},
+      {"src/zz/FileStore.scala", RNP_SCALA("zz", "FileStore")},
+      {"src/c/Keeper.scala", RNP_SCALA_KEEPER("c", "import bay._\nimport zz.FileStore\n\n")}},
+     "keep",
+     "put",
+     ".bay.Store.Store.put"},
+    {"Groovy, the package by a wildcard",
+     {{"a/Archive.groovy", RNP_GROOVY("a", "Archive")},
+      {"bay/Store.groovy", RNP_GROOVY("bay", "Store")},
+      {"zz/FileStore.groovy", RNP_GROOVY("zz", "FileStore")},
+      {"c/Keeper.groovy", RNP_GROOVY_KEEPER("c", "import bay.*\nimport zz.FileStore\n\n")}},
+     "keep",
+     "put",
+     ".bay.Store.Store.put"},
+    {"Rust, the module by a wildcard",
+     {{"Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"},
+      {"src/archive.rs", RNP_RS("Archive")},
+      {"src/b.rs", RNP_RS("Store")},
+      {"src/zz.rs", RNP_RS("FileStore")},
+      {"src/lib.rs", "pub mod archive;\npub mod b;\npub mod keeper;\npub mod zz;\n"},
+      {"src/keeper.rs", "use crate::b::*;\nuse crate::zz::FileStore;\n\n" RNP_RS_KEEP}},
+     "keep",
+     "put",
+     ".b.Store.put"},
+    {"Rust, a class under another path",
+     {{"Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"},
+      {"src/archive.rs", RNP_RS("Archive")},
+      {"src/b.rs", RNP_RS("Store")},
+      {"src/zz.rs", RNP_RS("FileStore")},
+      {"src/lib.rs", "pub mod archive;\nmod b;\npub mod keeper;\npub mod zz;\npub use b::Store;\n"},
+      {"src/keeper.rs", "use crate::zz::FileStore;\nuse crate::Store;\n\n" RNP_RS_KEEP}},
+     "keep",
+     "put",
+     ".b.Store.put"},
+    {"Java, a class inside a class of the package",
+     {{"a/Archive.java", RNP_JAVA("a", "Archive")},
+      {"bay/Store.java", RNP_JAVA("bay", "Store")},
+      {"c/Aside.java", "package c;\n\npublic class Aside {\n    static class Store {\n"
+                       "        void put(int v) { }\n    }\n}\n"},
+      {"c/Keeper.java", RNP_JAVA_KEEPER("c", "import bay.*;\n\n")}},
+     "keep",
+     "put",
+     ".bay.Store.put"},
+    {"Java, one import ends beside the class and another names it",
+     {{"aa/Archive.java", RNP_JAVA("aa", "Archive")},
+      {"core/dom/Store.java", RNP_JAVA("core.dom", "Store")},
+      {"web/util/Store.java", RNP_JAVA("web.util", "Store")},
+      {"web/util/Helper.java", RNP_JAVA("web.util", "Helper")},
+      {"web/ui/Keeper.java",
+       RNP_JAVA_KEEPER("web.ui", "import web.util.*;\nimport core.dom.Store;\n\n")}},
+     "keep",
+     "put",
+     ".core.dom.Store.put"},
+    {"Kotlin, one import ends beside the class and another names it",
+     {{"aa/Archive.kt", RNP_KT("aa", "Archive")},
+      {"core/dom/Store.kt", RNP_KT("core.dom", "Store")},
+      {"web/util/Store.kt", RNP_KT("web.util", "Store")},
+      {"web/util/Helper.kt", RNP_KT("web.util", "Helper")},
+      {"web/ui/Keeper.kt",
+       RNP_KT_KEEPER("web.ui", "import web.util.Helper\nimport core.dom.Store\n\n", "store")}},
+     "keep",
+     "put",
+     ".core.dom.Store.Store.put"},
+    {"Java, the tests of a package",
+     {{"src/main/java/a/Archive.java", RNP_JAVA("a", "Archive")},
+      {"src/main/java/app/Store.java", RNP_JAVA("app", "Store")},
+      {"src/main/java/zz/FileStore.java", RNP_JAVA("zz", "FileStore")},
+      {"src/test/java/app/Keeper.java", RNP_JAVA_KEEPER("app", "import zz.FileStore;\n\n")}},
+     "keep",
+     "put",
+     ".app.Store.put"},
+    {"Kotlin, the package in another module",
+     {{"kit/src/main/kotlin/a/Archive.kt", RNP_KT("a", "Archive")},
+      {"kit/src/main/kotlin/app/Store.kt", RNP_KT("app", "Store")},
+      {"kit/src/main/kotlin/zz/FileStore.kt", RNP_KT("zz", "FileStore")},
+      {"web/src/main/kotlin/app/Keeper.kt",
+       RNP_KT_KEEPER("app", "import zz.FileStore\n\n", "store")}},
+     "keep",
+     "put",
+     ".app.Store.Store.put"},
+};
+enum { RNP_SEEN = (int)(sizeof(rnp_seen) / sizeof(rnp_seen[0])) };
+
+TEST(receiver_name_takes_what_the_file_sees_first) {
+    ASSERT_TRUE(rnp_all_hold(rnp_seen, RNP_SEEN));
+    PASS();
+}
+
+/* `import zz.DiskSink as Store`: in that file Store is DiskSink. */
+TEST(receiver_name_follows_an_alias_of_the_import) {
+    static const rnp_shape_t shapes[] = {
+        {"Kotlin alias",
+         {{"src/a/Archive.kt", RNP_KT("a", "Archive")},
+          {"src/b/Store.kt", RNP_KT("b", "Store")},
+          {"src/zz/DiskSink.kt", RNP_KT("zz", "DiskSink")},
+          {"src/c/Keeper.kt", RNP_KT_KEEPER("c", "import zz.DiskSink as Store\n\n", "store")}},
+         "keep",
+         "put",
+         ".DiskSink.put"},
+        {"Rust alias",
+         {{"src/archive.rs", RNP_RS("Archive")},
+          {"src/b.rs", RNP_RS("Store")},
+          {"src/zz.rs", RNP_RS("DiskSink")},
+          {"src/lib.rs", "pub mod archive;\npub mod b;\npub mod keeper;\npub mod zz;\n"},
+          {"src/keeper.rs", "use crate::zz::DiskSink as Store;\n\n" RNP_RS_KEEP}},
+         "keep",
+         "put",
+         ".DiskSink.put"},
+    };
+    ASSERT_TRUE(rnp_all_hold(shapes, sizeof(shapes) / sizeof(shapes[0])));
+    PASS();
+}
+
+/* What an import does not say: nothing about the other classes of its file,
+ * nothing about a name that only starts like the class or is longer than it, and
+ * nothing about a receiver of one letter or one that is a type itself. */
+TEST(receiver_name_reads_no_more_into_an_import) {
+    static const rnp_shape_t shapes[] = {
+        {"another class of the imported file",
+         {{"a/Archive.kt", RNP_KT("a", "Archive")},
+          {"b/Store.kt", RNP_KT("b", "Store")},
+          {"zz/Opener.kt", "package zz\n\nclass Opener {\n    fun open(): Int = 1\n}\n\n"
+                           "class FileStore {\n    fun put(v: Int) { }\n}\n"},
+          {"c/Keeper.kt", RNP_KT_KEEPER("c", "import zz.Opener\n\n", "store")}},
+         "keep",
+         "put",
+         ".b.Store.Store.put"},
+        {"a class whose name starts like the receiver",
+         {{"a/Archive.kt", RNP_KT("a", "Archive")},
+          {"b/Index.kt", RNP_KT("b", "Index")},
+          {"zz/IndexScheduler.kt", RNP_KT("zz", "IndexScheduler")},
+          {"c/Keeper.kt", RNP_KT_KEEPER("c", "import zz.IndexScheduler\n\n", "index")}},
+         "keep",
+         "put",
+         ".b.Index.Index.put"},
+        {"a receiver longer than the class",
+         {{"a/Archive.kt", RNP_KT("a", "Archive")},
+          {"b/Service.kt", RNP_KT("b", "Service")},
+          {"zz/Queue.kt", RNP_KT("zz", "Queue")},
+          {"c/Keeper.kt", RNP_KT_KEEPER("c", "import zz.Queue\n\n", "userService")}},
+         "keep",
+         "put",
+         ".Queue.put [suffix_match]"},
+        {"a type as the receiver",
+         {{"a/Archive.kt", RNP_KT("a", "Archive")},
+          {"b/Store.kt", RNP_KT("b", "Ledger")},
+          {"zz/FileStore.kt", RNP_KT("zz", "FileStore")},
+          {"c/Keeper.kt", "package c\n\nimport zz.FileStore\n\nclass Keeper {\n"
+                          "    fun keep() {\n        Store.put(2)\n    }\n}\n"}},
+         "keep",
+         "put",
+         ".FileStore.put [suffix_match]"},
+        {"an Objective-C header of another class",
+         {{"a/Archive.m", "@implementation Archive\n- (void)put:(int)v { }\n@end\n"},
+          {"b/Store.m", "@implementation Store\n- (void)put:(int)v { }\n@end\n"},
+          {"b/FileStore.h", "@interface FileStore : NSObject\n- (void)put:(int)v;\n@end\n"},
+          {"b/FileStore.m", "#import \"FileStore.h\"\n@implementation FileStore\n"
+                            "- (void)put:(int)v { }\n@end\n"},
+          {"b/Keeper.m", "#import \"FileStore.h\"\n@implementation Keeper\n"
+                         "- (void)keep { id store = [Lib resolve]; [store put:2]; }\n@end\n"}},
+         "keep",
+         "put",
+         ".b.Store.Store.put"},
+        {"a receiver of one letter",
+         {{"a/T.kt", RNP_KT("a", "T")},
+          {"b/Big.kt", RNP_KT("b", "Big")},
+          {"c/Keeper.kt", RNP_KT_KEEPER("c", "import b.Big\n\n", "t")}},
+         "keep",
+         "put",
+         ".b.Big.Big.put [suffix_match]"},
+    };
+    ASSERT_TRUE(rnp_all_hold(shapes, sizeof(shapes) / sizeof(shapes[0])));
+    PASS();
+}
+
+/* A method of a `.m` file is a target by the receiver's name on both routes, without a
+ * type and with one that two files implement. */
+TEST(receiver_name_of_an_objective_c_message) {
+    static const rnp_shape_t shapes[] = {
+        {"no type",
+         {{"a/Archive.m", "@implementation Archive\n- (void)put:(int)v { }\n@end\n"},
+          {"b/Store.h", "@interface Store\n- (void)put:(int)v;\n@end\n"},
+          {"b/Store.m", "@implementation Store\n- (void)put:(int)v { }\n@end\n"},
+          {"c/Keeper.m", "#import \"../b/Store.h\"\n@implementation Keeper\n"
+                         "- (void)keep { id store = [Lib resolve]; [store put:2]; }\n@end\n"}},
+         "keep",
+         "put",
+         ".b.Store.Store.put"},
+        {"a type that two files implement",
+         {{"a/Archive.m", "@implementation Archive\n- (void)put:(int)v { }\n@end\n"},
+          {"b/Store.h", "@interface Store : NSObject\n- (void)put:(int)v;\n@end\n"},
+          {"b/Store.m", "#import \"Store.h\"\n@implementation Store\n"
+                        "- (void)put:(int)v { }\n@end\n"},
+          {"q/Store.m", "@implementation Store\n- (void)put:(int)v { }\n@end\n"},
+          {"b/Keeper.m", "#import \"Store.h\"\n@implementation Keeper\n"
+                         "- (void)keep:(Store *)store { [store put:2]; }\n@end\n"}},
+         "keep",
+         "put",
+         ".b.Store.Store.put"},
+    };
+    bool ok = rnp_all_hold(shapes, sizeof(shapes) / sizeof(shapes[0]));
+    ok = rnp_update_holds(&shapes[1]) && ok;
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* `node.visit(v)` inside Node.visit, another Node elsewhere: the caller is the
+ * nearest owner of the name, so the call is its own and no edge is written. */
+TEST(receiver_name_ranks_the_caller_as_well) {
+    static const rnp_shape_t shapes[] = {
+        {"Ruby recursion",
+         {{"lib/graph/node.rb",
+           "module Graph\n  class Node\n    def visit(v)\n      v\n    end\n  end\nend\n"},
+          {"lib/tree/node.rb",
+           "module Tree\n  class Node\n    def visit(v)\n"
+           "      @children.each { |node| node.visit(v) }\n    end\n  end\nend\n"}},
+         "visit",
+         "visit",
+         NULL},
+        {"Groovy recursion",
+         {{"graph/Node.groovy", "package graph\n\nclass Node {\n    def visit(v) { v }\n}\n"},
+          {"tree/Node.groovy",
+           "package tree\n\nclass Node {\n    def children\n"
+           "    def visit(v) { children.each { node -> node.visit(v) } }\n}\n"}},
+         "visit",
+         "visit",
+         NULL},
+        {"the caller is the only owner",
+         {{"lib/archive.rb", "class Archive\n  def put(v)\n    v\n  end\nend\n"},
+          {"lib/store.rb", "class Store\n  def put(v)\n    store.put(v)\n  end\nend\n"}},
+         "put",
+         "put",
+         NULL},
+    };
+    ASSERT_TRUE(rnp_all_hold(shapes, sizeof(shapes) / sizeof(shapes[0])));
+    PASS();
+}
+
+#define RNP_RB(cls) "class " cls "\n  def put(v)\n    v\n  end\nend\n"
+#define RNP_RB_KEEPER "class Keeper\n  def keep(store)\n    store.put(1)\n  end\nend\n"
+
+/* A class that only the tests have is what a test means by the name, and not
+ * what other code means by it. */
+TEST(receiver_name_of_a_test_class_is_for_tests) {
+    static const rnp_shape_t shapes[] = {
+        {"caller outside tests",
+         {{"app/file_store.rb", RNP_RB("FileStore")},
+          {"app/other.rb", RNP_RB("Other")},
+          {"spec/support/store.rb", RNP_RB("Store")},
+          {"app/keeper.rb", RNP_RB_KEEPER}},
+         "keep",
+         "put",
+         ".FileStore.put [suffix_match]"},
+        {"caller in a test",
+         {{"app/file_store.rb", RNP_RB("FileStore")},
+          {"app/other.rb", RNP_RB("Other")},
+          {"spec/support/store.rb", RNP_RB("Store")},
+          {"spec/keeper_spec.rb", RNP_RB_KEEPER}},
+         "keep",
+         "put",
+         ".Store.put"},
+    };
+    ASSERT_TRUE(rnp_all_hold(shapes, sizeof(shapes) / sizeof(shapes[0])));
+    PASS();
+}
+
+#define RNP_KT_TWIN "package kit\n\nclass Store {\n    fun put(v: Int) { }\n}\n"
+#define RNP_KT_TWIN_KEEPER(note)                               \
+    "package app\n\nimport kit.Store\n\nclass Keeper {\n" note \
+    "    fun keep() {\n        val store = resolveIt()\n        store.put(2)\n    }\n}\n"
+
+/* Two source trees with one class each of the same package, and the one import
+ * that names both. */
+TEST(receiver_name_of_kotlin_twins) {
+    static const rnp_shape_t twins = {"Kotlin twins",
+                                      {{"v1/Store.kt", RNP_KT_TWIN},
+                                       {"v2/Store.kt", RNP_KT_TWIN},
+                                       {"web/Keeper.kt", RNP_KT_TWIN_KEEPER("")}},
+                                      "keep",
+                                      "put",
+                                      ".v1.Store.Store.put"};
+    ASSERT_TRUE(rnp_holds(&twins));
+    PASS();
+}
+
+/* An update gives what a full index gives: for a change of the calling file
+ * alone, and when a second owner of the name comes and goes. */
+TEST(receiver_name_pick_update_equals_full) {
+    char dir[256];
+    char db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), 0));
+    snprintf(db, sizeof(db), "%s.db", dir);
+    rnp_write(dir, "biz/Archive.java",
+              "package biz;\n\npublic class Archive {\n    public void put(int v) { }\n}\n");
+    rnp_write(dir, "portal/Store.java", RNP_JAVA_STORE("portal"));
+    rnp_write(dir, "web/Keeper.java", RNP_JAVA_KEEPER("web", ""));
+    rnp_shape_t one = {.name = "one owner", .caller = "keep", .callee = "put"};
+    one.want = ".portal.Store.put";
+    rnp_shape_t two = {.name = "two owners", .caller = "keep", .callee = "put"};
+    two.want = ".biz.Store.put";
+    bool ok = tmb_index(dir, db, "1") == 0 && rnp_expect(db, &one, "first index");
+
+    rnp_write(dir, "web/Keeper.java", RNP_JAVA_KEEPER("web", "// a comment\n"));
+    ok =
+        rnp_update_is_full(dir, db, &one, "caller changed", CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR) &&
+        ok;
+    cbm_pipeline_incremental_test_force_legacy_partial_once();
+    rnp_write(dir, "web/Keeper.java", RNP_JAVA_KEEPER("web", "// another comment\n"));
+    ok = rnp_update_is_full(dir, db, &one, "caller changed, stored graph",
+                            CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL) &&
+         ok;
+    rnp_write(dir, "biz/Store.java", RNP_JAVA_STORE("biz"));
+    ok = rnp_update_is_full(dir, db, &two, "a second owner comes",
+                            CBM_INCREMENTAL_ROUTE_FORCED_FULL) &&
+         ok;
+    char second[512];
+    snprintf(second, sizeof(second), "%s/biz/Store.java", dir);
+    ok = remove(second) == 0 && ok;
+    ok = rnp_update_is_full(dir, db, &one, "the second owner goes", CBM_INCREMENTAL_ROUTE_NONE) &&
+         ok;
+    tmb_rm_db(db);
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+typedef struct {
+    const char *name;
+    const char *ext;
+    const char *other; /* a third class that has the method */
+    const char *owner; /* the class Store; "%s": its method */
+    const char *method;
+    const char *caller;
+} rnp_pair_t;
+
+/* Two equal owners; one of them loses the method, or its file goes. The caller's
+ * file is not touched. `gone` is the owner that changes: 0 the one the call goes
+ * to, 1 the other. */
+static bool rnp_owner_goes(const rnp_pair_t *pair, int gone, bool whole_file) {
+    static const char *const folder[] = {"biz", "portal"};
+    char dir[256];
+    char db[320];
+    char rel[2][64];
+    char text[512];
+    if (!tmb_repo(dir, sizeof(dir), 0)) {
+        return false;
+    }
+    snprintf(db, sizeof(db), "%s.db", dir);
+    snprintf(rel[0], sizeof(rel[0]), "web/keeper.%s", pair->ext);
+    rnp_write(dir, rel[0], pair->caller);
+    snprintf(rel[0], sizeof(rel[0]), "web/zz_archive.%s", pair->ext);
+    rnp_write(dir, rel[0], pair->other);
+    for (int i = 0; i < 2; i++) {
+        snprintf(rel[i], sizeof(rel[i]), "%s/store.%s", folder[i], pair->ext);
+        snprintf(text, sizeof(text), pair->owner, pair->method);
+        rnp_write(dir, rel[i], text);
+    }
+    rnp_shape_t shape = {.name = pair->name, .caller = "keep", .callee = "put"};
+    shape.want = ".Store.put";
+    bool ok = tmb_index(dir, db, "1") == 0 && rnp_expect(db, &shape, "first index");
+    if (whole_file) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", dir, rel[gone]);
+        ok = remove(path) == 0 && ok;
+    } else {
+        snprintf(text, sizeof(text), pair->owner, "");
+        rnp_write(dir, rel[gone], text);
+    }
+    char when[64];
+    snprintf(when, sizeof(when), "%s %s goes", folder[gone], whole_file ? "file" : "method");
+    ok = rnp_update_is_full(dir, db, &shape, when, CBM_INCREMENTAL_ROUTE_NONE) && ok;
+    tmb_rm_db(db);
+    th_rmtree(dir);
+    return ok;
+}
+
+/* The caller of two equal owners has an edge into the file of the one it goes to,
+ * so an update that takes this one away reads the caller again. */
+TEST(receiver_name_pick_update_when_an_equal_owner_goes) {
+    static const rnp_pair_t pairs[] = {
+        {"Ruby", "rb", "class Archive\n  def put(v)\n    v\n  end\nend\n",
+         "class Store\n%s  def load(v)\n    v\n  end\nend\n", "  def put(v)\n    v\n  end\n",
+         RNP_RB_KEEPER},
+        {"C++", "cpp",
+         "class Archive {\npublic:\n  void put(int v) { held = v; }\n  int held;\n};\n",
+         "class Store {\npublic:\n%s  void load(int v) { held = v; }\n  int held;\n};\n",
+         "  void put(int v) { held = v; }\n",
+         "void keep() {\n  auto store = resolve_it();\n  store.put(2);\n}\n"},
+        {"Groovy", "groovy", "class Archive {\n    def put(v) { v }\n}\n",
+         "class Store {\n%s    def load(v) { v }\n}\n", "    def put(v) { v }\n",
+         "class Keeper {\n    def keep() {\n        def store = resolveIt()\n"
+         "        store.put(2)\n    }\n}\n"},
+        {"Kotlin", "kt", "class Archive {\n    fun put(v: Int) { }\n}\n",
+         "class Store {\n%s    fun load(v: Int) { }\n}\n", "    fun put(v: Int) { }\n",
+         "class Keeper {\n    fun keep() {\n        val store = resolveIt()\n"
+         "        store.put(2)\n    }\n}\n"},
+        {"Java", "java", "class Archive {\n    public void put(int v) { }\n}\n",
+         "class Store {\n%s    public void load(int v) { }\n}\n",
+         "    public void put(int v) { }\n",
+         "class Keeper {\n    void keep() {\n        var store = Services.resolve();\n"
+         "        store.put(2);\n    }\n}\n"},
+    };
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
+        for (int gone = 0; gone < 2; gone++) {
+            ok = rnp_owner_goes(&pairs[i], gone, false) && ok;
+            ok = rnp_owner_goes(&pairs[i], gone, true) && ok;
+        }
+    }
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* The Kotlin twins again: the calling file alone changes. */
+TEST(receiver_name_of_kotlin_twins_update_equals_full) {
+    char dir[256];
+    char db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), 0));
+    snprintf(db, sizeof(db), "%s.db", dir);
+    rnp_write(dir, "v1/Store.kt", RNP_KT_TWIN);
+    rnp_write(dir, "v2/Store.kt", RNP_KT_TWIN);
+    rnp_write(dir, "web/Keeper.kt", RNP_KT_TWIN_KEEPER(""));
+    rnp_shape_t twins = {.name = "Kotlin twins", .caller = "keep", .callee = "put"};
+    twins.want = ".v1.Store.Store.put";
+    bool ok = tmb_index(dir, db, "1") == 0 && rnp_expect(db, &twins, "first index");
+    rnp_write(dir, "web/Keeper.kt", RNP_KT_TWIN_KEEPER("    // a comment\n"));
+    ok = rnp_update_is_full(dir, db, &twins, "caller changed",
+                            CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR) &&
+         ok;
+    tmb_rm_db(db);
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* The same for an update of the calling file alone. */
+TEST(receiver_name_takes_what_the_file_sees_first_in_an_update) {
+    bool ok = true;
+    for (int i = 0; i < RNP_SEEN; i++) {
+        ok = rnp_update_holds(&rnp_seen[i]) && ok;
+    }
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* The imports weigh the same in an update: the calling file changes, the class of
+ * its own package comes and goes. */
+TEST(receiver_name_by_the_imports_update_equals_full) {
+    static const struct {
+        const char *ext;
+        rnp_file_t files[3];
+        const char *own;
+        const char *caller;
+        const char *changed;
+    } langs[] = {
+        {"kt",
+         {{"a/Archive.kt", RNP_KT("a", "Archive")},
+          {"b/Store.kt", RNP_KT("b", "Store")},
+          {"zz/FileStore.kt", RNP_KT("zz", "FileStore")}},
+         RNP_KT("c", "Store"),
+         RNP_KT_KEEPER("c", "import zz.FileStore\n\n", "store"),
+         RNP_KT_KEEPER("c", "import zz.FileStore\n\n// a comment\n", "store")},
+        {"java",
+         {{"a/Archive.java", RNP_JAVA("a", "Archive")},
+          {"b/Store.java", RNP_JAVA("b", "Store")},
+          {"zz/FileStore.java", RNP_JAVA("zz", "FileStore")}},
+         RNP_JAVA("c", "Store"),
+         RNP_JAVA_KEEPER("c", "import zz.FileStore;\n\n"),
+         RNP_JAVA_KEEPER("c", "import zz.FileStore;\n\n// a comment\n")},
+    };
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(langs) / sizeof(langs[0]); i++) {
+        char dir[256];
+        char db[320];
+        char keeper[64];
+        char own[64];
+        char path[512];
+        ASSERT_TRUE(tmb_repo(dir, sizeof(dir), 0));
+        snprintf(db, sizeof(db), "%s.db", dir);
+        snprintf(keeper, sizeof(keeper), "c/Keeper.%s", langs[i].ext);
+        snprintf(own, sizeof(own), "c/Store.%s", langs[i].ext);
+        for (int f = 0; f < 3; f++) {
+            rnp_write(dir, langs[i].files[f].rel, langs[i].files[f].text);
+        }
+        rnp_write(dir, keeper, langs[i].caller);
+        rnp_shape_t imported = {.name = langs[i].ext, .caller = "keep", .callee = "put"};
+        imported.want = ".FileStore.put";
+        rnp_shape_t near_own = {.name = langs[i].ext, .caller = "keep", .callee = "put"};
+        near_own.want = ".Store.put";
+        ok = tmb_index(dir, db, "1") == 0 && rnp_expect(db, &imported, "first index") && ok;
+        rnp_write(dir, keeper, langs[i].changed);
+        ok = rnp_update_is_full(dir, db, &imported, "caller changed",
+                                CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR) &&
+             ok;
+        rnp_write(dir, own, langs[i].own);
+        ok = rnp_update_is_full(dir, db, &near_own, "a class of the package comes",
+                                CBM_INCREMENTAL_ROUTE_NONE) &&
+             ok;
+        snprintf(path, sizeof(path), "%s/%s", dir, own);
+        ok = remove(path) == 0 && ok;
+        ok = rnp_update_is_full(dir, db, &imported, "the class of the package goes",
+                                CBM_INCREMENTAL_ROUTE_NONE) &&
+             ok;
+        tmb_rm_db(db);
+        th_rmtree(dir);
+    }
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* The steps of one pick among `owners` classes Store that all hold `put`. */
+static uint64_t rnp_steps(int owners) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/tmp/test");
+    for (int i = 0; i < owners; i++) {
+        char qn[96];
+        snprintf(qn, sizeof(qn), "proj.m%03d.Store.put", i);
+        cbm_registry_add_lang(r, "put", qn, "Method", CBM_LANG_JAVA, false);
+        (void)cbm_gbuf_upsert_node(gb, "Method", "put", qn, "m/Store.java", 1, 2, "{}");
+    }
+    cbm_resolution_t chain = {"proj.m000.Store.put", "suffix_match", 0.5, owners};
+    (void)cbm_lsp_work_take();
+    cbm_resolution_t got = cbm_registry_receiver_name_pick(
+        r, gb, chain, "store.put", "proj.m001.Keeper", NULL, NULL, 0, CBM_LANG_JAVA, false);
+    uint64_t steps = cbm_lsp_work_take();
+    bool right = got.qualified_name && strcmp(got.qualified_name, "proj.m001.Store.put") == 0;
+    cbm_gbuf_free(gb);
+    cbm_registry_free(r);
+    return right ? steps : 0;
+}
+
+/* The pick reads each owner a fixed number of times. */
+TEST(receiver_name_pick_work_is_linear_in_the_owners) {
+    uint64_t some = rnp_steps(50);
+    uint64_t twice = rnp_steps(100);
+    ASSERT_GT(some, 0);
+    ASSERT_GT(twice, 0);
+    ASSERT_LTE(twice, 2 * some + 8);
+    PASS();
+}
+
+/* The steps of `calls` picks in one calling file with `imports` imports, the last
+ * of which names the class. */
+static uint64_t rnp_import_steps(int calls, int imports, CBMLanguage lang) {
+    enum { RNP_IMPORTS = 200 };
+    static char names[RNP_IMPORTS][32];
+    const char *keys[RNP_IMPORTS];
+    const char *vals[RNP_IMPORTS];
+    for (int i = 0; i < imports; i++) {
+        snprintf(names[i], sizeof(names[i]), "proj.m.Other%d", i);
+        vals[i] = names[i];
+        keys[i] = names[i] + strlen("proj.m.");
+    }
+    vals[imports - 1] = "proj.zz.FileStore";
+    keys[imports - 1] = "FileStore";
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/tmp/test");
+    static const char *const qns[] = {"proj.a.Archive.put", "proj.b.Store.put",
+                                      "proj.zz.FileStore.put"};
+    static const char *const files[] = {"a/Archive.x", "b/Store.x", "zz/FileStore.x"};
+    for (int i = 0; i < 3; i++) {
+        cbm_registry_add_lang(r, "put", qns[i], "Method", lang, false);
+        (void)cbm_gbuf_upsert_node(gb, "Method", "put", qns[i], files[i], 1, 2, "{}");
+    }
+    cbm_resolution_t chain = {qns[0], "suffix_match", 0.5, 3};
+    bool right = true;
+    (void)cbm_lsp_work_take();
+    cbm_registry_caller_file_begin(gb, "c/Keeper.x");
+    for (int i = 0; i < calls; i++) {
+        cbm_resolution_t got = cbm_registry_receiver_name_pick(
+            r, gb, chain, "store.put", "proj.c.Keeper", keys, vals, imports, lang, false);
+        right = right && got.qualified_name && strcmp(got.qualified_name, qns[2]) == 0;
+    }
+    cbm_registry_caller_file_end();
+    uint64_t steps = cbm_lsp_work_take();
+    cbm_gbuf_free(gb);
+    cbm_registry_free(r);
+    return right ? steps : 0;
+}
+
+/* The imports are read once per calling file and owner, whatever the number of its
+ * calls, and that reading is linear in them. */
+TEST(receiver_name_pick_reads_the_imports_once_per_file) {
+    uint64_t one = rnp_import_steps(1, 200, CBM_LANG_JAVA);
+    uint64_t many = rnp_import_steps(50, 200, CBM_LANG_JAVA);
+    uint64_t half = rnp_import_steps(1, 100, CBM_LANG_JAVA);
+    ASSERT_GT(one, 0);
+    ASSERT_GT(many, 0);
+    ASSERT_GT(half, 0);
+    ASSERT_LTE(many, one + 50 * 3);
+    ASSERT_LTE(one, 2 * half + 8);
+    PASS();
+}
+
+/* The languages without the pick keep the answer of the name chain. */
+TEST(receiver_name_pick_leaves_five_languages_out) {
+    static const CBMLanguage out[] = {CBM_LANG_GO, CBM_LANG_OCAML, CBM_LANG_FSHARP, CBM_LANG_VB6,
+                                      CBM_LANG_PHP};
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/tmp/test");
+    static const char *const qns[] = {"proj.a.Archive.put", "proj.a.Store.put"};
+    for (int i = 0; i < 2; i++) {
+        cbm_registry_add(r, "put", qns[i], "Method", false);
+        ASSERT_GT(cbm_gbuf_upsert_node(gb, "Method", "put", qns[i], "a/x", 1, 2, "{}"), 0);
+    }
+    cbm_resolution_t chain = {qns[0], "suffix_match", 0.5, 2};
+    for (size_t i = 0; i < sizeof(out) / sizeof(out[0]); i++) {
+        cbm_resolution_t res = cbm_registry_receiver_name_pick(
+            r, gb, chain, "store.put", "proj.b.Keeper", NULL, NULL, 0, out[i], false);
+        ASSERT_STR_EQ(res.qualified_name, qns[0]);
+        ASSERT_STR_EQ(res.strategy, "suffix_match");
+    }
+    cbm_resolution_t res = cbm_registry_receiver_name_pick(
+        r, gb, chain, "store.put", "proj.b.Keeper", NULL, NULL, 0, CBM_LANG_JAVA, false);
+    ASSERT_STR_EQ(res.qualified_name, qns[1]);
+    ASSERT_STR_EQ(res.strategy, "field_type_hint");
+    /* Overloads carry their parameter list behind the name. */
+    static const char *const overloads[] = {"proj.c.Cart.put(_:Int)", "proj.c.Cart.put(_:String)"};
+    for (int i = 0; i < 2; i++) {
+        cbm_registry_add(r, "put", overloads[i], "Method", false);
+        ASSERT_GT(cbm_gbuf_upsert_node(gb, "Method", "put", overloads[i], "c/x", 1, 2, "{}"), 0);
+    }
+    res = cbm_registry_receiver_name_pick(r, gb, chain, "cart.put", "proj.b.Keeper", NULL, NULL, 0,
+                                          CBM_LANG_SWIFT, false);
+    ASSERT_STR_EQ(res.qualified_name, overloads[0]);
+    /* An answer that was no choice among several stays. */
+    chain.candidate_count = 1;
+    res = cbm_registry_receiver_name_pick(r, gb, chain, "store.put", "proj.b.Keeper", NULL, NULL, 0,
+                                          CBM_LANG_JAVA, false);
+    ASSERT_STR_EQ(res.qualified_name, qns[0]);
+    cbm_gbuf_free(gb);
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* A chain rooted in a type two owners carry, in a file whose imports reach
+ * neither: the nearest definition of the name belongs to another type. Where the
+ * pick runs, the answer is left to it; Go has no pick, so the guess is refused. */
+TEST(receiver_gate_leaves_a_type_root_only_to_the_pick) {
+    cbm_registry_t *r = cbm_registry_new();
+    static const char *const qns[] = {"proj.near.shape.Shape.draw", "proj.b.widget.Widget.draw",
+                                      "proj.c.widget.Widget.draw"};
+    for (int i = 0; i < 3; i++) {
+        cbm_registry_add(r, "draw", qns[i], "Method", false);
+    }
+    const char *vals[] = {"proj.other.Stack"};
+    const char *keys[] = {"Stack"};
+    cbm_resolution_t res = cbm_registry_resolve_call_lang(r, "Widget.draw", "proj.near.use", keys,
+                                                          vals, 1, CBM_LANG_SCALA);
+    ASSERT_TRUE(gate_bound(&res, qns[0]));
+    res = cbm_registry_resolve_call_lang(r, "Widget.draw", "proj.near.use", keys, vals, 1,
+                                         CBM_LANG_GO);
+    ASSERT_TRUE(gate_empty(&res));
+    /* PHP has no pick either, and its gates spare the call: the answer stands. */
+    res = cbm_registry_resolve_call_lang(r, "Widget.draw", "proj.near.use", keys, vals, 1,
+                                         CBM_LANG_PHP);
+    ASSERT_TRUE(gate_bound(&res, qns[0]));
+    res = cbm_registry_resolve_call_lang(r, "$widget.draw", "proj.near.use", keys, vals, 1,
+                                         CBM_LANG_PHP);
+    ASSERT_TRUE(gate_bound(&res, qns[0]));
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* With an update's graph the definitions of one name stand in the order of their
+ * files' paths, whatever the order of registration. */
+TEST(registry_keeps_the_path_order_of_a_name) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/tmp/test");
+    static const char *const qns[] = {"proj.c.T.put", "proj.a.T.put", "proj.b.T.put"};
+    static const char *const files[] = {"c.rs", "a.rs", "b.rs"};
+    static const int order[] = {1, 2, 0};
+    cbm_registry_keep_path_order(r, gb);
+    for (int i = 0; i < 3; i++) {
+        ASSERT_GT(cbm_gbuf_upsert_node(gb, "Method", "put", qns[i], files[i], 1, 2, "{}"), 0);
+        cbm_registry_add(r, "put", qns[i], "Method", false);
+    }
+    const char **got = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_registry_find_by_name(r, "put", &got, &count), 0);
+    ASSERT_EQ(count, 3);
+    for (int i = 0; i < 3; i++) {
+        ASSERT_STR_EQ(got[i], qns[order[i]]);
+    }
+    cbm_registry_free(r);
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
 SUITE(registry) {
     RUN_TEST(import_reach_ends_at_segments);
     RUN_TEST(python_symbol_scope_len_preserves_file_identity);
@@ -7326,4 +8622,25 @@ SUITE(registry) {
     RUN_TEST(cpp_bare_method_call_policy_issue3475);
     RUN_TEST(cpp_bare_method_call_clean_facts_only_issue3475);
     RUN_TEST(registry_relabel_changes_one_symbol);
+    RUN_TEST(receiver_name_picks_its_owner_on_both_routes);
+    RUN_TEST(receiver_name_ranks_several_owners);
+    RUN_TEST(receiver_name_takes_the_imported_class_it_abbreviates);
+    RUN_TEST(receiver_name_takes_its_own_class_where_the_file_sees_it);
+    RUN_TEST(receiver_name_takes_what_the_file_sees_first);
+    RUN_TEST(receiver_name_follows_an_alias_of_the_import);
+    RUN_TEST(receiver_name_reads_no_more_into_an_import);
+    RUN_TEST(receiver_name_of_an_objective_c_message);
+    RUN_TEST(receiver_name_ranks_the_caller_as_well);
+    RUN_TEST(receiver_name_of_a_test_class_is_for_tests);
+    RUN_TEST(receiver_name_of_kotlin_twins);
+    RUN_TEST(receiver_name_pick_update_equals_full);
+    RUN_TEST(receiver_name_pick_update_when_an_equal_owner_goes);
+    RUN_TEST(receiver_name_of_kotlin_twins_update_equals_full);
+    RUN_TEST(receiver_name_takes_what_the_file_sees_first_in_an_update);
+    RUN_TEST(receiver_name_by_the_imports_update_equals_full);
+    RUN_TEST(receiver_name_pick_work_is_linear_in_the_owners);
+    RUN_TEST(receiver_name_pick_reads_the_imports_once_per_file);
+    RUN_TEST(receiver_name_pick_leaves_five_languages_out);
+    RUN_TEST(receiver_gate_leaves_a_type_root_only_to_the_pick);
+    RUN_TEST(registry_keeps_the_path_order_of_a_name);
 }

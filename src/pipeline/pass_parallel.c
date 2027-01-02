@@ -2223,7 +2223,7 @@ typedef struct {
      * doesn't pinpoint. */
     _Atomic uint64_t time_ns_rc_lsp_lookup; /* lsp_idx + fallback scan */
     _Atomic uint64_t time_ns_rc_resolve;    /* lsp_target_node OR registry_resolve */
-    _Atomic uint64_t time_ns_rc_hint;       /* cbm_pipeline_field_type_hint */
+    _Atomic uint64_t time_ns_rc_hint;       /* cross-language veto */
     _Atomic uint64_t time_ns_rc_target;     /* gbuf_find_by_qn for target */
     _Atomic uint64_t time_ns_rc_emit;       /* emit_service_edge */
     _Atomic uint64_t time_ns_rc_source;     /* find_source_node */
@@ -4416,32 +4416,15 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         }
 
         _rc_t0 = extract_now_ns();
-        /* Not for Go (F-G9): the hint matches the capitalized receiver
-         * VARIABLE name as a substring of a candidate QN (`t.Run` -> any
-         * `...T...Run`), with no type evidence. The sequential resolver has no
-         * such step, so for Go it produced parallel-only edges (par/seq CALLS
-         * diverged), and the Go selector guard could not see them as the weak
-         * pick they are. SCIP precision of Go field_type_hint: 0.016. Not for
-         * OCaml or F# either: `IO.flush` / `IO.Flush()` names a module or a
-         * type, never a typed receiver, and the hint matched that name in
-         * another file's QN (seq/par diverged on irmin and fantomas). Not for
-         * VB6: the same guess from a receiver variable's name, parallel-only
-         * edges again (#2564). */
-        if (lang != CBM_LANG_GO && lang != CBM_LANG_OCAML && lang != CBM_LANG_FSHARP &&
-            lang != CBM_LANG_VB6) {
-            cbm_pipeline_field_type_hint(rc->registry, rc->main_gbuf, &res, call->callee_name,
-                                         source_node->id);
-        }
         /* Cross-language veto — the same predicate as pass_calls.c, applied
-         * AFTER the field-type hint so the hint may still re-pick a compatible
-         * candidate first, and BEFORE the empty-resolution fallbacks below so a
-         * vetoed call still reaches route/HTTP classification. */
+         * BEFORE the empty-resolution fallbacks below so a vetoed call still
+         * reaches route/HTTP classification. */
         if (cbm_registry_name_guess_vetoed(rc->registry, lang, &res)) {
             res = (cbm_resolution_t){0};
         }
         /* An LSP answer that named the caller itself stands unless the
-         * answer reached here (the name chain, the VB.NET receiver step, the
-         * hint and the veto above, which pass_calls.c's chain applies before
+         * answer reached here (the name chain, the VB.NET receiver step and
+         * the veto above, which pass_calls.c's chain applies before
          * its own check) is explained by more than the bare name; it is then
          * dropped below as a self-call. No answer stays empty. MUST match
          * pass_calls.c. */
@@ -4459,8 +4442,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * keys/...) and method calls ($obj->m, unresolved receiver), suppress
          * only WEAK cross-file short-name matches and keep the high-confidence
          * same_module / import_map strategies so a genuine same-file or
-         * imported call to a builtin-named sub still resolves. Placed after the
-         * field-type hint so a hint cannot re-introduce a suppressed edge.
+         * imported call to a builtin-named sub still resolves.
          * Gated to Perl — other languages are unaffected. */
         if (cbm_perl_suppress_generic_match(lang == CBM_LANG_PERL, call->is_method,
                                             call->callee_name, res.strategy)) {
@@ -4715,9 +4697,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             continue;
         }
         /* Reuse lsp_target as target_node when LSP resolved — avoids a
-         * second cbm_gbuf_find_by_qn lookup. cbm_pipeline_field_type_hint may have
-         * upgraded res.qualified_name to a different candidate, in which
-         * case we must re-resolve. */
+         * second cbm_gbuf_find_by_qn lookup. */
         _rc_t0 = extract_now_ns();
         const cbm_gbuf_node_t *target_node;
         if (lsp_target && res.qualified_name == lsp_target->qualified_name) {

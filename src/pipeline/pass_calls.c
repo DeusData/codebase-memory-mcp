@@ -23,8 +23,6 @@ static const double PC_SWIFT_AMBIGUOUS_CONF = 0.55;
 /* Confidence for a service-pattern HTTP/ASYNC edge emitted when registry
  * resolution is empty (external, unindexed client library) — see #523. */
 #define PC_SVC_PATTERN_CONF 0.5
-#define PC_FIELD_HINT_CONF 0.85
-enum { PC_CSHARP_M_PREFIX_LEN = 2 };
 #include "pipeline/pipeline.h"
 #include <stdint.h>
 #include "pipeline/pipeline_internal.h"
@@ -1486,7 +1484,8 @@ static bool typed_target_owned(const char *qn, const char *typed) {
  * name resolution, then the VB6 step (cbm_registry_resolve_vb6_call), then
  * OCaml's enclosing modules' binding written before the call, then a member of
  * the caller's own class (Java and Kotlin, cbm_registry_resolve_own_member),
- * else cbm_registry_resolve_call_scoped. */
+ * else cbm_registry_resolve_call_scoped, whose guess among several same-named
+ * definitions the receiver's name may replace (cbm_registry_receiver_name_pick). */
 cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const cbm_gbuf_t *gb,
                                                  const CBMCall *call, const char *module_qn,
                                                  const char **import_map_keys,
@@ -1504,7 +1503,11 @@ cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const 
             r, call->callee_name, module_qn, import_map_keys, import_map_vals, import_map_count,
             lang, call->enclosing_func_qn, caller_test);
         if (typed_target_owned(typed.qualified_name, call->callee_name)) {
-            return typed;
+            /* Of several types of the name, the one the file sees first. */
+            cbm_resolution_t seen = cbm_registry_receiver_name_pick(
+                r, gb, typed, call->callee_name, module_qn, import_map_keys, import_map_vals,
+                import_map_count, lang, caller_test);
+            return typed_target_owned(seen.qualified_name, call->callee_name) ? seen : typed;
         }
         if (lang != CBM_LANG_OBJC) {
             return (cbm_resolution_t){0};
@@ -1556,89 +1559,9 @@ cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const 
                                          import_map_count, lang)) {
         return (cbm_resolution_t){0};
     }
-    return res;
-}
-
-/* Field type hint resolution for obj.Method() with multiple candidates.
- * Strips C# field prefixes (_ / m_), capitalizes to get type name, and
- * checks if TypeName.Method or ITypeName.Method exists among candidates. */
-/* #1927: the hint may only bind a candidate whose OWNING dot-segment - the
- * segment immediately before the method name - EQUALS the hinted type. The
- * previous raw strstr() accepted the hinted name anywhere in the QN, so a
- * single-letter receiver (`f.Close()` -> hint "F") matched nearly every
- * candidate ("F" in "...FileStore.Close", the method name included) and rebound
- * a call whose resolution had already failed to an arbitrary project symbol
- * at PC_FIELD_HINT_CONF. Segment equality keeps the intended
- * variable-named-after-its-type case (`repo.Find()` -> `Repo.Find`,
- * lrp_go_s8_field_type_hint) and picks the candidate whose owner actually
- * carries the name instead of whichever QN contains the letters. */
-static bool fth_owner_segment_is(const char *candidate_qn, const char *type_name) {
-    const char *last_dot = strrchr(candidate_qn, '.');
-    if (!last_dot || last_dot == candidate_qn) {
-        return false;
-    }
-    const char *seg_start = last_dot;
-    while (seg_start > candidate_qn && seg_start[-1] != '.') {
-        seg_start--;
-    }
-    size_t seg_len = (size_t)(last_dot - seg_start);
-    return seg_len > 0 && strncmp(seg_start, type_name, seg_len) == 0 && type_name[seg_len] == '\0';
-}
-
-void cbm_pipeline_field_type_hint(const cbm_registry_t *r, const cbm_gbuf_t *gb,
-                                  cbm_resolution_t *res, const char *callee_name,
-                                  int64_t source_id) {
-    if (!res->qualified_name || res->candidate_count <= SKIP_ONE) {
-        return;
-    }
-    const char *dot = strchr(callee_name, '.');
-    if (!dot) {
-        return;
-    }
-    size_t plen = (size_t)(dot - callee_name);
-    char obj_name[CBM_SZ_256];
-    if (plen >= sizeof(obj_name)) {
-        return;
-    }
-    memcpy(obj_name, callee_name, plen);
-    obj_name[plen] = '\0';
-
-    const char *type_hint = obj_name;
-    if (type_hint[0] == '_') {
-        type_hint++;
-    }
-    if (type_hint[0] == 'm' && type_hint[SKIP_ONE] == '_') {
-        type_hint += PC_CSHARP_M_PREFIX_LEN;
-    }
-
-    char type_name[CBM_SZ_256];
-    snprintf(type_name, sizeof(type_name), "%s", type_hint);
-    if (type_name[0] >= 'a' && type_name[0] <= 'z') {
-        type_name[0] -= ('a' - 'A');
-    }
-
-    char iface_name[CBM_SZ_256];
-    snprintf(iface_name, sizeof(iface_name), "I%s", type_name);
-
-    const char *method = dot + SKIP_ONE;
-    const char **cands = NULL;
-    int cand_count = 0;
-    cbm_registry_find_by_name(r, method, &cands, &cand_count);
-    for (int ci = 0; ci < cand_count; ci++) {
-        /* A field beside the method of its name is never what a call names
-         * (cbm_registry_resolve's name strategies skip it too). */
-        if ((fth_owner_segment_is(cands[ci], type_name) ||
-             fth_owner_segment_is(cands[ci], iface_name)) &&
-            !cbm_registry_field_beside_method(r, cands[ci], method)) {
-            const cbm_gbuf_node_t *better = cbm_gbuf_find_by_qn(gb, cands[ci]);
-            if (better && better->id != source_id) {
-                res->qualified_name = cands[ci];
-                res->confidence = PC_FIELD_HINT_CONF;
-                res->strategy = "field_type_hint";
-                return;
-            }
-        }
-    }
+    return cbm_registry_receiver_name_pick(r, gb, res, call->callee_name, module_qn,
+                                           import_map_keys, import_map_vals, import_map_count, lang,
+                                           caller_test);
 }
 
 /* Vendor receivers, Java library receivers and cross-language name guesses
@@ -1650,7 +1573,7 @@ static cbm_resolution_t calls_registry_resolution(
     cbm_pipeline_ctx_t *ctx, const CBMCall *call, const char *module_qn, const char **imp_keys,
     const char **imp_vals, int imp_count, CBMLanguage lang, bool rust_external,
     bool php_vendor_call, bool java_external, bool caller_test, const cbm_site_answer_t *scoped,
-    const CBMFileResult *result, const char *vb_receiver_type, int64_t call_source_id) {
+    const CBMFileResult *result, const char *vb_receiver_type) {
     cbm_resolution_t res = {0};
     if (!rust_external && !php_vendor_call && !java_external) {
         /* MUST match pass_parallel.c. */
@@ -1660,13 +1583,6 @@ static cbm_resolution_t calls_registry_resolution(
         /* Python LEGB fallback first (MUST match pass_parallel.c). */
         res = cbm_pipeline_resolve_bound_call(ctx->registry, ctx->gbuf, call, module_qn, imp_keys,
                                               imp_vals, imp_count, lang, result, caller_test);
-        /* #3006: the parallel resolver re-picks a multi-candidate member call by
-         * its receiver's name before the veto. Rust runs the same step here so
-         * both routes pick the same owner. MUST match pass_parallel.c. */
-        if (lang == CBM_LANG_RUST) {
-            cbm_pipeline_field_type_hint(ctx->registry, ctx->gbuf, &res, call->callee_name,
-                                         call_source_id);
-        }
         /* Cross-language veto: a name-only guess never binds another
          * language's symbol (a JS app.get must not become Python's
          * builtins.dict.get). The vetoed answer becomes EMPTY here, before
@@ -1939,7 +1855,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
         res = calls_registry_resolution(ctx, call, module_qn, imp_keys, imp_vals, imp_count, lang,
                                         rust_external, php_vendor_call, java_external,
                                         cbm_pipeline_caller_is_test(source_node, rel, lang),
-                                        &scoped, result, vb_receiver_type, source_node->id);
+                                        &scoped, result, vb_receiver_type);
     }
     /* `p->open(fd)`: the registry does not split a callee on the arrow, and a
      * member is not a name it could resolve anyway. The object's type decides,
@@ -2049,10 +1965,10 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * reintroduce the #592/#606 false-edge class for .ets files.
      *
      * Go (#1906) rides the same deferred-drop plumbing through its OWN
-     * predicate: its drop-list differs (field_type_hint is receiver-aware for
-     * Go, and unique_name drops only when import-unreachability-penalized), so
-     * it composes via cbm_go_suppress_weak_method_match instead of widening
-     * the shared gate. Same lockstep rule: mirror pass_parallel.c. */
+     * predicate: its drop-list differs (unique_name drops only when
+     * import-unreachability-penalized), so it composes via
+     * cbm_go_suppress_weak_method_match instead of widening the shared gate. Same lockstep rule:
+     * mirror pass_parallel.c. */
     bool suppress_weak_member = lang == CBM_LANG_PYTHON || lang == CBM_LANG_JAVASCRIPT ||
                                 lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX ||
                                 lang == CBM_LANG_ARKTS ||

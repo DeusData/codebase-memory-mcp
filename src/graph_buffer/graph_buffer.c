@@ -2120,6 +2120,10 @@ int cbm_gbuf_node_set_properties_json_mark_unchanged(cbm_gbuf_node_t *node, cons
     return 0;
 }
 
+const char *cbm_gbuf_project(const cbm_gbuf_t *gb) {
+    return gb ? gb->project : NULL;
+}
+
 const cbm_gbuf_node_t *cbm_gbuf_find_by_qn(const cbm_gbuf_t *gb, const char *qn) {
     if (!gb || !qn) {
         return NULL;
