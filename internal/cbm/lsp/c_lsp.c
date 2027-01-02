@@ -3199,7 +3199,7 @@ static void c_u64_set_free(uint64_t **table, int *cap, int *count) {
     *count = 0;
 }
 
-static void c_neg_memo_free(CLSPContext *ctx) {
+void c_lsp_release(CLSPContext *ctx) {
     c_u64_set_free(&ctx->neg_memo, &ctx->neg_memo_cap, &ctx->neg_memo_count);
     c_u64_set_free(&ctx->field_ref_seen, &ctx->field_ref_seen_cap, &ctx->field_ref_seen_count);
     c_u64_set_free(&ctx->include_set, &ctx->include_set_cap, &ctx->include_set_count);
@@ -7488,7 +7488,7 @@ void c_lsp_process_file(CLSPContext *ctx, TSNode root) {
 
     // Release the per-file negative-lookup memo (malloc-owned; only allocated in
     // shared-registry mode). No-op when it was never populated.
-    c_neg_memo_free(ctx);
+    c_lsp_release(ctx);
     if (ctx->eval_failure && ctx->resolved_calls)
         ctx->resolved_calls->count = resolved_before;
 }

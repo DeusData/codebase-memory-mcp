@@ -17761,6 +17761,7 @@ TEST(clsp_duplicate_receiver_member_candidates) {
         ASSERT_NOT_NULL(f);
         ASSERT_TRUE(strcmp(f->qualified_name, "test.primary.Beacon.Fire") == 0 ||
                     strcmp(f->qualified_name, "test.mirror.Beacon.Fire") == 0);
+        c_lsp_release(&ctx);
         cbm_arena_destroy(&arena);
     }
     PASS();
@@ -17821,6 +17822,7 @@ TEST(clsp_duplicate_receiver_include_selection) {
         ASSERT_TRUE(
             strcmp(f->qualified_name, "test.fixture_latch.FixtureLatch.Acquire") == 0 ||
             strcmp(f->qualified_name, "test.mirror.fixture_latch.FixtureLatch.Acquire") == 0);
+        c_lsp_release(&ctx);
         cbm_arena_destroy(&arena);
     }
     PASS();
@@ -17872,7 +17874,7 @@ TEST(clsp_short_name_alone_prefers_no_member) {
             ASSERT_NOT_NULL(c_lookup_member(&ctx, "test.context.iterator", "step"));
             ASSERT_NULL(c_lookup_member(&ctx, "test.context.iterator", "gone"));
         }
-        free(ctx.neg_memo);
+        c_lsp_release(&ctx);
         cbm_arena_destroy(&arena);
     }
     PASS();
@@ -17915,6 +17917,7 @@ TEST(clsp_member_goes_before_the_top_level_of_a_header) {
         f = c_lookup_call_target(&ctx, "test.caller.Gauge", "Level");
         ASSERT_NOT_NULL(f);
         ASSERT_STR_EQ(f->qualified_name, "test.gauge.Gauge.Level");
+        c_lsp_release(&ctx);
         cbm_arena_destroy(&arena);
     }
     PASS();
@@ -17951,6 +17954,7 @@ TEST(clsp_include_names_a_whole_module) {
         const CBMRegisteredFunc *f = c_lookup_call_target(&ctx, "test.caller.Twin", "Acquire");
         ASSERT_NOT_NULL(f);
         extra += strcmp(f->qualified_name, "test.latch_extra.Twin.Acquire") == 0;
+        c_lsp_release(&ctx);
         cbm_arena_destroy(&arena);
     }
     ASSERT_EQ(extra, 0);
@@ -18015,6 +18019,7 @@ TEST(clsp_std_names_rule_out_project_classes) {
             printf("  %s for %s: got %d\n", cases[i].class_qn, cases[i].type_qn, got);
         }
         ASSERT_EQ(got, cases[i].fits);
+        c_lsp_release(&ctx);
         cbm_arena_destroy(&arena);
     }
     PASS();

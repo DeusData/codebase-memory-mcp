@@ -206,6 +206,10 @@ void c_lsp_add_include(CLSPContext *ctx, const char *header_path, const char *ns
 
 void c_lsp_process_file(CLSPContext *ctx, TSNode root);
 
+// Free the tables that lookups fill. c_lsp_process_file does it at its end; a caller that
+// only asks (c_lookup_member, c_lookup_call_target) does it itself.
+void c_lsp_release(CLSPContext *ctx);
+
 const CBMType *c_eval_expr_type(CLSPContext *ctx, TSNode node);
 const CBMType *c_parse_type_node(CLSPContext *ctx, TSNode node);
 void c_process_statement(CLSPContext *ctx, TSNode node);
