@@ -15,6 +15,7 @@
 #include "../../../src/foundation/mem_core.h"
 #include "../cbm.h"
 #include "../helpers.h"
+#include "../lang_specs.h"
 #include "../service_patterns.h"                /* external HTTP client classes */
 #include "../../../src/foundation/hash_table.h" /* module-scope suffix index (re-exports) */
 #include "lsp_node_iter.h"
@@ -5966,29 +5967,46 @@ static void py_bind_local_def(PyLSPContext *ctx, TSNode def, bool is_class) {
     }
 }
 
-/* Statements a function body nests further statements in. A def inside any of
- * them is still a local of the function; a nested def, class or lambda body
- * is a scope of its own and is never entered. */
-static bool py_is_statement_block(const char *kind) {
-    static const char *const kinds[] = {"block",
-                                        "if_statement",
-                                        "elif_clause",
-                                        "else_clause",
-                                        "for_statement",
-                                        "while_statement",
-                                        "try_statement",
-                                        "except_clause",
-                                        "except_group_clause",
-                                        "finally_clause",
-                                        "with_statement",
-                                        "match_statement",
-                                        "case_clause",
-                                        NULL};
-    for (int i = 0; kinds[i]; i++) {
-        if (strcmp(kind, kinds[i]) == 0)
-            return true;
+/* Statements a body nests further statements in. A def inside any of them is
+ * still a definition of the function, class or module around it; a nested def,
+ * class or lambda body is a scope of its own and is never entered. */
+static bool py_is_statement_block(TSNode node) {
+    return cbm_kind_in_set(node, cbm_conditional_block_types(CBM_LANG_PYTHON));
+}
+
+static uint32_t py_put_statements(CBMArena *arena, TSNode block, TSNode *out, uint32_t n,
+                                  int depth) {
+    PyKids kids = py_kids(arena, block);
+    for (uint32_t i = 0; i < kids.n; i++) {
+        TSNode c = py_kid(&kids, i);
+        if (py_is_statement_block(c) && depth < cbm_lsp_max_walk_depth()) {
+            n = py_put_statements(arena, c, out, n, depth + 1);
+        } else {
+            if (out)
+                out[n] = c;
+            n++;
+        }
     }
-    return false;
+    return n;
+}
+
+/* The statements of a class or module body in source order, those inside its
+ * compound statements in place of these: `if sys.version_info >= (3, 11):`
+ * opens no scope. The header parts of a compound statement (a condition, a
+ * pattern) come along as nodes that are no statement. */
+static PyKids py_scope_statements(PyLSPContext *ctx, TSNode body) {
+    PyKids kids = py_kids(ctx->arena, body);
+    bool nested = false;
+    for (uint32_t i = 0; i < kids.n && !nested; i++)
+        nested = py_is_statement_block(py_kid(&kids, i));
+    if (!nested)
+        return kids;
+    uint32_t n = py_put_statements(ctx->arena, body, NULL, 0, 0);
+    TSNode *all = (TSNode *)cbm_arena_alloc(ctx->arena, (size_t)n * sizeof(TSNode));
+    if (!all)
+        return kids;
+    py_put_statements(ctx->arena, body, all, 0, 0);
+    return (PyKids){body, all, n};
 }
 
 /* Visit the def/class statements of a function body, including those inside
@@ -6018,7 +6036,7 @@ static void py_visit_local_defs(PyLSPContext *ctx, TSNode block, PyLocalDefsMode
                 py_bind_local_def(ctx, def, true);
             else
                 py_process_class_in(ctx, def, ctx->enclosing_func_qn);
-        } else if (py_is_statement_block(ck)) {
+        } else if (py_is_statement_block(c)) {
             py_visit_local_defs(ctx, c, mode, depth + 1);
         }
     }
@@ -6183,7 +6201,13 @@ static void py_exec_class_definition(PyLSPContext *ctx, TSNode class_node) {
     for (uint32_t i = 0; i < bk.n && !ctx->eval_failure; i++) {
         TSNode stmt = py_kid(&bk, i);
         py_resolve_calls_in(ctx, stmt);
-        py_bind_class_body_def(ctx, stmt);
+        if (!py_is_statement_block(stmt)) {
+            py_bind_class_body_def(ctx, stmt);
+            continue;
+        }
+        PyKids inner = py_scope_statements(ctx, stmt);
+        for (uint32_t k = 0; k < inner.n; k++)
+            py_bind_class_body_def(ctx, py_kid(&inner, k));
     }
 
     ctx->class_body_outer_scope = saved_outer;
@@ -6211,7 +6235,7 @@ static void py_process_class_in(PyLSPContext *ctx, TSNode class_node, const char
 
     TSNode body = ts_node_child_by_field_name(class_node, "body", 4);
     if (!ts_node_is_null(body)) {
-        PyKids bk = py_kids(ctx->arena, body);
+        PyKids bk = py_scope_statements(ctx, body);
         uint32_t bnc = bk.n;
         // First pass: process class-level annotated assignments (PEP 526
         // class-body field annotations like `x: int`) and dunder __init__
@@ -7102,8 +7126,9 @@ static void py_lsp_process_tree(PyLSPContext *ctx, TSNode root) {
         }
     }
     // Pass 2: top-level calls (rare) and nested definitions.
-    for (uint32_t i = 0; i < nc && !ctx->eval_failure; i++) {
-        TSNode c = py_kid(&rk, i);
+    PyKids defs = py_scope_statements(ctx, root);
+    for (uint32_t i = 0; i < defs.n && !ctx->eval_failure; i++) {
+        TSNode c = py_kid(&defs, i);
         const char *ck = ts_node_type(c);
         if (strcmp(ck, "function_definition") == 0) {
             py_process_function(ctx, c, NULL);

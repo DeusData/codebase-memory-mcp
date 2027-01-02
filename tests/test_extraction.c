@@ -12051,6 +12051,68 @@ TEST(extract_python_lambda_and_comprehension_stay_in_enclosing_def_issue1548) {
     PASS();
 }
 
+/* A compound statement opens no scope: a def inside an if, try, with, for,
+ * while or match statement of a class body is a method of the class and the
+ * caller of the calls in its body. Two branches that define one name give two
+ * definitions of one QN, like two functions in the branches of a module-level
+ * `if`. */
+TEST(extract_python_methods_inside_statements) {
+    CBMFileResult *r = extract("class Box:\n"
+                               "    if A:\n"
+                               "        def in_if(self): target()\n"
+                               "        def twin(self): target()\n"
+                               "    elif B:\n"
+                               "        def in_elif(self): target()\n"
+                               "    else:\n"
+                               "        @staticmethod\n"
+                               "        def in_else(): target()\n"
+                               "        def twin(self): target()\n"
+                               "    try:\n"
+                               "        def in_try(self): target()\n"
+                               "    except ImportError:\n"
+                               "        def in_except(self): target()\n"
+                               "    else:\n"
+                               "        def in_try_else(self): target()\n"
+                               "    finally:\n"
+                               "        def in_finally(self): target()\n"
+                               "    with C:\n"
+                               "        if D:\n"
+                               "            def in_with(self): target()\n"
+                               "    for _ in E:\n"
+                               "        def in_for(self): target()\n"
+                               "    while F:\n"
+                               "        def in_while(self): target()\n"
+                               "    match G:\n"
+                               "        case 1:\n"
+                               "            def in_case(self):\n"
+                               "                def nested(): target()\n"
+                               "                target()\n"
+                               "            class Inner:\n"
+                               "                def deep(self): target()\n",
+                               CBM_LANG_PYTHON, "t", "app.py");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const char *const names[] = {"in_if",      "in_elif", "in_else",  "in_try",
+                                        "in_except",  "in_try_else", "in_finally", "in_with",
+                                        "in_for",     "in_while", "in_case"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        char qn[64];
+        snprintf(qn, sizeof(qn), "t.app.Box.%s", names[i]);
+        const CBMDefinition *d = pyn_def(r, qn);
+        ASSERT_NOT_NULL(d);
+        ASSERT_STR_EQ(d->label, "Method");
+        ASSERT_STR_EQ(d->parent_class, "t.app.Box");
+        ASSERT_EQ(pyn_def_count(r, qn), 1);
+        ASSERT_EQ(pyn_calls(r, "target", qn), 1);
+    }
+    ASSERT_EQ(pyn_def_count(r, "t.app.Box.twin"), 2);
+    ASSERT_EQ(pyn_calls(r, "target", "t.app.Box.twin"), 2);
+    ASSERT_NOT_NULL(pyn_def(r, "t.app.Box.in_case.nested"));
+    ASSERT_NOT_NULL(pyn_def(r, "t.app.Box.Inner.deep"));
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Records other than calls take their enclosing function from the same
  * unified-walk scope frame as the calls. The nested def's env read carries its
  * QN; the outer def's reads, before and after the nested def, keep the outer
@@ -26528,6 +26590,7 @@ SUITE(extraction) {
     RUN_TEST(extract_python_nested_def_named_like_its_method_issue1548);
     RUN_TEST(extract_python_lambda_and_comprehension_stay_in_enclosing_def_issue1548);
     RUN_TEST(extract_python_nested_def_env_access_attributed_to_it_issue1548);
+    RUN_TEST(extract_python_methods_inside_statements);
     RUN_TEST(js_index_module_qn_not_collide_with_folder);
     RUN_TEST(python_regular_module_qn_unchanged);
     RUN_TEST(extract_java_method_annotations_issue382);
