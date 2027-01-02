@@ -6110,6 +6110,31 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     return result;
 }
 
+/* Names the filters of this request that the BM25 path of `query` does not
+ * apply. A value that filters nothing (an empty pattern, min_degree 0, false)
+ * is not a filter. */
+static void sg_filters_query_drops(yyjson_val *root, char *out, size_t out_size) {
+    static const char *const patterns[] = {"name_pattern", "qn_pattern", "relationship"};
+    int used = 0;
+    out[0] = '\0';
+    for (size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); i++) {
+        if (yyjson_get_len(yyjson_obj_get(root, patterns[i])) > 0) {
+            CBM_SNPRINTF_APPEND(out, out_size, used, "%s%s", used ? ", " : "", patterns[i]);
+        }
+    }
+    yyjson_val *min_degree = yyjson_obj_get(root, "min_degree");
+    yyjson_val *max_degree = yyjson_obj_get(root, "max_degree");
+    if (yyjson_is_int(min_degree) && yyjson_get_sint(min_degree) > 0) {
+        CBM_SNPRINTF_APPEND(out, out_size, used, "%smin_degree", used ? ", " : "");
+    }
+    if (yyjson_is_int(max_degree) && yyjson_get_sint(max_degree) >= 0) {
+        CBM_SNPRINTF_APPEND(out, out_size, used, "%smax_degree", used ? ", " : "");
+    }
+    if (yyjson_is_true(yyjson_obj_get(root, "exclude_entry_points"))) {
+        CBM_SNPRINTF_APPEND(out, out_size, used, "%sexclude_entry_points", used ? ", " : "");
+    }
+}
+
 /* Check bounds before the BM25 shortcut or the integer accessors can
  * silently ignore a malformed filter on a search for unreferenced code. */
 static char *search_graph_checked(cbm_mcp_server_t *srv, const char *args) {
@@ -6122,6 +6147,11 @@ static char *search_graph_checked(cbm_mcp_server_t *srv, const char *args) {
     yyjson_val *hi = yyjson_obj_get(root, "max_in_degree");
     const char *query = yyjson_get_str(yyjson_obj_get(root, "query"));
     const char *error = NULL;
+    char dropped[CBM_SZ_256] = "";
+    char message[CBM_SZ_512];
+    if (query && query[0]) {
+        sg_filters_query_drops(root, dropped, sizeof(dropped));
+    }
     if ((lo && (!yyjson_is_uint(lo) || yyjson_get_uint(lo) > INT_MAX)) ||
         (hi && (!yyjson_is_uint(hi) || yyjson_get_uint(hi) > INT_MAX))) {
         error = "min_in_degree and max_in_degree must be non-negative 32-bit signed integers";
@@ -6129,6 +6159,12 @@ static char *search_graph_checked(cbm_mcp_server_t *srv, const char *args) {
         error = "min_in_degree must not exceed max_in_degree";
     } else if ((lo || hi) && query && query[0]) {
         error = "Omit query to filter by incoming degree.";
+    } else if (dropped[0]) {
+        (void)snprintf(message, sizeof(message),
+                       "Omit query to filter by %s: with query only label, file_pattern, kind and "
+                       "namespace apply.",
+                       dropped);
+        error = message;
     }
     yyjson_doc_free(doc);
     return error ? cbm_mcp_text_result(error, true) : handle_search_graph(srv, args);
