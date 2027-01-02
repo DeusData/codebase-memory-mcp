@@ -506,6 +506,28 @@ static bool go_field_mark_file(cbm_pipeline_ctx_t *ctx, CBMArena *arena, const c
     return json && cbm_gbuf_node_set_properties_json_mark_unchanged(file, json) == 0;
 }
 
+/* The names of the unowned rows from..to, those in `held` alone, as
+ * `"Create","List"`; "" for none, NULL when memory ran out. */
+static const char *go_field_unowned_names(CBMArena *arena, const cbm_go_field_funcs_t *f, int from,
+                                          int to, const CBMHashTable *held) {
+    size_t size = SKIP_ONE;
+    for (int i = from; i < to; i++) {
+        size += strlen(f->rows[i].field) + sizeof("\"\",");
+    }
+    char *names = cbm_arena_alloc(arena, size);
+    char *at = names;
+    for (int i = from; names && i < to; i++) {
+        if (cbm_ht_get(held, f->rows[i].field)) {
+            at += snprintf(at, size - (size_t)(at - names), "%s\"%s\"", at > names ? "," : "",
+                           f->rows[i].field);
+        }
+    }
+    if (names) {
+        *at = '\0';
+    }
+    return names;
+}
+
 /* Keep the unowned names of each file that are names of fields in `values`. */
 static bool go_field_write_unowned(cbm_pipeline_ctx_t *ctx, const cbm_go_field_funcs_t *f,
                                    const go_field_value_t *values, int count) {
@@ -526,15 +548,12 @@ static bool go_field_write_unowned(cbm_pipeline_ctx_t *ctx, const cbm_go_field_f
     bool ok = held != NULL;
     while (ok && i < f->count && f->rows[i].kind == GO_FIELD_UNOWNED) {
         const char *rel = f->rows[i].rel;
-        const char *names = "";
-        for (; i < f->count && f->rows[i].kind == GO_FIELD_UNOWNED &&
-               strcmp(f->rows[i].rel, rel) == 0;
-             i++) {
-            if (names && cbm_ht_get(held, f->rows[i].field)) {
-                names = cbm_arena_sprintf(&arena, "%s%s\"%s\"", names, names[0] ? "," : "",
-                                          f->rows[i].field);
-            }
+        const int first = i;
+        while (i < f->count && f->rows[i].kind == GO_FIELD_UNOWNED &&
+               strcmp(f->rows[i].rel, rel) == 0) {
+            i++;
         }
+        const char *names = go_field_unowned_names(&arena, f, first, i, held);
         ok = names && (!names[0] || go_field_mark_file(ctx, &arena, rel, names));
     }
     cbm_arena_destroy(&arena);
