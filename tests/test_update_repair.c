@@ -1448,6 +1448,31 @@ static const ur_case_t ts_literal_case = {ts_literal_files,
                                           24};
 #undef UR_TYPES
 
+/* Only the file of the literal is read again: its type, and the interface that the type extends
+ * and that declares the method, stay as they are. */
+static const char *const ts_literal_kept_wanted[] = {
+    "OVERRIDE urinc.src.far.save>urinc.src.store.Store.save\n", NULL};
+static const ur_case_t ts_literal_kept_case = {
+    ts_literal_files,
+    UR_COUNT(ts_literal_files),
+    "src/far.ts",
+    "import { Sub } from './sub';\nexport const far: Sub = {\n  save() {\n    return;\n  },\n};\n",
+    "src/pad%d.ts",
+    "export function pad%d(): number { return %d; }\n",
+    false,
+    ts_literal_kept_wanted,
+    24};
+
+TEST(update_repair_ts_typed_literal_alone) {
+    ASSERT_TRUE(ur_case_run(&ts_literal_kept_case, false));
+    PASS();
+}
+
+TEST(update_repair_ts_typed_literal_alone_parallel) {
+    ASSERT_TRUE(ur_case_run(&ts_literal_kept_case, true));
+    PASS();
+}
+
 TEST(update_repair_ts_typed_literal) {
     ASSERT_TRUE(ur_case_run(&ts_literal_case, false));
     PASS();
@@ -1818,6 +1843,8 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_ts_signature_behind_an_index_parallel);
     RUN_TEST(update_repair_ts_typed_literal);
     RUN_TEST(update_repair_ts_typed_literal_parallel);
+    RUN_TEST(update_repair_ts_typed_literal_alone);
+    RUN_TEST(update_repair_ts_typed_literal_alone_parallel);
     RUN_TEST(update_repair_saved_edges_stand_in_by_type);
     RUN_TEST(update_repair_cpp);
     RUN_TEST(update_repair_cpp_parallel);
