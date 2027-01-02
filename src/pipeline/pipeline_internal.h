@@ -1107,6 +1107,27 @@ bool cbm_pipeline_emit_route_registration(cbm_gbuf_t *gb, int64_t source_id, int
  * properties makes the Route `route_qn` by itself. */
 bool cbm_pipeline_decorates_route(const char *properties_json, const char *route_qn);
 
+/* -- The file of a Route (#1366) --
+ *
+ * A Route is one node for all who register, handle or call its path, so the
+ * passes make it without a file. Its file is read from the finished edges: the
+ * file that declares it, by a registration call or by the decorator or place of
+ * its handler. Of several the first by path, one outside the tests before a
+ * test. A Route that is only called has none, and one that comes from a
+ * configuration or .proto file keeps the file its pass gave it.
+ *
+ * declares: whether the edge (type, properties) from a node with
+ * `source_props` declares the Route `route_qn`. pick: the one of two files that
+ * goes first; either may be NULL or empty. */
+bool cbm_pipeline_declares_route(const char *edge_type, const char *edge_props,
+                                 const char *source_props, const char *route_qn);
+const char *cbm_pipeline_pick_route_file(const char *a, const char *b);
+void cbm_pipeline_attribute_routes(cbm_gbuf_t *gb);
+/* Before an update purges `paths`: take the file from every Route that another
+ * file declares or calls, so that it stays and meets the passes as a full build
+ * makes it. */
+void cbm_pipeline_release_routes(cbm_gbuf_t *gb, const char *const *paths, int path_count);
+
 /* Where composer's PSR-4 autoloader places a PHP class member. Tri-state, so
  * "no prefix covers the class" (another strategy may answer) is never
  * confused with "a prefix covers it but places nothing" (final). */
@@ -1759,7 +1780,7 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
 /* Post-merge: create Route nodes for HTTP_CALLS/ASYNC_CALLS edges that
  * have url_path in properties but point to library functions instead of routes.
  * Re-targets these edges to Route nodes for cross-service traversal. Ends with
- * cbm_pipeline_post_resolve_routes_all. */
+ * cbm_pipeline_post_resolve_routes_all and cbm_pipeline_attribute_routes. */
 void cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb);
 
 /* -- Post-resolve file step --
@@ -3159,6 +3180,12 @@ int cbm_delta_drop_edgeless(cbm_store_t *store, const char *project, const char 
  * over the patched staging graph, which alone holds every service of the
  * project. 0, or CBM_NOT_FOUND on a store failure. */
 int cbm_delta_unlink_grpc_short_routes(cbm_store_t *store, const char *project);
+/* cbm_pipeline_release_routes and cbm_pipeline_attribute_routes over the
+ * staging graph, which alone holds the edges of the unchanged files. 0, or
+ * CBM_NOT_FOUND on a store failure. */
+int cbm_delta_release_routes(cbm_store_t *store, const char *project, const char *const *paths,
+                             int path_count);
+int cbm_delta_attribute_routes(cbm_store_t *store, const char *project);
 int cbm_delta_link_grpc_short_routes(cbm_store_t *store, const char *project);
 /* The HANDLES edges of route registrations that an update of `paths` (parsed
  * again or deleted) touches. Before the snapshot and the purge, unlink deletes
