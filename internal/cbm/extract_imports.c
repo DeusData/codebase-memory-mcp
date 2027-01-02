@@ -669,6 +669,14 @@ static void py_drop_absolute_imports(CBMImportArray *imports, int first) {
     imports->count = keep;
 }
 
+/* Writes `text` and `end` at `at`, which has the room. Returns the place after them. */
+static char *py_put_text(char *at, const char *text, char end) {
+    size_t len = strlen(text);
+    memcpy(at, text, len);
+    at[len] = end;
+    return at + len + 1;
+}
+
 /* What the module binds by an import that may have no edge: a star and the imports
  * under a compound statement (`try: import a except ImportError: ...`), which are
  * not recorded above, and the relative ones, which have none when their name is
@@ -715,12 +723,12 @@ static void py_note_import_paths(CBMExtractCtx *ctx) {
     CBMArena *a = ctx->arena;
     char *names = star || imports->count > first ? (char *)cbm_arena_alloc(a, len) : NULL;
     if (names && ctx->result->defs.count > 0) {
-        size_t at = (size_t)snprintf(names, len, "%s", star ? "*|" : "");
+        char *at = star ? py_put_text(names, "*", '|') : names;
         for (int i = first; i < imports->count; i++) {
-            const CBMImport *imp = &imports->items[i];
-            at +=
-                (size_t)snprintf(names + at, len - at, "%s=%s|", imp->local_name, imp->module_path);
+            at = py_put_text(at, imports->items[i].local_name, '=');
+            at = py_put_text(at, imports->items[i].module_path, '|');
         }
+        *at = '\0';
         CBMDefinition *module = &ctx->result->defs.items[0];
         module->extra_props =
             cbm_props_with_pair(a, module->extra_props, CBM_PROP_IMPORT_PATHS, names);
