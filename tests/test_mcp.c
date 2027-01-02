@@ -11220,6 +11220,84 @@ TEST(tool_trace_path_unresolved_callers) {
     PASS();
 }
 
+/* An edge type the index does not hold matches nothing. The empty answer says so
+ * and lists the types there are; an answer with rows, or one for types the
+ * index holds, is not changed. */
+TEST(tool_trace_path_names_an_edge_type_the_index_lacks) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    cbm_mcp_server_set_project(srv, "app");
+    ASSERT_EQ(cbm_store_upsert_project(st, "app", "/tmp/app"), CBM_STORE_OK);
+    cbm_node_t node = {.project = "app",
+                       .label = "Function",
+                       .name = "name",
+                       .qualified_name = "app.name",
+                       .file_path = "app.rs"};
+    int64_t target = cbm_store_upsert_node(st, &node);
+    ASSERT_GT(target, 0);
+    node.name = "caller";
+    node.qualified_name = "app.caller";
+    int64_t caller = cbm_store_upsert_node(st, &node);
+    ASSERT_GT(caller, 0);
+    cbm_edge_t call = {.project = "app", .source_id = caller, .target_id = target, .type = "CALLS"};
+    ASSERT_GT(cbm_store_insert_edge(st, &call), 0);
+    cbm_edge_t usage = {
+        .project = "app", .source_id = target, .target_id = caller, .type = "USAGE"};
+    ASSERT_GT(cbm_store_insert_edge(st, &usage), 0);
+
+    static const struct {
+        const char *args;
+        const char *missing; /* the type the hint names, NULL for no hint */
+    } cases[] = {
+        {"\"edge_types\":[\"CALL\"]", "CALL"},
+        {"\"edge_types\":[\"calls\"],\"format\":\"json\"", "calls"},
+        /* Rows were found, or every type is in the index. */
+        {"\"edge_types\":[\"CALL\",\"CALLS\"]", NULL},
+        {"\"direction\":\"inbound\",\"edge_types\":[\"USAGE\"]", NULL},
+        {"\"direction\":\"outbound\"", NULL},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char args[CBM_SZ_512];
+        snprintf(args, sizeof(args), "{\"project\":\"app\",\"function_name\":\"name\",%s}",
+                 cases[i].args);
+        char *response = cbm_mcp_handle_tool(srv, "trace_path", args);
+        char *inner = extract_text_content(response);
+        ASSERT_NOT_NULL(inner);
+        ASSERT_NULL(strstr(response, "\"isError\":true"));
+        char expected[CBM_SZ_128] = "";
+        if (cases[i].missing) {
+            snprintf(expected, sizeof(expected),
+                     "this index has no %s edges; its edge types: CALLS, USAGE", cases[i].missing);
+        }
+        bool as_expected = cases[i].missing ? strstr(inner, expected) != NULL
+                                            : strstr(inner, "this index has no") == NULL;
+        if (!as_expected) {
+            printf("  case %zu: %s\n", i, inner);
+        }
+        ASSERT_TRUE(as_expected);
+        free(inner);
+        free(response);
+    }
+
+    /* The smallest budget has no room for the hint: the answer is the one
+     * without it, not a cut one. */
+    char *response = cbm_mcp_handle_tool(
+        srv, "trace_path",
+        "{\"project\":\"app\",\"function_name\":\"name\","
+        "\"edge_types\":[\"LONG_EDGE_TYPE_NAME_THAT_NO_INDEX_HAS_LONG_EDGE_TYPE_NAME_X\"],"
+        "\"format\":\"json\",\"max_output_tokens\":128}");
+    char *inner = extract_text_content(response);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_TRUE(strlen(inner) <= 512U);
+    ASSERT_NOT_NULL(strstr(inner, "\"callers_total\":0"));
+    ASSERT_NULL(strstr(inner, "truncated"));
+    free(inner);
+    free(response);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 /* #2816: stored recursion must remain visible even when the CALLS graph has
  * no self-edges. Removing metadata emission must fail these assertions. */
 TEST(tool_trace_path_recursion_metadata_issue2816) {
@@ -36841,6 +36919,7 @@ SUITE(mcp) {
 
     /* Tool handlers with validation */
     RUN_TEST(tool_trace_path_unresolved_callers);
+    RUN_TEST(tool_trace_path_names_an_edge_type_the_index_lacks);
     RUN_TEST(tool_trace_path_recursion_metadata_issue2816);
     RUN_TEST(tool_trace_path_recursion_union_and_edges_issue2816);
     RUN_TEST(tool_trace_path_recursion_survives_budget_floor_issue2816);
