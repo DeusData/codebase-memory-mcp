@@ -542,15 +542,11 @@ TSNode cbm_csharp_last_operand(TSNode op) {
         strcmp(kind, "range_expression") != 0) {
         return (TSNode){0};
     }
-    for (uint32_t i = ts_node_child_count(op); i > 0; i--) {
-        TSNode last = ts_node_child(op, i - 1);
-        const char *last_kind = ts_node_type(last);
-        if (strcmp(last_kind, "comment") != 0) {
-            bool value = ts_node_is_named(last) || strcmp(last_kind, "this") == 0;
-            return value ? last : (TSNode){0};
-        }
-    }
-    return (TSNode){0};
+    uint32_t count = ts_node_child_count(op);
+    TSNode last = count > 0 ? ts_node_child(op, count - 1) : (TSNode){0};
+    /* `this` is no named node, and neither is the `..` of `a..` */
+    bool value = count > 0 && (ts_node_is_named(last) || strcmp(ts_node_type(last), "this") == 0);
+    return value ? last : (TSNode){0};
 }
 
 TSNode cbm_csharp_null_conditional_receiver(TSNode access) {

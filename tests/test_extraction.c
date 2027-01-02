@@ -2113,6 +2113,7 @@ TEST(csharp_null_conditional_callee_keeps_its_receiver) {
         {"-this?.Run()", "this.Run"},
         {"!this?.Mine().Ok()", "this.Mine().Ok"},
         {"!/* ? */ this?.Run()", "this.Run"},
+        {"-n /* ? */ ?.Run()", "n /* ? */ .Run"},
         {"c ? n?.Run() : b ? m?.Run() : o?.Run()", "o.Run"},
         {"n?.Next!.Run()", "n.Next!.Run"},
         {"n /* ? */ ?.Run()", "n /* ? */ .Run"},

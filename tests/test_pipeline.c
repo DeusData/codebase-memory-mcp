@@ -46589,7 +46589,7 @@ static const char *const cs_cond_contents[] = {
     "namespace N;\n\npublic static class Ext\n{\n    public static int Twice(this int a) "
     "{ return 2 * a; }\n    public static int OrZero(this int? a) { return 0; }\n"
     "    public static void Show(this Node n) { }\n"
-    "    public static Node ToNode(this int a) { return null; }\n}\n",
+    "    public static Tool Made(this int a) { return null; }\n}\n",
     /* Use.cs */
     "using System;\nusing System.Collections.Generic;\nusing System.IO;\n\nnamespace N;\n\n"
     "public class Use\n{\n    private Node _n;\n    private Stream _s;\n"
@@ -46612,7 +46612,7 @@ static const char *const cs_cond_contents[] = {
     "    public void Nullable() { var c = _n?.Count; c.OrZero(); }\n"
     "    public void Group() { (_n?.Count).OrZero(); }\n"
     "    public void Optional(int? v) { v?.Twice(); }\n"
-    "    public void OptionalToo(int? v) { v?.ToNode().Run(); }\n"
+    "    public void OptionalToo(int? v) { v?.Made().Run(); }\n"
     "    public void Framework() { _s?.Dispose(); }\n"
     "    public void Event() { Changed?.Invoke(1); }\n"
     "    public void Dynamic(dynamic d) { d?.Only(); }\n"
@@ -46638,7 +46638,7 @@ static const cs_wanted_call_t cs_cond_calls[] = {
     {"Use.Use.Name", "Tool.Sink.Log", true},           {"Use.Use.Name", "Tool.Logger.Log", false},
     {"Use.Use.Extension", "Ext.Ext.Show", true},       {"Use.Use.Value", "Ext.Ext.Twice", true},
     {"Use.Use.Nullable", "Ext.Ext.OrZero", true},      {"Use.Use.Optional", "Ext.Ext.Twice", true},
-    {"Use.Use.OptionalToo", "Node.Node.Run", true},    {"Use.Use.Group", "Ext.Ext.OrZero", true},
+    {"Use.Use.OptionalToo", "Tool.Tool.Run", true},    {"Use.Use.Group", "Ext.Ext.OrZero", true},
     {"Use.Use.Framework", "Tool.Tool.Dispose", false}, {"Use.Use.Event", "Tool.Tool.Invoke", false},
     {"Use.Use.Dynamic", "Tool.Tool.Only", false},      {"Use.Use.Unknown", "Tool.Tool.Only", false},
     {"Use.Use.ForeignToo", "Node.Node.Run", false},    {"Use.Use.Element", "Tool.Tool.Only", false},
@@ -46762,7 +46762,11 @@ static const cs_spelling_t cs_spellings[] = {
     /* `!` is a link of the chain */
     {"n?.Count!.Twice();", "Ext.Ext.Twice"},
     {"n?.Next!.Run();", "Node.Node.Run"},
-    {"b || n?.Next!.Ok();", "Node.Node.Ok"}};
+    {"b || n?.Next!.Ok();", "Node.Node.Ok"},
+    {"m.Ask(o == n?.Next!);", "Ext.Ext.Ask"},
+    /* a text is no bool: no Ask */
+    {"m.Ask(o + (b ? m : n)?.Name);", NULL},
+    {"m.Ask(o + n?.Count + \"x\");", NULL}};
 
 static const char *const cs_spelling_operators[] = {
     "??", "||", "&&", "|",  "^", "&", "==", "!=", "<", ">",
