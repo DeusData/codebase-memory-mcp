@@ -3889,8 +3889,10 @@ static bool try_drf_action_decorator(CBMArena *a, TSNode dchild, const char *sou
 // path-shaped is not a route -- unittest.mock's `@patch("subprocess.run")`
 // shares its name with the HTTP verb and used to mint a PATCH "/" handler for
 // every mocked test function (distilled from PR #1245).
-static bool try_route_from_decorator_call(CBMArena *a, TSNode dchild, const char *source,
-                                          const char **out_path, const char **out_method) {
+static bool try_route_from_decorator_call(CBMExtractCtx *ctx, TSNode dchild, const char **out_path,
+                                          const char **out_method) {
+    CBMArena *a = ctx->arena;
+    const char *source = ctx->source;
     TSNode fn = ts_node_child_by_field_name(dchild, TS_FIELD("function"));
     if (ts_node_is_null(fn)) {
         fn = ts_node_named_child(dchild, 0);
@@ -3908,6 +3910,7 @@ static bool try_route_from_decorator_call(CBMArena *a, TSNode dchild, const char
     TSNode args = find_decorator_args(dchild);
     if (!ts_node_is_null(args)) {
         const char *path = extract_route_path_from_args(a, args, source, false);
+        path = cbm_py_router_route_path(ctx, dchild, path);
         if (path) {
             *out_path = path;
             *out_method = method;
@@ -4274,9 +4277,11 @@ static void proto_http_route(CBMArena *a, TSNode rpc, const char *source, const 
     }
 }
 
-static void extract_route_from_decorators(CBMArena *a, TSNode func_node, const char *source,
+static void extract_route_from_decorators(CBMExtractCtx *ctx, TSNode func_node,
                                           const CBMLangSpec *spec, const char **out_path,
                                           const char **out_method) {
+    CBMArena *a = ctx->arena;
+    const char *source = ctx->source;
     *out_path = NULL;
     *out_method = NULL;
 
@@ -4303,7 +4308,7 @@ static void extract_route_from_decorators(CBMArena *a, TSNode func_node, const c
             if (strcmp(ts_node_type(dchild), "call") != 0) {
                 continue;
             }
-            if (try_route_from_decorator_call(a, dchild, source, out_path, out_method)) {
+            if (try_route_from_decorator_call(ctx, dchild, out_path, out_method)) {
                 return;
             }
             if (try_drf_action_decorator(a, dchild, source, func_node, out_path, out_method)) {
@@ -7747,6 +7752,15 @@ const char **cbm_props_with_pair(CBMArena *a, const char **props, const char *ke
     return out;
 }
 
+bool cbm_props_have(const char *const *extra_props, const char *key) {
+    for (const char *const *kv = extra_props; kv && kv[0] && kv[SKIP_ONE]; kv += PAIR_LEN) {
+        if (strcmp(kv[0], key) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 #ifdef CBM_ENABLE_TEST_SEAMS
 static _Atomic uint64_t g_test_span_work = 0;
 void cbm_test_span_test_reset(void) {
@@ -9947,7 +9961,8 @@ uint64_t cbm_js_callback_test_work(void) {
 struct CBMJsCallback {
     uint32_t start_byte;
     uint32_t end_byte;
-    int def; /* read before anything moves the definitions (js_callbacks_settle) */
+    uint32_t object; /* the start byte of the object it is a member of */
+    int def;         /* read before anything moves the definitions (js_callbacks_settle) */
     const char *qn;
 };
 
@@ -9963,6 +9978,7 @@ static void js_callback_record(CBMExtractCtx *ctx, TSNode node) {
     if (ts_node_is_null(parent) || !doc_kind_is(parent, method ? "object" : "pair")) {
         return;
     }
+    TSNode object = method ? parent : ts_node_parent(parent);
     if (ctx->js_callback_count == ctx->js_callback_cap) {
         int cap = ctx->js_callback_cap ? ctx->js_callback_cap * PAIR_LEN : CBM_SZ_16;
         CBMArena *scratch = ctx->scratch ? ctx->scratch : ctx->arena;
@@ -9977,9 +9993,9 @@ static void js_callback_record(CBMExtractCtx *ctx, TSNode node) {
         ctx->js_callback_cap = cap;
     }
     int def = ctx->result->defs.count - SKIP_ONE;
-    ctx->js_callbacks[ctx->js_callback_count++] =
-        (struct CBMJsCallback){ts_node_start_byte(node), ts_node_end_byte(node), def,
-                               ctx->result->defs.items[def].qualified_name};
+    ctx->js_callbacks[ctx->js_callback_count++] = (struct CBMJsCallback){
+        ts_node_start_byte(node), ts_node_end_byte(node), ts_node_start_byte(object), def,
+        ctx->result->defs.items[def].qualified_name};
 }
 
 /* The last member met so far of one name. */
@@ -9989,13 +10005,16 @@ typedef struct {
     size_t shared_len; /* the length of the name without it */
     const char **mark; /* where its CBM_PROP_TYPED_ONLY key goes */
     const char *marked;
+    int block;       /* its object: the first definition of its program, */
+    uint32_t object; /* and the start byte */
+    bool shared;     /* members of two or more objects have the name */
 } js_member_name_t;
 
 enum { JS_CALLBACK_ORDINAL_CAP = 32 };
 
 /* The place of the typed-only key in the properties of `def`: the list ends
- * there until the key is written. `*marked` when the definition has the key
- * already, NULL without memory. */
+ * there until the key, or that of a shared name, is written. `*marked` when the
+ * definition has the key already, NULL without memory. */
 static const char **js_member_mark(CBMExtractCtx *ctx, CBMDefinition *def, const char **marked) {
     int n = 0;
     for (; def->extra_props && def->extra_props[n]; n += PAIR_LEN) {
@@ -10043,6 +10062,12 @@ static void js_callbacks_settle(CBMExtractCtx *ctx) {
                      n->members);
             *n->mark = CBM_PROP_TYPED_ONLY;
         }
+        /* A getter and its setter, or a key written twice, are one object's. */
+        int block = ctx->js_callbacks[0].def;
+        n->shared =
+            n->shared || (n->members > 0 && (n->block != block || n->object != row->object));
+        n->block = block;
+        n->object = row->object;
         n->members++;
         n->shared_len = strlen(row->qn);
         n->qn = cbm_arena_alloc(ctx->arena, n->shared_len + JS_CALLBACK_ORDINAL_CAP);
@@ -10051,11 +10076,49 @@ static void js_callbacks_settle(CBMExtractCtx *ctx) {
             n->qn = NULL;
             continue;
         }
+        *n->mark = n->shared ? CBM_PROP_SHARED_MEMBER : *n->mark;
         memcpy(n->qn, row->qn, n->shared_len + SKIP_ONE);
         def->qualified_name = n->qn;
         row->qn = n->qn;
     }
     cbm_ht_free(own);
+}
+
+/* Take the mark of a shared name off `def`. */
+static void js_unmark_shared(CBMDefinition *def) {
+    const char **to = def->extra_props;
+    for (const char **kv = to; kv[0]; kv += PAIR_LEN) {
+        if (strcmp(kv[0], CBM_PROP_SHARED_MEMBER) != 0) {
+            to[0] = kv[0];
+            to[SKIP_ONE] = kv[SKIP_ONE];
+            to += PAIR_LEN;
+        }
+    }
+    to[0] = NULL;
+}
+
+void cbm_js_settle_shared_members(CBMExtractCtx *ctx) {
+    CBMDefArray *defs = &ctx->result->defs;
+    CBMHashTable *marked = NULL;
+    for (int i = 0; i < defs->count; i++) {
+        CBMDefinition *d = &defs->items[i];
+        JS_CALLBACK_WORK();
+        if (d->extra_props && cbm_props_have(d->extra_props, CBM_PROP_SHARED_MEMBER)) {
+            marked = marked ? marked : cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, CBM_SZ_16);
+            if (marked) {
+                cbm_ht_set(marked, d->qualified_name, d);
+            }
+        }
+    }
+    for (int i = 0; marked && i < defs->count; i++) {
+        const CBMDefinition *d = &defs->items[i];
+        JS_CALLBACK_WORK();
+        CBMDefinition *member = d->qualified_name ? cbm_ht_get(marked, d->qualified_name) : NULL;
+        if (member && member != d) {
+            js_unmark_shared(member);
+        }
+    }
+    cbm_ht_free(marked);
 }
 
 const char *cbm_js_callback_qn(const CBMExtractCtx *ctx, TSNode node) {
@@ -10407,7 +10470,7 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
 
     // Decorators + route extraction from decorator AST
     def.decorators = extract_decorators(a, node, ctx->source, ctx->language, spec);
-    extract_route_from_decorators(a, node, ctx->source, spec, &def.route_path, &def.route_method);
+    extract_route_from_decorators(ctx, node, spec, &def.route_path, &def.route_method);
     if (ctx->language == CBM_LANG_PYTHON) {
         def_set_type_params(a, &def, py_type_param_names(a, node, ctx->source));
         def_set_global_names(a, &def, py_body_global_names(a, node, ctx->source));
@@ -13181,7 +13244,7 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
     }
 
     def.decorators = extract_decorators(a, child, ctx->source, ctx->language, spec);
-    extract_route_from_decorators(a, child, ctx->source, spec, &def.route_path, &def.route_method);
+    extract_route_from_decorators(ctx, child, spec, &def.route_path, &def.route_method);
     if (ctx->language == CBM_LANG_VISUALBASIC) {
         vb_set_extension_props(a, child, ctx->source, &def);
     }

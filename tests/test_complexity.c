@@ -1536,6 +1536,82 @@ TEST(complexity_ts_calls_on_imported_classes_look_imports_up_once) {
     PASS();
 }
 
+/* One name with `n` definitions of its own and two object members, `n` names that
+ * only members of two objects have, and `n` calls of each from another file. */
+static int cx_build_tsmembers(const char *root, int n, int edit) {
+    enum { LINE = 160 };
+    size_t cap = (size_t)(n + 1) * 2 * LINE;
+    char *big = malloc(cap);
+    char *use = malloc(cap);
+    size_t b = 0;
+    size_t u = 0;
+    bool ok = big && use;
+    if (ok) {
+        b += (size_t)snprintf(big, cap,
+                              "export function next() {}\n"
+                              "export const p = {next() {}};\nexport const q = {next() {}};\n");
+        u += (size_t)snprintf(use, cap, "// %d\nimport {next, p} from './big';\n", edit);
+    }
+    for (int i = 0; ok && i < n; i++) {
+        b += (size_t)snprintf(
+            big + b, cap - b,
+            "export function scope%d() { const next = () => %d; }\n"
+            "export const a%d = {spin%d() {}}; export const b%d = {spin%d() {}};\n",
+            i, i, i, i, i, i);
+        u += (size_t)snprintf(use + u, cap - u, "next(%d);\nspin%d(%d);\n", i, i, i);
+    }
+    ok = ok && th_write_file(TH_PATH(root, "big.ts"), big) == 0 &&
+         th_write_file(TH_PATH(root, "use.ts"), use) == 0;
+    free(big);
+    free(use);
+    return ok ? 0 : -1;
+}
+
+/* The work that shared member names take in a full index and in the update of the
+ * calling file, for `n` definitions and `n` calls. */
+static int cx_tsmembers_work(int n, uint64_t *full, uint64_t *update) {
+    char root[512];
+    char db[600];
+    snprintf(root, sizeof(root), "%s/cbm_cxmembers_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(root)) {
+        return -1;
+    }
+    snprintf(db, sizeof(db), "%s/cx.db", root);
+    uint64_t *out[] = {full, update};
+    int rc = 0;
+    for (int edit = 0; rc == 0 && edit < 2; edit++) {
+        uint64_t w0 = cbm_registry_test_shared_member_work() + cbm_js_callback_test_work();
+        rc = cx_build_tsmembers(root, n, edit);
+        cbm_pipeline_t *p = rc == 0 ? cbm_pipeline_new(root, db, CBM_MODE_FULL) : NULL;
+        rc = p ? cbm_pipeline_run(p) : -1;
+        cbm_pipeline_free(p);
+        *out[edit] = cbm_registry_test_shared_member_work() + cbm_js_callback_test_work() - w0;
+    }
+    bool updated =
+        cbm_pipeline_incremental_test_last_route() == CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR;
+    (void)cx_remove_corpus(root);
+    return rc == 0 && updated ? 0 : -1;
+}
+
+TEST(complexity_ts_shared_member_names_stay_linear) {
+    enum { N = 100 };
+    uint64_t full[2];
+    uint64_t update[2];
+    ASSERT_EQ(cx_tsmembers_work(N, &full[0], &update[0]), 0);
+    ASSERT_EQ(cx_tsmembers_work(2 * N, &full[1], &update[1]), 0);
+    double full_r = cx_ratio((double)full[1], (double)full[0]);
+    double update_r = cx_ratio((double)update[1], (double)update[0]);
+    printf("    shared member names: full %llu -> %llu, update %llu -> %llu (ratios %.2f, %.2f)\n",
+           (unsigned long long)full[0], (unsigned long long)full[1], (unsigned long long)update[0],
+           (unsigned long long)update[1], full_r, update_r);
+    /* every refused call asks, in both runs */
+    ASSERT_GTE(full[0], (uint64_t)N);
+    ASSERT_GTE(update[0], (uint64_t)N);
+    ASSERT_TRUE(full_r >= CX_RATIO_LO && full_r <= CX_RATIO_HI);
+    ASSERT_TRUE(update_r >= CX_RATIO_LO && update_r <= CX_RATIO_HI);
+    PASS();
+}
+
 TEST(complexity_ts_calls_on_a_default_client_look_imports_up_once) {
     CxMetrics a = {0};
     CxMetrics b = {0};
@@ -3272,6 +3348,7 @@ SUITE(complexity) {
     RUN_TEST(complexity_ts_shared_barrel_stays_linear);
     RUN_TEST(complexity_ts_namespace_members_take_one_walk);
     RUN_TEST(complexity_ts_calls_on_imported_classes_look_imports_up_once);
+    RUN_TEST(complexity_ts_shared_member_names_stay_linear);
     RUN_TEST(complexity_ts_calls_on_a_default_client_look_imports_up_once);
     RUN_TEST(complexity_ts_barrel_chain_stays_linear);
     RUN_TEST(complexity_ts_barrels_share_a_star_target);

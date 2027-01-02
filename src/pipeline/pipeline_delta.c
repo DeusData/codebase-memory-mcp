@@ -1450,8 +1450,14 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
      * Go struct or a Python class serves (CBM_PROP_GRPC_SERVES): a re-parsed
      * file's methods get their HANDLES by it (create_grpc_handles).
      *
+     * And the URLs of a JS/TS constant (CBM_PROP_URL_CONSTANTS, #1147): a
+     * re-resolved caller that imports it takes its URL from them.
+     *
      * And the type of a Go field that may hold an HTTP handler: a re-resolved
-     * route finds its handler by it (go_handler_field). */
+     * route finds its handler by it (go_handler_field).
+     *
+     * And the mark of an object member that no lookup by name finds
+     * (CBM_PROP_SHARED_MEMBER), which the registry seed reads back. */
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(
             db,
@@ -1460,6 +1466,10 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
             " AND instr(properties, '\"http_client\"') > 0"
             " THEN json_object('http_client', json_extract(properties, '$.http_client'),"
             " 'http_base_url', json_extract(properties, '$.http_base_url'))"
+            " WHEN label = 'Variable'"
+            " AND instr(properties, '\"" CBM_PROP_URL_CONSTANTS "\"') > 0"
+            " THEN json_object('" CBM_PROP_URL_CONSTANTS "',"
+            " json_extract(properties, '$." CBM_PROP_URL_CONSTANTS "'))"
             " WHEN instr(properties, '\"param_default_mask\"') > 0"
             " THEN json_object('param_default_mask', json_extract(properties, "
             "'$.param_default_mask'),"
@@ -1509,7 +1519,10 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
             "\":\"true\"'"
             " ELSE '\"" CBM_PROP_PARSE_UNCERTAIN "\":\"true\"' END"
             " WHEN instr(properties, '\"" CBM_PROP_BASES_UNREAD "\"') > 0"
-            " THEN '\"" CBM_PROP_BASES_UNREAD "\":\"true\"' END"
+            " THEN '\"" CBM_PROP_BASES_UNREAD "\":\"true\"'"
+            " WHEN label = 'Function'"
+            " AND instr(properties, '\"" CBM_PROP_SHARED_MEMBER "\":') > 0"
+            " THEN '\"" CBM_PROP_SHARED_MEMBER "\":\"true\"' END"
             " FROM nodes"
             " WHERE project = ?1 AND label NOT IN"
             " ('Macro','Comment','Section','Branch','Commit','Tag')"
@@ -1539,8 +1552,9 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
         const char *vb6_kind = (const char *)sqlite3_column_text(stmt, 12);
         bool vb6_member = delta_vb6_member_kind(vb6_kind);
         /* What the bare-call rule for C++ takes for unclear: a definition the
-         * parser may have misread, a class whose bases it could not read. */
-        const char *cpp_marks = (const char *)sqlite3_column_text(stmt, 13);
+         * parser may have misread, a class whose bases it could not read. Or a
+         * JS/TS object member's mark. */
+        const char *more_marks = (const char *)sqlite3_column_text(stmt, 13);
         char *owner_props =
             parent ? delta_owner_props(project, name, qn, parent, client_props) : NULL;
         const char *props = owner_props ? owner_props : (client_props ? client_props : "{}");
@@ -1552,9 +1566,9 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
         const char *verdict_props = test_props ? test_props : seed_props;
         char *vb6_props = vb6_member ? delta_vb6_member_props(verdict_props, vb6_kind) : NULL;
         char *marked =
-            cpp_marks ? delta_props_with(vb6_props ? vb6_props : verdict_props, cpp_marks) : NULL;
+            more_marks ? delta_props_with(vb6_props ? vb6_props : verdict_props, more_marks) : NULL;
         if ((is_test && !test_props) || (typed_only && !typed_props) ||
-            (vb6_member && !vb6_props) || (cpp_marks && !marked)) {
+            (vb6_member && !vb6_props) || (more_marks && !marked)) {
             /* A proxy without its verdict would rank as production code, one
              * without its exclusion would join the name strategies, a VB6
              * member without its kind would take any call; the run cannot be
@@ -2107,6 +2121,131 @@ int cbm_delta_unlink_handlers(cbm_store_t *store, const char *project, const cha
                                   .again_count = h.again.count,
                                   .cross = h.cross.items,
                                   .cross_count = h.cross.count};
+    return ok ? 0 : CBM_NOT_FOUND;
+}
+
+/* Whether a file outside `purged` declares or calls the Route `in` is bound to:
+ * route_outlives (pass_route_nodes.c). -1 on failure. */
+static int delta_route_outlives(sqlite3_stmt *in, const CBMHashTable *purged) {
+    enum { COL_FILE = 0, COL_TYPE = 1, COL_EDGE = 2, COL_SOURCE = 3, COL_ROUTE = 4 };
+    int rc;
+    while ((rc = sqlite3_step(in)) == SQLITE_ROW) {
+        const char *file = delta_text(in, COL_FILE);
+        const char *type = delta_text(in, COL_TYPE);
+        if (file && cbm_ht_has(purged, file)) {
+            continue;
+        }
+        if (strcmp(type, "HTTP_CALLS") == 0 || strcmp(type, "ASYNC_CALLS") == 0 ||
+            cbm_pipeline_declares_route(type, delta_text(in, COL_EDGE), delta_text(in, COL_SOURCE),
+                                        delta_text(in, COL_ROUTE))) {
+            return SKIP_ONE;
+        }
+    }
+    return rc == SQLITE_DONE ? 0 : CBM_NOT_FOUND;
+}
+
+int cbm_delta_release_routes(cbm_store_t *store, const char *project, const char *const *paths,
+                             int path_count) {
+    delta_flows_t q = {.db = cbm_store_get_db(store), .project = project};
+    delta_ids_t kept = {0};
+    sqlite3_stmt *in = NULL;
+    CBMHashTable *purged = delta_path_set(paths, path_count);
+    bool ok = q.db && purged &&
+              delta_each_path(&q,
+                              "SELECT id FROM nodes WHERE project = ?1 AND file_path = ?2"
+                              " AND label = 'Route'",
+                              paths, path_count, NULL) &&
+              delta_flows_prepare(&q,
+                                  "SELECT s.file_path, e.type, e.properties, s.properties,"
+                                  " r.qualified_name FROM edges e"
+                                  " JOIN nodes s ON s.id = e.source_id"
+                                  " JOIN nodes r ON r.id = e.target_id"
+                                  " WHERE e.project = ?1 AND e.target_id = ?2 AND e.type IN"
+                                  " ('CALLS', 'HANDLES', 'HTTP_CALLS', 'ASYNC_CALLS')",
+                                  &in);
+    for (int i = 0; i < q.routes.count && ok; i++) {
+        delta_flows_bind_id(&q, in, q.routes.items[i]);
+        int outlives = delta_route_outlives(in, purged);
+        ok = outlives >= 0;
+        if (outlives > 0) {
+            delta_ids_add(&kept, q.routes.items[i]);
+        }
+    }
+    sqlite3_finalize(in);
+    ok = ok &&
+         delta_each_id(&q, "UPDATE nodes SET file_path = '' WHERE project = ?1 AND id = ?2", &kept);
+    cbm_ht_free(purged);
+    cbm_free(CBM_MEM_CLASS_OTHER, kept.items);
+    delta_flows_free(&q);
+    return ok ? 0 : CBM_NOT_FOUND;
+}
+
+typedef struct {
+    int64_t id;
+    const char *was;
+    const char *file;
+} delta_route_file_t;
+
+int cbm_delta_attribute_routes(cbm_store_t *store, const char *project) {
+    enum { COL_ID = 0, COL_QN = 1, COL_WAS = 2, COL_FILE = 3, COL_TYPE = 4, COL_EDGE = 5 };
+    enum { COL_SOURCE = 6 };
+    delta_flows_t q = {.db = cbm_store_get_db(store), .project = project};
+    CBMArena arena;
+    cbm_arena_init_lazy(&arena, CBM_SZ_4K);
+    delta_route_file_t *items = NULL;
+    int count = 0;
+    int cap = 0;
+    sqlite3_stmt *stmt = NULL;
+    bool ok = q.db &&
+              delta_flows_prepare(&q,
+                                  "SELECT r.id, r.qualified_name, r.file_path, s.file_path, e.type,"
+                                  " e.properties, s.properties FROM nodes r"
+                                  " CROSS JOIN edges e ON e.target_id = r.id"
+                                  " JOIN nodes s ON s.id = e.source_id"
+                                  " WHERE r.project = ?1 AND r.label = 'Route'"
+                                  " AND e.type IN ('CALLS', 'HANDLES') ORDER BY r.id",
+                                  &stmt);
+    int rc = SQLITE_DONE;
+    if (ok) {
+        sqlite3_bind_text(stmt, DELTA_BIND_1, project, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+    }
+    while (ok && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        if (!cbm_pipeline_declares_route(delta_text(stmt, COL_TYPE), delta_text(stmt, COL_EDGE),
+                                         delta_text(stmt, COL_SOURCE), delta_text(stmt, COL_QN))) {
+            continue;
+        }
+        int64_t id = sqlite3_column_int64(stmt, COL_ID);
+        if (count == 0 || items[count - SKIP_ONE].id != id) {
+            ok = delta_room(&arena, (void **)&items, count, &cap, sizeof(*items));
+            if (!ok) {
+                break;
+            }
+            items[count++] =
+                (delta_route_file_t){.id = id, .was = delta_col(&arena, stmt, COL_WAS)};
+        }
+        delta_route_file_t *item = &items[count - SKIP_ONE];
+        const char *file = delta_text(stmt, COL_FILE);
+        if (file && cbm_pipeline_pick_route_file(item->file, file) == file) {
+            item->file = delta_col(&arena, stmt, COL_FILE);
+            ok = item->file != NULL;
+        }
+    }
+    ok = ok && rc == SQLITE_DONE;
+    sqlite3_finalize(stmt);
+    stmt = NULL;
+    ok = ok && delta_flows_prepare(
+                   &q, "UPDATE nodes SET file_path = ?3 WHERE project = ?1 AND id = ?2", &stmt);
+    for (int i = 0; i < count && ok; i++) {
+        if (!items[i].file || !items[i].file[0] || !items[i].was ||
+            strcmp(items[i].file, items[i].was) == 0) {
+            continue;
+        }
+        delta_flows_bind_id(&q, stmt, items[i].id);
+        sqlite3_bind_text(stmt, DELTA_BIND_3, items[i].file, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+        ok = sqlite3_step(stmt) == SQLITE_DONE;
+    }
+    sqlite3_finalize(stmt);
+    cbm_arena_destroy(&arena);
     return ok ? 0 : CBM_NOT_FOUND;
 }
 

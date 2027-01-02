@@ -2475,6 +2475,12 @@ int cbm_gbuf_delete_edgeless(cbm_gbuf_t *gb, const char *label) {
     return n;
 }
 
+void cbm_gbuf_set_file_path(cbm_gbuf_t *gb, int64_t id, const char *file_path) {
+    if (gb && id > 0 && id < gb->by_id_cap && gb->by_id[id]) {
+        gb->by_id[id]->file_path = (char *)gb_intern(gb, file_path ? file_path : "");
+    }
+}
+
 int cbm_gbuf_load_from_db(cbm_gbuf_t *gb, const char *db_path, const char *project) {
     if (!gb || !db_path || !project) {
         return CBM_NOT_FOUND;
