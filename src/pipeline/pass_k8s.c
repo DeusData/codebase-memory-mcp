@@ -2959,14 +2959,11 @@ static bool is_gomod_file(const char *base) {
     return strcmp(base, "go.mod") == 0;
 }
 
-static bool is_requirements_file(const char *base) {
-    return strcmp(base, "requirements.txt") == 0;
-}
-
 /* Emit a DEPENDS_ON edge from the manifest file node to a (shared, per-project)
- * external Package node.  Mirrors the Helm Chart.yaml DEPENDS_ON shape. */
-static int emit_dep_edge(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *src, const char *rel_path,
-                         const char *ecosystem, const char *name) {
+ * external Package node.  Mirrors the Helm Chart.yaml DEPENDS_ON shape: the
+ * node has no file, so an update of one manifest leaves it to the others. */
+static int emit_dep_edge(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *src, const char *ecosystem,
+                         const char *name) {
     if (!name || !name[0]) {
         return 0;
     }
@@ -2974,8 +2971,7 @@ static int emit_dep_edge(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *src, co
     snprintf(dep_qn, sizeof(dep_qn), "%s.__%s_dep__.%s", ctx->project_name, ecosystem, name);
     char dep_props[CBM_SZ_256];
     snprintf(dep_props, sizeof(dep_props), "{\"source\":\"%s\",\"external\":true}", ecosystem);
-    int64_t dep_id =
-        cbm_gbuf_upsert_node(ctx->gbuf, "Package", name, dep_qn, rel_path, SKIP_ONE, 0, dep_props);
+    int64_t dep_id = cbm_gbuf_upsert_node(ctx->gbuf, "Package", name, dep_qn, "", 0, 0, dep_props);
     if (dep_id > 0 && dep_id != src->id) {
         cbm_gbuf_insert_edge(ctx->gbuf, src->id, dep_id, "DEPENDS_ON", "{}");
         return 1;
@@ -3002,7 +2998,7 @@ static void first_token(const char *line, char *out, size_t out_sz) {
  * DEPENDS_ON edge per dependency.  go.mod requires are not surfaced as imports
  * by the extraction layer, so we parse the manifest text directly here. */
 static int parse_gomod_deps(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *src,
-                            const char *rel_path, const char *source) {
+                            const char *source) {
     int edges = 0;
     bool in_block = false;
     const char *p = source;
@@ -3023,7 +3019,7 @@ static int parse_gomod_deps(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *src,
             } else if (t[0] && t[0] != '/') {
                 char name[CBM_SZ_256];
                 first_token(t, name, sizeof(name));
-                edges += emit_dep_edge(ctx, src, rel_path, "gomod", name);
+                edges += emit_dep_edge(ctx, src, "gomod", name);
             }
         } else if (strncmp(t, "require", 7) == 0 && (t[7] == ' ' || t[7] == '\t' || t[7] == '(')) {
             const char *rest = t + 7;
@@ -3035,7 +3031,7 @@ static int parse_gomod_deps(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *src,
             } else if (*rest) {
                 char name[CBM_SZ_256];
                 first_token(rest, name, sizeof(name));
-                edges += emit_dep_edge(ctx, src, rel_path, "gomod", name);
+                edges += emit_dep_edge(ctx, src, "gomod", name);
             }
         }
         if (!eol) {
@@ -3050,7 +3046,7 @@ static int parse_gomod_deps(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *src,
  * DEPENDS_ON edge per dependency.  The package name is the leading token up to
  * the first version/extras/comment delimiter. */
 static int parse_requirements_deps(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *src,
-                                   const char *rel_path, const char *source) {
+                                   const char *source) {
     int edges = 0;
     const char *p = source;
     while (p && *p) {
@@ -3075,7 +3071,7 @@ static int parse_requirements_deps(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_
                 n++;
             }
             name[n] = '\0';
-            edges += emit_dep_edge(ctx, src, rel_path, "pypi", name);
+            edges += emit_dep_edge(ctx, src, "pypi", name);
         }
         if (!eol) {
             break;
@@ -3096,9 +3092,8 @@ static void handle_dep_manifest(cbm_pipeline_ctx_t *ctx, const char *rel_path, c
     if (!src) {
         return;
     }
-    int dep_edges = strcmp(ecosystem, "gomod") == 0
-                        ? parse_gomod_deps(ctx, src, rel_path, source)
-                        : parse_requirements_deps(ctx, src, rel_path, source);
+    int dep_edges = strcmp(ecosystem, "gomod") == 0 ? parse_gomod_deps(ctx, src, source)
+                                                    : parse_requirements_deps(ctx, src, source);
     cbm_log_info("pass.k8s.depmanifest", "file", rel_path, "deps", itoa_k8s(dep_edges));
 }
 
@@ -3369,7 +3364,7 @@ static void k8s_prep_file(const k8s_prep_job_t *job, int i, k8s_prep_t *out) {
     CBMLanguage lang = job->files[i].language;
     const char *base = k8s_basename(rel);
 
-    if (is_gomod_file(base) || lang == CBM_LANG_GOMOD || is_requirements_file(base)) {
+    if (is_gomod_file(base) || lang == CBM_LANG_GOMOD || lang == CBM_LANG_REQUIREMENTS) {
         out->source = k8s_read_file(path, &out->src_len);
         if (out->source) {
             out->source = dep_manifest_utf8(out->source, &out->src_len);
@@ -6152,11 +6147,11 @@ int cbm_pipeline_pass_k8s(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
             }
             if (!cancelled) {
                 const char *rel = files[i].rel_path;
-                const char *base = k8s_basename(rel);
                 switch (p->kind) {
                 case K8S_DEP:
                     handle_dep_manifest(ctx, rel, p->source,
-                                        is_requirements_file(base) ? "pypi" : "gomod");
+                                        files[i].language == CBM_LANG_REQUIREMENTS ? "pypi"
+                                                                                   : "gomod");
                     break;
                 case K8S_HELM:
                     handle_helm_chart(ctx, rel, p->source, &local_deps);
