@@ -41,7 +41,8 @@ enum {
     LIT_TYPE = 1 << 0,      /* a class, interface, enum or type alias */
     LIT_NAMESPACE = 1 << 1, /* `namespace N {}` */
     LIT_IMPORT = 1 << 2,
-    LIT_OPAQUE = 1 << 3, /* a type parameter or `import X = A.B`: hides, and has no node */
+    LIT_ALIAS = 1 << 3, /* `import X = A.B`: hides a name, and has no node */
+    LIT_PARAM = 1 << 4, /* a type parameter: the same, but N.Store is not one's member */
 };
 
 typedef struct lit_body {
@@ -194,7 +195,7 @@ static bool lit_declare_statement(CBMExtractCtx *ctx, CBMLiteralScopes *s, int s
     }
     node = lit_statement(node);
     if (lit_kind(node, "import_alias")) {
-        return lit_declare(ctx, s, scope, lit_child(node, 0), LIT_OPAQUE) != NULL;
+        return lit_declare(ctx, s, scope, lit_child(node, 0), LIT_ALIAS) != NULL;
     }
     if (lit_kind_in(node, types)) {
         lit_decl_t *decl = lit_declare(ctx, s, scope, lit_field(node, "name"), LIT_TYPE);
@@ -232,7 +233,7 @@ static bool lit_declare_children(CBMExtractCtx *ctx, CBMLiteralScopes *s, int sc
     for (; more; more = ts_tree_cursor_goto_next_sibling(&cursor)) {
         TSNode child = ts_tree_cursor_current_node(&cursor);
         if (params && lit_kind(child, "type_parameter")) {
-            any = lit_declare(ctx, s, scope, lit_field(child, "name"), LIT_OPAQUE) || any;
+            any = lit_declare(ctx, s, scope, lit_field(child, "name"), LIT_PARAM) || any;
         } else if (!params && lit_kind_in(child, cases)) { /* the body of a switch is one scope */
             any = lit_declare_children(ctx, s, scope, child) || any;
         } else if (!params && ts_node_is_named(child)) {
@@ -310,7 +311,7 @@ static const lit_decl_t *lit_find(const CBMExtractCtx *ctx, const CBMLiteralScop
     size_t length = ts_node_end_byte(node) - ts_node_start_byte(node);
     const char *dot = memchr(name, '.', length);
     *dotted = dot != NULL;
-    int wanted = LIT_IMPORT | LIT_OPAQUE | (dot ? LIT_NAMESPACE : LIT_TYPE);
+    int wanted = LIT_IMPORT | LIT_ALIAS | (dot ? LIT_NAMESPACE : LIT_TYPE | LIT_PARAM);
     length = dot ? (size_t)(dot - name) : length;
     while (length > 0 && (name[length - SKIP_ONE] == ' ' || name[length - SKIP_ONE] == '\n')) {
         length--;
@@ -598,7 +599,7 @@ static void lit_add_type(CBMExtractCtx *ctx, const CBMLiteralScopes *s, lit_buil
     bool dotted = false;
     const lit_decl_t *decl = lit_find(ctx, s, node, &place, &dotted);
     bool page = !decl && ctx->js_callback_names; /* another script block may declare it */
-    if (!page && (!decl || (decl->kinds & LIT_OPAQUE))) {
+    if (!page && (!decl || (decl->kinds & (LIT_ALIAS | (dotted ? 0 : LIT_PARAM))))) {
         return;
     }
     const char *name = cbm_node_text(ctx->arena, node, ctx->source);
