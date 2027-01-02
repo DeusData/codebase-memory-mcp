@@ -5404,6 +5404,14 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
      * FORCE_FULL_REINDEX, so the run degrades to a correct full rebuild
      * rather than publishing wrong scores. */
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    if (cbm_pipeline_decorator_tags_recompute_store(staging, project) != 0) {
+        cbm_log_error("delta.err", "phase", "decorator_tags_recompute");
+        goto out;
+    }
+    cbm_log_info("pass.timing", "pass", "delta_decorator_tags_store", "elapsed_ms",
+                 itoa_buf((int)elapsed_ms(t)));
+
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     if (cbm_pipeline_complexity_recompute_store(staging, project) != 0) {
         cbm_log_error("delta.err", "phase", "complexity_recompute");
         goto out;
@@ -6222,6 +6230,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         (void)cbm_gbuf_delete_unreferenced(existing, "Process", SH_PROCESS_EDGES);
         (void)cbm_gbuf_delete_unreferenced(existing, "Image", DK_IMAGE_EDGES);
         cbm_pipeline_unlink_grpc_short_routes(existing);
+        cbm_pipeline_bridge_routes(existing); /* a bridge dropped here may leave a Route alone */
         (void)cbm_gbuf_delete_edgeless(existing, "Route");
         phase_rc = run_postpasses(&ctx, changed_files, ci, project, true);
         cbm_pipeline_link_grpc_short_routes(existing);

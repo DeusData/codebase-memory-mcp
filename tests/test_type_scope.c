@@ -3454,6 +3454,136 @@ TEST(type_scope_incremental_python_global_binding_matches_full) {
     PASS();
 }
 
+/* One edit of app/holder.py, and the call of use.py that it concerns. */
+typedef struct {
+    const char *what;
+    const char *from;
+    const char *to;
+    const char *caller; /* in use.py; NULL: nothing that other files see changes */
+    const char *before; /* NULL: no edge yet */
+    const char *after;
+} py_seen_edit_t;
+
+static const py_seen_edit_t *g_py_seen;
+
+static int py_seen_target(cbm_store_t *s, const char *project, const char *target) {
+    const char *caller = g_py_seen->caller;
+    if (!caller) {
+        return 0;
+    }
+    return ts_calls_to(s, project, caller, "get", NULL) != (target ? 1 : 0) ||
+           (target && ts_calls_to(s, project, caller, target, NULL) != 1);
+}
+
+static int py_seen_before(cbm_store_t *s, const char *project, const char *label) {
+    (void)label;
+    return py_seen_target(s, project, g_py_seen->before);
+}
+
+static int py_seen_after(cbm_store_t *s, const char *project, const char *label) {
+    (void)label;
+    return py_seen_target(s, project, g_py_seen->after);
+}
+
+/* An edit inside a body reads the edited file alone, also when the file has a base
+ * or a field whose type is a class of another file or of a library: the changed
+ * file is read alone first, and there these have other values than in the stored
+ * row. What another file can see still counts, each kind of it, and the call in
+ * that other file, which did not change, goes to the new target. */
+TEST(type_scope_python_every_change_that_importers_see_counts) {
+#define PY_FILE(imports, bases, member, params, init, ret, body)                             \
+    "import lib\nfrom typing import Generic, TypeVar\n" imports "\n\nT = TypeVar('T')\n\n\n" \
+    "class Holder(" bases "):\n    " member "\n\n    def __init__(self, " params "):\n"      \
+    "        " init "\n\n    def one(self) -> " ret ":\n        " body "\n"
+#define PY_DAOS "from dao.game import GameDao, TeamDao"
+#define PY_TWO "a: GameDao, b: TeamDao"
+#define PY_WITH(bases, member, init, ret, body) \
+    PY_FILE(PY_DAOS, bases, member, PY_TWO, init, ret, body)
+#define PY_BODY(body) \
+    PY_WITH("Generic[T]", "size: GameDao", "self.game: GameDao = a", "GameDao", body)
+#define PY_BASED(base) PY_WITH(base, "n = 1", "self.size = a", "GameDao", "return a")
+    static const py_seen_edit_t edits[] = {
+        {"body", PY_BODY("return self.size"), PY_BODY("return self.game"), NULL, NULL, NULL},
+        {"comment", PY_BODY("return 1"), PY_BODY("return 1  # why"), NULL, NULL, NULL},
+        {"body, project base", PY_WITH("GameDao", "n = 1", "pass", "GameDao", "return 1"),
+         PY_WITH("GameDao", "n = 1", "pass", "GameDao", "return 2"), NULL, NULL, NULL},
+        {"body, library base", PY_WITH("lib.Base", "n = 1", "pass", "GameDao", "return 1"),
+         PY_WITH("lib.Base", "n = 1", "pass", "GameDao", "return 2"), NULL, NULL, NULL},
+        {"body, library field", PY_WITH("", "n: lib.Thing", "pass", "GameDao", "return 1"),
+         PY_WITH("", "n: lib.Thing", "pass", "GameDao", "return 2"), NULL, NULL, NULL},
+        {"body, list field", PY_WITH("", "n: list[GameDao]", "pass", "GameDao", "return 1"),
+         PY_WITH("", "n: list[GameDao]", "pass", "GameDao", "return 2"), NULL, NULL, NULL},
+        {"base", PY_BASED("GameDao"), PY_BASED("TeamDao"), "by_base", "game.GameDao.get",
+         "game.TeamDao.get"},
+        {"field", PY_BODY("return a"),
+         PY_WITH("Generic[T]", "size: TeamDao", "self.game: GameDao = a", "GameDao", "return a"),
+         "by_field", "game.GameDao.get", "game.TeamDao.get"},
+        {"field in init", PY_BODY("return a"),
+         PY_WITH("Generic[T]", "size: GameDao", "self.game: TeamDao = b", "GameDao", "return a"),
+         "by_init", "game.GameDao.get", "game.TeamDao.get"},
+        {"first field", PY_WITH("", "n = 1", "self.game = None", "GameDao", "return a"),
+         PY_WITH("", "n = 1", "self.game: TeamDao = b", "GameDao", "return a"), "by_init", NULL,
+         "game.TeamDao.get"},
+        {"field from parameter",
+         PY_WITH("Generic[T]", "n = 1", "self.game = a", "GameDao", "return a"),
+         PY_WITH("Generic[T]", "n = 1", "self.game = b", "GameDao", "return a"), "by_init",
+         "game.GameDao.get", "game.TeamDao.get"},
+        {"names of parameters",
+         PY_WITH("Generic[T]", "n = 1", "self.game = a", "GameDao", "return a"),
+         PY_FILE(PY_DAOS, "Generic[T]", "n = 1", "b: GameDao, a: TeamDao", "self.game = a",
+                 "GameDao", "return a"),
+         "by_init", "game.GameDao.get", "game.TeamDao.get"},
+        {"return type", PY_BODY("return a"),
+         PY_WITH("Generic[T]", "size: GameDao", "self.game: GameDao = a", "TeamDao", "return a"),
+         "by_return", "game.GameDao.get", "game.TeamDao.get"},
+        {"import, field", PY_BODY("return a"),
+         PY_FILE("from dao.old import GameDao, TeamDao", "Generic[T]", "size: GameDao", PY_TWO,
+                 "self.game: GameDao = a", "GameDao", "return a"),
+         "by_field", "game.GameDao.get", "old.GameDao.get"},
+        {"import, base", PY_BASED("GameDao"),
+         PY_FILE("from dao.old import GameDao, TeamDao", "GameDao", "n = 1", PY_TWO,
+                 "self.size = a", "GameDao", "return a"),
+         "by_base", "game.GameDao.get", "old.GameDao.get"},
+    };
+#undef PY_BASED
+#undef PY_BODY
+#undef PY_WITH
+#undef PY_TWO
+#undef PY_DAOS
+#undef PY_FILE
+    static const char daos[] = "class GameDao:\n    def get(self):\n        return 1\n\n\n"
+                               "class TeamDao:\n    def get(self):\n        return 2\n";
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(edits) / sizeof(edits[0]); i++) {
+        const ts_file_t files[] = {{"dao/__init__.py", ""},
+                                   {"dao/game.py", daos},
+                                   {"dao/old.py", daos},
+                                   {"app/__init__.py", ""},
+                                   {"app/holder.py", edits[i].from},
+                                   {"use.py", "from app.holder import Holder\n\n\n"
+                                              "def by_base(h: Holder):\n    h.get()\n\n\n"
+                                              "def by_field(h: Holder):\n    h.size.get()\n\n\n"
+                                              "def by_init(h: Holder):\n    h.game.get()\n\n\n"
+                                              "def by_return(h: Holder):\n    h.one().get()\n"},
+                                   {NULL, NULL}};
+        const ts_file_t edit[] = {{"app/holder.py", edits[i].to}, {NULL, NULL}};
+        g_py_seen = &edits[i];
+        ts_incr_result_t r = ts_incremental_checked(files, CBM_LANG_PYTHON, 60, edit, edits[i].what,
+                                                    py_seen_before, py_seen_after);
+        bool seen = r.plan.decline != NULL;
+        if (!r.same_graph || r.before_bad || r.after_bad || seen != (edits[i].caller != NULL) ||
+            (!seen && r.plan.files != 1)) {
+            printf("  [py seen] %s: %s, %d files read, graph %s, call before %s, after %s\n",
+                   edits[i].what, seen ? r.plan.decline : "repaired", r.plan.files,
+                   r.same_graph ? "as a full index" : "differs", r.before_bad ? "wrong" : "right",
+                   r.after_bad ? "wrong" : "right");
+            wrong++;
+        }
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 SUITE(type_scope) {
     RUN_TEST(type_scope_import_binding_is_the_identity);
     RUN_TEST(type_scope_dotted_spelling_through_its_head);
@@ -3532,4 +3662,5 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_incremental_other_def_edit_stays_a_repair);
     RUN_TEST(type_scope_incremental_python_body_edits);
     RUN_TEST(type_scope_incremental_python_declaring_change_matches_full);
+    RUN_TEST(type_scope_python_every_change_that_importers_see_counts);
 }
