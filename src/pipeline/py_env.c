@@ -1,16 +1,22 @@
 /* py_env.c — see py_env.h. */
 #include "pipeline/py_env.h"
 
-#include "foundation/compat.h"
+#include "cbm.h"
+#include "discover/discover.h"
+#include "foundation/arena.h"
 #include "foundation/compat_fs.h"
+#include "foundation/compat_thread.h"
+#include "foundation/constants.h"
 #include "foundation/hash_table.h"
 #include "foundation/log.h"
-#include "foundation/mem.h"
+#include "foundation/mem_core.h"
 #include "foundation/platform.h"
+#include "foundation/sha256.h"
 #include "foundation/slab_alloc.h"
 #include "helpers.h"
 #include "lsp/py_lsp.h"
 #include "pipeline/pass_lsp_cross.h"
+#include "pipeline/pipeline.h"
 #include "pipeline/worker_pool.h"
 
 #include <ctype.h>
@@ -25,6 +31,7 @@ enum {
     PY_ENV_MAX_HOPS = 32,  /* re-exports followed for one name */
     PY_ENV_LOOKAHEAD = 16, /* bytes the parser may read past the end */
     PY_ENV_PATH = 4096,
+    PY_ENV_BEYOND_ASCII = 0x80, /* bytes from here on are part of a UTF-8 letter */
 };
 #define PY_ENV_MAX_FILE ((int64_t)1024 * 1024)
 #define PY_ENV_MAX_TOTAL ((int64_t)64 * 1024 * 1024)
@@ -39,7 +46,7 @@ typedef struct {
     bool requested;
     bool ready;            /* read, or given up on (result NULL) */
     CBMFileResult *result; /* owned */
-    CBMHashTable *own;     /* top-level name -> index of its first definition + 1 */
+    CBMHashTable *own;     /* top-level name -> its first CBMDefinition */
     CBMHashTable *imports; /* local name -> dotted path */
     const char **stars;    /* modules `from m import *` names */
     int star_count;
@@ -54,7 +61,7 @@ typedef struct {
     py_lib_t **libs;
     int lib_count;
     int lib_cap;
-    CBMHashTable *by_name; /* module name -> index + 1, or PY_LIB_ABSENT */
+    CBMHashTable *by_name; /* module name -> py_lib_t, or &py_lib_absent */
     const char **queue;    /* wanted, not found yet */
     int queue_count;
     int queue_cap;
@@ -67,7 +74,18 @@ typedef struct {
     CBMHashTable *words; /* every name in the text of the files that are read */
 } py_env_t;
 
-#define PY_LIB_ABSENT ((void *)(uintptr_t)UINTPTR_MAX)
+static py_lib_t py_lib_absent;
+
+/* A namespace record of the collector (PyReexport, ...), no definition. */
+static bool py_env_is_record(const char *label) {
+    return strncmp(label, "Py", strlen("Py")) == 0;
+}
+
+/* A byte of a Python name. */
+static bool py_env_is_word(char c) {
+    unsigned char byte = (unsigned char)c;
+    return isalnum(byte) || byte == '_' || byte >= PY_ENV_BEYOND_ASCII;
+}
 
 /* ── The environments of the project ──────────────────────────────── */
 
@@ -100,7 +118,7 @@ static const char **py_env_list(py_env_t *e, const char *dir, int *count) {
     int cap = 0;
     for (cbm_dirent_t *ent = cbm_readdir(d); ent; ent = cbm_readdir(d)) {
         if (*count == cap) {
-            int grown = cap ? cap * 2 : 32;
+            int grown = cap ? cap * PAIR_LEN : CBM_SZ_32;
             const char **more = cbm_arena_alloc(&e->arena, (size_t)grown * sizeof(*more));
             if (!more) {
                 break;
@@ -117,7 +135,7 @@ static const char **py_env_list(py_env_t *e, const char *dir, int *count) {
         }
     }
     cbm_closedir(d);
-    if (*count > 1) {
+    if (*count > SKIP_ONE) {
         qsort(names, (size_t)*count, sizeof(*names), py_env_cmp_name);
     }
     return names;
@@ -146,22 +164,51 @@ static void py_env_add_site(py_env_t *e, const char *site) {
 static const char *py_env_version_dir(py_env_t *e, const char *cfg, int64_t size) {
     char text[CBM_SZ_4K];
     FILE *f = size > 0 ? cbm_fopen(cfg, "rb") : NULL;
-    size_t n = f ? fread(text, 1, sizeof(text) - 1, f) : 0;
+    size_t n = f ? fread(text, SKIP_ONE, sizeof(text) - SKIP_ONE, f) : 0;
     if (f) {
         (void)fclose(f);
     }
     text[n] = '\0';
+    static const char *const keys[] = {"version", "version_info"};
+    static const char digits[] = "0123456789";
     for (const char *line = text; *line;) {
-        int major = 0;
-        int minor = 0;
-        if (sscanf(line, "version = %d.%d", &major, &minor) == 2 ||
-            sscanf(line, "version_info = %d.%d", &major, &minor) == 2) {
-            return cbm_arena_sprintf(&e->arena, "python%d.%d", major, minor);
+        for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+            const char *major = line + strlen(keys[k]);
+            if (strncmp(line, keys[k], strlen(keys[k])) != 0) {
+                continue;
+            }
+            major += strspn(major, " \t");
+            if (*major != '=') {
+                continue;
+            }
+            major += SKIP_ONE;
+            major += strspn(major, " \t");
+            size_t len = strspn(major, digits);
+            size_t minor = major[len] == '.' ? strspn(major + len + SKIP_ONE, digits) : 0;
+            if (len > 0 && minor > 0) {
+                return cbm_arena_sprintf(&e->arena, "python%.*s", (int)(len + SKIP_ONE + minor),
+                                         major);
+            }
         }
         line += strcspn(line, "\n");
         line += *line == '\n';
     }
     return NULL;
+}
+
+/* Add the site-packages below `lib` of one Python, "python3.13"; NULL: of every one. */
+static void py_env_add_lib(py_env_t *e, const char *lib, const char *own) {
+    int count = 0;
+    const char **names = py_env_is_dir(lib) ? py_env_list(e, lib, &count) : NULL;
+    for (int i = 0; i < count; i++) {
+        bool wanted =
+            own ? strcmp(names[i], own) == 0 : strncmp(names[i], "python", strlen("python")) == 0;
+        const char *site =
+            wanted ? cbm_arena_sprintf(&e->arena, "%s/%s/site-packages", lib, names[i]) : NULL;
+        if (site) {
+            py_env_add_site(e, site);
+        }
+    }
 }
 
 /* The environments right inside `dir`: its directories with a pyvenv.cfg,
@@ -181,21 +228,13 @@ static void py_env_find_in(py_env_t *e, const char *dir) {
         if (!windows || !lib) {
             continue;
         }
-        int versions = 0;
-        const char **python = py_env_is_dir(lib) ? py_env_list(e, lib, &versions) : NULL;
         int before = e->site_count;
         const char *own = py_env_version_dir(e, cfg, size);
-        for (int round = own ? 0 : 1; round < 2 && e->site_count == before; round++) {
-            for (int v = 0; v < versions; v++) {
-                const char *site =
-                    (round ? strncmp(python[v], "python", strlen("python"))
-                           : strcmp(python[v], own)) == 0
-                        ? cbm_arena_sprintf(&e->arena, "%s/%s/site-packages", lib, python[v])
-                        : NULL;
-                if (site) {
-                    py_env_add_site(e, site);
-                }
-            }
+        if (own) {
+            py_env_add_lib(e, lib, own);
+        }
+        if (e->site_count == before) {
+            py_env_add_lib(e, lib, NULL);
         }
         if (e->site_count == before) {
             py_env_add_site(e, windows);
@@ -214,18 +253,18 @@ static void py_env_find(py_env_t *e, const char *repo_path, const cbm_file_info_
     for (int i = 0; dirs && i < file_count; i++) {
         const char *rel = files[i].rel_path;
         size_t len = rel ? strlen(rel) : 0;
-        size_t tail = sizeof(project) - 1;
-        if (len <= tail + 1 || rel[len - tail - 1] != '/' ||
+        size_t tail = sizeof(project) - SKIP_ONE;
+        if (len <= tail + SKIP_ONE || rel[len - tail - SKIP_ONE] != '/' ||
             strcmp(rel + len - tail, project) != 0) {
             continue;
         }
         const char *dir =
-            cbm_arena_sprintf(&e->arena, "%s/%.*s", repo_path, (int)(len - tail - 1), rel);
+            cbm_arena_sprintf(&e->arena, "%s/%.*s", repo_path, (int)(len - tail - SKIP_ONE), rel);
         if (dir) {
             dirs[count++] = dir;
         }
     }
-    if (count > 1) {
+    if (count > SKIP_ONE) {
         qsort(dirs, (size_t)count, sizeof(*dirs), py_env_cmp_name);
     }
     for (int i = 0; i < count; i++) {
@@ -235,11 +274,11 @@ static void py_env_find(py_env_t *e, const char *repo_path, const cbm_file_info_
 
 /* The file's text, hashed after its name. */
 static void py_env_hash_file(cbm_sha256_ctx *sha, const char *name, const char *path) {
-    cbm_sha256_update(sha, name, strlen(name) + 1);
+    cbm_sha256_update(sha, name, strlen(name) + SKIP_ONE);
     FILE *f = cbm_fopen(path, "rb");
     char block[CBM_SZ_4K];
-    for (size_t n = f ? fread(block, 1, sizeof(block), f) : 0; n > 0;
-         n = fread(block, 1, sizeof(block), f)) {
+    for (size_t n = f ? fread(block, SKIP_ONE, sizeof(block), f) : 0; n > 0;
+         n = fread(block, SKIP_ONE, sizeof(block), f)) {
         cbm_sha256_update(sha, block, n);
     }
     if (f) {
@@ -253,26 +292,60 @@ static void py_env_describe(char *text, size_t size, const char *rel, int packag
     static const char unix_lib[] = "/lib/python";
     size_t len = strlen(text);
     const char *lib = strstr(rel, unix_lib);
-    const char *version = lib ? lib + sizeof(unix_lib) - 1 : "";
+    const char *version = lib ? lib + sizeof(unix_lib) - SKIP_ONE : "";
     const char *env_end = lib ? lib : strstr(rel, "/Lib/");
     rel += *rel == '/';
-    snprintf(text + len, size - len, "%s%.*s%s%.*s, %d package%s", len ? "; " : "",
-             env_end ? (int)(env_end - rel) : (int)strlen(rel), rel, lib ? ", Python " : "",
-             (int)strcspn(version, "/"), version, packages, packages == 1 ? "" : "s");
+    (void)snprintf(text + len, size - len, "%s%.*s%s%.*s, %d package%s", len ? "; " : "",
+                   env_end ? (int)(env_end - rel) : (int)strlen(rel), rel, lib ? ", Python " : "",
+                   (int)strcspn(version, "/"), version, packages, packages == SKIP_ONE ? "" : "s");
+}
+
+/* Hash the names in a site-packages and the file lists that count; the number of
+ * distributions. */
+static int py_env_hash_site(py_env_t *e, cbm_sha256_ctx *sha, const char *site) {
+    static const char info[] = ".dist-info";
+    const size_t tail = strlen(info);
+    int packages = 0;
+    int count = 0;
+    const char **names = py_env_list(e, site, &count);
+    for (int i = 0; i < count; i++) {
+        size_t len = strlen(names[i]);
+        if (strcmp(names[i], "__pycache__") == 0) {
+            continue;
+        }
+        cbm_sha256_update(sha, names[i], len + SKIP_ONE);
+        if (len <= tail || strcmp(names[i] + len - tail, info) != 0) {
+            continue;
+        }
+        packages++;
+        int64_t size = 0;
+        const char *origin = cbm_arena_sprintf(&e->arena, "%s/%s/direct_url.json", site, names[i]);
+        const char *record = cbm_arena_sprintf(&e->arena, "%s/%s/RECORD", site, names[i]);
+        if (origin && record && py_env_is_file(origin, &size)) {
+            py_env_hash_file(sha, "RECORD", record);
+        }
+    }
+    return packages;
+}
+
+static bool py_env_has_python(const cbm_file_info_t *files, int file_count) {
+    for (int i = 0; i < file_count; i++) {
+        if (files[i].language == CBM_LANG_PYTHON) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool cbm_py_env_digest(const char *repo_path, const cbm_file_info_t *files, int file_count,
-                       char out[CBM_SHA256_HEX_LEN + 1], char *text, size_t text_size) {
+                       char out[CBM_SHA256_HEX_LEN + SKIP_ONE], char *text, size_t text_size) {
     static const char domain[] = "cbm-python-environment-v1";
-    bool python = false;
-    for (int i = 0; i < file_count && !python; i++) {
-        python = files[i].language == CBM_LANG_PYTHON;
-    }
     if (text) {
         text[0] = '\0';
     }
     char root[PY_ENV_PATH];
-    if (!python || !repo_path || !cbm_canonical_path(repo_path, root, sizeof(root))) {
+    if (!py_env_has_python(files, file_count) || !repo_path ||
+        !cbm_canonical_path(repo_path, root, sizeof(root))) {
         return false;
     }
     py_env_t e = {0};
@@ -285,38 +358,21 @@ bool cbm_py_env_digest(const char *repo_path, const cbm_file_info_t *files, int 
         /* (py_env_add_site took its canonical path) */
         size_t own = strlen(root);
         const char *rel = strncmp(e.sites[i], root, own) == 0 ? e.sites[i] + own : "";
-        cbm_sha256_update(&sha, rel, strlen(rel) + 1);
-        int count = 0;
-        int packages = 0;
-        const char **names = py_env_list(&e, e.sites[i], &count);
-        for (int k = 0; k < count; k++) {
-            if (strcmp(names[k], "__pycache__") == 0) {
-                continue;
-            }
-            cbm_sha256_update(&sha, names[k], strlen(names[k]) + 1);
-            size_t len = strlen(names[k]);
-            size_t tail = strlen(".dist-info");
-            if (len <= tail || strcmp(names[k] + len - tail, ".dist-info") != 0) {
-                continue;
-            }
-            packages++;
-            int64_t size = 0;
-            const char *dir = cbm_arena_sprintf(&e.arena, "%s/%s", e.sites[i], names[k]);
-            const char *origin = dir ? cbm_arena_sprintf(&e.arena, "%s/direct_url.json", dir) : "";
-            const char *record = dir ? cbm_arena_sprintf(&e.arena, "%s/RECORD", dir) : NULL;
-            if (record && py_env_is_file(origin, &size)) {
-                py_env_hash_file(&sha, "RECORD", record);
-            }
-        }
+        cbm_sha256_update(&sha, rel, strlen(rel) + SKIP_ONE);
+        int packages = py_env_hash_site(&e, &sha, e.sites[i]);
         if (text) {
             py_env_describe(text, text_size, rel, packages);
         }
     }
+    static const char hex[] = "0123456789abcdef";
     uint8_t digest[CBM_SHA256_DIGEST_LEN];
     cbm_sha256_final(&sha, digest);
+    char *at = out;
     for (int i = 0; i < CBM_SHA256_DIGEST_LEN; i++) {
-        snprintf(out + (size_t)i * 2, 3, "%02x", digest[i]);
+        *at++ = hex[digest[i] / CBM_SZ_16];
+        *at++ = hex[digest[i] % CBM_SZ_16];
     }
+    *at = '\0';
     bool found = e.site_count > 0;
     cbm_arena_destroy(&e.arena);
     return found;
@@ -337,18 +393,20 @@ static bool py_env_inside(const char *path, const char *site) {
 static const char *py_env_module_file(py_env_t *e, const char *site, const char *slashed,
                                       bool *is_package, int64_t *size) {
     size_t top = strcspn(slashed, "/");
-    static const char *const forms[] = {"%s/%.*s-stubs%s/__init__.pyi", "%s/%.*s-stubs%s.pyi",
-                                        "%s/%.*s%s/__init__.pyi",       "%s/%.*s%s.pyi",
-                                        "%s/%.*s%s/__init__.py",        "%s/%.*s%s.py"};
+    static const char *const forms[] = {
+        "%s/%.*s-stubs%s/__init__.pyi", "%s/%.*s-stubs%s.pyi",
+        "%s/%.*s%s/__init__.pyi",       "%s/%.*s%s.pyi",
+        "%s/%.*s%s/__init__.py",        "%s/%.*s%s.py",
+    };
     for (size_t i = 0; i < sizeof(forms) / sizeof(forms[0]); i++) {
-        if (i == 1 && !slashed[top]) {
+        if (i == SKIP_ONE && !slashed[top]) {
             continue; /* a stubs package is a directory */
         }
         char path[PY_ENV_PATH];
         int n = snprintf(path, sizeof(path), forms[i], site, (int)top, slashed, slashed + top);
         if (n > 0 && (size_t)n < sizeof(path) && py_env_is_file(path, size) &&
             py_env_inside(path, site)) {
-            *is_package = i % 2 == 0;
+            *is_package = i % PAIR_LEN == 0;
             return cbm_arena_strdup(&e->arena, path);
         }
     }
@@ -359,7 +417,7 @@ static bool py_env_grow(void **items, int count, int *cap, size_t size) {
     if (count < *cap) {
         return true;
     }
-    int grown = *cap ? *cap * 2 : CBM_SZ_64;
+    int grown = *cap ? *cap * PAIR_LEN : CBM_SZ_64;
     void *more = cbm_realloc(CBM_MEM_CLASS_RESOLVE, *items, (size_t)grown * size);
     if (!more) {
         return false;
@@ -367,6 +425,20 @@ static bool py_env_grow(void **items, int count, int *cap, size_t size) {
     *items = more;
     *cap = grown;
     return true;
+}
+
+/* Whether a site holds the directory of the package that `slashed` is in, under
+ * either of its names; `parent`: how much of `slashed` names it. */
+static bool py_env_has_parent(const char *site, const char *slashed, size_t parent) {
+    char dir[PY_ENV_PATH];
+    size_t top = strcspn(slashed, "/");
+    (void)snprintf(dir, sizeof(dir), "%s/%.*s", site, (int)parent, slashed);
+    if (py_env_is_dir(dir)) {
+        return true;
+    }
+    (void)snprintf(dir, sizeof(dir), "%s/%.*s-stubs%.*s", site, (int)top, slashed,
+                   (int)(parent - top), slashed + top);
+    return py_env_is_dir(dir);
 }
 
 /* The environment's module of exactly this name, or NULL. */
@@ -381,9 +453,9 @@ static py_lib_t *py_env_module(py_env_t *e, const char *name, size_t len) {
     if (strcmp(key, "typing_extensions") == 0) {
         return NULL;
     }
-    void *known = cbm_ht_get(e->by_name, key);
+    py_lib_t *known = cbm_ht_get(e->by_name, key);
     if (known) {
-        return known == PY_LIB_ABSENT ? NULL : e->libs[(uintptr_t)known - 1];
+        return known == &py_lib_absent ? NULL : known;
     }
     const char *owned = cbm_arena_strdup(&e->arena, key);
     if (!owned) {
@@ -398,21 +470,10 @@ static py_lib_t *py_env_module(py_env_t *e, const char *name, size_t len) {
     const char *path = NULL;
     bool is_package = false;
     int64_t size = 0;
-    char dir[PY_ENV_PATH];
     for (int i = 0; slashed && !path && i < e->site_count; i++) {
-        if (dot) {
-            /* the parent's directory, under either name, has to be there */
-            size_t top = strcspn(slashed, "/");
-            size_t parent = (size_t)(dot - key);
-            snprintf(dir, sizeof(dir), "%s/%.*s", e->sites[i], (int)parent, slashed);
-            bool held = py_env_is_dir(dir);
-            snprintf(dir, sizeof(dir), "%s/%.*s-stubs%.*s", e->sites[i], (int)top, slashed,
-                     (int)(parent - top), slashed + top);
-            if (!held && !py_env_is_dir(dir)) {
-                continue;
-            }
+        if (!dot || py_env_has_parent(e->sites[i], slashed, (size_t)(dot - key))) {
+            path = py_env_module_file(e, e->sites[i], slashed, &is_package, &size);
         }
-        path = py_env_module_file(e, e->sites[i], slashed, &is_package, &size);
     }
     /* A module of the project has the name already: its definitions stay. */
     const char *qn = path ? cbm_arena_sprintf(&e->arena, "%s.%s", e->ctx->project_name, key) : NULL;
@@ -423,13 +484,13 @@ static py_lib_t *py_env_module(py_env_t *e, const char *name, size_t len) {
         lib = cbm_arena_alloc(&e->arena, sizeof(*lib));
     }
     if (!lib) {
-        cbm_ht_set(e->by_name, owned, PY_LIB_ABSENT);
+        cbm_ht_set(e->by_name, owned, &py_lib_absent);
         return NULL;
     }
     *lib = (py_lib_t){.name = owned, .path = path, .size = size, .is_package = is_package};
     lib->rel = cbm_arena_sprintf(&e->arena, is_package ? "%s/__init__.py" : "%s.py", slashed);
     e->libs[e->lib_count++] = lib;
-    cbm_ht_set(e->by_name, owned, (void *)(uintptr_t)e->lib_count);
+    cbm_ht_set(e->by_name, owned, lib);
     return lib;
 }
 
@@ -442,8 +503,8 @@ static const char *py_env_absolute(CBMArena *a, const char *name, bool is_packag
         return path;
     }
     size_t len = strlen(name);
-    for (size_t up = is_package ? 1 : 0; up < level; up++) {
-        while (len > 0 && name[len - 1] != '.') {
+    for (size_t up = is_package ? SKIP_ONE : 0; up < level; up++) {
+        while (len > 0 && name[len - SKIP_ONE] != '.') {
             len--;
         }
         if (len == 0) {
@@ -458,7 +519,7 @@ static const char *py_env_absolute(CBMArena *a, const char *name, bool is_packag
 /* What the local name of an import row stands for: `import a.b` binds a. */
 static const char *py_env_bound_path(CBMArena *a, const CBMImport *imp, const char *path) {
     const char *leaf = strrchr(path, '.');
-    leaf = leaf ? leaf + 1 : path;
+    leaf = leaf ? leaf + SKIP_ONE : path;
     size_t len = strlen(imp->local_name);
     if (strcmp(leaf, imp->local_name) != 0 && strncmp(path, imp->local_name, len) == 0 &&
         path[len] == '.') {
@@ -472,8 +533,8 @@ static void py_env_index(py_env_t *e, py_lib_t *lib) {
     const CBMFileResult *fr = lib->result;
     lib->own = cbm_ht_create(CBM_SZ_64);
     lib->imports = cbm_ht_create(CBM_SZ_64);
-    lib->stars =
-        cbm_arena_alloc(&e->arena, (size_t)(fr->py_namespace.count + 1) * sizeof(*lib->stars));
+    lib->stars = cbm_arena_alloc(&e->arena,
+                                 (size_t)(fr->py_namespace.count + SKIP_ONE) * sizeof(*lib->stars));
     const char *scope = cbm_arena_sprintf(&e->arena, "%s.%s", e->ctx->project_name, lib->name);
     if (!lib->own || !lib->imports || !lib->stars || !scope) {
         e->failed = true;
@@ -484,11 +545,11 @@ static void py_env_index(py_env_t *e, py_lib_t *lib) {
         const CBMDefinition *d = &fr->defs.items[i];
         if (!d->qualified_name || !d->name || strncmp(d->qualified_name, scope, scope_len) != 0 ||
             d->qualified_name[scope_len] != '.' ||
-            strcmp(d->qualified_name + scope_len + 1, d->name) != 0 ||
+            strcmp(d->qualified_name + scope_len + SKIP_ONE, d->name) != 0 ||
             cbm_ht_has(lib->own, d->name)) {
             continue;
         }
-        cbm_ht_set(lib->own, d->name, (void *)(uintptr_t)(i + 1));
+        cbm_ht_set(lib->own, d->name, (void *)d);
     }
     for (int i = 0; i < fr->imports.count; i++) {
         const CBMImport *imp = &fr->imports.items[i];
@@ -534,7 +595,7 @@ static void py_env_read_one(const py_env_t *e, py_lib_t *lib) {
         return;
     }
     char *source = cbm_alloc(CBM_MEM_CLASS_EXTRACT, (size_t)lib->size + PY_ENV_LOOKAHEAD);
-    size_t n = source ? fread(source, 1, (size_t)lib->size, f) : 0;
+    size_t n = source ? fread(source, SKIP_ONE, (size_t)lib->size, f) : 0;
     (void)fclose(f);
     if (n > 0) {
         memset(source + n, 0, (size_t)lib->size - n + PY_ENV_LOOKAHEAD);
@@ -568,7 +629,7 @@ static void py_env_read_worker(int worker, void *ud) {
 /* Read the modules asked for since the last call. False when there is none. */
 static bool py_env_read(py_env_t *e, int worker_count) {
     py_lib_t **batch =
-        cbm_alloc(CBM_MEM_CLASS_RESOLVE, (size_t)(e->lib_count + 1) * sizeof(*batch));
+        cbm_alloc(CBM_MEM_CLASS_RESOLVE, (size_t)(e->lib_count + SKIP_ONE) * sizeof(*batch));
     int count = 0;
     bool any = false;
     for (int i = 0; batch && i < e->lib_count; i++) {
@@ -589,7 +650,12 @@ static bool py_env_read(py_env_t *e, int worker_count) {
         batch[count++] = lib;
     }
     if (count > 0) {
-        py_env_read_t r = {.env = e, .libs = batch, .count = count, .pooled = worker_count > 1};
+        py_env_read_t r = {
+            .env = e,
+            .libs = batch,
+            .count = count,
+            .pooled = worker_count > SKIP_ONE,
+        };
         atomic_init(&r.next, 0);
         cbm_parallel_for(worker_count, py_env_read_worker, &r,
                          (cbm_parallel_for_opts_t){.max_workers = worker_count});
@@ -621,8 +687,9 @@ static bool py_env_ready(py_lib_t *lib, bool *pending) {
 }
 
 /* `name` in the module's namespace: its own (*owner) or an import's (*path). */
-static bool py_env_bound(py_env_t *e, py_lib_t *lib, const char *name, int depth, py_lib_t **owner,
-                         const char **path, bool *pending) {
+static bool py_env_bound( // NOLINT(misc-no-recursion)
+    py_env_t *e, py_lib_t *lib, const char *name, int depth, py_lib_t **owner, const char **path,
+    bool *pending) {
     if (!py_env_ready(lib, pending) || lib->visit == e->visit || depth > PY_ENV_MAX_HOPS) {
         return false;
     }
@@ -637,11 +704,35 @@ static bool py_env_bound(py_env_t *e, py_lib_t *lib, const char *name, int depth
     }
     for (int i = 0; name[0] != '_' && i < lib->star_count; i++) {
         py_lib_t *star = py_env_module(e, lib->stars[i], strlen(lib->stars[i]));
-        if (star && py_env_bound(e, star, name, depth + 1, owner, path, pending)) {
+        if (star && py_env_bound(e, star, name, depth + SKIP_ONE, owner, path, pending)) {
             return true;
         }
     }
     return false;
+}
+
+/* The longest module that the path names before its last name; *len: its part. */
+static py_lib_t *py_env_longest_module(py_env_t *e, const char *path, size_t *len) {
+    py_lib_t *lib = NULL;
+    size_t n = strlen(path);
+    while (!lib && n > 0) {
+        while (n > 0 && path[n - SKIP_ONE] != '.') {
+            n--;
+        }
+        if (n == 0) {
+            return NULL;
+        }
+        n--; /* the dot */
+        lib = py_env_module(e, path, n);
+    }
+    *len = n;
+    return lib;
+}
+
+/* The module that the whole path names (`from pkg import module`). */
+static bool py_env_resolve_module(py_env_t *e, const char *path, py_ref_t *out) {
+    *out = (py_ref_t){.lib = py_env_module(e, path, strlen(path)), .rest = ""};
+    return out->lib != NULL;
 }
 
 /* The declaration a dotted path names, through every re-export. *pending: a
@@ -649,30 +740,18 @@ static bool py_env_bound(py_env_t *e, py_lib_t *lib, const char *name, int depth
 static bool py_env_resolve(py_env_t *e, const char *path, py_ref_t *out, bool *pending) {
     *pending = false;
     for (int hop = 0; hop < PY_ENV_MAX_HOPS; hop++) {
-        /* the longest module before the last name; a lone name is a module */
-        size_t len = strlen(path);
-        py_lib_t *lib = strchr(path, '.') ? NULL : py_env_module(e, path, len);
-        if (lib) {
-            *out = (py_ref_t){.lib = lib, .rest = ""};
-            return true;
+        if (!strchr(path, '.')) {
+            return py_env_resolve_module(e, path, out);
         }
-        while (!lib && len > 0) {
-            while (len > 0 && path[len - 1] != '.') {
-                len--;
-            }
-            if (len == 0) {
-                return false;
-            }
-            len--; /* the dot */
-            lib = py_env_module(e, path, len);
-        }
+        size_t len = 0;
+        py_lib_t *lib = py_env_longest_module(e, path, &len);
         if (!lib) {
             return false;
         }
-        const char *first = path + len + 1;
+        const char *first = path + len + SKIP_ONE;
         size_t first_len = strcspn(first, ".");
         const char *name = cbm_arena_strndup(&e->arena, first, first_len);
-        const char *rest = first[first_len] ? first + first_len + 1 : "";
+        const char *rest = first[first_len] ? first + first_len + SKIP_ONE : "";
         py_lib_t *owner = NULL;
         const char *target = NULL;
         e->visit++;
@@ -684,10 +763,8 @@ static bool py_env_resolve(py_env_t *e, const char *path, py_ref_t *out, bool *p
         if (*pending) {
             return false;
         }
-        if (!bound || strcmp(target, path) == 0) { /* `from pkg import module` */
-            lib = rest[0] ? NULL : py_env_module(e, path, strlen(path));
-            *out = (py_ref_t){.lib = lib, .rest = ""};
-            return lib != NULL;
+        if (!bound || strcmp(target, path) == 0) {
+            return !rest[0] && py_env_resolve_module(e, path, out);
         }
         path = rest[0] ? cbm_arena_sprintf(&e->arena, "%s.%s", target, rest) : target;
         if (!path) {
@@ -722,7 +799,7 @@ static void py_env_names(const char *text, py_env_name_fn fn, void *ud) {
             p++;
             continue;
         }
-        if (p[0] != '.' && !(p[0] >= '0' && p[0] <= '9') && p[n - 1] != '.') {
+        if (p[0] != '.' && !(p[0] >= '0' && p[0] <= '9') && p[n - SKIP_ONE] != '.') {
             fn(ud, p, n);
         }
         p += n;
@@ -759,7 +836,8 @@ static void py_env_want_name(void *ud, const char *name, size_t len) {
 static void py_env_add_words(py_env_t *e, const char *text) {
     size_t len = 0;
     for (const char *p = text ? text : ""; *p; p += len + (p[len] != '\0')) {
-        for (len = 0; isalnum((unsigned char)p[len]) || p[len] == '_' || (p[len] & 0x80);) {
+        len = 0;
+        while (py_env_is_word(p[len])) {
             len++;
         }
         char key[CBM_SZ_256];
@@ -779,7 +857,7 @@ static void py_env_add_words(py_env_t *e, const char *text) {
  * matter. Python itself calls the `__names__`. */
 static bool py_env_written(const py_env_t *e, const char *name, size_t len) {
     char key[CBM_SZ_256];
-    if (len >= sizeof(key) || (len > 2 && name[0] == '_' && name[1] == '_')) {
+    if (len >= sizeof(key) || (len > strlen("__") && strncmp(name, "__", strlen("__")) == 0)) {
         return true;
     }
     memcpy(key, name, len);
@@ -792,14 +870,13 @@ static bool py_env_written(const py_env_t *e, const char *name, size_t len) {
 static void py_env_grow_def(py_env_t *e, const py_ref_t *ref) {
     const CBMFileResult *fr = ref->lib->result;
     py_grow_t grow = {e, ref->lib};
-    int first = (int)(uintptr_t)cbm_ht_get(ref->lib->own, ref->name) - 1;
-    const char *qn = fr->defs.items[first].qualified_name;
+    const CBMDefinition *first = cbm_ht_get(ref->lib->own, ref->name);
+    const char *qn = first->qualified_name;
     if (cbm_ht_has(e->grown, qn)) {
         return;
     }
     cbm_ht_set(e->grown, qn, (void *)qn);
-    for (int i = first; i < fr->defs.count; i++) {
-        const CBMDefinition *d = &fr->defs.items[i];
+    for (const CBMDefinition *d = first; d < fr->defs.items + fr->defs.count; d++) {
         bool self = d->qualified_name && strcmp(d->qualified_name, qn) == 0;
         if (!self && !(d->parent_class && strcmp(d->parent_class, qn) == 0)) {
             continue;
@@ -864,7 +941,7 @@ static bool py_env_own_module(const cbm_pipeline_ctx_t *ctx, const char *rel, co
     }
     char path[CBM_SZ_1K];
     for (size_t len = strlen(rel);;) {
-        while (len > 0 && rel[len - 1] != '/') {
+        while (len > 0 && rel[len - SKIP_ONE] != '/') {
             len--;
         }
         int n = snprintf(path, sizeof(path), "%.*s%s.py", (int)len, rel, top);
@@ -879,31 +956,29 @@ static bool py_env_own_module(const cbm_pipeline_ctx_t *ctx, const char *rel, co
     }
 }
 
+/* Whether the environment has the module an import names, or a package it is in, and
+ * the project does not. */
+static bool py_env_import_is_library(py_env_t *e, const char *path, const char *rel) {
+    char top[CBM_SZ_256];
+    size_t len = strcspn(path, ".");
+    if (len == 0 || len >= sizeof(top)) {
+        return false;
+    }
+    memcpy(top, path, len);
+    top[len] = '\0';
+    size_t end = 0;
+    return (py_env_module(e, path, strlen(path)) || py_env_longest_module(e, path, &end)) &&
+           !py_env_own_module(e->ctx, rel, top);
+}
+
 static bool py_env_file_begin(py_env_t *e, const CBMFileResult *fr, const char *rel,
                               py_file_t *out) {
     *out = (py_file_t){.env = e};
     for (int i = 0; i < fr->imports.count; i++) {
         const CBMImport *imp = &fr->imports.items[i];
-        if (!imp->local_name || !imp->module_path || imp->module_path[0] == '.') {
-            continue;
-        }
-        char top[CBM_SZ_256];
-        size_t len = strcspn(imp->module_path, ".");
-        if (len == 0 || len >= sizeof(top)) {
-            continue;
-        }
-        memcpy(top, imp->module_path, len);
-        top[len] = '\0';
         const char *path = imp->module_path;
-        py_lib_t *lib = NULL;
-        for (size_t end = strlen(path); !lib && end > 0;) {
-            lib = py_env_module(e, path, end);
-            while (end > 0 && path[end - 1] != '.') {
-                end--;
-            }
-            end = end > 0 ? end - 1 : 0;
-        }
-        if (!lib || py_env_own_module(e->ctx, rel, top)) {
+        if (!imp->local_name || !path || path[0] == '.' ||
+            !py_env_import_is_library(e, path, rel)) {
             continue;
         }
         if (!out->imports) {
@@ -960,9 +1035,9 @@ static void py_env_want_file(const py_file_t *f, const CBMFileResult *fr, const 
 static char *py_env_text(const char *path) {
     int64_t size = 0;
     FILE *f = py_env_is_file(path, &size) && size > 0 ? cbm_fopen(path, "rb") : NULL;
-    char *text = f ? cbm_alloc(CBM_MEM_CLASS_RESOLVE, (size_t)size + 1) : NULL;
+    char *text = f ? cbm_alloc(CBM_MEM_CLASS_RESOLVE, (size_t)size + SKIP_ONE) : NULL;
     if (text) {
-        text[fread(text, 1, (size_t)size, f)] = '\0';
+        text[fread(text, SKIP_ONE, (size_t)size, f)] = '\0';
     }
     if (f) {
         (void)fclose(f);
@@ -980,9 +1055,9 @@ typedef struct {
     py_env_t *env;
     const CBMLSPDef *defs;
     int count;
-    CBMHashTable *by_key; /* a name, or the class QN for a member -> index + 1 */
-    int *next;            /* the next one of the key, + 1 */
-    CBMHashTable *met;    /* names */
+    CBMHashTable *by_key;   /* a name, or the class QN for a member -> CBMLSPDef */
+    const CBMLSPDef **next; /* by index: the next one of the key */
+    CBMHashTable *met;      /* names */
     const char **queue;
     int queue_count;
     int queue_cap;
@@ -991,7 +1066,7 @@ typedef struct {
 
 /* Every definition of the name in the files the update does not read. */
 static void py_env_meet_name(py_reach_t *r, const char *name) {
-    if ((int)(uintptr_t)cbm_ht_get(r->by_key, name) == 0 || cbm_ht_has(r->met, name)) {
+    if (!cbm_ht_has(r->by_key, name) || cbm_ht_has(r->met, name)) {
         return;
     }
     const char *own = cbm_arena_strdup(&r->env->arena, name);
@@ -1014,7 +1089,7 @@ static void py_env_meet(void *ud, const char *name, size_t len) {
     py_reach_t *r = ud;
     py_env_t *e = r->env;
     size_t last = len;
-    while (last > 0 && name[last - 1] != '.') {
+    while (last > 0 && name[last - SKIP_ONE] != '.') {
         last--;
     }
     const char *leaf = cbm_arena_strndup(&e->arena, name + last, len - last);
@@ -1023,8 +1098,7 @@ static void py_env_meet(void *ud, const char *name, size_t len) {
         return;
     }
     /* what the module of `from` imports by the name, which may be another */
-    for (int i = (int)(uintptr_t)cbm_ht_get(r->by_key, leaf); i > 0; i = r->next[i - 1]) {
-        const CBMLSPDef *d = &r->defs[i - 1];
+    for (const CBMLSPDef *d = cbm_ht_get(r->by_key, leaf); d; d = r->next[d - r->defs]) {
         if (strcmp(d->label, "PyReexport") != 0 || !d->method_names_str || !d->receiver_type ||
             strcmp(d->def_module_qn, r->from->def_module_qn) != 0) {
             continue;
@@ -1056,10 +1130,9 @@ static void py_env_meet_text(py_reach_t *r, const char *text) {
         if (!qn) {
             return;
         }
-        const char *path = qn + len + 1;
+        const char *path = qn + len + SKIP_ONE;
         size_t n = 0;
-        while (isalnum((unsigned char)path[n]) || path[n] == '_' || path[n] == '.' ||
-               (path[n] & 0x80)) {
+        while (py_env_is_word(path[n]) || path[n] == '.') {
             n++;
         }
         py_env_want(e, cbm_arena_strndup(&e->arena, path, n));
@@ -1079,8 +1152,8 @@ static void py_env_meet_def(py_reach_t *r, const CBMLSPDef *d) {
         size_t len = strcspn(p, "|");
         const char *colon = memchr(p, ':', len);
         if (colon && py_env_written(r->env, p, (size_t)(colon - p))) {
-            py_env_meet_text(
-                r, cbm_arena_strndup(&r->env->arena, colon + 1, (size_t)(p + len - colon - 1)));
+            py_env_meet_text(r, cbm_arena_strndup(&r->env->arena, colon + SKIP_ONE,
+                                                  (size_t)(p + len - colon - SKIP_ONE)));
         }
         p += len + (p[len] == '|');
     }
@@ -1089,10 +1162,37 @@ static void py_env_meet_def(py_reach_t *r, const CBMLSPDef *d) {
         const char *is = memchr(p, '=', len);
         const char *name = is ? cbm_arena_strndup(&r->env->arena, p, (size_t)(is - p)) : NULL;
         if (name && strstr(d->return_types, name)) { /* not a parameter's */
-            py_env_meet_text(r,
-                             cbm_arena_strndup(&r->env->arena, is + 1, (size_t)(p + len - is - 1)));
+            py_env_meet_text(r, cbm_arena_strndup(&r->env->arena, is + SKIP_ONE,
+                                                  (size_t)(p + len - is - SKIP_ONE)));
         }
         p += len + (p[len] == '|');
+    }
+}
+
+/* Chain the definitions of each key, the last one first. */
+static void py_env_reach_index(py_reach_t *r) {
+    for (int i = 0; i < r->count; i++) {
+        const CBMLSPDef *d = &r->defs[i];
+        bool member = d->receiver_type && d->label && !py_env_is_record(d->label);
+        const char *key = member ? d->receiver_type : d->short_name;
+        if (d->lang == CBM_LANG_PYTHON && d->label && d->def_module_qn && key) {
+            r->next[i] = cbm_ht_get(r->by_key, key);
+            cbm_ht_set(r->by_key, key, (void *)d);
+        }
+    }
+}
+
+/* Meet a definition and, of a class, the members that the read files write. */
+static void py_env_meet_whole(py_reach_t *r, const CBMLSPDef *def) {
+    py_env_meet_def(r, def);
+    if (!cbm_label_is_type_like(def->label)) {
+        return;
+    }
+    for (const CBMLSPDef *d = cbm_ht_get(r->by_key, def->qualified_name); d;
+         d = r->next[d - r->defs]) {
+        if (d->short_name && py_env_written(r->env, d->short_name, strlen(d->short_name))) {
+            py_env_meet_def(r, d);
+        }
     }
 }
 
@@ -1101,35 +1201,16 @@ static void py_env_reach(py_env_t *e, const cbm_py_env_rest_t *rest) {
     py_reach_t r = {.env = e, .defs = rest->defs, .count = rest->def_count};
     r.by_key = cbm_ht_create(CBM_SZ_1K);
     r.met = cbm_ht_create(CBM_SZ_1K);
-    r.next = cbm_calloc(CBM_MEM_CLASS_RESOLVE, (size_t)(r.count + 1) * sizeof(*r.next));
+    r.next = cbm_calloc(CBM_MEM_CLASS_RESOLVE, ((size_t)r.count + SKIP_ONE) * sizeof(*r.next));
     e->failed = e->failed || !r.by_key || !r.met || !r.next;
-    for (int i = 0; !e->failed && i < r.count; i++) {
-        const CBMLSPDef *d = &r.defs[i];
-        bool record = d->label && strncmp(d->label, "Py", 2) == 0;
-        const char *key = d->receiver_type && !record ? d->receiver_type : d->short_name;
-        if (d->lang == CBM_LANG_PYTHON && d->label && d->def_module_qn && key) {
-            r.next[i] = (int)(uintptr_t)cbm_ht_get(r.by_key, key);
-            cbm_ht_set(r.by_key, key, (void *)(uintptr_t)(i + 1));
-        }
-    }
     if (!e->failed) {
+        py_env_reach_index(&r);
         cbm_ht_foreach(e->words, py_env_meet_word, &r);
     }
     for (int i = 0; !e->failed && i < r.queue_count; i++) { /* the queue grows */
-        for (int d = (int)(uintptr_t)cbm_ht_get(r.by_key, r.queue[i]); d > 0; d = r.next[d - 1]) {
-            const CBMLSPDef *def = &r.defs[d - 1];
-            if (strncmp(def->label, "Py", 2) == 0) {
-                continue;
-            }
-            py_env_meet_def(&r, def);
-            int member = cbm_label_is_type_like(def->label)
-                             ? (int)(uintptr_t)cbm_ht_get(r.by_key, def->qualified_name)
-                             : 0;
-            for (; member > 0; member = r.next[member - 1]) {
-                const char *name = r.defs[member - 1].short_name;
-                if (name && py_env_written(e, name, strlen(name))) {
-                    py_env_meet_def(&r, &r.defs[member - 1]);
-                }
+        for (const CBMLSPDef *d = cbm_ht_get(r.by_key, r.queue[i]); d; d = r.next[d - r.defs]) {
+            if (!py_env_is_record(d->label)) {
+                py_env_meet_whole(&r, d);
             }
         }
     }
@@ -1161,8 +1242,7 @@ static const char *py_env_type_qn(const py_attach_t *a, const char *name, size_t
     if (!path || !py_env_resolve(a->env, path, &ref, &pending) || !ref.name || ref.rest[0]) {
         return NULL;
     }
-    int at = (int)(uintptr_t)cbm_ht_get(ref.lib->own, ref.name) - 1;
-    const CBMDefinition *d = &ref.lib->result->defs.items[at];
+    const CBMDefinition *d = cbm_ht_get(ref.lib->own, ref.name);
     return cbm_label_is_type_like(d->label) ? cbm_arena_strdup(a->arena, d->qualified_name) : NULL;
 }
 
@@ -1180,8 +1260,11 @@ static void py_env_scope_name(void *ud, const char *name, size_t len) {
  * typing's Generic and Protocol, a name of the standard library. */
 static const char *py_env_known_base(const py_attach_t *a, const char *base) {
     const char *typing = a->lib ? cbm_py_typing_spelling_ix(a->typing, base) : NULL;
+    if (typing) {
+        return typing;
+    }
     const char *bound = a->lib ? cbm_ht_get(a->lib->imports, base) : NULL;
-    return typing ? typing : bound ? cbm_arena_strdup(a->arena, bound) : base;
+    return bound ? cbm_arena_strdup(a->arena, bound) : base;
 }
 
 /* The bases of a class, each library one by its QN. */
@@ -1258,16 +1341,43 @@ static bool py_env_is_typevar(const py_attach_t *a, const CBMDefinition *d, cons
     if (!path || !py_env_resolve(a->env, path, &ref, &pending) || !ref.name || ref.rest[0]) {
         return false;
     }
-    const CBMDefinition *var =
-        &ref.lib->result->defs.items[(int)(uintptr_t)cbm_ht_get(ref.lib->own, ref.name) - 1];
+    const CBMDefinition *var = cbm_ht_get(ref.lib->own, ref.name);
     const char *value = var->type_facts ? var->type_facts->value_type : NULL;
     const char *dot = value ? strrchr(value, '.') : NULL;
-    return value && strcmp(dot ? dot + 1 : value, "TypeVar()") == 0;
+    return value && strcmp(dot ? dot + SKIP_ONE : value, "TypeVar()") == 0;
 }
 
 static bool py_env_is_module_typevar(const void *ud, const char *name, size_t len) {
     static const CBMDefinition none = {0};
     return py_env_is_typevar(ud, &none, name, len);
+}
+
+static bool py_env_text_is(const char *p, size_t len, const char *text) {
+    return len == strlen(text) && strncmp(p, text, len) == 0;
+}
+
+/* The kind of one alternative of an annotation (CBMLSPDef.call_forms). */
+static char py_env_kind(const char *one, size_t len, const char *t, size_t t_len) {
+    static const char *const classes[] = {"type[", "Type[", "typing.Type[", NULL};
+    static const char *const values[] = {"int", "float", "bool", "bytes", "None", NULL};
+    if (py_env_text_is(one, len, "str")) {
+        return 's';
+    }
+    for (int i = 0; values[i]; i++) {
+        if (py_env_text_is(one, len, values[i])) {
+            return 'n';
+        }
+    }
+    for (int i = 0; classes[i]; i++) {
+        size_t head = strlen(classes[i]);
+        if (len > head && strncmp(one, classes[i], head) == 0 && one[len - SKIP_ONE] == ']') {
+            const char *of = one + head;
+            size_t of_len = len - head - SKIP_ONE;
+            py_env_trim(&of, &of_len);
+            return t_len > 0 && of_len == t_len && strncmp(of, t, t_len) == 0 ? 'c' : 'k';
+        }
+    }
+    return '?';
 }
 
 /* What an annotation accepts (CBMLSPDef.call_forms), T being [t, t + t_len). */
@@ -1276,35 +1386,56 @@ static void py_env_kinds(const char *ann, size_t len, const char *t, size_t t_le
     size_t n = 0;
     py_env_trim(&ann, &len);
     const char *end = ann + len;
-    for (const char *p = ann; p < end && n + 1 < cap;) {
+    for (const char *p = ann; p < end && n + SKIP_ONE < cap;) {
         size_t piece = py_env_piece(p, end, '|');
         const char *one = p;
         size_t one_len = piece;
         py_env_trim(&one, &one_len);
-        static const char *const classes[] = {"type[", "Type[", "typing.Type[", NULL};
-        static const char *const values[] = {"int", "float", "bool", "bytes", "None", NULL};
-        char kind = one_len == 3 && strncmp(one, "str", 3) == 0 ? 's' : '?';
-        for (int i = 0; values[i]; i++) {
-            if (strlen(values[i]) == one_len && strncmp(one, values[i], one_len) == 0) {
-                kind = 'n';
-            }
-        }
-        for (int i = 0; classes[i]; i++) {
-            size_t head = strlen(classes[i]);
-            if (one_len > head && strncmp(one, classes[i], head) == 0 && one[one_len - 1] == ']') {
-                const char *of = one + head;
-                size_t of_len = one_len - head - 1;
-                py_env_trim(&of, &of_len);
-                kind = t_len > 0 && of_len == t_len && strncmp(of, t, t_len) == 0 ? 'c' : 'k';
-            }
-        }
-        out[n++] = kind;
-        p += piece + 1;
+        out[n++] = py_env_kind(one, one_len, t, t_len);
+        p += piece + SKIP_ONE;
     }
     if (n == 0) {
         out[n++] = '?';
     }
     out[n] = '\0';
+}
+
+static bool py_env_decorated(const CBMDefinition *d, const char *name) {
+    for (int i = 0; d->decorators && d->decorators[i]; i++) {
+        if (strstr(d->decorators[i], name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* One parameter of a call form; *by_class: it takes the class T. */
+static const char *py_env_form_param(CBMArena *arena, const char *one, size_t len, const char *t,
+                                     size_t t_len, bool *by_class) {
+    if (*one == '*') {
+        return len == SKIP_ONE ? "/" : "*";
+    }
+    size_t before = py_env_piece(one, one + len, '=');
+    size_t name = py_env_piece(one, one + before, ':');
+    bool typed = name < before;
+    char kinds[CBM_SZ_16];
+    py_env_kinds(typed ? one + name + SKIP_ONE : "", typed ? before - name - SKIP_ONE : 0, t, t_len,
+                 kinds, sizeof(kinds));
+    *by_class = *by_class || strchr(kinds, 'c');
+    while (name > 0 && isspace((unsigned char)one[name - SKIP_ONE])) {
+        name--;
+    }
+    return cbm_arena_sprintf(arena, "%.*s%s:%s", (int)name, one, before < len ? "=" : "", kinds);
+}
+
+/* The result of a call form, an instance of T's class or of a library's. */
+static const char *py_env_form_result(const py_attach_t *a, bool variable, const char *ret,
+                                      size_t ret_len) {
+    if (variable) {
+        return "T;";
+    }
+    const char *qn = ret_len > 0 ? py_env_type_qn(a, ret, ret_len) : NULL;
+    return qn ? cbm_arena_sprintf(&a->env->arena, "=%s;", qn) : "?;";
 }
 
 /* One line of call_forms, or NULL for a signature that cannot be told apart. */
@@ -1319,20 +1450,15 @@ static const char *py_env_form(const py_attach_t *a, const CBMDefinition *d, boo
     size_t ret_len = strlen(ret);
     py_env_trim(&ret, &ret_len);
     bool variable = ret_len > 0 && py_env_is_typevar(a, d, ret, ret_len);
-    const char *qn = variable || ret_len == 0 ? NULL : py_env_type_qn(a, ret, ret_len);
-    const char *out = variable ? "T;" : qn ? cbm_arena_sprintf(arena, "=%s;", qn) : "?;";
-    bool is_static = false;
-    for (int i = 0; d->decorators && d->decorators[i]; i++) {
-        is_static = is_static || strstr(d->decorators[i], "staticmethod") != NULL;
-    }
-    bool skip = strcmp(d->label, "Method") == 0 && !is_static;
+    const char *out = py_env_form_result(a, variable, ret, ret_len);
+    bool skip = strcmp(d->label, "Method") == 0 && !py_env_decorated(d, "staticmethod");
     bool first = true;
-    for (const char *p = sig + 1; out && p < close;) {
+    for (const char *p = sig + SKIP_ONE; out && p < close;) {
         size_t piece = py_env_piece(p, close, ',');
         const char *one = p;
         size_t len = piece;
         py_env_trim(&one, &len);
-        p += piece + 1;
+        p += piece + SKIP_ONE;
         if (len == 0 || *one == '/') {
             continue;
         }
@@ -1340,44 +1466,24 @@ static const char *py_env_form(const py_attach_t *a, const CBMDefinition *d, boo
             skip = false;
             continue;
         }
-        const char *text = "*";
-        if (len == 1 && *one == '*') {
-            text = "/";
-        } else if (*one != '*') {
-            size_t before = py_env_piece(one, one + len, '=');
-            size_t name = py_env_piece(one, one + before, ':');
-            const char *ann = name < before ? one + name + 1 : "";
-            char kinds[CBM_SZ_16];
-            py_env_kinds(ann, name < before ? before - name - 1 : 0, ret, variable ? ret_len : 0,
-                         kinds, sizeof(kinds));
-            *by_class = *by_class || strchr(kinds, 'c');
-            while (name > 0 && isspace((unsigned char)one[name - 1])) {
-                name--;
-            }
-            text = cbm_arena_sprintf(arena, "%.*s%s:%s", (int)name, one, before < len ? "=" : "",
-                                     kinds);
-        }
+        const char *text =
+            py_env_form_param(arena, one, len, ret, variable ? ret_len : 0, by_class);
         out = text ? cbm_arena_sprintf(arena, "%s%s%s", out, first ? "" : ",", text) : NULL;
         first = false;
     }
     return out;
 }
 
-/* Give each overloaded function, and each that returns an instance of the class
- * it is given, its call forms. */
-static void py_env_attach_forms(const py_attach_t *a, const CBMFileResult *fr, CBMLSPDef *defs,
-                                int from, int to) {
-    CBMHashTable *forms = cbm_ht_create(CBM_SZ_64);
-    for (int i = 0; forms && i < fr->defs.count; i++) {
+/* Put the call forms of a library's file by function: of each overloaded one, and of
+ * each that returns an instance of the class it is given. */
+static void py_env_find_forms(const py_attach_t *a, const CBMFileResult *fr, CBMHashTable *forms) {
+    for (int i = 0; i < fr->defs.count; i++) {
         const CBMDefinition *d = &fr->defs.items[i];
         if (!d->label || !d->qualified_name ||
             (strcmp(d->label, "Function") != 0 && strcmp(d->label, "Method") != 0)) {
             continue;
         }
-        bool overload = false;
-        for (int k = 0; d->decorators && d->decorators[k]; k++) {
-            overload = overload || strstr(d->decorators[k], "overload") != NULL;
-        }
+        bool overload = py_env_decorated(d, "overload");
         const char *known = cbm_ht_get(forms, d->qualified_name);
         if (known && !overload) {
             continue; /* the implementation: callers do not see it */
@@ -1388,12 +1494,20 @@ static void py_env_attach_forms(const py_attach_t *a, const CBMFileResult *fr, C
             continue;
         }
         form = form ? form : "?;*";
-        cbm_ht_set(
-            forms, d->qualified_name,
-            (void *)(known ? cbm_arena_sprintf(&a->env->arena, "%s\n%s", known, form) : form));
+        form = known ? cbm_arena_sprintf(&a->env->arena, "%s\n%s", known, form) : form;
+        cbm_ht_set(forms, d->qualified_name, (void *)form);
     }
-    for (int i = from; forms && i < to; i++) {
-        const char *form = defs[i].label && strncmp(defs[i].label, "Py", 2) != 0
+}
+
+static void py_env_attach_forms(const py_attach_t *a, const CBMFileResult *fr, CBMLSPDef *defs,
+                                int from, int to) {
+    CBMHashTable *forms = cbm_ht_create(CBM_SZ_64);
+    if (!forms) {
+        return;
+    }
+    py_env_find_forms(a, fr, forms);
+    for (int i = from; i < to; i++) {
+        const char *form = defs[i].label && !py_env_is_record(defs[i].label)
                                ? cbm_ht_get(forms, defs[i].qualified_name)
                                : NULL;
         if (form) {
@@ -1404,44 +1518,60 @@ static void py_env_attach_forms(const py_attach_t *a, const CBMFileResult *fr, C
     cbm_ht_free(forms);
 }
 
+/* Append a row to a '|'-joined list. */
+static const char *py_env_join(CBMArena *arena, const char *list, const char *row) {
+    return list && list[0] ? cbm_arena_sprintf(arena, "%s|%s", list, row)
+                           : cbm_arena_strdup(arena, row);
+}
+
+/* The library types a definition names itself: bases, result and parameters. */
+static void py_env_attach_def(py_attach_t *a, CBMLSPDef *d) {
+    if (d->embedded_types && d->embedded_types[0]) {
+        d->embedded_types = py_env_bases(a, d->embedded_types);
+    }
+    a->scope = NULL;
+    py_env_names(d->return_types, py_env_scope_name, a);
+    for (int p = 0; d->signature_param_types && p < d->signature_param_count; p++) {
+        py_env_names(d->signature_param_types[p], py_env_scope_name, a);
+    }
+    if (a->scope) {
+        d->type_scope = py_env_join(a->arena, d->type_scope, a->scope);
+    }
+}
+
+/* The library type of a field. */
+static void py_env_attach_field(const py_attach_t *a, const CBMFieldType *f, CBMLSPDef *d) {
+    const char *name = cbm_pxc_py_annotation_type_name(&a->env->arena, f->type_text);
+    const char *qn = name ? py_env_type_qn(a, name, strlen(name)) : NULL;
+    /* (a project's field with brackets: py_ns_link_fields) */
+    if (!f->field_name || (!a->lib && (!qn || strchr(f->type_text, '[')))) {
+        return;
+    }
+    const char *row = cbm_arena_sprintf(&a->env->arena, "%s:%s", f->field_name, qn ? qn : "");
+    if (row) {
+        d->field_defs = py_env_join(a->arena, d->field_defs, row);
+    }
+}
+
 static void py_env_attach_file(py_attach_t *a, const CBMFileResult *fr, CBMLSPDef *defs, int from,
                                int to) {
     CBMHashTable *classes = cbm_ht_create(CBM_SZ_64);
     for (int i = from; i < to; i++) {
         CBMLSPDef *d = &defs[i];
-        if (!d->label || strncmp(d->label, "Py", 2) == 0) {
-            continue; /* a namespace record */
+        if (!d->label || py_env_is_record(d->label)) {
+            continue;
         }
         if (cbm_label_is_type_like(d->label)) {
             cbm_ht_set(classes, d->qualified_name, d);
         }
-        if (d->embedded_types && d->embedded_types[0]) {
-            d->embedded_types = py_env_bases(a, d->embedded_types);
-        }
-        a->scope = NULL;
-        py_env_names(d->return_types, py_env_scope_name, a);
-        for (int p = 0; d->signature_param_types && p < d->signature_param_count; p++) {
-            py_env_names(d->signature_param_types[p], py_env_scope_name, a);
-        }
-        if (a->scope) {
-            d->type_scope = d->type_scope && d->type_scope[0]
-                                ? cbm_arena_sprintf(a->arena, "%s|%s", d->type_scope, a->scope)
-                                : cbm_arena_strdup(a->arena, a->scope);
-        }
+        py_env_attach_def(a, d);
     }
     for (int i = 0; i < fr->field_types.count; i++) {
         const CBMFieldType *f = &fr->field_types.items[i];
         CBMLSPDef *d = f->class_qn ? cbm_ht_get(classes, f->class_qn) : NULL;
-        const char *name = d ? cbm_pxc_py_annotation_type_name(&a->env->arena, f->type_text) : NULL;
-        const char *qn = name ? py_env_type_qn(a, name, strlen(name)) : NULL;
-        /* (a project's field with brackets: py_ns_link_fields) */
-        if (!d || !f->field_name || (!a->lib && (!qn || strchr(f->type_text, '[')))) {
-            continue;
+        if (d) {
+            py_env_attach_field(a, f, d);
         }
-        d->field_defs = d->field_defs && d->field_defs[0]
-                            ? cbm_arena_sprintf(a->arena, "%s|%s:%s", d->field_defs, f->field_name,
-                                                qn ? qn : "")
-                            : cbm_arena_sprintf(a->arena, "%s:%s", f->field_name, qn ? qn : "");
     }
     for (int i = 0; a->lib && i < fr->defs.count; i++) {
         /* (a library imports its type variables from another module) */
@@ -1469,10 +1599,10 @@ static bool py_env_wants_python(const CBMFileResult *header) {
 /* The definitions of every module read, appended to *defs. */
 static void py_env_collect(py_env_t *e, CBMArena *arena, CBMLSPDef **defs, int *def_count) {
     size_t n = (size_t)e->lib_count;
-    CBMFileResult **results = cbm_calloc(CBM_MEM_CLASS_RESOLVE, (n + 1) * sizeof(*results));
-    cbm_file_info_t *infos = cbm_calloc(CBM_MEM_CLASS_RESOLVE, (n + 1) * sizeof(*infos));
-    char **modules = cbm_calloc(CBM_MEM_CLASS_RESOLVE, (n + 1) * sizeof(*modules));
-    int *starts = cbm_calloc(CBM_MEM_CLASS_RESOLVE, (n + 1) * sizeof(*starts));
+    CBMFileResult **results = cbm_calloc(CBM_MEM_CLASS_RESOLVE, (n + SKIP_ONE) * sizeof(*results));
+    cbm_file_info_t *infos = cbm_calloc(CBM_MEM_CLASS_RESOLVE, (n + SKIP_ONE) * sizeof(*infos));
+    char **modules = cbm_calloc(CBM_MEM_CLASS_RESOLVE, (n + SKIP_ONE) * sizeof(*modules));
+    int *starts = cbm_calloc(CBM_MEM_CLASS_RESOLVE, (n + SKIP_ONE) * sizeof(*starts));
     CBMLSPDef *own = NULL;
     int count = 0;
     bool ok = results && infos && modules && starts;
@@ -1496,8 +1626,8 @@ static void py_env_collect(py_env_t *e, CBMArena *arena, CBMLSPDef **defs, int *
     for (size_t i = 0; own && i < n; i++) {
         int from = kept;
         const char *module = cbm_arena_strdup(arena, e->libs[i]->name);
-        for (int d = starts[i]; d < starts[i + 1]; d++) {
-            bool record = own[d].label && strncmp(own[d].label, "Py", 2) == 0;
+        for (int d = starts[i]; d < starts[i + SKIP_ONE]; d++) {
+            bool record = own[d].label && py_env_is_record(own[d].label);
             /* a definition of the project under the same name stays the only one */
             if (!record && cbm_gbuf_find_by_qn(e->ctx->gbuf, own[d].qualified_name)) {
                 continue;
@@ -1535,92 +1665,107 @@ static void py_env_free(py_env_t *e) {
     cbm_arena_destroy(&e->arena);
 }
 
+/* The input of a run: the files whose calls are resolved. */
+typedef struct {
+    CBMFileResult **cache;
+    const cbm_file_info_t *files;
+    int count;
+    py_file_t *project; /* by file: its imports from the environment */
+} py_input_t;
+
+/* Want what the files write. */
+static void py_env_want_files(py_env_t *e, const py_input_t *in) {
+    for (int i = 0; i < in->count; i++) {
+        if (in->files[i].language != CBM_LANG_PYTHON) {
+            continue;
+        }
+        char *text = py_env_text(in->files[i].path);
+        py_env_add_words(e, text);
+        bool loaded = false;
+        CBMFileResult *fr =
+            cbm_pipeline_result_acquire(e->ctx, in->cache, i, py_env_wants_python, &loaded);
+        if (fr && py_env_file_begin(e, fr, in->files[i].rel_path, &in->project[i])) {
+            py_env_want_file(&in->project[i], fr, text);
+        }
+        cbm_pipeline_result_release(fr, loaded);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, text);
+    }
+}
+
+/* Give the definitions of the files the library types they name. */
+static void py_env_attach_files(py_env_t *e, const py_input_t *in, CBMArena *arena, CBMLSPDef *defs,
+                                const int *def_starts) {
+    for (int i = 0; i < in->count; i++) {
+        bool loaded = false;
+        CBMFileResult *fr = in->project[i].imports
+                                ? cbm_pipeline_result_acquire(e->ctx, in->cache, i, NULL, &loaded)
+                                : NULL;
+        if (fr) {
+            py_attach_t a = {.env = e, .arena = arena, .file = &in->project[i]};
+            py_env_attach_file(&a, fr, defs, def_starts[i], def_starts[i + SKIP_ONE]);
+        }
+        cbm_pipeline_result_release(fr, loaded);
+    }
+}
+
+static void py_env_log(const py_env_t *e, int defs, uint64_t start_ms) {
+    int read = 0;
+    for (int i = 0; i < e->lib_count; i++) {
+        read += e->libs[i]->result != NULL;
+    }
+    char envs[CBM_SZ_32];
+    char files[CBM_SZ_32];
+    char kb[CBM_SZ_32];
+    char count[CBM_SZ_32];
+    char elapsed[CBM_SZ_32];
+    (void)snprintf(envs, sizeof(envs), "%d", e->site_count);
+    (void)snprintf(files, sizeof(files), "%d", read);
+    (void)snprintf(kb, sizeof(kb), "%lld", (long long)(e->bytes / CBM_SZ_1K));
+    (void)snprintf(count, sizeof(count), "%d", defs);
+    (void)snprintf(elapsed, sizeof(elapsed), "%llu", (unsigned long long)(cbm_now_ms() - start_ms));
+    cbm_log_info("py_env.read", "envs", envs, "files", files, "kb", kb, "defs", count, "elapsed_ms",
+                 elapsed);
+    if (e->capped) {
+        cbm_log_warn("py_env.capped", "kb", kb);
+    }
+}
+
 void cbm_py_env_add_defs(const cbm_pipeline_ctx_t *ctx, CBMArena *arena, CBMFileResult **cache,
                          const cbm_file_info_t *files, int file_count, int worker_count,
                          const int *def_starts, const cbm_py_env_rest_t *rest, CBMLSPDef **defs,
                          int *def_count) {
-    bool python = false;
-    for (int i = 0; i < file_count && !python; i++) {
-        python = files[i].language == CBM_LANG_PYTHON;
-    }
-    if (!python || !ctx->repo_path || !*defs || !def_starts) {
+    if (!py_env_has_python(files, file_count) || !ctx->repo_path || !*defs || !def_starts) {
         return;
     }
-    struct timespec start;
-    cbm_clock_gettime(CLOCK_MONOTONIC, &start);
+    uint64_t start_ms = cbm_now_ms();
     py_env_t e = {.ctx = ctx};
     cbm_arena_init(&e.arena);
     py_env_find(&e, ctx->repo_path, rest ? rest->files : files,
                 rest ? rest->file_count : file_count);
-    py_file_t *project = NULL;
+    py_input_t in = {.cache = cache, .files = files, .count = file_count};
     if (e.site_count > 0) {
         e.by_name = cbm_ht_create(CBM_SZ_1K);
         e.wanted = cbm_ht_create(CBM_SZ_1K);
         e.grown = cbm_ht_create(CBM_SZ_1K);
         e.words = cbm_ht_create(CBM_SZ_1K);
-        project = cbm_calloc(CBM_MEM_CLASS_RESOLVE, (size_t)file_count * sizeof(*project));
+        in.project = cbm_calloc(CBM_MEM_CLASS_RESOLVE, (size_t)file_count * sizeof(*in.project));
     }
-    if (!project || !e.by_name || !e.wanted || !e.grown || !e.words) {
-        cbm_free(CBM_MEM_CLASS_RESOLVE, project);
-        py_env_free(&e);
-        return;
-    }
-    for (int i = 0; i < file_count; i++) {
-        if (files[i].language != CBM_LANG_PYTHON) {
-            continue;
+    if (in.project && e.by_name && e.wanted && e.grown && e.words) {
+        py_env_want_files(&e, &in);
+        if (rest) {
+            py_env_reach(&e, rest);
         }
-        char *text = py_env_text(files[i].path);
-        py_env_add_words(&e, text);
-        bool loaded = false;
-        CBMFileResult *fr =
-            cbm_pipeline_result_acquire(ctx, cache, i, py_env_wants_python, &loaded);
-        if (fr && py_env_file_begin(&e, fr, files[i].rel_path, &project[i])) {
-            py_env_want_file(&project[i], fr, text);
+        py_env_close(&e, worker_count);
+        int before = *def_count;
+        if (!e.failed) {
+            py_env_attach_files(&e, &in, arena, *defs, def_starts);
+            py_env_collect(&e, arena, defs, def_count);
         }
-        cbm_pipeline_result_release(fr, loaded);
-        cbm_free(CBM_MEM_CLASS_RESOLVE, text);
+        py_env_log(&e, *def_count - before, start_ms);
     }
-    if (rest) {
-        py_env_reach(&e, rest);
+    for (int i = 0; in.project && i < file_count; i++) {
+        cbm_ht_free(in.project[i].imports);
     }
-    py_env_close(&e, worker_count);
-    int before = *def_count;
-    if (!e.failed) {
-        for (int i = 0; i < file_count; i++) {
-            bool loaded = false;
-            CBMFileResult *fr = project[i].imports
-                                    ? cbm_pipeline_result_acquire(ctx, cache, i, NULL, &loaded)
-                                    : NULL;
-            if (fr) {
-                py_attach_t a = {.env = &e, .arena = arena, .file = &project[i]};
-                py_env_attach_file(&a, fr, *defs, def_starts[i], def_starts[i + 1]);
-            }
-            cbm_pipeline_result_release(fr, loaded);
-        }
-        py_env_collect(&e, arena, defs, def_count);
-    }
-    int read = 0;
-    for (int i = 0; i < e.lib_count; i++) {
-        read += e.libs[i]->result != NULL;
-    }
-    struct timespec end;
-    cbm_clock_gettime(CLOCK_MONOTONIC, &end);
-    char nums[5][CBM_SZ_32];
-    snprintf(nums[0], sizeof(nums[0]), "%d", e.site_count);
-    snprintf(nums[1], sizeof(nums[1]), "%d", read);
-    snprintf(nums[2], sizeof(nums[2]), "%lld", (long long)(e.bytes / CBM_SZ_1K));
-    snprintf(nums[3], sizeof(nums[3]), "%d", *def_count - before);
-    snprintf(
-        nums[4], sizeof(nums[4]), "%lld",
-        (long long)((end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000));
-    cbm_log_info("py_env.read", "envs", nums[0], "files", nums[1], "kb", nums[2], "defs", nums[3],
-                 "elapsed_ms", nums[4]);
-    if (e.capped) {
-        cbm_log_warn("py_env.capped", "kb", nums[2]);
-    }
-    for (int i = 0; i < file_count; i++) {
-        cbm_ht_free(project[i].imports);
-    }
-    cbm_free(CBM_MEM_CLASS_RESOLVE, project);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, in.project);
     py_env_free(&e);
 }
