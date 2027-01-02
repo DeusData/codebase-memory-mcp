@@ -13,8 +13,9 @@
  *     more and a word found in a text alone for less, as in one project;
  *   - project: how much the project as a whole is about them, from 0 for the
  *     least to 1 for the most (the collection score of CORI, formulas 1 and 2 of
- *     https://www.cs.cmu.edu/~callan/Papers/tois03-lsi.pdf: how many of its
- *     symbols have a word, and how few projects have that word at all).
+ *     Si and Callan, "A semisupervised learning method to merge search engine
+ *     results", TOIS 2003: how many of its symbols have a word, and how few
+ *     projects have that word at all).
  * Generated code and .proto files gain nothing from their project, which puts
  * them behind other rows with the same words. Equal rows keep the places they
  * have in their project.
