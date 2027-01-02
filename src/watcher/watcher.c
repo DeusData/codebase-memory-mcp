@@ -83,6 +83,7 @@ typedef struct {
     char last_head[CBM_SZ_128];   /* git HEAD hash (committed baseline) */
     bool is_git;                  /* false → tree-polled if tree_poll, else skipped */
     bool tree_poll;               /* non-git root polled by tree signature (#1948) */
+    bool indexed_head_checked;    /* persisted checkout comparison completed */
     bool baseline_done;           /* true after first poll */
     int missing_root_count;       /* consecutive polls where root was missing (ENOENT/ENOTDIR) */
     uint64_t first_missing_ms;    /* cbm_now_ms() of the streak's first miss (0 = no streak) */
@@ -755,6 +756,77 @@ static uint64_t sig_fold_path_stat(uint64_t h, const char *root_path, const char
     return h;
 }
 
+#if !defined(_WIN32)
+/* Read one NUL-terminated token. False once the stream is exhausted. A token
+ * that does not fit is truncated and reported through *overflow. */
+static bool sig_read_token(FILE *fp, char *buf, size_t size, size_t *len_out, bool *overflow) {
+    size_t len = 0;
+    int c;
+    *overflow = false;
+    while ((c = fgetc(fp)) != EOF && c != '\0') {
+        if (len + SKIP_ONE < size) {
+            buf[len++] = (char)c;
+        } else {
+            *overflow = true;
+        }
+    }
+    buf[len] = '\0';
+    *len_out = len;
+    return c != EOF || len > 0;
+}
+
+/* Fold the per-submodule status stream: for each submodule its path, then the
+ * `git status --porcelain -z` entries, then one empty token. Entry paths are
+ * relative to the submodule, so the submodule path is joined on here. */
+static uint64_t sig_fold_submodules(uint64_t h, FILE *fp, const project_state_t *state, bool *any) {
+    char prefix[CBM_SZ_4K];
+    char entry[CBM_SZ_4K];
+    char rel[CBM_SZ_8K];
+    size_t len = 0;
+    bool overflow = false;
+    while (sig_read_token(fp, prefix, sizeof(prefix), &len, &overflow)) {
+        bool prefix_ok = !overflow;
+        /* The origin path that follows a rename/copy entry has no XY prefix. */
+        bool origin_token = false;
+        while (sig_read_token(fp, entry, sizeof(entry), &len, &overflow) && len > 0) {
+            *any = true;
+            h = sig_fold(h, prefix, strlen(prefix));
+            h = sig_fold(h, "", 1);
+            h = sig_fold(h, entry, len);
+            h = sig_fold(h, "", 1);
+            if (origin_token) {
+                origin_token = false;
+                continue;
+            }
+            if (len <= 3 || entry[2] != ' ') {
+                continue;
+            }
+            origin_token = entry[0] == 'R' || entry[0] == 'C';
+            if (prefix_ok && !overflow) {
+                snprintf(rel, sizeof(rel), "%s/%s", prefix, entry + 3);
+                h = sig_fold_path_stat(h, state->root_path, state->repo_cdup, rel);
+            }
+        }
+    }
+    return h;
+}
+
+/* The submodule config belongs to the repository root, not necessarily the
+ * watched monorepo sub-directory. Skip only a proven absent file: inspection
+ * errors and unusual path types retain the old probe rather than risking a
+ * missed dirty submodule. */
+static bool git_submodule_probe_needed(const project_state_t *state) {
+    char path[CBM_SZ_4K];
+    int written =
+        snprintf(path, sizeof(path), "%s/%s.gitmodules", state->root_path, state->repo_cdup);
+    if (written <= 0 || (size_t)written >= sizeof(path)) {
+        return true;
+    }
+    cbm_path_info_t info;
+    return watcher_path_info(path, &info) != CBM_PATH_INFO_ABSENT;
+}
+#endif
+
 /* Signature of the current dirty state: FNV-1a over the entries of
  * `git status --porcelain -uall -z` plus each listed path's (size, mtime).
  * Returns 0 for a clean tree. Two polls over an untouched dirty tree yield
@@ -859,46 +931,36 @@ static watcher_git_status_t git_dirty_signature(cbm_watcher_t *w, project_state_
     }
 
 #if !defined(_WIN32)
-    /* `submodule foreach` necessarily evaluates its final fixed argument in
-     * Git's documented POSIX-shell environment. No repository/user text is
-     * interpolated into that argument; the outer process is still argv-spawned
-     * and its complete descendant tree remains supervised. */
-    const char *submodule_argv[] = {
-        "git",
-        "--no-optional-locks",
-        "-C",
-        state->root_path,
-        "submodule",
-        "foreach",
-        "--quiet",
-        "--recursive",
-        "git status --porcelain -uall 2>/dev/null | sed -e \"s@^\\(..\\) @\\1 $displaypath/@\"",
-        NULL,
-    };
-    watcher_git_status_t submodule_status =
-        watcher_git_run(w, state, submodule_argv, WATCHER_GIT_OUTPUT_MAX, &output);
+    /* `submodule foreach` evaluates its final argument in a POSIX shell with
+     * $displaypath set to the submodule's path. The path is printed as a token
+     * of its own and joined onto the entries by sig_fold_submodules, so paths
+     * and file names are read back exactly as git reports them. */
+    watcher_git_status_t submodule_status = WATCHER_GIT_COMMAND_FAILED;
+    if (git_submodule_probe_needed(state)) {
+        const char *submodule_argv[] = {
+            "git",
+            "--no-optional-locks",
+            "-C",
+            state->root_path,
+            "submodule",
+            "foreach",
+            "--quiet",
+            "--recursive",
+            "printf '%s\\0' \"$displaypath\"; "
+            "git status --porcelain -uall -z 2>/dev/null; "
+            "printf '\\0'",
+            NULL,
+        };
+        submodule_status =
+            watcher_git_run(w, state, submodule_argv, WATCHER_GIT_OUTPUT_MAX, &output);
+    }
     if (submodule_status == WATCHER_GIT_OK) {
         fp = cbm_fopen(output.path, "rb");
         if (!fp) {
             watcher_git_output_cleanup(&output);
             return WATCHER_GIT_SUPERVISION_FAILED;
         }
-        char line[CBM_SZ_4K];
-        while (fgets(line, sizeof(line), fp)) {
-            size_t len = strlen(line);
-            while (len > 0 && (line[len - SKIP_ONE] == '\n' || line[len - SKIP_ONE] == '\r')) {
-                line[--len] = '\0';
-            }
-            if (len == 0) {
-                continue;
-            }
-            any = true;
-            h = sig_fold(h, line, len);
-            h = sig_fold(h, "", 1);
-            if (len > 3 && line[2] == ' ') {
-                h = sig_fold_path_stat(h, state->root_path, state->repo_cdup, line + 3);
-            }
-        }
+        h = sig_fold_submodules(h, fp, state, &any);
         parsed = !ferror(fp) && fclose(fp) == 0;
         watcher_git_output_cleanup(&output);
         if (!parsed) {
@@ -1485,6 +1547,57 @@ static void publish_status(project_state_t *s, bool scanned) {
     }
 }
 
+/* Compare the live HEAD with the last published index for this root.
+ * Keep the comparison pending on a transient database read failure. */
+static void check_indexed_head(cbm_watcher_t *w, project_state_t *s, const char *head) {
+    if (s->indexed_head_checked || !head[0]) {
+        return;
+    }
+    const char *cache = cbm_resolve_cache_dir();
+    if (!cache || !cbm_validate_project_name(s->project_name)) {
+        return;
+    }
+    char path[CBM_SZ_4K];
+    int written = snprintf(path, sizeof(path), "%s/%s.db", cache, s->project_name);
+    if (written <= 0 || (size_t)written >= sizeof(path)) {
+        return;
+    }
+    cbm_path_info_t info;
+    int status = watcher_path_info(path, &info);
+    if (status == CBM_PATH_INFO_ABSENT || (status == CBM_PATH_INFO_OK && !info.is_regular)) {
+        s->indexed_head_checked = true;
+        return;
+    }
+    cbm_store_t *store = cbm_store_open_path_query(path);
+    if (!store) {
+        return;
+    }
+    cbm_project_t project = {0};
+    cbm_coverage_meta_t meta = {0};
+    int rc = CBM_STORE_ERR;
+    if (cbm_store_read_batch_begin(store)) {
+        char indexed_root[CBM_SZ_4K];
+        char watched_root[CBM_SZ_4K];
+        rc = cbm_store_get_project(store, s->project_name, &project);
+        if (rc == CBM_STORE_OK &&
+            cbm_canonical_path(project.root_path, indexed_root, sizeof(indexed_root)) &&
+            cbm_canonical_path(s->root_path, watched_root, sizeof(watched_root)) &&
+            strcmp(indexed_root, watched_root) == 0) {
+            rc = cbm_store_coverage_meta_get(store, s->project_name, &meta);
+        }
+    }
+    s->indexed_head_checked = rc == CBM_STORE_OK || rc == CBM_STORE_NOT_FOUND;
+    if (rc == CBM_STORE_OK && meta.indexed_checkout_sha &&
+        strcmp(meta.indexed_checkout_sha, head) != 0) {
+        cbm_mutex_lock(&w->projects_lock);
+        s->sync_requested_seq++;
+        cbm_mutex_unlock(&w->projects_lock);
+    }
+    cbm_store_coverage_meta_clear(&meta);
+    cbm_project_free_fields(&project);
+    cbm_store_close(store);
+}
+
 /* Init baseline for a project: check if git, get HEAD, count files */
 static bool init_baseline(cbm_watcher_t *w, project_state_t *s) {
     cbm_path_info_t info;
@@ -1553,6 +1666,7 @@ static bool init_baseline(cbm_watcher_t *w, project_state_t *s) {
             s->baseline_done = false;
             return false;
         }
+        check_indexed_head(w, s, s->last_head);
         s->file_count = file_count;
         s->interval_ms = cbm_watcher_poll_interval_ms(s->file_count);
         cbm_log_info("watcher.baseline", "project", s->project_name, "strategy", "git", "files",
@@ -1621,6 +1735,7 @@ static bool check_changes(cbm_watcher_t *w, project_state_t *s, bool *changed_ou
         } else if (strcmp(head, s->last_head) != 0) {
             changed = true;
         }
+        check_indexed_head(w, s, head);
         snprintf(s->pending_head, sizeof(s->pending_head), "%s", head);
     } else if (head_status != WATCHER_GIT_COMMAND_FAILED) {
         return false;
@@ -1733,6 +1848,7 @@ static void commit_baselines(cbm_watcher_t *w, project_state_t *s) {
     if (s->pending_head[0] != '\0') {
         snprintf(s->last_head, sizeof(s->last_head), "%s", s->pending_head);
     }
+    s->indexed_head_checked = true;
     s->last_dirty_sig = s->pending_dirty_sig;
     /* Refresh file count for interval */
     int file_count = 0;
@@ -1797,8 +1913,7 @@ static void poll_project(const char *key, void *val, void *ud) {
         if (!state_needs_sync(ctx->w, s)) {
             return;
         }
-        /* This replacement overlapped an in-flight retired callback: do not
-         * defer synchronization behind the baseline poll interval. */
+        /* Synchronize a stale index or overlapping retired callback immediately. */
         atomic_store_explicit(&s->next_poll_ns, 0, memory_order_release);
     }
 

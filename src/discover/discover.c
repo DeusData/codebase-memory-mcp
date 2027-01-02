@@ -453,6 +453,26 @@ bool cbm_discover_path_in_jvm_package(const char *rel_path) {
     return false;
 }
 
+/* True for a directory strictly below a Next.js API route tree (pages/api or
+ * app/api, at any depth of the repository): there it is a URL segment, so a
+ * fast-mode skip name such as "assets" or "docs" holds live route handlers
+ * (#1219). A name starting with '_' (a private folder, "__tests__") is none. */
+static bool dir_is_api_route_segment(const char *entry_name, const char *rel_path) {
+    static const char *const API_ROUTE_ROOTS[] = {"pages/api/", "app/api/", NULL};
+    if (!rel_path || entry_name[0] == '_') {
+        return false;
+    }
+    for (int i = 0; API_ROUTE_ROOTS[i]; i++) {
+        const char *at = strstr(rel_path, API_ROUTE_ROOTS[i]);
+        for (; at; at = strstr(at + SKIP_ONE, API_ROUTE_ROOTS[i])) {
+            if (at == rel_path || at[-SKIP_ONE] == '/') {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /* True when rel_path equals a suffix rule or ends with "/" + the rule. */
 bool cbm_discover_path_has_skip_suffix(const char *rel_path) {
     if (!rel_path) {
@@ -495,6 +515,13 @@ bool cbm_should_skip_dir(const char *dirname, cbm_index_mode_t mode) {
 
 bool cbm_discover_config_only_dir(const char *dirname) {
     return dirname && str_in_list(dirname, CONFIG_ONLY_DIRS);
+}
+
+bool cbm_discover_config_only_path(const char *rel_path, const cbm_gitignore_t *cbmignore) {
+    const char *slash = rel_path ? strrchr(rel_path, '/') : NULL;
+    return cbm_discover_config_only_dir(slash ? slash + SKIP_ONE : rel_path) &&
+           !cbm_discover_path_in_jvm_package(rel_path) &&
+           !(cbmignore && cbm_gitignore_match_result(cbmignore, rel_path, true) < 0);
 }
 
 bool cbm_discover_venv_candidate(const char *name) {
@@ -658,19 +685,25 @@ static bool file_list_should_stop(file_list_t *fl) {
     return fl->failed || fl->limit_exceeded;
 }
 
-static void file_list_add_excluded(file_list_t *fl, const char *rel_path) {
-    if (!fl->collect_excluded || !rel_path || rel_path[0] == '\0') {
-        return;
-    }
+/* Room for one more excluded directory; false (and failed) without memory. */
+static bool file_list_reserve_excluded(file_list_t *fl) {
     if (fl->excluded_count >= fl->excluded_cap) {
         int new_cap = fl->excluded_cap ? fl->excluded_cap * PAIR_LEN : CBM_SZ_64;
         char **grown = realloc(fl->excluded, new_cap * sizeof(char *));
         if (!grown) {
             fl->failed = true;
-            return;
+            return false;
         }
         fl->excluded = grown;
         fl->excluded_cap = new_cap;
+    }
+    return true;
+}
+
+static void file_list_add_excluded(file_list_t *fl, const char *rel_path) {
+    if (!fl->collect_excluded || !rel_path || rel_path[0] == '\0' ||
+        !file_list_reserve_excluded(fl)) {
+        return;
     }
     char *copy = strdup(rel_path);
     if (!copy) {
@@ -952,7 +985,10 @@ static dir_verdict_t directory_verdict(const char *entry_name, const char *rel_p
     bool config = !named && cbm_discover_config_only_dir(entry_name);
     /* Below a JVM source root every directory is a package: no built-in rule. */
     bool package = (named || config) && !safety && cbm_discover_path_in_jvm_package(rel_path);
-    bool builtin_skip = named && !package;
+    /* In an API route tree only the always-skip names hold. */
+    bool route = named && str_in_list(entry_name, FAST_SKIP_DIRS) &&
+                 dir_is_api_route_segment(entry_name, rel_path);
+    bool builtin_skip = named && !package && !route;
     config = config && !package;
     if (builtin_skip || config || cbm_discover_path_has_skip_suffix(rel_path)) {
         /* #500: a .cbmignore negation (e.g. "!obj/") whose rule is the last
@@ -2190,6 +2226,10 @@ static cbm_discover_status_t discover_impl(const char *repo_path, const cbm_disc
         fl.resource_policy->max_directories.value < 1U) {
         file_list_resource_violation(&fl, CBM_INDEX_RESOURCE_DIRECTORIES, 1,
                                      fl.resource_policy->max_directories.value);
+    }
+    if (fl.collect_excluded) {
+        /* An empty list is still a list: NULL would say that nothing was decided. */
+        (void)file_list_reserve_excluded(&fl);
     }
     walk_cache_dir_snapshot();
     walk_dir(repo_path, "", opts, gitignore, ancestors.chain, global_gi, cbmignore, &fl);

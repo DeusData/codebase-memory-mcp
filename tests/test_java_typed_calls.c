@@ -99,6 +99,9 @@ static const char *const JT_SERVICE =
     "    public String qualifiedName(com.acme.other.Filters f) {\n"
     "        return f.label();\n"
     "    }\n\n"
+    "    public String patternName(Object o) {\n"
+    "        return o instanceof com.acme.other.Filters f ? f.label() : \"\";\n"
+    "    }\n\n"
     "    public String label() {\n"
     "        return \"\";\n"
     "    }\n\n"
@@ -321,6 +324,8 @@ static int jt_check_external(jt_index_t *ix, int sequential) {
     /* A project type spelled with its package and not imported binds by its
      * type, where the name guess picks the caller's own label(). */
     ok &= jt_expect(ix, "qualifiedName", "label", "com.acme.other.Filters.label");
+    /* So does a pattern variable of that type. */
+    ok &= jt_expect(ix, "patternName", "label", "com.acme.other.Filters.label");
     /* An unknown type in a project package is not proven external. */
     ok &= jt_expect_some_edge(ix, "branchCity", "getCity");
     /* A project type named like a java.lang one, in the caller's package. */

@@ -617,7 +617,8 @@ static cbm_store_t *setup_cypher_store(void) {
                      .qualified_name = "test.ValidateOrder",
                      .file_path = "validate.go",
                      .start_line = 5,
-                     .end_line = 15};
+                     .end_line = 15,
+                     .properties_json = "{\"loop_count\":0,\"recursive\":false}"};
     cbm_node_t n3 = {.project = "test",
                      .label = "Function",
                      .name = "SubmitOrder",
@@ -638,7 +639,11 @@ static cbm_store_t *setup_cypher_store(void) {
     int64_t id5 = cbm_store_upsert_node(s, &n5);
 
     cbm_edge_t e1 = {.project = "test", .source_id = id1, .target_id = id2, .type = "CALLS"};
-    cbm_edge_t e2 = {.project = "test", .source_id = id2, .target_id = id3, .type = "CALLS"};
+    cbm_edge_t e2 = {.project = "test",
+                     .source_id = id2,
+                     .target_id = id3,
+                     .type = "CALLS",
+                     .properties_json = "{\"note\":\"\"}"};
     cbm_edge_t e3 = {.project = "test", .source_id = id1, .target_id = id5, .type = "CALLS"};
     cbm_edge_t e4 = {.project = "test", .source_id = id4, .target_id = id1, .type = "DEFINES"};
     cbm_store_insert_edge(s, &e1);
@@ -5398,34 +5403,31 @@ TEST(cypher_parse_union) {
  *  PHASE 9: UNWIND
  * ══════════════════════════════════════════════════════════════════ */
 
-TEST(cypher_parse_unwind) {
-    cbm_query_t *q = NULL;
-    char *err = NULL;
-    int rc =
-        cbm_cypher_parse("UNWIND [\"a\", \"b\", \"c\"] AS x MATCH (f) RETURN f.name", &q, &err);
-    ASSERT_EQ(rc, 0);
-    ASSERT_NOT_NULL(q->unwind_expr);
-    ASSERT_STR_EQ(q->unwind_alias, "x");
-    cbm_query_free(q);
+/* #1192: even a later UNION branch must fail the whole query before any rows escape. */
+TEST(cypher_exec_rejects_unwind) {
+    const char *queries[] = {
+        "UNWIND ['a', 'b'] AS x MATCH (f) RETURN f.name",
+        "/* comment */ uNwInD items AS item MATCH (f) RETURN item",
+        "MATCH (f) UNWIND [1] AS x RETURN x",
+        "MATCH (f) WITH collect(f.name) AS names UNWIND names AS name RETURN name",
+        "MATCH (f) RETURN f.name UNION UNWIND [1] AS x MATCH (f) RETURN f.name",
+        "MATCH (f) RETURN f.name UNION ALL unwind [] AS x MATCH (f) RETURN f.name",
+    };
+    cbm_store_t *s = setup_cypher_store();
+    for (size_t i = 0; i < sizeof(queries) / sizeof(queries[0]); i++) {
+        cbm_cypher_result_t r = {0};
+        int rc = cbm_cypher_execute(s, queries[i], "test", 0, &r);
+        ASSERT_LT(rc, 0);
+        ASSERT_STR_EQ(r.error, "unsupported Cypher feature: UNWIND clause");
+        ASSERT_EQ(r.row_count, 0);
+        ASSERT_NULL(r.rows);
+        cbm_cypher_result_free(&r);
+    }
+    cbm_store_close(s);
     PASS();
 }
 
-TEST(cypher_parse_unwind_var) {
-    cbm_query_t *q = NULL;
-    char *err = NULL;
-    int rc = cbm_cypher_parse("UNWIND items AS item MATCH (f) RETURN f.name", &q, &err);
-    ASSERT_EQ(rc, 0);
-    ASSERT_STR_EQ(q->unwind_expr, "items");
-    ASSERT_STR_EQ(q->unwind_alias, "item");
-    cbm_query_free(q);
-    PASS();
-}
-
-/* Regression: an UNWIND literal list whose element is longer than the 2KB
- * assembly buffer used to overflow the stack. snprintf reports the length it
- * WOULD have written, so blen ran past sizeof(buf) and the trailing
- * buf[blen++]=']' / buf[blen]='\0' wrote out of bounds (ASan: stack-buffer-
- * overflow). The query text is agent-controlled via the MCP query tool. */
+/* A single long literal or many short ones used to overflow the 2KB list buffer. */
 TEST(cypher_parse_unwind_oversized_literal_no_overflow) {
     char query[4096];
     char big[3000];
@@ -5436,19 +5438,14 @@ TEST(cypher_parse_unwind_oversized_literal_no_overflow) {
     cbm_query_t *q = NULL;
     char *err = NULL;
     int rc = cbm_cypher_parse(query, &q, &err);
-    /* Must not crash and must produce a NUL-terminated, in-bounds expression. */
-    ASSERT_EQ(rc, 0);
-    ASSERT_NOT_NULL(q->unwind_expr);
-    ASSERT_STR_EQ(q->unwind_alias, "x");
-    cbm_query_free(q);
+    ASSERT_LT(rc, 0);
+    ASSERT_NULL(q);
+    ASSERT_STR_EQ(err, "unsupported Cypher feature: UNWIND clause");
+    free(err);
     PASS();
 }
 
-/* Regression: many oversized elements accumulate blen well past the buffer,
- * which also underflowed the (size_t)(cap - blen) length passed to snprintf. */
 TEST(cypher_parse_unwind_many_elements_no_overflow) {
-    /* 200 elements (~20 chars each) accumulate well past the 2KB assembly
-     * buffer, which also underflowed the (size_t)(cap - blen) length. */
     char query[8192];
     int off = snprintf(query, sizeof(query), "UNWIND [");
     for (int i = 0; i < 200; i++) {
@@ -5460,9 +5457,10 @@ TEST(cypher_parse_unwind_many_elements_no_overflow) {
     cbm_query_t *q = NULL;
     char *err = NULL;
     int rc = cbm_cypher_parse(query, &q, &err);
-    ASSERT_EQ(rc, 0);
-    ASSERT_NOT_NULL(q->unwind_expr);
-    cbm_query_free(q);
+    ASSERT_LT(rc, 0);
+    ASSERT_NULL(q);
+    ASSERT_STR_EQ(err, "unsupported Cypher feature: UNWIND clause");
+    free(err);
     PASS();
 }
 
@@ -6245,6 +6243,176 @@ TEST(cypher_chain_with_unbound_alias_keeps_seed) {
     PASS();
 }
 
+TEST(cypher_exec_optional_where_unbound_target) {
+    cbm_store_t *s = setup_cypher_store();
+
+    static const char *const is_not_null_expected[] = {"HandleOrder", "HandleOrder",
+                                                       "ValidateOrder"};
+    ASSERT_EQ(assert_name_set(s,
+                              "OPTIONAL MATCH (f)-[:CALLS]->(g) WHERE g IS NOT NULL RETURN f.name",
+                              is_not_null_expected, 3),
+              0);
+
+    static const char *const eq_expected[] = {"HandleOrder"};
+    ASSERT_EQ(assert_name_set(
+                  s,
+                  "OPTIONAL MATCH (f)-[:CALLS]->(g) WHERE g.name = 'ValidateOrder' RETURN f.name",
+                  eq_expected, 1),
+              0);
+
+    static const char *const is_null_expected[] = {"LogError", "SubmitOrder", "main"};
+    ASSERT_EQ(assert_name_set(s, "OPTIONAL MATCH (f)-[:CALLS]->(g) WHERE g IS NULL RETURN f.name",
+                              is_null_expected, 3),
+              0);
+
+    ASSERT_EQ(
+        assert_name_set(
+            s, "OPTIONAL MATCH (f)-[:CALLS]->(g) WHERE g.name IN ['ValidateOrder'] RETURN f.name",
+            eq_expected, 1),
+        0);
+
+    cbm_cypher_result_t cr = {0};
+    ASSERT_EQ(cbm_cypher_execute(
+                  s,
+                  "MATCH (f:Function) WHERE f.name = 'LogError' "
+                  "OPTIONAL MATCH (f)-[:CALLS]->(g) "
+                  "RETURN CASE WHEN g IS NOT NULL THEN 'bound' ELSE 'unbound' END AS state",
+                  "test", 0, &cr),
+              0);
+    ASSERT_EQ(cr.row_count, 1);
+    ASSERT_STR_EQ(cr.rows[0][0], "unbound");
+    cbm_cypher_result_free(&cr);
+
+    cbm_store_close(s);
+    PASS();
+}
+
+/* Without a match the optional variable is null, and a condition on null is
+ * neither true nor false: negating it, or combining it with XOR, does not keep
+ * the row. IS NULL, IS NOT NULL, coalesce with a default and EXISTS do have an
+ * answer. Six rows: three calls and the three nodes that call nothing. */
+TEST(cypher_exec_optional_where_null_is_not_negated_to_true) {
+    static const char *const calls[] = {"HandleOrder", "HandleOrder", "ValidateOrder"};
+    static const char *const other_calls[] = {"HandleOrder", "ValidateOrder"};
+    static const char *const no_calls[] = {"LogError", "SubmitOrder", "main"};
+    static const char *const one_or_none[] = {"HandleOrder", "LogError", "SubmitOrder", "main"};
+    static const char *const callee_calls_nothing[] = {"HandleOrder", "LogError", "SubmitOrder",
+                                                       "ValidateOrder", "main"};
+    static const struct {
+        const char *where;
+        const char *const *expected;
+        int count;
+    } cases[] = {
+        {"g.name <> 'ValidateOrder'", other_calls, 2},
+        {"NOT g.name = 'ValidateOrder'", other_calls, 2},
+        {"NOT (g.name = 'ValidateOrder')", other_calls, 2},
+        {"NOT (g.name = 'ValidateOrder' OR g.name = 'Nobody')", other_calls, 2},
+        {"NOT (NOT (g.name = 'ValidateOrder'))", calls, 1},
+        {"NOT (g.name IN ['ValidateOrder'])", other_calls, 2},
+        {"g.name = 'ValidateOrder' XOR f.name = 'main'", calls, 1},
+        {"g:Function", calls, 3},
+        {"NOT g:Function", NULL, 0},
+        {"NOT (g:Function)", NULL, 0},
+        {"f.name <> g.name", calls, 3},
+        {"NOT (f.name = g.name)", calls, 3},
+        {"NOT (g.name = f.name)", calls, 3},
+        {"NOT (type(r) = 'USES')", calls, 3},
+        {"toLower(g.name) <> 'nobody'", calls, 3},
+        {"g IS NULL", no_calls, 3},
+        {"NOT (g IS NULL)", calls, 3},
+        {"NOT (g IS NOT NULL)", no_calls, 3},
+        {"toLower(g.name) IS NULL", no_calls, 3},
+        {"g IS NULL OR g.name = 'ValidateOrder'", one_or_none, 4},
+        {"coalesce(g.name, 'none') = 'none'", no_calls, 3},
+        {"NOT (coalesce(g.name, 'none') = 'none')", calls, 3},
+        {"NOT EXISTS { (g)-[:CALLS]->() }", callee_calls_nothing, 5}};
+    cbm_store_t *s = setup_cypher_store();
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char query[256];
+        snprintf(query, sizeof(query), "OPTIONAL MATCH (f)-[r:CALLS]->(g) WHERE %s RETURN f.name",
+                 cases[i].where);
+        int rc = assert_name_set(s, query, cases[i].expected, cases[i].count);
+        if (rc != 0) {
+            printf("  where: %s\n", cases[i].where);
+        }
+        ASSERT_EQ(rc, 0);
+    }
+
+    cbm_cypher_result_t cr = {0};
+    ASSERT_EQ(cbm_cypher_execute(s,
+                                 "MATCH (f:Function) WHERE f.name = 'LogError' "
+                                 "OPTIONAL MATCH (f)-[:CALLS]->(g) RETURN CASE "
+                                 "WHEN NOT (g.name = 'X') THEN 'other' ELSE 'none' END AS callee",
+                                 "test", 0, &cr),
+              0);
+    ASSERT_EQ(cr.row_count, 1);
+    ASSERT_STR_EQ(cr.rows[0][0], "none");
+    cbm_cypher_result_free(&cr);
+    cbm_store_close(s);
+    PASS();
+}
+
+/* The relationship of a variable-length path is no single one and bound to
+ * nothing: every read of it is refused, wherever it stands. A name that nobody
+ * reads, a name a WITH gives anew, and the single hop `*1..1` stay legal. */
+TEST(cypher_exec_rejects_reading_the_relationship_of_a_path) {
+    static const char *const refused[] = {
+        "MATCH (f)-[r:CALLS*1..3]->(g) WHERE r.confidence > 0.5 RETURN f.name",
+        "MATCH (f)-[r:CALLS*1..3]->(g) WHERE r IS NOT NULL RETURN f.name",
+        "MATCH (f)-[r:CALLS*1..3]->(g) WHERE type(r) = 'CALLS' RETURN f.name",
+        "MATCH (f)-[r:CALLS*1..3]->(g) WHERE NOT (r.confidence > 0.5) RETURN f.name",
+        "MATCH (f)-[r:CALLS*1..3]->(g) WHERE g.name = 'x' OR r.line > 1 RETURN f.name",
+        "MATCH (f)-[r:CALLS*1..3]->(g) WHERE g.x = 'x' XOR f.x = 'y' XOR r.line > 1 RETURN f.x",
+        "MATCH (f)-[r:CALLS*1..3]->(g) WHERE f.name = r.name RETURN f.name",
+        "MATCH (f)-[r:CALLS*1..3]->(g) WHERE coalesce(f.x, r.y) = 'z' RETURN f.name",
+        "MATCH (f)-[r:CALLS*]->(g) WHERE r.confidence > 0.5 RETURN f.name",
+        "MATCH (f)-[r:CALLS*2]->(g) RETURN type(r)",
+        "MATCH (f)-[r:CALLS*1..3]->(g) RETURN r",
+        "MATCH (f)-[r:CALLS*1..3]->(g) RETURN f.name, r.confidence",
+        "MATCH (f)-[r:CALLS*1..3]->(g) RETURN count(r)",
+        "MATCH (f)-[r:CALLS*1..3]->(g) RETURN coalesce(f.x, r.y)",
+        "MATCH (f)-[r:CALLS*1..3]->(g) RETURN *",
+        "MATCH (f)-[r:CALLS*1..3]->(g) RETURN CASE WHEN r.line > 1 THEN 'a' ELSE 'b' END AS c",
+        "MATCH (f)-[r:CALLS*1..3]->(g) RETURN f.name ORDER BY r.confidence",
+        "MATCH (f)-[r:CALLS*1..3]->(g) WITH f, count(r) AS n RETURN f.name, n",
+        "MATCH (f)-[r:CALLS*1..3]->(g) WITH f, r WITH f RETURN f.name",
+        "MATCH (f) OPTIONAL MATCH (f)-[r:CALLS*1..3]->(g) WHERE r IS NULL RETURN f.name",
+        "MATCH (f) RETURN f.name UNION MATCH (f)-[r:CALLS*1..3]->(g) RETURN type(r)"};
+    static const char *const allowed[] = {
+        "MATCH (f)-[r:CALLS*1..3]->(g) WHERE g.name = 'LogError' RETURN f.name, g.name",
+        "MATCH (f)-[:CALLS*1..3]->(g) RETURN *",
+        "MATCH (f)-[r:CALLS*1..1]->(g) WHERE type(r) = 'CALLS' RETURN f.name, type(r)",
+        "MATCH (f)-[r:CALLS]->(g) WHERE type(r) = 'CALLS' RETURN f.name, r.note",
+        "MATCH (f)-[r:CALLS*1..3]->(g) WITH f, count(g) AS r WHERE r > 0 RETURN f.name, r",
+        "MATCH (f)-[r:CALLS*1..3]->(g) RETURN f.name AS r ORDER BY r",
+        "MATCH (f)-[r:CALLS]->(g) MATCH (g)-[r:CALLS*1..3]->(h) RETURN type(r)"};
+    cbm_store_t *s = setup_cypher_store();
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        cbm_cypher_result_t r = {0};
+        int rc = cbm_cypher_execute(s, refused[i], "test", 0, &r);
+        if (rc >= 0 || !r.error || !strstr(r.error, "reading relationship 'r'")) {
+            printf("  not refused: %s\n", refused[i]);
+        }
+        ASSERT_LT(rc, 0);
+        ASSERT_NOT_NULL(r.error);
+        ASSERT_NOT_NULL(strstr(r.error, "unsupported Cypher feature: reading relationship 'r'"));
+        ASSERT_EQ(r.row_count, 0);
+        cbm_cypher_result_free(&r);
+    }
+    for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+        cbm_cypher_result_t r = {0};
+        int rc = cbm_cypher_execute(s, allowed[i], "test", 0, &r);
+        if (rc != 0) {
+            printf("  refused: %s: %s\n", allowed[i], r.error ? r.error : "(none)");
+        }
+        ASSERT_EQ(rc, 0);
+        ASSERT_GT(r.row_count, 0);
+        cbm_cypher_result_free(&r);
+    }
+    cbm_store_close(s);
+    PASS();
+}
+
 /* A chain and the same expression written out with parentheses, in both
  * associations, must agree row for row. The operands include a property the
  * `main` node does not have: file_path reads as the empty string there, so
@@ -6753,12 +6921,13 @@ TEST(cypher_with_count_optional_nulls) {
     cbm_store_t *s = setup_cypher_store();
     const char *queries[] = {
         "MATCH (f:Function) OPTIONAL MATCH (x)-[r:CALLS]->(f) "
-        "RETURN f.name, count(x), count(r), count(x.name), count(DISTINCT x.name), count(*) "
-        "ORDER BY f.name",
+        "RETURN f.name, count(x), count(r), count(x.name), count(DISTINCT x.name), count(*), "
+        "count(x.loop_count), count(x.recursive), count(DISTINCT r.note) ORDER BY f.name",
         "MATCH (f:Function) OPTIONAL MATCH (x)-[r:CALLS]->(f) "
         "WITH f, count(x) AS c, count(r) AS edges, count(x.name) AS names, "
-        "count(DISTINCT x.name) AS unique_names, count(*) AS rows "
-        "RETURN f.name, c, edges, names, unique_names, rows ORDER BY f.name",
+        "count(DISTINCT x.name) AS unique_names, count(*) AS rows, "
+        "count(x.loop_count) AS loops, count(x.recursive) AS flags, count(DISTINCT r.note) AS notes "
+        "RETURN f.name, c, edges, names, unique_names, rows, loops, flags, notes ORDER BY f.name",
     };
     for (size_t qi = 0; qi < sizeof(queries) / sizeof(queries[0]); qi++) {
         cbm_cypher_result_t r = {0};
@@ -6770,6 +6939,10 @@ TEST(cypher_with_count_optional_nulls) {
                 ASSERT_STR_EQ(r.rows[row][col], row == 0 ? "0" : "1");
             }
             ASSERT_STR_EQ(r.rows[row][5], "1");
+            const char *present = strcmp(r.rows[row][0], "SubmitOrder") == 0 ? "1" : "0";
+            ASSERT_STR_EQ(r.rows[row][6], present);
+            ASSERT_STR_EQ(r.rows[row][7], present);
+            ASSERT_STR_EQ(r.rows[row][8], present);
         }
         cbm_cypher_result_free(&r);
     }
@@ -7151,6 +7324,9 @@ SUITE(cypher) {
     RUN_TEST(cypher_exec_where_not_in);
     RUN_TEST(cypher_exec_where_is_null);
     RUN_TEST(cypher_exec_where_is_not_null);
+    RUN_TEST(cypher_exec_optional_where_unbound_target);
+    RUN_TEST(cypher_exec_optional_where_null_is_not_negated_to_true);
+    RUN_TEST(cypher_exec_rejects_reading_the_relationship_of_a_path);
     RUN_TEST(cypher_exec_return_star);
     RUN_TEST(cypher_return_star_dedups_repeated_pattern_var);
     RUN_TEST(cypher_return_star_after_with_names_aliases);
@@ -7222,8 +7398,7 @@ SUITE(cypher) {
     RUN_TEST(cypher_exec_union_all);
     RUN_TEST(cypher_parse_union);
     /* Phase 9: UNWIND */
-    RUN_TEST(cypher_parse_unwind);
-    RUN_TEST(cypher_parse_unwind_var);
+    RUN_TEST(cypher_exec_rejects_unwind);
     RUN_TEST(cypher_parse_unwind_oversized_literal_no_overflow);
     RUN_TEST(cypher_parse_unwind_many_elements_no_overflow);
     RUN_TEST(cypher_wide_return_projection_bounded);

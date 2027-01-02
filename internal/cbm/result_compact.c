@@ -514,6 +514,7 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
     cr_list(c, &r->macros);
     cr_list(c, &r->included_files);
     cr_str(c, &r->cpp_namespaces);
+    cr_str(c, &r->cs_usings);
     cr_str(c, &r->error_msg);
     cr_str(c, &r->error_ranges);
     cr_str(c, &r->module_doc);

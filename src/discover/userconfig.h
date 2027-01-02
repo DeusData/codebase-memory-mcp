@@ -18,6 +18,7 @@
 #define CBM_USERCONFIG_H
 
 #include "cbm.h" /* CBMLanguage */
+#include "foundation/arena.h"
 #include "foundation/sha256.h"
 
 /* ── Types ──────────────────────────────────────────────────────── */
@@ -72,6 +73,23 @@ cbm_userconfig_source_state_t cbm_userconfig_project_source(const cbm_userconfig
  * Returns the mapped CBMLanguage, or CBM_LANG_COUNT if not found.
  */
 CBMLanguage cbm_userconfig_lookup(const cbm_userconfig_t *cfg, const char *ext);
+
+/* A URL prefix that a proxy replaces before a request reaches this project:
+ *   {"public_paths": {"/api/cart/": "/"}}
+ * says that callers use /api/cart/v1/items for the project's route /v1/items. */
+typedef struct {
+    const char *public_path; /* what callers use, as written */
+    const char *local_path;  /* what the project's routes have in its place */
+} cbm_public_path_t;
+
+/* The public paths in the project config of `repo_path`: their number, or -1 on
+ * allocation failure. The strings and *out live in `arena`. An absent or bad
+ * file has none; an entry that is not a pair of "/..." strings without control
+ * characters is skipped. `warn` (may be NULL) hears of what was skipped: a static
+ * code, and the entry's key, or NULL when the whole setting is wrong. */
+typedef void (*cbm_userconfig_warn_fn)(const void *ctx, const char *code, const char *public_path);
+int cbm_userconfig_public_paths(const char *repo_path, CBMArena *arena, cbm_public_path_t **out,
+                                cbm_userconfig_warn_fn warn, const void *warn_ctx);
 
 /* Free a cbm_userconfig_t returned by cbm_userconfig_load. NULL-safe. */
 void cbm_userconfig_free(cbm_userconfig_t *cfg);

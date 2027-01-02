@@ -709,6 +709,85 @@ TEST(golsp_multi_name_var) {
     PASS();
 }
 
+/* ── Multi-value declarations ──────────────────────────────────── */
+
+/* `var r, w = x, y` and `r, w := x, y` give name i the type of value i. */
+TEST(golsp_multi_value_declaration) {
+    CBMFileResult *r = extract_go("package main\n\n"
+                                  "type Reader struct{}\n\n"
+                                  "func (Reader) Close() string { return \"reader\" }\n\n"
+                                  "type Writer struct{}\n\n"
+                                  "func (Writer) Close() string { return \"writer\" }\n\n"
+                                  "func declared() string {\n"
+                                  "\tvar r, w = Reader{}, Writer{}\n"
+                                  "\treturn r.Close() + w.Close()\n}\n\n"
+                                  "func short() string {\n"
+                                  "\tr, w := Reader{}, Writer{}\n"
+                                  "\treturn r.Close() + w.Close()\n}\n\n"
+                                  "func swapped() string {\n"
+                                  "\tr, w := Reader{}, Writer{}\n"
+                                  "\tr2, w2 := w, r\n"
+                                  "\treturn r2.Close() + w2.Close()\n}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(count_resolved(r, "declared", "Reader.Close"), 1);
+    ASSERT_EQ(count_resolved(r, "declared", "Writer.Close"), 1);
+    ASSERT_EQ(count_resolved(r, "short", "Reader.Close"), 1);
+    ASSERT_EQ(count_resolved(r, "short", "Writer.Close"), 1);
+    ASSERT_EQ(count_resolved(r, "swapped", "Reader.Close"), 1);
+    ASSERT_EQ(count_resolved(r, "swapped", "Writer.Close"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A comment between the values or the names of a list is none of them. */
+TEST(golsp_multi_value_comment_shifts_nothing) {
+    CBMFileResult *r = extract_go("package main\n\n"
+                                  "type A struct{}\n\nfunc (A) Run() {}\n\n"
+                                  "type B struct{}\n\nfunc (B) Run() {}\n\n"
+                                  "type C struct{}\n\nfunc (C) Run() {}\n\n"
+                                  "func short() {\n"
+                                  "\ta, b, c := A{}, // first\n\t\tB{},\n\t\tC{}\n"
+                                  "\t_, _ = a, b\n\tc.Run()\n}\n\n"
+                                  "func declared() {\n"
+                                  "\tvar a, b, c = A{}, /* second */ B{}, C{}\n"
+                                  "\t_, _ = a, b\n\tc.Run()\n}\n\n"
+                                  "func assigned() {\n"
+                                  "\ta, b, c := pick()\n"
+                                  "\ta, b, c = A{}, /* second */ B{}, C{}\n"
+                                  "\t_, _ = a, b\n\tc.Run()\n}\n\n"
+                                  "func named() {\n"
+                                  "\ta, /* second */ b, c := A{}, B{}, C{}\n"
+                                  "\t_, _ = a, b\n\tc.Run()\n}\n");
+    ASSERT_NOT_NULL(r);
+    static const char *const callers[] = {"short", "declared", "assigned", "named"};
+    for (int i = 0; i < 4; i++) {
+        ASSERT_EQ(count_resolved(r, callers[i], "C.Run"), 1);
+        ASSERT_EQ(count_resolved(r, callers[i], "B.Run"), 0);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A function value in a multi-value declaration binds to its own name. */
+TEST(golsp_multi_value_declaration_callable) {
+    CBMFileResult *r = extract_go("package main\n\n"
+                                  "func hello() {}\n\n"
+                                  "func world() {}\n\n"
+                                  "func declared() {\n"
+                                  "\tvar f, g = hello, world\n"
+                                  "\tg()\n}\n\n"
+                                  "func short() {\n"
+                                  "\tf, g := hello, world\n"
+                                  "\tg()\n}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(count_resolved(r, "declared", "world"), 1);
+    ASSERT_EQ(count_resolved(r, "declared", "hello"), 0);
+    ASSERT_EQ(count_resolved(r, "short", "world"), 1);
+    ASSERT_EQ(count_resolved(r, "short", "hello"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── Switch init ───────────────────────────────────────────────── */
 
 TEST(golsp_switch_init) {
@@ -2175,6 +2254,9 @@ SUITE(go_lsp) {
     RUN_TEST(golsp_for_init);
     RUN_TEST(golsp_type_conversion);
     RUN_TEST(golsp_multi_name_var);
+    RUN_TEST(golsp_multi_value_declaration);
+    RUN_TEST(golsp_multi_value_comment_shifts_nothing);
+    RUN_TEST(golsp_multi_value_declaration_callable);
     RUN_TEST(golsp_switch_init);
 
     /* Interface method dispatch variants */

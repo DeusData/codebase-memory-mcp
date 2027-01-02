@@ -25,9 +25,17 @@
  *   S name spec          export * as name from spec
  *   F name spec orig     export { orig as name } from spec
  *   L name local         export { local as name } (and `export default x;`:
- *                        name "default")
+ *                        name "default"). F and L end in one more field, t,
+ *                        when the export is a type only (`export type { x }`,
+ *                        `export { type x }`)
  *   D name flags         a top-level declaration: e exported, d the default
  *                        export (flags "-" for none)
+ *   U                    an export line that the parser could not read
+ *   E name               a name exported without a D record: one that an
+ *                        exported pattern (`export const { a: name } = o`) or
+ *                        an exported alias (`export import name = ns.x`)
+ *                        binds; no reference resolves to it, the import
+ *                        resolution reads it (pass_lsp_cross.c)
  *   N path first last    a namespace body, path dotted from the file's top
  *                        level, with its lines; the persisted blob keeps
  *                        "N path" (cbm_doclink_ts_portable_scope)
@@ -39,6 +47,7 @@
 #include "doclink.h"
 
 #include "arena.h"
+#include "extract_node_stack.h"
 #include "helpers.h"
 #include "foundation/constants.h"
 #include "foundation/mem_core.h"
@@ -570,6 +579,32 @@ static void ts_decl_rec(ts_walk_t *w, TSNode name, bool exported, bool dflt) {
     ts_sb_field(w->sb, flags, f);
 }
 
+static void ts_export_rec(ts_walk_t *w, TSNode name) {
+    ts_sb_puts(w->sb, "\nE");
+    ts_node_field(w, name);
+}
+
+/* E records: the names the exported pattern binds. Keys and default values bind
+ * none. */
+static void ts_walk_exported_pattern(ts_walk_t *w, TSNode pattern) {
+    TSNodeStack stack;
+    ts_nstack_init(&stack, w->ctx, CBM_SZ_64);
+    ts_nstack_push(&stack, pattern);
+    while (stack.count > 0) {
+        TSNode n = ts_nstack_pop(&stack);
+        if (ts_kind(n, "identifier") || ts_kind(n, "shorthand_property_identifier_pattern")) {
+            ts_export_rec(w, n);
+        } else if (ts_kind(n, "pair_pattern")) {
+            ts_nstack_push(&stack, ts_node_child_by_field_name(n, TS_FIELD("value")));
+        } else if (ts_kind(n, "assignment_pattern") || ts_kind(n, "object_assignment_pattern")) {
+            ts_nstack_push(&stack, ts_node_child_by_field_name(n, TS_FIELD("left")));
+        } else if (ts_kind(n, "object_pattern") || ts_kind(n, "array_pattern") ||
+                   ts_kind(n, "rest_pattern")) {
+            ts_nstack_push_children(&stack, n);
+        }
+    }
+}
+
 static void ts_walk_namespaces(ts_walk_t *w, TSNode body, const char *prefix, int depth);
 
 /* One top-level (or namespace-level, when prefix) declaration. */
@@ -593,6 +628,8 @@ static void ts_walk_decl(ts_walk_t *w, TSNode d, bool exported, bool dflt, const
             TSNode name = ts_kind(v, "variable_declarator") ? ts_decl_name(v) : v;
             if (ts_kind(name, "identifier")) {
                 ts_decl_rec(w, name, exported, false);
+            } else if (exported && ts_kind(v, "variable_declarator")) {
+                ts_walk_exported_pattern(w, name);
             }
         }
         ts_tree_cursor_delete(&cur);
@@ -676,7 +713,29 @@ static bool ts_has_default(TSNode stmt) {
     return false;
 }
 
-static void ts_walk_export_clause(ts_walk_t *w, TSNode clause, TSNode src) {
+/* The first named child that is no comment. */
+static TSNode ts_first_word(TSNode n) {
+    uint32_t nc = ts_node_named_child_count(n);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode c = ts_node_named_child(n, i);
+        if (!ts_kind(c, "comment")) {
+            return c;
+        }
+    }
+    return (TSNode){0};
+}
+
+static bool ts_has_word(TSNode n, const char *word) {
+    uint32_t nc = ts_node_child_count(n);
+    for (uint32_t i = 0; i < nc; i++) {
+        if (ts_kind(ts_node_child(n, i), word)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ts_walk_export_clause(ts_walk_t *w, TSNode clause, TSNode src, bool types) {
     TSTreeCursor cur = ts_tree_cursor_new(clause);
     for (bool more = ts_tree_cursor_goto_first_child(&cur); more;
          more = ts_tree_cursor_goto_next_sibling(&cur)) {
@@ -700,6 +759,9 @@ static void ts_walk_export_clause(ts_walk_t *w, TSNode clause, TSNode src) {
             ts_string_field(w, src);
             ts_node_field(w, name);
         }
+        if (types || ts_has_word(spec, "type")) {
+            ts_sb_field(w->sb, "t", SKIP_ONE);
+        }
     }
     ts_tree_cursor_delete(&cur);
 }
@@ -710,7 +772,11 @@ static void ts_walk_export(ts_walk_t *w, TSNode stmt) {
     TSNode decl = ts_node_child_by_field_name(stmt, TS_FIELD("declaration"));
     bool dflt = ts_has_default(stmt);
     if (!ts_node_is_null(decl)) {
-        ts_walk_decl(w, decl, true, dflt, NULL, 0);
+        if (ts_kind(decl, "import_alias")) {
+            ts_export_rec(w, ts_first_word(decl));
+        } else {
+            ts_walk_decl(w, decl, true, dflt, NULL, 0);
+        }
         return;
     }
     uint32_t nc = ts_node_child_count(stmt);
@@ -718,11 +784,11 @@ static void ts_walk_export(ts_walk_t *w, TSNode stmt) {
     for (uint32_t i = 0; i < nc; i++) {
         TSNode c = ts_node_child(stmt, i);
         if (ts_kind(c, "export_clause")) {
-            ts_walk_export_clause(w, c, src);
+            ts_walk_export_clause(w, c, src, ts_has_word(stmt, "type"));
             return;
         }
         if (ts_kind(c, "namespace_export") && !ts_node_is_null(src)) {
-            TSNode id = ts_node_named_child(c, 0);
+            TSNode id = ts_first_word(c);
             if (!ts_node_is_null(id)) {
                 ts_sb_puts(w->sb, "\nS");
                 ts_node_field(w, id);
@@ -838,6 +904,37 @@ static void ts_walk_nested(ts_walk_t *w, TSNode root) {
     ts_tree_cursor_delete(&cur);
 }
 
+/* An `export` that is part of no export statement: what is left of a line that
+ * the parser could not read, such as one with an import attribute. There it comes
+ * as an identifier, which this reserved word is nowhere else. */
+static bool ts_is_lost_export(const CBMExtractCtx *ctx, TSNode n) {
+    static const char word[] = "export";
+    if (ts_kind(n, word)) {
+        return !ts_kind(ts_node_parent(n), "export_statement");
+    }
+    uint32_t at = ts_node_start_byte(n);
+    return (ts_kind(n, "identifier") || ts_kind(n, "statement_identifier")) &&
+           ts_node_end_byte(n) - at == sizeof(word) - SKIP_ONE &&
+           memcmp(ctx->source + at, word, sizeof(word) - SKIP_ONE) == 0;
+}
+
+static bool ts_has_lost_export(const CBMExtractCtx *ctx, TSNode n) {
+    if (!ts_node_has_error(n)) {
+        return false;
+    }
+    bool lost = false;
+    bool down = true;
+    TSTreeCursor cur = ts_tree_cursor_new(n);
+    for (bool more = true; more && !lost;) {
+        lost = down && ts_is_lost_export(ctx, ts_tree_cursor_current_node(&cur));
+        down = (down && ts_tree_cursor_goto_first_child(&cur)) ||
+               ts_tree_cursor_goto_next_sibling(&cur);
+        more = down || ts_tree_cursor_goto_parent(&cur);
+    }
+    ts_tree_cursor_delete(&cur);
+    return lost;
+}
+
 const char *cbm_doclink_ts_scan_scope(CBMExtractCtx *ctx) {
     if (!ctx || ts_node_is_null(ctx->root)) {
         return NULL;
@@ -845,10 +942,12 @@ const char *cbm_doclink_ts_scan_scope(CBMExtractCtx *ctx) {
     ts_sb_t sb = {.a = ctx->arena};
     ts_sb_puts(&sb, CBM_DOCLINK_TS_SCOPE_TAG);
     ts_walk_t w = {.ctx = ctx, .sb = &sb};
+    bool lost_export = false;
     TSTreeCursor cur = ts_tree_cursor_new(ctx->root);
     for (bool more = ts_tree_cursor_goto_first_child(&cur); more;
          more = ts_tree_cursor_goto_next_sibling(&cur)) {
         TSNode c = ts_tree_cursor_current_node(&cur);
+        lost_export = lost_export || ts_has_lost_export(ctx, c);
         if (!ts_node_is_named(c)) {
             continue;
         }
@@ -867,6 +966,9 @@ const char *cbm_doclink_ts_scan_scope(CBMExtractCtx *ctx) {
     }
     ts_tree_cursor_delete(&cur);
     ts_walk_nested(&w, ctx->root);
+    if (lost_export) {
+        ts_sb_puts(&sb, "\nU");
+    }
     if (w.module_syntax) {
         ts_sb_puts(&sb, "\nM");
     }

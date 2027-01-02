@@ -314,6 +314,7 @@ export interface DetectChangesResult {
 }
 
 export interface CodeSnippetResult {
+    store_generation?: string;
     name?: string;
     qualified_name?: string;
     label?: string;
@@ -428,6 +429,10 @@ export function readCodeSnippet(value: unknown): CodeSnippetResult {
         end_line: toOptionalNumber(raw['end_line']),
         source: typeof raw['source'] === 'string' ? (raw['source'] as string) : '',
     };
+    const generation = toText(raw['store_generation']);
+    if (generation !== undefined) {
+        result.store_generation = generation;
+    }
     // Nur uebernehmen, wenn der Server es sagt. `false` waere hier die Aussage
     // "nicht gekappt", und die hat ein Server, der das Feld gar nicht kennt,
     // nicht gemacht.

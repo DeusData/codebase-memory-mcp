@@ -1364,6 +1364,206 @@ TEST(type_scope_python_return_types) {
     return ts_twins("py", py_scope_files, CBM_LANG_PYTHON, py_scope_check);
 }
 
+/* Python: super().__init__() reaches the __init__ of a base class of another
+ * file: through a class without one, through a module, and through a package
+ * that re-exports the class. With a base of a library it has no edge: the
+ * __init__ of pkg/decoy.py is there by name only. */
+static const ts_file_t py_super_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/base.py", "class Error(Exception):\n    def __init__(self, text):\n"
+                    "        self.text = text\n\n    def show(self):\n        return self.text\n"},
+    {"pkg/middle.py", "from pkg.base import Error\n\n\nclass Middle(Error):\n    pass\n"},
+    {"pkg/kit/__init__.py", "from ..base import Error\n"},
+    {"pkg/decoy.py", "class Decoy:\n    def __init__(self, text):\n        self.text = text\n\n"
+                     "    def show(self):\n        return ''\n"},
+    {"pkg/far.py", "from pkg.middle import Middle\n\n\n"
+                   "class Far(Middle):\n    def __init__(self):\n"
+                   "        super().__init__('far')\n"},
+    {"pkg/dotted.py", "from pkg import base\n\n\n"
+                      "class Dotted(base.Error):\n    def __init__(self):\n"
+                      "        super().__init__('dotted')\n"},
+    {"pkg/again.py", "from pkg.kit import Error\n\n\n"
+                     "class Again(Error):\n    def __init__(self):\n"
+                     "        super().__init__('again')\n\n"
+                     "    def by_super(self):\n        return super().show()\n\n"
+                     "    def by_self(self):\n        return self.show()\n"},
+    {"pkg/outside.py", "from lib import Model\nfrom pkg.decoy import Decoy\n\n\n"
+                       "class Outside(Model):\n    def __init__(self):\n"
+                       "        super().__init__('outside')\n"},
+    {NULL, NULL}};
+
+static int py_super_check(cbm_store_t *s, const char *project, const char *label) {
+    int init = ts_calls_to(s, project, "__init__", "pkg.base.Error.__init__", "lsp_super_init");
+    int by_super = ts_calls_to(s, project, "by_super", "pkg.base.Error.show", "lsp_super");
+    int by_self = ts_calls_to(s, project, "by_self", "pkg.base.Error.show", TS_LSP);
+    int decoy = ts_calls_to(s, project, "__init__", "pkg.decoy.Decoy.__init__", NULL);
+    printf("  python super().__init__ (%s): init=%d super=%d self=%d decoy=%d\n", label, init,
+           by_super, by_self, decoy);
+    return !(init == 3 && by_super == 1 && by_self == 1 && decoy == 0);
+}
+
+TEST(type_scope_python_super_init) {
+    return ts_twins("pysup", py_super_files, CBM_LANG_PYTHON, py_super_check);
+}
+
+/* Python: a class over a library class of its own name, in a file named like the
+ * library, does not inherit from itself; what it and its subclass declare is
+ * found from another file. */
+static const ts_file_t py_own_base_files[] = {
+    {"kit/__init__.py", ""},
+    {"kit/collections.py", "from collections import OrderedDict as _Base\n\n\n"
+                           "class OrderedDict(_Base):\n    def first(self):\n        return 1\n\n\n"
+                           "class Buffer(OrderedDict):\n    def put(self, x):\n        return x\n"},
+    {"far.py", "class Far:\n    def put(self, x):\n        return 2\n\n"
+               "    def first(self):\n        return 3\n"},
+    {"use.py", "from kit.collections import Buffer\n\n\n"
+               "def go():\n    b = Buffer()\n    b.put(1)\n    return b.first()\n"},
+    {NULL, NULL}};
+
+static int py_own_base_check(cbm_store_t *s, const char *project, const char *label) {
+    int put = ts_calls_to(s, project, "go", "kit.collections.Buffer.put", TS_LSP);
+    int first = ts_calls_to(s, project, "go", "kit.collections.OrderedDict.first", TS_LSP);
+    printf("  python base of the class's own name (%s): put=%d first=%d\n", label, put, first);
+    return !(put == 1 && first == 1);
+}
+
+TEST(type_scope_python_base_of_its_own_name) {
+    return ts_twins("pyown", py_own_base_files, CBM_LANG_PYTHON, py_own_base_check);
+}
+
+/* Python: the variable of a module (`cart = Cart()`) has its type in a file that
+ * imports it: under an alias, through its module, from a package that imports it
+ * again, with an annotation, and made by a function. */
+static const ts_file_t py_value_files[] = {
+    {"pkg/__init__.py", "from pkg.service import cart as shared\n"},
+    {"pkg/model.py", "class Cart:\n    def pay(self):\n        return 1\n\n\n"
+                     "class Order:\n    def pay(self):\n        return 2\n"},
+    {"pkg/service.py", "from pkg.model import Cart, Order\n\n\n"
+                       "def make() -> Order:\n    return Order()\n\n\n"
+                       "cart = Cart()\n"
+                       "declared: Order = build()\n"
+                       "made = make()\n"},
+    {"pkg/app.py", "import pkg\nfrom pkg import service, shared\n"
+                   "from pkg.service import cart as cart_service, declared, made\n\n\n"
+                   "def by_alias():\n    return cart_service.pay()\n\n\n"
+                   "def by_module():\n    return service.cart.pay()\n\n\n"
+                   "def by_package():\n    return shared.pay()\n\n\n"
+                   "def by_annotation():\n    return declared.pay()\n\n\n"
+                   "def by_function():\n    return made.pay()\n"},
+    {NULL, NULL}};
+
+static int py_value_check(cbm_store_t *s, const char *project, const char *label) {
+    int alias = ts_calls_to(s, project, "by_alias", "pkg.model.Cart.pay", TS_LSP);
+    int module = ts_calls_to(s, project, "by_module", "pkg.model.Cart.pay", TS_LSP);
+    int package = ts_calls_to(s, project, "by_package", "pkg.model.Cart.pay", TS_LSP);
+    int annotation = ts_calls_to(s, project, "by_annotation", "pkg.model.Order.pay", TS_LSP);
+    int function = ts_calls_to(s, project, "by_function", "pkg.model.Order.pay", TS_LSP);
+    printf("  python module variable (%s): alias=%d module=%d package=%d annotation=%d "
+           "function=%d\n",
+           label, alias, module, package, annotation, function);
+    return !(alias == 1 && module == 1 && package == 1 && annotation == 1 && function == 1);
+}
+
+TEST(type_scope_python_module_variables) {
+    return ts_twins("pyval", py_value_files, CBM_LANG_PYTHON, py_value_check);
+}
+
+/* A variable that another statement binds too, in the module or through
+ * `global`, may hold something else than its first value: no type. The call of a
+ * variable is no call of its class. */
+static const ts_file_t py_rebound_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/model.py", "class Cart:\n    def pay(self):\n        return 1\n\n\n"
+                     "class Order:\n    def pay(self):\n        return 2\n"},
+    {"pkg/service.py", "import os\nfrom pkg.model import Cart, Order\n\n"
+                       "twice = Cart()\n"
+                       "if os.name:\n    twice = Order()\n"
+                       "swapped = Cart()\n"
+                       "called = Cart()\n\n\n"
+                       "def swap():\n    global swapped\n    swapped = Order()\n"},
+    {"pkg/app.py", "from pkg.service import called, swapped, twice\n\n\n"
+                   "def by_twice():\n    return twice.pay()\n\n\n"
+                   "def by_swapped():\n    return swapped.pay()\n\n\n"
+                   "def by_call():\n    return called()\n"},
+    {NULL, NULL}};
+
+static int py_rebound_check(cbm_store_t *s, const char *project, const char *label) {
+    int twice = ts_calls_to(s, project, "by_twice", "pkg.model.Cart.pay", TS_LSP);
+    int swapped = ts_calls_to(s, project, "by_swapped", "pkg.model.Cart.pay", TS_LSP);
+    int called = ts_calls_to(s, project, "by_call", "pkg.model.Cart", NULL);
+    printf("  python rebound variable (%s): twice=%d swapped=%d called=%d\n", label, twice, swapped,
+           called);
+    return twice + swapped + called;
+}
+
+TEST(type_scope_python_rebound_module_variables) {
+    return ts_twins("pyreb", py_rebound_files, CBM_LANG_PYTHON, py_rebound_check);
+}
+
+/* Python: `ctx.deps` of a library's `Context[Deps]` is a Deps when Deps has
+ * every member the function uses through it; `ctx.session` has one it lacks, and
+ * the attribute of a class of the project is what that class says. */
+static const ts_file_t py_libgen_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/deps.py", "class Store:\n    def load(self, limit=0):\n        return 1\n\n\n"
+                    "class Deps:\n    store: Store\n    limit: int = 0\n\n    def close(self):\n   "
+                    "     return 1\n"},
+    {"pkg/own.py", "class Own[T]:\n    def __init__(self, other):\n        self.other = other\n"},
+    {"pkg/app.py",
+     "import lib\nfrom lib import Context\nfrom pkg.deps import Deps\n"
+     "from pkg.own import Own\n\n\n"
+     "def by_field(ctx: Context[Deps]):\n    return ctx.deps.store.load(ctx.deps.limit)\n\n\n"
+     "def by_name(ctx: Context[Deps]):\n    deps = ctx.deps\n"
+     "    return deps.store.load()\n\n\n"
+     "def by_other_name(ctx: Context[Deps]):\n    session = ctx.session\n"
+     "    session.commit()\n    session.close()\n\n\n"
+     "def by_method(ctx: lib.Context[Deps]):\n    return ctx.deps.close()\n\n\n"
+     "def by_other(ctx: Context[Deps]):\n    ctx.session.commit()\n"
+     "    ctx.session.close()\n\n\n"
+     "def by_own(ctx: Own[Deps]):\n    ctx.other.close()\n"},
+    {NULL, NULL}};
+
+static int py_libgen_check(cbm_store_t *s, const char *project, const char *label) {
+    int field = ts_calls_to(s, project, "by_field", "pkg.deps.Store.load", TS_LSP);
+    int method = ts_calls_to(s, project, "by_method", "pkg.deps.Deps.close", TS_LSP);
+    int name = ts_calls_to(s, project, "by_name", "pkg.deps.Store.load", TS_LSP);
+    int other = ts_calls_to(s, project, "by_other", "pkg.deps.Deps.close", TS_LSP) +
+                ts_calls_to(s, project, "by_other_name", "pkg.deps.Deps.close", TS_LSP);
+    int own = ts_calls_to(s, project, "by_own", "pkg.deps.Deps.close", TS_LSP);
+    printf("  python type argument (%s): field=%d method=%d name=%d other=%d own=%d\n", label,
+           field, method, name, other, own);
+    return !(field == 1 && method == 1 && name == 1 && other == 0 && own == 0);
+}
+
+TEST(type_scope_python_library_type_argument) {
+    return ts_twins("pylibgen", py_libgen_files, CBM_LANG_PYTHON, py_libgen_check);
+}
+
+/* Python: `FromDishka[Cart]` is a Cart when the wrapper is imported for types
+ * only, too: `cart.owner` is what Cart declares, not a value of Cart. */
+static const ts_file_t py_wrapper_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/model.py", "class Owner:\n    def pay(self):\n        return 1\n\n\n"
+                     "class Cart:\n    owner: Owner\n\n    def pay(self):\n        return 2\n"},
+    {"pkg/app.py", "from typing import TYPE_CHECKING\n\nfrom pkg.model import Cart\n\n"
+                   "if TYPE_CHECKING:\n    from dishka import FromDishka\n\n\n"
+                   "def by_owner(cart: \"FromDishka[Cart]\"):\n    return cart.owner.pay()\n\n\n"
+                   "def by_cart(cart: \"FromDishka[Cart]\"):\n    return cart.pay()\n"},
+    {NULL, NULL}};
+
+static int py_wrapper_check(cbm_store_t *s, const char *project, const char *label) {
+    int owner = ts_calls_to(s, project, "by_owner", "pkg.model.Owner.pay", TS_LSP);
+    int wrong = ts_calls_to(s, project, "by_owner", "pkg.model.Cart.pay", TS_LSP);
+    int cart = ts_calls_to(s, project, "by_cart", "pkg.model.Cart.pay", TS_LSP);
+    printf("  python wrapper for types only (%s): owner=%d wrong=%d cart=%d\n", label, owner, wrong,
+           cart);
+    return !(owner == 1 && wrong == 0 && cart == 1);
+}
+
+TEST(type_scope_python_wrapper_imported_for_types_only) {
+    return ts_twins("pywrap", py_wrapper_files, CBM_LANG_PYTHON, py_wrapper_check);
+}
+
 /* Finding 3: `def cfg(self) -> Config` in a class with a nested `Config`
  * names Model.Config, never the module-level Config. */
 static const ts_file_t py_nested_files[] = {
@@ -3284,6 +3484,12 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_go_return_and_field_types);
     RUN_TEST(type_scope_go_type_parameter_is_no_import);
     RUN_TEST(type_scope_python_return_types);
+    RUN_TEST(type_scope_python_super_init);
+    RUN_TEST(type_scope_python_base_of_its_own_name);
+    RUN_TEST(type_scope_python_module_variables);
+    RUN_TEST(type_scope_python_rebound_module_variables);
+    RUN_TEST(type_scope_python_library_type_argument);
+    RUN_TEST(type_scope_python_wrapper_imported_for_types_only);
     RUN_TEST(type_scope_python_nested_class_is_not_the_module_class);
     RUN_TEST(type_scope_python_class_body_bindings_shadow_the_module);
     RUN_TEST(type_scope_python_class_and_module_of_one_qn);
