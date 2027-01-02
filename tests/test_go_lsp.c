@@ -242,6 +242,43 @@ TEST(golsp_type_switch) {
     PASS();
 }
 
+/* A case that lists more than one type leaves the variable at the type of the
+ * switched expression (Go spec), so the call must not be pinned to the first
+ * listed type. */
+TEST(golsp_type_switch_multi_type_case) {
+    CBMFileResult *r = extract_go("package main\n\n"
+                                  "type Speaker interface {\n\tSpeak() string\n}\n\n"
+                                  "type Dog struct{}\ntype Cat struct{}\n\n"
+                                  "func (d *Dog) Speak() string { return \"woof\" }\n"
+                                  "func (c *Cat) Speak() string { return \"meow\" }\n\n"
+                                  "func describe(s Speaker) {\n"
+                                  "\tswitch a := s.(type) {\n"
+                                  "\tcase *Dog, *Cat:\n\t\ta.Speak()\n\t}\n}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(find_resolved(r, "describe", "Dog.Speak"), -1);
+    ASSERT_GTE(require_resolved(r, "describe", "Speaker.Speak"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* In the default clause the variable also has the switched expression's type. */
+TEST(golsp_type_switch_default_case) {
+    CBMFileResult *r = extract_go("package main\n\n"
+                                  "type Speaker interface {\n\tSpeak() string\n}\n\n"
+                                  "type Dog struct{}\ntype Cat struct{}\n\n"
+                                  "func (d *Dog) Speak() string { return \"woof\" }\n"
+                                  "func (c *Cat) Speak() string { return \"meow\" }\n\n"
+                                  "func describe(s Speaker) {\n"
+                                  "\tswitch a := s.(type) {\n"
+                                  "\tcase *Dog:\n\t\ta.Speak()\n"
+                                  "\tdefault:\n\t\ta.Speak()\n\t}\n}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "describe", "Dog.Speak"), 0);
+    ASSERT_GTE(require_resolved(r, "describe", "Speaker.Speak"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── Category 8: Closures ──────────────────────────────────────── */
 
 TEST(golsp_closure) {
@@ -2069,6 +2106,8 @@ SUITE(go_lsp) {
 
     /* Type switch */
     RUN_TEST(golsp_type_switch);
+    RUN_TEST(golsp_type_switch_multi_type_case);
+    RUN_TEST(golsp_type_switch_default_case);
 
     /* Closures */
     RUN_TEST(golsp_closure);
