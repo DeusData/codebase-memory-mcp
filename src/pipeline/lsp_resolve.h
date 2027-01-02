@@ -376,11 +376,13 @@ static inline bool cbm_pipeline_lsp_external_receiver(const CBMResolvedCall *res
 static inline const char *cbm_pipeline_service_name(const CBMCall *call,
                                                     const CBMResolvedCall *external,
                                                     bool rust_external, cbm_svc_kind_t *kind) {
-    *kind = cbm_service_pattern_match(call->callee_name);
+    *kind = cbm_service_pattern_request_kind(cbm_service_pattern_match(call->callee_name),
+                                             call->callee_name);
     if (*kind == CBM_SVC_NONE && external && external->callee_qn && external->callee_qn[0]) {
         bool vendor = cbm_pipeline_lsp_external_receiver(external);
         if (vendor || rust_external) {
-            cbm_svc_kind_t ext_kind = cbm_service_pattern_match(external->callee_qn);
+            cbm_svc_kind_t ext_kind = cbm_service_pattern_request_kind(
+                cbm_service_pattern_match(external->callee_qn), call->callee_name);
             if (ext_kind != CBM_SVC_NONE &&
                 (!rust_external || ext_kind != CBM_SVC_HTTP ||
                  cbm_service_pattern_http_method(external->callee_qn) != NULL)) {
@@ -432,7 +434,10 @@ static inline bool cbm_pipeline_invocation_leaf_matches(const CBMResolvedCall *r
 /* #606: a sub-floor `php_method_typed_unindexed` row still proves the receiver
  * is not a project class, so a weak short-name fallback must not bind it. A
  * project class with the same simple name keeps the fallback, since the PHP
- * LSP does not follow every cross-file type.
+ * LSP does not follow every cross-file type. A `php_static_unindexed` row is
+ * the same proof for `X::m()`, whose class the source names: there a project
+ * class keeps the fallback only while the method may be the project's
+ * (cbm_registry_php_class_outside, #1186).
  *
  * The check is three questions, asked by the scan below and by the per-file
  * index (cbm_pipeline_lsp_index_php_receiver_unindexed) in the same words. */
@@ -445,7 +450,9 @@ extern _Atomic uint64_t g_lsp_scan_rows; /* defined in pass_parallel.c */
  * names a class and a method. */
 static inline bool cbm_pipeline_php_unindexed_row(const CBMResolvedCall *rc) {
     if (!rc || rc->kind != CBM_RESOLVED_INVOCATION || !rc->caller_qn || !rc->callee_qn ||
-        !rc->strategy || strcmp(rc->strategy, "php_method_typed_unindexed") != 0) {
+        !rc->strategy ||
+        (strcmp(rc->strategy, "php_method_typed_unindexed") != 0 &&
+         strcmp(rc->strategy, "php_static_unindexed") != 0)) {
         return false;
     }
     const char *method_dot = strrchr(rc->callee_qn, '.');
@@ -464,20 +471,42 @@ static inline bool cbm_pipeline_php_unindexed_row_is_for(const CBMResolvedCall *
     return site_rank != 0 && cbm_pipeline_invocation_leaf_matches(rc, call, site_rank);
 }
 
-/* The row's verdict: its receiver class is no type of the project. */
+/* The class such a row names: its last name, in `buf` (CBM_SZ_512). */
+static inline const char *cbm_pipeline_php_row_class(const CBMResolvedCall *rc, char *buf) {
+    size_t len = (size_t)(strrchr(rc->callee_qn, '.') - rc->callee_qn);
+    memcpy(buf, rc->callee_qn, len);
+    buf[len] = '\0';
+    /* An imported class may stand for its file, `<dirs>.Cache.php.__file__`:
+     * the file has the name of the class. */
+    static const char file_tail[] = ".php.__file__";
+    size_t tail = sizeof(file_tail) - SKIP_ONE;
+    if (strcmp(rc->strategy, "php_static_unindexed") == 0 && len > tail &&
+        strcmp(buf + len - tail, file_tail) == 0) {
+        buf[len - tail] = '\0';
+    }
+    return cbm_lsp_bare_segment(buf);
+}
+
+/* The row's verdict: its receiver class is no type of the project, or its
+ * static method comes from outside it. */
 static inline bool cbm_pipeline_php_unindexed_row_verdict(const CBMResolvedCall *rc,
-                                                          const cbm_registry_t *registry) {
-    char class_qn[CBM_SZ_512];
-    size_t class_len = (size_t)(strrchr(rc->callee_qn, '.') - rc->callee_qn);
-    memcpy(class_qn, rc->callee_qn, class_len);
-    class_qn[class_len] = '\0';
-    return !cbm_registry_has_type_named(registry, cbm_lsp_bare_segment(class_qn));
+                                                          const cbm_registry_t *registry,
+                                                          const cbm_gbuf_t *gbuf) {
+    char buf[CBM_SZ_512];
+    const char *class_name = cbm_pipeline_php_row_class(rc, buf);
+    if (strcmp(rc->strategy, "php_static_unindexed") == 0) {
+        return cbm_registry_php_class_outside(registry, gbuf, class_name) &&
+               !cbm_registry_php_class_declares(registry, gbuf, class_name,
+                                                strrchr(rc->callee_qn, '.') + SKIP_ONE);
+    }
+    return !cbm_registry_has_type_named(registry, class_name);
 }
 
 /* The first such row of the file, in array order, decides. */
 static inline bool cbm_pipeline_php_receiver_type_unindexed(const CBMResolvedCallArray *arr,
                                                             const CBMCall *call,
-                                                            const cbm_registry_t *registry) {
+                                                            const cbm_registry_t *registry,
+                                                            const cbm_gbuf_t *gbuf) {
     if (!arr || !call || !call->enclosing_func_qn || !call->callee_name) {
         return false;
     }
@@ -485,7 +514,7 @@ static inline bool cbm_pipeline_php_receiver_type_unindexed(const CBMResolvedCal
     for (int i = 0; i < arr->count; i++) {
         const CBMResolvedCall *rc = &arr->items[i];
         if (cbm_pipeline_php_unindexed_row(rc) && cbm_pipeline_php_unindexed_row_is_for(rc, call)) {
-            return cbm_pipeline_php_unindexed_row_verdict(rc, registry);
+            return cbm_pipeline_php_unindexed_row_verdict(rc, registry, gbuf);
         }
     }
     return false;

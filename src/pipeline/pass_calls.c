@@ -40,8 +40,12 @@ enum { PC_CSHARP_M_PREFIX_LEN = 2 };
 #include "foundation/str_util.h"
 #include "cbm.h"
 #include "service_patterns.h"
+#include "extract_url_fold.h"
 
 #include "foundation/compat_regex.h"
+#include "foundation/arena.h"
+#include "foundation/mem_core.h"
+#include "lsp/lsp_name_rows.h" /* CBMNameRows: rows found by name */
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -435,6 +439,67 @@ static bool pc_plain_receiver(const char *callee, const char *dot, char *recv, s
     return true;
 }
 
+/* #2668. Extraction knows the request shape and its URL. Only the Java
+ * resolver knows which type the receiver denotes here, including a shadowed
+ * field or a local declared with var. Keep the call's spelling on the edge. */
+cbm_svc_kind_t cbm_pipeline_java_http_kind(CBMLanguage lang, const CBMCall *call,
+                                           const CBMResolvedCall *lsp,
+                                           const cbm_gbuf_node_t *target,
+                                           const cbm_pipeline_lsp_index_t *idx,
+                                           const CBMResolvedCallArray *arr, const cbm_gbuf_t *gbuf,
+                                           const char *project, cbm_svc_kind_t fallback) {
+    if (lang != CBM_LANG_JAVA || !call->http_method || !call->first_string_arg ||
+        !call->callee_name || target) {
+        return fallback;
+    }
+    if (cbm_pipeline_java_external_target(lang, lsp)) {
+        const char *qn = lsp->callee_qn;
+        if (strcmp(qn, "okhttp3.OkHttpClient.newCall") == 0 ||
+            cbm_str_starts_with(qn, "org.springframework.web.client.RestTemplate.") ||
+            cbm_str_starts_with(qn, "org.springframework.web.client.RestOperations.")) {
+            return CBM_SVC_HTTP;
+        }
+        /* A variable named httpClient may be a Lookup. Its type wins, and the
+         * end of the type's own name may say that it is a client. */
+        const char *method = strrchr(qn, '.');
+        const char *type = method ? method : qn;
+        while (type > qn && type[-SKIP_ONE] != '.') {
+            type--;
+        }
+        return method && cbm_service_pattern_is_http_client_type(type, (size_t)(method - type))
+                   ? CBM_SVC_HTTP
+                   : CBM_SVC_NONE;
+    }
+
+    /* A jar gives us no return signature for builder.build(). Match the
+     * inner call at its exact span: Java's callee is the verbatim receiver
+     * followed by '.' and the method name (extract_callee_from_fields).
+     * Never infer an HTTP client from an arbitrary build() or a namesake. */
+    const char *dot = strrchr(call->callee_name, '.');
+    size_t len = dot ? (size_t)(dot - call->callee_name) : 0;
+    if (lsp || len == 0 || dot[-SKIP_ONE] != ')' || strcmp(dot, ".newCall") == 0 ||
+        call->site_end_byte <= call->site_start_byte ||
+        len >= call->site_end_byte - call->site_start_byte) {
+        return fallback;
+    }
+    CBMCall build = {
+        .callee_name = "build",
+        .enclosing_func_qn = call->enclosing_func_qn,
+        .site_start_byte = call->site_start_byte,
+        .site_end_byte = call->site_start_byte + (uint32_t)len,
+        .source_origin = call->source_origin,
+        .requires_lsp_resolution = true,
+    };
+    const CBMResolvedCall *owner =
+        cbm_pipeline_lsp_index_find(idx, arr, &build, true, gbuf, project);
+    if (cbm_pipeline_java_external_target(lang, owner) &&
+        (cbm_str_ends_with(owner->callee_qn, "HttpClientBuilder.build") ||
+         cbm_str_ends_with(owner->callee_qn, "RestTemplateBuilder.build"))) {
+        return CBM_SVC_HTTP;
+    }
+    return fallback;
+}
+
 bool cbm_pipeline_http_client_call_url(const cbm_gbuf_t *gbuf, const char *project, const char *rel,
                                        const CBMFileResult *result, const char **imp_keys,
                                        const char **imp_vals, int imp_count, const CBMCall *call,
@@ -467,6 +532,198 @@ bool cbm_pipeline_http_client_call_url(const cbm_gbuf_t *gbuf, const char *proje
     }
     int n = snprintf(out, out_sz, "%s%s", base, url);
     return n > 0 && (size_t)n < out_sz;
+}
+
+/* ── #1147: URLs over constants of another module ─────────────────── */
+
+/* The constants a file names in its URLs. A node's list is read once, when the
+ * first URL names one of its members, and the imports are found by name. */
+typedef struct pc_url_constants {
+    CBMArena arena;
+    CBMNameRows members; /* (node, member) -> a row of `values` */
+    const char **values;
+    int count;
+    int cap;
+    CBMNameRows keys;         /* the file's IMPORTS edges by local name */
+    const char **local_names; /* the local name of each import, NULL for none */
+    CBMNameRows locals;       /* ... found by name */
+} pc_url_constants_t;
+
+static pc_url_constants_t *pc_url_constants(cbm_external_import_index_t *known,
+                                            const CBMImportArray *imports) {
+    enum { FIRST_BLOCK = 4096 };
+    pc_url_constants_t *c = known->constants;
+    if (c) {
+        return c;
+    }
+    c = cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(*c));
+    if (!c) {
+        return NULL;
+    }
+    cbm_arena_init_lazy(&c->arena, FIRST_BLOCK);
+    c->local_names =
+        cbm_arena_calloc(&c->arena, ((size_t)imports->count + SKIP_ONE) * sizeof(*c->local_names));
+    for (int i = 0; c->local_names && i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        c->local_names[i] = cbm_import_binds_local(imp) ? imp->local_name : NULL;
+    }
+    known->constants = c;
+    return c;
+}
+
+/* One more member of the node `n`; `value` NULL marks the node as read. */
+static bool pc_add_member(pc_url_constants_t *c, const void *n, const char *member,
+                          const char *value) {
+    enum { FIRST_CAP = 32 };
+    if (c->count == c->cap) {
+        int cap = c->cap ? c->cap * PAIR_LEN : FIRST_CAP;
+        const char **values = cbm_arena_alloc(&c->arena, (size_t)cap * sizeof(*values));
+        if (!values) {
+            return false;
+        }
+        if (c->count > 0) {
+            memcpy(values, c->values, (size_t)c->count * sizeof(*values));
+        }
+        c->values = values;
+        c->cap = cap;
+    }
+    if (!member || !cbm_name_rows_add(&c->arena, &c->members, n, member, c->count)) {
+        return false;
+    }
+    c->values[c->count++] = value;
+    return true;
+}
+
+/* The URL that the constant's node `n` keeps for `member` ("" for the constant
+ * itself): one entry of CBM_PROP_URL_CONSTANTS, "member=url" with a space
+ * between two. */
+static const char *pc_url_constant(pc_url_constants_t *c, const cbm_gbuf_node_t *n,
+                                   const char *member) {
+    static const char key[] = "\"" CBM_PROP_URL_CONSTANTS "\":\"";
+    static const char is_read[] = " "; /* no member has this name */
+    if (!n) {
+        return NULL;
+    }
+    if (cbm_name_rows_lookup(&c->members, n, is_read) < 0) {
+        const char *p = n->properties_json ? strstr(n->properties_json, key) : NULL;
+        p = p && pc_add_member(c, n, is_read, NULL) ? p + sizeof(key) - SKIP_ONE : "";
+        while (*p && *p != '"') {
+            size_t len = strcspn(p, " \"");
+            const char *equals = memchr(p, '=', len);
+            CBM_LSP_WORK(1);
+            if (!equals ||
+                !pc_add_member(c, n, cbm_arena_strndup(&c->arena, p, equals - p),
+                               cbm_arena_strndup(&c->arena, equals + SKIP_ONE,
+                                                 len - (size_t)(equals - p) - SKIP_ONE))) {
+                break;
+            }
+            p += len + (p[len] == ' ' ? SKIP_ONE : 0);
+        }
+        if (cbm_name_rows_lookup(&c->members, n, is_read) < 0) {
+            (void)pc_add_member(c, n, is_read, NULL); /* a node without a list */
+        }
+    }
+    CBM_LSP_WORK(1);
+    int row = cbm_name_rows_lookup(&c->members, n, member);
+    return row >= 0 ? c->values[row] : NULL;
+}
+
+typedef struct {
+    const cbm_gbuf_t *gbuf;
+    const char *project;
+    const CBMFileResult *result;
+    const char **imp_keys;
+    const char **imp_vals;
+    int imp_count;
+    pc_url_constants_t *known;
+} pc_url_imports_t;
+
+/* What an importing file writes as `name`. A named import is the constant, a
+ * namespace import the module that holds it; what a default import brings is
+ * not recorded. */
+static const char *pc_imported_constant(const pc_url_imports_t *in, const char *name) {
+    pc_url_constants_t *c = in->known;
+    char local[CBM_SZ_256];
+    size_t len = strcspn(name, ".");
+    if (len >= sizeof(local)) {
+        return NULL;
+    }
+    memcpy(local, name, len);
+    local[len] = '\0';
+    const char *member = name + len + (name[len] ? SKIP_ONE : 0);
+    const char *const *keys = (const char *const *)in->imp_keys;
+    const cbm_gbuf_node_t *t = NULL;
+    for (int i = cbm_name_rows_first(&c->keys, &c->arena, keys, in->imp_count, local); i >= 0 && !t;
+         i = cbm_name_rows_next(&c->keys, keys, in->imp_count, local, i)) {
+        t = in->imp_vals[i] ? cbm_gbuf_find_named_by_qn(in->gbuf, in->imp_vals[i]) : NULL;
+    }
+    bool folder = t && t->label && strcmp(t->label, "Folder") == 0;
+    if (!folder && (!t || !t->label || strcmp(t->label, "Module") != 0)) {
+        return pc_url_constant(c, t, member);
+    }
+    /* A folder stands for its index file, whose extension is no part of a QN. */
+    char file[CBM_SZ_1K];
+    int flen = snprintf(file, sizeof(file), "%s%s", t->file_path ? t->file_path : "",
+                        folder ? "/index.ts" : "");
+    if (flen <= 0 || (size_t)flen >= sizeof(file) || !c->local_names) {
+        return NULL;
+    }
+    int at = cbm_name_rows_first(&c->locals, &c->arena, c->local_names, in->result->imports.count,
+                                 local);
+    const CBMImport *imp = at >= 0 ? &in->result->imports.items[at] : NULL;
+    if (!imp || imp->is_default) {
+        return NULL;
+    }
+    const char *constant = imp->member;
+    if (!constant || !constant[0]) {
+        len = strcspn(member, ".");
+        if (len >= sizeof(local)) {
+            return NULL;
+        }
+        memcpy(local, member, len);
+        local[len] = '\0';
+        member += len + (member[len] ? SKIP_ONE : 0);
+        constant = local;
+    }
+    return pc_url_constant(c, pc_module_var(in->gbuf, in->project, file, constant), member);
+}
+
+/* cbm_url_constant_fn over pc_imported_constant. */
+static bool pc_constant_value(const void *ud, const char *name, char *out, size_t out_sz) {
+    const char *value = pc_imported_constant(ud, name);
+    int n = value ? snprintf(out, out_sz, "%s", value) : 0;
+    return n > 0 && (size_t)n < out_sz;
+}
+
+bool cbm_pipeline_imported_call_url(const cbm_gbuf_t *gbuf, const char *project, const char *rel,
+                                    const CBMFileResult *result, int call_index,
+                                    const char **imp_keys, const char **imp_vals, int imp_count,
+                                    cbm_external_import_index_t *known, char *out, size_t out_sz) {
+    const char *url = cbm_call_url_ref(result, call_index);
+    if (!url) {
+        return false;
+    }
+    const char *callee = result->calls.items[call_index].callee_name;
+    if (cbm_service_pattern_match(callee) != CBM_SVC_HTTP &&
+        !cbm_service_pattern_is_global_fetch(callee)) {
+        const char *dot = strrchr(callee, '.');
+        char recv[CBM_SZ_128];
+        char base[CBM_SZ_256];
+        if (!dot || !pc_is_axios_verb(dot + SKIP_ONE) ||
+            !pc_plain_receiver(callee, dot, recv, sizeof(recv)) ||
+            !pc_receiver_client_base(gbuf, project, rel, result, imp_keys, imp_vals, imp_count,
+                                     recv, base, sizeof(base))) {
+            return false;
+        }
+    }
+    pc_url_imports_t in = {gbuf,
+                           project,
+                           result,
+                           imp_keys,
+                           imp_vals,
+                           imp_count,
+                           pc_url_constants(known, &result->imports)};
+    return in.known && cbm_url_fold_resolve_refs(url, pc_constant_value, &in, out, out_sz);
 }
 
 /* ── Calls through an import of an external library ─────────────────
@@ -601,6 +858,11 @@ static void pc_external_import_index_build(cbm_external_import_index_t *index,
 }
 
 void cbm_pipeline_external_import_index_free(cbm_external_import_index_t *index) {
+    if (index && index->constants) {
+        cbm_arena_destroy(&index->constants->arena);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, index->constants);
+        index->constants = NULL;
+    }
     if (!index) {
         return;
     }
@@ -911,6 +1173,9 @@ static bool emit_classified_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
         target && res->qualified_name && strcmp(target->qualified_name, res->qualified_name) == 0
             ? ctx->project_name
             : NULL);
+    /* A log or analytics helper of a package named like an HTTP library sends
+     * nothing (#1248). MUST match pass_parallel.c. */
+    svc = cbm_service_pattern_request_kind(svc, call->callee_name);
     /* Match pass_parallel.c emit_service_edge: a route-verb call whose receiver
      * could not be typed and weak-matched a project method (`r.Get(...)` when
      * the repo defines a `Get` method) is still a route registration. */
@@ -1003,6 +1268,7 @@ static CBMCallEvidence *calls_evidence_new(cbm_pipeline_t *pipeline, const CBMFi
 static bool calls_emit_service_call(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
                                     const cbm_gbuf_node_t *source_node, cbm_svc_kind_t svc,
                                     const cbm_resolution_t *resolved, CBMCallEvidence *evidence) {
+    svc = cbm_service_pattern_request_kind(svc, call->callee_name);
     if (svc != CBM_SVC_HTTP && svc != CBM_SVC_ASYNC) {
         return false;
     }
@@ -1046,7 +1312,8 @@ static int calls_emit_unresolved_service(cbm_pipeline_ctx_t *ctx, const CBMCall 
                                          const CBMFileResult *result, const char **imp_keys,
                                          const char **imp_vals, int imp_count,
                                          const char *route_mount, CBMLanguage lang,
-                                         bool rust_external, CBMCallEvidence *evidence) {
+                                         bool rust_external, cbm_svc_kind_t svc,
+                                         CBMCallEvidence *evidence) {
     /* Proven non-HTTP Rust external targets (std/seeded crates like HashMap::get)
      * are not route registrations; this assumes no router crate is seeded in
      * rust_crates_seed.c. MUST match pass_parallel.c. */
@@ -1054,7 +1321,8 @@ static int calls_emit_unresolved_service(cbm_pipeline_ctx_t *ctx, const CBMCall 
                                                 imp_vals, imp_count, route_mount, lang, evidence)) {
         return SKIP_ONE;
     }
-    cbm_svc_kind_t svc = cbm_service_pattern_match(call->callee_name);
+    /* Reuse the receiver-aware verdict. The spelling alone can contradict
+     * the external type the resolver proved at this call (#2668). */
     if (svc == CBM_SVC_NONE && cbm_service_pattern_is_global_fetch(call->callee_name)) {
         svc = CBM_SVC_HTTP;
     }
@@ -1514,6 +1782,19 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
         return SKIP_ONE;
     }
 
+    /* A URL over imported constants (#1147): from here on the call has the URL
+     * the constants make. Behind the steps that find the call by its place in
+     * the file's array. MUST match pass_parallel.c. */
+    CBMCall with_url;
+    char imported_url[CBM_SZ_512];
+    if (cbm_pipeline_imported_call_url(
+            ctx->gbuf, ctx->project_name, rel, result, (int)(call - result->calls.items), imp_keys,
+            imp_vals, imp_count, ext_imports, imported_url, sizeof(imported_url))) {
+        with_url = *call;
+        with_url.first_string_arg = imported_url;
+        call = &with_url;
+    }
+
     /* Service-pattern HTTP/ASYNC client call (`requests.get(url)`): the service
      * signal lives in the callee_name. The registry can mis-resolve such a call
      * to a spurious builtin short-name match (e.g. `requests.get` ->
@@ -1551,6 +1832,8 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                                          call->callee_name, imp_keys, imp_count);
     cbm_svc_kind_t csvc;
     const char *svc_name = cbm_pipeline_service_name(call, lsp, rust_external, &csvc);
+    csvc = cbm_pipeline_java_http_kind(lang, call, lsp, NULL, lsp_index, lsp_calls, ctx->gbuf,
+                                       ctx->project_name, csvc);
     cbm_resolution_t svc_res = {.qualified_name = svc_name,
                                 .confidence = PC_SVC_PATTERN_CONF,
                                 .strategy = "service_pattern",
@@ -1671,7 +1954,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
          * sequential path minted zero Route nodes for such files. */
         if (calls_emit_unresolved_service(ctx, call, source_node, module_qn, result, imp_keys,
                                           imp_vals, imp_count, route_mount, lang, rust_external,
-                                          evidence)) {
+                                          csvc, evidence)) {
             return SKIP_ONE;
         }
         /* An unresolved route verb that registers nothing may still name a URL
@@ -1790,13 +2073,11 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                             imp_count, cbm_pipeline_get_pkgmap(),
                                             cbm_pipeline_get_nsmap()) ||
         /* MUST match pass_parallel.c exactly. */
-        (call->call_form != CBM_CALL_FORM_OTHER &&
-         cbm_call_names_other_kind(call->call_form,
-                                   cbm_registry_label_of(ctx->registry, res.qualified_name))) ||
+        cbm_call_names_other_kind(ctx->registry, call, res.qualified_name) ||
         /* MUST match pass_parallel.c exactly. */
         (lang == CBM_LANG_PHP && cbm_suppress_weak_member_match(true, true, res.strategy) &&
-         cbm_pipeline_lsp_index_php_receiver_unindexed(lsp_index, lsp_calls, call,
-                                                       ctx->registry)) ||
+         cbm_pipeline_lsp_index_php_receiver_unindexed(lsp_index, lsp_calls, call, ctx->registry,
+                                                       ctx->gbuf)) ||
         /* Same-module bound-receiver suppression (#1128): `axios.get()` with
          * axios imported must not bind the `get` this file happens to define.
          * The language list is inside the helper - MUST match pass_parallel.c. */

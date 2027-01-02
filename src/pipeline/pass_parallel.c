@@ -2655,6 +2655,10 @@ void cbm_pipeline_detect_url_in_args(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *so
                                                  call->callee_name)) {
         return;
     }
+    /* The label of a log line or an analytics event is no URL (#1248). */
+    if (cbm_service_pattern_is_reporting(call->callee_name)) {
+        return;
+    }
     /* A resolved alias may be ASYNC even when its source spelling is unknown.
      * Neither raw slash topics nor URL projections are HTTP evidence there. */
     if (svc == CBM_SVC_ASYNC || cbm_service_pattern_match(call->callee_name) == CBM_SVC_ASYNC) {
@@ -2876,6 +2880,15 @@ bool cbm_pipeline_emit_grpc_stub(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source
     return true;
 }
 
+/* Whether a language engine resolved the call by its receiver's type. PHP's
+ * php_method_dynamic is not among them: its target is __call, not the rpc. */
+static bool grpc_strategy_is_typed(const char *strategy) {
+    return strategy && (strncmp(strategy, "lsp_", strlen("lsp_")) == 0 ||
+                        strcmp(strategy, "php_method_typed") == 0 ||
+                        strcmp(strategy, "php_method_inherited") == 0 ||
+                        strcmp(strategy, "php_external_receiver") == 0);
+}
+
 /* Emit GRPC_CALLS edge via gRPC Route node. */
 static void emit_grpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, const CBMCall *call,
                            const cbm_resolution_t *res, const cbm_gbuf_t *main_gbuf) {
@@ -2885,7 +2898,7 @@ static void emit_grpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, cons
      * h.cartClient.GetCart resolves to "...CartServiceClient.GetCart". A target
      * found by its name alone may be another client's method, so there the text
      * of the call goes first (e.g., "pb.NewCartServiceClient.GetCart"). */
-    bool typed = res->strategy && strncmp(res->strategy, "lsp_", strlen("lsp_")) == 0;
+    bool typed = grpc_strategy_is_typed(res->strategy);
     const char *first = typed ? res->qualified_name : call->callee_name;
     const char *second = typed ? call->callee_name : res->qualified_name;
     if (!extract_grpc_service_method(first, service, sizeof(service), method, sizeof(method)) &&
@@ -3038,6 +3051,9 @@ static bool emit_service_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
         target && res->qualified_name && strcmp(target->qualified_name, res->qualified_name) == 0
             ? project_name
             : NULL);
+    /* A log or analytics helper of a package named like an HTTP library sends
+     * nothing (#1248). MUST match pass_calls.c. */
+    svc = cbm_service_pattern_request_kind(svc, call->callee_name);
     const char *arg = call->first_string_arg;
 
     /* Also detect route registration by callee name suffix alone (handles unresolved
@@ -3547,6 +3563,10 @@ static void lsp_idx_insert_php(cbm_pipeline_lsp_index_t *idx, CBMResolvedCall *r
         return;
     }
     idx->php_rows++;
+    if (!idx->php_static_answers && strcmp(row->strategy, "php_static_unindexed") == 0) {
+        idx->php_static_answers = cbm_ht_create(0);
+        idx->php_class_answers = cbm_ht_create(0);
+    }
     CBMHashTable **table = exact_site ? &idx->php_exact : &idx->php_legacy;
     if (!*table) {
         *table = cbm_ht_create(capacity);
@@ -3592,6 +3612,8 @@ void cbm_pipeline_lsp_index_build(cbm_pipeline_lsp_index_t *idx, const CBMResolv
     idx->php_legacy = NULL;
     idx->php_rows = 0;
     idx->php_complete = true;
+    idx->php_static_answers = NULL;
+    idx->php_class_answers = NULL;
     if (!arr || arr->count <= 0) {
         return;
     }
@@ -3683,6 +3705,61 @@ void cbm_pipeline_lsp_index_free(cbm_pipeline_lsp_index_t *idx) {
         cbm_ht_free(idx->php_legacy);
         idx->php_legacy = NULL;
     }
+    cbm_ht_free(idx->php_static_answers); /* its keys are the rows' callees */
+    idx->php_static_answers = NULL;
+    if (idx->php_class_answers) {
+        cbm_ht_foreach(idx->php_class_answers, lsp_idx_free_key, NULL);
+        cbm_ht_free(idx->php_class_answers);
+        idx->php_class_answers = NULL;
+    }
+}
+
+static const char lsp_idx_yes[] = "yes";
+static const char lsp_idx_no[] = "no";
+
+/* cbm_registry_php_class_outside, asked once per class name of the file. */
+static bool lsp_idx_php_class_outside(const cbm_pipeline_lsp_index_t *idx, const char *class_name,
+                                      const cbm_registry_t *registry, const cbm_gbuf_t *gbuf) {
+    const char *known =
+        idx->php_class_answers ? cbm_ht_get(idx->php_class_answers, class_name) : NULL;
+    if (known) {
+        return known == lsp_idx_yes;
+    }
+    bool outside = cbm_registry_php_class_outside(registry, gbuf, class_name);
+    size_t size = strlen(class_name) + SKIP_ONE;
+    char *key = idx->php_class_answers ? cbm_alloc(CBM_MEM_CLASS_RESOLVE, size) : NULL;
+    if (key) {
+        memcpy(key, class_name, size);
+        cbm_ht_set(idx->php_class_answers, key, (void *)(outside ? lsp_idx_yes : lsp_idx_no));
+        if (cbm_ht_get_key(idx->php_class_answers, key) != key) {
+            cbm_free(CBM_MEM_CLASS_RESOLVE, key); /* the insert failed */
+        }
+    }
+    return outside;
+}
+
+/* The row's verdict (cbm_pipeline_php_unindexed_row_verdict), for a static call
+ * computed once per callee. */
+static bool lsp_idx_php_verdict(const cbm_pipeline_lsp_index_t *idx, const CBMResolvedCall *row,
+                                const cbm_registry_t *registry, const cbm_gbuf_t *gbuf) {
+    if (strcmp(row->strategy, "php_static_unindexed") != 0) {
+        return cbm_pipeline_php_unindexed_row_verdict(row, registry, gbuf);
+    }
+    const char *known =
+        idx->php_static_answers ? cbm_ht_get(idx->php_static_answers, row->callee_qn) : NULL;
+    if (known) {
+        return known == lsp_idx_yes;
+    }
+    char buf[CBM_SZ_512];
+    const char *class_name = cbm_pipeline_php_row_class(row, buf);
+    bool verdict = lsp_idx_php_class_outside(idx, class_name, registry, gbuf) &&
+                   !cbm_registry_php_class_declares(registry, gbuf, class_name,
+                                                    strrchr(row->callee_qn, '.') + SKIP_ONE);
+    if (idx->php_static_answers) {
+        cbm_ht_set(idx->php_static_answers, row->callee_qn,
+                   (void *)(verdict ? lsp_idx_yes : lsp_idx_no));
+    }
+    return verdict;
 }
 
 /* PHP's check for a receiver typed as a class the index does not hold
@@ -3695,7 +3772,8 @@ void cbm_pipeline_lsp_index_free(cbm_pipeline_lsp_index_t *idx) {
 bool cbm_pipeline_lsp_index_php_receiver_unindexed(const cbm_pipeline_lsp_index_t *idx,
                                                    const CBMResolvedCallArray *arr,
                                                    const CBMCall *call,
-                                                   const cbm_registry_t *registry) {
+                                                   const cbm_registry_t *registry,
+                                                   const cbm_gbuf_t *gbuf) {
     if (!arr || !call || !call->enclosing_func_qn || !call->callee_name) {
         return false;
     }
@@ -3741,12 +3819,12 @@ bool cbm_pipeline_lsp_index_php_receiver_unindexed(const cbm_pipeline_lsp_index_
             }
         }
         if (!scan) {
-            return first ? cbm_pipeline_php_unindexed_row_verdict(first, registry) : false;
+            return first ? lsp_idx_php_verdict(idx, first, registry, gbuf) : false;
         }
     }
     atomic_fetch_add_explicit(&g_lsp_linear_fallback_rows, (uint64_t)arr->count,
                               memory_order_relaxed);
-    return cbm_pipeline_php_receiver_type_unindexed(arr, call, registry);
+    return cbm_pipeline_php_receiver_type_unindexed(arr, call, registry, gbuf);
 }
 
 /* Splits the package off the QN an engine row gives the call: the callee without
@@ -4455,13 +4533,11 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                                 imp_keys, imp_count, cbm_pipeline_get_pkgmap(),
                                                 cbm_pipeline_get_nsmap()) ||
             /* MUST match pass_calls.c, where an engine's answer has returned already. */
-            (!lsp_target && call->call_form != CBM_CALL_FORM_OTHER &&
-             cbm_call_names_other_kind(call->call_form,
-                                       cbm_registry_label_of(rc->registry, res.qualified_name))) ||
+            (!lsp_target && cbm_call_names_other_kind(rc->registry, call, res.qualified_name)) ||
             /* MUST match pass_calls.c exactly. */
             (lang == CBM_LANG_PHP && cbm_suppress_weak_member_match(true, true, res.strategy) &&
              cbm_pipeline_lsp_index_php_receiver_unindexed(&lsp_index, &result->resolved_calls,
-                                                           call, rc->registry)) ||
+                                                           call, rc->registry, rc->main_gbuf)) ||
             /* Same-module bound-receiver suppression (#1128) - see pass_calls.c;
              * the language list is inside the helper, so the two cannot drift. */
             cbm_suppress_same_module_bound_receiver(
@@ -4477,6 +4553,19 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                              rc->project_name)) {
             ws->calls_resolved++;
             continue;
+        }
+
+        /* A URL over imported constants (#1147): from here on the call has the
+         * URL the constants make. MUST match pass_calls.c, which is done with a
+         * call the LSP bound before it gets here. */
+        CBMCall with_url;
+        char imported_url[CBM_SZ_512];
+        if (!lsp_target && cbm_pipeline_imported_call_url(
+                               rc->main_gbuf, rc->project_name, rel, result, c, imp_keys, imp_vals,
+                               imp_count, &ext_imports, imported_url, sizeof(imported_url))) {
+            with_url = *call;
+            with_url.first_string_arg = imported_url;
+            call = &with_url;
         }
 
         /* Service-pattern HTTP/ASYNC client call (`requests.get(url)`): the
@@ -4510,6 +4599,9 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         cbm_svc_kind_t csvc;
         const char *svc_name = cbm_pipeline_service_name(call, lsp_target ? NULL : lsp,
                                                          !lsp_target && rust_external, &csvc);
+        csvc = cbm_pipeline_java_http_kind(lang, call, lsp, lsp_target, &lsp_index,
+                                           &result->resolved_calls, rc->main_gbuf, rc->project_name,
+                                           csvc);
         if (csvc == CBM_SVC_HTTP || csvc == CBM_SVC_ASYNC) {
             const char *cu = call->first_string_arg;
             bool chas_url = cu && cu[0] != '\0' &&
@@ -4519,10 +4611,10 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                 cbm_resolution_t svc_res = {.qualified_name = svc_name,
                                             .confidence = PP_HALF_CONF,
                                             .strategy = "service_pattern"};
-                site_evidence->calls_emitted |= emit_service_edge(
-                    ws->local_edge_buf, source_node, source_node, call, &svc_res, module_qn,
-                    rc->project_name, result, rc->registry, rc->main_gbuf, imp_keys, imp_vals,
-                    imp_count, false, route_mount, lang);
+                /* The receiver may be known only by type (#2668). Reclassifying
+                 * the spelling in emit_service_edge would lose that evidence. */
+                emit_http_async_service_edge(ws->local_edge_buf, source_node, call, &svc_res, csvc,
+                                             cu);
                 continue;
             }
         }
@@ -4709,7 +4801,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
              * target is a synthesized route node, not the library — emit them
              * anyway so cross-repo matching has an HTTP_CALLS edge to work with
              * (#523). Mirrors the sequential resolve_single_call bypass. */
-            cbm_svc_kind_t psvc = cbm_service_pattern_match(res.qualified_name);
+            cbm_svc_kind_t psvc = cbm_service_pattern_request_kind(
+                cbm_service_pattern_match(res.qualified_name), call->callee_name);
             if ((psvc == CBM_SVC_HTTP || psvc == CBM_SVC_ASYNC) && !target_node) {
                 const char *u = call->first_string_arg;
                 bool url_or_topic = u && u[0] != '\0' &&

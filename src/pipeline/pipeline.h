@@ -562,10 +562,11 @@ bool cbm_fsharp_suppress_dotnet_member(bool enabled, const char *callee_name, co
 
 /* The answer's label proves another kind than the call's syntax can name (a
  * CBMCallForm): a Method or Field for `f()`, a Function for `$x->m()` and `X::m()` in
- * PHP. False for every other label and for a call without a form. Asked of the name
- * chain's answers only, never of an engine's. Both resolvers MUST apply it the same
- * way, and look the label up only for a call that has a form. */
-bool cbm_call_names_other_kind(uint8_t call_form, const char *target_label);
+ * PHP, a Function or Field for `x.f()` and `T::f()` in Rust. False for every other label,
+ * for a call without a form, and where the project shows that a path in Rust leads through
+ * a type in lower case or a module in upper case. Asked of the name chain's answers only,
+ * never of an engine's. Both resolvers MUST apply it the same way. */
+bool cbm_call_names_other_kind(const cbm_registry_t *r, const CBMCall *call, const char *target_qn);
 
 /* After an LSP answer that named the caller itself: true when the name
  * chain's answer (its strategy) is explained by an import, a qualified path,
@@ -831,6 +832,19 @@ int cbm_registry_find_by_name(const cbm_registry_t *r, const char *name, const c
                               int *count);
 
 bool cbm_registry_has_type_named(const cbm_registry_t *r, const char *name);
+
+/* Whether a method that no PHP class named `class_name` declares can only come
+ * from outside the project: every such class extends a class the project does
+ * not have (an Eloquent model), or there is none. A class with a project
+ * parent, or with no parent at all, answers false, and so does a name in lower
+ * case that no class has. The answer is one for all methods. */
+bool cbm_registry_php_class_outside(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                    const char *class_name);
+
+/* Whether a PHP type named `class_name` declares the method. Looked up by the
+ * method's name, so many classes of one name cost nothing. */
+bool cbm_registry_php_class_declares(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                     const char *class_name, const char *method);
 
 /* Return total number of entries. */
 int cbm_registry_size(const cbm_registry_t *r);

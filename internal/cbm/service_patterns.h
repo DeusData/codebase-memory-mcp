@@ -63,6 +63,21 @@ bool cbm_service_pattern_is_http_route_literal(const char *literal, const char *
  * recall is traded (suppressors stay per-language). */
 bool cbm_service_pattern_is_client_navigation(bool js_family, const char *callee_name);
 
+/* True when a callee writes a log line, a metric or an analytics event (#1248):
+ * LogRequests, logger.info, trackEvent, statsd.increment. Its slash-prefixed
+ * argument is a label, not a URL. A callee that ends in a request verb
+ * (log.get) is never one. */
+bool cbm_service_pattern_is_reporting(const char *callee_name);
+
+/* Whether a type is an HTTP client by the end of its own name, `len` bytes of
+ * `name`: TestRestTemplate, AcmeHttpClient, FeignClient; not HttpClientCache. */
+bool cbm_service_pattern_is_http_client_type(const char *name, size_t len);
+
+/* `kind` as it holds for a call spelled `callee_name`: a reporting call is no
+ * HTTP request, also when its package is named like an HTTP client library
+ * (httpx.LogRequests, #1248). Every other kind is returned unchanged. */
+cbm_svc_kind_t cbm_service_pattern_request_kind(cbm_svc_kind_t kind, const char *callee_name);
+
 /* True when text that reached a path slot is a source comment rather than a
  * path: a block comment (slash-star … star-slash), a line comment (slash-slash
  * followed by a space), or any text with a line break. The wildcard route
