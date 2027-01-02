@@ -144,12 +144,14 @@ static const char *python_join_from_import(CBMArena *a, const char *module, cons
 // --- Go imports ---
 // import_declaration -> import_spec_list -> import_spec -> (name, path)
 
-/* `m/store/v2`: the folder `store` and the version `v2`. False for any other
- * path, also when the folder cannot be a package identifier. */
+/* `m/store/v2`: the folder `store` and the version `v2`, or any later one
+ * (`v11`); `v1` is none. False for any other path, also when the folder cannot
+ * be a package identifier. */
 static bool go_split_version(CBMArena *a, const char *path, const char **folder,
                              const char **version) {
     const char *slash = strrchr(path, '/');
-    if (!slash || slash == path || slash[1] != 'v' || slash[2] < '2' || slash[2] > '9') {
+    if (!slash || slash == path || slash[1] != 'v' || slash[2] < '1' || slash[2] > '9' ||
+        strcmp(slash + 1, "v1") == 0) {
         return false;
     }
     const char *end = slash + 2;

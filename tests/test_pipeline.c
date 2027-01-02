@@ -6697,6 +6697,80 @@ static NamedEdgeObservation observe_named_edge(const char *repo_path, const char
     return observation;
 }
 
+/* A package imported under a major version is called by its own name, also when
+ * the version has two digits: `import "example.com/shop/v11"`, `shop.Open()`.
+ * `other` has the same names, so a guess by name alone finds no target. */
+TEST(pipeline_go_calls_through_a_major_version_import) {
+    static const char *const versions[] = {"v9", "v11"};
+    for (size_t i = 0; i < sizeof(versions) / sizeof(versions[0]); i++) {
+        char tmp[256];
+        snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_major_XXXXXX");
+        if (!cbm_mkdtemp(tmp)) {
+            FAIL("tmpdir");
+        }
+        char mod[128];
+        char main_go[512];
+        snprintf(mod, sizeof(mod), "module example.com/shop/%s\n\ngo 1.22\n", versions[i]);
+        snprintf(main_go, sizeof(main_go),
+                 "package main\n\nimport \"example.com/shop/%s\"\n\n"
+                 "func fill(c *shop.Cart) { c.Add(1) }\n\n"
+                 "func each(f func() *shop.Cart) { f() }\n\n"
+                 "func refer() { each(shop.Open) }\n\n"
+                 "func main() { fill(shop.Open()) }\n",
+                 versions[i]);
+        static const char package_go[] = "\n\ntype Cart struct{ Total int }\n\n"
+                                         "func Open() *Cart { return &Cart{} }\n\n"
+                                         "func (c *Cart) Add(n int) { c.Total += n }\n";
+        char shop_go[256];
+        char other_go[256];
+        snprintf(shop_go, sizeof(shop_go), "package shop%s", package_go);
+        snprintf(other_go, sizeof(other_go), "package other%s", package_go);
+        const struct {
+            const char *name;
+            const char *text;
+        } files[] = {{"go.mod", mod},
+                     {"shop.go", shop_go},
+                     {"other/other.go", other_go},
+                     {"cmd/main.go", main_go}};
+        bool written = true;
+        char path[512];
+        snprintf(path, sizeof(path), "%s/other", tmp);
+        written = cbm_mkdir_p(path, 0755);
+        snprintf(path, sizeof(path), "%s/cmd", tmp);
+        written = cbm_mkdir_p(path, 0755) && written;
+        for (size_t f = 0; f < sizeof(files) / sizeof(files[0]); f++) {
+            snprintf(path, sizeof(path), "%s/%s", tmp, files[f].name);
+            written = th_write_file(path, files[f].text) == 0 && written;
+        }
+        char db[512];
+        snprintf(db, sizeof(db), "%s/major.db", tmp);
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+        int rc = pipeline ? cbm_pipeline_run(pipeline) : -1;
+        const char *project = pipeline ? cbm_pipeline_project_name(pipeline) : NULL;
+        cbm_store_t *store = cbm_store_open_path(db);
+        int call = -1;
+        int method = -1;
+        int reference = -1;
+        if (store && project) {
+            call = named_edge_count(store, project, "CALLS", "main", "Open");
+            method = named_edge_count(store, project, "CALLS", "fill", "Add");
+            reference = named_edge_count(store, project, "CALL_REFERENCE", "refer", "Open");
+        }
+        if (store) {
+            cbm_store_close(store);
+        }
+        cbm_pipeline_free(pipeline);
+        th_rmtree(tmp);
+        printf("    %s: call %d, method %d, reference %d\n", versions[i], call, method, reference);
+        ASSERT_TRUE(written);
+        ASSERT_EQ(rc, 0);
+        ASSERT_EQ(call, 1);
+        ASSERT_EQ(method, 1);
+        ASSERT_EQ(reference, 1);
+    }
+    PASS();
+}
+
 /* env_accesses are extracted independently from calls and must materialize the
  * same EnvVar + CONFIGURES relationship in both pipeline implementations.
  *
@@ -63891,6 +63965,7 @@ SUITE(pipeline_d) {
 #if defined(CBM_COVERAGE_MARKER_TEST_API) && CBM_COVERAGE_MARKER_TEST_API
     RUN_TEST(pipeline_objectscript_export_range_join_keeps_one_trailing_marker);
 #endif
+    RUN_TEST(pipeline_go_calls_through_a_major_version_import);
     RUN_TEST(pipeline_env_access_configures_sequential_parallel_parity);
     RUN_TEST(pipeline_cpp_bare_call_unrelated_method_seq_par_parity_issue3475);
     RUN_TEST(pipeline_cpp_bare_call_shapes_seq_par_issue3475);

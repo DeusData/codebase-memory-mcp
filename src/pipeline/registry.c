@@ -8932,7 +8932,8 @@ static bool route_key_in_import_map(const char *name, size_t len, const char **k
 }
 
 static bool go_version_suffix_seg(const char *s, size_t len) {
-    if (len < PAIR_LEN || s[0] != 'v' || s[1] < '2' || s[1] > '9') {
+    if (len < PAIR_LEN || s[0] != 'v' || s[1] < '1' || s[1] > '9' ||
+        (len == PAIR_LEN && s[1] == '1')) {
         return false;
     }
     for (size_t i = PAIR_LEN; i < len; i++) {
