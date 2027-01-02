@@ -162,6 +162,11 @@ typedef struct {
 
     /* Recursion guard for cs_eval_expr_type. */
     int eval_depth;
+    bool eval_receiver; /* the next expression is the receiver in `x.M`, not a value */
+    /* While the operator of `a + n?.B` is read: `n`, which the grammar has as its last
+     * operand, and the type of `n?.B`, which C# has there. NULL when none is. */
+    TSNode operand;
+    const CBMType *operand_type;
 
     /* Recursion guard for the nested-type qualifier walk of
      * cs_resolve_type_name: resolving `A.B` resolves the qualifier `A` as a

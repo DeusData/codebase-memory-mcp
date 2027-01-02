@@ -114,6 +114,13 @@ const char *cbm_scala_object_qn(CBMExtractCtx *ctx, TSNode node, TSNode scope,
 // form, X`2; the def walk and the scope walk both name types through it, so a
 // type, its members and the types nested in it agree on both sides (#3357).
 int cbm_csharp_type_arity(TSNode node);
+/* The last operand of a C# operator, cast, `await` or range: `n` in `a + n`, `(T)n` and
+ * `-n`. A null node for any other expression. */
+TSNode cbm_csharp_last_operand(TSNode op);
+/* The `a` of a C# `a?.B` (conditional_access_expression). The grammar binds `?.` weaker
+ * than an operator and reads `x ?? a?.B()` as `(x ?? a)?.B()`: then it is the
+ * operator's last operand, as C# has it. */
+TSNode cbm_csharp_null_conditional_receiver(TSNode access);
 
 // C#: a generic base is recorded with its arity (`List<Order>` is List`1). The
 // length of its plain name (List) when `base` ends in an arity suffix, else 0.
